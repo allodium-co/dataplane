@@ -1,0 +1,37 @@
+replicaCount: 1
+
+image:
+  pullPolicy: IfNotPresent
+
+# --- General Settings ---
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClassName: ""  # empty = use cluster default StorageClass (works with kind, GKE, EKS)
+
+# --- Resource Limits ---
+resources:
+  requests:
+    memory: "2Gi"
+    cpu: "1"
+  limits:
+    memory: "3Gi"
+    cpu: "2"
+
+# --- Service Settings ---
+service:
+  type: ClusterIP
+  port: 5432
+
+# --- Database Specifics ---
+database:
+  initialDatabaseName: "lakehouse_db"
+  postgresVersion: "14"
+  adminUser: "pgadmin"
+  adminPasswordSecret: "pgadmin-secret"
+  # adminPassword is only used when createSecret=true (dev/local deployments).
+  # In production: set createSecret=false and create the secret externally.
+  adminPassword: "pgadmin"
+  createSecret: true
+  # extraDatabases: additional databases created at first boot via initdb script.
+  extraDatabases: []

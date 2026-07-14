@@ -1,0 +1,212 @@
+package usagereporter
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/allodium-co/contract/agentpb"
+)
+
+// fakeK8s returns a canned pod-list body for any Get.
+type fakeK8s struct {
+	body   []byte
+	status int
+	gotURL string
+}
+
+func (f *fakeK8s) Get(_ context.Context, path string) ([]byte, int, error) {
+	f.gotURL = path
+	return f.body, f.status, nil
+}
+
+// podListJSON builds a k8s PodList body from a compact spec.
+func podListJSON(t *testing.T, pods []map[string]any) []byte {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"items": pods})
+	if err != nil {
+		t.Fatalf("marshal pods: %v", err)
+	}
+	return body
+}
+
+func mkPod(labels map[string]string, phase, ready string, cpu, mem string) map[string]any {
+	return map[string]any{
+		"metadata": map[string]any{"labels": labels},
+		"spec": map[string]any{
+			"containers": []map[string]any{
+				{"resources": map[string]any{"requests": map[string]any{"cpu": cpu, "memory": mem}}},
+			},
+		},
+		"status": map[string]any{
+			"phase":      phase,
+			"conditions": []map[string]any{{"type": "Ready", "status": ready}},
+		},
+	}
+}
+
+func newReporter(k8s k8sGetter) *Reporter {
+	r := New(Config{Namespace: "tenant-x", AgentID: "agent-1", WorkspaceID: "ws-1", Region: "eu-se-1"}, k8s)
+	r.now = func() time.Time { return time.Unix(1_700_000_000, 0).UTC() }
+	return r
+}
+
+func findWorkload(rep *agentpb.UsageReport, id, comp string) *agentpb.WorkloadUsage {
+	for i := range rep.Workloads {
+		if rep.Workloads[i].WorkloadID == id && rep.Workloads[i].Component == comp {
+			return &rep.Workloads[i]
+		}
+	}
+	return nil
+}
+
+func resQty(w *agentpb.WorkloadUsage, rt string) (float64, int, bool) {
+	for _, r := range w.Resources {
+		if r.ResourceType == rt {
+			return r.Quantity, r.ReplicaCount, true
+		}
+	}
+	return 0, 0, false
+}
+
+func TestSample_TrinoCoordinatorAndAutoscaledWorkers(t *testing.T) {
+	pods := []map[string]any{
+		// coordinator: 1 pod, 1 vCPU, 2Gi
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "managed-by": "platform-agent"},
+			"Running", "True", "1", "2Gi"),
+		// three Running/Ready workers (KEDA scaled), 500m + 1Gi each
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "True", "500m", "1Gi"),
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "True", "500m", "1Gi"),
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "True", "500m", "1Gi"),
+		// a fourth worker that is NOT ready — must be excluded from the billed count
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "False", "500m", "1Gi"),
+		// a pending worker — also excluded
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Pending", "False", "500m", "1Gi"),
+	}
+	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+
+	coord := findWorkload(rep, "wh-1", "coordinator")
+	if coord == nil {
+		t.Fatal("no coordinator workload")
+	}
+	if q, n, ok := resQty(coord, "CPU"); !ok || q != 1 || n != 1 {
+		t.Errorf("coordinator CPU = %v x %d, want 1 x 1", q, n)
+	}
+	if q, n, ok := resQty(coord, "MEMORY"); !ok || q != 2 || n != 1 {
+		t.Errorf("coordinator MEMORY = %v x %d, want 2 x 1", q, n)
+	}
+
+	worker := findWorkload(rep, "wh-1", "worker")
+	if worker == nil {
+		t.Fatal("no worker workload")
+	}
+	// Only the 3 Running/Ready workers count — not the NotReady or Pending ones.
+	if q, n, ok := resQty(worker, "CPU"); !ok || q != 0.5 || n != 3 {
+		t.Errorf("worker CPU = %v x %d, want 0.5 x 3", q, n)
+	}
+	if q, n, ok := resQty(worker, "MEMORY"); !ok || q != 1 || n != 3 {
+		t.Errorf("worker MEMORY = %v x %d, want 1 x 3", q, n)
+	}
+}
+
+func TestSample_SparkAndFrameFields(t *testing.T) {
+	pods := []map[string]any{
+		mkPod(map[string]string{"app.kubernetes.io/component": "spark-connect", "managed-by": "platform-agent"},
+			"Running", "True", "2", "4Gi"),
+	}
+	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	if rep.AgentID != "agent-1" || rep.WorkspaceID != "ws-1" || rep.Region != "eu-se-1" {
+		t.Errorf("frame identity fields wrong: %+v", rep)
+	}
+	if rep.IntervalSecs != 60 {
+		t.Errorf("IntervalSecs = %d, want 60", rep.IntervalSecs)
+	}
+	if rep.SampleID != "agent-1:1700000000" {
+		t.Errorf("SampleID = %q, want stable agent-1:1700000000", rep.SampleID)
+	}
+	sp := findWorkload(rep, "spark-connect", "driver")
+	if sp == nil || sp.WorkloadKind != "spark" {
+		t.Fatalf("spark workload missing/wrong: %+v", rep.Workloads)
+	}
+}
+
+func TestSample_IgnoresUnrecognisedPods(t *testing.T) {
+	pods := []map[string]any{
+		// no billable labels → skipped
+		mkPod(map[string]string{"app": "some-customer-thing", "managed-by": "platform-agent"},
+			"Running", "True", "8", "16Gi"),
+	}
+	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	if len(rep.Workloads) != 0 {
+		t.Errorf("expected no billable workloads, got %+v", rep.Workloads)
+	}
+}
+
+func TestParseCPU(t *testing.T) {
+	cases := map[string]float64{"500m": 0.5, "1": 1, "2000m": 2, "250m": 0.25, "": 0, "bogus": 0}
+	for in, want := range cases {
+		if got := parseCPU(in); got != want {
+			t.Errorf("parseCPU(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestParseMemGiB(t *testing.T) {
+	cases := map[string]float64{
+		"2Gi":        2,
+		"512Mi":      0.5,
+		"1024Mi":     1,
+		"1Gi":        1,
+		"1073741824": 1, // plain bytes
+	}
+	for in, want := range cases {
+		if got := parseMemGiB(in); math.Abs(got-want) > 1e-9 {
+			t.Errorf("parseMemGiB(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// T6: the JSON codec round-trips a Usage frame on the AgentMessage envelope.
+func TestUsageFrameRoundTrips(t *testing.T) {
+	r := newReporter(&fakeK8s{
+		body:   podListJSON(t, []map[string]any{mkPod(map[string]string{"warehouse-id": "wh-9"}, "Running", "True", "1", "1Gi")}),
+		status: http.StatusOK,
+	})
+	rep, _ := r.Sample(context.Background())
+	data, err := json.Marshal(&agentpb.AgentMessage{Usage: rep})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var back agentpb.AgentMessage
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if back.Usage == nil || back.Status != nil || back.Observed != nil {
+		t.Fatalf("envelope routing wrong: %s", data)
+	}
+	if len(back.Usage.Workloads) != 1 || back.Usage.Workloads[0].WorkloadID != "wh-9" {
+		t.Errorf("round-trip lost workload: %s", data)
+	}
+}

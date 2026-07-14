@@ -1,0 +1,179 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "agent.fullname" . }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "agent.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "agent.fullname" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        # fsGroup makes the usage-buffer PVC group-writable by the non-root agent.
+        fsGroup: 65534
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.compute.catalogCredentialSecret.name }}
+      initContainers:
+        # Block startup until BOTH least-privilege catalog credentials
+        # authenticate against Polaris. Both keys exist but are empty on first
+        # install (the bootstrap job populates them after the principals are
+        # created); the credential env vars above are snapshotted at container
+        # start, so this wait guarantees the agent never captures the empty
+        # placeholder. The Secret is mounted (not env) so each poll re-reads the
+        # live value.
+        - name: wait-for-catalog-credentials
+          image: {{ .Values.compute.catalogCredentialSecret.waitImage | quote }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              TOKEN_URL="{{ .Values.compute.icebergRestUrl }}/v1/oauth/tokens"
+              check() {
+                CRED=$(cat "/catalog-cred/$1" 2>/dev/null || true)
+                [ -n "$CRED" ] || return 1
+                CID="${CRED%%:*}"; CSEC="${CRED#*:}"
+                CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                  -X POST "$TOKEN_URL" \
+                  --data-urlencode "grant_type=client_credentials" \
+                  --data-urlencode "client_id=$CID" \
+                  --data-urlencode "client_secret=$CSEC" \
+                  --data-urlencode "scope={{ .Values.compute.icebergScope }}")
+                [ "$CODE" = "200" ]
+              }
+              i=0
+              while [ "$i" -lt {{ .Values.compute.catalogCredentialSecret.retries }} ]; do
+                if check "{{ .Values.compute.catalogCredentialSecret.trinoKey }}" \
+                   && check "{{ .Values.compute.catalogCredentialSecret.sparkKey }}"; then
+                  echo "Both catalog credentials valid."; exit 0
+                fi
+                echo "Waiting for valid Trino + Spark catalog credentials..."
+                i=$((i+1)); sleep {{ .Values.compute.catalogCredentialSecret.intervalSeconds }}
+              done
+              echo "Timed out waiting for catalog credentials" >&2
+              exit 1
+          volumeMounts:
+            - name: catalog-cred
+              mountPath: /catalog-cred
+      {{- end }}
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: health
+              containerPort: {{ .Values.healthPort }}
+              protocol: TCP
+          env:
+            - name: CONTROL_PLANE_URL
+              value: {{ .Values.controlPlaneUrl | quote }}
+            - name: AGENT_ID
+              value: {{ .Values.agentId | quote }}
+            - name: WORKSPACE_ID
+              value: {{ .Values.workspaceId | quote }}
+            - name: K8S_NAMESPACE
+              value: {{ .Values.k8sNamespace | quote }}
+            - name: HEALTH_PORT
+              value: {{ .Values.healthPort | quote }}
+            - name: CONTROL_PLANE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlaneTokenSecret.name }}
+                  key: {{ .Values.controlPlaneTokenSecret.key }}
+                  optional: true
+            - name: TRINO_IMAGE
+              value: {{ .Values.compute.trinoImage | quote }}
+            - name: SPARK_IMAGE
+              value: {{ .Values.compute.sparkImage | quote }}
+            - name: SPARK_SERVICE_ACCOUNT
+              value: {{ .Values.compute.sparkServiceAccount | quote }}
+            - name: ICEBERG_REST_URL
+              value: {{ .Values.compute.icebergRestUrl | quote }}
+            {{- if .Values.compute.catalogCredentialSecret.name }}
+            # Least-privilege catalog credentials from the Polaris-owned Secret,
+            # never a plaintext root credential. Trino spawns use the Trino
+            # principal, Spark spawns the Spark principal.
+            - name: TRINO_ICEBERG_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.compute.catalogCredentialSecret.name }}
+                  key: {{ .Values.compute.catalogCredentialSecret.trinoKey }}
+            - name: SPARK_ICEBERG_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.compute.catalogCredentialSecret.name }}
+                  key: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
+            {{- end }}
+            - name: ICEBERG_SCOPE
+              value: {{ .Values.compute.icebergScope | quote }}
+            - name: CATALOG_NAME
+              value: {{ .Values.compute.catalogName | quote }}
+            - name: WAREHOUSE
+              value: {{ .Values.compute.warehouse | quote }}
+            - name: S3_ENDPOINT
+              value: {{ .Values.compute.s3Endpoint | quote }}
+            - name: S3_ACCESS_KEY
+              value: {{ .Values.compute.s3AccessKey | quote }}
+            - name: S3_SECRET_KEY
+              value: {{ .Values.compute.s3SecretKey | quote }}
+            - name: S3_REGION
+              value: {{ .Values.compute.s3Region | quote }}
+            - name: CLUSTER_SPEC_NAME
+              value: {{ .Values.reconciler.clusterSpecName | quote }}
+            - name: AGENT_VERSION
+              value: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
+            # Billing & metering (usage reporter, epic cff.1).
+            - name: BILLING_REGION
+              value: {{ .Values.usage.region | quote }}
+            - name: USAGE_BUFFER_PATH
+              value: {{ printf "%s/usage.db" .Values.usage.persistence.mountPath | quote }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.usage.persistence.enabled }}
+          volumeMounts:
+            - name: usage-buffer
+              mountPath: {{ .Values.usage.persistence.mountPath }}
+          {{- end }}
+      {{- if or .Values.usage.persistence.enabled .Values.compute.catalogCredentialSecret.name }}
+      volumes:
+        {{- if .Values.usage.persistence.enabled }}
+        - name: usage-buffer
+          persistentVolumeClaim:
+            claimName: {{ include "agent.fullname" . }}-usage
+        {{- end }}
+        {{- if .Values.compute.catalogCredentialSecret.name }}
+        - name: catalog-cred
+          secret:
+            secretName: {{ .Values.compute.catalogCredentialSecret.name }}
+        {{- end }}
+      {{- end }}

@@ -1,0 +1,17 @@
+# Code owners for allodium-co/dataplane
+#
+# Replace the placeholder teams with real GitHub teams/handles before the repo
+# goes public.
+
+*                   @allodium-co/dataplane-maintainers
+
+# Security-critical surfaces — require security review.
+# The agent's use cases and ports enforce the input constraint / boundary.
+/internal/app/               @allodium-co/dataplane-maintainers @allodium-co/security
+/internal/executor/          @allodium-co/dataplane-maintainers @allodium-co/security
+# Charts: RBAC, NetworkPolicies, and secret defaults live here.
+/charts/                     @allodium-co/dataplane-maintainers @allodium-co/security
+# Terraform module is the customer install surface.
+/terraform/                  @allodium-co/dataplane-maintainers
+# Trust documentation is a public commitment — changes need maintainer sign-off.
+/docs/TRUST-BOUNDARY.md       @allodium-co/dataplane-maintainers @allodium-co/security

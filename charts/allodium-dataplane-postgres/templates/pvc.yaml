@@ -1,0 +1,1 @@
+{{- /* Storage is managed by the StatefulSet volumeClaimTemplates — no standalone PVC needed. */ -}}

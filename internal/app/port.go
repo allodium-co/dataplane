@@ -1,0 +1,34 @@
+// Package app contains the agent's use cases. It depends only on domain types
+// and the port interfaces declared here — no framework imports.
+//
+// Port implementations:
+//   - WorkloadManager → internal/executor
+//   - SpecStore       → internal/reconciler (k8s CRD adapter)
+//
+// Wired together by cmd/agent/main.go (the composition root).
+package app
+
+import (
+	"context"
+
+	"github.com/allodium-co/dataplane/internal/domain"
+)
+
+type WorkloadManager interface {
+	RunningWarehouseIDs(ctx context.Context) []string
+	WarehousePhase(ctx context.Context, warehouseID string) (domain.Phase, error)
+	EnsureWarehouseRunning(ctx context.Context, spec domain.WarehouseSpec) error
+	EnsureWarehouseStopped(ctx context.Context, warehouseID string) error
+
+	RunningSparkClusterIDs(ctx context.Context) []string
+	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, error)
+	EnsureSparkClusterRunning(ctx context.Context, spec domain.SparkClusterSpec) error
+	EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
+}
+
+type SpecStore interface {
+	Get(ctx context.Context) (*domain.ClusterSpec, error)
+	PatchStatus(ctx context.Context, status domain.ClusterStatus) error
+	// Watch calls onChange whenever the ClusterSpec changes; caller should re-read via Get.
+	Watch(ctx context.Context, onChange func()) error
+}

@@ -1,0 +1,14 @@
+{{- if .Values.database.extraDatabases }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-initdb
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: postgres
+data:
+  create-extra-dbs.sql: |
+    {{- range .Values.database.extraDatabases }}
+    SELECT 'CREATE DATABASE {{ . }}' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = '{{ . }}')\gexec
+    {{- end }}
+{{- end }}

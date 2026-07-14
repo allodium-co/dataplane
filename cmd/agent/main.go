@@ -1,0 +1,137 @@
+package main
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/allodium-co/dataplane/internal/app"
+	"github.com/allodium-co/dataplane/internal/connector"
+	"github.com/allodium-co/dataplane/internal/executor"
+	"github.com/allodium-co/dataplane/internal/reconciler"
+	"github.com/allodium-co/dataplane/internal/usagebuffer"
+	"github.com/allodium-co/dataplane/internal/usagereporter"
+	_ "github.com/allodium-co/contract/agentpb" // register JSON codec
+)
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, nil)))
+
+	controlPlaneURL := requireEnv("CONTROL_PLANE_URL")
+	agentID := requireEnv("AGENT_ID")
+	workspaceID := requireEnv("WORKSPACE_ID")
+	k8sNamespace := requireEnv("K8S_NAMESPACE")
+
+	exec, err := executor.New(executor.Config{
+		Namespace:              k8sNamespace,
+		TenantID:               workspaceID,
+		SparkImage:             os.Getenv("SPARK_IMAGE"),
+		SparkServiceAccount:    os.Getenv("SPARK_SERVICE_ACCOUNT"),
+		TrinoImage:             os.Getenv("TRINO_IMAGE"),
+		IcebergRestURL:         os.Getenv("ICEBERG_REST_URL"),
+		TrinoIcebergCredential: os.Getenv("TRINO_ICEBERG_CREDENTIAL"),
+		SparkIcebergCredential: os.Getenv("SPARK_ICEBERG_CREDENTIAL"),
+		IcebergScope:           os.Getenv("ICEBERG_SCOPE"),
+		CatalogName:            os.Getenv("CATALOG_NAME"),
+		Warehouse:              os.Getenv("WAREHOUSE"),
+		S3Endpoint:             os.Getenv("S3_ENDPOINT"),
+		S3AccessKey:            os.Getenv("S3_ACCESS_KEY"),
+		S3SecretKey:            os.Getenv("S3_SECRET_KEY"),
+		S3Region:               os.Getenv("S3_REGION"),
+	})
+	if err != nil {
+		slog.Error("failed to init executor", "err", err)
+		os.Exit(1)
+	}
+
+	// Usage Reporter (billing epic cff.1): periodic per-workload resource
+	// snapshots for billing. The reporter samples on the agent's own clock into a
+	// durable on-disk buffer; the connector drains the buffer to the stream while
+	// connected, so a lost connection delays delivery but never loses a sample
+	// (cff.1.2). BILLING_REGION is the geo+vendor code (e.g. eu-se-1) that keys
+	// the control-plane price book.
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	var usageDrainer connector.UsageDrainer
+	bufferPath := os.Getenv("USAGE_BUFFER_PATH")
+	if bufferPath == "" {
+		bufferPath = "/var/lib/agent/usage.db"
+	}
+	if buf, err := usagebuffer.Open(bufferPath); err != nil {
+		slog.Error("usage buffer: open failed — usage reporting disabled", "err", err, "path", bufferPath)
+	} else {
+		defer buf.Close()
+		reporter := usagereporter.New(usagereporter.Config{
+			Namespace:   k8sNamespace,
+			AgentID:     agentID,
+			WorkspaceID: workspaceID,
+			Region:      os.Getenv("BILLING_REGION"),
+		}, exec.K8s())
+		go reporter.RunSampler(ctx, buf.Append)
+		usageDrainer = buf
+	}
+
+	// SpecStore (reconciler adapter) reads/writes the ClusterSpec CRD. It is the
+	// applier for desired state pushed down the stream, so it must exist before
+	// the connector. Only active when a ClusterSpec name is configured.
+	var specStore *reconciler.SpecStore
+	if specName := os.Getenv("CLUSTER_SPEC_NAME"); specName != "" {
+		specStore = reconciler.NewSpecStore(reconciler.Config{
+			Namespace: k8sNamespace,
+			SpecName:  specName,
+		}, exec.K8s())
+	}
+	var applier connector.DesiredApplier
+	var reporter connector.StatusReporter
+	if specStore != nil {
+		applier = specStore
+		reporter = specStore
+	}
+
+	conn := connector.New(controlPlaneURL, agentID, workspaceID, os.Getenv("CONTROL_PLANE_TOKEN"), os.Getenv("AGENT_VERSION"), usageDrainer, applier, reporter)
+
+	healthPort := os.Getenv("HEALTH_PORT")
+	if healthPort == "" {
+		healthPort = "8090"
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if conn.IsConnected() {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	go func() {
+		if err := http.ListenAndServe(":"+healthPort, mux); err != nil && err != http.ErrServerClosed {
+			slog.Error("health server error", "err", err)
+		}
+	}()
+
+	// Start the reconciliation loop when the ClusterSpec is configured. Reconciler
+	// (app use case) drives workload convergence via WorkloadManager (executor
+	// adapter), reading the CR that ApplySpec keeps in sync with desired state.
+	if specStore != nil {
+		rec := app.NewReconciler(app.ReconcilerConfig{
+			AgentVersion: os.Getenv("AGENT_VERSION"),
+		}, specStore, exec)
+		go rec.Run(ctx)
+	}
+
+	slog.Info("agent starting", "agent_id", agentID, "workspace_id", workspaceID, "control_plane", controlPlaneURL, "health_port", healthPort)
+	conn.Run(ctx)
+	slog.Info("agent stopped")
+}
+
+func requireEnv(key string) string {
+	v := os.Getenv(key)
+	if v == "" {
+		slog.Error("required env var not set", "key", key)
+		os.Exit(1)
+	}
+	return v
+}

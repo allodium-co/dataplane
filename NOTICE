@@ -1,0 +1,12 @@
+Allodium dataplane — data-plane agent, Helm charts, and Terraform module
+Copyright 2026 Allodium
+
+This product includes software developed at Allodium.
+
+Licensed under the Apache License, Version 2.0. See LICENSE for the full terms.
+
+This distribution bundles Helm charts that deploy third-party software
+(Apache Polaris, Trino, Apache Spark, MinIO, KEDA, PostgreSQL). Those
+components are licensed by their respective authors under their own terms;
+this NOTICE and LICENSE cover only the Allodium-authored charts, agent, and
+Terraform module, not the upstream images they deploy.

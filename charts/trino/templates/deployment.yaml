@@ -1,0 +1,263 @@
+# -----------------------------------------------------------------------
+# Coordinator — always-on, replicas=1. Schedules queries, never runs tasks
+# locally (node-scheduler.include-coordinator=false).
+# -----------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "trino.fullname" . }}-coordinator
+  labels:
+    {{- include "trino.labels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "trino.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: coordinator
+  template:
+    metadata:
+      labels:
+        {{- include "trino.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: coordinator
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.polaris.enabled .Values.polaris.credentialInit.enabled }}
+      initContainers:
+        - name: wait-for-catalog-credential
+          image: {{ .Values.polaris.credentialInit.image | quote }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Waiting for a valid Polaris catalog credential..."
+              i=0
+              while [ "$i" -lt {{ .Values.polaris.credentialInit.retries }} ]; do
+                CRED=$(cat /polaris-cred/{{ .Values.polaris.oauth2.credentialSecret.key }} 2>/dev/null || true)
+                if [ -n "$CRED" ]; then
+                  CID="${CRED%%:*}"; CSEC="${CRED#*:}"
+                  CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                    -X POST "http://{{ .Values.polaris.serverHost }}:{{ .Values.polaris.serverPort }}/api/catalog/v1/oauth/tokens" \
+                    --data-urlencode "grant_type=client_credentials" \
+                    --data-urlencode "client_id=$CID" \
+                    --data-urlencode "client_secret=$CSEC" \
+                    --data-urlencode "scope={{ .Values.polaris.oauth2.scope }}")
+                  if [ "$CODE" = "200" ]; then echo "Catalog credential valid."; exit 0; fi
+                fi
+                i=$((i+1)); sleep {{ .Values.polaris.credentialInit.intervalSeconds }}
+              done
+              echo "Timed out waiting for a valid Polaris catalog credential" >&2
+              exit 1
+          volumeMounts:
+            - name: polaris-cred
+              mountPath: /polaris-cred
+      {{- end }}
+      containers:
+        - name: trino-coordinator
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.polaris.enabled }}
+          env:
+            # Polaris OAuth2 credential from a Secret; referenced by the catalog
+            # config via ${ENV:POLARIS_CREDENTIAL}.
+            - name: POLARIS_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.polaris.oauth2.credentialSecret.name }}
+                  key: {{ .Values.polaris.oauth2.credentialSecret.key }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.coordinator.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          {{- with .Values.coordinator.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/trino/node.properties
+              subPath: coordinator-node.properties
+            - name: config
+              mountPath: /etc/trino/config.properties
+              subPath: coordinator-config.properties
+            - name: config
+              mountPath: /etc/trino/jvm.config
+              subPath: coordinator-jvm.config
+            - name: config
+              mountPath: /etc/trino/log.properties
+              subPath: log.properties
+            - name: config
+              mountPath: /etc/trino/catalog/tpch.properties
+              subPath: tpch.properties
+            {{- if .Values.polaris.enabled }}
+            - name: config
+              mountPath: /etc/trino/catalog/lakehouse.properties
+              subPath: lakehouse.properties
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "trino.fullname" . }}-config
+        {{- if and .Values.polaris.enabled .Values.polaris.credentialInit.enabled }}
+        - name: polaris-cred
+          secret:
+            secretName: {{ .Values.polaris.oauth2.credentialSecret.name }}
+        {{- end }}
+---
+# -----------------------------------------------------------------------
+# Workers — KEDA scales these from 0 when queries arrive.
+# Set worker.replicaCount > 0 for static (non-KEDA) deployments.
+# -----------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "trino.fullname" . }}-worker
+  labels:
+    {{- include "trino.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ .Values.worker.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "trino.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "trino.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.polaris.enabled .Values.polaris.credentialInit.enabled }}
+      initContainers:
+        - name: wait-for-catalog-credential
+          image: {{ .Values.polaris.credentialInit.image | quote }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Waiting for a valid Polaris catalog credential..."
+              i=0
+              while [ "$i" -lt {{ .Values.polaris.credentialInit.retries }} ]; do
+                CRED=$(cat /polaris-cred/{{ .Values.polaris.oauth2.credentialSecret.key }} 2>/dev/null || true)
+                if [ -n "$CRED" ]; then
+                  CID="${CRED%%:*}"; CSEC="${CRED#*:}"
+                  CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                    -X POST "http://{{ .Values.polaris.serverHost }}:{{ .Values.polaris.serverPort }}/api/catalog/v1/oauth/tokens" \
+                    --data-urlencode "grant_type=client_credentials" \
+                    --data-urlencode "client_id=$CID" \
+                    --data-urlencode "client_secret=$CSEC" \
+                    --data-urlencode "scope={{ .Values.polaris.oauth2.scope }}")
+                  if [ "$CODE" = "200" ]; then echo "Catalog credential valid."; exit 0; fi
+                fi
+                i=$((i+1)); sleep {{ .Values.polaris.credentialInit.intervalSeconds }}
+              done
+              echo "Timed out waiting for a valid Polaris catalog credential" >&2
+              exit 1
+          volumeMounts:
+            - name: polaris-cred
+              mountPath: /polaris-cred
+      {{- end }}
+      containers:
+        - name: trino-worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.polaris.enabled }}
+          env:
+            # Polaris OAuth2 credential from a Secret; referenced by the catalog
+            # config via ${ENV:POLARIS_CREDENTIAL}.
+            - name: POLARIS_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.polaris.oauth2.credentialSecret.name }}
+                  key: {{ .Values.polaris.oauth2.credentialSecret.key }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.coordinator.port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          {{- with .Values.worker.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/trino/node.properties
+              subPath: worker-node.properties
+            - name: config
+              mountPath: /etc/trino/config.properties
+              subPath: worker-config.properties
+            - name: config
+              mountPath: /etc/trino/jvm.config
+              subPath: worker-jvm.config
+            - name: config
+              mountPath: /etc/trino/log.properties
+              subPath: log.properties
+            - name: config
+              mountPath: /etc/trino/catalog/tpch.properties
+              subPath: tpch.properties
+            {{- if .Values.polaris.enabled }}
+            - name: config
+              mountPath: /etc/trino/catalog/lakehouse.properties
+              subPath: lakehouse.properties
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "trino.fullname" . }}-config
+        {{- if and .Values.polaris.enabled .Values.polaris.credentialInit.enabled }}
+        - name: polaris-cred
+          secret:
+            secretName: {{ .Values.polaris.oauth2.credentialSecret.name }}
+        {{- end }}

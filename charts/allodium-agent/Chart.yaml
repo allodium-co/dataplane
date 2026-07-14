@@ -1,0 +1,6 @@
+apiVersion: v2
+name: allodium-agent
+description: Allodium Data Plane Agent — customer-cluster gRPC connector for hosted control plane
+type: application
+version: 0.1.0
+appVersion: "latest"

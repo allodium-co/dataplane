@@ -1,0 +1,10 @@
+# Data plane storage baseline — deployed to customer's cluster.
+# All placeholder values must be overridden per customer deployment.
+allodium-dataplane-postgres:
+  persistence:
+    size: 50Gi
+    storageClassName: ""   # use cluster default; override for specific storage classes
+  database:
+    name: lakehouse_db
+    adminUser: pgadmin
+    createSecret: false    # customer must supply 'pgadmin-secret' or configure vault

@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# verify-agent-rbac.sh — static + live RBAC checks for the agent ServiceAccount.
+#
+# Static check: helm template output contains no ClusterRole or ClusterRoleBinding.
+# Live checks:  kubectl auth can-i probes against the deployed agent SA confirm
+#               in-namespace ops are allowed and cluster/cross-namespace ops are denied.
+#
+# Usage: scripts/verify-agent-rbac.sh <tenant-name>
+#        make verify-agent-rbac TENANT=acme
+#
+# Requires: make up-tenant TENANT=<name> already done.
+
+set -euo pipefail
+
+TENANT="${1:-}"
+[ -n "$TENANT" ] || { echo "usage: $0 <tenant-name>" >&2; exit 1; }
+
+NS="tenant-${TENANT}"
+SA="agent"   # fullnameOverride: agent in allodium-dataplane-compute values
+
+pass() { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
+fail() { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1)); }
+section() { echo "" && echo "── $* ──"; }
+
+FAILURES=0
+
+# ── Static: no ClusterRole in the rendered chart ────────────────────────────
+section "Static manifest check (helm template — agent chart only)"
+
+# Render the agent chart directly (not the umbrella) to isolate agent RBAC.
+AGENT_CHART="$(dirname "$0")/../charts/allodium-agent"
+RENDERED=$(helm template agent-check "$AGENT_CHART" \
+  --namespace "$NS" \
+  --set controlPlaneUrl=x --set agentId=x --set tenantId=x 2>/dev/null)
+
+if echo "$RENDERED" | grep -q "kind: ClusterRole"; then
+  fail "ClusterRole found in agent chart — must be namespace Role only"
+else
+  pass "No ClusterRole in agent chart"
+fi
+
+if echo "$RENDERED" | grep -q "kind: ClusterRoleBinding"; then
+  fail "ClusterRoleBinding found in agent chart — must be namespace RoleBinding only"
+else
+  pass "No ClusterRoleBinding in agent chart"
+fi
+
+if echo "$RENDERED" | grep -q "kind: Role$"; then
+  pass "Namespace-scoped Role present"
+else
+  fail "No Role found in agent chart"
+fi
+
+# ── Live: ops that SHOULD be allowed (in own namespace) ─────────────────────
+section "Live: allowed in-namespace ops (expect: yes)"
+
+check_allowed() {
+  local verb="$1" resource="$2" ns="${3:-$NS}"
+  if kubectl auth can-i "$verb" "$resource" \
+       --as="system:serviceaccount:${NS}:${SA}" -n "$ns" >/dev/null 2>&1; then
+    pass "can-i $verb $resource -n $ns"
+  else
+    fail "can-i $verb $resource -n $ns  (expected: yes)"
+  fi
+}
+
+check_allowed get    deployments
+check_allowed create deployments
+check_allowed delete deployments
+check_allowed get    services
+check_allowed create services
+check_allowed get    configmaps
+check_allowed create configmaps
+check_allowed get    pods
+check_allowed list   pods
+check_allowed create pods/exec
+check_allowed get    "clusterspecs.lakehouse.allodium.dev"
+check_allowed patch  "clusterspecs/status.lakehouse.allodium.dev"
+
+# ── Live: ops that MUST be denied ────────────────────────────────────────────
+section "Live: denied out-of-scope ops (expect: no)"
+
+check_denied() {
+  local verb="$1" resource="$2" ns="${3:-}"
+  local args=("$verb" "$resource")
+  [ -n "$ns" ] && args+=(-n "$ns") || args+=(--all-namespaces)
+  if kubectl auth can-i "${args[@]}" \
+       --as="system:serviceaccount:${NS}:${SA}" >/dev/null 2>&1; then
+    fail "can-i $verb $resource ${ns:+(ns=$ns)}  (expected: no)"
+  else
+    pass "can-i $verb $resource ${ns:+(ns=$ns)} → denied"
+  fi
+}
+
+# Cluster-scoped operations
+check_denied get  nodes
+check_denied list namespaces
+check_denied get  "clusterroles.rbac.authorization.k8s.io"
+
+# Other-namespace access (allodium-controlplane, allodium-dataplane-storage)
+check_denied get deployments allodium-controlplane
+check_denied get secrets     allodium-controlplane
+check_denied get pods        allodium-controlplane
+
+# Cross-tenant: if a second tenant exists, check isolation
+OTHER_NS=$(kubectl get ns -o name 2>/dev/null | grep "^namespace/tenant-" | grep -v "$NS" | head -1 | cut -d/ -f2 || true)
+if [ -n "$OTHER_NS" ]; then
+  check_denied get deployments "$OTHER_NS"
+  check_denied get pods        "$OTHER_NS"
+else
+  echo "  (skip cross-tenant check — no other tenant-* namespace found)"
+fi
+
+# TenantSpec is cluster-scoped; agent must NOT be able to read it
+check_denied get "tenantspecs.lakehouse.allodium.dev"
+
+# ── Summary ──────────────────────────────────────────────────────────────────
+echo ""
+if [ "$FAILURES" -eq 0 ]; then
+  echo "==> Agent RBAC verification PASSED  (0 failures)"
+else
+  echo "==> Agent RBAC verification FAILED  ($FAILURES failure(s))" >&2
+  exit 1
+fi

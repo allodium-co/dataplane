@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "spark.fullname" . }}-connect
+  labels:
+    {{- include "spark.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-connect
+spec:
+  replicas: {{ .Values.sparkConnect.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "spark.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: spark-connect
+  template:
+    metadata:
+      labels:
+        {{- include "spark.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: spark-connect
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/spark-connect-configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "spark.serviceAccountName" . }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and .Values.polaris.enabled .Values.polaris.credentialInit.enabled }}
+      initContainers:
+        - name: wait-for-catalog-credential
+          image: {{ .Values.polaris.credentialInit.image | quote }}
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Waiting for a valid Polaris catalog credential..."
+              i=0
+              while [ "$i" -lt {{ .Values.polaris.credentialInit.retries }} ]; do
+                CRED=$(cat /polaris-cred/{{ .Values.polaris.oauth2.credentialSecret.key }} 2>/dev/null || true)
+                if [ -n "$CRED" ]; then
+                  CID="${CRED%%:*}"; CSEC="${CRED#*:}"
+                  CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                    -X POST "http://{{ .Values.polaris.serverHost }}:{{ .Values.polaris.serverPort }}/api/catalog/v1/oauth/tokens" \
+                    --data-urlencode "grant_type=client_credentials" \
+                    --data-urlencode "client_id=$CID" \
+                    --data-urlencode "client_secret=$CSEC" \
+                    --data-urlencode "scope={{ .Values.polaris.oauth2.scope }}")
+                  if [ "$CODE" = "200" ]; then echo "Catalog credential valid."; exit 0; fi
+                fi
+                i=$((i+1)); sleep {{ .Values.polaris.credentialInit.intervalSeconds }}
+              done
+              echo "Timed out waiting for a valid Polaris catalog credential" >&2
+              exit 1
+          volumeMounts:
+            - name: polaris-cred
+              mountPath: /polaris-cred
+      {{- end }}
+      containers:
+        - name: spark-connect
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Start the Spark Connect server using the pre-staged spark-defaults.conf
+          # mounted from the ConfigMap.  The Connect gRPC server listens on 15002.
+          command:
+            - /bin/bash
+            - -c
+            - |
+              # Copy read-only ConfigMap mount so Spark can write ivy/temp files
+              cp -r /etc/spark/conf /tmp/spark-conf
+              # Inject pod IP as spark.driver.host so executor pods can dial back
+              echo "spark.driver.host=$(hostname -i | awk '{print $1}')" >> /tmp/spark-conf/spark-defaults.conf
+              echo "spark.driver.bindAddress=0.0.0.0" >> /tmp/spark-conf/spark-defaults.conf
+              {{- if .Values.polaris.enabled }}
+              # Inject the Polaris catalog credential from the Secret-backed env
+              # (kept out of the ConfigMap so no credential is baked into config).
+              echo "spark.sql.catalog.{{ .Values.polaris.catalogName }}.credential=${POLARIS_CREDENTIAL}" >> /tmp/spark-conf/spark-defaults.conf
+              {{- end }}
+              export SPARK_CONF_DIR=/tmp/spark-conf
+              exec /opt/spark/sbin/start-connect-server.sh --wait
+          env:
+            - name: SPARK_HOME
+              value: /opt/spark
+            - name: PYSPARK_PYTHON
+              value: /usr/bin/python3
+            {{- if .Values.polaris.enabled }}
+            - name: POLARIS_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.polaris.oauth2.credentialSecret.name }}
+                  key: {{ .Values.polaris.oauth2.credentialSecret.key }}
+            {{- end }}
+            - name: AWS_REGION
+              value: {{ .Values.s3.region }}
+            - name: AWS_ACCESS_KEY_ID
+              value: {{ .Values.s3.accessKey }}
+            - name: AWS_SECRET_ACCESS_KEY
+              value: {{ .Values.s3.secretKey }}
+          ports:
+            - name: grpc
+              containerPort: 15002
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - name: spark-conf
+              mountPath: /etc/spark/conf
+          {{- with .Values.sparkConnect.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: spark-conf
+          configMap:
+            name: {{ include "spark.fullname" . }}-connect-conf
+        {{- if and .Values.polaris.enabled .Values.polaris.credentialInit.enabled }}
+        - name: polaris-cred
+          secret:
+            secretName: {{ .Values.polaris.oauth2.credentialSecret.name }}
+        {{- end }}

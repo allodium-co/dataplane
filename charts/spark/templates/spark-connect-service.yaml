@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "spark.fullname" . }}-connect
+  labels:
+    {{- include "spark.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-connect
+spec:
+  type: {{ .Values.sparkConnect.service.type }}
+  ports:
+    - name: grpc
+      port: {{ .Values.sparkConnect.service.port }}
+      targetPort: grpc
+      protocol: TCP
+    - name: ui
+      port: 4040
+      targetPort: 4040
+      protocol: TCP
+  selector:
+    {{- include "spark.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-connect

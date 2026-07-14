@@ -1,0 +1,189 @@
+# -----------------------------------------------------------------------
+# Apache Polaris — Iceberg REST catalog.
+#
+# Polaris is a catalog SERVER, not a query engine. Spark / Flink / Trino are
+# clients that talk to it over the Iceberg REST API at /api/catalog. The only
+# always-on piece is this service plus a metastore backend; engines run on
+# demand.
+#
+# Local-dev default uses Polaris's in-memory metastore (ephemeral, realm is
+# auto-bootstrapped from POLARIS_BOOTSTRAP_CREDENTIALS at startup). Production
+# profiles should switch to a JDBC/Postgres backend via extraEnv.
+# -----------------------------------------------------------------------
+image:
+  repository: apache/polaris
+  tag: ""                 # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  apiPort: 8181           # Iceberg REST + management API
+  mgmtPort: 8182          # Quarkus management (health/metrics)
+
+# -----------------------------------------------------------------------
+# Realm + root principal. Auto-bootstrapped on startup with the in-memory
+# metastore. Format vended to Polaris: "<realm>,<clientId>,<clientSecret>".
+# The clientId is a principal NAME (not a secret); the clientSecret is delivered
+# via a Kubernetes Secret — see catalogCredentials below.
+# -----------------------------------------------------------------------
+realm: POLARIS
+bootstrap:
+  clientId: root
+
+# -----------------------------------------------------------------------
+# Catalog OAuth2 credentials (root principal + Trino service principal),
+# delivered via a Kubernetes Secret instead of a plaintext literal in this
+# chart. The Secret is the single source of truth: this chart's deployment and
+# bootstrap jobs, plus the spark and trino charts, all read from it by name.
+#
+#   create=true  → this chart owns the Secret (default). Leave rootSecret /
+#                  trinoSecret empty to auto-generate a random secret on first
+#                  install (preserved across upgrades); pin them only where an
+#                  out-of-band consumer needs a KNOWN value (e.g. a dev overlay
+#                  whose control-plane UI authenticates to Polaris).
+#   create=false → reference an existing (vault/operator-managed) Secret via
+#                  secretName; required for a relational-jdbc deploy whose
+#                  pre-install schema-bootstrap job must read it. The Secret must
+#                  provide keys: root-secret, trino-secret, root-credential,
+#                  trino-credential, bootstrap-credentials.
+# -----------------------------------------------------------------------
+catalogCredentials:
+  create: true
+  secretName: polaris-catalog-credentials
+  rootSecret: ""     # root principal clientSecret; "" = auto-generate
+  # NOTE: the Trino principal's secret is NOT set here — Polaris generates it
+  # server-side. The bootstrap-catalog job captures the generated credential and
+  # writes it into this Secret's trino-credential key for Trino to consume.
+
+# -----------------------------------------------------------------------
+# Object store. Polaris uses these credentials to vend scoped, short-lived
+# access to clients (credential vending). `endpoint` is what Polaris itself
+# uses to reach storage; `endpointExternal` is the endpoint vended to clients
+# that live outside the cluster (e.g. a laptop pyiceberg via port-forward).
+# In-cluster engines (Trino, Spark Connect) use the internal endpoint.
+# -----------------------------------------------------------------------
+# Object store credentials
+# If deploying in local development, override these with MinIO credentials.
+# In production, these values should be injected via secrets or environment variables.
+s3:
+  endpoint: ""            # Endpoint for the Object Store
+  endpointExternal: ""    # Endpoint for external clients
+  region: us-east-1
+  # Credentials should NOT be hardcoded. Use Kubernetes Secrets or vault injection.
+  # For local testing:
+  accessKey: minioadmin
+  secretKey: minioadmin
+  pathStyleAccess: true   # required for MinIO
+
+
+# -----------------------------------------------------------------------
+# Persistence backend.
+# type: "in-memory"      — ephemeral, wiped on pod restart (default, dev only)
+# type: "relational-jdbc" — durable JPA/Postgres backend for production
+# -----------------------------------------------------------------------
+persistence:
+  type: in-memory
+  postgres:
+    host: ""
+    port: 5432
+    database: polaris_db
+    username: pgadmin
+    # passwordSecret: name of a k8s Secret (key: "password") in the Polaris pod's
+    # namespace. Takes precedence over password. Use this in production.
+    passwordSecret: ""
+    # password: plain-text fallback for local dev only. Never commit real passwords.
+    password: ""
+
+# -----------------------------------------------------------------------
+# OIDC — configure Polaris to validate Keycloak-issued JWTs data-plane-local.
+# When enabled, Polaris (Quarkus) fetches JWKS from Keycloak and caches them;
+# user JWTs can then be presented directly to the Iceberg REST API without a
+# live Keycloak call on the query path (TARGET-ARCHITECTURE "Identity & tokens").
+#
+# T8 note: to enforce the full trust chain (tokens chained to the CUSTOMER's
+# corporate IdP, not just Keycloak), also set tokenIssuerClaim to the claim
+# name carrying the upstream IdP identifier and expectedIssuerPrefix to the
+# customer IdP base URL. Leave both empty to accept any Keycloak-issued token.
+# -----------------------------------------------------------------------
+oidc:
+  enabled: false
+  # authServerUrl: internal Keycloak realm URL, e.g.
+  #   http://keycloak.allodium-controlplane.svc.cluster.local:8080/realms/lakehouse
+  authServerUrl: ""
+  # clientId: Keycloak client registered for Polaris (audience claim must match).
+  clientId: "polaris"
+  # jwksCacheMaxSize: maximum number of JWKS keys kept in memory.
+  jwksCacheMaxSize: 500
+
+# -----------------------------------------------------------------------
+# Trino service principal — a dedicated, non-root Polaris principal for
+# Trino's catalog access. Created by the bootstrap job when enabled.
+# Separating this from the root bootstrap credential narrows the blast
+# radius: Trino can only read catalog metadata, not manage principals.
+# -----------------------------------------------------------------------
+trino:
+  principal:
+    enabled: true
+    clientId: trino
+    # The Trino principal's secret is Polaris-generated; the bootstrap job
+    # captures it into the catalogCredentials Secret (trino-credential key).
+
+# -----------------------------------------------------------------------
+# Spark service principal — a dedicated, non-root Polaris principal for Spark's
+# catalog WRITES. Created by the bootstrap job when enabled and scoped to
+# catalog CONTENT management (CATALOG_MANAGE_CONTENT) — create/write/drop tables
+# and namespaces, but NOT principal/role/grant administration (which the root
+# principal retains). Narrows the blast radius: a compromised Spark credential
+# cannot manage identities. The secret is Polaris-generated; the bootstrap job
+# captures it into the catalogCredentials Secret (spark-credential key).
+# -----------------------------------------------------------------------
+spark:
+  principal:
+    enabled: true
+    clientId: spark
+
+# Extra env vars (Quarkus/Polaris config). Use the SCREAMING_SNAKE form, e.g.
+#   QUARKUS_LOG_LEVEL: DEBUG
+extraEnv: {}
+
+# waitForPostgres: if set, an initContainer blocks Polaris startup until the
+# given Postgres host:port accepts TCP connections. Use when POLARIS_PERSISTENCE_TYPE
+# is relational-jdbc to prevent Polaris from crashing before the DB is ready.
+waitForPostgres:
+  enabled: false
+  host: ""
+  port: 5432
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# -----------------------------------------------------------------------
+# Ingress — routes the Iceberg REST / management API via ingress-nginx.
+# -----------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  host: polaris.local
+  tls: []
+
+# -----------------------------------------------------------------------
+# Bootstrap Job — creates the default catalog and grants the catalog_admin
+# role manage rights, via the management API. Idempotent (skips if present).
+# Helm post-install/upgrade hook that bootstraps the Polaris catalog.
+# -----------------------------------------------------------------------
+catalog:
+  enabled: true
+  name: lakehouse
+  warehouse: "s3://lakehouse"     # default-base-location for the catalog
+  image:
+    repository: alpine/curl
+    tag: "8.20.0"
+    pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""

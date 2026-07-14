@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# verify-catalog-credentials.sh — dev/prod-parity guard for the Polaris catalog
+# credential mechanism (af9z.22 + af9z.24).
+#
+# Deploys the data-plane compute umbrella into a throwaway namespace with
+# RANDOM, auto-generated catalog credentials — i.e. the PRODUCTION path, NOT the
+# pinned dev value — and asserts the whole credential + authorization chain works
+# end to end. This catches two classes of regression that a pinned-credential dev
+# deploy would hide:
+#   1. a consumer silently binding to the well-known dev literal (parity),
+#   2. the Trino service principal failing to authenticate/authorize (af9z.24).
+#
+# Usage: scripts/verify-catalog-credentials.sh
+#        make verify-catalog-credentials
+#
+# Requires: a running cluster (make cluster) with a CNI + StorageClass. Uses
+# in-memory Polaris so no Postgres is needed. Cleans up on exit.
+
+set -euo pipefail
+
+NS="catalog-cred-verify"
+REL="ccv"
+CHART="$(dirname "$0")/../deployments/common/allodium-dataplane-compute"
+LOCAL_VALUES="$(dirname "$0")/../deployments/data-plane/local/allodium-dataplane-compute-values.yaml"
+SECRET="polaris-catalog-credentials"
+
+# Lockdown mode (af9z.30). Off by default: NetworkPolicy is disabled and the
+# check only proves the credential + authorization chain (fast, CNI-agnostic).
+# With LOCKDOWN=1 the umbrella is deployed with networkPolicy.enabled=true — the
+# real tenant-deploy egress path — so the bootstrap Job's apiserver PATCH (which
+# writes the Trino/Spark credentials) must traverse the default-deny + scoped
+# apiserver-egress NetworkPolicies. That turns a regression in the bootstrap/agent
+# egress policies (af9z.26/af9z.28) into a hard failure here instead of only
+# surfacing on a real tenant deploy. Requires a policy-enforcing CNI (Calico,
+# installed by 'make cluster') for the egress to actually be enforced; the
+# apiserver CIDR comes from LOCAL_VALUES (networkPolicy.apiServer.cidrs).
+LOCKDOWN="${LOCKDOWN:-0}"
+if [ "$LOCKDOWN" = "1" ]; then
+  NP_ENABLED=true
+  MODE="NetworkPolicy ENFORCED (lockdown)"
+else
+  NP_ENABLED=false
+  MODE="NetworkPolicy disabled (parity/auth only)"
+fi
+
+pass() { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
+fail() { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1)); }
+section() { echo "" && echo "── $* ──"; }
+FAILURES=0
+
+cleanup() {
+  helm uninstall "$REL" -n "$NS" >/dev/null 2>&1 || true
+  kubectl delete ns "$NS" --wait=false >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+section "Deploy compute umbrella with RANDOM catalog credentials (no dev pin) — $MODE"
+kubectl create ns "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+helm dependency build "$CHART" >/dev/null 2>&1 || true
+# NOTE: local values are loaded for images/endpoints, then catalogCredentials are
+# forced back to empty (random) with --set so we exercise the production path.
+helm upgrade --install "$REL" "$CHART" -n "$NS" \
+  -f "$LOCAL_VALUES" \
+  --set allodium-agent.enabled=false \
+  --set polaris.persistence.type=in-memory \
+  --set polaris.waitForPostgres.enabled=false \
+  --set polaris.catalogCredentials.rootSecret= \
+  --set networkPolicy.enabled=$NP_ENABLED \
+  --set polaris.ingress.enabled=false \
+  --set trino.ingress.enabled=false \
+  --timeout 5m --wait=false >/dev/null
+kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=polaris -n "$NS" --timeout=180s >/dev/null 2>&1 || true
+
+if [ "$LOCKDOWN" = "1" ]; then
+  section "Lockdown: egress NetworkPolicies enforce the tenant-deploy path"
+  if kubectl get networkpolicy default-deny-egress -n "$NS" >/dev/null 2>&1; then
+    pass "default-deny-egress NetworkPolicy active (egress is actually locked down)"
+  else
+    fail "default-deny-egress NetworkPolicy MISSING — egress not locked down, this run proves nothing"
+  fi
+  # This is the policy whose absence caused the silent bootstrap hang (af9z.28).
+  # If it is gone, the bootstrap credential PATCH below is blocked and the
+  # Trino/Spark credential checks fail — this assertion names the root cause.
+  if kubectl get networkpolicy allow-polaris-bootstrap-apiserver-egress -n "$NS" >/dev/null 2>&1; then
+    pass "allow-polaris-bootstrap-apiserver-egress NetworkPolicy present (af9z.28)"
+  else
+    fail "allow-polaris-bootstrap-apiserver-egress NetworkPolicy MISSING — bootstrap credential write will be blocked (af9z.28)"
+  fi
+fi
+
+section "Parity: the generated credentials are NOT the dev literal"
+ROOT=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.root-credential}' | base64 -d)
+if echo "$ROOT" | grep -q "s3cr3t"; then
+  fail "root-credential contains the dev literal 's3cr3t' — random path not exercised"
+else
+  pass "root-credential is randomly generated (not the dev literal)"
+fi
+
+# Wait for the bootstrap job to write the Trino credential (Polaris-generated).
+TRINO=""
+for _ in $(seq 1 60); do
+  TRINO=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.trino-credential}' 2>/dev/null | base64 -d 2>/dev/null || true)
+  [ -n "$TRINO" ] && break
+  sleep 3
+done
+[ -n "$TRINO" ] && pass "bootstrap job wrote the Trino credential to the Secret" \
+              || fail "Trino credential never appeared in the Secret"
+
+SPARK=""
+for _ in $(seq 1 60); do
+  SPARK=$(kubectl get secret "$SECRET" -n "$NS" -o jsonpath='{.data.spark-credential}' 2>/dev/null | base64 -d 2>/dev/null || true)
+  [ -n "$SPARK" ] && break
+  sleep 3
+done
+[ -n "$SPARK" ] && pass "bootstrap job wrote the Spark credential to the Secret" \
+              || fail "Spark credential never appeared in the Secret"
+if [ -n "$SPARK" ] && [ "${SPARK%%:*}" = "${ROOT%%:*}" ]; then
+  fail "Spark authenticates as the ROOT principal — af9z.23 regression"
+else
+  pass "Spark uses a dedicated principal, not root (af9z.23)"
+fi
+
+section "Auth + authorization chain (from inside the cluster)"
+RID="${ROOT%%:*}"; RS="${ROOT#*:}"
+TID="${TRINO%%:*}"; TS="${TRINO#*:}"
+SID="${SPARK%%:*}"; SS="${SPARK#*:}"
+RESULT=$(kubectl run ccv-probe -n "$NS" --rm -i --restart=Never --image=alpine/curl:8.20.0 --command -- sh -c "
+  A=http://polaris:8181; M=\$A/api/management/v1
+  RC=\$(curl -s -o /dev/null -w '%{http_code}' -X POST \$A/api/catalog/v1/oauth/tokens --data-urlencode grant_type=client_credentials --data-urlencode client_id=$RID --data-urlencode client_secret=$RS --data-urlencode scope=PRINCIPAL_ROLE:ALL)
+  echo \"root_auth=\$RC\"
+  TT=\$(curl -s -X POST \$A/api/catalog/v1/oauth/tokens --data-urlencode grant_type=client_credentials --data-urlencode client_id=$TID --data-urlencode client_secret=$TS --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '\"access_token\":\"[^\"]*\"' | cut -d'\"' -f4)
+  [ -n \"\$TT\" ] && echo 'trino_auth=200' || echo 'trino_auth=fail'
+  LC=\$(curl -s -o /dev/null -w '%{http_code}' -m 10 -H \"Authorization: Bearer \$TT\" \$A/api/catalog/v1/lakehouse/namespaces)
+  echo \"trino_list_namespaces=\$LC\"
+  ST=\$(curl -s -X POST \$A/api/catalog/v1/oauth/tokens --data-urlencode grant_type=client_credentials --data-urlencode client_id=$SID --data-urlencode client_secret=$SS --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '\"access_token\":\"[^\"]*\"' | cut -d'\"' -f4)
+  [ -n \"\$ST\" ] && echo 'spark_auth=200' || echo 'spark_auth=fail'
+  echo \"spark_write=\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer \$ST\" -H 'Content-Type: application/json' -X POST \$A/api/catalog/v1/lakehouse/namespaces -d '{\"namespace\":[\"ccv_write_probe\"]}')\"
+  echo \"spark_admin_denied=\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer \$ST\" -H 'Content-Type: application/json' -X POST \$M/principals -d '{\"principal\":{\"name\":\"ccv-evil\"}}')\"
+" 2>/dev/null | grep -E '^(root_auth|trino_auth|trino_list_namespaces|spark_auth|spark_write|spark_admin_denied)=')
+
+echo "$RESULT" | grep -q '^root_auth=200$'            && pass "root principal authenticates (200)"            || fail "root principal auth failed ($(echo "$RESULT" | grep root_auth))"
+echo "$RESULT" | grep -q '^trino_auth=200$'           && pass "Trino principal authenticates (200)"           || fail "Trino principal auth failed — af9z.24 regression"
+echo "$RESULT" | grep -q '^trino_list_namespaces=200$' && pass "Trino principal authorized for LIST_NAMESPACES (200)" || fail "Trino LIST_NAMESPACES not authorized ($(echo "$RESULT" | grep trino_list_namespaces)) — grant chain regression"
+echo "$RESULT" | grep -q '^spark_auth=200$'           && pass "Spark principal authenticates (200)"           || fail "Spark principal auth failed — af9z.23 regression"
+echo "$RESULT" | grep -qE '^spark_write=(200|409)$'   && pass "Spark authorized to write (create namespace)"  || fail "Spark write not authorized ($(echo "$RESULT" | grep spark_write)) — af9z.23 grant regression"
+echo "$RESULT" | grep -q '^spark_admin_denied=403$'   && pass "Spark denied principal admin (403 — least privilege)" || fail "Spark NOT denied admin ($(echo "$RESULT" | grep spark_admin_denied)) — least-privilege regression"
+
+section "Result"
+if [ "$FAILURES" -eq 0 ]; then
+  echo "  All catalog-credential parity checks passed."
+else
+  echo "  $FAILURES check(s) failed." >&2
+  exit 1
+fi

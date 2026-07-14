@@ -1,0 +1,20 @@
+{{- if .Values.usage.persistence.enabled }}
+# Durable buffer for billing usage samples (epic cff.1.2). Survives agent pod
+# restarts so no sample is lost across a restart or a control-plane disconnect;
+# the agent replays buffered samples on reconnect. Private to the agent SA.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "agent.fullname" . }}-usage
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with .Values.usage.persistence.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.usage.persistence.size | quote }}
+{{- end }}

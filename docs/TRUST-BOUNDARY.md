@@ -1,0 +1,94 @@
+# The trust boundary — what Allodium can and cannot see
+
+This is the central promise of the product, stated plainly and backed by code
+you can read in this repository. It is an **explicit, testable invariant**, not
+a marketing slogan. If any statement here is not true of the code, that is a
+**security bug** — please report it (see [SECURITY.md](../SECURITY.md)).
+
+Allodium is a managed, Databricks-style lakehouse: the **vendor hosts the
+control plane** (UI, identity, orchestration), and **you run the data plane** in
+your own environment via `terraform apply`. The trust boundary is defined by
+**what data is allowed to cross into the vendor control plane
+(`allodium-controlplane`)** — not by who operates what, and not by availability.
+
+## What MAY cross into the vendor control plane
+
+Because identity and management are vendor-hosted, the control plane necessarily
+holds:
+
+- Tenant/workspace config, the per-tenant URL, and customer-chosen
+  workspace/warehouse **names**.
+- Warehouse desired state — **compute shape only** (size, KEDA autoscaling
+  bounds, replica counts). **No table references.**
+- Compute usage telemetry, for metering and billing.
+- **Customer user identities** (usernames / emails, via the broker login flow)
+  and **management actions** (who started / stopped / scaled what — the audit
+  log).
+
+## What MUST NEVER cross into the vendor control plane
+
+- **Query text, query data, or query results.**
+- **Table / schema / column metadata** — the Polaris catalog stays wholly in the
+  data plane. (This is stricter than Databricks Unity Catalog, where catalog
+  metadata is vendor-hosted.)
+- **Catalog grants.**
+- **Credentials to customer storage or data.**
+
+## Why the data boundary is *hard*, not merely policy
+
+The data/table boundary is enforced **structurally**, by where the wires go —
+not by a promise to behave:
+
+- The **query data path is browser/BI → data plane, direct.** Query traffic and
+  results never transit the control plane.
+- The **catalog never leaves the data plane.** Polaris and its metadata live
+  entirely in your environment.
+- The **agent streams upward only compute usage + observed state.** It reconciles
+  a compute-shape desired state; it has no channel and no code path to read or
+  forward query data, catalog metadata, grants, or storage credentials.
+- The **data-path trust root is your own IdP.** Data access is authorized by
+  tokens from your identity provider, verified in the data plane.
+
+## Honest framing (we will not overstate this)
+
+"The vendor sees only compute usage" would be **too strong**, and we won't say
+it. Because identity and management are vendor-hosted, the control plane *does*
+hold **user identities and management actions** — that is **PII**, which makes
+the vendor a data **processor** (a DPA, subprocessor list, retention/deletion,
+and data residency all apply).
+
+The correct, complete statement is:
+
+> **No query data, no query results, no table/catalog metadata, no catalog
+> grants, no storage credentials — but yes, user identities and management
+> actions, as any managed control plane must.**
+
+## Why you can believe it: it is source-available and testable
+
+- **This data plane is the code you run.** The agent, the charts, and the
+  Terraform module are in this repository for you to audit and to fork.
+- **The invariant is expressed as tests.** The security-critical properties —
+  the agent input constraint, the boundary invariant, and tenant isolation — are
+  **pure domain unit tests** that run without Kubernetes, Postgres, or a network,
+  because the agent's domain has no IO. See the agent's `internal/` tests
+  (e.g. the "no k8s call in domain" and tenant-isolation tests). The properties
+  the product's trust depends on are cheap to test exhaustively.
+- **The wire contract is public and additive-only.** Everything the agent may
+  send or receive is defined in the public `allodium-co/contract` repo. A field
+  cannot secretly widen the boundary — new fields are reviewed against exactly
+  this document.
+
+## Deployment topology does not change the boundary
+
+The control plane deploys per **region** (metadata/PII residency follows the
+region) and in either a **shared multi-tenant** or a **dedicated single-tenant**
+(sovereignty) shape. **The data plane is identical and this boundary invariant
+is identical across all of them** — only the control plane's region and tenancy
+change.
+
+---
+
+*For the full system architecture and the reasoning behind these decisions, see
+the architecture documentation shipped with this repository. This document is
+the load-bearing summary; where it and the code disagree, the code — and a bug
+report — win.*

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: polaris
+description: Apache Polaris — Iceberg REST catalog (governance + credential vending)
+type: application
+version: 0.1.0
+appVersion: "1.5.0"

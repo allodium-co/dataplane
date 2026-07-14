@@ -1,0 +1,7 @@
+## PostgreSQL Chart (data-plane copy — see charts/allodium-controlplane-postgres for the control-plane copy)
+apiVersion: v2
+name: allodium-dataplane-postgres
+description: PostgreSQL database service for the data plane (allodium-dataplane-storage)
+type: application
+version: 0.1.0
+appVersion: "latest"

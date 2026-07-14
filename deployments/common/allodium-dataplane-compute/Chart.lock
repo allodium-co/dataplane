@@ -1,0 +1,15 @@
+dependencies:
+- name: polaris
+  repository: file://../../../charts/polaris
+  version: 0.1.0
+- name: trino
+  repository: file://../../../charts/trino
+  version: 0.1.0
+- name: spark
+  repository: file://../../../charts/spark
+  version: 0.2.0
+- name: allodium-agent
+  repository: file://../../../charts/allodium-agent
+  version: 0.1.0
+digest: sha256:0f5faa9a69434019abd3f4da9d3bba68dfc329513089752338b4118697a5ee29
+generated: "2026-07-13T11:59:15.534428+02:00"

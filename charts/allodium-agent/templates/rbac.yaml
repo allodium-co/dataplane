@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+{{- if .Values.rbac.create }}
+---
+# Namespace-scoped Role — the agent may only manage resources within its own
+# tenant namespace. No ClusterRole, no cross-namespace access, no node access.
+# tenantspecs (cluster-scoped CRD) is intentionally excluded: the agent does
+# not read it yet, and granting cluster-scoped reads would require a ClusterRole.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "agent.fullname" . }}-compute-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+  # ClusterSpec CRD is Namespaced-scope — Role access covers only this namespace.
+  # The agent OWNS the ClusterSpec lifecycle: it creates the CR from wire-fed
+  # desired state (control plane no longer writes CRDs directly, per af9z.20) and
+  # reconciles/removes it, so it needs the same verbs as the workloads it manages.
+  - apiGroups: ["lakehouse.allodium.dev"]
+    resources: ["clusterspecs"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  - apiGroups: ["lakehouse.allodium.dev"]
+    resources: ["clusterspecs/status"]
+    verbs: ["patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "agent.fullname" . }}-compute-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "agent.fullname" . }}-compute-manager
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "agent.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

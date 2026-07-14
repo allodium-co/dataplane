@@ -1,0 +1,68 @@
+{{- if eq .Values.persistence.type "relational-jdbc" }}
+# Runs polaris-admin-tool bootstrap on first install only (pre-install hook).
+# Creates the polaris_schema tables and registers the initial realm + root principal.
+# Not run on upgrades — Polaris bootstrap fails if the realm already exists.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "polaris.fullname" . }}-schema-bootstrap
+  labels:
+    {{- include "polaris.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": pre-install
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        {{- include "polaris.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: schema-bootstrap
+    spec:
+      restartPolicy: OnFailure
+      {{- if .Values.waitForPostgres.enabled }}
+      initContainers:
+        - name: wait-for-postgres
+          image: busybox:1.36
+          command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
+      {{- end }}
+      containers:
+        - name: polaris-admin-tool
+          image: "apache/polaris-admin-tool:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # The admin-tool bootstrap reads --credential/-c (a "realm,clientId,
+          # clientSecret" string), not an env var. We source that string from the
+          # bootstrap-credentials Secret key at runtime and pass it on argv via a
+          # shell wrapper, so no plaintext credential is baked into the manifest.
+          command:
+            - sh
+            - -c
+            - exec java -jar /deployments/polaris-admin-tool.jar bootstrap -r "$BOOTSTRAP_REALM" -c "$BOOTSTRAP_CREDENTIALS"
+          env:
+            - name: BOOTSTRAP_REALM
+              value: {{ .Values.realm | quote }}
+            - name: BOOTSTRAP_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.catalogCredentials.secretName }}
+                  key: bootstrap-credentials
+            - name: POLARIS_PERSISTENCE_TYPE
+              value: "relational-jdbc"
+            - name: QUARKUS_DATASOURCE_DB_KIND
+              value: "postgresql"
+            - name: QUARKUS_DATASOURCE_JDBC_URL
+              value: {{ printf "jdbc:postgresql://%s:%v/%s" .Values.persistence.postgres.host .Values.persistence.postgres.port .Values.persistence.postgres.database | quote }}
+            - name: QUARKUS_DATASOURCE_USERNAME
+              value: {{ .Values.persistence.postgres.username | quote }}
+            {{- if .Values.persistence.postgres.passwordSecret }}
+            - name: QUARKUS_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  key: password
+            {{- else }}
+            - name: QUARKUS_DATASOURCE_PASSWORD
+              value: {{ .Values.persistence.postgres.password | quote }}
+            {{- end }}
+{{- end }}

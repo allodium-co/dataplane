@@ -1,0 +1,127 @@
+terraform {
+  required_providers {
+    helm = {
+      source  = "hashicorp/helm"
+      version = "~> 2.12"
+    }
+    kubernetes = {
+      source  = "hashicorp/kubernetes"
+      version = "~> 2.27"
+    }
+  }
+}
+
+locals {
+  # Single-agent-per-workspace is the common case; agent_id only needs to
+  # diverge from workspace_id when running multiple agent instances against
+  # one workspace.
+  agent_id = var.agent_id != "" ? var.agent_id : var.workspace_id
+}
+
+resource "kubernetes_namespace" "pl_storage" {
+  metadata { name = "allodium-dataplane-storage" }
+}
+
+resource "kubernetes_namespace" "pl_compute" {
+  metadata { name = "allodium-dataplane-compute" }
+}
+
+# Matches charts/allodium-agent's default controlPlaneTokenSecret (name:
+# agent-token, key: token) so no chart value override is needed.
+resource "kubernetes_secret" "agent_token" {
+  metadata {
+    name      = "agent-token"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    token = var.enrollment_token
+  }
+}
+
+resource "helm_release" "pl_storage" {
+  name       = "allodium-dataplane-storage"
+  repository = "oci://${var.chart_registry}"
+  chart      = "allodium-dataplane-storage"
+  version    = var.chart_version
+  namespace  = kubernetes_namespace.pl_storage.metadata[0].name
+  timeout    = 300
+
+  values = [
+    yamlencode({
+      "allodium-dataplane-postgres" = {
+        persistence = {
+          storageClassName = var.storage_class
+          size             = var.postgres_storage_size
+        }
+        database = {
+          name          = "lakehouse_db"
+          adminUser     = "pgadmin"
+          adminPassword = var.postgres_password
+          createSecret  = true
+        }
+      }
+    })
+  ]
+
+  depends_on = [kubernetes_namespace.pl_storage]
+}
+
+resource "helm_release" "pl_compute" {
+  name       = "allodium-dataplane-compute"
+  repository = "oci://${var.chart_registry}"
+  chart      = "allodium-dataplane-compute"
+  version    = var.chart_version
+  namespace  = kubernetes_namespace.pl_compute.metadata[0].name
+  timeout    = 600
+
+  values = [
+    yamlencode({
+      polaris = {
+        s3 = {
+          endpoint  = var.s3_endpoint
+          accessKey = var.s3_access_key
+          secretKey = var.s3_secret_key
+          region    = var.s3_region
+        }
+        persistence = {
+          type = "relational-jdbc"
+          postgres = {
+            host           = "postgres.allodium-dataplane-storage.svc.cluster.local"
+            port           = 5432
+            database       = "polaris_db"
+            username       = "pgadmin"
+            passwordSecret = "polaris-db-secret"
+          }
+        }
+        waitForPostgres = {
+          enabled = true
+          host    = "postgres.allodium-dataplane-storage.svc.cluster.local"
+          port    = 5432
+        }
+      }
+      trino = { s3 = { endpoint = var.s3_endpoint } }
+      spark = { s3 = { endpoint = var.s3_endpoint } }
+      "allodium-agent" = {
+        enabled         = true
+        controlPlaneUrl = var.control_plane_endpoint
+        agentId         = local.agent_id
+        workspaceId     = var.workspace_id
+      }
+      # The data plane runs default-deny egress. The agent may dial the control
+      # plane ONLY at these CIDR(s) — the IP block that control_plane_endpoint
+      # resolves to (its ingress / load-balancer). Since NetworkPolicy is CIDR-only
+      # (no FQDN), supply the CIDR your gRPC endpoint's DNS name resolves to. Empty
+      # falls back to an in-cluster namespace selector, valid ONLY for a co-located
+      # same-cluster harness; off-cluster an empty list silently blocks the agent
+      # from ever registering (af9z.33).
+      networkPolicy = {
+        controlPlane = {
+          cidrs = var.control_plane_cidrs
+        }
+      }
+    })
+  ]
+
+  depends_on = [helm_release.pl_storage, kubernetes_secret.agent_token]
+}

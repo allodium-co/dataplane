@@ -1,0 +1,35 @@
+{{- /*
+  Spark Connect uses gRPC (HTTP/2) on port 15002.
+  A standard nginx Ingress does not proxy raw TCP; for in-cluster access
+  (the platform-ui pod calling sc://spark-connect:15002) no ingress is needed.
+  Enable this only if you need external gRPC access and have configured the
+  nginx TCP ConfigMap passthrough.
+*/}}
+{{- if .Values.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "spark.fullname" . }}
+  labels:
+    {{- include "spark.labels" . | nindent 4 }}
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ .Values.ingress.connectHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "spark.fullname" . }}-connect
+                port:
+                  name: grpc
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

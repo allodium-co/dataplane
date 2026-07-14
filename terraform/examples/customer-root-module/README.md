@@ -1,0 +1,33 @@
+# Customer root module example
+
+A standalone `terraform apply` that provisions the data plane against the
+published OCI charts and agent image — no checkout of this repo required
+beyond this directory.
+
+## Use
+
+```bash
+cp terraform.tfvars.example terraform.tfvars
+# fill in terraform.tfvars with your S3/Postgres/chart settings
+# then download allodium-<workspace>.auto.tfvars from the accounts portal and
+# drop it into this directory unchanged
+terraform init
+terraform apply
+```
+
+Two tfvars files are auto-loaded together: `terraform.tfvars` (infra
+settings you supply — S3, Postgres, chart version) and
+`allodium-<workspace>.auto.tfvars` (workspace identity — issued and
+downloaded from the accounts portal, applies unchanged). `chart_version`
+pins both the Helm chart version pulled from the OCI registry and the Git
+ref the `data-plane` module itself is sourced from.
+
+## Images
+
+The agent container image is pinned to the chart you install — the published
+`allodium-agent` chart's `appVersion` matches its `chart_version`, so the agent
+image tag tracks the chart automatically; you never set an image tag by hand.
+The image is published to a public GHCR package, so the pull needs no vendor
+credentials. If you mirror it into a private registry instead, set
+`allodium-agent.imagePullSecrets` on the compute chart and pre-create the
+matching `docker-registry` Secret (see the chart's `values.yaml`).

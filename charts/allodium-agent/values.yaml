@@ -1,0 +1,116 @@
+replicaCount: 1
+
+image:
+  # Published agent image. Set repository to the OCI path this chart's agent
+  # image is published to (e.g. ghcr.io/OWNER/REPO/allodium-agent); the
+  # customer/standalone path pulls this pinned tag from there. The local-kind
+  # dev path overrides repository+tag+pullPolicy:Never in
+  # deployments/data-plane/local to use a build+kind-load'd localhost image.
+  repository: ghcr.io/OWNER/REPO/allodium-agent
+  # Empty tag pins the image to this chart's appVersion — the publish pipeline
+  # (scripts/publish-charts.sh) stamps both to the release semver on tag, so a
+  # published chart always references a matching pinned image. Set explicitly to
+  # override.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# imagePullSecrets: only needed if the agent image is served from a PRIVATE
+# registry/package. GHCR packages published by this pipeline are public, so a
+# customer pull needs no credentials. For a private mirror, create a
+# docker-registry Secret and list its name here:
+#   kubectl create secret docker-registry ghcr-pull \
+#     --docker-server=ghcr.io --docker-username=<user> --docker-password=<token> \
+#     -n allodium-dataplane-compute
+#   imagePullSecrets: [{ name: ghcr-pull }]
+imagePullSecrets: []
+
+# Required: URL of the allodium-workspace gRPC endpoint in allodium-controlplane.
+# Example: allodium-workspace.allodium-controlplane.svc.cluster.local:9090
+controlPlaneUrl: ""
+
+# Required: stable identifier for this agent instance (e.g. customer cluster name).
+agentId: ""
+
+# Required: workspace identifier issued by the control plane (ws-XXXXXXXXXX).
+workspaceId: ""
+
+# Kubernetes namespace the agent manages compute workloads in.
+k8sNamespace: "allodium-dataplane-compute"
+
+# Agent auth token — injected from a Secret so it is never in values plaintext.
+# Create the Secret before deploying:
+#   kubectl create secret generic agent-token --from-literal=token=<token> -n allodium-dataplane-compute
+controlPlaneTokenSecret:
+  name: agent-token
+  key: token
+
+# Optional Spark / Iceberg / S3 config passed to the executor.
+compute:
+  trinoImage: "trinodb/trino:469"
+  sparkImage: ""
+  sparkServiceAccount: "spark"
+  icebergRestUrl: ""
+  icebergScope: ""
+  # Catalog credentials for agent-spawned compute are read from the Polaris
+  # catalog-credentials Secret (least-privilege service principals), never a
+  # plaintext root credential. Trino spawns authenticate with trinoKey, Spark
+  # spawns with sparkKey. The Secret is owned by the polaris chart; both keys
+  # are Polaris-generated and written by its bootstrap job. When set, an
+  # initContainer blocks agent startup until both credentials authenticate, so
+  # the env-injected values are never the empty first-install placeholder.
+  catalogCredentialSecret:
+    name: polaris-catalog-credentials
+    trinoKey: trino-credential
+    sparkKey: spark-credential
+    # image used by the wait-for-credentials initContainer
+    waitImage: "alpine/curl:8.20.0"
+    retries: 60
+    intervalSeconds: 5
+  catalogName: "lakehouse"
+  warehouse: "s3://lakehouse"
+  s3Endpoint: ""
+  s3AccessKey: ""
+  s3SecretKey: ""
+  s3Region: "us-east-1"
+
+# Reconciler: set clusterSpecName to enable the operator-style CRD watch loop.
+# When set, the agent watches the named ClusterSpec CR and converges workloads
+# to match the declared desired state on startup and on every CRD change.
+# Leave empty to run in legacy imperative-command-only mode.
+reconciler:
+  clusterSpecName: "default"
+
+# Port for the /healthz HTTP liveness probe.
+healthPort: "8090"
+
+# Billing & metering usage reporter (epic cff.1).
+usage:
+  # region is the geo+vendor billing code that keys the control-plane price book
+  # (e.g. <geo>-<provider>-<n>, one code per region+infra-provider pairing).
+  # Empty until billing is live.
+  region: ""
+  # Durable on-disk buffer so usage samples survive restarts and disconnects and
+  # replay on reconnect (cff.1.2). Disable only where no StorageClass exists — the
+  # agent then falls back to no usage reporting rather than failing to start.
+  persistence:
+    enabled: true
+    size: 1Gi
+    mountPath: /var/lib/agent
+    storageClass: ""  # "" = cluster default StorageClass
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# RBAC — always namespace-scoped (Role + RoleBinding, never ClusterRole).
+# Set to false only when RBAC is managed externally.
+rbac:
+  create: true

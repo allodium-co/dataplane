@@ -1,0 +1,187 @@
+{{- if .Values.networkPolicy.enabled }}
+# Enforce the cp/dp boundary for this tenant namespace.
+# Applied automatically by 'make up-tenant' via the allodium-dataplane-compute umbrella chart.
+# Requires a CNI that enforces NetworkPolicy (Calico, installed by 'make cluster').
+
+# 1. Default-deny all egress — baseline; specific rules below open only what's needed.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+---
+# 2. Allow intra-namespace egress so services in the same tenant can talk
+#    (Polaris↔Postgres, Trino↔Polaris, Agent→Spark, etc.).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-intra-tenant-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector: {}
+---
+# 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. The
+#    destination shape is selected by networkPolicy.controlPlane.cidrs:
+#      - cidrs SET   → CROSS-CLUSTER (production): the CP runs in a separate cluster,
+#        so the agent dials an EXTERNAL endpoint (ingress / LB). Calico enforces
+#        egress against the post-DNAT endpoint, so allow the CP ingress/LB CIDR(s)
+#        (mirrors the apiserver rule below). An in-cluster namespace selector would
+#        match nothing off-cluster → default-deny would silently block the agent.
+#      - cidrs EMPTY → LOCAL co-located harness: the CP is a namespace in the same
+#        kind cluster; allow egress to that namespace.
+#    Either way only the agent pod is opened, and only on the gateway port; all
+#    other control-plane destinations (Postgres, Keycloak internals) stay blocked.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agent-gateway-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: allodium-agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- with .Values.networkPolicy.controlPlane.cidrs }}
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.controlPlane.namespace | default "allodium-controlplane" }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.controlPlane.port | default 50051 }}
+---
+# 4. Allow all pods to reach kube-dns for in-cluster name resolution.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# 5. Allow egress to the default namespace where minio-dev runs (port 9000).
+#    Polaris, Trino, and Spark all need S3 access during local development.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-minio-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.minioNamespace }}
+      ports:
+        - protocol: TCP
+          port: 9000
+---
+# 6. Allow ingress from the ingress-nginx controller so Trino and Polaris are
+#    reachable via their Ingress resources (trino.localhost, polaris.localhost).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-nginx
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+{{- with .Values.networkPolicy.apiServer.cidrs }}
+---
+# 7. Allow the Agent to reach the Kubernetes API server. The agent's reconciler
+#    and usage reporter (billing) use namespace-scoped API access by design (T4).
+#    Calico evaluates egress against the post-DNAT apiserver endpoint, so the
+#    values list the endpoint CIDR(s) (node network in kind; control-plane/LB CIDR
+#    in production), not the service ClusterIP. Only the agent pod gets this — all
+#    other data-plane pods stay denied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agent-apiserver-egress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: allodium-agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $.Values.networkPolicy.apiServer.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+---
+# 8. Allow the Polaris bootstrap Job to reach the Kubernetes API server. The job
+#    generates the catalog service-principal credentials and PATCHes them into the
+#    shared credential Secret via the API server, so it needs the same scoped
+#    apiserver egress as the agent. Only the bootstrap pod is selected (by the
+#    component label) — the long-running Polaris server stays denied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-polaris-bootstrap-apiserver-egress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: polaris
+      app.kubernetes.io/component: bootstrap
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $.Values.networkPolicy.apiServer.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
+{{- end }}

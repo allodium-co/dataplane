@@ -1,0 +1,29 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "polaris.fullname" . }}-allow-ingress
+  labels:
+    {{- include "polaris.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "polaris.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    # Same namespace — Trino, Spark, bootstrap jobs, and intra-tenant services
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 8181
+        - protocol: TCP
+          port: 8182
+    # allodium-controlplane — platform-ui catalog browsing
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: allodium-controlplane
+      ports:
+        - protocol: TCP
+          port: 8181

@@ -1,0 +1,90 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "trino.fullname" . }}-config
+  labels:
+    {{- include "trino.labels" . | nindent 4 }}
+data:
+  # -----------------------------------------------------------------------
+  # Coordinator config
+  # -----------------------------------------------------------------------
+  coordinator-node.properties: |
+    node.environment=local
+    node.id=trino-coordinator
+
+  coordinator-config.properties: |
+    coordinator=true
+    node-scheduler.include-coordinator=false
+    http-server.http.port={{ .Values.coordinator.port }}
+    discovery.uri=http://{{ include "trino.fullname" . }}-coordinator:{{ .Values.coordinator.port }}
+    web-ui.enabled=true
+    http-server.process-forwarded=true
+    query.max-memory-per-node={{ .Values.coordinator.maxQueryMemoryPerNode }}
+    memory.heap-headroom-per-node={{ .Values.coordinator.heapHeadroom }}
+
+  coordinator-jvm.config: |
+    -server
+    -Xmx{{ .Values.coordinator.heapSizeGb }}G
+    -XX:InitialRAMPercentage=80
+    -XX:MaxRAMPercentage=80
+    -XX:+UseG1GC
+    -XX:G1HeapRegionSize=32M
+    -XX:+ExplicitGCInvokesConcurrent
+    -XX:+HeapDumpOnOutOfMemoryError
+    -XX:+ExitOnOutOfMemoryError
+    -Djdk.attach.allowAttachSelf=true
+
+  # -----------------------------------------------------------------------
+  # Worker config
+  # -----------------------------------------------------------------------
+  worker-node.properties: |
+    node.environment=local
+
+  worker-config.properties: |
+    coordinator=false
+    http-server.http.port={{ .Values.coordinator.port }}
+    discovery.uri=http://{{ include "trino.fullname" . }}-coordinator:{{ .Values.coordinator.port }}
+
+  worker-jvm.config: |
+    -server
+    -Xmx{{ .Values.worker.heapSizeGb }}G
+    -XX:InitialRAMPercentage=80
+    -XX:MaxRAMPercentage=80
+    -XX:+UseG1GC
+    -XX:G1HeapRegionSize=32M
+    -XX:+ExplicitGCInvokesConcurrent
+    -XX:+HeapDumpOnOutOfMemoryError
+    -XX:+ExitOnOutOfMemoryError
+    -Djdk.attach.allowAttachSelf=true
+
+  # -----------------------------------------------------------------------
+  # Shared
+  # -----------------------------------------------------------------------
+  log.properties: |
+    io.trino=INFO
+
+  tpch.properties: |
+    connector.name=tpch
+
+  {{- if .Values.polaris.enabled }}
+  lakehouse.properties: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://{{ .Values.polaris.serverHost }}:{{ .Values.polaris.serverPort }}/api/catalog
+    iceberg.rest-catalog.warehouse={{ .Values.polaris.warehouse }}
+    iceberg.rest-catalog.security=OAUTH2
+    # Credential resolved at runtime from the POLARIS_CREDENTIAL env (sourced
+    # from a Secret) via Trino's ${ENV:...} substitution — never a literal here.
+    iceberg.rest-catalog.oauth2.credential=${ENV:POLARIS_CREDENTIAL}
+    iceberg.rest-catalog.oauth2.scope={{ .Values.polaris.oauth2.scope }}
+    # Explicit token endpoint. Without this the Iceberg REST client derives a
+    # malformed URI (…/api/catalogv1/oauth/tokens, missing a slash) from the
+    # catalog URI and token exchange fails.
+    iceberg.rest-catalog.oauth2.server-uri=http://{{ .Values.polaris.serverHost }}:{{ .Values.polaris.serverPort }}/api/catalog/v1/oauth/tokens
+    fs.native-s3.enabled=true
+    s3.endpoint={{ .Values.s3.endpoint }}
+    s3.path-style-access={{ .Values.s3.pathStyleAccess }}
+    s3.aws-access-key={{ .Values.s3.accessKey }}
+    s3.aws-secret-key={{ .Values.s3.secretKey }}
+    s3.region={{ .Values.s3.region }}
+  {{- end }}

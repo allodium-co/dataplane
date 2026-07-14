@@ -1,0 +1,56 @@
+# charts/monitoring-values.yaml
+# Slim kube-prometheus-stack for local kind (single-node) cluster.
+# Install: helm install monitoring prometheus-community/kube-prometheus-stack -f charts/monitoring-values.yaml
+# Grafana: http://grafana.local  admin / admin
+
+grafana:
+  adminPassword: admin
+  ingress:
+    enabled: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+prometheus:
+  prometheusSpec:
+    retention: 24h
+    # Discover ServiceMonitors in all namespaces, not just the release namespace.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+
+# Not needed for MVP.
+alertmanager:
+  enabled: false
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 64Mi
+
+prometheus-node-exporter:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 64Mi

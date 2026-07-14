@@ -1,0 +1,96 @@
+# -----------------------------------------------------------------------
+# Spark Connect server on Kubernetes.
+#
+# Runs a single Spark Connect gRPC server (local[*] by default) that the
+# platform-ui connects to via sc://spark-connect:15002.  No Livy; no
+# separate executor pods in local mode.
+#
+# The official apache/spark:4.0.0 image is used.  The custom image adds
+# Iceberg + S3A JARs so no Maven download is needed at startup.
+# Build: bash scripts/build-spark-connect.sh
+# -----------------------------------------------------------------------
+
+image:
+  repository: localhost/spark-connect
+  tag: "4.0.0"
+  pullPolicy: Never
+
+# -----------------------------------------------------------------------
+# Spark Connect server
+# -----------------------------------------------------------------------
+sparkConnect:
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    port: 15002
+  resources:
+    requests:
+      memory: "1Gi"
+      cpu: "500m"
+    limits:
+      memory: "2Gi"
+
+# -----------------------------------------------------------------------
+# RBAC — ServiceAccount used by the Spark Connect driver pod.
+# -----------------------------------------------------------------------
+rbac:
+  create: true
+  serviceAccountName: spark
+
+# -----------------------------------------------------------------------
+# Polaris — Apache Iceberg REST catalog. When enabled, an Iceberg
+# SparkCatalog named after catalogName is registered against Polaris's
+# /api/catalog endpoint, authenticated via OAuth2 client credentials.
+# -----------------------------------------------------------------------
+polaris:
+  enabled: true
+  serverHost: polaris
+  serverPort: 8181
+  catalogName: "lakehouse"
+  # warehouse is the Polaris catalog name (selects the catalog over REST),
+  # not the S3 path.
+  warehouse: "lakehouse"
+  oauth2:
+    # Polaris OAuth2 credential ("clientId:clientSecret"), delivered via a
+    # Kubernetes Secret shared with the polaris chart — never a plaintext literal
+    # here. Uses the dedicated, non-root SPARK principal (spark-credential key,
+    # scoped to CATALOG_MANAGE_CONTENT) — Spark no longer authenticates as root.
+    credentialSecret:
+      name: polaris-catalog-credentials
+      key: spark-credential
+    scope: "PRINCIPAL_ROLE:ALL"
+  # initContainer that blocks Spark startup until the Polaris catalog credential
+  # (written by the Polaris bootstrap job — Polaris generates the secret, so it
+  # only exists after bootstrap) actually authenticates. Ensures Spark's
+  # spark-defaults.conf is populated with a valid credential at startup.
+  credentialInit:
+    enabled: true
+    image: "alpine/curl:8.20.0"
+    retries: 120
+    intervalSeconds: 5
+
+# -----------------------------------------------------------------------
+# S3-compatible file transport (MinIO in local dev).
+# -----------------------------------------------------------------------
+# -- S3-compatible file transport (MinIO in local dev).
+# -----------------------------------------------------------------------
+s3:
+  endpoint: ""            # Placeholder: Use Secrets/ConfigMap in production
+  accessKey: minioadmin   # Placeholder: Use Secrets/ConfigMap in production
+  secretKey: minioadmin   # Placeholder: Use Secrets/ConfigMap in production
+  region: us-east-1
+
+
+ingress:
+  enabled: false
+  className: nginx
+  connectHost: spark-connect.local
+  tls: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Set to true when kube-prometheus-stack is installed (bootstrap.sh does this).
+serviceMonitor:
+  enabled: false

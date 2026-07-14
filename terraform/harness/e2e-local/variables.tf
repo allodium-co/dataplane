@@ -1,0 +1,90 @@
+# Kind/local access ------------------------------------------------------------
+
+variable "kubeconfig_path" {
+  description = "Path to the kubeconfig for the local kind cluster"
+  type        = string
+  default     = "~/.kube/config"
+}
+
+variable "kube_context" {
+  description = "kubeconfig context for the local kind cluster"
+  type        = string
+  default     = "kind-allodium"
+}
+
+# Published artifacts ----------------------------------------------------------
+
+variable "chart_registry" {
+  description = "OCI registry + path hosting the PUBLISHED data-plane charts, no oci:// prefix (e.g. ghcr.io/OWNER/REPO/charts)"
+  type        = string
+}
+
+variable "chart_version" {
+  description = "Pinned semver of the published allodium-dataplane-{compute,storage} charts to install"
+  type        = string
+}
+
+# Object store (defaults target the local dev MinIO the harness installs) -------
+
+variable "s3_endpoint" {
+  description = "S3-compatible object store endpoint reachable from in-cluster pods"
+  type        = string
+  default     = "http://minio.default.svc.cluster.local:9000"
+}
+
+variable "s3_access_key" {
+  description = "S3 access key"
+  type        = string
+  default     = "minioadmin"
+  sensitive   = true
+}
+
+variable "s3_secret_key" {
+  description = "S3 secret key"
+  type        = string
+  default     = "minioadmin"
+  sensitive   = true
+}
+
+variable "postgres_password" {
+  description = "Data-plane Postgres admin password (dev default)"
+  type        = string
+  default     = "s3cr3t"
+  sensitive   = true
+}
+
+variable "storage_class" {
+  description = "Kubernetes StorageClass for PVCs (empty = kind default 'standard')"
+  type        = string
+  default     = ""
+}
+
+# Wire contract — supplied by the harness tfvars the control plane issues --------
+
+variable "control_plane_endpoint" {
+  description = "gRPC endpoint of the (local) control-plane agent server; from the downloaded tfvars"
+  type        = string
+}
+
+variable "workspace_id" {
+  description = "Workspace ID issued at provisioning; from the downloaded tfvars"
+  type        = string
+}
+
+variable "enrollment_token" {
+  description = "One-time enrollment credential; from the downloaded tfvars"
+  type        = string
+  sensitive   = true
+}
+
+variable "agent_id" {
+  description = "Agent instance id; defaults to workspace_id"
+  type        = string
+  default     = ""
+}
+
+variable "control_plane_cidrs" {
+  description = "CP gateway egress CIDR(s). Empty for the co-located harness (in-cluster namespace selector); a real cross-cluster run would set the CP ingress/LB CIDR."
+  type        = list(string)
+  default     = []
+}

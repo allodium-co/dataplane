@@ -1,0 +1,127 @@
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"github.com/allodium-co/dataplane/internal/k8sclient"
+)
+
+const (
+	sparkConnectPort = 15002
+)
+
+type Config struct {
+	Namespace           string
+	TenantID            string
+	SparkImage          string
+	SparkServiceAccount string
+	TrinoImage          string
+	IcebergRestURL      string
+	// Catalog credentials are per-engine least-privilege service principals
+	// (never root): agent-spawned Trino authenticates with the Trino principal,
+	// Spark with the Spark principal. A single shared credential cannot be
+	// correct for both — the two principals carry different grants.
+	TrinoIcebergCredential string
+	SparkIcebergCredential string
+	IcebergScope           string
+	CatalogName            string
+	Warehouse              string
+	S3Endpoint             string
+	S3AccessKey            string
+	S3SecretKey            string
+	S3Region               string
+}
+
+// k8sAPI is the k8s surface used by the executor. The concrete implementation
+// is *k8sclient.Client; tests inject a recording fake via newWithClient.
+type k8sAPI interface {
+	Get(ctx context.Context, path string) ([]byte, int, error)
+	Post(ctx context.Context, path string, body []byte) (int, error)
+	Delete(ctx context.Context, path string) error
+	Patch(ctx context.Context, path string, body []byte) error
+}
+
+type Executor struct {
+	cfg    Config
+	k8s    k8sAPI
+	k8sRaw *k8sclient.Client // kept so K8s() can return the concrete type for reconciler wiring
+}
+
+func New(cfg Config) (*Executor, error) {
+	k8s, err := k8sclient.New()
+	if err != nil {
+		return nil, fmt.Errorf("k8s client: %w", err)
+	}
+	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s}, nil
+}
+
+// newWithClient creates an Executor with an injected k8s client — for tests.
+func newWithClient(cfg Config, k8s k8sAPI) *Executor {
+	return &Executor{cfg: cfg, k8s: k8s}
+}
+
+func (e *Executor) K8s() *k8sclient.Client { return e.k8sRaw }
+
+func (e *Executor) Cfg() Config { return e.cfg }
+
+// RunningWarehouseIDs returns the warehouse IDs of all Trino warehouse
+// coordinator deployments that are currently ready in the agent's namespace.
+// Used to report state to the control plane on stream connect so the UI
+// doesn't lose track of running warehouses after a control-plane restart.
+func (e *Executor) RunningWarehouseIDs(ctx context.Context) []string {
+	path := fmt.Sprintf(
+		"/apis/apps/v1/namespaces/%s/deployments?labelSelector=app=%s,managed-by=%s",
+		e.cfg.Namespace, appLabel, managedBy,
+	)
+	body, status, err := e.k8s.Get(ctx, path)
+	if err != nil || status != http.StatusOK {
+		return nil
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Status struct {
+				ReadyReplicas int `json:"readyReplicas"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(body, &list) != nil {
+		return nil
+	}
+	var ids []string
+	for _, item := range list.Items {
+		wID := item.Metadata.Labels["warehouse-id"]
+		if wID == "" || item.Status.ReadyReplicas == 0 {
+			continue
+		}
+		ids = append(ids, wID)
+	}
+	return ids
+}
+
+func (e *Executor) applyResource(ctx context.Context, collectionPath, name string, body any) error {
+	data, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	status, err := e.k8s.Post(ctx, collectionPath, data)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusConflict {
+		_ = e.k8s.Delete(ctx, collectionPath+"/"+name)
+		status, err = e.k8s.Post(ctx, collectionPath, data)
+		if err != nil {
+			return err
+		}
+	}
+	if status >= 400 {
+		return fmt.Errorf("POST %s returned %d", collectionPath, status)
+	}
+	return nil
+}

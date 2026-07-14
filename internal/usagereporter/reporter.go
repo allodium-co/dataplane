@@ -1,0 +1,294 @@
+// Package usagereporter samples the resource usage of the workloads this agent
+// runs and emits periodic, size-limited telemetry frames on the existing
+// control-plane stream, feeding billing (epic lakehouse_mvp-cff, issue cff.1).
+//
+// It is the billing peer of the Status Reporter: a different downstream audience
+// (billing, not ops). Reserved-capacity model — it reads each pod's resource
+// *requests* and counts pods actually observed Running/Ready, never desired or
+// KEDA min/max replica counts, all from the core k8s API (no metrics backend).
+// See docs/billing/billing-model.md.
+package usagereporter
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/allodium-co/contract/agentpb"
+)
+
+// managedBySelector restricts the sample to pods this agent created — never
+// customer, system, or other-namespace pods. Both the Trino and Spark executors
+// stamp this label.
+const managedBySelector = "managed-by=platform-agent"
+
+// DefaultInterval is the sampling cadence (~60s per the target architecture).
+const DefaultInterval = 60 * time.Second
+
+// k8sGetter is the read-only k8s surface the reporter needs. *k8sclient.Client
+// satisfies it; tests inject a fake.
+type k8sGetter interface {
+	Get(ctx context.Context, path string) ([]byte, int, error)
+}
+
+type Config struct {
+	Namespace   string
+	AgentID     string
+	WorkspaceID string
+	Region      string // geo+vendor billing code, e.g. eu-se-1
+	Interval    time.Duration
+}
+
+type Reporter struct {
+	cfg Config
+	k8s k8sGetter
+	now func() time.Time // injectable for tests
+}
+
+func New(cfg Config, k8s k8sGetter) *Reporter {
+	if cfg.Interval <= 0 {
+		cfg.Interval = DefaultInterval
+	}
+	return &Reporter{cfg: cfg, k8s: k8s, now: time.Now}
+}
+
+// RunSampler samples every Interval on the agent's own local clock — independent
+// of control-plane connectivity — and hands each non-empty report to sink (the
+// durable buffer). This is what makes connection gaps a delivery delay rather
+// than an estimation: sampling never pauses, only delivery does. Runs until ctx
+// is done. See docs/billing/billing-model.md §4.
+func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageReport) error) {
+	ticker := time.NewTicker(r.cfg.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rep, err := r.Sample(ctx)
+			if err != nil {
+				slog.Warn("usagereporter: sample failed", "err", err)
+				continue
+			}
+			if len(rep.Workloads) == 0 {
+				continue // nothing Running/Ready — no charge, no sample
+			}
+			if err := sink(rep); err != nil {
+				slog.Error("usagereporter: buffer append failed", "err", err,
+					"sample_id", rep.SampleID)
+				continue
+			}
+			slog.Debug("usagereporter: buffered usage sample",
+				"sample_id", rep.SampleID, "workloads", len(rep.Workloads))
+		}
+	}
+}
+
+// Sample reads the current pod state once and builds a usage report. Exported so
+// the future durable-buffer path (cff.1.2) can drive sampling on its own clock.
+func (r *Reporter) Sample(ctx context.Context) (*agentpb.UsageReport, error) {
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=%s", r.cfg.Namespace, managedBySelector)
+	body, status, err := r.k8s.Get(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("list pods: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("list pods: HTTP %d", status)
+	}
+	var list podList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode pods: %w", err)
+	}
+
+	observedAt := r.now().UTC()
+
+	// Group Running/Ready pods by (workload, component). Replicas within a group
+	// share a size (same deployment), so we keep one per-replica request and a count.
+	groups := map[groupKey]*groupAgg{}
+	var order []groupKey
+	for _, p := range list.Items {
+		if !podRunningReady(p) {
+			continue
+		}
+		id, kind, comp := classify(p.Metadata.Labels)
+		if kind == "" {
+			continue // not a recognised billable workload
+		}
+		key := groupKey{id: id, kind: kind, comp: comp}
+		g, ok := groups[key]
+		if !ok {
+			cpu, mem := podRequests(p)
+			g = &groupAgg{cpuVCPU: cpu, memGiB: mem}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.replicas++
+	}
+
+	rep := &agentpb.UsageReport{
+		SampleID:     fmt.Sprintf("%s:%d", r.cfg.AgentID, observedAt.Unix()),
+		AgentID:      r.cfg.AgentID,
+		WorkspaceID:  r.cfg.WorkspaceID,
+		Region:       r.cfg.Region,
+		ObservedAt:   observedAt,
+		IntervalSecs: int(r.cfg.Interval / time.Second),
+	}
+	for _, key := range order {
+		g := groups[key]
+		var res []agentpb.ResourceUsage
+		if g.cpuVCPU > 0 {
+			res = append(res, agentpb.ResourceUsage{
+				ResourceType: "CPU", Quantity: g.cpuVCPU, Unit: "vcpu", ReplicaCount: g.replicas,
+			})
+		}
+		if g.memGiB > 0 {
+			res = append(res, agentpb.ResourceUsage{
+				ResourceType: "MEMORY", Quantity: g.memGiB, Unit: "gib", ReplicaCount: g.replicas,
+			})
+		}
+		if len(res) == 0 {
+			continue // pod declared no requests — nothing to bill
+		}
+		rep.Workloads = append(rep.Workloads, agentpb.WorkloadUsage{
+			WorkloadID: key.id, WorkloadKind: key.kind, Component: key.comp, Resources: res,
+		})
+	}
+	return rep, nil
+}
+
+type groupKey struct{ id, kind, comp string }
+
+type groupAgg struct {
+	cpuVCPU  float64
+	memGiB   float64
+	replicas int
+}
+
+// classify maps a pod's labels to (workloadID, kind, component). Returns an
+// empty kind for pods that are not a billable workload. Trino warehouses carry
+// app=trino-warehouse + warehouse-id (+ role=worker for the worker pool); Spark
+// carries app.kubernetes.io/component=spark-connect.
+func classify(labels map[string]string) (id, kind, component string) {
+	if labels["app"] == "trino-warehouse" || labels["warehouse-id"] != "" {
+		comp := "coordinator"
+		if labels["role"] == "worker" {
+			comp = "worker"
+		}
+		return labels["warehouse-id"], "trino", comp
+	}
+	if labels["app.kubernetes.io/component"] == "spark-connect" {
+		return "spark-connect", "spark", "driver"
+	}
+	return "", "", ""
+}
+
+// podRunningReady reports whether a pod is both phase=Running and Ready=True —
+// the only state we bill (a Pending/CrashLoopBackOff/Terminating pod is not
+// consuming reserved capacity we charge for). See billing-model.md §1/§5.
+func podRunningReady(p pod) bool {
+	if p.Status.Phase != "Running" {
+		return false
+	}
+	for _, c := range p.Status.Conditions {
+		if c.Type == "Ready" {
+			return c.Status == "True"
+		}
+	}
+	return false
+}
+
+// podRequests sums the CPU (vCPU) and memory (GiB) resource requests across all
+// containers in the pod.
+func podRequests(p pod) (cpuVCPU, memGiB float64) {
+	for _, c := range p.Spec.Containers {
+		if v := c.Resources.Requests.CPU; v != "" {
+			cpuVCPU += parseCPU(v)
+		}
+		if v := c.Resources.Requests.Memory; v != "" {
+			memGiB += parseMemGiB(v)
+		}
+	}
+	return cpuVCPU, memGiB
+}
+
+// parseCPU converts a k8s CPU quantity to vCPU: "500m" -> 0.5, "2" -> 2.
+func parseCPU(s string) float64 {
+	s = strings.TrimSpace(s)
+	if strings.HasSuffix(s, "m") {
+		n, err := strconv.ParseFloat(strings.TrimSuffix(s, "m"), 64)
+		if err != nil {
+			return 0
+		}
+		return n / 1000
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+// memSuffixes are ordered longest-first so binary (Gi) suffixes match before
+// their decimal (G) prefixes.
+var memSuffixes = []struct {
+	suf  string
+	mult float64
+}{
+	{"Ki", 1 << 10}, {"Mi", 1 << 20}, {"Gi", 1 << 30}, {"Ti", 1 << 40}, {"Pi", 1 << 50},
+	{"k", 1e3}, {"K", 1e3}, {"M", 1e6}, {"G", 1e9}, {"T", 1e12}, {"P", 1e15},
+}
+
+const bytesPerGiB = 1 << 30
+
+// parseMemGiB converts a k8s memory quantity to GiB: "512Mi" -> 0.5, "2Gi" -> 2,
+// "1G" -> ~0.931, plain bytes -> value/2^30.
+func parseMemGiB(s string) float64 {
+	s = strings.TrimSpace(s)
+	for _, m := range memSuffixes {
+		if strings.HasSuffix(s, m.suf) {
+			n, err := strconv.ParseFloat(strings.TrimSuffix(s, m.suf), 64)
+			if err != nil {
+				return 0
+			}
+			return n * m.mult / bytesPerGiB
+		}
+	}
+	n, err := strconv.ParseFloat(s, 64) // plain bytes
+	if err != nil {
+		return 0
+	}
+	return n / bytesPerGiB
+}
+
+// podList is the subset of the k8s PodList we read.
+type podList struct {
+	Items []pod `json:"items"`
+}
+
+type pod struct {
+	Metadata struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		Containers []struct {
+			Resources struct {
+				Requests struct {
+					CPU    string `json:"cpu"`
+					Memory string `json:"memory"`
+				} `json:"requests"`
+			} `json:"resources"`
+		} `json:"containers"`
+	} `json:"spec"`
+	Status struct {
+		Phase      string `json:"phase"`
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+	} `json:"status"`
+}

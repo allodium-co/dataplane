@@ -1,0 +1,14 @@
+# Data plane storage — local Kind overrides (on top of base).
+allodium-dataplane-postgres:
+  persistence:
+    size: 2Gi
+  resources:
+    requests:
+      memory: "256Mi"
+      cpu: "250m"
+    limits:
+      memory: "512Mi"
+      cpu: "500m"
+  database:
+    adminPassword: pgadmin
+    createSecret: true

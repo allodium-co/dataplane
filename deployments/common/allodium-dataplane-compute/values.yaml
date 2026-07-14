@@ -1,0 +1,56 @@
+# fullnameOverride keeps service/deployment names stable regardless of the
+# umbrella release name, so cross-namespace DNS and platform-ui config never
+# need to change between environments.
+polaris:
+  fullnameOverride: polaris
+  replicaCount: 1
+
+trino:
+  fullnameOverride: trino
+  worker:
+    replicaCount: 0   # scale via KEDA; start with no workers
+
+spark:
+  fullnameOverride: spark   # service.yaml appends -connect → final name: spark-connect
+  replicaCount: 1
+
+# Agent is disabled by default.
+# Enable and configure per data-plane deployment.
+allodium-agent:
+  enabled: false
+  fullnameOverride: agent
+
+# NetworkPolicy: enforce the cp/dp boundary (requires a CNI that supports it,
+# e.g. Calico — installed by 'make cluster').
+networkPolicy:
+  enabled: true
+  # CIDR of the default namespace where minio-dev runs.
+  # Egress to this CIDR is allowed so data-plane services can reach MinIO.
+  minioNamespace: default
+  # The agent's reconciler (create/watch workloads, read the ClusterSpec CRD) and
+  # its usage reporter (list pods for billing) need namespace-scoped Kubernetes
+  # API access — this is by design (T4: namespace-scoped Role, no ClusterRole).
+  # Calico enforces egress against the POST-DNAT apiserver endpoint, so this must
+  # list the apiserver endpoint CIDR(s) — the node network in kind, or the
+  # control-plane / API load-balancer CIDR in production — reached on 6443.
+  # Leave cidrs empty to disable the rule (agent API access will be blocked).
+  apiServer:
+    cidrs: []
+    ports:
+      - 6443
+      - 443
+  # Egress allowance for the Agent to dial the control-plane Agent Gateway (gRPC).
+  # Two shapes, selected by whether cidrs is set:
+  #   cidrs EMPTY  -> LOCAL co-located harness: the control plane is a namespace in
+  #                   the SAME kind cluster, so egress is allowed to `namespace`.
+  #   cidrs SET    -> CROSS-CLUSTER (production): the control plane runs in a SEPARATE
+  #                   cluster and the agent dials an EXTERNAL endpoint (ingress / LB).
+  #                   Calico enforces egress against the post-DNAT endpoint, so list
+  #                   the CP ingress/LB CIDR(s) here (mirrors apiServer.cidrs above);
+  #                   the in-cluster namespace selector no longer applies. Without
+  #                   this, default-deny-egress silently blocks the agent from ever
+  #                   registering — a failure co-location cannot surface (af9z.33).
+  controlPlane:
+    cidrs: []
+    port: 50051
+    namespace: allodium-controlplane

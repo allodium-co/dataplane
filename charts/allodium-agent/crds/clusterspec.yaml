@@ -1,0 +1,188 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterspecs.lakehouse.allodium.dev
+  annotations:
+    # This CRD is installed automatically by `helm install`.
+    # For helm upgrade, apply manually: kubectl apply -f charts/allodium-agent/crds/
+    "helm.sh/resource-policy": keep
+spec:
+  group: lakehouse.allodium.dev
+  scope: Namespaced
+  names:
+    plural: clusterspecs
+    singular: clusterspec
+    kind: ClusterSpec
+    shortNames: [cspec]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: LastReconcile
+          type: date
+          jsonPath: .status.lastReconcileTime
+        - name: Agent
+          type: string
+          jsonPath: .status.agentVersion
+      schema:
+        # This is a STRUCTURAL schema: property names must match the JSON tags on
+        # the control-plane contract (platform/contract/clusterspec) EXACTLY, since
+        # the agent marshals/unmarshals those structs straight to/from this CR. Any
+        # field not listed here is PRUNED on write, so a mismatched name silently
+        # drops data (see bug ak0m). Sizing is data the control plane owns: profile
+        # labels are free-form (no enum) — the CP resolves a t-shirt size to the
+        # concrete heap/memory numbers below before it ever reaches this CR.
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              description: >-
+                Desired compute state — the named Trino warehouses and Spark
+                clusters a tenant has deployed. There is no always-on default
+                compute. The agent reconciles the actual k8s workloads to match
+                this spec on every reconcile cycle.
+              properties:
+                warehouses:
+                  type: array
+                  description: Named Trino SQL warehouses the agent should ensure are running.
+                  items:
+                    type: object
+                    required: [id, name]
+                    properties:
+                      id:
+                        type: string
+                        description: Warehouse UUID from Postgres (stable across renames).
+                      tenant_id:
+                        type: string
+                        description: Owning tenant; the agent rejects a spec whose tenant_id does not match its own.
+                      name:
+                        type: string
+                        description: Human-readable warehouse name.
+                      profile:
+                        type: string
+                        description: Free-form size label the tenant picked (e.g. sm) or "custom"; already resolved to concrete numbers by the control plane.
+                      heap_size_gb:
+                        type: integer
+                        minimum: 1
+                        description: JVM heap size in GB for the Trino coordinator (control-plane-resolved; never zero).
+                      max_query_memory_per_node:
+                        type: string
+                        description: Trino query.max-memory-per-node, e.g. "768MB".
+                      max_total_memory_per_node:
+                        type: string
+                        description: Trino total per-node memory budget, e.g. "1536MB".
+                      heap_headroom:
+                        type: string
+                        description: Trino memory.heap-headroom-per-node, e.g. "512MB".
+                      worker_mode:
+                        type: string
+                        description: Worker topology mode.
+                        enum: [none, static, keda]
+                        default: none
+                      worker_profile:
+                        type: string
+                        description: Free-form size label for workers (or "custom").
+                      worker_heap_size_gb:
+                        type: integer
+                        minimum: 0
+                        description: JVM heap size in GB for worker pods (control-plane-resolved when workers are enabled).
+                      worker_min_replicas:
+                        type: integer
+                        minimum: 0
+                        description: Minimum number of worker pods (KEDA minReplicaCount).
+                      worker_max_replicas:
+                        type: integer
+                        minimum: 0
+                        description: Static worker count or KEDA maxReplicaCount.
+                      idle_timeout_mins:
+                        type: integer
+                        minimum: 0
+                        description: Auto-stop after this many idle minutes; 0 disables.
+                sparkClusters:
+                  type: array
+                  description: Named Spark clusters the agent should ensure are running.
+                  items:
+                    type: object
+                    required: [id, name]
+                    properties:
+                      id:
+                        type: string
+                        description: Cluster UUID from Postgres.
+                      tenant_id:
+                        type: string
+                        description: Owning tenant; the agent rejects a spec whose tenant_id does not match its own.
+                      name:
+                        type: string
+                        description: Human-readable cluster name.
+                      executorInstances:
+                        type: integer
+                        minimum: 1
+                        description: Number of Spark executor instances.
+                      executorMemory:
+                        type: string
+                        description: Memory per executor, e.g. "4g".
+                      executorCores:
+                        type: integer
+                        minimum: 1
+                        description: CPU cores per executor.
+                      driverVCPUs:
+                        type: integer
+                        minimum: 1
+                        description: vCPUs allocated to the Spark driver.
+                      driverMemoryGB:
+                        type: integer
+                        minimum: 1
+                        description: Memory in GB for the Spark driver.
+                      packages:
+                        type: array
+                        description: Maven coordinates or JAR URLs to install at cluster start.
+                        items:
+                          type: string
+            status:
+              type: object
+              description: Observed state written by the agent after each reconcile cycle.
+              properties:
+                warehouses:
+                  type: array
+                  description: Observed phase for each named warehouse.
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id:
+                        type: string
+                      name:
+                        type: string
+                      phase:
+                        type: string
+                        enum: [Pending, Running, Stopped, Error]
+                      message:
+                        type: string
+                sparkClusters:
+                  type: array
+                  description: Observed phase for each named Spark cluster.
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id:
+                        type: string
+                      name:
+                        type: string
+                      phase:
+                        type: string
+                        enum: [Pending, Running, Stopped, Error]
+                      message:
+                        type: string
+                lastReconcileTime:
+                  type: string
+                  format: date-time
+                  description: RFC3339 timestamp of the last completed reconcile cycle.
+                agentVersion:
+                  type: string
+                  description: Version string of the agent that last reconciled this spec.

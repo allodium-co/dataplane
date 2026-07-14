@@ -1,0 +1,196 @@
+package app
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/allodium-co/dataplane/internal/domain"
+	"github.com/allodium-co/contract/clusterspec"
+)
+
+const (
+	resyncInterval  = 30 * time.Second
+	watchRetryDelay = 5 * time.Second
+)
+
+type ReconcilerConfig struct {
+	AgentVersion string
+}
+
+type Reconciler struct {
+	cfg      ReconcilerConfig
+	store    SpecStore
+	workload WorkloadManager
+}
+
+func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManager) *Reconciler {
+	return &Reconciler{cfg: cfg, store: store, workload: workload}
+}
+
+func (r *Reconciler) Run(ctx context.Context) {
+	slog.Info("reconciler: starting")
+
+	// Reconcile immediately on startup — covers the crash-restart scenario.
+	r.reconcile(ctx)
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := r.watchAndReconcile(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("reconciler: watch ended, retrying", "err", err, "delay", watchRetryDelay)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(watchRetryDelay):
+		}
+	}
+}
+
+func (r *Reconciler) watchAndReconcile(ctx context.Context) error {
+	watchErr := make(chan error, 1)
+	reconcileCh := make(chan struct{}, 8)
+
+	go func() {
+		watchErr <- r.store.Watch(ctx, func() {
+			select {
+			case reconcileCh <- struct{}{}:
+			default: // already queued
+			}
+		})
+	}()
+
+	resync := time.NewTicker(resyncInterval)
+	defer resync.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-watchErr:
+			return err
+		case <-resync.C:
+			r.reconcile(ctx)
+		case <-reconcileCh:
+			r.reconcile(ctx)
+		}
+	}
+}
+
+func (r *Reconciler) reconcile(ctx context.Context) {
+	slog.Info("reconciler: reconcile start")
+
+	spec, err := r.store.Get(ctx)
+	if err != nil {
+		slog.Warn("reconciler: get ClusterSpec failed", "err", err)
+		return
+	}
+
+	status := domain.ClusterStatus{
+		LastReconcileTime: time.Now().UTC().Format(time.RFC3339),
+		AgentVersion:      r.cfg.AgentVersion,
+	}
+
+	status.Warehouses = r.reconcileWarehouses(ctx, spec.Warehouses)
+	status.SparkClusters = r.reconcileSparkClusters(ctx, spec.SparkClusters)
+
+	if err := r.store.PatchStatus(ctx, status); err != nil {
+		slog.Warn("reconciler: patch status failed", "err", err)
+	}
+
+	slog.Info("reconciler: reconcile done",
+		"warehouses", len(status.Warehouses),
+		"spark_clusters", len(status.SparkClusters))
+}
+
+func (r *Reconciler) reconcileSparkClusters(ctx context.Context, desired []domain.SparkClusterSpec) []domain.SparkClusterStatus {
+	if len(desired) == 0 && len(r.workload.RunningSparkClusterIDs(ctx)) == 0 {
+		return nil
+	}
+
+	desiredIDs := make(map[string]struct{}, len(desired))
+	for _, c := range desired {
+		desiredIDs[c.ID] = struct{}{}
+	}
+
+	for _, id := range r.workload.RunningSparkClusterIDs(ctx) {
+		if _, ok := desiredIDs[id]; !ok {
+			slog.Info("reconciler: stopping removed spark cluster", "id", id)
+			if err := r.workload.EnsureSparkClusterStopped(ctx, id); err != nil {
+				slog.Warn("reconciler: stop removed spark cluster failed", "id", id, "err", err)
+			}
+		}
+	}
+
+	statuses := make([]domain.SparkClusterStatus, 0, len(desired))
+	for _, c := range desired {
+		statuses = append(statuses, r.reconcileSparkCluster(ctx, c))
+	}
+	return statuses
+}
+
+func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkClusterSpec) domain.SparkClusterStatus {
+	phase, err := r.workload.SparkClusterPhase(ctx, c.ID)
+	if err != nil {
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	if phase == clusterspec.PhaseStopped {
+		slog.Info("reconciler: starting spark cluster", "id", c.ID, "name", c.Name)
+		if err := r.workload.EnsureSparkClusterRunning(ctx, c); err != nil {
+			return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+		}
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
+	}
+	if phase == clusterspec.PhaseRunning {
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
+	}
+	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
+}
+
+func (r *Reconciler) reconcileWarehouses(ctx context.Context, desired []domain.WarehouseSpec) []domain.WarehouseStatus {
+	if len(desired) == 0 && len(r.workload.RunningWarehouseIDs(ctx)) == 0 {
+		return nil
+	}
+
+	desiredIDs := make(map[string]struct{}, len(desired))
+	for _, w := range desired {
+		desiredIDs[w.ID] = struct{}{}
+	}
+
+	for _, id := range r.workload.RunningWarehouseIDs(ctx) {
+		if _, ok := desiredIDs[id]; !ok {
+			slog.Info("reconciler: stopping removed warehouse", "id", id)
+			if err := r.workload.EnsureWarehouseStopped(ctx, id); err != nil {
+				slog.Warn("reconciler: stop removed warehouse failed", "id", id, "err", err)
+			}
+		}
+	}
+
+	statuses := make([]domain.WarehouseStatus, 0, len(desired))
+	for _, w := range desired {
+		statuses = append(statuses, r.reconcileWarehouse(ctx, w))
+	}
+	return statuses
+}
+
+func (r *Reconciler) reconcileWarehouse(ctx context.Context, w domain.WarehouseSpec) domain.WarehouseStatus {
+	phase, err := r.workload.WarehousePhase(ctx, w.ID)
+	if err != nil {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	if phase == clusterspec.PhaseStopped {
+		slog.Info("reconciler: starting warehouse", "id", w.ID, "name", w.Name)
+		if err := r.workload.EnsureWarehouseRunning(ctx, w); err != nil {
+			return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+		}
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}
+	}
+	if phase == clusterspec.PhaseRunning {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}
+	}
+	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
+}

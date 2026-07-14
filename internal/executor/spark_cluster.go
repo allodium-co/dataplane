@@ -1,0 +1,316 @@
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/allodium-co/dataplane/internal/domain"
+	"github.com/allodium-co/contract/clusterspec"
+)
+
+const (
+	scAppLabel  = "spark-cluster"
+	scManagedBy = "platform-agent"
+)
+
+func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (clusterspec.Phase, error) {
+	name := scShortName(clusterID)
+	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, name)
+	body, status, err := e.k8s.Get(ctx, path)
+	if err != nil {
+		return clusterspec.PhaseError, err
+	}
+	if status == http.StatusNotFound {
+		return clusterspec.PhaseStopped, nil
+	}
+	if status != http.StatusOK {
+		return clusterspec.PhaseError, fmt.Errorf("GET spark cluster deployment %s: HTTP %d", name, status)
+	}
+	var dep struct {
+		Status struct {
+			ReadyReplicas int `json:"readyReplicas"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		return clusterspec.PhaseError, err
+	}
+	if dep.Status.ReadyReplicas > 0 {
+		return clusterspec.PhaseRunning, nil
+	}
+	return clusterspec.PhaseStarting, nil
+}
+
+func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {
+	if err := c.Validate(); err != nil {
+		return fmt.Errorf("invalid spark cluster spec: %w", err)
+	}
+	if e.cfg.TenantID != "" && c.TenantID != "" && c.TenantID != e.cfg.TenantID {
+		return fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", c.TenantID, e.cfg.TenantID)
+	}
+	return e.createSparkClusterResources(ctx, c)
+}
+
+func (e *Executor) EnsureSparkClusterStopped(ctx context.Context, clusterID string) error {
+	return e.deleteSparkClusterResources(ctx, strings.TrimSpace(clusterID))
+}
+
+func (e *Executor) RunningSparkClusterIDs(ctx context.Context) []string {
+	path := fmt.Sprintf(
+		"/apis/apps/v1/namespaces/%s/deployments?labelSelector=app=%s,managed-by=%s",
+		e.cfg.Namespace, scAppLabel, scManagedBy,
+	)
+	body, status, err := e.k8s.Get(ctx, path)
+	if err != nil || status != http.StatusOK {
+		return nil
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Status struct {
+				ReadyReplicas int `json:"readyReplicas"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(body, &list) != nil {
+		return nil
+	}
+	var ids []string
+	for _, item := range list.Items {
+		cID := item.Metadata.Labels["cluster-id"]
+		if cID == "" || item.Status.ReadyReplicas == 0 {
+			continue
+		}
+		ids = append(ids, cID)
+	}
+	return ids
+}
+
+func (e *Executor) createSparkClusterResources(ctx context.Context, c domain.SparkClusterSpec) error {
+	pre := scShortName(c.ID)
+	ns := e.cfg.Namespace
+	cmName := pre + "-conf"
+
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildScConfigMap(c, pre, cmName)); err != nil {
+		return fmt.Errorf("configmap: %w", err)
+	}
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildScService(c.ID, pre)); err != nil {
+		return fmt.Errorf("service: %w", err)
+	}
+	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildScDeployment(c, pre, cmName)); err != nil {
+		return fmt.Errorf("deployment: %w", err)
+	}
+	return nil
+}
+
+func (e *Executor) deleteSparkClusterResources(ctx context.Context, clusterID string) error {
+	pre := scShortName(clusterID)
+	ns := e.cfg.Namespace
+	var errs []string
+	for _, path := range []string{
+		"/apis/apps/v1/namespaces/" + ns + "/deployments/" + pre,
+		"/api/v1/namespaces/" + ns + "/services/" + pre,
+		"/api/v1/namespaces/" + ns + "/configmaps/" + pre + "-conf",
+	} {
+		if err := e.k8s.Delete(ctx, path); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+func scShortName(clusterID string) string {
+	if len(clusterID) >= 8 {
+		return "spark-" + clusterID[:8]
+	}
+	return "spark-" + clusterID
+}
+
+func scLabels(clusterID string) map[string]string {
+	return map[string]string{"app": scAppLabel, "cluster-id": clusterID, "managed-by": scManagedBy}
+}
+
+func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, pre, cmName string) map[string]any {
+	cat := e.cfg.CatalogName
+	region := orDef(e.cfg.S3Region, "us-east-1")
+	k8sMaster := "k8s://https://kubernetes.default.svc"
+
+	instances := c.ExecutorInstances
+	if instances <= 0 {
+		instances = 1
+	}
+	memory := orDef(c.ExecutorMemory, "1g")
+	cores := c.ExecutorCores
+	if cores <= 0 {
+		cores = 1
+	}
+
+	sparkDefaults := fmt.Sprintf(
+		"spark.master=%s\n"+
+			"spark.submit.deployMode=client\n"+
+			"spark.kubernetes.container.image=%s\n"+
+			"spark.kubernetes.authenticate.driver.serviceAccountName=%s\n"+
+			"spark.kubernetes.namespace=%s\n"+
+			"spark.executor.instances=%d\n"+
+			"spark.executor.memory=%s\n"+
+			"spark.executor.cores=%d\n"+
+			"spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions\n"+
+			"spark.sql.catalog.%s=org.apache.iceberg.spark.SparkCatalog\n"+
+			"spark.sql.catalog.%s.type=rest\n"+
+			"spark.sql.catalog.%s.uri=%s\n"+
+			"spark.sql.catalog.%s.warehouse=%s\n"+
+			"spark.sql.catalog.%s.credential=%s\n"+
+			"spark.sql.catalog.%s.scope=%s\n"+
+			"spark.sql.catalog.%s.io-impl=org.apache.iceberg.aws.s3.S3FileIO\n"+
+			"spark.sql.catalog.%s.s3.endpoint=%s\n"+
+			"spark.sql.catalog.%s.s3.path-style-access=true\n"+
+			"spark.sql.catalog.%s.s3.region=%s\n"+
+			"spark.sql.catalog.%s.s3.access-key-id=%s\n"+
+			"spark.sql.catalog.%s.s3.secret-access-key=%s\n"+
+			"spark.hadoop.fs.s3a.endpoint=%s\n"+
+			"spark.hadoop.fs.s3a.endpoint.region=%s\n"+
+			"spark.hadoop.fs.s3a.access.key=%s\n"+
+			"spark.hadoop.fs.s3a.secret.key=%s\n"+
+			"spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider\n"+
+			"spark.hadoop.fs.s3a.path.style.access=true\n"+
+			"spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem\n"+
+			"spark.jars=/opt/spark/jars/hadoop-aws-3.4.1.jar,/opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar,/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.2.jar,/opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar\n"+
+			"spark.driver.extraClassPath=/opt/spark/jars/hadoop-aws-3.4.1.jar:/opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar:/opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar\n"+
+			"spark.jars.ivy=/tmp/.ivy\n"+
+			"spark.driver.extraJavaOptions=-Divy.cache.dir=/tmp/.ivy -Divy.home=/tmp/.ivy -Daws.region=%s -Daws.accessKeyId=%s -Daws.secretAccessKey=%s\n",
+		k8sMaster,
+		e.cfg.SparkImage, e.cfg.SparkServiceAccount, e.cfg.Namespace,
+		instances, memory, cores,
+		cat, cat, cat, e.cfg.IcebergRestURL, cat, e.cfg.Warehouse,
+		cat, e.cfg.SparkIcebergCredential, cat, e.cfg.IcebergScope,
+		cat, cat, e.cfg.S3Endpoint, cat, cat, region, cat, e.cfg.S3AccessKey, cat, e.cfg.S3SecretKey,
+		e.cfg.S3Endpoint, region, e.cfg.S3AccessKey, e.cfg.S3SecretKey,
+		region, e.cfg.S3AccessKey, e.cfg.S3SecretKey,
+	)
+
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name":      cmName,
+			"namespace": e.cfg.Namespace,
+			"labels":    scLabels(c.ID),
+		},
+		"data": map[string]string{"spark-defaults.conf": sparkDefaults},
+	}
+}
+
+func (e *Executor) buildScService(clusterID, pre string) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata": map[string]any{
+			"name":      pre,
+			"namespace": e.cfg.Namespace,
+			"labels":    scLabels(clusterID),
+		},
+		"spec": map[string]any{
+			"type":     "ClusterIP",
+			"ports":    []map[string]any{{"name": "grpc", "port": sparkConnectPort, "targetPort": "grpc", "protocol": "TCP"}},
+			"selector": map[string]string{"app": scAppLabel, "cluster-id": clusterID},
+		},
+	}
+}
+
+func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName string) map[string]any {
+	labels := scLabels(c.ID)
+	selector := map[string]string{"app": scAppLabel, "cluster-id": c.ID}
+
+	driverVCPUs := c.DriverVCPUs
+	if driverVCPUs <= 0 {
+		driverVCPUs = 1
+	}
+	driverMemGB := c.DriverMemoryGB
+	if driverMemGB <= 0 {
+		driverMemGB = 2
+	}
+
+	startCmd := "cp -r /etc/spark/conf /tmp/spark-conf && " +
+		"echo \"spark.driver.host=$(hostname -i | awk '{print $1}')\" >> /tmp/spark-conf/spark-defaults.conf && " +
+		"echo 'spark.driver.bindAddress=0.0.0.0' >> /tmp/spark-conf/spark-defaults.conf && " +
+		"export SPARK_CONF_DIR=/tmp/spark-conf && " +
+		"/opt/spark/sbin/start-connect-server.sh --wait"
+	if len(c.Packages) > 0 {
+		startCmd += " --packages " + strings.Join(c.Packages, ",")
+	}
+
+	return map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata": map[string]any{
+			"name":      pre,
+			"namespace": e.cfg.Namespace,
+			"labels":    labels,
+		},
+		"spec": map[string]any{
+			"replicas": 1,
+			"selector": map[string]any{"matchLabels": selector},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"spec": map[string]any{
+					"serviceAccountName": e.cfg.SparkServiceAccount,
+					"containers": []map[string]any{{
+						"name":            pre,
+						"image":           e.cfg.SparkImage,
+						"imagePullPolicy": "Never",
+						"command":         []string{"/bin/bash", "-c"},
+						"args":            []string{startCmd},
+						"env": []map[string]any{
+							{"name": "SPARK_HOME", "value": "/opt/spark"},
+							{"name": "PYSPARK_PYTHON", "value": "/usr/bin/python3"},
+							{"name": "PYSPARK_DRIVER_PYTHON", "value": "/usr/bin/python3"},
+							{
+								"name": "MY_POD_IP",
+								"valueFrom": map[string]any{
+									"fieldRef": map[string]any{"fieldPath": "status.podIP"},
+								},
+							},
+						},
+						"ports": []map[string]any{
+							{"name": "grpc", "containerPort": sparkConnectPort, "protocol": "TCP"},
+						},
+						"readinessProbe": map[string]any{
+							"tcpSocket":           map[string]any{"port": sparkConnectPort},
+							"initialDelaySeconds": 20,
+							"periodSeconds":       10,
+						},
+						"livenessProbe": map[string]any{
+							"tcpSocket":           map[string]any{"port": sparkConnectPort},
+							"initialDelaySeconds": 30,
+							"periodSeconds":       20,
+						},
+						"resources": map[string]any{
+							"requests": map[string]any{
+								"memory": fmt.Sprintf("%dGi", driverMemGB),
+								"cpu":    fmt.Sprintf("%dm", driverVCPUs*250),
+							},
+							"limits": map[string]any{
+								"memory": fmt.Sprintf("%dGi", driverMemGB),
+								"cpu":    fmt.Sprintf("%d", driverVCPUs),
+							},
+						},
+						"volumeMounts": []map[string]any{
+							{"name": "spark-conf", "mountPath": "/etc/spark/conf"},
+						},
+					}},
+					"volumes": []map[string]any{{
+						"name":      "spark-conf",
+						"configMap": map[string]any{"name": cmName},
+					}},
+				},
+			},
+		},
+	}
+}

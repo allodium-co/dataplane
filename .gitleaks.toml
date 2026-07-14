@@ -1,0 +1,41 @@
+# gitleaks configuration — secret scanning for the (soon source-available)
+# dataplane surface and the rest of the monorepo. Wired into the af9z.15
+# "scrub the dataplane surface" gate; run with:  gitleaks dir . --no-banner
+#
+# Extends the upstream default ruleset; the allowlist below suppresses
+# vetted false positives ONLY. Every entry documents why it is not a leak.
+# Do NOT add real secrets here — externalize them into k8s Secrets / TF vars.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Vetted false positives — see per-entry rationale"
+# Match regexes below against the whole line, not just the extracted secret,
+# so "<key> = <value>" reference patterns can be recognized.
+regexTarget = "line"
+
+regexes = [
+  # Kubernetes Secret NAME references (not values). The password lives in the
+  # named Secret; HCL/YAML only carries the reference. e.g. terraform
+  # data-plane module: passwordSecret = "polaris-db-secret".
+  '''passwordSecret\s*[=:]\s*["'][^"']+["']''',
+  # secretName / *Secret name references in Helm values and templates.
+  '''(secretName|tokenSecret|credentialSecret|adminClientSecret)\s*[=:]''',
+]
+
+paths = [
+  # Test fixtures use obviously-fake credentials (e.g. clientSecret
+  # "secret-789ghi", root:s3cr3t). Not real secrets; kept out of the scan.
+  '''.*_test\.go$''',
+]
+
+stopwords = [
+  # Well-known local-dev placeholder credentials. These are labeled dev
+  # defaults in chart values (overridden in every real deployment); they are
+  # not vendor secrets. Tracked separately in af9z.15 as a "force-empty vs.
+  # keep as dev default" decision.
+  "minioadmin",
+  "pgadmin",
+  "s3cr3t",
+]

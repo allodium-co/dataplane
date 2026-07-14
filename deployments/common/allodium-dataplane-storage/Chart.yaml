@@ -1,0 +1,9 @@
+apiVersion: v2
+name: allodium-dataplane-storage
+description: Data plane — storage namespace (postgres)
+type: application
+version: 0.1.0
+dependencies:
+  - name: allodium-dataplane-postgres
+    version: "0.1.0"
+    repository: "file://../../../charts/allodium-dataplane-postgres"

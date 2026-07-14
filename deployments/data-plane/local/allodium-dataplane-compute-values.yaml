@@ -1,0 +1,115 @@
+# Data plane compute — local Kind overrides (on top of base).
+# Local-specific delta only: images, MinIO endpoints, trimmed resources, local agent config.
+
+# Allow the agent egress to the kube-apiserver. In this kind-on-podman cluster
+# the control-plane node (and thus the apiserver endpoint :6443) lives on the
+# podman network 10.89.0.0/24; Calico enforces egress against that post-DNAT
+# endpoint. Without this the agent's reconciler and usage reporter time out.
+networkPolicy:
+  apiServer:
+    cidrs:
+      - 10.89.0.0/24
+
+polaris:
+  # Pin the ROOT catalog credential to the well-known dev value so out-of-band
+  # local consumers that hardcode it keep working — the local control-plane UI
+  # (make dev-workspace: ICEBERG_CREDENTIAL=root:s3cr3t). Published charts leave
+  # this empty (auto-generated). The agent no longer uses root — it reads the
+  # least-privilege trino/spark principals from the catalog-credentials Secret.
+  # (The Trino principal's secret is Polaris-generated, so it cannot be pinned.)
+  catalogCredentials:
+    rootSecret: "s3cr3t"
+  resources:
+    requests:
+      memory: "512Mi"
+      cpu: "250m"
+  s3:
+    endpoint: "http://minio.default.svc.cluster.local:9000"
+  persistence:
+    postgres:
+      # allodium-dataplane-storage and allodium-dataplane-compute land in the same tenant-* namespace, so
+      # postgres is reachable by its plain service name.
+      host: postgres
+      passwordSecret: ""
+      password: "pgadmin"
+  waitForPostgres:
+    host: postgres
+    port: 5432
+  ingress:
+    enabled: true
+    className: nginx
+    host: polaris.localhost
+
+trino:
+  coordinator:
+    heapSizeGb: 2
+    maxQueryMemoryPerNode: "768MB"
+    heapHeadroom: "512MB"
+    resources:
+      requests:
+        memory: "1.5Gi"
+        cpu: "500m"
+      limits:
+        memory: "3Gi"
+  worker:
+    resources:
+      requests:
+        memory: "1.5Gi"
+        cpu: "500m"
+      limits:
+        memory: "3Gi"
+  ingress:
+    enabled: true
+    className: nginx
+    host: trino.localhost
+  s3:
+    endpoint: "http://minio.default.svc.cluster.local:9000"
+
+spark:
+  image:
+    repository: "localhost/spark-connect"
+    tag: "4.0.0"
+    pullPolicy: Never
+  sparkConnect:
+    resources:
+      requests:
+        memory: "1Gi"
+        cpu: "500m"
+      limits:
+        memory: "2Gi"
+  s3:
+    endpoint: "http://minio.default.svc.cluster.local:9000"
+
+allodium-agent:
+  enabled: true
+  image:
+    repository: "localhost/allodium-agent"
+    tag: "latest"
+    pullPolicy: Never
+  controlPlaneUrl: "allodium-workspace.allodium-controlplane.svc.cluster.local:50051"
+  agentId: "local-kind"
+  # tenantId and k8sNamespace are injected per-tenant by 'make up-tenant --set'
+  compute:
+    trinoImage: "trinodb/trino:469"
+    sparkImage: "localhost/spark-connect:4.0.0"
+    sparkServiceAccount: "spark"
+    # polaris is in the same tenant namespace; use unqualified service name
+    icebergRestUrl: "http://polaris:8181/api/catalog"
+    # Catalog credentials come from the polaris-catalog-credentials Secret
+    # (least-privilege trino/spark principals), not a plaintext root value.
+    # See allodium-agent chart compute.catalogCredentialSecret defaults.
+    icebergScope: "PRINCIPAL_ROLE:ALL"
+    catalogName: "lakehouse"
+    warehouse: "s3://lakehouse"
+    s3Endpoint: "http://minio.default.svc.cluster.local:9000"
+    s3AccessKey: "minioadmin"
+    s3SecretKey: "minioadmin"
+  reconciler:
+    clusterSpecName: "default"
+  # Default ClusterSpec bootstrap: both disabled — compute is managed via named
+  # warehouses and Spark clusters rather than the always-on default instances.
+  clusterSpec:
+    trino:
+      enabled: false
+    spark:
+      enabled: false

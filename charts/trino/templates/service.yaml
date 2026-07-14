@@ -1,0 +1,36 @@
+# External-facing service — routes to coordinator only (web UI + query submission).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trino.fullname" . }}
+  labels:
+    {{- include "trino.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "trino.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator
+---
+# Coordinator discovery service — workers use this to register with the coordinator.
+# Name must match the discovery.uri in both coordinator and worker config.properties.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trino.fullname" . }}-coordinator
+  labels:
+    {{- include "trino.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: {{ .Values.coordinator.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "trino.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: coordinator

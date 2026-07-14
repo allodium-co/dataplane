@@ -1,0 +1,10 @@
+apiVersion: v2
+name: keda
+description: KEDA (Kubernetes Event-driven Autoscaling) operator — manages ScaledObjects for Trino workers
+type: application
+version: 0.1.0
+appVersion: "2.16.0"
+dependencies:
+  - name: keda
+    repository: https://kedacore.github.io/charts
+    version: "2.16.0"

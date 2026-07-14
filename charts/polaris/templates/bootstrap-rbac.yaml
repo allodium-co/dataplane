@@ -1,0 +1,44 @@
+{{- if and .Values.catalog.enabled (or .Values.trino.principal.enabled .Values.spark.principal.enabled) }}
+{{- /*
+RBAC for the bootstrap-catalog job: it captures the Polaris-generated Trino/Spark
+principal credentials and writes them back into the catalog-credentials Secret, so
+it needs get/patch on exactly that Secret (nothing else). Normal resources are
+applied before post-install hooks, so this exists when the job runs.
+*/}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "polaris.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "polaris.labels" . | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "polaris.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "polaris.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["{{ .Values.catalogCredentials.secretName }}"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "polaris.fullname" . }}-bootstrap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "polaris.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "polaris.fullname" . }}-bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "polaris.fullname" . }}-bootstrap
+    namespace: {{ .Release.Namespace }}
+{{- end }}

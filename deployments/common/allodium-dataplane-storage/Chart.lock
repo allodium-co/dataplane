@@ -1,0 +1,6 @@
+dependencies:
+- name: allodium-dataplane-postgres
+  repository: file://../../../charts/allodium-dataplane-postgres
+  version: 0.1.0
+digest: sha256:6a5517cb06032eed0b8b38a617611e481aa455484fb7c65706f10ae9be91dac4
+generated: "2026-07-13T11:59:20.008178+02:00"
