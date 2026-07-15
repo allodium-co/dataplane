@@ -37,8 +37,9 @@ test/integration/               ← Trino/Iceberg integration + CRD schema tests
 
 ## Architecture & trust
 
-- [TARGET-ARCHITECTURE.md](TARGET-ARCHITECTURE.md) — the boundary invariant, deployment
-  topology, data-plane agent internals, identity & authorization, and the reconcile model.
+- [TARGET-ARCHITECTURE.md](TARGET-ARCHITECTURE.md) — data-plane agent internals,
+  authorization, onboarding, and the reconcile model. (Boundary invariant is
+  [docs/TRUST-BOUNDARY.md](docs/TRUST-BOUNDARY.md)'s job.)
 - [docs/TRUST-BOUNDARY.md](docs/TRUST-BOUNDARY.md) — the public trust guarantee: what can
   and cannot cross from the data plane into the control plane.
 - [docs/EXTENSION.md](docs/EXTENSION.md) — how to swap or add a compute engine (fork the
