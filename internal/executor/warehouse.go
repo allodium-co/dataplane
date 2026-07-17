@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -56,7 +55,7 @@ func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.Warehous
 	// (RequireWarehouseAuth with no identity) never leaves a half-created,
 	// unauthenticated warehouse behind — same discipline as the Validate and
 	// tenant-isolation guards above (T2/T9).
-	auth, err := e.resolveWarehouseAuth(w.ID)
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		return err
 	}
@@ -125,33 +124,6 @@ func (e *Executor) deleteWarehouseResources(ctx context.Context, warehouseID str
 		return fmt.Errorf("%s", strings.Join(errs, "; "))
 	}
 	return nil
-}
-
-func (e *Executor) waitWarehouseReady(ctx context.Context, depName string, timeout time.Duration) error {
-	path := "/apis/apps/v1/namespaces/" + e.cfg.Namespace + "/deployments/" + depName
-	deadline := time.Now().Add(timeout)
-	for {
-		if time.Now().After(deadline) {
-			return fmt.Errorf("warehouse coordinator not ready after %s", timeout)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(5 * time.Second):
-		}
-		body, status, err := e.k8s.Get(ctx, path)
-		if err != nil || status != http.StatusOK {
-			continue
-		}
-		var dep struct {
-			Status struct {
-				ReadyReplicas int `json:"readyReplicas"`
-			} `json:"status"`
-		}
-		if err := json.Unmarshal(body, &dep); err == nil && dep.Status.ReadyReplicas > 0 {
-			return nil
-		}
-	}
 }
 
 func whShortName(warehouseID string) string {
@@ -288,7 +260,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		// Inject the internal shared secret referenced by config.properties.
 		env = internalSecretEnv(pre)
 	}
-	return e.buildWhPodDeployment(w.ID, pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts, env)
+	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts, env)
 }
 
 func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
@@ -321,10 +293,10 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 	if auth.enabled {
 		env = internalSecretEnv(pre)
 	}
-	return e.buildWhPodDeployment(w.ID, workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, env)
+	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, env)
 }
 
-func (e *Executor) buildWhPodDeployment(warehouseID, depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any, env []map[string]any) map[string]any {
+func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any, env []map[string]any) map[string]any {
 	memReqMi := heapSizeGb*1024 + 512
 	memLimMi := heapSizeGb*1024 + 1024
 	container := map[string]any{

@@ -103,7 +103,7 @@ func (e *Executor) createSparkClusterResources(ctx context.Context, c domain.Spa
 	ns := e.cfg.Namespace
 	cmName := pre + "-conf"
 
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildScConfigMap(c, pre, cmName, auth)); err != nil {
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildScConfigMap(c, cmName, auth)); err != nil {
 		return fmt.Errorf("configmap: %w", err)
 	}
 	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildScService(c.ID, pre)); err != nil {
@@ -145,7 +145,7 @@ func scLabels(clusterID string) map[string]string {
 	return map[string]string{"app": scAppLabel, "cluster-id": clusterID, "managed-by": scManagedBy}
 }
 
-func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, pre, cmName string, auth sparkClusterAuth) map[string]any {
+func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, auth sparkClusterAuth) map[string]any {
 	cat := e.cfg.CatalogName
 	region := orDef(e.cfg.S3Region, "us-east-1")
 	k8sMaster := "k8s://https://kubernetes.default.svc"

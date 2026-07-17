@@ -17,14 +17,14 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-func sparkAuthCfg(tenantID string) Config {
+func sparkAuthCfg() Config {
 	return Config{
 		Namespace:           "allodium-dataplane-compute",
-		TenantID:            tenantID,
+		TenantID:            "tenant-a",
 		SparkImage:          "spark:test",
 		SparkServiceAccount: "spark-sa",
-		TrinoJWTIssuer:      "https://kc/realms/" + tenantID,
-		TrinoJWTAudience:    "spark-" + tenantID,
+		TrinoJWTIssuer:      "https://kc/realms/tenant-a",
+		TrinoJWTAudience:    "spark-tenant-a",
 		TrinoJWTJWKS:        `{"keys":[` + authTestJWK + `]}`,
 	}
 }
@@ -49,7 +49,7 @@ func containerByName(containers []map[string]any, name string) map[string]any {
 }
 
 func TestResolveSparkClusterAuth_Configured(t *testing.T) {
-	e := newTestExecutor(sparkAuthCfg("tenant-a"))
+	e := newTestExecutor(sparkAuthCfg())
 	auth, err := e.resolveSparkClusterAuth()
 	if err != nil {
 		t.Fatal(err)
@@ -76,13 +76,13 @@ func TestResolveSparkClusterAuth_Unconfigured(t *testing.T) {
 // TestBuildScConfigMap_EnvoyConfigWired verifies the auth path materialises the
 // Envoy bootstrap and rebinds Spark Connect to the internal loopback port.
 func TestBuildScConfigMap_EnvoyConfigWired(t *testing.T) {
-	e := newTestExecutor(sparkAuthCfg("tenant-a"))
+	e := newTestExecutor(sparkAuthCfg())
 	auth, err := e.resolveSparkClusterAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := domain.SparkClusterSpec{ID: "abc12345"}
-	cm := e.buildScConfigMap(c, scShortName(c.ID), scShortName(c.ID)+"-conf", auth)
+	cm := e.buildScConfigMap(c, scShortName(c.ID)+"-conf", auth)
 	data := cm["data"].(map[string]string)
 
 	if !strings.Contains(data["spark-defaults.conf"], "spark.connect.grpc.binding.port=15003") {
@@ -108,7 +108,7 @@ func TestBuildScConfigMap_EnvoyConfigWired(t *testing.T) {
 func TestBuildScConfigMap_NoAuthWhenUnconfigured(t *testing.T) {
 	e := newTestExecutor(Config{Namespace: "ns", SparkImage: "spark:test"})
 	c := domain.SparkClusterSpec{ID: "abc12345"}
-	cm := e.buildScConfigMap(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{})
+	cm := e.buildScConfigMap(c, scShortName(c.ID)+"-conf", sparkClusterAuth{})
 	data := cm["data"].(map[string]string)
 	if _, ok := data[sparkEnvoyConfigKey]; ok {
 		t.Error("no-auth path must not emit an envoy.json key")
@@ -122,7 +122,7 @@ func TestBuildScConfigMap_NoAuthWhenUnconfigured(t *testing.T) {
 // sidecar owning the exposed "grpc" port, rebinds the Spark container to the
 // internal port, and mounts the Envoy config.
 func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
-	e := newTestExecutor(sparkAuthCfg("tenant-a"))
+	e := newTestExecutor(sparkAuthCfg())
 	auth, err := e.resolveSparkClusterAuth()
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func TestEnsureSparkClusterRunning_FailClosed_NoK8sCalls(t *testing.T) {
 // same-tenant identity lets the Spark cluster be created with the auth sidecar.
 func TestEnsureSparkClusterRunning_AuthConfigured_Succeeds(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(sparkAuthCfg("tenant-a"), fake)
+	e := newWithClient(sparkAuthCfg(), fake)
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1", TenantID: "tenant-a"}); err != nil {
 		t.Fatalf("configured-auth spark cluster should be created: %v", err)
 	}

@@ -80,7 +80,7 @@ func parseJWKS(raw string) (domain.JWKS, error) {
 // resolveWarehouseAuth derives the warehouse's auth config, applying the
 // fail-closed policy. It performs no k8s IO, so callers can invoke it before any
 // resource creation (mirroring the Validate-before-k8s discipline in T2/T9).
-func (e *Executor) resolveWarehouseAuth(warehouseID string) (warehouseAuth, error) {
+func (e *Executor) resolveWarehouseAuth() (warehouseAuth, error) {
 	ti, err := e.tenantIdentity()
 	if err != nil {
 		return warehouseAuth{}, err

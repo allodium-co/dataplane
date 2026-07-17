@@ -20,14 +20,14 @@ import (
 
 const authTestJWK = `{"kty":"RSA","use":"sig","kid":"k1","alg":"RS256","n":"abc","e":"AQAB"}`
 
-func authCfg(tenantID string) Config {
+func authCfg() Config {
 	return Config{
 		Namespace:        "allodium-dataplane-compute",
-		TenantID:         tenantID,
+		TenantID:         "tenant-a",
 		TrinoImage:       "trino:test",
 		SparkImage:       "spark:test",
-		TrinoJWTIssuer:   "https://kc/realms/" + tenantID,
-		TrinoJWTAudience: "trino-" + tenantID,
+		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
+		TrinoJWTAudience: "trino-tenant-a",
 		TrinoJWTJWKS:     `{"keys":[` + authTestJWK + `]}`,
 	}
 }
@@ -43,8 +43,8 @@ func configMapData(t *testing.T, cm map[string]any) map[string]string {
 }
 
 func TestBuildWhConfigMap_JWTAuthWired(t *testing.T) {
-	e := newTestExecutor(authCfg("tenant-a"))
-	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	e := newTestExecutor(authCfg())
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,8 +82,8 @@ func TestBuildWhConfigMap_JWTAuthWired(t *testing.T) {
 }
 
 func TestBuildWhCoordDeployment_MountsJWKS(t *testing.T) {
-	e := newTestExecutor(authCfg("tenant-a"))
-	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	e := newTestExecutor(authCfg())
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func coordVolumeMounts(t *testing.T, dep map[string]any) []map[string]any {
 // up exactly as before (backward compatible for dev clusters).
 func TestBuildWhConfigMap_NoAuthWhenUnconfigured(t *testing.T) {
 	e := newTestExecutor(Config{Namespace: "ns", TenantID: "tenant-a", TrinoImage: "trino:test"})
-	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestEnsureWarehouseRunning_FailClosed_NoK8sCalls(t *testing.T) {
 // same-tenant identity lets the warehouse be created (with JWT auth wired in).
 func TestEnsureWarehouseRunning_AuthConfigured_Succeeds(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(authCfg("tenant-a"), fake)
+	e := newWithClient(authCfg(), fake)
 	spec := domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2, TenantID: "tenant-a"}
 	if err := e.EnsureWarehouseRunning(context.Background(), spec); err != nil {
 		t.Fatalf("configured-auth warehouse should be created: %v", err)
@@ -170,10 +170,10 @@ func TestEnsureWarehouseRunning_AuthConfigured_Succeeds(t *testing.T) {
 // TestResolveWarehouseAuth_BareKeyArray verifies the JWKS input can be a bare
 // key array (not only a full {"keys":[…]} document).
 func TestResolveWarehouseAuth_BareKeyArray(t *testing.T) {
-	cfg := authCfg("tenant-a")
+	cfg := authCfg()
 	cfg.TrinoJWTJWKS = `[` + authTestJWK + `]`
 	e := newTestExecutor(cfg)
-	auth, err := e.resolveWarehouseAuth("wh-1")
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,8 +186,8 @@ func TestResolveWarehouseAuth_BareKeyArray(t *testing.T) {
 // secret is referenced via Trino env substitution and its actual value never
 // appears in the (world-readable) ConfigMap — it lives only in the k8s Secret.
 func TestBuildWhConfigMap_InternalSecretNotEmbedded(t *testing.T) {
-	e := newTestExecutor(authCfg("tenant-a"))
-	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	e := newTestExecutor(authCfg())
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +239,7 @@ func TestGenerateInternalSharedSecret_Entropy(t *testing.T) {
 // (POST) with a random value carried in stringData.
 func TestEnsureInternalSecret_CreatesWhenAbsent(t *testing.T) {
 	fake := &secretFake{getStatus: http.StatusNotFound}
-	e := newWithClient(authCfg("tenant-a"), fake)
+	e := newWithClient(authCfg(), fake)
 	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +265,7 @@ func TestEnsureInternalSecret_CreatesWhenAbsent(t *testing.T) {
 // left untouched (no POST/rotation) so running Trino nodes never lose quorum.
 func TestEnsureInternalSecret_ReusesExisting(t *testing.T) {
 	fake := &secretFake{getStatus: http.StatusOK}
-	e := newWithClient(authCfg("tenant-a"), fake)
+	e := newWithClient(authCfg(), fake)
 	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestEnsureInternalSecret_ReusesExisting(t *testing.T) {
 // independent secret — recomputation from warehouse-id is impossible.
 func TestBuildWhInternalSecret_EntropyPerWarehouse(t *testing.T) {
 	fake := &secretFake{getStatus: http.StatusNotFound}
-	e := newWithClient(authCfg("tenant-a"), fake)
+	e := newWithClient(authCfg(), fake)
 	if err := e.ensureInternalSecret(context.Background(), "wh-1", "trino-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -303,8 +303,8 @@ func TestBuildWhInternalSecret_EntropyPerWarehouse(t *testing.T) {
 // TestBuildWhDeployments_InjectSecretEnv verifies both the coordinator and worker
 // deployments inject the internal secret env var from the per-warehouse Secret.
 func TestBuildWhDeployments_InjectSecretEnv(t *testing.T) {
-	e := newTestExecutor(authCfg("tenant-a"))
-	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	e := newTestExecutor(authCfg())
+	auth, err := e.resolveWarehouseAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
