@@ -1,10 +1,12 @@
 package executor
 
 import (
-	"crypto/sha256"
+	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -18,14 +20,23 @@ const jwtKeyFilePath = "/etc/trino/jwt/jwks.json"
 // jwksConfigKey is the ConfigMap data key holding the JWKS document.
 const jwksConfigKey = "jwks.json"
 
+// internalSecretEnvVar is the environment variable, injected into every Trino
+// pod from the per-warehouse k8s Secret, that carries Trino's
+// internal-communication.shared-secret. config.properties references it via
+// Trino's ${ENV:...} substitution so the actual secret value never lands in the
+// (world-readable) ConfigMap.
+const internalSecretEnvVar = "TRINO_INTERNAL_SHARED_SECRET"
+
+// internalSecretDataKey is the Secret data key holding the shared secret.
+const internalSecretDataKey = "shared-secret"
+
 // warehouseAuth is the resolved, ready-to-render authentication config for one
 // warehouse. When enabled is false the warehouse is rendered exactly as before
 // (no auth) — preserving backward compatibility for dev clusters that have no
 // tenant identity wired.
 type warehouseAuth struct {
-	trino        domain.TrinoJWTAuth
-	sharedSecret string
-	enabled      bool
+	trino   domain.TrinoJWTAuth
+	enabled bool
 }
 
 // tenantIdentity assembles the domain TenantIdentity from the agent's namespaced
@@ -86,20 +97,92 @@ func (e *Executor) resolveWarehouseAuth(warehouseID string) (warehouseAuth, erro
 		return warehouseAuth{}, err
 	}
 	return warehouseAuth{
-		trino:        trino,
-		sharedSecret: internalSharedSecret(e.cfg.TenantID, warehouseID),
-		enabled:      true,
+		trino:   trino,
+		enabled: true,
 	}, nil
 }
 
-// internalSharedSecret derives Trino's internal-communication.shared-secret,
-// which Trino requires on every node once any http-server authentication type is
-// enabled. It is derived deterministically from the tenant + warehouse IDs so it
-// is identical across coordinator and workers and stable across reconciles (a
-// changing value would churn the ConfigMap and force needless rolling restarts).
-// This secret only guards intra-cluster coordinator<->worker traffic; the
-// query-path security is the JWT auth itself.
-func internalSharedSecret(tenantID, warehouseID string) string {
-	sum := sha256.Sum256([]byte("allodium-trino-internal/" + tenantID + "/" + warehouseID))
-	return hex.EncodeToString(sum[:])
+// generateInternalSharedSecret mints Trino's internal-communication.shared-secret
+// from 32 bytes of cryptographically-random entropy (hex-encoded, 64 chars).
+// Trino requires this secret on every node once any http-server authentication
+// type is enabled; it guards intra-cluster coordinator<->worker traffic. Unlike
+// the old deterministic sha256(tenant/warehouse) derivation, this value cannot be
+// recomputed from cluster-observable labels/names/env vars — it exists only in the
+// per-warehouse k8s Secret (see ensureInternalSecret).
+func generateInternalSharedSecret() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", fmt.Errorf("generate internal shared secret: %w", err)
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// whSecretName is the per-warehouse k8s Secret holding the internal shared
+// secret. It is shared by the coordinator and worker deployments (both inject it
+// as internalSecretEnvVar) so their internal-communication.shared-secret matches.
+func whSecretName(pre string) string { return pre + "-internal" }
+
+// ensureInternalSecret guarantees the per-warehouse Secret exists, generating it
+// once with real entropy and never rotating it on subsequent reconciles: a GET
+// hit means "reuse the running value" (rotating it would break already-joined
+// nodes), so this deliberately does NOT go through applyResource, whose
+// delete-then-recreate-on-conflict path would churn the secret. It is only called
+// on the auth-enabled path, after resolveWarehouseAuth has succeeded.
+func (e *Executor) ensureInternalSecret(ctx context.Context, warehouseID, pre string) error {
+	ns := e.cfg.Namespace
+	name := whSecretName(pre)
+	_, status, err := e.k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+name)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK {
+		return nil // already provisioned — keep the value the running nodes agreed on
+	}
+	if status != http.StatusNotFound {
+		return fmt.Errorf("GET secret %s: HTTP %d", name, status)
+	}
+	secret, err := generateInternalSharedSecret()
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(e.buildWhInternalSecret(warehouseID, name, secret))
+	if err != nil {
+		return err
+	}
+	status, err = e.k8s.Post(ctx, "/api/v1/namespaces/"+ns+"/secrets", body)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusConflict {
+		return nil // raced with a concurrent reconcile — the existing value wins
+	}
+	if status >= 400 {
+		return fmt.Errorf("POST secret %s returned %d", name, status)
+	}
+	return nil
+}
+
+// buildWhInternalSecret renders the Opaque k8s Secret carrying the internal
+// shared secret. The value lives here (not in the ConfigMap) so recomputing it
+// requires Secret read access, not merely the labels/names/env vars that are
+// already visible cluster-wide.
+func (e *Executor) buildWhInternalSecret(warehouseID, name, secret string) map[string]any {
+	return map[string]any{
+		"apiVersion": "v1", "kind": "Secret",
+		"type":       "Opaque",
+		"metadata":   map[string]any{"name": name, "namespace": e.cfg.Namespace, "labels": whLabels(warehouseID)},
+		"stringData": map[string]string{internalSecretDataKey: secret},
+	}
+}
+
+// internalSecretEnv injects the internal shared secret into a Trino pod as
+// internalSecretEnvVar, sourced from the per-warehouse Secret. config.properties
+// dereferences it via ${ENV:...}.
+func internalSecretEnv(pre string) []map[string]any {
+	return []map[string]any{{
+		"name": internalSecretEnvVar,
+		"valueFrom": map[string]any{
+			"secretKeyRef": map[string]any{"name": whSecretName(pre), "key": internalSecretDataKey},
+		},
+	}}
 }

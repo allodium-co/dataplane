@@ -28,6 +28,13 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  # secrets: the agent mints the per-warehouse Trino internal-communication
+  # shared-secret with real entropy and stores it as a namespaced Secret, reading
+  # it back (get) on later reconciles so it is never rotated under running nodes,
+  # and deleting it on warehouse teardown. Still namespace-scoped — no ClusterRole.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]

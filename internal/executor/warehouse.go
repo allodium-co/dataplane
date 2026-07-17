@@ -72,6 +72,15 @@ func (e *Executor) createWarehouseResources(ctx context.Context, w domain.Wareho
 	ns := e.cfg.Namespace
 	cmName := pre + "-config"
 
+	// Provision the internal shared secret before the pods that consume it. This
+	// generates real entropy once and reuses it on every later reconcile, so the
+	// coordinator and workers agree on internal-communication.shared-secret without
+	// it being derivable from public IDs (al-5om.7).
+	if auth.enabled {
+		if err := e.ensureInternalSecret(ctx, w.ID, pre); err != nil {
+			return fmt.Errorf("internal secret: %w", err)
+		}
+	}
 	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildWhConfigMap(w, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("configmap: %w", err)
 	}
@@ -83,7 +92,7 @@ func (e *Executor) createWarehouseResources(ctx context.Context, w domain.Wareho
 	}
 	if w.WorkerMode == "static" || w.WorkerMode == "keda" {
 		workerName := pre + "-worker"
-		if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", workerName, e.buildWhWorkerDeployment(w, pre, cmName)); err != nil {
+		if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", workerName, e.buildWhWorkerDeployment(w, pre, cmName, auth)); err != nil {
 			return fmt.Errorf("worker: %w", err)
 		}
 	}
@@ -106,6 +115,7 @@ func (e *Executor) deleteWarehouseResources(ctx context.Context, warehouseID str
 		"/apis/apps/v1/namespaces/" + ns + "/deployments/" + pre,
 		"/api/v1/namespaces/" + ns + "/services/" + pre,
 		"/api/v1/namespaces/" + ns + "/configmaps/" + pre + "-config",
+		"/api/v1/namespaces/" + ns + "/secrets/" + whSecretName(pre),
 	} {
 		if err := e.k8s.Delete(ctx, path); err != nil {
 			errs = append(errs, err.Error())
@@ -185,7 +195,10 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	// shared secret is required on ALL nodes once any authentication type is on.
 	if auth.enabled {
 		coordConfig += auth.trino.Lines()
-		coordConfig += "internal-communication.shared-secret=" + auth.sharedSecret + "\n"
+		// The value is delivered as an env var from the per-warehouse k8s Secret and
+		// dereferenced by Trino's ${ENV:...} substitution, so the actual secret never
+		// lands in this (world-readable) ConfigMap (al-5om.7).
+		coordConfig += "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}\n"
 	}
 
 	jvmConfig := func(heap int) string {
@@ -226,7 +239,8 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		if auth.enabled {
 			// Workers do not terminate client requests, but the internal shared
 			// secret must match the coordinator on every node once auth is enabled.
-			workerConfig += "internal-communication.shared-secret=" + auth.sharedSecret + "\n"
+			// Same env-var indirection as the coordinator (al-5om.7).
+			workerConfig += "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}\n"
 		}
 		data["worker-config.properties"] = workerConfig
 		data["worker-node.properties"] = "node.environment=production\n"
@@ -265,16 +279,19 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
+	var env []map[string]any
 	if auth.enabled {
 		// Mount the JWKS document where the JWT authenticator's key-file points.
 		mounts = append(mounts, map[string]any{
 			"name": "config", "mountPath": auth.trino.KeyFilePath, "subPath": jwksConfigKey,
 		})
+		// Inject the internal shared secret referenced by config.properties.
+		env = internalSecretEnv(pre)
 	}
-	return e.buildWhPodDeployment(w.ID, pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts)
+	return e.buildWhPodDeployment(w.ID, pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts, env)
 }
 
-func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName string) map[string]any {
+func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	heapSizeGb := w.WorkerHeapSizeGb
 	if heapSizeGb <= 0 {
 		heapSizeGb = w.HeapSizeGb
@@ -300,12 +317,36 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	return e.buildWhPodDeployment(w.ID, workerName, cmName, heapSizeGb, replicas, labels, selector, mounts)
+	var env []map[string]any
+	if auth.enabled {
+		env = internalSecretEnv(pre)
+	}
+	return e.buildWhPodDeployment(w.ID, workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, env)
 }
 
-func (e *Executor) buildWhPodDeployment(warehouseID, depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any) map[string]any {
+func (e *Executor) buildWhPodDeployment(warehouseID, depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any, env []map[string]any) map[string]any {
 	memReqMi := heapSizeGb*1024 + 512
 	memLimMi := heapSizeGb*1024 + 1024
+	container := map[string]any{
+		"name": "trino", "image": e.cfg.TrinoImage, "imagePullPolicy": "IfNotPresent",
+		"ports": []map[string]any{{"name": "http", "containerPort": trinoPort, "protocol": "TCP"}},
+		"readinessProbe": map[string]any{
+			"httpGet":             map[string]any{"path": "/v1/info", "port": "http"},
+			"initialDelaySeconds": 20, "periodSeconds": 10,
+		},
+		"livenessProbe": map[string]any{
+			"httpGet":             map[string]any{"path": "/v1/info", "port": "http"},
+			"initialDelaySeconds": 30, "periodSeconds": 20,
+		},
+		"resources": map[string]any{
+			"requests": map[string]any{"memory": fmt.Sprintf("%dMi", memReqMi), "cpu": "500m"},
+			"limits":   map[string]any{"memory": fmt.Sprintf("%dMi", memLimMi)},
+		},
+		"volumeMounts": mounts,
+	}
+	if len(env) > 0 {
+		container["env"] = env
+	}
 	return map[string]any{
 		"apiVersion": "apps/v1", "kind": "Deployment",
 		"metadata": map[string]any{"name": depName, "namespace": e.cfg.Namespace, "labels": labels},
@@ -315,24 +356,8 @@ func (e *Executor) buildWhPodDeployment(warehouseID, depName, cmName string, hea
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
 				"spec": map[string]any{
-					"containers": []map[string]any{{
-						"name": "trino", "image": e.cfg.TrinoImage, "imagePullPolicy": "IfNotPresent",
-						"ports": []map[string]any{{"name": "http", "containerPort": trinoPort, "protocol": "TCP"}},
-						"readinessProbe": map[string]any{
-							"httpGet":             map[string]any{"path": "/v1/info", "port": "http"},
-							"initialDelaySeconds": 20, "periodSeconds": 10,
-						},
-						"livenessProbe": map[string]any{
-							"httpGet":             map[string]any{"path": "/v1/info", "port": "http"},
-							"initialDelaySeconds": 30, "periodSeconds": 20,
-						},
-						"resources": map[string]any{
-							"requests": map[string]any{"memory": fmt.Sprintf("%dMi", memReqMi), "cpu": "500m"},
-							"limits":   map[string]any{"memory": fmt.Sprintf("%dMi", memLimMi)},
-						},
-						"volumeMounts": mounts,
-					}},
-					"volumes": []map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}},
+					"containers": []map[string]any{container},
+					"volumes":    []map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}},
 				},
 			},
 		},

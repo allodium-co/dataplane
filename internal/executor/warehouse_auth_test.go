@@ -8,7 +8,10 @@ package executor
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"net/http"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -179,16 +182,180 @@ func TestResolveWarehouseAuth_BareKeyArray(t *testing.T) {
 	}
 }
 
-// TestInternalSharedSecret_StableAndScoped verifies the internal secret is
-// deterministic (no ConfigMap churn across reconciles) and differs per warehouse.
-func TestInternalSharedSecret_StableAndScoped(t *testing.T) {
-	a1 := internalSharedSecret("t", "wh-1")
-	a2 := internalSharedSecret("t", "wh-1")
-	b := internalSharedSecret("t", "wh-2")
-	if a1 != a2 {
-		t.Error("shared secret must be stable across calls")
+// TestBuildWhConfigMap_InternalSecretNotEmbedded verifies the internal shared
+// secret is referenced via Trino env substitution and its actual value never
+// appears in the (world-readable) ConfigMap — it lives only in the k8s Secret.
+func TestBuildWhConfigMap_InternalSecretNotEmbedded(t *testing.T) {
+	e := newTestExecutor(authCfg("tenant-a"))
+	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if a1 == b {
-		t.Error("shared secret must differ per warehouse")
+	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, WorkerMode: "static", WorkerHeapSizeGb: 2}
+	data := configMapData(t, e.buildWhConfigMap(spec, whShortName(spec.ID), "cm", auth))
+
+	want := "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}"
+	for _, key := range []string{"config.properties", "worker-config.properties"} {
+		if !strings.Contains(data[key], want) {
+			t.Errorf("%s must reference the secret via env substitution:\n%s", key, data[key])
+		}
+	}
+	// No ConfigMap value may contain a raw 64-hex-char secret literal.
+	for k, v := range data {
+		if hexSecretRE.MatchString(v) {
+			t.Errorf("ConfigMap key %q appears to embed a raw secret value: %s", k, v)
+		}
 	}
 }
+
+// hexSecretRE matches a standalone 64-char lowercase hex string (the shape of a
+// generated internal shared secret) so tests can assert it is never rendered
+// into a ConfigMap.
+var hexSecretRE = regexp.MustCompile(`(?:^|[^0-9a-f])[0-9a-f]{64}(?:[^0-9a-f]|$)`)
+
+// TestGenerateInternalSharedSecret_Entropy verifies the secret carries real
+// entropy: it is 64 hex chars and two draws differ.
+func TestGenerateInternalSharedSecret_Entropy(t *testing.T) {
+	a, err := generateInternalSharedSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := generateInternalSharedSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a) != 64 {
+		t.Errorf("expected 64 hex chars, got %d: %q", len(a), a)
+	}
+	if a == b {
+		t.Error("two generated secrets must differ (real entropy)")
+	}
+	if _, err := hex.DecodeString(a); err != nil {
+		t.Errorf("secret must be valid hex: %v", err)
+	}
+}
+
+// TestEnsureInternalSecret_CreatesWhenAbsent verifies a missing Secret is created
+// (POST) with a random value carried in stringData.
+func TestEnsureInternalSecret_CreatesWhenAbsent(t *testing.T) {
+	fake := &secretFake{getStatus: http.StatusNotFound}
+	e := newWithClient(authCfg("tenant-a"), fake)
+	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.postBodies) != 1 {
+		t.Fatalf("expected exactly one secret POST, got %d", len(fake.postBodies))
+	}
+	var sec struct {
+		Kind       string            `json:"kind"`
+		StringData map[string]string `json:"stringData"`
+	}
+	if err := json.Unmarshal(fake.postBodies[0], &sec); err != nil {
+		t.Fatal(err)
+	}
+	if sec.Kind != "Secret" {
+		t.Errorf("expected a Secret, got %q", sec.Kind)
+	}
+	if v := sec.StringData[internalSecretDataKey]; len(v) != 64 {
+		t.Errorf("secret value must be 64-hex entropy, got %q", v)
+	}
+}
+
+// TestEnsureInternalSecret_ReusesExisting verifies an already-present Secret is
+// left untouched (no POST/rotation) so running Trino nodes never lose quorum.
+func TestEnsureInternalSecret_ReusesExisting(t *testing.T) {
+	fake := &secretFake{getStatus: http.StatusOK}
+	e := newWithClient(authCfg("tenant-a"), fake)
+	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.postBodies) != 0 {
+		t.Errorf("existing secret must not be rewritten/rotated, got %d POSTs", len(fake.postBodies))
+	}
+}
+
+// TestBuildWhInternalSecret_EntropyPerWarehouse verifies each warehouse gets an
+// independent secret — recomputation from warehouse-id is impossible.
+func TestBuildWhInternalSecret_EntropyPerWarehouse(t *testing.T) {
+	fake := &secretFake{getStatus: http.StatusNotFound}
+	e := newWithClient(authCfg("tenant-a"), fake)
+	if err := e.ensureInternalSecret(context.Background(), "wh-1", "trino-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ensureInternalSecret(context.Background(), "wh-2", "trino-2"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.postBodies) != 2 {
+		t.Fatalf("expected two secret POSTs, got %d", len(fake.postBodies))
+	}
+	extract := func(b []byte) string {
+		var s struct {
+			StringData map[string]string `json:"stringData"`
+		}
+		_ = json.Unmarshal(b, &s)
+		return s.StringData[internalSecretDataKey]
+	}
+	if extract(fake.postBodies[0]) == extract(fake.postBodies[1]) {
+		t.Error("distinct warehouses must get distinct secret values")
+	}
+}
+
+// TestBuildWhDeployments_InjectSecretEnv verifies both the coordinator and worker
+// deployments inject the internal secret env var from the per-warehouse Secret.
+func TestBuildWhDeployments_InjectSecretEnv(t *testing.T) {
+	e := newTestExecutor(authCfg("tenant-a"))
+	auth, err := e.resolveWarehouseAuth("wh-abc12345")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, WorkerMode: "static", WorkerHeapSizeGb: 2}
+	pre := whShortName(spec.ID)
+	for _, dep := range []map[string]any{
+		e.buildWhCoordDeployment(spec, pre, "cm", auth),
+		e.buildWhWorkerDeployment(spec, pre, "cm", auth),
+	} {
+		if !hasInternalSecretEnv(t, dep, pre) {
+			t.Errorf("deployment missing %s env from secret %s", internalSecretEnvVar, whSecretName(pre))
+		}
+	}
+}
+
+func hasInternalSecretEnv(t *testing.T, dep map[string]any, pre string) bool {
+	t.Helper()
+	spec := dep["spec"].(map[string]any)
+	tmpl := spec["template"].(map[string]any)
+	podSpec := tmpl["spec"].(map[string]any)
+	container := podSpec["containers"].([]map[string]any)[0]
+	env, ok := container["env"].([]map[string]any)
+	if !ok {
+		return false
+	}
+	for _, ev := range env {
+		if ev["name"] != internalSecretEnvVar {
+			continue
+		}
+		vf, _ := ev["valueFrom"].(map[string]any)
+		skr, _ := vf["secretKeyRef"].(map[string]any)
+		if skr["name"] == whSecretName(pre) && skr["key"] == internalSecretDataKey {
+			return true
+		}
+	}
+	return false
+}
+
+// secretFake is a k8sAPI fake specialised for the internal-secret flow: GET
+// returns a fixed status, POST records bodies.
+type secretFake struct {
+	getStatus  int
+	postBodies [][]byte
+}
+
+func (f *secretFake) Get(context.Context, string) ([]byte, int, error) {
+	return nil, f.getStatus, nil
+}
+func (f *secretFake) Post(_ context.Context, _ string, body []byte) (int, error) {
+	f.postBodies = append(f.postBodies, body)
+	return http.StatusCreated, nil
+}
+func (f *secretFake) Delete(context.Context, string) error        { return nil }
+func (f *secretFake) Patch(context.Context, string, []byte) error { return nil }
