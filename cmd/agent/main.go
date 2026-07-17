@@ -56,6 +56,13 @@ func main() {
 		TrinoJWTAudience:     os.Getenv("TRINO_JWT_AUDIENCE"),
 		TrinoJWTJWKS:         os.Getenv("TRINO_JWT_JWKS"),
 		RequireWarehouseAuth: envBool("WAREHOUSE_REQUIRE_AUTH"),
+		// gRPC-path auth for agent-spawned Spark Connect clusters. The identity is
+		// the same TenantSpec.identity.* data as Trino (TRINO_JWT_* above) —
+		// enforced by an Envoy jwt_authn sidecar since Spark Connect has no native
+		// JWKS validation. SPARK_REQUIRE_AUTH=true fails Spark cluster creation
+		// closed when no identity is configured — set it in production.
+		SparkAuthProxyImage:     os.Getenv("SPARK_AUTH_PROXY_IMAGE"),
+		RequireSparkClusterAuth: envBool("SPARK_REQUIRE_AUTH"),
 	})
 	if err != nil {
 		slog.Error("failed to init executor", "err", err)

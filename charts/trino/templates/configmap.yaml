@@ -17,7 +17,15 @@ data:
     node-scheduler.include-coordinator=false
     http-server.http.port={{ .Values.coordinator.port }}
     discovery.uri=http://{{ include "trino.fullname" . }}-coordinator:{{ .Values.coordinator.port }}
+    {{- if .Values.auth.jwt.enabled }}
+    # Web UI is disabled under JWT auth: Trino's browser login needs an
+    # interactive form authenticator (PASSWORD/OAUTH2), which JWT is not, so the
+    # UI would only render an unusable login page. API access with Bearer tokens
+    # is unaffected. Re-enable by adding a form authenticator alongside JWT.
+    web-ui.enabled=false
+    {{- else }}
     web-ui.enabled=true
+    {{- end }}
     http-server.process-forwarded=true
     query.max-memory-per-node={{ .Values.coordinator.maxQueryMemoryPerNode }}
     memory.heap-headroom-per-node={{ .Values.coordinator.heapHeadroom }}

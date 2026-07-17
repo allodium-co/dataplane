@@ -97,6 +97,19 @@ compute:
     jwksJson: ""
     requireAuth: false
 
+  # gRPC-path auth for agent-spawned Spark Connect clusters. Spark Connect has no
+  # native JWKS/issuer/audience validation, so the SAME tenant identity above
+  # (jwt.issuer/audience/jwksJson) is enforced by an Envoy jwt_authn sidecar that
+  # fronts the gRPC port; the Spark Connect server is rebound to a loopback-only
+  # internal port. requireAuth=true makes Spark cluster creation fail closed when
+  # no identity is set, so a production data plane can never start an
+  # unauthenticated Spark Connect endpoint. authProxyImage overrides the Envoy
+  # sidecar image (pin a digest / mirror it in a private registry); empty uses the
+  # built-in default.
+  spark:
+    authProxyImage: ""
+    requireAuth: false
+
 # Reconciler: set clusterSpecName to enable the operator-style CRD watch loop.
 # When set, the agent watches the named ClusterSpec CR and converges workloads
 # to match the declared desired state on startup and on every CRD change.

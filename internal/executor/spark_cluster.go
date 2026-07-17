@@ -7,8 +7,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 const (
@@ -50,7 +50,15 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 	if e.cfg.TenantID != "" && c.TenantID != "" && c.TenantID != e.cfg.TenantID {
 		return fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", c.TenantID, e.cfg.TenantID)
 	}
-	return e.createSparkClusterResources(ctx, c)
+	// Resolve gRPC-path auth before any k8s call so a fail-closed policy
+	// (RequireSparkClusterAuth with no identity) never leaves a half-created,
+	// unauthenticated Spark Connect endpoint behind — same discipline as the
+	// Validate and tenant-isolation guards above (T2/T9).
+	auth, err := e.resolveSparkClusterAuth()
+	if err != nil {
+		return err
+	}
+	return e.createSparkClusterResources(ctx, c, auth)
 }
 
 func (e *Executor) EnsureSparkClusterStopped(ctx context.Context, clusterID string) error {
@@ -90,18 +98,18 @@ func (e *Executor) RunningSparkClusterIDs(ctx context.Context) []string {
 	return ids
 }
 
-func (e *Executor) createSparkClusterResources(ctx context.Context, c domain.SparkClusterSpec) error {
+func (e *Executor) createSparkClusterResources(ctx context.Context, c domain.SparkClusterSpec, auth sparkClusterAuth) error {
 	pre := scShortName(c.ID)
 	ns := e.cfg.Namespace
 	cmName := pre + "-conf"
 
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildScConfigMap(c, pre, cmName)); err != nil {
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildScConfigMap(c, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("configmap: %w", err)
 	}
 	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildScService(c.ID, pre)); err != nil {
 		return fmt.Errorf("service: %w", err)
 	}
-	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildScDeployment(c, pre, cmName)); err != nil {
+	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildScDeployment(c, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("deployment: %w", err)
 	}
 	return nil
@@ -137,7 +145,7 @@ func scLabels(clusterID string) map[string]string {
 	return map[string]string{"app": scAppLabel, "cluster-id": clusterID, "managed-by": scManagedBy}
 }
 
-func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, pre, cmName string) map[string]any {
+func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, pre, cmName string, auth sparkClusterAuth) map[string]any {
 	cat := e.cfg.CatalogName
 	region := orDef(e.cfg.S3Region, "us-east-1")
 	k8sMaster := "k8s://https://kubernetes.default.svc"
@@ -195,6 +203,16 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, pre, cmName strin
 		region, e.cfg.S3AccessKey, e.cfg.S3SecretKey,
 	)
 
+	data := map[string]string{"spark-defaults.conf": sparkDefaults}
+	if auth.enabled {
+		// Rebind the Spark Connect gRPC server to a loopback-facing internal port so
+		// the only externally-reachable path is the Envoy sidecar, which validates
+		// the tenant JWT first. The Envoy bootstrap is materialised as a ConfigMap
+		// key and mounted into the sidecar (auth.spark.ConfigPath).
+		data["spark-defaults.conf"] += fmt.Sprintf("spark.connect.grpc.binding.port=%d\n", auth.spark.UpstreamPort)
+		data[sparkEnvoyConfigKey] = auth.spark.EnvoyConfig
+	}
+
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "ConfigMap",
@@ -203,7 +221,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, pre, cmName strin
 			"namespace": e.cfg.Namespace,
 			"labels":    scLabels(c.ID),
 		},
-		"data": map[string]string{"spark-defaults.conf": sparkDefaults},
+		"data": data,
 	}
 }
 
@@ -224,7 +242,7 @@ func (e *Executor) buildScService(clusterID, pre string) map[string]any {
 	}
 }
 
-func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName string) map[string]any {
+func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName string, auth sparkClusterAuth) map[string]any {
 	labels := scLabels(c.ID)
 	selector := map[string]string{"app": scAppLabel, "cluster-id": c.ID}
 
@@ -246,6 +264,79 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		startCmd += " --packages " + strings.Join(c.Packages, ",")
 	}
 
+	// When auth is enabled the Spark Connect server binds to the loopback-facing
+	// internal port and the Envoy sidecar owns the exposed "grpc" port (which the
+	// Service targets by name), so every session must present a valid tenant JWT
+	// before reaching Spark. When disabled, Spark keeps the "grpc" port directly
+	// (unchanged, backward-compatible dev rendering).
+	sparkPort := sparkConnectPort
+	sparkPortName := "grpc"
+	if auth.enabled {
+		sparkPort = auth.spark.UpstreamPort
+		sparkPortName = "grpc-internal"
+	}
+
+	sparkContainer := map[string]any{
+		"name":            pre,
+		"image":           e.cfg.SparkImage,
+		"imagePullPolicy": "Never",
+		"command":         []string{"/bin/bash", "-c"},
+		"args":            []string{startCmd},
+		"env": []map[string]any{
+			{"name": "SPARK_HOME", "value": "/opt/spark"},
+			{"name": "PYSPARK_PYTHON", "value": "/usr/bin/python3"},
+			{"name": "PYSPARK_DRIVER_PYTHON", "value": "/usr/bin/python3"},
+			{
+				"name": "MY_POD_IP",
+				"valueFrom": map[string]any{
+					"fieldRef": map[string]any{"fieldPath": "status.podIP"},
+				},
+			},
+		},
+		"ports": []map[string]any{
+			{"name": sparkPortName, "containerPort": sparkPort, "protocol": "TCP"},
+		},
+		"readinessProbe": map[string]any{
+			"tcpSocket":           map[string]any{"port": sparkPort},
+			"initialDelaySeconds": 20,
+			"periodSeconds":       10,
+		},
+		"livenessProbe": map[string]any{
+			"tcpSocket":           map[string]any{"port": sparkPort},
+			"initialDelaySeconds": 30,
+			"periodSeconds":       20,
+		},
+		"resources": map[string]any{
+			"requests": map[string]any{
+				"memory": fmt.Sprintf("%dGi", driverMemGB),
+				"cpu":    fmt.Sprintf("%dm", driverVCPUs*250),
+			},
+			"limits": map[string]any{
+				"memory": fmt.Sprintf("%dGi", driverMemGB),
+				"cpu":    fmt.Sprintf("%d", driverVCPUs),
+			},
+		},
+		"volumeMounts": []map[string]any{
+			{"name": "spark-conf", "mountPath": "/etc/spark/conf"},
+		},
+	}
+
+	containers := []map[string]any{sparkContainer}
+	volumes := []map[string]any{{
+		"name":      "spark-conf",
+		"configMap": map[string]any{"name": cmName},
+	}}
+	if auth.enabled {
+		containers = append(containers, e.buildScAuthProxyContainer(auth))
+		volumes = append(volumes, map[string]any{
+			"name": "envoy-conf",
+			"configMap": map[string]any{
+				"name":  cmName,
+				"items": []map[string]any{{"key": sparkEnvoyConfigKey, "path": sparkEnvoyConfigKey}},
+			},
+		})
+	}
+
 	return map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "Deployment",
@@ -261,56 +352,47 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 				"metadata": map[string]any{"labels": labels},
 				"spec": map[string]any{
 					"serviceAccountName": e.cfg.SparkServiceAccount,
-					"containers": []map[string]any{{
-						"name":            pre,
-						"image":           e.cfg.SparkImage,
-						"imagePullPolicy": "Never",
-						"command":         []string{"/bin/bash", "-c"},
-						"args":            []string{startCmd},
-						"env": []map[string]any{
-							{"name": "SPARK_HOME", "value": "/opt/spark"},
-							{"name": "PYSPARK_PYTHON", "value": "/usr/bin/python3"},
-							{"name": "PYSPARK_DRIVER_PYTHON", "value": "/usr/bin/python3"},
-							{
-								"name": "MY_POD_IP",
-								"valueFrom": map[string]any{
-									"fieldRef": map[string]any{"fieldPath": "status.podIP"},
-								},
-							},
-						},
-						"ports": []map[string]any{
-							{"name": "grpc", "containerPort": sparkConnectPort, "protocol": "TCP"},
-						},
-						"readinessProbe": map[string]any{
-							"tcpSocket":           map[string]any{"port": sparkConnectPort},
-							"initialDelaySeconds": 20,
-							"periodSeconds":       10,
-						},
-						"livenessProbe": map[string]any{
-							"tcpSocket":           map[string]any{"port": sparkConnectPort},
-							"initialDelaySeconds": 30,
-							"periodSeconds":       20,
-						},
-						"resources": map[string]any{
-							"requests": map[string]any{
-								"memory": fmt.Sprintf("%dGi", driverMemGB),
-								"cpu":    fmt.Sprintf("%dm", driverVCPUs*250),
-							},
-							"limits": map[string]any{
-								"memory": fmt.Sprintf("%dGi", driverMemGB),
-								"cpu":    fmt.Sprintf("%d", driverVCPUs),
-							},
-						},
-						"volumeMounts": []map[string]any{
-							{"name": "spark-conf", "mountPath": "/etc/spark/conf"},
-						},
-					}},
-					"volumes": []map[string]any{{
-						"name":      "spark-conf",
-						"configMap": map[string]any{"name": cmName},
-					}},
+					"containers":         containers,
+					"volumes":            volumes,
 				},
 			},
+		},
+	}
+}
+
+// buildScAuthProxyContainer renders the Envoy sidecar that terminates the exposed
+// Spark Connect gRPC port and validates the tenant JWT (jwt_authn) before
+// forwarding to the loopback Spark Connect server. It owns the "grpc" port name
+// the Service targets, so with auth enabled no traffic reaches Spark without a
+// valid token.
+func (e *Executor) buildScAuthProxyContainer(auth sparkClusterAuth) map[string]any {
+	return map[string]any{
+		"name":            "auth-proxy",
+		"image":           e.sparkAuthProxyImage(),
+		"imagePullPolicy": "IfNotPresent",
+		// Explicit command bypasses the image's entrypoint wrapper so the config
+		// path is unambiguous across Envoy image variants.
+		"command": []string{"envoy"},
+		"args":    []string{"-c", auth.spark.ConfigPath},
+		"ports": []map[string]any{
+			{"name": "grpc", "containerPort": auth.spark.ListenPort, "protocol": "TCP"},
+		},
+		"readinessProbe": map[string]any{
+			"tcpSocket":           map[string]any{"port": auth.spark.ListenPort},
+			"initialDelaySeconds": 15,
+			"periodSeconds":       10,
+		},
+		"livenessProbe": map[string]any{
+			"tcpSocket":           map[string]any{"port": auth.spark.ListenPort},
+			"initialDelaySeconds": 30,
+			"periodSeconds":       20,
+		},
+		"resources": map[string]any{
+			"requests": map[string]any{"memory": "64Mi", "cpu": "50m"},
+			"limits":   map[string]any{"memory": "128Mi"},
+		},
+		"volumeMounts": []map[string]any{
+			{"name": "envoy-conf", "mountPath": auth.spark.ConfigPath, "subPath": sparkEnvoyConfigKey},
 		},
 	}
 }

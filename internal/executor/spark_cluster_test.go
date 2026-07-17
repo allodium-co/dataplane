@@ -14,7 +14,7 @@ func TestBuildScDeployment_NoPackages(t *testing.T) {
 		SparkServiceAccount: "spark-sa",
 	})
 	c := domain.SparkClusterSpec{ID: "abc12345"}
-	dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf")
+	dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{})
 
 	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	containers := podSpec["containers"].([]map[string]any)
@@ -40,7 +40,7 @@ func TestBuildScDeployment_WithPackages(t *testing.T) {
 		ID:       "abc12345",
 		Packages: []string{"org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.0", "io.delta:delta-core_2.12:3.0.0"},
 	}
-	dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf")
+	dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{})
 
 	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	containers := podSpec["containers"].([]map[string]any)
@@ -66,7 +66,7 @@ func TestScShortName(t *testing.T) {
 func TestBuildScDeployment_DefaultResources(t *testing.T) {
 	e := newTestExecutor(Config{Namespace: "allodium-dataplane-compute", SparkImage: "spark:test", SparkServiceAccount: "spark-sa"})
 	c := domain.SparkClusterSpec{ID: "abc12345"} // zero driver config → defaults
-	dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf")
+	dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{})
 
 	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
 	containers := podSpec["containers"].([]map[string]any)

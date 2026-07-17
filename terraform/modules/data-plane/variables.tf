@@ -76,3 +76,33 @@ variable "enrollment_token" {
   type        = string
   sensitive   = true
 }
+
+# Query-path JWT identity for agent-spawned Trino warehouses. Carries the tenant's
+# TenantSpec.identity.* (issuer/audience/jwks) into the agent so it can validate
+# JWTs on the direct data-plane query path. Onboarding/control-plane populates
+# these from the same identity data the TenantSpec models (see al-5om.10, which
+# generates tfvars matching these exact names — do NOT rename without updating it).
+# All default to a no-auth posture so existing tenants render exactly as today.
+variable "jwt_issuer" {
+  description = "OIDC issuer (iss) the agent-spawned Trino warehouse validates JWTs against. Empty = no query-path JWT identity configured (today's default)."
+  type        = string
+  default     = ""
+}
+
+variable "jwt_audience" {
+  description = "Expected JWT audience (aud) for agent-spawned Trino warehouses. Empty = no audience check (today's default)."
+  type        = string
+  default     = ""
+}
+
+variable "jwks_json" {
+  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Empty = no verification keys (today's default)."
+  type        = string
+  default     = ""
+}
+
+variable "require_auth" {
+  description = "Fail closed: when true, agent-spawned Trino warehouse creation fails if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse. Defaults false to stay backward compatible with tenants that don't set identity (today's no-auth rendering)."
+  type        = bool
+  default     = false
+}

@@ -153,6 +153,13 @@ spec:
               value: {{ .Values.compute.jwt.jwksJson | quote }}
             - name: WAREHOUSE_REQUIRE_AUTH
               value: {{ .Values.compute.jwt.requireAuth | quote }}
+            # gRPC-path auth for agent-spawned Spark Connect clusters. Reuses the
+            # same TenantSpec identity.* (TRINO_JWT_* above) — enforced by an Envoy
+            # jwt_authn sidecar since Spark Connect has no native JWKS validation.
+            - name: SPARK_AUTH_PROXY_IMAGE
+              value: {{ .Values.compute.spark.authProxyImage | quote }}
+            - name: SPARK_REQUIRE_AUTH
+              value: {{ .Values.compute.spark.requireAuth | quote }}
             - name: CLUSTER_SPEC_NAME
               value: {{ .Values.reconciler.clusterSpecName | quote }}
             - name: AGENT_VERSION

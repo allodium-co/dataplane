@@ -12,6 +12,19 @@
 AGENT_IMAGE := localhost/allodium-agent:latest
 SPARK_IMAGE := localhost/spark-connect:4.0.0
 
+# Optional query-path JWT identity for local end-to-end auth testing. Names mirror
+# the terraform/modules/data-plane variables (jwt_issuer, jwt_audience, jwks_json,
+# require_auth) so the local inner loop exercises the same values production sets.
+# ALL unset by default => the agent renders exactly as today (no-auth). Set any of:
+#   make up-tenant TENANT=acme JWT_ISSUER=https://kc/realms/acme JWT_AUDIENCE=trino \
+#     JWKS_JSON="$$(cat jwks.json)" REQUIRE_AUTH=true
+# JWKS_JSON is a raw JSON string (RFC 7517); it is injected via a temp file +
+# helm --set-file so its commas/braces are never mangled by --set comma-splitting.
+JWT_ISSUER   ?=
+JWT_AUDIENCE ?=
+JWKS_JSON    ?=
+REQUIRE_AUTH ?=
+
 DP_BASE  := deployments/data-plane/base
 DP_LOCAL := deployments/data-plane/local
 
@@ -58,12 +71,24 @@ up-tenant:
 		-f $(DP_LOCAL)/allodium-dataplane-storage-values.yaml \
 		--timeout 5m
 	helm dependency update $(COMMON)/allodium-dataplane-compute
-	helm upgrade --install allodium-dataplane-compute $(COMMON)/allodium-dataplane-compute \
+	@AUTH_ARGS=""; JWKS_TMP=""; \
+	 trap '[ -n "$$JWKS_TMP" ] && rm -f "$$JWKS_TMP"' EXIT; \
+	 if [ -n "$(JWT_ISSUER)" ]; then \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.issuer=$(JWT_ISSUER)"; fi; \
+	 if [ -n "$(JWT_AUDIENCE)" ]; then \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.audience=$(JWT_AUDIENCE)"; fi; \
+	 if [ -n "$(REQUIRE_AUTH)" ]; then \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.requireAuth=$(REQUIRE_AUTH)"; fi; \
+	 if [ -n '$(JWKS_JSON)' ]; then \
+	   JWKS_TMP="$$(mktemp)"; printf '%s' '$(JWKS_JSON)' > "$$JWKS_TMP"; \
+	   AUTH_ARGS="$$AUTH_ARGS --set-file allodium-agent.compute.jwt.jwksJson=$$JWKS_TMP"; fi; \
+	 helm upgrade --install allodium-dataplane-compute $(COMMON)/allodium-dataplane-compute \
 		-n $(NS_TENANT) \
 		-f $(DP_BASE)/allodium-dataplane-compute-values.yaml \
 		-f $(DP_LOCAL)/allodium-dataplane-compute-values.yaml \
 		--set allodium-agent.workspaceId="$(WORKSPACE_ID)" \
 		--set allodium-agent.k8sNamespace="$(NS_TENANT)" \
+		$$AUTH_ARGS \
 		--timeout 5m
 	kubectl rollout status statefulset/postgres -n $(NS_TENANT) --timeout=5m
 	kubectl rollout status deployment/agent     -n $(NS_TENANT) --timeout=5m

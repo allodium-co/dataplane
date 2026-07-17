@@ -54,6 +54,18 @@ type Config struct {
 	// warehouse that accepts unauthenticated queries. Default false keeps dev
 	// (no Keycloak/TenantSpec) working.
 	RequireWarehouseAuth bool
+
+	// SparkAuthProxyImage is the Envoy image run as a sidecar in front of the
+	// Spark Connect gRPC port to validate the tenant JWT (Spark Connect has no
+	// native JWKS validation). Empty falls back to defaultSparkAuthProxyImage.
+	SparkAuthProxyImage string
+	// RequireSparkClusterAuth fails Spark Connect cluster creation closed when true
+	// and no tenant identity is configured, so a production data plane can never
+	// start an unauthenticated Spark Connect endpoint. Default false keeps dev
+	// working, mirroring RequireWarehouseAuth for Trino. The identity source is the
+	// same TenantSpec.identity.* data (TrinoJWTIssuer/Audience/JWKS) — one identity
+	// model across both engines.
+	RequireSparkClusterAuth bool
 }
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation

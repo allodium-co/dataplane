@@ -114,6 +114,167 @@ func (a TrinoJWTAuth) Lines() string {
 	return b.String()
 }
 
+// SparkConnectAuth is the derived description of how to authenticate the Spark
+// Connect gRPC endpoint for a tenant. Unlike Trino (whose engine validates JWTs
+// natively via http-server.authentication.type=JWT), Spark Connect has no
+// pluggable JWKS/issuer/audience validation without a compiled JVM gRPC
+// interceptor, so the same TenantIdentity is enforced by an Envoy sidecar's
+// jwt_authn filter fronting the gRPC port. EnvoyConfig is a complete Envoy v3
+// bootstrap (JSON) that listens on ListenPort, requires a tenant-signed JWT on
+// every request, and forwards to the Spark Connect server on UpstreamPort
+// (loopback). This keeps a single identity model across both engines.
+type SparkConnectAuth struct {
+	// EnvoyConfig is the full Envoy bootstrap document (JSON) the sidecar runs.
+	EnvoyConfig string
+	// ConfigPath is where EnvoyConfig must be mounted for the sidecar to read it.
+	ConfigPath string
+	// ListenPort is the externally-exposed gRPC port Envoy terminates.
+	ListenPort int
+	// UpstreamPort is the loopback port the Spark Connect server binds to; only
+	// Envoy (same pod, via 127.0.0.1) reaches it.
+	UpstreamPort int
+}
+
+// DeriveSparkConnectAuth turns a tenant identity into an Envoy jwt_authn sidecar
+// configuration for the Spark Connect gRPC endpoint. It returns (zero, nil) when
+// the identity is not configured — the caller decides whether that is allowed
+// (dev) or a hard failure (production, fail-closed), mirroring
+// DeriveTrinoJWTAuth. The rendered filter pins the provider to THIS tenant's
+// issuer and audience and validates signatures against the embedded JWKS, so a
+// structurally-valid JWT minted for a different tenant/realm is rejected — the
+// same per-tenant isolation guarantee Trino's required-issuer/required-audience
+// provides. listenPort is the exposed gRPC port Envoy owns; upstreamPort is the
+// loopback port the Spark Connect server is rebound to.
+func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath string) (SparkConnectAuth, error) {
+	if !ti.Configured() {
+		return SparkConnectAuth{}, nil
+	}
+	if err := ti.Validate(); err != nil {
+		return SparkConnectAuth{}, err
+	}
+	doc, err := ti.JWKSDocument()
+	if err != nil {
+		return SparkConnectAuth{}, err
+	}
+	bootstrap := envoyBootstrap(strings.TrimSpace(ti.Issuer), strings.TrimSpace(ti.Audience), doc, listenPort, upstreamPort)
+	// json.MarshalIndent sorts map keys, so the rendered config is byte-stable
+	// across reconciles — a churny ConfigMap would trigger needless restarts.
+	cfg, err := json.MarshalIndent(bootstrap, "", "  ")
+	if err != nil {
+		return SparkConnectAuth{}, fmt.Errorf("render Envoy bootstrap: %w", err)
+	}
+	return SparkConnectAuth{
+		EnvoyConfig:  string(cfg) + "\n",
+		ConfigPath:   configPath,
+		ListenPort:   listenPort,
+		UpstreamPort: upstreamPort,
+	}, nil
+}
+
+// envoyBootstrap builds an Envoy v3 bootstrap that terminates gRPC (HTTP/2) on
+// listenPort, requires a JWT validated by the jwt_authn filter (issuer +
+// audience pinned, signature checked against the inline JWKS), and proxies to
+// the Spark Connect server on 127.0.0.1:upstreamPort over HTTP/2. A request with
+// no token, an expired token, or a token whose iss/aud/signature does not match
+// is rejected by Envoy before it can reach Spark Connect (fail-closed).
+func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort int) map[string]any {
+	jwtAuthn := map[string]any{
+		"@type": "type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication",
+		"providers": map[string]any{
+			"tenant": map[string]any{
+				"issuer":    issuer,
+				"audiences": []string{audience},
+				// Forward the token upstream so Spark Connect still sees the caller's
+				// bearer credential; Envoy has already validated it.
+				"forward": true,
+				"from_headers": []map[string]any{
+					{"name": "authorization", "value_prefix": "Bearer "},
+				},
+				// Embedded public keys (RFC 7517) — no live JWKS fetch on the hot path.
+				"local_jwks": map[string]any{"inline_string": jwksDoc},
+			},
+		},
+		"rules": []map[string]any{
+			{
+				"match":    map[string]any{"prefix": "/"},
+				"requires": map[string]any{"provider_name": "tenant"},
+			},
+		},
+	}
+	hcm := map[string]any{
+		"@type":       "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+		"stat_prefix": "spark_connect",
+		"codec_type":  "HTTP2",
+		"route_config": map[string]any{
+			"name": "local_route",
+			"virtual_hosts": []map[string]any{{
+				"name":    "spark_connect",
+				"domains": []string{"*"},
+				"routes": []map[string]any{{
+					"match": map[string]any{"prefix": "/"},
+					// Spark Connect uses long-lived gRPC streams, so disable the route
+					// timeout (0s) — otherwise Envoy would sever active sessions.
+					"route": map[string]any{"cluster": "spark_connect", "timeout": "0s"},
+				}},
+			}},
+		},
+		"http_filters": []map[string]any{
+			{"name": "envoy.filters.http.jwt_authn", "typed_config": jwtAuthn},
+			{
+				"name": "envoy.filters.http.router",
+				"typed_config": map[string]any{
+					"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+				},
+			},
+		},
+	}
+	return map[string]any{
+		// Admin bound to loopback only — never exposed on the pod network.
+		"admin": map[string]any{
+			"address": map[string]any{
+				"socket_address": map[string]any{"address": "127.0.0.1", "port_value": 9901},
+			},
+		},
+		"static_resources": map[string]any{
+			"listeners": []map[string]any{{
+				"name": "spark_connect_listener",
+				"address": map[string]any{
+					"socket_address": map[string]any{"address": "0.0.0.0", "port_value": listenPort},
+				},
+				"filter_chains": []map[string]any{{
+					"filters": []map[string]any{{
+						"name":         "envoy.filters.network.http_connection_manager",
+						"typed_config": hcm,
+					}},
+				}},
+			}},
+			"clusters": []map[string]any{{
+				"name":            "spark_connect",
+				"type":            "STATIC",
+				"connect_timeout": "5s",
+				"typed_extension_protocol_options": map[string]any{
+					"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": map[string]any{
+						"@type":                "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+						"explicit_http_config": map[string]any{"http2_protocol_options": map[string]any{}},
+					},
+				},
+				"load_assignment": map[string]any{
+					"cluster_name": "spark_connect",
+					"endpoints": []map[string]any{{
+						"lb_endpoints": []map[string]any{{
+							"endpoint": map[string]any{
+								"address": map[string]any{
+									"socket_address": map[string]any{"address": "127.0.0.1", "port_value": upstreamPort},
+								},
+							},
+						}},
+					}},
+				},
+			}},
+		},
+	}
+}
+
 // DeriveTrinoJWTAuth turns a tenant identity into Trino JWT authenticator
 // configuration. keyFilePath is where the agent will mount the JWKS document
 // inside the Trino container. It returns (zero, nil) when the identity is not

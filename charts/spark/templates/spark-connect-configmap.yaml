@@ -64,3 +64,79 @@ data:
 
     # Auto-delete executor pods when they finish (Completed/Failed) so they don't accumulate.
     spark.kubernetes.executor.deleteOnTermination=true
+{{- if .Values.auth.jwt.enabled }}
+
+    # ---------------------------------------------------------------------------
+    # gRPC auth: rebind the Spark Connect server to a loopback-only internal port.
+    # The Envoy sidecar (jwt_authn) owns the exposed port and validates the tenant
+    # JWT before forwarding here, so no session reaches Spark without a valid token.
+    # ---------------------------------------------------------------------------
+    spark.connect.grpc.binding.port={{ .Values.auth.jwt.internalPort }}
+{{- end }}
+{{- if .Values.auth.jwt.enabled }}
+  # Envoy bootstrap for the Spark Connect auth sidecar. Terminates gRPC (HTTP/2)
+  # on the exposed port, requires a JWT validated against the embedded JWKS with
+  # the tenant's issuer + audience pinned, then proxies to the loopback Spark
+  # Connect server. A missing/expired/wrong-tenant token is rejected (fail-closed).
+  envoy.yaml: |
+    admin:
+      address:
+        socket_address: { address: 127.0.0.1, port_value: 9901 }
+    static_resources:
+      listeners:
+        - name: spark_connect_listener
+          address:
+            socket_address: { address: 0.0.0.0, port_value: {{ .Values.sparkConnect.service.port }} }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: spark_connect
+                    codec_type: HTTP2
+                    route_config:
+                      name: local_route
+                      virtual_hosts:
+                        - name: spark_connect
+                          domains: ["*"]
+                          routes:
+                            - match: { prefix: "/" }
+                              route: { cluster: spark_connect, timeout: 0s }
+                    http_filters:
+                      - name: envoy.filters.http.jwt_authn
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                          providers:
+                            tenant:
+                              issuer: {{ .Values.auth.jwt.issuer | quote }}
+                              audiences:
+                                - {{ .Values.auth.jwt.audience | quote }}
+                              forward: true
+                              from_headers:
+                                - name: authorization
+                                  value_prefix: "Bearer "
+                              local_jwks:
+                                inline_string: {{ required "auth.jwt.jwksJson is required when auth.jwt.enabled" .Values.auth.jwt.jwksJson | quote }}
+                          rules:
+                            - match: { prefix: "/" }
+                              requires: { provider_name: tenant }
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+        - name: spark_connect
+          type: STATIC
+          connect_timeout: 5s
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
+          load_assignment:
+            cluster_name: spark_connect
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address: { address: 127.0.0.1, port_value: {{ .Values.auth.jwt.internalPort }} }
+{{- end }}

@@ -31,6 +31,34 @@ sparkConnect:
       memory: "2Gi"
 
 # -----------------------------------------------------------------------
+# Spark Connect gRPC authentication.
+#
+# Spark Connect has no native JWKS/issuer/audience validation, so when
+# auth.jwt.enabled is true an Envoy sidecar with the jwt_authn filter fronts
+# the exposed gRPC port (15002) and validates a tenant-signed JWT before
+# forwarding to the Spark Connect server, which is rebound to a loopback-only
+# internal port (15003). This mirrors the query-path JWT auth added to Trino
+# and the agent-rendered Spark path (al-5om.1 / al-5om.3).
+#
+# jwksJson is a RAW JSON STRING (RFC 7517 `{"keys":[…]}`, public keys only) —
+# a string, not a YAML structure, so JWK field names like `n` are not coerced
+# to YAML booleans. Disabled by default keeps local dev (no Keycloak) working.
+# -----------------------------------------------------------------------
+auth:
+  jwt:
+    enabled: false
+    # issuer: expected JWT iss claim (the tenant's Keycloak realm URL).
+    issuer: ""
+    # audience: expected JWT aud claim.
+    audience: ""
+    # jwksJson: embedded RFC 7517 key set (public keys) as a RAW JSON STRING.
+    jwksJson: ""
+    # proxyImage: the Envoy sidecar image. Pin a digest / mirror in production.
+    proxyImage: "envoyproxy/envoy:v1.31-latest"
+    # internalPort: loopback port the Spark Connect server is rebound to.
+    internalPort: 15003
+
+# -----------------------------------------------------------------------
 # RBAC — ServiceAccount used by the Spark Connect driver pod.
 # -----------------------------------------------------------------------
 rbac:

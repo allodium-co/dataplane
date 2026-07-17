@@ -102,6 +102,63 @@ func (e *Executor) resolveWarehouseAuth(warehouseID string) (warehouseAuth, erro
 	}, nil
 }
 
+// sparkConnectInternalPort is the loopback port the Spark Connect gRPC server is
+// rebound to when auth is enabled. The Envoy sidecar owns the externally-exposed
+// sparkConnectPort and forwards validated requests to 127.0.0.1 on this port.
+const sparkConnectInternalPort = 15003
+
+// sparkEnvoyConfigKey is the ConfigMap data key holding the Envoy bootstrap, and
+// sparkEnvoyConfigPath is where it is mounted into the Envoy sidecar container.
+const (
+	sparkEnvoyConfigKey  = "envoy.json"
+	sparkEnvoyConfigPath = "/etc/envoy/envoy.json"
+)
+
+// defaultSparkAuthProxyImage is the Envoy image used for the Spark Connect auth
+// sidecar when Config.SparkAuthProxyImage is empty. Overridable via config so
+// deployments can pin a digest / mirror it in a private registry.
+const defaultSparkAuthProxyImage = "envoyproxy/envoy:v1.31-latest"
+
+// sparkClusterAuth is the resolved, ready-to-render authentication config for one
+// Spark Connect cluster. When enabled is false the cluster is rendered exactly as
+// before (no auth, gRPC exposed directly) — preserving backward compatibility for
+// dev clusters that have no tenant identity wired.
+type sparkClusterAuth struct {
+	spark   domain.SparkConnectAuth
+	enabled bool
+}
+
+// resolveSparkClusterAuth derives the Spark Connect cluster's auth config from the
+// same tenant identity used for Trino, applying the fail-closed policy. It does no
+// k8s IO, so callers can invoke it before any resource creation (mirroring the
+// Validate-before-k8s discipline in T2/T9 and resolveWarehouseAuth).
+func (e *Executor) resolveSparkClusterAuth() (sparkClusterAuth, error) {
+	ti, err := e.tenantIdentity()
+	if err != nil {
+		return sparkClusterAuth{}, err
+	}
+	if !ti.Configured() {
+		if e.cfg.RequireSparkClusterAuth {
+			return sparkClusterAuth{}, fmt.Errorf(
+				"spark connect auth required (RequireSparkClusterAuth) but tenant identity (issuer/audience/jwks) is not configured — refusing to start an unauthenticated Spark Connect endpoint")
+		}
+		return sparkClusterAuth{}, nil // auth disabled — legacy/dev path, unchanged rendering
+	}
+	spark, err := domain.DeriveSparkConnectAuth(ti, sparkConnectPort, sparkConnectInternalPort, sparkEnvoyConfigPath)
+	if err != nil {
+		return sparkClusterAuth{}, err
+	}
+	return sparkClusterAuth{spark: spark, enabled: true}, nil
+}
+
+// sparkAuthProxyImage returns the configured Envoy sidecar image or the default.
+func (e *Executor) sparkAuthProxyImage() string {
+	if img := strings.TrimSpace(e.cfg.SparkAuthProxyImage); img != "" {
+		return img
+	}
+	return defaultSparkAuthProxyImage
+}
+
 // generateInternalSharedSecret mints Trino's internal-communication.shared-secret
 // from 32 bytes of cryptographically-random entropy (hex-encoded, 64 chars).
 // Trino requires this secret on every node once any http-server authentication

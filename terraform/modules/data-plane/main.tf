@@ -107,6 +107,18 @@ resource "helm_release" "pl_compute" {
         controlPlaneUrl = var.control_plane_endpoint
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
+        # Query-path JWT identity for agent-spawned Trino warehouses. Defaults
+        # keep today's no-auth rendering when the tenant sets no identity: empty
+        # issuer/audience/jwksJson and requireAuth=false. jwksJson is passed as a
+        # raw JSON string so JWK fields are never coerced to YAML types.
+        compute = {
+          jwt = {
+            issuer      = var.jwt_issuer
+            audience    = var.jwt_audience
+            jwksJson    = var.jwks_json
+            requireAuth = var.require_auth
+          }
+        }
       }
       # The data plane runs default-deny egress. The agent may dial the control
       # plane ONLY at these CIDR(s) — the IP block that control_plane_endpoint

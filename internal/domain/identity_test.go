@@ -139,3 +139,85 @@ func TestDeriveTrinoJWTAuth_PartialRejected(t *testing.T) {
 		t.Error("expected error for identity missing audience")
 	}
 }
+
+func TestDeriveSparkConnectAuth_Unconfigured(t *testing.T) {
+	auth, err := DeriveSparkConnectAuth(identity("", ""), 15002, 15003, "/etc/envoy/envoy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.EnvoyConfig != "" || auth.ListenPort != 0 || auth.UpstreamPort != 0 {
+		t.Error("unconfigured identity must derive no auth (backward-compatible no-auth path)")
+	}
+}
+
+func TestDeriveSparkConnectAuth_PartialRejected(t *testing.T) {
+	if _, err := DeriveSparkConnectAuth(identity("https://kc/realms/t1", "", testJWK), 15002, 15003, "/x"); err == nil {
+		t.Error("expected error for identity missing audience")
+	}
+}
+
+func TestDeriveSparkConnectAuth_Configured(t *testing.T) {
+	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/etc/envoy/envoy.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.ListenPort != 15002 || auth.UpstreamPort != 15003 {
+		t.Fatalf("ports not carried through: listen=%d upstream=%d", auth.ListenPort, auth.UpstreamPort)
+	}
+	if auth.ConfigPath != "/etc/envoy/envoy.json" {
+		t.Errorf("config path = %q", auth.ConfigPath)
+	}
+
+	// The rendered bootstrap must be valid JSON and a well-formed Envoy config.
+	var boot map[string]any
+	if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
+		t.Fatalf("Envoy config is not valid JSON: %v\n%s", err, auth.EnvoyConfig)
+	}
+
+	// Determinism: re-deriving yields byte-identical config (no churny ConfigMap).
+	auth2, _ := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/etc/envoy/envoy.json")
+	if auth.EnvoyConfig != auth2.EnvoyConfig {
+		t.Error("Envoy config render is not deterministic")
+	}
+
+	// The jwt_authn provider must pin THIS tenant's issuer + audience and embed
+	// the JWKS, so a token minted for another tenant/realm is rejected.
+	cfg := auth.EnvoyConfig
+	for _, want := range []string{
+		"jwt_authn",
+		"https://kc/realms/tenant-a", // required issuer
+		"spark-a",                    // required audience
+		"test-key-1",                 // embedded JWKS key id
+		"127.0.0.1",                  // upstream bound to loopback
+		"HTTP2",                      // gRPC codec
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("Envoy config missing %q:\n%s", want, cfg)
+		}
+	}
+}
+
+// TestDeriveSparkConnectAuth_WrongTenantRejected documents the isolation
+// guarantee: the provider's issuer and audiences are pinned to this tenant, so a
+// structurally-valid JWT carrying a different iss/aud fails jwt_authn even if its
+// signature would verify — mirroring Trino's required-issuer/required-audience.
+func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
+	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boot map[string]any
+	if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
+		t.Fatal(err)
+	}
+	// Walk to the jwt_authn provider and assert issuer + audiences are pinned.
+	hcm := boot["static_resources"].(map[string]any)["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	provider := hcm["http_filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)["providers"].(map[string]any)["tenant"].(map[string]any)
+	if provider["issuer"] != "https://kc/realms/tenant-a" {
+		t.Errorf("issuer not pinned: %v", provider["issuer"])
+	}
+	auds := provider["audiences"].([]any)
+	if len(auds) != 1 || auds[0] != "spark-a" {
+		t.Errorf("audience not pinned to this tenant: %v", auds)
+	}
+}
