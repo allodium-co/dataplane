@@ -133,6 +133,23 @@ ingress:
   enabled: true
   className: nginx
   host: trino.local
+  # annotations: extra Ingress annotations (e.g. cert-manager.io/cluster-issuer),
+  # merged in alongside this chart's own nginx annotations. Same pattern as
+  # charts/spark and charts/polaris ingress.annotations.
+  annotations: {}
+  # tls: cert-manager-issued or imported TLS secret(s), same shape as
+  # charts/spark / charts/polaris ingress.tls.
+  #
+  # al-5om.19: REQUIRED (template fails the render otherwise) once both
+  # ingress.enabled and auth.jwt.enabled are true — the JWT Bearer token
+  # (al-5om.1/al-5om.4) must never cross this ingress in cleartext.
+  #
+  # No deployments/data-plane/{base,local} overlay currently sets
+  # trino.auth.jwt.enabled, so today this ingress is exposed with auth
+  # disabled (dev shape) and this TLS requirement is not yet exercised —
+  # wire tls in here (and set annotations for your cert-manager issuer)
+  # before enabling auth.jwt on any deployment that also enables ingress.
+  #
   # No TLS for local dev.
   tls: []
 

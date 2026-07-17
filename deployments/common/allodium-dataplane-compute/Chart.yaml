@@ -2,13 +2,13 @@ apiVersion: v2
 name: allodium-dataplane-compute
 description: Data plane — compute namespace (polaris, trino, spark, agent)
 type: application
-version: 0.1.2
+version: 0.1.4
 dependencies:
   - name: polaris
     version: "0.1.0"
     repository: "file://../../../charts/polaris"
   - name: trino
-    version: "0.1.0"
+    version: "0.1.2"
     repository: "file://../../../charts/trino"
   - name: spark
     version: "0.2.2"

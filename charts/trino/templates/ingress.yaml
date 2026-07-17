@@ -1,10 +1,52 @@
+{{- /*
+  SECURITY (al-5om.19): when auth.jwt.enabled is true, Trino requires a
+  Bearer token on every query-path request (al-5om.1/al-5om.4:
+  http-server.authentication.type=JWT). If this Ingress is ever enabled
+  without TLS, that token would cross the external network in cleartext.
+  Unlike charts/spark, Trino's ingress is enabled=true by default, so this
+  gap is live rather than dormant — fail the render instead of silently
+  producing an insecure Ingress: configure ingress.tls (cert-manager or an
+  imported/wildcard cert) before turning auth.jwt.enabled on for any
+  deployment with ingress.enabled=true.
+*/}}
 {{- if .Values.ingress.enabled }}
+{{- if and .Values.auth.jwt.enabled (not .Values.ingress.tls) }}
+{{- fail "charts/trino: ingress.enabled=true with auth.jwt.enabled=true requires ingress.tls to be set. The Bearer token used for query-path JWT auth must never cross an external ingress without TLS termination — configure ingress.tls (cert-manager or an imported cert) before exposing Trino externally with auth enabled." }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
   name: {{ include "trino.fullname" . }}
   labels:
     {{- include "trino.labels" . | nindent 4 }}
+  annotations:
+    {{- /*
+      SECURITY (al-5om.19): ingress.annotations below is free-form
+      user/operator input. If we appended it after our own annotations (or
+      let toYaml emit both keys), a caller could pass
+      nginx.ingress.kubernetes.io/ssl-redirect: "false" and silently defeat
+      the hard-redirect protection below even with ingress.tls correctly
+      configured. So we compute our own security-relevant annotations first
+      and `merge` the user's annotations into them with our keys taking
+      precedence (sprig `merge` gives priority to the first/dest map) — user
+      annotations can add anything else, but cannot override ssl-redirect
+      once TLS is on. Mirrors charts/spark/templates/ingress.yaml (al-5om.12).
+    */}}
+    {{- $ownAnnotations := dict }}
+    {{- if .Values.ingress.tls }}
+    # TLS is configured: force ssl-redirect on so a plaintext :80 request is
+    # hard-redirected rather than proxied — a client that sends the Bearer
+    # token over plaintext should fail loudly, never get silently forwarded
+    # in cleartext. Explicit "true" (not relying on ingress-nginx's default)
+    # so the merge below has something concrete to protect.
+    {{- $_ := set $ownAnnotations "nginx.ingress.kubernetes.io/ssl-redirect" "true" }}
+    {{- else }}
+    # No TLS configured (dev / auth disabled): keep the redirect off so
+    # plain HTTP still works.
+    {{- $_ := set $ownAnnotations "nginx.ingress.kubernetes.io/ssl-redirect" "false" }}
+    {{- end }}
+    {{- $mergedAnnotations := merge $ownAnnotations (.Values.ingress.annotations | default dict) }}
+    {{- toYaml $mergedAnnotations | nindent 4 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   {{- if .Values.ingress.tls }}
