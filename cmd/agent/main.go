@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 
 	"github.com/allodium-co/dataplane/internal/app"
@@ -24,6 +25,12 @@ func main() {
 	agentID := requireEnv("AGENT_ID")
 	workspaceID := requireEnv("WORKSPACE_ID")
 	k8sNamespace := requireEnv("K8S_NAMESPACE")
+	// CONTROL_PLANE_TLS opts the control-plane dial into real TLS (system root
+	// CAs, verified cert) instead of the default plaintext transport. Default is
+	// plaintext to keep in-cluster / kind dev working against a non-TLS
+	// agentserver; flip this on once the control-plane endpoint is externally
+	// exposed with a publicly-trusted cert (mirrors the opt-in server side).
+	controlPlaneTLS := envBool("CONTROL_PLANE_TLS")
 
 	exec, err := executor.New(executor.Config{
 		Namespace:              k8sNamespace,
@@ -92,7 +99,7 @@ func main() {
 		reporter = specStore
 	}
 
-	conn := connector.New(controlPlaneURL, agentID, workspaceID, os.Getenv("CONTROL_PLANE_TOKEN"), os.Getenv("AGENT_VERSION"), usageDrainer, applier, reporter)
+	conn := connector.New(controlPlaneURL, agentID, workspaceID, os.Getenv("CONTROL_PLANE_TOKEN"), os.Getenv("AGENT_VERSION"), controlPlaneTLS, usageDrainer, applier, reporter)
 
 	healthPort := os.Getenv("HEALTH_PORT")
 	if healthPort == "" {
@@ -134,4 +141,21 @@ func requireEnv(key string) string {
 		os.Exit(1)
 	}
 	return v
+}
+
+// envBool reads an optional boolean env var. Unset or empty is false; anything
+// strconv.ParseBool accepts (1/t/true/0/f/false, case-insensitive) is honoured,
+// and an unparseable value exits rather than silently defaulting — a mistyped
+// CONTROL_PLANE_TLS should not silently fall back to plaintext.
+func envBool(key string) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return false
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		slog.Error("invalid boolean env var", "key", key, "value", v)
+		os.Exit(1)
+	}
+	return b
 }

@@ -28,6 +28,14 @@ imagePullSecrets: []
 # Example: allodium-workspace.allodium-controlplane.svc.cluster.local:9090
 controlPlaneUrl: ""
 
+# Dial the control plane over TLS (validated against system root CAs, no
+# skip-verify). Leave false for in-cluster / kind dev against a non-TLS
+# agentserver (the current default). Set true once the control-plane endpoint is
+# externally exposed with a publicly-trusted cert (cert-manager + Let's Encrypt
+# or equivalent) — no custom CA bundle needs distributing, as validation uses the
+# image's system roots. Mirrors the opt-in server-side TLS toggle.
+controlPlaneTls: false
+
 # Required: stable identifier for this agent instance (e.g. customer cluster name).
 agentId: ""
 

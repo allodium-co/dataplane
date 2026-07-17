@@ -15,6 +15,27 @@ import (
 	"github.com/allodium-co/contract/clusterspec"
 )
 
+// TestTransportCredentialsPlaintext guards the default in-cluster / kind dev
+// path: without TLS the dial must stay genuine plaintext (SecurityProtocol
+// "insecure"), so flipping this fix in never breaks a non-TLS agentserver.
+func TestTransportCredentialsPlaintext(t *testing.T) {
+	creds := transportCredentials(false)
+	if got := creds.Info().SecurityProtocol; got != "insecure" {
+		t.Fatalf("useTLS=false: got SecurityProtocol %q, want %q", got, "insecure")
+	}
+}
+
+// TestTransportCredentialsTLS verifies the opt-in path constructs real TLS
+// credentials (SecurityProtocol "tls") validated against system roots — not a
+// skip-verify downgrade. A full handshake needs a live TLS endpoint + cert
+// fixture (none exists yet), so this asserts the credentials that get dialled.
+func TestTransportCredentialsTLS(t *testing.T) {
+	creds := transportCredentials(true)
+	if got := creds.Info().SecurityProtocol; got != "tls" {
+		t.Fatalf("useTLS=true: got SecurityProtocol %q, want %q", got, "tls")
+	}
+}
+
 // fakeApplier records the last desired state routed to it.
 type fakeApplier struct {
 	mu      sync.Mutex
@@ -71,7 +92,7 @@ func TestRunOnceRoutesDesiredToApplier(t *testing.T) {
 	defer grpcServer.Stop()
 
 	fa := &fakeApplier{}
-	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", nil, fa, nil)
+	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, fa, nil)
 
 	// runOnce returns once the stream errors, after the Desired frame is processed.
 	_ = c.runOnce(context.Background())
@@ -132,7 +153,7 @@ func TestRunOnceStreamsObservedStatusUp(t *testing.T) {
 	fr := &fakeReporter{st: &clusterspec.ClusterStatus{
 		Warehouses: []clusterspec.WarehouseStatus{{ID: "wh-1", Phase: clusterspec.PhaseRunning}},
 	}}
-	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", nil, nil, fr)
+	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, nil, fr)
 
 	go c.runOnce(context.Background())
 

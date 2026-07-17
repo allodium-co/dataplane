@@ -90,6 +90,8 @@ spec:
           env:
             - name: CONTROL_PLANE_URL
               value: {{ .Values.controlPlaneUrl | quote }}
+            - name: CONTROL_PLANE_TLS
+              value: {{ .Values.controlPlaneTls | quote }}
             - name: AGENT_ID
               value: {{ .Values.agentId | quote }}
             - name: WORKSPACE_ID

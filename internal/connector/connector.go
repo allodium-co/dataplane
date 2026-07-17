@@ -4,6 +4,7 @@ package connector
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 
@@ -33,10 +35,15 @@ type Connector struct {
 	workspaceID     string
 	enrollmentToken string
 	agentVersion    string
-	usage           UsageDrainer
-	applier         DesiredApplier
-	reporter        StatusReporter
-	connected       atomic.Bool
+	// useTLS selects the gRPC transport security for the control-plane dial.
+	// false (default) keeps the historical plaintext behaviour for in-cluster /
+	// kind dev against a non-TLS agentserver; true dials with real TLS validated
+	// against the host's system root CAs (see transportCredentials).
+	useTLS    bool
+	usage     UsageDrainer
+	applier   DesiredApplier
+	reporter  StatusReporter
+	connected atomic.Bool
 }
 
 // DesiredApplier receives the desired compute state pushed down by the control
@@ -71,13 +78,14 @@ type usageSend struct {
 	resp chan error
 }
 
-func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion string, usage UsageDrainer, applier DesiredApplier, reporter StatusReporter) *Connector {
+func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion string, useTLS bool, usage UsageDrainer, applier DesiredApplier, reporter StatusReporter) *Connector {
 	c := &Connector{
 		controlPlaneURL: controlPlaneURL,
 		agentID:         agentID,
 		workspaceID:     workspaceID,
 		enrollmentToken: enrollmentToken,
 		agentVersion:    agentVersion,
+		useTLS:          useTLS,
 		applier:         applier,
 		reporter:        reporter,
 	}
@@ -111,10 +119,28 @@ func (c *Connector) Run(ctx context.Context) {
 	}
 }
 
+// transportCredentials picks the gRPC transport security for the control-plane
+// dial. With useTLS the client speaks real TLS validated against the host's
+// system root CAs — an empty tls.Config uses the system root pool and verifies
+// the server certificate and name (no InsecureSkipVerify, so the enrollment
+// token in stream metadata is never exposed to a passive eavesdropper). This
+// matches the decided CA strategy: a publicly-trusted cert on the external
+// control-plane endpoint, so no custom CA bundle is distributed to customer
+// clusters. Without useTLS the historical plaintext transport is kept for
+// in-cluster / kind dev against a non-TLS agentserver; there is deliberately no
+// skip-verify middle ground (it is not meaningfully safer than plaintext for
+// token leakage).
+func transportCredentials(useTLS bool) credentials.TransportCredentials {
+	if useTLS {
+		return credentials.NewTLS(&tls.Config{})
+	}
+	return insecure.NewCredentials()
+}
+
 func (c *Connector) runOnce(ctx context.Context) error {
 	conn, err := grpc.NewClient(
 		c.controlPlaneURL,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(transportCredentials(c.useTLS)),
 	)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
@@ -141,7 +167,7 @@ func (c *Connector) runOnce(ctx context.Context) error {
 		return fmt.Errorf("StreamCommands: %w", err)
 	}
 
-	slog.Info("connector: stream opened", "agent_id", c.agentID, "control_plane", c.controlPlaneURL)
+	slog.Info("connector: stream opened", "agent_id", c.agentID, "control_plane", c.controlPlaneURL, "tls", c.useTLS)
 	c.connected.Store(true)
 	defer c.connected.Store(false)
 
