@@ -80,6 +80,22 @@ compute:
   s3AccessKey: ""
   s3SecretKey: ""
   s3Region: "us-east-1"
+  # Query-path JWT authentication for agent-spawned Trino warehouses. These carry
+  # the tenant's TenantSpec.identity.* values (issuer/audience/jwks) into the
+  # agent's namespaced config — the agent does NOT read the cluster-scoped
+  # TenantSpec CRD at runtime, which would require a ClusterRole and break the
+  # namespace-scoped-only invariant. Onboarding/terraform populates these from the
+  # same identity data the TenantSpec models. The JWKS is PUBLIC keys only.
+  #
+  # jwt.jwksJson is a RAW JSON STRING (RFC 7517 `{"keys":[…]}`) — a string, not a
+  # YAML structure, so JWK field names like `n` are not coerced to YAML booleans.
+  # requireAuth=true makes warehouse creation fail closed when no identity is set,
+  # so a production data plane can never start an unauthenticated Trino warehouse.
+  jwt:
+    issuer: ""
+    audience: ""
+    jwksJson: ""
+    requireAuth: false
 
 # Reconciler: set clusterSpecName to enable the operator-style CRD watch loop.
 # When set, the agent watches the named ClusterSpec CR and converges workloads

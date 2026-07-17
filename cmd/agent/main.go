@@ -9,13 +9,13 @@ import (
 	"strconv"
 	"syscall"
 
+	_ "github.com/allodium-co/contract/agentpb" // register JSON codec
 	"github.com/allodium-co/dataplane/internal/app"
 	"github.com/allodium-co/dataplane/internal/connector"
 	"github.com/allodium-co/dataplane/internal/executor"
 	"github.com/allodium-co/dataplane/internal/reconciler"
 	"github.com/allodium-co/dataplane/internal/usagebuffer"
 	"github.com/allodium-co/dataplane/internal/usagereporter"
-	_ "github.com/allodium-co/contract/agentpb" // register JSON codec
 )
 
 func main() {
@@ -48,6 +48,14 @@ func main() {
 		S3AccessKey:            os.Getenv("S3_ACCESS_KEY"),
 		S3SecretKey:            os.Getenv("S3_SECRET_KEY"),
 		S3Region:               os.Getenv("S3_REGION"),
+		// Query-path JWT auth for Trino warehouses. These carry the tenant's
+		// TenantSpec.identity.* values into the agent's namespaced config (the JWKS
+		// is public keys only). WAREHOUSE_REQUIRE_AUTH=true makes warehouse creation
+		// fail closed when no identity is configured — set it in production.
+		TrinoJWTIssuer:       os.Getenv("TRINO_JWT_ISSUER"),
+		TrinoJWTAudience:     os.Getenv("TRINO_JWT_AUDIENCE"),
+		TrinoJWTJWKS:         os.Getenv("TRINO_JWT_JWKS"),
+		RequireWarehouseAuth: envBool("WAREHOUSE_REQUIRE_AUTH"),
 	})
 	if err != nil {
 		slog.Error("failed to init executor", "err", err)

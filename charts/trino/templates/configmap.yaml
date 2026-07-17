@@ -21,6 +21,22 @@ data:
     http-server.process-forwarded=true
     query.max-memory-per-node={{ .Values.coordinator.maxQueryMemoryPerNode }}
     memory.heap-headroom-per-node={{ .Values.coordinator.heapHeadroom }}
+    {{- if .Values.auth.jwt.enabled }}
+    # Query-path JWT auth. process-forwarded=true (above) lets Trino trust the
+    # ingress' X-Forwarded-Proto=https so Bearer tokens are accepted over the
+    # TLS-terminated path. required-issuer/required-audience reject a valid-signed
+    # token minted for a different tenant/context.
+    http-server.authentication.type=JWT
+    http-server.authentication.jwt.key-file=/etc/trino/jwt/jwks.json
+    {{- if .Values.auth.jwt.issuer }}
+    http-server.authentication.jwt.required-issuer={{ .Values.auth.jwt.issuer }}
+    {{- end }}
+    {{- if .Values.auth.jwt.audience }}
+    http-server.authentication.jwt.required-audience={{ .Values.auth.jwt.audience }}
+    {{- end }}
+    http-server.authentication.jwt.principal-field={{ .Values.auth.jwt.principalField }}
+    internal-communication.shared-secret={{ required "auth.jwt.internalSharedSecret is required when auth.jwt.enabled" .Values.auth.jwt.internalSharedSecret }}
+    {{- end }}
 
   coordinator-jvm.config: |
     -server
@@ -44,6 +60,11 @@ data:
     coordinator=false
     http-server.http.port={{ .Values.coordinator.port }}
     discovery.uri=http://{{ include "trino.fullname" . }}-coordinator:{{ .Values.coordinator.port }}
+    {{- if .Values.auth.jwt.enabled }}
+    # Workers do not terminate client requests, but the internal shared secret
+    # must match the coordinator on every node once authentication is enabled.
+    internal-communication.shared-secret={{ required "auth.jwt.internalSharedSecret is required when auth.jwt.enabled" .Values.auth.jwt.internalSharedSecret }}
+    {{- end }}
 
   worker-jvm.config: |
     -server
@@ -87,4 +108,12 @@ data:
     s3.aws-access-key={{ .Values.s3.accessKey }}
     s3.aws-secret-key={{ .Values.s3.secretKey }}
     s3.region={{ .Values.s3.region }}
+  {{- end }}
+
+  {{- if .Values.auth.jwt.enabled }}
+  # Embedded JWKS (public keys, RFC 7517), supplied verbatim as a JSON string.
+  # Mounted into the coordinator at /etc/trino/jwt/jwks.json, which the JWT
+  # authenticator's key-file reads.
+  jwks.json: |
+    {{- required "auth.jwt.jwksJson is required when auth.jwt.enabled" .Values.auth.jwt.jwksJson | nindent 4 }}
   {{- end }}

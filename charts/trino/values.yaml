@@ -33,6 +33,39 @@ service:
   port: 8080
 
 # -----------------------------------------------------------------------
+# Query-path authentication — validate request JWTs against the tenant's
+# Keycloak realm, data-plane-local (TARGET-ARCHITECTURE "Identity — validation
+# is data-plane-local"). Mirrors the TenantSpec CRD's identity.* fields; the
+# JWKS is PUBLIC keys only (RFC 7517), so it is safe in a ConfigMap. When
+# enabled, Trino sets http-server.authentication.type=JWT and rejects any
+# request without a valid Bearer token whose iss/aud match this tenant.
+#
+# NOTE: the agent-synthesized per-warehouse path (internal/executor/warehouse.go)
+# wires the same properties from the agent's config. This chart block is for the
+# standalone/dev Trino deployment.
+auth:
+  jwt:
+    enabled: false
+    # issuer: expected JWT `iss` claim (the tenant's Keycloak realm URL), e.g.
+    #   http://keycloak.allodium-controlplane.svc.cluster.local:8080/realms/lakehouse
+    issuer: ""
+    # audience: expected JWT `aud` claim.
+    audience: ""
+    # principalField: the JWT claim used as the Trino principal (default sub).
+    principalField: "sub"
+    # jwksJson: embedded RFC 7517 key set (public keys) as a RAW JSON STRING.
+    # A JSON string (not a YAML structure) is deliberate: JWK field names like
+    # `n` would otherwise be coerced to YAML booleans. Rotated by updating this
+    # field — no live fetch. Rendered verbatim into a JWKS file Trino reads via
+    # http-server.authentication.jwt.key-file. Example:
+    #   jwksJson: |
+    #     {"keys":[{"kty":"RSA","use":"sig","kid":"k1","alg":"RS256","n":"…","e":"AQAB"}]}
+    jwksJson: ""
+    # internalSharedSecret: required by Trino on all nodes once authentication is
+    # enabled (guards coordinator<->worker traffic). Set to a stable random value.
+    internalSharedSecret: ""
+
+# -----------------------------------------------------------------------
 # KEDA autoscaling for workers. Requires KEDA operator in the cluster.
 # Scales worker replicas based on active Trino query count from Prometheus.
 # -----------------------------------------------------------------------

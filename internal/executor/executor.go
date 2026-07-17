@@ -33,6 +33,27 @@ type Config struct {
 	S3AccessKey            string
 	S3SecretKey            string
 	S3Region               string
+
+	// Query-path JWT authentication for Trino warehouses. These mirror the
+	// TenantSpec CRD's identity.* fields (charts/allodium-agent/crds/tenantspec.yaml:
+	// identity.issuer / identity.audience / identity.jwks). They are delivered to
+	// the agent through its own namespaced config — the same way every other Trino
+	// runtime value flows — rather than by reading the cluster-scoped TenantSpec
+	// CRD at runtime, which would require a ClusterRole and break the agent's
+	// namespace-scoped-only invariant (charts/allodium-agent/values.yaml:121).
+	// The JWKS carries PUBLIC keys only, so it is not secret and is safe in a
+	// ConfigMap/env. Onboarding/terraform populates these from the same identity
+	// data the TenantSpec models. Empty issuer+jwks means "no auth configured".
+	TrinoJWTIssuer   string
+	TrinoJWTAudience string
+	// TrinoJWTJWKS is the embedded JWKS. Accepts either a full RFC 7517 document
+	// (`{"keys":[…]}`) or a bare key array (`[…]`).
+	TrinoJWTJWKS string
+	// RequireWarehouseAuth fails warehouse creation closed when true and no tenant
+	// identity is configured, so a production data plane can never start a Trino
+	// warehouse that accepts unauthenticated queries. Default false keeps dev
+	// (no Keycloak/TenantSpec) working.
+	RequireWarehouseAuth bool
 }
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation

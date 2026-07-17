@@ -143,6 +143,16 @@ spec:
               value: {{ .Values.compute.s3SecretKey | quote }}
             - name: S3_REGION
               value: {{ .Values.compute.s3Region | quote }}
+            # Query-path JWT auth for agent-spawned Trino warehouses (TenantSpec
+            # identity.*). JWKS is public keys only, delivered as a JSON string.
+            - name: TRINO_JWT_ISSUER
+              value: {{ .Values.compute.jwt.issuer | quote }}
+            - name: TRINO_JWT_AUDIENCE
+              value: {{ .Values.compute.jwt.audience | quote }}
+            - name: TRINO_JWT_JWKS
+              value: {{ .Values.compute.jwt.jwksJson | quote }}
+            - name: WAREHOUSE_REQUIRE_AUTH
+              value: {{ .Values.compute.jwt.requireAuth | quote }}
             - name: CLUSTER_SPEC_NAME
               value: {{ .Values.reconciler.clusterSpecName | quote }}
             - name: AGENT_VERSION

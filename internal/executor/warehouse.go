@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 const (
@@ -52,25 +52,33 @@ func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.Warehous
 	if e.cfg.TenantID != "" && w.TenantID != "" && w.TenantID != e.cfg.TenantID {
 		return fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", w.TenantID, e.cfg.TenantID)
 	}
-	return e.createWarehouseResources(ctx, w)
+	// Resolve query-path auth before any k8s call so a fail-closed policy
+	// (RequireWarehouseAuth with no identity) never leaves a half-created,
+	// unauthenticated warehouse behind — same discipline as the Validate and
+	// tenant-isolation guards above (T2/T9).
+	auth, err := e.resolveWarehouseAuth(w.ID)
+	if err != nil {
+		return err
+	}
+	return e.createWarehouseResources(ctx, w, auth)
 }
 
 func (e *Executor) EnsureWarehouseStopped(ctx context.Context, warehouseID string) error {
 	return e.deleteWarehouseResources(ctx, strings.TrimSpace(warehouseID))
 }
 
-func (e *Executor) createWarehouseResources(ctx context.Context, w domain.WarehouseSpec) error {
+func (e *Executor) createWarehouseResources(ctx context.Context, w domain.WarehouseSpec, auth warehouseAuth) error {
 	pre := whShortName(w.ID)
 	ns := e.cfg.Namespace
 	cmName := pre + "-config"
 
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildWhConfigMap(w, pre, cmName)); err != nil {
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildWhConfigMap(w, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("configmap: %w", err)
 	}
 	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildWhService(w.ID, pre)); err != nil {
 		return fmt.Errorf("service: %w", err)
 	}
-	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildWhCoordDeployment(w, pre, cmName)); err != nil {
+	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildWhCoordDeployment(w, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("coordinator: %w", err)
 	}
 	if w.WorkerMode == "static" || w.WorkerMode == "keda" {
@@ -147,7 +155,7 @@ func whLabels(warehouseID string) map[string]string {
 	return map[string]string{"app": appLabel, "warehouse-id": warehouseID, "managed-by": managedBy}
 }
 
-func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string) map[string]any {
+func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	// Heap is guaranteed >= 1 by WarehouseSpec.Validate (the control plane resolves
 	// t-shirt sizes to concrete numbers and rejects a zero heap), so there is no
 	// silent floor here.
@@ -168,6 +176,16 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string) 
 			"http-server.http.port=%d\ndiscovery.uri=http://localhost:%d\n"+
 			"http-server.process-forwarded=true\nquery.max-memory-per-node=%s\nmemory.heap-headroom-per-node=%s\n",
 			trinoPort, trinoPort, maxQuery, headroom)
+	}
+	// Query-path JWT authentication (TenantSpec.identity.*). The coordinator is
+	// the only node that terminates client requests, so only it carries the JWT
+	// authenticator config. http-server.process-forwarded=true (set above) makes
+	// Trino trust the ingress' X-Forwarded-Proto=https, so the authenticator
+	// accepts Bearer tokens over the TLS-terminated query path. The internal
+	// shared secret is required on ALL nodes once any authentication type is on.
+	if auth.enabled {
+		coordConfig += auth.trino.Lines()
+		coordConfig += "internal-communication.shared-secret=" + auth.sharedSecret + "\n"
 	}
 
 	jvmConfig := func(heap int) string {
@@ -192,14 +210,25 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string) 
 		"tpch.properties":      "connector.name=tpch\n",
 		"lakehouse.properties": lakehouse,
 	}
+	if auth.enabled {
+		// Public keys only (RFC 7517 JWKS) — safe in a ConfigMap. Mounted into the
+		// coordinator at jwtKeyFilePath, which the JWT authenticator reads.
+		data[jwksConfigKey] = auth.trino.JWKSFile
+	}
 	if hasWorkers {
 		wh := w.WorkerHeapSizeGb
 		if wh <= 0 {
 			wh = heapSizeGb
 		}
-		data["worker-config.properties"] = fmt.Sprintf("coordinator=false\nhttp-server.http.port=%d\ndiscovery.uri=http://%s:%d\n"+
+		workerConfig := fmt.Sprintf("coordinator=false\nhttp-server.http.port=%d\ndiscovery.uri=http://%s:%d\n"+
 			"http-server.process-forwarded=true\nquery.max-memory-per-node=%s\nmemory.heap-headroom-per-node=%s\n",
 			trinoPort, pre, trinoPort, maxQuery, headroom)
+		if auth.enabled {
+			// Workers do not terminate client requests, but the internal shared
+			// secret must match the coordinator on every node once auth is enabled.
+			workerConfig += "internal-communication.shared-secret=" + auth.sharedSecret + "\n"
+		}
+		data["worker-config.properties"] = workerConfig
 		data["worker-node.properties"] = "node.environment=production\n"
 		data["worker-jvm.config"] = jvmConfig(wh)
 	}
@@ -223,7 +252,7 @@ func (e *Executor) buildWhService(warehouseID, pre string) map[string]any {
 	}
 }
 
-func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName string) map[string]any {
+func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	heapSizeGb := w.HeapSizeGb
 	if heapSizeGb <= 0 {
 		heapSizeGb = 2
@@ -235,6 +264,12 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/log.properties", "subPath": "log.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
+	}
+	if auth.enabled {
+		// Mount the JWKS document where the JWT authenticator's key-file points.
+		mounts = append(mounts, map[string]any{
+			"name": "config", "mountPath": auth.trino.KeyFilePath, "subPath": jwksConfigKey,
+		})
 	}
 	return e.buildWhPodDeployment(w.ID, pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts)
 }
