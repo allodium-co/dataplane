@@ -102,7 +102,7 @@ variable "jwks_json" {
 }
 
 variable "require_auth" {
-  description = "Fail closed: when true, agent-spawned Trino warehouse creation fails if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse. Defaults false to stay backward compatible with tenants that don't set identity (today's no-auth rendering)."
+  description = "Fail closed: when true, both agent-spawned Trino warehouse creation AND agent-spawned Spark Connect cluster creation fail if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse or Spark Connect endpoint. Drives both compute.jwt.requireAuth (Trino) and compute.spark.requireAuth (Spark Connect gRPC, fronted by the Envoy jwt_authn sidecar) since both reuse the same tenant identity. Defaults false to stay backward compatible with tenants that don't set identity (today's no-auth rendering)."
   type        = bool
   default     = false
 }

@@ -4,8 +4,20 @@
   (the platform-ui pod calling sc://spark-connect:15002) no ingress is needed.
   Enable this only if you need external gRPC access and have configured the
   nginx TCP ConfigMap passthrough.
+
+  SECURITY (al-5om.12): when auth.jwt.enabled is true, the Envoy sidecar
+  (al-5om.3) requires a Bearer token on every request. If this Ingress is
+  ever enabled without TLS, that token would cross the external network in
+  cleartext — the same class of gap al-5om.4 fixed for Trino. Fail the render
+  instead of silently producing an insecure Ingress: configure ingress.tls
+  (cert-manager or an imported/wildcard cert — same shape as charts/trino and
+  charts/polaris ingress.tls) before turning ingress.enabled on for any
+  tenant that also has auth.jwt.enabled.
 */}}
 {{- if .Values.ingress.enabled }}
+{{- if and .Values.auth.jwt.enabled (not .Values.ingress.tls) }}
+{{- fail "charts/spark: ingress.enabled=true with auth.jwt.enabled=true requires ingress.tls to be set. The Envoy sidecar's Bearer token must never cross an external ingress without TLS termination — configure ingress.tls (cert-manager or an imported cert) before exposing Spark Connect externally with auth enabled." }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -13,8 +25,35 @@ metadata:
   labels:
     {{- include "spark.labels" . | nindent 4 }}
   annotations:
-    nginx.ingress.kubernetes.io/ssl-redirect: "false"
-    nginx.ingress.kubernetes.io/backend-protocol: "GRPC"
+    {{- /*
+      SECURITY (al-5om.12): ingress.annotations below is free-form
+      user/operator input. If we appended it after our own annotations (or
+      let toYaml emit both keys), a caller could pass
+      nginx.ingress.kubernetes.io/ssl-redirect: "false" and silently defeat
+      the hard-redirect protection below even with ingress.tls correctly
+      configured — exactly the "fail loudly, never silently forwarded in
+      cleartext" property this bead is supposed to guarantee. So we compute
+      our own security-relevant annotations first and `merge` the user's
+      annotations into them with our keys taking precedence (sprig `merge`
+      gives priority to the first/dest map) — user annotations can add
+      anything else, but cannot override ssl-redirect once TLS is on.
+    */}}
+    {{- $ownAnnotations := dict "nginx.ingress.kubernetes.io/backend-protocol" "GRPC" }}
+    {{- if .Values.ingress.tls }}
+    # TLS is configured: force ssl-redirect on so a plaintext :80 request is
+    # hard-redirected rather than proxied — a client that sends the Bearer
+    # token over plaintext should fail loudly, never get silently forwarded
+    # in cleartext. Explicit "true" (not relying on ingress-nginx's default)
+    # so the merge below has something concrete to protect.
+    {{- $_ := set $ownAnnotations "nginx.ingress.kubernetes.io/ssl-redirect" "true" }}
+    {{- else }}
+    # No TLS configured (dev / in-cluster-only use, auth.jwt disabled): keep
+    # the redirect off so plaintext gRPC still works — ingress-nginx's 301
+    # redirect breaks gRPC clients, which don't follow HTTP redirects.
+    {{- $_ := set $ownAnnotations "nginx.ingress.kubernetes.io/ssl-redirect" "false" }}
+    {{- end }}
+    {{- $mergedAnnotations := merge $ownAnnotations (.Values.ingress.annotations | default dict) }}
+    {{- toYaml $mergedAnnotations | nindent 4 }}
 spec:
   ingressClassName: {{ .Values.ingress.className }}
   rules:

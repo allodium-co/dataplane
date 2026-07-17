@@ -20,6 +20,9 @@ SPARK_IMAGE := localhost/spark-connect:4.0.0
 #     JWKS_JSON="$$(cat jwks.json)" REQUIRE_AUTH=true
 # JWKS_JSON is a raw JSON string (RFC 7517); it is injected via a temp file +
 # helm --set-file so its commas/braces are never mangled by --set comma-splitting.
+# REQUIRE_AUTH drives BOTH compute.jwt.requireAuth (Trino) and
+# compute.spark.requireAuth (Spark Connect gRPC) — both paths reuse the same
+# tenant identity, so one switch fail-closes both (al-5om.16).
 JWT_ISSUER   ?=
 JWT_AUDIENCE ?=
 JWKS_JSON    ?=
@@ -78,7 +81,8 @@ up-tenant:
 	 if [ -n "$(JWT_AUDIENCE)" ]; then \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.audience=$(JWT_AUDIENCE)"; fi; \
 	 if [ -n "$(REQUIRE_AUTH)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.requireAuth=$(REQUIRE_AUTH)"; fi; \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.requireAuth=$(REQUIRE_AUTH)"; \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.spark.requireAuth=$(REQUIRE_AUTH)"; fi; \
 	 if [ -n '$(JWKS_JSON)' ]; then \
 	   JWKS_TMP="$$(mktemp)"; printf '%s' '$(JWKS_JSON)' > "$$JWKS_TMP"; \
 	   AUTH_ARGS="$$AUTH_ARGS --set-file allodium-agent.compute.jwt.jwksJson=$$JWKS_TMP"; fi; \

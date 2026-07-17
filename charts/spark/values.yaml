@@ -21,6 +21,11 @@ image:
 sparkConnect:
   replicaCount: 1
   service:
+    # al-5om.12: REQUIRED to stay ClusterIP (template fails the render
+    # otherwise) whenever auth.jwt.enabled is true — the Envoy sidecar has
+    # no TLS support, so any other Service type (LoadBalancer, NodePort)
+    # would hand the plaintext Bearer-token gRPC port straight to an
+    # external network. See templates/spark-connect-service.yaml.
     type: ClusterIP
     port: 15002
   resources:
@@ -113,6 +118,24 @@ ingress:
   enabled: false
   className: nginx
   connectHost: spark-connect.local
+  # annotations: extra Ingress annotations (e.g. cert-manager.io/cluster-issuer),
+  # merged in alongside this chart's own nginx annotations. Same pattern as
+  # charts/polaris ingress.annotations.
+  annotations: {}
+  # tls: cert-manager-issued or imported TLS secret(s), same shape as
+  # charts/trino / charts/polaris ingress.tls.
+  #
+  # al-5om.12: REQUIRED (template fails the render otherwise) once both
+  # ingress.enabled and auth.jwt.enabled are true — the Envoy sidecar
+  # (al-5om.3) puts a Bearer token on every request, and it must never cross
+  # this ingress in cleartext.
+  #
+  # No deployments/data-plane/{base,local} overlay currently sets
+  # spark.ingress.enabled, so today Spark Connect is reached in-cluster only
+  # (sc://spark-connect:15002, e.g. from platform-ui) — this Ingress, and
+  # therefore this TLS requirement, is not yet exercised in any environment.
+  # Wire tls in here (and set annotations for your cert-manager issuer) before
+  # ever exposing Spark Connect externally.
   tls: []
 
 nodeSelector: {}

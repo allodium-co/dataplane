@@ -111,11 +111,20 @@ resource "helm_release" "pl_compute" {
         # keep today's no-auth rendering when the tenant sets no identity: empty
         # issuer/audience/jwksJson and requireAuth=false. jwksJson is passed as a
         # raw JSON string so JWK fields are never coerced to YAML types.
+        #
+        # require_auth also fail-closes the Spark Connect gRPC path
+        # (compute.spark.requireAuth): Spark Connect reuses this SAME tenant
+        # identity (enforced by an Envoy jwt_authn sidecar, since Spark Connect
+        # has no native JWKS validation), so one identity gets one auth switch
+        # rather than a separate spark-specific toggle. See al-5om.16.
         compute = {
           jwt = {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience
             jwksJson    = var.jwks_json
+            requireAuth = var.require_auth
+          }
+          spark = {
             requireAuth = var.require_auth
           }
         }
