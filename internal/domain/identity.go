@@ -135,6 +135,19 @@ type SparkConnectAuth struct {
 	UpstreamPort int
 }
 
+// jwtAuthnFilterName is the Envoy http_filters entry name for the jwt_authn
+// filter. Envoy also uses a filter's configured name as the dynamic-metadata
+// namespace it writes decoded JWT payloads under (see payloadInMetadataKey),
+// so this constant is shared between filter registration and the access log
+// format that reads that metadata back out.
+const jwtAuthnFilterName = "envoy.filters.http.jwt_authn"
+
+// payloadInMetadataKey is the JwtProvider.payload_in_metadata key Envoy stores
+// the verified JWT's decoded claims under (as dynamic metadata, namespace
+// jwtAuthnFilterName) once jwt_authn accepts a request. Set on the provider
+// below and read back by the access log format in envoyBootstrap.
+const payloadInMetadataKey = "jwt_payload"
+
 // DeriveSparkConnectAuth turns a tenant identity into an Envoy jwt_authn sidecar
 // configuration for the Spark Connect gRPC endpoint. It returns (zero, nil) when
 // the identity is not configured — the caller decides whether that is allowed
@@ -145,6 +158,15 @@ type SparkConnectAuth struct {
 // same per-tenant isolation guarantee Trino's required-issuer/required-audience
 // provides. listenPort is the exposed gRPC port Envoy owns; upstreamPort is the
 // loopback port the Spark Connect server is rebound to.
+//
+// The rendered access log also surfaces (never enforces — al-d59.3) the
+// idp_alias/amr login-provenance claims a control-plane-issued token may carry
+// (al-d59.2's protocol mappers): forensic/detection value distinguishing a
+// federated-IdP login from a bootstrap local-user one, per the al-d59 decision
+// that broker-realm-key compromise, not upstream-IdP chaining, is the actual
+// trust boundary. A token without the claim (pre-al-d59.2, or any token source
+// that never set it) still authenticates normally — the access log field is
+// simply empty; jwt_authn's accept/reject decision never looks at it.
 func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath string) (SparkConnectAuth, error) {
 	if !ti.Configured() {
 		return SparkConnectAuth{}, nil
@@ -192,6 +214,12 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 				},
 				// Embedded public keys (RFC 7517) — no live JWKS fetch on the hot path.
 				"local_jwks": map[string]any{"inline_string": jwksDoc},
+				// Stash the verified token's decoded claims (incl. idp_alias/amr, when
+				// present) as dynamic metadata so the access log below can surface them
+				// — detection/forensics only (al-d59.3); never consulted by jwt_authn's
+				// own accept/reject decision, so a token without these claims still
+				// authenticates normally.
+				"payload_in_metadata": payloadInMetadataKey,
 			},
 		},
 		"rules": []map[string]any{
@@ -219,11 +247,39 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 			}},
 		},
 		"http_filters": []map[string]any{
-			{"name": "envoy.filters.http.jwt_authn", "typed_config": jwtAuthn},
+			{"name": jwtAuthnFilterName, "typed_config": jwtAuthn},
 			{
 				"name": "envoy.filters.http.router",
 				"typed_config": map[string]any{
 					"@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router",
+				},
+			},
+		},
+		// Stdout access log (captured as container logs, same as every other
+		// workload here) recording, per request, whether the caller authenticated
+		// via a federated upstream IdP or the bootstrap local-user realm
+		// (idp_alias/amr — al-d59.2's provenance claims, surfaced via
+		// payload_in_metadata above). This is the data-plane half of al-d59.3:
+		// forensic/detection value distinguishing login provenance, analogous to
+		// the control plane's logLoginProvenance — NOT an authorization gate. A
+		// request whose token carries no such claim (pre-al-d59.2 tokens, or any
+		// token source that never set it) is authenticated identically; the log
+		// fields are simply empty for it.
+		"access_log": []map[string]any{
+			{
+				"name": "envoy.access_loggers.stdout",
+				"typed_config": map[string]any{
+					"@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
+					"log_format": map[string]any{
+						"json_format": map[string]any{
+							"start_time":     "%START_TIME%",
+							"response_code":  "%RESPONSE_CODE%",
+							"response_flags": "%RESPONSE_FLAGS%",
+							"duration_ms":    "%DURATION%",
+							"idp_alias":      fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:idp_alias)%%", jwtAuthnFilterName, payloadInMetadataKey),
+							"amr":            fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:amr)%%", jwtAuthnFilterName, payloadInMetadataKey),
+						},
+					},
 				},
 			},
 		},
@@ -292,6 +348,17 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 // from a *different* tenant/realm fail even though its signature might verify
 // against some key — reinforcing the per-tenant isolation the embedded-per-tenant
 // JWKS already provides structurally.
+//
+// al-d59.3 (idp_alias/amr login-provenance surfacing): unlike Spark Connect's
+// Envoy sidecar (DeriveSparkConnectAuth), Trino's built-in JWT authenticator
+// has no config-level mechanism to pass an arbitrary claim through to a log —
+// principal-field maps exactly one claim to Trino's "user" and nothing else is
+// exposed short of a custom (Java) event-listener/access-control plugin, which
+// is out of scope for this config-generation layer. This is a known gap, not
+// an oversight: the query-path provenance claim is surfaced for Spark Connect
+// today but not yet for Trino. Either way it remains detection/forensics only,
+// never an authz gate — a token without the claim still authenticates on both
+// engines.
 func DeriveTrinoJWTAuth(ti TenantIdentity, keyFilePath string) (TrinoJWTAuth, error) {
 	if !ti.Configured() {
 		return TrinoJWTAuth{}, nil

@@ -221,3 +221,51 @@ func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
 		t.Errorf("audience not pinned to this tenant: %v", auds)
 	}
 }
+
+// TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced covers al-d59.3: the
+// idp_alias/amr login-provenance claims a control-plane-issued token may carry
+// (al-d59.2) are surfaced into the sidecar's access log via Envoy's
+// payload_in_metadata + DYNAMIC_METADATA access log formatter, but never
+// consulted by jwt_authn's own accept/reject "requires" rule — so a token
+// without the claim (e.g. any pre-al-d59.2 token) still authenticates.
+func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
+	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boot map[string]any
+	if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
+		t.Fatal(err)
+	}
+	hcm := boot["static_resources"].(map[string]any)["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	httpFilters := hcm["http_filters"].([]any)
+	provider := httpFilters[0].(map[string]any)["typed_config"].(map[string]any)["providers"].(map[string]any)["tenant"].(map[string]any)
+
+	// The verified token's decoded claims are stashed in dynamic metadata...
+	if provider["payload_in_metadata"] != "jwt_payload" {
+		t.Errorf("provider must set payload_in_metadata so claims are available to the access log, got %v", provider["payload_in_metadata"])
+	}
+
+	// ...and the access log format reads idp_alias/amr back out of that metadata.
+	accessLogs, ok := hcm["access_log"].([]any)
+	if !ok || len(accessLogs) == 0 {
+		t.Fatal("expected at least one access_log entry surfacing login provenance")
+	}
+	jsonFormat := accessLogs[0].(map[string]any)["typed_config"].(map[string]any)["log_format"].(map[string]any)["json_format"].(map[string]any)
+	for claim, want := range map[string]string{
+		"idp_alias": "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:idp_alias)%",
+		"amr":       "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:amr)%",
+	} {
+		if got := jsonFormat[claim]; got != want {
+			t.Errorf("access log field %q = %q, want %q", claim, got, want)
+		}
+	}
+
+	// Non-enforcement: the "requires" rule only names the provider, never a
+	// claim — a request lacking idp_alias/amr is not rejected for that reason.
+	rules := hcm["http_filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)["rules"].([]any)
+	requires := rules[0].(map[string]any)["requires"].(map[string]any)
+	if len(requires) != 1 || requires["provider_name"] != "tenant" {
+		t.Errorf("requires rule must only gate on provider_name (never idp_alias/amr): %v", requires)
+	}
+}
