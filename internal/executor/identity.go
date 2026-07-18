@@ -116,8 +116,13 @@ const (
 
 // defaultSparkAuthProxyImage is the Envoy image used for the Spark Connect auth
 // sidecar when Config.SparkAuthProxyImage is empty. Overridable via config so
-// deployments can pin a digest / mirror it in a private registry.
-const defaultSparkAuthProxyImage = "envoyproxy/envoy:v1.31-latest"
+// deployments can pin a different digest / mirror it in a private registry.
+//
+// Pinned by digest (rather than a tag, which can be repointed) to keep Spark
+// cluster provisioning reproducible. Digest resolved from envoyproxy/envoy:v1.31.10
+// (the latest v1.31.x patch release at the time of pinning); update both the
+// tag comment and digest together when re-pinning.
+const defaultSparkAuthProxyImage = "envoyproxy/envoy@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865"
 
 // sparkClusterAuth is the resolved, ready-to-render authentication config for one
 // Spark Connect cluster. When enabled is false the cluster is rendered exactly as

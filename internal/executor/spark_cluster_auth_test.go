@@ -150,6 +150,22 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	if sparkPort["containerPort"] != sparkConnectInternalPort {
 		t.Errorf("spark container must bind the internal port %d, got %v", sparkConnectInternalPort, sparkPort["containerPort"])
 	}
+	// The Spark container's own readiness/liveness probes must target the
+	// sidecar-exposed port (sparkConnectPort), never the auth-conditional
+	// internal port (sparkConnectInternalPort) — that internal port is exactly
+	// what buildScNetworkPolicy blocks from cross-pod ingress (al-5om.13), and
+	// kubelet-sourced probe traffic crosses that same boundary under
+	// policy-enforcing CNIs. Probing sparkConnectPort instead relies on the pod's
+	// shared network namespace: it only succeeds once the auth-proxy sidecar is
+	// actually listening, so it doubles as "is the auth-enforced path up".
+	readiness := spark["readinessProbe"].(map[string]any)["tcpSocket"].(map[string]any)
+	if readiness["port"] != sparkConnectPort {
+		t.Errorf("spark container readinessProbe must target sparkConnectPort (%d), got %v", sparkConnectPort, readiness["port"])
+	}
+	liveness := spark["livenessProbe"].(map[string]any)["tcpSocket"].(map[string]any)
+	if liveness["port"] != sparkConnectPort {
+		t.Errorf("spark container livenessProbe must target sparkConnectPort (%d), got %v", sparkConnectPort, liveness["port"])
+	}
 	// The Envoy config must be mounted into the sidecar.
 	mounts := proxy["volumeMounts"].([]map[string]any)
 	if mounts[0]["mountPath"] != sparkEnvoyConfigPath || mounts[0]["subPath"] != sparkEnvoyConfigKey {

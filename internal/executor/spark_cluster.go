@@ -109,6 +109,9 @@ func (e *Executor) createSparkClusterResources(ctx context.Context, c domain.Spa
 	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildScService(c.ID, pre)); err != nil {
 		return fmt.Errorf("service: %w", err)
 	}
+	if err := e.applyResource(ctx, "/apis/networking.k8s.io/v1/namespaces/"+ns+"/networkpolicies", pre, e.buildScNetworkPolicy(c.ID, pre)); err != nil {
+		return fmt.Errorf("networkpolicy: %w", err)
+	}
 	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildScDeployment(c, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("deployment: %w", err)
 	}
@@ -121,6 +124,7 @@ func (e *Executor) deleteSparkClusterResources(ctx context.Context, clusterID st
 	var errs []string
 	for _, path := range []string{
 		"/apis/apps/v1/namespaces/" + ns + "/deployments/" + pre,
+		"/apis/networking.k8s.io/v1/namespaces/" + ns + "/networkpolicies/" + pre,
 		"/api/v1/namespaces/" + ns + "/services/" + pre,
 		"/api/v1/namespaces/" + ns + "/configmaps/" + pre + "-conf",
 	} {
@@ -242,6 +246,58 @@ func (e *Executor) buildScService(clusterID, pre string) map[string]any {
 	}
 }
 
+// buildScNetworkPolicy closes the same-namespace loopback bypass left open by the
+// Envoy auth sidecar (al-5om.3): without it, any pod in the namespace could reach
+// the Spark Connect driver directly on podIP:sparkConnectInternalPort (15003) and
+// skip the sidecar's jwt_authn check entirely, since NetworkPolicy is the only
+// thing that governs traffic crossing the pod network boundary — the sidecar
+// itself always reaches Spark over 127.0.0.1 inside the shared pod network
+// namespace, which no NetworkPolicy can affect.
+//
+// The policy selects the Spark Connect driver pod and only closes the internal
+// port. It deliberately does NOT collapse to a single allow-listed port (e.g.
+// "grpc" only): the same pod also carries normal Spark driver<->executor RPC
+// (block manager, driver RPC) on ports the JVM assigns dynamically at runtime and
+// that can't be enumerated ahead of time here, so a naive allow-list would break
+// cluster execution for any pod that also needs to talk to the driver on those
+// ports. Instead this carves the single internal port out of an otherwise
+// fully-open ingress allow-list, using the port-range "endPort" field (GA since
+// Kubernetes 1.25) to express "every TCP port except sparkConnectInternalPort",
+// plus all UDP/SCTP left open. Net effect: ingress behaviour is unchanged for
+// every port except 15003, which becomes reachable only via the sidecar
+// (Service-fronted, exposed port) or localhost within the pod — never directly
+// from another pod in the namespace.
+func (e *Executor) buildScNetworkPolicy(clusterID, pre string) map[string]any {
+	return map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata": map[string]any{
+			"name":      pre,
+			"namespace": e.cfg.Namespace,
+			"labels":    scLabels(clusterID),
+		},
+		"spec": map[string]any{
+			"podSelector": map[string]any{
+				"matchLabels": map[string]string{"app": scAppLabel, "cluster-id": clusterID},
+			},
+			"policyTypes": []string{"Ingress"},
+			"ingress": []map[string]any{
+				{
+					// No "from" — every source stays allowed, matching pre-existing
+					// (no-policy) behaviour for all ports except the one this policy
+					// exists to close.
+					"ports": []map[string]any{
+						{"protocol": "TCP", "port": 1, "endPort": sparkConnectInternalPort - 1},
+						{"protocol": "TCP", "port": sparkConnectInternalPort + 1, "endPort": 65535},
+						{"protocol": "UDP"},
+						{"protocol": "SCTP"},
+					},
+				},
+			},
+		},
+	}
+}
+
 func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName string, auth sparkClusterAuth) map[string]any {
 	labels := scLabels(c.ID)
 	selector := map[string]string{"app": scAppLabel, "cluster-id": c.ID}
@@ -296,13 +352,27 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		"ports": []map[string]any{
 			{"name": sparkPortName, "containerPort": sparkPort, "protocol": "TCP"},
 		},
+		// The probes always target sparkConnectPort (the sidecar-exposed port),
+		// never the auth-conditional sparkPort. When auth is enabled sparkPort is
+		// the internal upstream port (sparkConnectInternalPort, 15003), which
+		// buildScNetworkPolicy deliberately blocks from all pod-to-pod ingress to
+		// close the loopback bypass around the Envoy jwt_authn sidecar (al-5om.13)
+		// — including kubelet-sourced probe traffic, which crosses the same pod
+		// network boundary under policy-enforcing CNIs. Probing sparkConnectPort
+		// instead sidesteps that collision entirely and is arguably the better
+		// readiness signal anyway: containers share a pod network namespace, so
+		// this succeeds only once the auth-proxy sidecar is actually listening,
+		// meaning the pod isn't marked ready until the auth-enforced path is up
+		// (see buildScAuthProxyContainer's own probes on auth.spark.ListenPort,
+		// which equals sparkConnectPort). When auth is disabled sparkPort already
+		// equals sparkConnectPort, so this is a no-op change for that case.
 		"readinessProbe": map[string]any{
-			"tcpSocket":           map[string]any{"port": sparkPort},
+			"tcpSocket":           map[string]any{"port": sparkConnectPort},
 			"initialDelaySeconds": 20,
 			"periodSeconds":       10,
 		},
 		"livenessProbe": map[string]any{
-			"tcpSocket":           map[string]any{"port": sparkPort},
+			"tcpSocket":           map[string]any{"port": sparkConnectPort},
 			"initialDelaySeconds": 30,
 			"periodSeconds":       20,
 		},
