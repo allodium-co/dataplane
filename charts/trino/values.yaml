@@ -53,11 +53,24 @@ auth:
     audience: ""
     # principalField: the JWT claim used as the Trino principal (default sub).
     principalField: "sub"
+    # jwksUri: live JWKS endpoint URL, e.g. the tenant's Keycloak realm certs
+    # endpoint (http://keycloak.allodium-controlplane.svc.cluster.local:8080/
+    # realms/<realm>/protocol/openid-connect/certs). When set, this takes
+    # priority over jwksJson/key-file below: Trino fetches keys from this URI
+    # and refreshes them on its own periodic schedule
+    # (http-server.authentication.jwt.jwks-uri), so a rotated Keycloak signing
+    # key propagates without a chart upgrade — see al-7wr.1. Requires the
+    # dataplane namespace to reach this URI (NetworkPolicy — see al-7wr.11).
+    # Left empty by default; wired from controlplane/terraform in
+    # al-7wr.1.2/al-7wr.1.3. When empty, falls back to the static
+    # jwksJson/key-file path below.
+    jwksUri: ""
     # jwksJson: embedded RFC 7517 key set (public keys) as a RAW JSON STRING.
     # A JSON string (not a YAML structure) is deliberate: JWK field names like
     # `n` would otherwise be coerced to YAML booleans. Rotated by updating this
     # field — no live fetch. Rendered verbatim into a JWKS file Trino reads via
-    # http-server.authentication.jwt.key-file. Example:
+    # http-server.authentication.jwt.key-file. Only used as a fallback when
+    # jwksUri is not set. Example:
     #   jwksJson: |
     #     {"keys":[{"kty":"RSA","use":"sig","kid":"k1","alg":"RS256","n":"…","e":"AQAB"}]}
     jwksJson: ""

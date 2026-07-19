@@ -120,7 +120,7 @@ spec:
               mountPath: /etc/trino/catalog/lakehouse.properties
               subPath: lakehouse.properties
             {{- end }}
-            {{- if .Values.auth.jwt.enabled }}
+            {{- if and .Values.auth.jwt.enabled (not .Values.auth.jwt.jwksUri) }}
             - name: config
               mountPath: /etc/trino/jwt/jwks.json
               subPath: jwks.json
