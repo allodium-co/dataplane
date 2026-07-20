@@ -28,19 +28,36 @@ func TestConfigured(t *testing.T) {
 	if !identity("", "", testJWK).Configured() {
 		t.Error("identity with a key must be Configured")
 	}
+	if !(TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino", JWKSURI: "https://kc/realms/t1/protocol/openid-connect/certs"}).Configured() {
+		t.Error("identity with a jwks_uri must be Configured")
+	}
+	if !(TenantIdentity{JWKSURI: "https://example.com/jwks"}).Configured() {
+		t.Error("identity with only a jwks_uri (no issuer) must be Configured")
+	}
 }
 
 func TestValidate(t *testing.T) {
+	const jwksURI = "https://kc/realms/t1/protocol/openid-connect/certs"
 	cases := []struct {
 		name    string
 		id      TenantIdentity
 		wantErr string
 	}{
 		{"unconfigured is valid", identity("", ""), ""},
-		{"complete is valid", identity("https://kc/realms/t1", "trino", testJWK), ""},
-		{"missing audience", identity("https://kc/realms/t1", "", testJWK), "audience is required"},
-		{"missing keys", identity("https://kc/realms/t1", "trino"), "at least one key"},
+		{"complete static JWKS is valid", identity("https://kc/realms/t1", "trino", testJWK), ""},
+		{"complete URI is valid", TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino", JWKSURI: jwksURI}, ""},
+		{"both static JWKS and URI is valid", TenantIdentity{
+			Issuer: "https://kc/realms/t1", Audience: "trino",
+			JWKS:    JWKS{Keys: []json.RawMessage{json.RawMessage(testJWK)}},
+			JWKSURI: jwksURI,
+		}, ""},
+		{"missing audience (static)", identity("https://kc/realms/t1", "", testJWK), "audience is required"},
+		{"missing audience (URI)", TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "", JWKSURI: jwksURI}, "audience is required"},
+		{"missing both keys and URI", identity("https://kc/realms/t1", "trino"), "at least one of jwks or jwks_uri"},
 		{"missing issuer but keys present", identity("", "trino", testJWK), "issuer is required"},
+		{"missing issuer but URI present", TenantIdentity{Issuer: "", Audience: "trino", JWKSURI: jwksURI}, "issuer is required"},
+		{"jwks_uri with http:// scheme is rejected", TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino", JWKSURI: "http://kc/realms/t1/protocol/openid-connect/certs"}, "must use the https://"},
+		{"jwks_uri with file:// scheme is rejected", TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino", JWKSURI: "file:///etc/jwks.json"}, "must use the https://"},
 		{"invalid jwk json", identity("https://kc/realms/t1", "trino", `{not json}`), "not valid JSON"},
 	}
 	for _, tc := range cases {
@@ -137,6 +154,60 @@ func TestDeriveTrinoJWTAuth_Unconfigured(t *testing.T) {
 func TestDeriveTrinoJWTAuth_PartialRejected(t *testing.T) {
 	if _, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "", testJWK), "/x"); err == nil {
 		t.Error("expected error for identity missing audience")
+	}
+}
+
+// TestDeriveTrinoJWTAuth_JWKSURI verifies the live-JWKS-URI path: key-file is set
+// to the URI (not a local path), no JWKS file is embedded, and no mount path is
+// set — so callers know not to add a ConfigMap key or volume mount.
+func TestDeriveTrinoJWTAuth_JWKSURI(t *testing.T) {
+	const jwksURI = "https://kc/realms/t1/protocol/openid-connect/certs"
+	ti := TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino-t1", JWKSURI: jwksURI}
+	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt/jwks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.Properties["http-server.authentication.jwt.key-file"] != jwksURI {
+		t.Errorf("key-file = %q, want URI %q", auth.Properties["http-server.authentication.jwt.key-file"], jwksURI)
+	}
+	if auth.Properties["http-server.authentication.jwt.required-issuer"] != "https://kc/realms/t1" {
+		t.Errorf("required-issuer not set: %q", auth.Properties["http-server.authentication.jwt.required-issuer"])
+	}
+	if auth.Properties["http-server.authentication.jwt.required-audience"] != "trino-t1" {
+		t.Errorf("required-audience not set: %q", auth.Properties["http-server.authentication.jwt.required-audience"])
+	}
+	// No static file to mount — callers must not add a ConfigMap key or volume.
+	if auth.JWKSFile != "" {
+		t.Errorf("URI mode must not produce an embedded JWKS file, got: %q", auth.JWKSFile)
+	}
+	if auth.KeyFilePath != "" {
+		t.Errorf("URI mode must not set a KeyFilePath (nothing to mount), got: %q", auth.KeyFilePath)
+	}
+	if !strings.Contains(auth.Lines(), "http-server.authentication.type=JWT") {
+		t.Errorf("Lines() missing type property:\n%s", auth.Lines())
+	}
+}
+
+// TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS verifies that when both
+// a JWKS URI and embedded static keys are set, the URI wins for Trino's key-file —
+// so Trino fetches live keys while Spark Connect can still use the embedded keys.
+func TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS(t *testing.T) {
+	const jwksURI = "https://kc/realms/t1/protocol/openid-connect/certs"
+	ti := TenantIdentity{
+		Issuer: "https://kc/realms/t1", Audience: "trino-t1",
+		JWKS:    JWKS{Keys: []json.RawMessage{json.RawMessage(testJWK)}},
+		JWKSURI: jwksURI,
+	}
+	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt/jwks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.Properties["http-server.authentication.jwt.key-file"] != jwksURI {
+		t.Errorf("URI must take precedence over static JWKS: key-file = %q, want %q",
+			auth.Properties["http-server.authentication.jwt.key-file"], jwksURI)
+	}
+	if auth.JWKSFile != "" {
+		t.Errorf("URI-precedence mode must not produce an embedded JWKS file")
 	}
 }
 

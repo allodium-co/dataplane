@@ -195,9 +195,10 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		"tpch.properties":      "connector.name=tpch\n",
 		"lakehouse.properties": lakehouse,
 	}
-	if auth.enabled {
+	if auth.enabled && auth.trino.JWKSFile != "" {
 		// Public keys only (RFC 7517 JWKS) — safe in a ConfigMap. Mounted into the
-		// coordinator at jwtKeyFilePath, which the JWT authenticator reads.
+		// coordinator at jwtKeyFilePath, which the JWT authenticator reads. Omitted
+		// in URI mode (auth.trino.JWKSFile == "") because Trino fetches keys live.
 		data[jwksConfigKey] = auth.trino.JWKSFile
 	}
 	if hasWorkers {
@@ -253,11 +254,16 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 	}
 	var env []map[string]any
 	if auth.enabled {
-		// Mount the JWKS document where the JWT authenticator's key-file points.
-		mounts = append(mounts, map[string]any{
-			"name": "config", "mountPath": auth.trino.KeyFilePath, "subPath": jwksConfigKey,
-		})
+		if auth.trino.KeyFilePath != "" {
+			// Static JWKS mode: mount the JWKS document where the JWT authenticator's
+			// key-file points. Skipped in URI mode (KeyFilePath == "") because Trino
+			// fetches keys live from the endpoint — no file mount needed.
+			mounts = append(mounts, map[string]any{
+				"name": "config", "mountPath": auth.trino.KeyFilePath, "subPath": jwksConfigKey,
+			})
+		}
 		// Inject the internal shared secret referenced by config.properties.
+		// Required on every auth-enabled node (both URI and static JWKS modes).
 		env = internalSecretEnv(pre)
 	}
 	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts, env)

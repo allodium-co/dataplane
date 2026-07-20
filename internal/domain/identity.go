@@ -10,10 +10,10 @@ import (
 // TenantIdentity is the token-validation contract for a tenant's query path.
 // It mirrors the `identity` object on the TenantSpec CRD
 // (charts/allodium-agent/crds/tenantspec.yaml): the expected JWT issuer and
-// audience, plus an embedded JWKS public key set. It is embedded per tenant so
-// the data plane validates request JWTs locally — no live call back to the
-// control plane or to Keycloak on the query path (TARGET-ARCHITECTURE.md
-// "Identity — validation is data-plane-local").
+// audience, plus either an embedded JWKS public key set or a live JWKS URI.
+// It is embedded per tenant so the data plane validates request JWTs locally —
+// no live call back to the control plane or to Keycloak on the query path
+// (TARGET-ARCHITECTURE.md "Identity — validation is data-plane-local").
 //
 // This is a pure domain value: the rules for turning it into Trino's JWT
 // authenticator configuration live here (DeriveTrinoJWTAuth) so the decision
@@ -25,7 +25,16 @@ type TenantIdentity struct {
 	// Audience is the expected JWT `aud` claim.
 	Audience string `json:"audience"`
 	// JWKS is the embedded public key set used to verify token signatures.
+	// May coexist with JWKSURI: Spark Connect's Envoy sidecar requires inline
+	// keys (local_jwks) and cannot use a live URI, so JWKS handles Spark auth
+	// while JWKSURI handles Trino's live key fetch independently.
 	JWKS JWKS `json:"jwks"`
+	// JWKSURI is a live HTTPS endpoint the engine fetches signing keys from.
+	// Trino's http-server.authentication.jwt.key-file accepts an HTTPS URL in
+	// addition to a local file path, enabling automatic key rotation without a
+	// pod restart. Spark Connect's Envoy sidecar uses inline keys only (local_jwks)
+	// and cannot use a live URI — set JWKS for Spark auth, JWKSURI for Trino-URI auth.
+	JWKSURI string `json:"jwks_uri,omitempty"`
 }
 
 // JWKS is an embedded RFC 7517 key set. Keys are kept as raw JSON so the agent
@@ -36,18 +45,19 @@ type JWKS struct {
 }
 
 // Configured reports whether this identity carries enough to enable JWT auth.
-// An empty identity (no issuer, no keys) means the tenant has not been wired for
-// query-path authentication yet, and callers decide whether that is tolerated
-// (dev) or a hard failure (production, fail-closed).
+// An empty identity (no issuer, no keys, no URI) means the tenant has not been
+// wired for query-path authentication yet, and callers decide whether that is
+// tolerated (dev) or a hard failure (production, fail-closed).
 func (ti TenantIdentity) Configured() bool {
-	return strings.TrimSpace(ti.Issuer) != "" || len(ti.JWKS.Keys) > 0
+	return strings.TrimSpace(ti.Issuer) != "" || len(ti.JWKS.Keys) > 0 || strings.TrimSpace(ti.JWKSURI) != ""
 }
 
 // Validate enforces that a *configured* identity is complete enough to actually
 // reject forged tokens: it must name an issuer, an audience, and carry at least
-// one signing key. A partially-filled identity is rejected rather than silently
-// producing an auth config that fails open. A zero identity is valid (means
-// "not configured"); use Configured to distinguish.
+// one signing key source (either embedded JWKS keys or a live JWKS URI). A
+// partially-filled identity is rejected rather than silently producing an auth
+// config that fails open. A zero identity is valid (means "not configured"); use
+// Configured to distinguish.
 func (ti TenantIdentity) Validate() error {
 	if !ti.Configured() {
 		return nil
@@ -58,8 +68,19 @@ func (ti TenantIdentity) Validate() error {
 	if strings.TrimSpace(ti.Audience) == "" {
 		return fmt.Errorf("tenant identity: audience is required when identity is configured")
 	}
-	if len(ti.JWKS.Keys) == 0 {
-		return fmt.Errorf("tenant identity: jwks must contain at least one key when identity is configured")
+	// At least one key source is required. Both may be set simultaneously (e.g.,
+	// JWKSURI for Trino live-fetch alongside embedded JWKS for Spark Connect's
+	// Envoy sidecar which only supports inline keys).
+	if len(ti.JWKS.Keys) == 0 && strings.TrimSpace(ti.JWKSURI) == "" {
+		return fmt.Errorf("tenant identity: at least one of jwks or jwks_uri must be configured when identity is configured")
+	}
+	// JWKSURI, when present, must use https:// so keys are always fetched over
+	// TLS. http:// would expose the key material to network interception;
+	// file:// would allow arbitrary local file reads from the Trino coordinator
+	// container. The Terraform boundary enforces the same invariant (al-7wr.1.8),
+	// but defence in depth requires the Go domain layer to enforce it too.
+	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" && !strings.HasPrefix(jwksURI, "https://") {
+		return fmt.Errorf("tenant identity: jwks_uri must use the https:// scheme (got %q); http:// and file:// are not permitted", jwksURI)
 	}
 	for i, k := range ti.JWKS.Keys {
 		if !json.Valid(k) {
@@ -366,6 +387,27 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyFilePath string) (TrinoJWTAuth, er
 	if err := ti.Validate(); err != nil {
 		return TrinoJWTAuth{}, err
 	}
+
+	// Live JWKS URI mode: Trino's key-file property accepts an HTTPS URL as well as
+	// a local file path, so the engine fetches and caches keys from the live
+	// endpoint — enabling key rotation without a pod restart (al-7wr.1).
+	// When JWKSURI is set it takes precedence over the embedded JWKS file; no
+	// ConfigMap key or volume mount is needed (JWKSFile and KeyFilePath are empty).
+	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" {
+		return TrinoJWTAuth{
+			Properties: map[string]string{
+				"http-server.authentication.type":                  "JWT",
+				"http-server.authentication.jwt.key-file":          jwksURI,
+				"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
+				"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
+				"http-server.authentication.jwt.principal-field":   "sub",
+			},
+			// JWKSFile and KeyFilePath remain zero — no static file to mount or embed.
+		}, nil
+	}
+
+	// Static JWKS mode: embed the keys in a ConfigMap file mounted into the
+	// coordinator container (original path, preserved for backward compatibility).
 	doc, err := ti.JWKSDocument()
 	if err != nil {
 		return TrinoJWTAuth{}, err

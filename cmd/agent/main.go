@@ -52,9 +52,15 @@ func main() {
 		// TenantSpec.identity.* values into the agent's namespaced config (the JWKS
 		// is public keys only). WAREHOUSE_REQUIRE_AUTH=true makes warehouse creation
 		// fail closed when no identity is configured — set it in production.
-		TrinoJWTIssuer:       os.Getenv("TRINO_JWT_ISSUER"),
-		TrinoJWTAudience:     os.Getenv("TRINO_JWT_AUDIENCE"),
-		TrinoJWTJWKS:         os.Getenv("TRINO_JWT_JWKS"),
+		TrinoJWTIssuer:   os.Getenv("TRINO_JWT_ISSUER"),
+		TrinoJWTAudience: os.Getenv("TRINO_JWT_AUDIENCE"),
+		TrinoJWTJWKS:     os.Getenv("TRINO_JWT_JWKS"),
+		// TRINO_JWT_JWKS_URI is a live HTTPS endpoint Trino fetches signing keys
+		// from, enabling automatic key rotation without a pod restart. When set it
+		// takes precedence over TRINO_JWT_JWKS for Trino's key-file config
+		// (al-7wr.1.7). Spark Connect's Envoy sidecar cannot use a live URI and
+		// continues to require TRINO_JWT_JWKS if Spark auth is also needed.
+		TrinoJWTJWKSURI:      os.Getenv("TRINO_JWT_JWKS_URI"),
 		RequireWarehouseAuth: envBool("WAREHOUSE_REQUIRE_AUTH"),
 		// gRPC-path auth for agent-spawned Spark Connect clusters. The identity is
 		// the same TenantSpec.identity.* data as Trino (TRINO_JWT_* above) —

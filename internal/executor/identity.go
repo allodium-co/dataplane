@@ -46,6 +46,7 @@ func (e *Executor) tenantIdentity() (domain.TenantIdentity, error) {
 	ti := domain.TenantIdentity{
 		Issuer:   strings.TrimSpace(e.cfg.TrinoJWTIssuer),
 		Audience: strings.TrimSpace(e.cfg.TrinoJWTAudience),
+		JWKSURI:  strings.TrimSpace(e.cfg.TrinoJWTJWKSURI),
 	}
 	raw := strings.TrimSpace(e.cfg.TrinoJWTJWKS)
 	if raw == "" {
@@ -88,7 +89,7 @@ func (e *Executor) resolveWarehouseAuth() (warehouseAuth, error) {
 	if !ti.Configured() {
 		if e.cfg.RequireWarehouseAuth {
 			return warehouseAuth{}, fmt.Errorf(
-				"warehouse auth required (RequireWarehouseAuth) but tenant identity (issuer/audience/jwks) is not configured — refusing to start an unauthenticated Trino warehouse")
+				"warehouse auth required (RequireWarehouseAuth) but tenant identity (issuer/audience/jwks or jwks_uri) is not configured — refusing to start an unauthenticated Trino warehouse")
 		}
 		return warehouseAuth{}, nil // auth disabled — legacy/dev path, unchanged rendering
 	}
@@ -142,7 +143,14 @@ func (e *Executor) resolveSparkClusterAuth() (sparkClusterAuth, error) {
 	if err != nil {
 		return sparkClusterAuth{}, err
 	}
-	if !ti.Configured() {
+	// Spark Connect's Envoy sidecar uses inline JWKS (local_jwks) and cannot fetch
+	// a live URI endpoint. Treat the identity as configured for Spark only when
+	// static embedded keys are present. A URI-only identity (TRINO_JWT_JWKS_URI set,
+	// no TRINO_JWT_JWKS) wires Trino auth but leaves Spark unconfigured — the
+	// RequireSparkClusterAuth gate then applies as normal rather than silently
+	// producing an Envoy bootstrap with an empty key set.
+	sparkConfigured := ti.Configured() && len(ti.JWKS.Keys) > 0
+	if !sparkConfigured {
 		if e.cfg.RequireSparkClusterAuth {
 			return sparkClusterAuth{}, fmt.Errorf(
 				"spark connect auth required (RequireSparkClusterAuth) but tenant identity (issuer/audience/jwks) is not configured — refusing to start an unauthenticated Spark Connect endpoint")

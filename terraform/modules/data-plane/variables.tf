@@ -105,6 +105,11 @@ variable "jwks_uri" {
   description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). When set, Trino fetches keys live from this URI on each key-rotation event rather than reading a static file baked at deploy time. Takes precedence over jwks_json when both are supplied. Empty = no live JWKS URI configured (today's default)."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.jwks_uri == "" || can(regex("^https://", var.jwks_uri))
+    error_message = "jwks_uri must be empty or an https:// URL"
+  }
 }
 
 variable "require_auth" {

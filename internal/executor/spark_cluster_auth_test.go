@@ -220,6 +220,49 @@ func TestEnsureSparkClusterRunning_AuthConfigured_Succeeds(t *testing.T) {
 	}
 }
 
+// TestResolveSparkClusterAuth_URIOnly_Unconfigured verifies that a URI-only identity
+// (TRINO_JWT_JWKS_URI set, no static TRINO_JWT_JWKS) leaves Spark Connect auth
+// disabled — Envoy's local_jwks cannot use a live endpoint, so no sidecar is wired.
+func TestResolveSparkClusterAuth_URIOnly_Unconfigured(t *testing.T) {
+	cfg := Config{
+		Namespace:        "ns",
+		TenantID:         "tenant-a",
+		SparkImage:       "spark:test",
+		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
+		TrinoJWTAudience: "spark-tenant-a",
+		TrinoJWTJWKSURI:  authTestJWKSURI,
+	}
+	e := newTestExecutor(cfg)
+	auth, err := e.resolveSparkClusterAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if auth.enabled {
+		t.Error("Spark auth must be disabled when only a JWKS URI is configured (no embedded static keys)")
+	}
+}
+
+// TestResolveSparkClusterAuth_URIOnly_FailClosed verifies that when
+// RequireSparkClusterAuth is true and only a JWKS URI is configured (no embedded
+// static keys), Spark cluster creation is refused — same fail-closed guarantee as
+// when no identity is configured at all.
+func TestResolveSparkClusterAuth_URIOnly_FailClosed(t *testing.T) {
+	cfg := Config{
+		Namespace:               "ns",
+		TenantID:                "tenant-a",
+		SparkImage:              "spark:test",
+		TrinoJWTIssuer:          "https://kc/realms/tenant-a",
+		TrinoJWTAudience:        "spark-tenant-a",
+		TrinoJWTJWKSURI:         authTestJWKSURI,
+		RequireSparkClusterAuth: true,
+	}
+	e := newTestExecutor(cfg)
+	_, err := e.resolveSparkClusterAuth()
+	if err == nil || !strings.Contains(err.Error(), "auth required") {
+		t.Fatalf("expected fail-closed auth error, got %v", err)
+	}
+}
+
 // TestSparkAuthProxyImage_DefaultAndOverride verifies the sidecar image falls back
 // to the pinned default and honours an override.
 func TestSparkAuthProxyImage_DefaultAndOverride(t *testing.T) {

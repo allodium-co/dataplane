@@ -47,8 +47,16 @@ type Config struct {
 	TrinoJWTIssuer   string
 	TrinoJWTAudience string
 	// TrinoJWTJWKS is the embedded JWKS. Accepts either a full RFC 7517 document
-	// (`{"keys":[…]}`) or a bare key array (`[…]`).
+	// (`{"keys":[…]}`) or a bare key array (`[…]`). Mutually exclusive with
+	// TrinoJWTJWKSURI (both may be set when Trino uses the live URI while Spark
+	// Connect's Envoy sidecar still needs the embedded static keys).
 	TrinoJWTJWKS string
+	// TrinoJWTJWKSURI is a live HTTPS endpoint Trino fetches signing keys from,
+	// enabling automatic key rotation without a pod restart. When set it takes
+	// precedence over TrinoJWTJWKS for Trino's key-file config; Spark Connect's
+	// Envoy sidecar requires embedded static keys (TrinoJWTJWKS) and ignores this.
+	// Corresponds to the TRINO_JWT_JWKS_URI environment variable.
+	TrinoJWTJWKSURI string
 	// RequireWarehouseAuth fails warehouse creation closed when true and no tenant
 	// identity is configured, so a production data plane can never start a Trino
 	// warehouse that accepts unauthenticated queries. Default false keeps dev

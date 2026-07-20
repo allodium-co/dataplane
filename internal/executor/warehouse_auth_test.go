@@ -20,6 +20,8 @@ import (
 
 const authTestJWK = `{"kty":"RSA","use":"sig","kid":"k1","alg":"RS256","n":"abc","e":"AQAB"}`
 
+const authTestJWKSURI = "https://kc/realms/tenant-a/protocol/openid-connect/certs"
+
 func authCfg() Config {
 	return Config{
 		Namespace:        "allodium-dataplane-compute",
@@ -29,6 +31,20 @@ func authCfg() Config {
 		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
 		TrinoJWTAudience: "trino-tenant-a",
 		TrinoJWTJWKS:     `{"keys":[` + authTestJWK + `]}`,
+	}
+}
+
+// authURICfg returns a Config with a live JWKS URI instead of embedded static keys.
+// Mirrors authCfg but wires TRINO_JWT_JWKS_URI rather than TRINO_JWT_JWKS.
+func authURICfg() Config {
+	return Config{
+		Namespace:        "allodium-dataplane-compute",
+		TenantID:         "tenant-a",
+		TrinoImage:       "trino:test",
+		SparkImage:       "spark:test",
+		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
+		TrinoJWTAudience: "trino-tenant-a",
+		TrinoJWTJWKSURI:  authTestJWKSURI,
 	}
 }
 
@@ -359,3 +375,99 @@ func (f *secretFake) Post(_ context.Context, _ string, body []byte) (int, error)
 }
 func (f *secretFake) Delete(context.Context, string) error        { return nil }
 func (f *secretFake) Patch(context.Context, string, []byte) error { return nil }
+
+// --- JWKS URI mode tests (al-7wr.1.7) ---
+
+// TestResolveWarehouseAuth_JWKSURI verifies that a live JWKS URI wires Trino auth
+// with the URI as the key-file value (no embedded file).
+func TestResolveWarehouseAuth_JWKSURI(t *testing.T) {
+	e := newTestExecutor(authURICfg())
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !auth.enabled {
+		t.Fatal("expected auth enabled when JWKS URI is configured")
+	}
+	if auth.trino.Properties["http-server.authentication.jwt.key-file"] != authTestJWKSURI {
+		t.Errorf("key-file = %q, want URI %q",
+			auth.trino.Properties["http-server.authentication.jwt.key-file"], authTestJWKSURI)
+	}
+	if auth.trino.JWKSFile != "" {
+		t.Error("URI mode must not produce an embedded JWKS file")
+	}
+	if auth.trino.KeyFilePath != "" {
+		t.Error("URI mode must not set a KeyFilePath (nothing to mount)")
+	}
+}
+
+// TestBuildWhConfigMap_JWTAuthWired_JWKSURI verifies the URI mode renders the JWT
+// config.properties lines with the live URI as key-file, and does NOT add a
+// jwks.json key to the ConfigMap (no file to mount).
+func TestBuildWhConfigMap_JWTAuthWired_JWKSURI(t *testing.T) {
+	e := newTestExecutor(authURICfg())
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+	cm := e.buildWhConfigMap(spec, whShortName(spec.ID), "cm", auth)
+	data := configMapData(t, cm)
+
+	cfg := data["config.properties"]
+	for _, want := range []string{
+		"http-server.authentication.type=JWT",
+		"http-server.authentication.jwt.key-file=" + authTestJWKSURI,
+		"http-server.authentication.jwt.required-issuer=https://kc/realms/tenant-a",
+		"http-server.authentication.jwt.required-audience=trino-tenant-a",
+		"internal-communication.shared-secret=",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("config.properties missing %q:\n%s", want, cfg)
+		}
+	}
+	// URI mode must NOT emit a static jwks.json ConfigMap key — Trino fetches live.
+	if _, ok := data[jwksConfigKey]; ok {
+		t.Error("URI mode must not embed a jwks.json key in the ConfigMap")
+	}
+}
+
+// TestBuildWhCoordDeployment_NoMountInURIMode verifies that a live JWKS URI does
+// not add a volume mount for the JWKS file (there is no file to mount), but still
+// injects the internal shared secret env var.
+func TestBuildWhCoordDeployment_NoMountInURIMode(t *testing.T) {
+	e := newTestExecutor(authURICfg())
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+	dep := e.buildWhCoordDeployment(spec, whShortName(spec.ID), "cm", auth)
+
+	mounts := coordVolumeMounts(t, dep)
+	for _, m := range mounts {
+		if m["subPath"] == jwksConfigKey {
+			t.Errorf("URI mode must not mount %s — no static JWKS file exists: %v", jwksConfigKey, m)
+		}
+	}
+	// The internal shared secret must still be injected (required whenever any auth
+	// type is enabled on Trino, URI mode included).
+	pre := whShortName(spec.ID)
+	if !hasInternalSecretEnv(t, dep, pre) {
+		t.Errorf("coordinator deployment missing %s env even in URI mode", internalSecretEnvVar)
+	}
+}
+
+// TestEnsureWarehouseRunning_URIMode_Succeeds verifies the happy path for URI mode:
+// a valid URI-based identity lets the warehouse be created.
+func TestEnsureWarehouseRunning_URIMode_Succeeds(t *testing.T) {
+	fake := &recordingK8s{}
+	e := newWithClient(authURICfg(), fake)
+	spec := domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2, TenantID: "tenant-a"}
+	if err := e.EnsureWarehouseRunning(context.Background(), spec); err != nil {
+		t.Fatalf("URI-mode warehouse should be created: %v", err)
+	}
+	if len(fake.posts) == 0 {
+		t.Error("expected k8s POSTs to create the warehouse")
+	}
+}

@@ -47,14 +47,14 @@ auth:
   jwt:
     enabled: false
     # issuer: expected JWT `iss` claim (the tenant's Keycloak realm URL), e.g.
-    #   http://keycloak.allodium-controlplane.svc.cluster.local:8080/realms/lakehouse
+    #   https://keycloak.allodium-controlplane.svc.cluster.local:8080/realms/lakehouse
     issuer: ""
     # audience: expected JWT `aud` claim.
     audience: ""
     # principalField: the JWT claim used as the Trino principal (default sub).
     principalField: "sub"
     # jwksUri: live JWKS endpoint URL, e.g. the tenant's Keycloak realm certs
-    # endpoint (http://keycloak.allodium-controlplane.svc.cluster.local:8080/
+    # endpoint (https://keycloak.allodium-controlplane.svc.cluster.local:8080/
     # realms/<realm>/protocol/openid-connect/certs). When set, this takes
     # priority over jwksJson/key-file below: Trino fetches keys from this URI
     # and refreshes them on its own periodic schedule
