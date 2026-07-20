@@ -144,13 +144,19 @@ spec:
             - name: S3_REGION
               value: {{ .Values.compute.s3Region | quote }}
             # Query-path JWT auth for agent-spawned Trino warehouses (TenantSpec
-            # identity.*). JWKS is public keys only, delivered as a JSON string.
+            # identity.*). JWKS is public keys only, delivered as a JSON string
+            # (TRINO_JWT_JWKS) or as a live endpoint URL (TRINO_JWT_JWKS_URI).
+            # When TRINO_JWT_JWKS_URI is set the agent passes it as Trino's
+            # http-server.authentication.jwt.jwks-uri so keys are fetched live
+            # on rotation; TRINO_JWT_JWKS is used when the URI is absent.
             - name: TRINO_JWT_ISSUER
               value: {{ .Values.compute.jwt.issuer | quote }}
             - name: TRINO_JWT_AUDIENCE
               value: {{ .Values.compute.jwt.audience | quote }}
             - name: TRINO_JWT_JWKS
               value: {{ .Values.compute.jwt.jwksJson | quote }}
+            - name: TRINO_JWT_JWKS_URI
+              value: {{ .Values.compute.jwt.jwksUri | quote }}
             - name: WAREHOUSE_REQUIRE_AUTH
               value: {{ .Values.compute.jwt.requireAuth | quote }}
             # gRPC-path auth for agent-spawned Spark Connect clusters. Reuses the

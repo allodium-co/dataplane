@@ -101,6 +101,12 @@ variable "jwks_json" {
   default     = ""
 }
 
+variable "jwks_uri" {
+  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). When set, Trino fetches keys live from this URI on each key-rotation event rather than reading a static file baked at deploy time. Takes precedence over jwks_json when both are supplied. Empty = no live JWKS URI configured (today's default)."
+  type        = string
+  default     = ""
+}
+
 variable "require_auth" {
   description = "Fail closed: when true, both agent-spawned Trino warehouse creation AND agent-spawned Spark Connect cluster creation fail if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse or Spark Connect endpoint. Drives both compute.jwt.requireAuth (Trino) and compute.spark.requireAuth (Spark Connect gRPC, fronted by the Envoy jwt_authn sidecar) since both reuse the same tenant identity. Defaults false to stay backward compatible with tenants that don't set identity (today's no-auth rendering)."
   type        = bool

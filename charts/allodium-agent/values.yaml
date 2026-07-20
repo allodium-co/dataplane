@@ -89,12 +89,16 @@ compute:
   #
   # jwt.jwksJson is a RAW JSON STRING (RFC 7517 `{"keys":[…]}`) — a string, not a
   # YAML structure, so JWK field names like `n` are not coerced to YAML booleans.
-  # requireAuth=true makes warehouse creation fail closed when no identity is set,
-  # so a production data plane can never start an unauthenticated Trino warehouse.
+  # jwt.jwksUri is the tenant's live JWKS endpoint URL (must be https://). When
+  # set, Trino fetches keys from this URI on rotation instead of reading the
+  # static key-file; it takes precedence over jwksJson. requireAuth=true makes
+  # warehouse creation fail closed when no identity is set, so a production data
+  # plane can never start an unauthenticated Trino warehouse.
   jwt:
     issuer: ""
     audience: ""
     jwksJson: ""
+    jwksUri: ""
     requireAuth: false
 
   # gRPC-path auth for agent-spawned Spark Connect clusters. Spark Connect has no

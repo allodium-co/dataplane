@@ -109,8 +109,11 @@ resource "helm_release" "pl_compute" {
         workspaceId     = var.workspace_id
         # Query-path JWT identity for agent-spawned Trino warehouses. Defaults
         # keep today's no-auth rendering when the tenant sets no identity: empty
-        # issuer/audience/jwksJson and requireAuth=false. jwksJson is passed as a
-        # raw JSON string so JWK fields are never coerced to YAML types.
+        # issuer/audience/jwksJson/jwksUri and requireAuth=false. jwksJson is
+        # passed as a raw JSON string so JWK fields are never coerced to YAML
+        # types. jwksUri takes precedence over jwksJson when both are supplied —
+        # Trino fetches keys live from the URI on each rotation rather than
+        # reading a static key-file baked at deploy time (see al-7wr.1).
         #
         # require_auth also fail-closes the Spark Connect gRPC path
         # (compute.spark.requireAuth): Spark Connect reuses this SAME tenant
@@ -122,6 +125,7 @@ resource "helm_release" "pl_compute" {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience
             jwksJson    = var.jwks_json
+            jwksUri     = var.jwks_uri
             requireAuth = var.require_auth
           }
           spark = {
