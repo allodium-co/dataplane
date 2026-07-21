@@ -1,5 +1,16 @@
-# Data plane storage baseline — deployed to customer's cluster.
+# Data plane storage baseline — true in ALL environments (local, dev, uat,
+# prd). Deployed to the customer's cluster.
+#
+# Overlay stacking order (al-eee.5): every deploy composes exactly two -f
+# layers, base first, then exactly one env overlay on top:
+#   helm ... -f base/allodium-dataplane-storage-values.yaml \
+#            -f <env>/allodium-dataplane-storage-values.yaml   # env = local|dev|uat|prd
+#
 # All placeholder values must be overridden per customer deployment.
+# createSecret: false below already assumes an externally-managed Secret
+# ("pgadmin-secret") provisioned via external-secrets/vault — this is the same
+# "external Vault" shape dev/uat/prd rely on; only local/ flips createSecret
+# back to true (chart auto-generates + persists its own dev credential).
 allodium-dataplane-postgres:
   persistence:
     size: 50Gi

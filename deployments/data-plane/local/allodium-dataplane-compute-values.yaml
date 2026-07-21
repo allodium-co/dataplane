@@ -1,5 +1,21 @@
-# Data plane compute — local Kind overrides (on top of base).
+# Data plane compute — local Kind overlay.
+# Stacking order (al-eee.5): helm -f base/... -f local/... — this file is the
+# LAST layer (base -> local). It is the ONLY overlay allowed to reference
+# MinIO, the in-cluster local-kind Vault address, localhost/* image refs, or
+# any other kind-only address. dev/, uat/, and prd/ must never carry any of
+# those.
 # Local-specific delta only: images, MinIO endpoints, trimmed resources, local agent config.
+
+# NOTE: data-plane has zero path to control-plane's Vault instance, in local
+# kind or any other environment — same hard trust-boundary rule this repo
+# already applies to control-plane's MinIO/object-store (a customer/tenant-
+# owned dependency the other plane never reaches into, symmetrically here).
+# In every real environment, data-plane sources its own secrets entirely
+# independently of control-plane, whatever mechanism that ends up being. This
+# local-only file simply hardcodes local-dev-only plaintext values directly
+# below (polaris.catalogCredentials.rootSecret, postgres.password,
+# allodium-agent.compute.s3AccessKey/s3SecretKey, etc.) rather than sourcing
+# them from anywhere.
 
 # Allow the agent egress to the kube-apiserver. In this kind-on-podman cluster
 # the control-plane node (and thus the apiserver endpoint :6443) lives on the
@@ -9,6 +25,23 @@ networkPolicy:
   apiServer:
     cidrs:
       - 10.89.0.0/24
+  # al-eee.18: controlPlane.cidrs stays empty here (co-located harness, not
+  # cross-cluster), so allow-agent-gateway-egress falls back to the
+  # namespaceSelector shape. controlPlaneUrl below (al-eee.6) dials THROUGH
+  # the CP's gRPC ingress, which CoreDNS rewrites to ingress-nginx-
+  # controller's Service — a same-cluster namespace, not the control plane's
+  # own namespace — so egress must target ingress-nginx:443, not the old
+  # allodium-controlplane:50051 direct-dial destination. Set explicitly here
+  # (rather than relying on the chart's own default) so this overlay keeps
+  # working even if the chart's fallback default ever changes.
+  controlPlane:
+    namespace: ingress-nginx
+    port: 443
+  # Re-enable the allow-minio-egress NetworkPolicy that base/ disables — local
+  # Kind is the ONLY environment whose object store is a same-cluster MinIO
+  # Service reachable via a namespace-scoped egress rule.
+  minio:
+    enabled: true
 
 polaris:
   # Pin the ROOT catalog credential to the well-known dev value so out-of-band
@@ -25,6 +58,16 @@ polaris:
       cpu: "250m"
   s3:
     endpoint: "http://minio.default.svc.cluster.local:9000"
+    # al-eee.19: base/ blanks accessKey/secretKey (to shadow the chart's own
+    # minioadmin default outside local/). Polaris's own AWS_ACCESS_KEY_ID/
+    # AWS_SECRET_ACCESS_KEY env vars (charts/polaris/templates/deployment.yaml)
+    # are used for its own object-store credential vending, so local/ must
+    # repopulate them with MinIO's real local-kind root credentials, same as
+    # trino/spark below and allodium-agent.compute.s3AccessKey/s3SecretKey
+    # (al-eee.16) — must match the literal rootUser/rootPassword controlplane's
+    # minio-dev-deploy Makefile target actually starts MinIO with.
+    accessKey: "root"
+    secretKey: "s3cr3t123"
   persistence:
     postgres:
       # allodium-dataplane-storage and allodium-dataplane-compute land in the same tenant-* namespace, so
@@ -64,6 +107,18 @@ trino:
     host: trino.localhost
   s3:
     endpoint: "http://minio.default.svc.cluster.local:9000"
+    # al-eee.19: base/ blanks accessKey/secretKey (to shadow charts/trino's own
+    # minioadmin chart default outside local/), but never re-populated here.
+    # Trino's coordinator eagerly initializes its Iceberg REST catalog's
+    # S3FileSystemFactory at boot (separate from OAuth2/REST-catalog metadata
+    # credential vending, which doesn't cover raw S3 I/O) and crash-loops with
+    # "Access key ID cannot be blank" if these are left blank. Must match the
+    # literal rootUser/rootPassword controlplane's minio-dev-deploy Makefile
+    # target actually starts this MinIO instance with (see
+    # ../controlplane/Makefile), same value as allodium-agent.compute.s3AccessKey/
+    # s3SecretKey below (al-eee.16).
+    accessKey: "root"
+    secretKey: "s3cr3t123"
 
 spark:
   image:
@@ -79,6 +134,15 @@ spark:
         memory: "2Gi"
   s3:
     endpoint: "http://minio.default.svc.cluster.local:9000"
+    # al-eee.19: base/ blanks accessKey/secretKey (to shadow charts/spark's own
+    # minioadmin chart default outside local/), never re-populated here.
+    # Spark's Iceberg/S3A filesystem config needs static accessKey/secretKey
+    # for the same reason as trino.s3 above. Must match the literal
+    # rootUser/rootPassword controlplane's minio-dev-deploy Makefile target
+    # actually starts this MinIO instance with, same value as
+    # allodium-agent.compute.s3AccessKey/s3SecretKey below (al-eee.16).
+    accessKey: "root"
+    secretKey: "s3cr3t123"
 
 allodium-agent:
   enabled: true
@@ -86,24 +150,43 @@ allodium-agent:
     repository: "localhost/allodium-agent"
     tag: "latest"
     pullPolicy: Never
-  controlPlaneUrl: "allodium-workspace.allodium-controlplane.svc.cluster.local:50051"
+  controlPlaneUrl: "agent-gateway.allodium.local:443"
   agentId: "local-kind"
+  # al-eee.6: controlPlaneUrl now dials THROUGH controlplane's gRPC ingress
+  # (agent-gateway.allodium.local:443, see al-eee.12's grpcIngress in
+  # charts/allodium-workspace/values.yaml in the controlplane repo) rather
+  # than the in-cluster Service DNS name, mirroring how production dials an
+  # external LB endpoint. TLS is therefore terminated at that ingress using
+  # the locally-trusted agent-gateway-tls cert, so controlPlaneTls must be
+  # true here — dialing the in-cluster Service directly (no ingress, no TLS)
+  # is no longer supported.
+  #
+  # al-eee.12/al-eee.14: the CA-bundle Secret is live-wired — `make
+  # up-tenant`'s controlplane-ca-secret step copies ONLY the public cert
+  # (never tls.key) from the sibling controlplane checkout's
+  # agent-gateway-tls-setup output into this namespace as
+  # controlplane-ingress-ca/ca.crt (see this repo's root Makefile).
+  controlPlaneTls: true
+  controlPlaneTlsCaBundleSecretRef:
+    name: controlplane-ingress-ca
+    key: ca.crt
   # tenantId and k8sNamespace are injected per-tenant by 'make up-tenant --set'
   compute:
-    trinoImage: "trinodb/trino:469"
-    sparkImage: "localhost/spark-connect:4.0.0"
-    sparkServiceAccount: "spark"
-    # polaris is in the same tenant namespace; use unqualified service name
-    icebergRestUrl: "http://polaris:8181/api/catalog"
+    # trinoImage/icebergRestUrl/icebergScope/catalogName/warehouse/
+    # sparkServiceAccount are all inherited from base/chart defaults (same
+    # in-tenant-namespace topology and catalog conventions in every
+    # environment) — no local-only override needed for those.
     # Catalog credentials come from the polaris-catalog-credentials Secret
     # (least-privilege trino/spark principals), not a plaintext root value.
     # See allodium-agent chart compute.catalogCredentialSecret defaults.
-    icebergScope: "PRINCIPAL_ROLE:ALL"
-    catalogName: "lakehouse"
-    warehouse: "s3://lakehouse"
+    sparkImage: "localhost/spark-connect:4.0.0"
     s3Endpoint: "http://minio.default.svc.cluster.local:9000"
-    s3AccessKey: "minioadmin"
-    s3SecretKey: "minioadmin"
+    # al-eee.16: MUST match the literal rootUser/rootPassword controlplane's
+    # minio-dev-deploy Makefile target actually starts this MinIO instance
+    # with (see ../controlplane/Makefile) — this is the real S3 credential a
+    # client presents to authenticate, not an arbitrary placeholder.
+    s3AccessKey: "root"
+    s3SecretKey: "s3cr3t123"
   reconciler:
     clusterSpecName: "default"
   # Default ClusterSpec bootstrap: both disabled — compute is managed via named

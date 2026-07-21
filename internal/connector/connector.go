@@ -5,6 +5,7 @@ package connector
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log/slog"
@@ -39,11 +40,16 @@ type Connector struct {
 	// false (default) keeps the historical plaintext behaviour for in-cluster /
 	// kind dev against a non-TLS agentserver; true dials with real TLS validated
 	// against the host's system root CAs (see transportCredentials).
-	useTLS    bool
-	usage     UsageDrainer
-	applier   DesiredApplier
-	reporter  StatusReporter
-	connected atomic.Bool
+	useTLS bool
+	// caBundlePEM is an optional custom CA bundle (PEM-encoded) used to validate
+	// the control-plane server certificate instead of the system root CAs — e.g.
+	// a locally-trusted/self-signed cert for a kind dev cluster (al-eee.8). Nil
+	// or empty keeps the default system-root-CA validation.
+	caBundlePEM []byte
+	usage       UsageDrainer
+	applier     DesiredApplier
+	reporter    StatusReporter
+	connected   atomic.Bool
 }
 
 // DesiredApplier receives the desired compute state pushed down by the control
@@ -78,7 +84,11 @@ type usageSend struct {
 	resp chan error
 }
 
-func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion string, useTLS bool, usage UsageDrainer, applier DesiredApplier, reporter StatusReporter) *Connector {
+// New constructs a Connector for the given control-plane dial target and
+// agent identity. caBundlePEM is an optional PEM-encoded CA bundle used to
+// validate the control-plane server certificate; pass nil to keep the default
+// system root CA validation (see transportCredentials).
+func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion string, useTLS bool, caBundlePEM []byte, usage UsageDrainer, applier DesiredApplier, reporter StatusReporter) *Connector {
 	c := &Connector{
 		controlPlaneURL: controlPlaneURL,
 		agentID:         agentID,
@@ -86,6 +96,7 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 		enrollmentToken: enrollmentToken,
 		agentVersion:    agentVersion,
 		useTLS:          useTLS,
+		caBundlePEM:     caBundlePEM,
 		applier:         applier,
 		reporter:        reporter,
 	}
@@ -120,27 +131,49 @@ func (c *Connector) Run(ctx context.Context) {
 }
 
 // transportCredentials picks the gRPC transport security for the control-plane
-// dial. With useTLS the client speaks real TLS validated against the host's
-// system root CAs — an empty tls.Config uses the system root pool and verifies
-// the server certificate and name (no InsecureSkipVerify, so the enrollment
-// token in stream metadata is never exposed to a passive eavesdropper). This
-// matches the decided CA strategy: a publicly-trusted cert on the external
-// control-plane endpoint, so no custom CA bundle is distributed to customer
-// clusters. Without useTLS the historical plaintext transport is kept for
-// in-cluster / kind dev against a non-TLS agentserver; there is deliberately no
-// skip-verify middle ground (it is not meaningfully safer than plaintext for
-// token leakage).
-func transportCredentials(useTLS bool) credentials.TransportCredentials {
-	if useTLS {
-		return credentials.NewTLS(&tls.Config{})
+// dial. With useTLS the client speaks real TLS, verifying the server
+// certificate and name (no InsecureSkipVerify, so the enrollment token in
+// stream metadata is never exposed to a passive eavesdropper). By default this
+// validates against the host's system root CAs — the decided CA strategy for
+// a publicly-trusted cert on the external control-plane endpoint. When
+// caBundlePEM is non-empty (e.g. a locally-trusted/self-signed cert for a kind
+// dev cluster, al-eee.8), it is parsed into a custom x509.CertPool and used as
+// tls.Config.RootCAs instead, so the client trusts that CA in addition to
+// nothing else — system roots are not merged in, matching how RootCAs works.
+// If the bundle contains no valid certificates, this falls back to system
+// root CAs and logs a warning rather than dialling with a pool that can never
+// validate anything. Without useTLS the historical plaintext transport is kept
+// for in-cluster / kind dev against a non-TLS agentserver; there is
+// deliberately no skip-verify middle ground (it is not meaningfully safer than
+// plaintext for token leakage).
+func transportCredentials(useTLS bool, caBundlePEM []byte) credentials.TransportCredentials {
+	if !useTLS {
+		return insecure.NewCredentials()
 	}
-	return insecure.NewCredentials()
+	return credentials.NewTLS(tlsConfig(caBundlePEM))
+}
+
+// tlsConfig builds the *tls.Config for the control-plane dial, split out from
+// transportCredentials so the RootCAs decision is directly testable —
+// credentials.TransportCredentials does not expose the tls.Config it wraps.
+// An empty caBundlePEM (or one with no valid certificates) leaves RootCAs nil,
+// which makes crypto/tls fall back to the system root pool.
+func tlsConfig(caBundlePEM []byte) *tls.Config {
+	if len(caBundlePEM) == 0 {
+		return &tls.Config{}
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caBundlePEM) {
+		slog.Warn("connector: CA bundle has no valid certificates, falling back to system root CAs")
+		return &tls.Config{}
+	}
+	return &tls.Config{RootCAs: pool}
 }
 
 func (c *Connector) runOnce(ctx context.Context) error {
 	conn, err := grpc.NewClient(
 		c.controlPlaneURL,
-		grpc.WithTransportCredentials(transportCredentials(c.useTLS)),
+		grpc.WithTransportCredentials(transportCredentials(c.useTLS, c.caBundlePEM)),
 	)
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
@@ -291,4 +324,3 @@ func (c *Connector) runOnce(ctx context.Context) error {
 		}
 	}
 }
-

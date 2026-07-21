@@ -1,0 +1,26 @@
+# Allodium's own dev-tier reference deploy (al-eee epic: local kind -> dev k8s -> uat k8s
+# -> prd k8s). Copy to dev.tfvars, fill in the CHANGE_ME values, then:
+#   terraform init
+#   terraform apply -var-file=dev.tfvars
+# See README.md for which of these are expected to differ per tier vs stay fixed.
+
+kubeconfig_path = "~/.kube/config"
+kube_context    = "CHANGE_ME"      # kubeconfig context name for the dev k8s cluster
+
+chart_version = "CHANGE_ME"        # newest pre-release chart build under test in dev
+
+s3_endpoint   = "CHANGE_ME"        # dev-tier object store endpoint
+s3_access_key = "CHANGE_ME"
+s3_secret_key = "CHANGE_ME"
+s3_region     = "us-east-1"
+
+postgres_password     = "CHANGE_ME"
+postgres_storage_size = "20Gi"     # smaller than uat/prd — dev doesn't need production-scale storage
+storage_class          = ""        # empty = cluster default; set only if the dev cluster needs a specific StorageClass
+
+control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block dev's control-plane endpoint resolves to
+
+# control_plane_endpoint, workspace_id, and enrollment_token are NOT set here — they come
+# from the allodium-<workspace>.auto.tfvars file issued for the dev-tier workspace. Drop
+# that file in this directory unchanged; Terraform auto-loads every *.auto.tfvars file
+# alongside this one. See README.md.

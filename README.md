@@ -30,8 +30,10 @@ deployments/common/
   allodium-dataplane-storage/   ← umbrella: dataplane-postgres (published to OCI)
 deployments/data-plane/         ← base (public defaults) + local (kind dev) values
 terraform/
-  modules/data-plane/           ← the customer install module (consumes published OCI charts)
-  examples/customer-root-module/← copy-and-fill customer root module
+  modules/data-plane/                    ← the customer install module (consumes published OCI charts)
+  examples/customer-root-module/         ← copy-and-fill customer root module
+  examples/allodium-reference-tiers/     ← Allodium's own dev/uat reference-tier tfvars (al-eee epic)
+  harness/e2e-local/                     ← repo-internal e2e harness (not customer/reference-facing)
 test/integration/               ← Trino/Iceberg integration + CRD schema tests
 ```
 
@@ -63,10 +65,28 @@ converges the tenant's compute to the desired state pushed over the wire contrac
 
 ## Local development
 
-The `make` harness (`make/`) is the local-kind inner loop for hacking on the agent and
-charts. `make help` lists the grouped targets; `make check-plane-isolation` asserts this
-plane's loop never reaches into control-plane source. Real deploys are Terraform against
-published artifacts, not `make`.
+The root `Makefile` is the local-kind inner loop for hacking on the agent and charts
+(`up-tenant`, `down-tenant`, `build-dataplane-images`, `seed-*`, `verify-*`, `e2e-*`).
+This repo does **not** own the shared local-kind cluster — the
+[control plane repo](https://github.com/allodium-co/controlplane) creates and owns it
+(`make cluster`) along with the cluster-scoped shared infra (Calico, ingress-nginx, dev
+MinIO, KEDA, monitoring). Check both repos out side by side, bring the cluster up from
+the control-plane repo first, then run this repo's `make up-tenant TENANT=<name>` against
+it. Real deploys are Terraform against published artifacts, not `make`.
+
+`up-tenant` also runs `controlplane-ca-secret` (al-eee.14), which copies **only** the
+public cert (never the private key) written by the controlplane repo's
+`agent-gateway-tls-setup` (al-eee.12) — read straight off the sibling checkout's
+gitignored `.tls/agent-gateway/tls.crt` — into this tenant namespace as the
+`controlplane-ingress-ca` Secret (`ca.crt` key). Kubernetes Secrets are namespace-scoped,
+so this is the only way the agent pod here can trust controlplane's local-kind ingress
+cert; it's local-kind-only and never a network transfer. This step is **required**, not
+best-effort — the local values overlay always sets
+`allodium-agent.controlPlaneTlsCaBundleSecretRef.name`, which the chart mounts
+unconditionally, so `up-tenant` fails fast with a clear error if the controlplane repo
+hasn't run its TLS setup yet (bring the cluster up from the controlplane repo first, per
+above). See `allodium-agent.controlPlaneTls*` in
+`deployments/data-plane/local/allodium-dataplane-compute-values.yaml`.
 
 ## Contract dependency
 

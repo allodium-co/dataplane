@@ -92,6 +92,14 @@ spec:
               value: {{ .Values.controlPlaneUrl | quote }}
             - name: CONTROL_PLANE_TLS
               value: {{ .Values.controlPlaneTls | quote }}
+            {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+            # Custom CA bundle to validate the control-plane server cert against
+            # (al-eee.8 / al-eee.10), mounted below from
+            # controlPlaneTlsCaBundleSecretRef. Unset by default — system root
+            # CA validation, no mount, no env var (zero behavior change).
+            - name: CONTROL_PLANE_TLS_CA_FILE
+              value: {{ printf "/etc/agent/tls/control-plane-ca/%s" .Values.controlPlaneTlsCaBundleSecretRef.key | quote }}
+            {{- end }}
             - name: AGENT_ID
               value: {{ .Values.agentId | quote }}
             - name: WORKSPACE_ID
@@ -184,12 +192,19 @@ spec:
             failureThreshold: 3
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if .Values.usage.persistence.enabled }}
+          {{- if or .Values.usage.persistence.enabled .Values.controlPlaneTlsCaBundleSecretRef.name }}
           volumeMounts:
+            {{- if .Values.usage.persistence.enabled }}
             - name: usage-buffer
               mountPath: {{ .Values.usage.persistence.mountPath }}
+            {{- end }}
+            {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+            - name: control-plane-tls-ca
+              mountPath: /etc/agent/tls/control-plane-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if or .Values.usage.persistence.enabled .Values.compute.catalogCredentialSecret.name }}
+      {{- if or .Values.usage.persistence.enabled .Values.compute.catalogCredentialSecret.name .Values.controlPlaneTlsCaBundleSecretRef.name }}
       volumes:
         {{- if .Values.usage.persistence.enabled }}
         - name: usage-buffer
@@ -200,5 +215,10 @@ spec:
         - name: catalog-cred
           secret:
             secretName: {{ .Values.compute.catalogCredentialSecret.name }}
+        {{- end }}
+        {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+        - name: control-plane-tls-ca
+          secret:
+            secretName: {{ .Values.controlPlaneTlsCaBundleSecretRef.name }}
         {{- end }}
       {{- end }}

@@ -1,9 +1,36 @@
-# Data plane compute baseline — deployed to customer's cluster.
-# s3.* and polaris.bootstrap.* must be supplied per customer deployment.
+# Data plane compute baseline — true in ALL environments (local, dev, uat,
+# prd). Deploys to the customer's cluster (dev/uat/prd here are OUR OWN
+# pre-production/production reference clusters, mirroring the shape a real
+# customer install takes).
+#
+# Overlay stacking order (al-eee.5): every deploy composes exactly two -f
+# layers, base first, then exactly one env overlay on top:
+#   helm ... -f base/allodium-dataplane-compute-values.yaml \
+#            -f <env>/allodium-dataplane-compute-values.yaml   # env = local|dev|uat|prd
+#
+# Rules for this file:
+#   - No env-specific addresses (no in-cluster-only or environment-only
+#     hostnames/endpoints) and no local-only tooling (no image pull-from-
+#     localhost, no MinIO, no auto-generated dev secrets). local/ hardcodes
+#     its own local-dev-only plaintext values directly rather than pointing
+#     at any Vault — data-plane has zero coupling to control-plane's Vault
+#     in any environment, including local kind (see local/'s comment).
+#   - A value belongs here only if it is IDENTICAL across local, dev, uat, and
+#     prd today — e.g. the in-tenant-namespace Service DNS names this compute
+#     umbrella chart's own subcharts share (polaris/trino/spark/agent always
+#     land in the same tenant-* namespace, in every environment, per this
+#     chart's own dependency topology).
+#   - s3.* endpoint/accessKey/secretKey are left "" here on purpose: the object
+#     store is an external, customer-provided dependency in every environment
+#     except local/ (which is the ONLY overlay allowed to reference MinIO).
+#     Explicitly overriding accessKey/secretKey to "" here also shadows each
+#     subchart's own MinIO-shaped chart default (accessKey/secretKey:
+#     minioadmin, baked into charts/trino and charts/spark's values.yaml) so
+#     that default can never silently leak into a non-local deploy.
 polaris:
   s3:
     endpoint: ""          # customer S3-compatible endpoint
-    accessKey: ""         # supply via secret in production
+    accessKey: ""         # supply via secret/external-secrets/vault in production
     secretKey: ""
   persistence:
     type: relational-jdbc
@@ -24,16 +51,48 @@ polaris:
 trino:
   s3:
     endpoint: ""          # customer S3-compatible endpoint
+    # Shadow charts/trino's own chart-default MinIO credentials
+    # (accessKey/secretKey: minioadmin) so they never leak outside local/.
+    accessKey: ""         # supply via secret/external-secrets/vault in production
+    secretKey: ""
 
 spark:
   s3:
     endpoint: ""          # customer S3-compatible endpoint
+    # Shadow charts/spark's own chart-default MinIO credentials
+    # (accessKey/secretKey: minioadmin) so they never leak outside local/.
+    accessKey: ""         # supply via secret/external-secrets/vault in production
+    secretKey: ""
+  image:
+    # Published custom Spark Connect image (Iceberg + S3A jars pre-baked —
+    # see charts/spark/values.yaml top comment / scripts/build-spark-connect.sh).
+    # Same published image in every non-local environment; local/ overrides
+    # this to a localhost/*-built, kind-loaded image with pullPolicy Never.
+    # Without this override, charts/spark's own chart default (repository:
+    # localhost/spark-connect, pullPolicy: Never) would silently leak into
+    # dev/uat/prd and the pod would never actually pull an image.
+    repository: "ghcr.io/OWNER/REPO/spark-connect"   # replace OWNER/REPO with the actual published path
+    tag: "4.0.0"
+    pullPolicy: IfNotPresent
 
 allodium-agent:
   enabled: true
-  controlPlaneUrl: ""     # your hosted control plane gRPC endpoint
-  agentId: ""             # assigned when customer is provisioned
+  controlPlaneUrl: ""     # your hosted control plane gRPC endpoint — wire parameter (CONTROL_PLANE_ENDPOINT), deploy-time input
+  agentId: ""             # assigned when customer is provisioned — deploy-time input
   tenantId: ""
+  compute:
+    # polaris/trino/spark/agent always land in the same tenant-* namespace in
+    # every environment (this compute chart's own file:// dependency
+    # topology, see Chart.yaml), so the unqualified in-namespace Service name
+    # is universal, not local-only.
+    icebergRestUrl: "http://polaris:8181/api/catalog"
+    # Polaris principal-role OAuth scope convention — fixed by the catalog's
+    # own security model, not environment-specific.
+    icebergScope: "PRINCIPAL_ROLE:ALL"
+    # Same published Spark Connect image as spark.image above (the agent
+    # spawns named Spark Connect clusters using this image); local/ overrides
+    # this to the localhost/*-built image instead.
+    sparkImage: "ghcr.io/OWNER/REPO/spark-connect:4.0.0"   # replace OWNER/REPO with the actual published path
 
 networkPolicy:
   # CROSS-CLUSTER egress: the control plane runs in a SEPARATE cluster, so the
@@ -44,3 +103,9 @@ networkPolicy:
   # harness — off-cluster it silently blocks the agent from registering (af9z.33).
   controlPlane:
     cidrs: []             # e.g. ["203.0.113.10/32"] — your CP gateway ingress/LB CIDR
+  # The chart's own default renders an allow-minio-egress NetworkPolicy
+  # unconditionally (templates/networkpolicies.yaml #5) — disable it here so
+  # NO non-local environment ever ships a MinIO-shaped NetworkPolicy or its
+  # comment. local/ is the ONLY overlay that re-enables this.
+  minio:
+    enabled: false

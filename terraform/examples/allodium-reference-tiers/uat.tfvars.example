@@ -1,0 +1,28 @@
+# Allodium's own uat-tier reference deploy (al-eee epic: local kind -> dev k8s -> uat k8s
+# -> prd k8s). uat is production-like — no real customers, billing does not produce real
+# invoices — so it mirrors prd's scale and pinning discipline more closely than dev does.
+# Copy to uat.tfvars, fill in the CHANGE_ME values, then:
+#   terraform init
+#   terraform apply -var-file=uat.tfvars
+# See README.md for which of these are expected to differ per tier vs stay fixed.
+
+kubeconfig_path = "~/.kube/config"
+kube_context    = "CHANGE_ME"      # kubeconfig context name for the uat k8s cluster
+
+chart_version = "CHANGE_ME"        # the release candidate being validated before it ships to prd — pinned exact semver, not a floating pre-release
+
+s3_endpoint   = "CHANGE_ME"        # uat-tier object store endpoint
+s3_access_key = "CHANGE_ME"
+s3_secret_key = "CHANGE_ME"
+s3_region     = "us-east-1"
+
+postgres_password     = "CHANGE_ME"
+postgres_storage_size = "50Gi"     # sized closer to prd so storage behavior under load is representative
+storage_class          = ""        # empty = cluster default; set only if the uat cluster needs a specific StorageClass
+
+control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block uat's control-plane endpoint resolves to
+
+# control_plane_endpoint, workspace_id, and enrollment_token are NOT set here — they come
+# from the allodium-<workspace>.auto.tfvars file issued for the uat-tier workspace. Drop
+# that file in this directory unchanged; Terraform auto-loads every *.auto.tfvars file
+# alongside this one. See README.md.

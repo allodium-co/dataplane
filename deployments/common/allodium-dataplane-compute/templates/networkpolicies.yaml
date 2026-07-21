@@ -29,15 +29,22 @@ spec:
     - to:
         - podSelector: {}
 ---
-# 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. The
-#    destination shape is selected by networkPolicy.controlPlane.cidrs:
+# 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. Since
+#    al-eee.6 the agent always dials THROUGH the CP's gRPC ingress
+#    (controlPlaneUrl, e.g. agent-gateway.allodium.local:443) rather than
+#    the CP's Service DNS directly — there is no more direct-dial path.
+#    The destination shape is selected by networkPolicy.controlPlane.cidrs:
 #      - cidrs SET   → CROSS-CLUSTER (production): the CP runs in a separate cluster,
 #        so the agent dials an EXTERNAL endpoint (ingress / LB). Calico enforces
 #        egress against the post-DNAT endpoint, so allow the CP ingress/LB CIDR(s)
 #        (mirrors the apiserver rule below). An in-cluster namespace selector would
 #        match nothing off-cluster → default-deny would silently block the agent.
-#      - cidrs EMPTY → LOCAL co-located harness: the CP is a namespace in the same
-#        kind cluster; allow egress to that namespace.
+#      - cidrs EMPTY → LOCAL co-located harness: the gRPC ingress hostname resolves
+#        (via a CoreDNS rewrite, al-eee.6) to ingress-nginx-controller's Service —
+#        a namespace in the same kind cluster — so allow egress to THAT namespace
+#        (networkPolicy.controlPlane.namespace/port, default ingress-nginx:443),
+#        not to the control plane's own namespace (al-eee.18: the old direct-dial
+#        destination is unreachable now and default-deny silently blocked it).
 #    Either way only the agent pod is opened, and only on the gateway port; all
 #    other control-plane destinations (Postgres, Keycloak internals) stay blocked.
 apiVersion: networking.k8s.io/v1
@@ -61,11 +68,11 @@ spec:
         {{- else }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.controlPlane.namespace | default "allodium-controlplane" }}
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.controlPlane.namespace | default "ingress-nginx" }}
         {{- end }}
       ports:
         - protocol: TCP
-          port: {{ .Values.networkPolicy.controlPlane.port | default 50051 }}
+          port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
 ---
 # 4. Allow all pods to reach kube-dns for in-cluster name resolution.
 apiVersion: networking.k8s.io/v1
@@ -87,9 +94,17 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+{{- if .Values.networkPolicy.minio.enabled }}
 ---
-# 5. Allow egress to the default namespace where minio-dev runs (port 9000).
-#    Polaris, Trino, and Spark all need S3 access during local development.
+# 5. LOCAL-KIND ONLY: allow egress to the same-cluster namespace running the
+#    dev object store (port 9000). Polaris, Trino, and Spark need S3 access,
+#    but only local-kind's object store is a same-cluster Service — every
+#    other environment's object store is an external, customer-provided
+#    dependency reached over the internet/VPC endpoint (already permitted by
+#    the default-deny-egress baseline having no in-cluster restriction on
+#    off-cluster egress), so this namespace-scoped rule does not apply there.
+#    networkPolicy.minio.enabled is false in deployments/data-plane/base — the
+#    ONLY overlay that re-enables it is deployments/data-plane/local.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -107,6 +122,7 @@ spec:
       ports:
         - protocol: TCP
           port: 9000
+{{- end }}
 ---
 # 6. Allow ingress from the ingress-nginx controller so Trino and Polaris are
 #    reachable via their Ingress resources (trino.localhost, polaris.localhost).

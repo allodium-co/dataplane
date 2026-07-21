@@ -24,7 +24,16 @@ allodium-agent:
 # e.g. Calico — installed by 'make cluster').
 networkPolicy:
   enabled: true
-  # CIDR of the default namespace where minio-dev runs.
+  minio:
+    # Renders the allow-minio-egress NetworkPolicy (see templates/
+    # networkpolicies.yaml #5). Defaults to true so this chart's own
+    # out-of-the-box behavior is unchanged for anyone using it standalone;
+    # deployments/data-plane/base sets this to false (the object store is an
+    # external customer dependency everywhere except local-kind) and
+    # deployments/data-plane/local re-enables it — see al-eee.5.
+    enabled: true
+  # CIDR of the default namespace where minio-dev runs (only relevant when
+  # networkPolicy.minio.enabled is true).
   # Egress to this CIDR is allowed so data-plane services can reach MinIO.
   minioNamespace: default
   # The agent's reconciler (create/watch workloads, read the ClusterSpec CRD) and
@@ -41,10 +50,18 @@ networkPolicy:
       - 443
   # Egress allowance for the Agent to dial the control-plane Agent Gateway (gRPC).
   # Two shapes, selected by whether cidrs is set:
-  #   cidrs EMPTY  -> LOCAL co-located harness: the control plane is a namespace in
-  #                   the SAME kind cluster, so egress is allowed to `namespace`.
+  #   cidrs EMPTY  -> LOCAL co-located harness: the agent dials
+  #                   controlPlaneUrl through the control plane's gRPC
+  #                   ingress (agent-gateway.allodium.local:443), which
+  #                   CoreDNS rewrites to ingress-nginx-controller's Service —
+  #                   itself a namespace in the SAME kind cluster (al-eee.6),
+  #                   so egress is allowed to `namespace`/`port` below
+  #                   (ingress-nginx:443 by default), NOT to the control
+  #                   plane's own namespace directly (there is no longer a
+  #                   direct-dial path — al-eee.18).
   #   cidrs SET    -> CROSS-CLUSTER (production): the control plane runs in a SEPARATE
-  #                   cluster and the agent dials an EXTERNAL endpoint (ingress / LB).
+  #                   cluster and the agent dials the SAME gRPC ingress, but now an
+  #                   EXTERNAL endpoint (ingress / LB) reached over the internet/VPC.
   #                   Calico enforces egress against the post-DNAT endpoint, so list
   #                   the CP ingress/LB CIDR(s) here (mirrors apiServer.cidrs above);
   #                   the in-cluster namespace selector no longer applies. Without
@@ -52,5 +69,5 @@ networkPolicy:
   #                   registering — a failure co-location cannot surface (af9z.33).
   controlPlane:
     cidrs: []
-    port: 50051
-    namespace: allodium-controlplane
+    port: 443
+    namespace: ingress-nginx

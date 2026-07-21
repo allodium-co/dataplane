@@ -31,6 +31,13 @@ func main() {
 	// agentserver; flip this on once the control-plane endpoint is externally
 	// exposed with a publicly-trusted cert (mirrors the opt-in server side).
 	controlPlaneTLS := envBool("CONTROL_PLANE_TLS")
+	// CONTROL_PLANE_TLS_CA_FILE optionally points at a mounted PEM CA bundle used
+	// to validate the control-plane server cert instead of the system root CAs
+	// (al-eee.8) — e.g. a locally-trusted/self-signed cert for a kind dev
+	// cluster's agentserver ingress (al-bgd). Unset keeps today's default:
+	// system root CA validation. Only meaningful when CONTROL_PLANE_TLS is set;
+	// the Helm-side wiring of the mount/values is a separate bead (al-eee.10).
+	caBundlePEM := readOptionalFile("CONTROL_PLANE_TLS_CA_FILE")
 
 	exec, err := executor.New(executor.Config{
 		Namespace:              k8sNamespace,
@@ -120,7 +127,7 @@ func main() {
 		reporter = specStore
 	}
 
-	conn := connector.New(controlPlaneURL, agentID, workspaceID, os.Getenv("CONTROL_PLANE_TOKEN"), os.Getenv("AGENT_VERSION"), controlPlaneTLS, usageDrainer, applier, reporter)
+	conn := connector.New(controlPlaneURL, agentID, workspaceID, os.Getenv("CONTROL_PLANE_TOKEN"), os.Getenv("AGENT_VERSION"), controlPlaneTLS, caBundlePEM, usageDrainer, applier, reporter)
 
 	healthPort := os.Getenv("HEALTH_PORT")
 	if healthPort == "" {
@@ -179,4 +186,22 @@ func envBool(key string) bool {
 		os.Exit(1)
 	}
 	return b
+}
+
+// readOptionalFile reads the file at the path named by an optional env var and
+// returns its contents, or nil if the env var is unset. A configured-but-
+// unreadable path exits rather than silently falling back to system root CA
+// validation — a mistyped or missing CONTROL_PLANE_TLS_CA_FILE should not
+// silently connect without the intended custom trust.
+func readOptionalFile(key string) []byte {
+	path := os.Getenv(key)
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path) // #nosec G703 G304 -- path is an operator-configured env var (e.g. CONTROL_PLANE_TLS_CA_FILE) naming a Helm-mounted file, not attacker/request-controlled input
+	if err != nil {
+		slog.Error("failed to read file for env var", "key", key, "path", path, "err", err)
+		os.Exit(1)
+	}
+	return data
 }

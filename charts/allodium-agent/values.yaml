@@ -36,6 +36,18 @@ controlPlaneUrl: ""
 # image's system roots. Mirrors the opt-in server-side TLS toggle.
 controlPlaneTls: false
 
+# Optional custom CA bundle used to validate the control-plane server cert,
+# instead of the image's system root CAs (al-eee.8). Only meaningful when
+# controlPlaneTls is true. Leave name empty for today's default: system root
+# CA validation, nothing mounted, no CONTROL_PLANE_TLS_CA_FILE env var set —
+# zero behavior change. Set name to an existing Secret (created out-of-band)
+# containing the PEM-encoded CA cert to trust — e.g. a locally-trusted CA for
+# local kind's control-plane ingress (see deployments/data-plane/local and
+# al-eee.12). key is the data key inside that Secret holding the PEM bytes.
+controlPlaneTlsCaBundleSecretRef:
+  name: ""
+  key: ca.crt
+
 # Required: stable identifier for this agent instance (e.g. customer cluster name).
 agentId: ""
 
