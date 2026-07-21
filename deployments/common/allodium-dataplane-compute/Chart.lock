@@ -4,12 +4,12 @@ dependencies:
   version: 0.1.0
 - name: trino
   repository: file://../../../charts/trino
-  version: 0.1.2
+  version: 0.1.4
 - name: spark
   repository: file://../../../charts/spark
   version: 0.2.2
 - name: allodium-agent
   repository: file://../../../charts/allodium-agent
-  version: 0.1.0
-digest: sha256:1c5d4070b55e90e64a9fc7684c09e9e5c69fa852391cba897b35d0b479025848
-generated: "2026-07-17T23:36:25.461844+02:00"
+  version: 0.1.1
+digest: sha256:883b9ae42a6b982e25705168fe797eec8e2cbc42d40038f0211423552e173f96
+generated: "2026-07-21T13:53:10.268598+02:00"

@@ -8,12 +8,12 @@ dependencies:
     version: "0.1.0"
     repository: "file://../../../charts/polaris"
   - name: trino
-    version: "0.1.2"
+    version: "0.1.4"
     repository: "file://../../../charts/trino"
   - name: spark
     version: "0.2.2"
     repository: "file://../../../charts/spark"
   - name: allodium-agent
-    version: "0.1.0"
+    version: "0.1.1"
     repository: "file://../../../charts/allodium-agent"
     condition: allodium-agent.enabled
