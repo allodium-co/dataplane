@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -184,6 +185,40 @@ func TestParseMemGiB(t *testing.T) {
 	for in, want := range cases {
 		if got := parseMemGiB(in); math.Abs(got-want) > 1e-9 {
 			t.Errorf("parseMemGiB(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// ALL-145: an idle agent (no billable workloads observed) must still buffer a
+// sample every interval — that empty report is the "agent last seen"
+// heartbeat, so RunSampler must not skip it.
+func TestRunSampler_DeliversEmptyReportAsHeartbeat(t *testing.T) {
+	r := New(Config{
+		Namespace: "tenant-x", AgentID: "agent-1", WorkspaceID: "ws-1", Region: "eu-se-1",
+		Interval: 10 * time.Millisecond,
+	}, &fakeK8s{body: podListJSON(t, nil), status: http.StatusOK})
+
+	var mu sync.Mutex
+	var got []*agentpb.UsageReport
+	sink := func(rep *agentpb.UsageReport) error {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, rep)
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	r.RunSampler(ctx, sink)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) == 0 {
+		t.Fatal("RunSampler delivered no reports for an idle cluster, want at least one heartbeat")
+	}
+	for _, rep := range got {
+		if len(rep.Workloads) != 0 {
+			t.Errorf("expected empty-workload heartbeat report, got %+v", rep.Workloads)
 		}
 	}
 }

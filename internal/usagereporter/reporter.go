@@ -58,10 +58,13 @@ func New(cfg Config, k8s k8sGetter) *Reporter {
 }
 
 // RunSampler samples every Interval on the agent's own local clock — independent
-// of control-plane connectivity — and hands each non-empty report to sink (the
-// durable buffer). This is what makes connection gaps a delivery delay rather
-// than an estimation: sampling never pauses, only delivery does. Runs until ctx
-// is done. See docs/billing/billing-model.md §4.
+// of control-plane connectivity — and hands every report to sink (the durable
+// buffer), including an empty one (no billable workloads observed): that empty
+// report is also the "agent last seen" heartbeat the control plane uses to tell
+// an idle-but-alive agent from a dead one, so it must be sent on the same
+// schedule as a chargeable sample, not skipped. This is what makes connection
+// gaps a delivery delay rather than an estimation: sampling never pauses, only
+// delivery does. Runs until ctx is done. See docs/billing/billing-model.md §4.
 func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageReport) error) {
 	ticker := time.NewTicker(r.cfg.Interval)
 	defer ticker.Stop()
@@ -74,9 +77,6 @@ func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageRepor
 			if err != nil {
 				slog.Warn("usagereporter: sample failed", "err", err)
 				continue
-			}
-			if len(rep.Workloads) == 0 {
-				continue // nothing Running/Ready — no charge, no sample
 			}
 			if err := sink(rep); err != nil {
 				slog.Error("usagereporter: buffer append failed", "err", err,
