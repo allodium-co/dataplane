@@ -1,0 +1,13 @@
+suite: deployment
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: uses Recreate strategy, never RollingUpdate
+    # Exactly one agent may sample a workspace at a time (ALL-150): the usage
+    # buffer PVC is RWO and SampleID doesn't dedup across pods, so a rolling
+    # update that overlaps old/new pods double-samples and double-bills.
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate

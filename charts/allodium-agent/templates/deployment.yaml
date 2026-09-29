@@ -6,6 +6,13 @@ metadata:
     {{- include "agent.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # Recreate (never RollingUpdate): exactly one agent may sample a workspace at
+  # a time. The usage buffer PVC is RWO and SampleID (agentID:unixSecond)
+  # doesn't dedup across pods, so a rolling update that starts the new pod
+  # before stopping the old one double-samples and double-bills the overlap.
+  # Hard-coded, not a value — this is an invariant, not a knob.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       {{- include "agent.selectorLabels" . | nindent 6 }}
