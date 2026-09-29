@@ -52,7 +52,7 @@ networkPolicy:
   # Two shapes, selected by whether cidrs is set:
   #   cidrs EMPTY  -> LOCAL co-located harness: the agent dials
   #                   controlPlaneUrl through the control plane's gRPC
-  #                   ingress (agent-gateway.allodium.local:443), which
+  #                   ingress (agent-gateway.localhost:443), which
   #                   CoreDNS rewrites to ingress-nginx-controller's Service —
   #                   itself a namespace in the SAME kind cluster (al-eee.6),
   #                   so egress is allowed to `namespace`/`port` below
