@@ -150,10 +150,10 @@ allodium-agent:
     repository: "localhost/allodium-agent"
     tag: "latest"
     pullPolicy: Never
-  controlPlaneUrl: "agent-gateway.allodium.local:443"
+  controlPlaneUrl: "agent-gateway.localhost:443"
   agentId: "local-kind"
   # al-eee.6: controlPlaneUrl now dials THROUGH controlplane's gRPC ingress
-  # (agent-gateway.allodium.local:443, see al-eee.12's grpcIngress in
+  # (agent-gateway.localhost:443, see al-eee.12's grpcIngress in
   # charts/allodium-workspace/values.yaml in the controlplane repo) rather
   # than the in-cluster Service DNS name, mirroring how production dials an
   # external LB endpoint. TLS is therefore terminated at that ingress using

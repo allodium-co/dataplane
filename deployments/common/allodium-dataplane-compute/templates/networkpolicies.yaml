@@ -31,7 +31,7 @@ spec:
 ---
 # 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. Since
 #    al-eee.6 the agent always dials THROUGH the CP's gRPC ingress
-#    (controlPlaneUrl, e.g. agent-gateway.allodium.local:443) rather than
+#    (controlPlaneUrl, e.g. agent-gateway.localhost:443) rather than
 #    the CP's Service DNS directly — there is no more direct-dial path.
 #    The destination shape is selected by networkPolicy.controlPlane.cidrs:
 #      - cidrs SET   → CROSS-CLUSTER (production): the CP runs in a separate cluster,
