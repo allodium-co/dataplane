@@ -1,0 +1,128 @@
+---
+description: Run the orchestration loop for one Linear issue in the platform project — check it belongs in this repo, claim, delegate to an implementer, verify, commit onto the working branch.
+argument-hint: <issue-id, e.g. ALL-156>
+---
+
+Orchestrate Linear issue **$1** end to end. You are the orchestrator: you plan,
+delegate and decide. You do not write the change yourself unless it is a few
+lines.
+
+This ends with the work **committed on a local branch** — not reviewed, not
+pushed. Review happens once per PR, in `/land`.
+
+## 1. Understand
+
+```bash
+linear i get $1 --format full
+linear deps $1
+```
+
+Read the issue, its parent, its blockers, and any issue it links to for a
+decision (the platform issues often point at a decision comment on another
+issue — read that comment).
+
+**Does it belong in this repo?** The `platform` project spans controlplane and
+dataplane. If the change is in controlplane, or in a repo that does not exist
+yet, stop and tell me. If it is split across repos, do only the dataplane part
+and say what is left elsewhere.
+
+**Separate the code from the human steps.** Some platform issues are partly
+GitHub/GHCR UI, Registry publishing, secrets or tagging a release. List those
+now; they come back to me at the end as a checklist, never as "done".
+
+Then read enough of the repo **yourself** to write a real brief: the files, the
+layer a value flows through (subchart → umbrella → base/local values →
+Terraform `yamlencode`), and the neighbour to copy. Load the matching skill —
+`helm-charts`, `terraform-module`, `release-pipeline`. You keep this context
+across issues; an implementer pays for it cold on every spawn.
+
+If the issue is ambiguous in a way that changes the implementation, ask me.
+
+## 2. Claim
+
+Before spending anything on it:
+
+```bash
+linear i get $1 --output json | jq -r '"\(.state.name)\t\(.delegate.name // "unclaimed")"'
+```
+
+- **Backlog** / **Todo** → free, claim it.
+- **In Progress** → someone holds it. Stop and tell me, unless the claim
+  comment is this machine and this branch (you are resuming).
+- **In Review** / **Done** → already exists. Stop and tell me.
+
+```bash
+linear i update $1 --state "In Progress" --assignee me
+linear i comment $1 -b "Claimed by orchestrator on $(hostname -s), dataplane branch $(git branch --show-current)."
+```
+
+Agent-mode OAuth means `--assignee me` sets the shared app as `delegate` and
+leaves `assignee` null, so every agent looks the same. The **state** is the
+lock; the comment says who holds it. This is check-then-set, so claim early.
+
+**Release what you do not finish:**
+
+```bash
+linear i update $1 --state Todo
+linear i comment $1 -b -   # why, and what the next agent needs to know
+```
+
+(There is no unassign; the stale delegate stays. Read the state.)
+
+## 3. Split
+
+One `implementer` = one coherent slice, about five files or fewer. Split only
+genuinely independent parts. Do not split work that shares a decision — a
+registry path, a version, a value name — or it gets made twice, differently.
+
+## 4. Delegate
+
+Spawn `implementer` with a self-contained brief:
+
+- the intent in your own words;
+- **an explicit file list** — to change, and to read as examples. It is a
+  boundary; the implementer stops rather than explores;
+- every layer the change must stay consistent across;
+- the definition of done — usually the issue's own "Done when", plus the gate;
+- what is out of scope, including the human steps.
+
+Parallel implementers need `isolation: "worktree"`.
+
+If one returns red or stops on a stop condition: send it back with
+`SendMessage` (it keeps its context), fix it yourself if small, or re-scope.
+
+## 5. Verify
+
+No reviewer here. Do it yourself:
+
+```bash
+.claude/scripts/gate.sh   # green in this tree, not just the worktree
+git status                # no binaries, no .terraform/, no lock files
+git diff                  # read what you are about to commit
+```
+
+Then check the issue's "Done when" directly where it is a command — e.g. a
+`grep` that must come back empty, a `helm template` that must render a path.
+
+## 6. Commit
+
+Branch off `main` if you are on it, then commit locally. Do not push.
+
+```bash
+git switch -c <topic-branch>   # only if on main
+git add -A && git commit
+```
+
+Update Linear:
+
+```bash
+linear i comment $1 -b -
+linear i update $1 --state "In Review"
+```
+
+The comment says what changed, what a human should check, and — if any — the
+**human steps** as a checklist. If those steps are the bulk of the issue, leave
+it **In Progress** with the checklist and tell me, rather than In Review.
+
+Report to me: what landed, what the implementer flagged, assumptions, human
+steps. Then stop — do not start the next issue unless I ask.
