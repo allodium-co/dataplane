@@ -71,7 +71,7 @@ spark:
     # Without this override, charts/spark's own chart default (repository:
     # localhost/spark-connect, pullPolicy: Never) would silently leak into
     # dev/uat/prd and the pod would never actually pull an image.
-    repository: "ghcr.io/OWNER/REPO/spark-connect"   # replace OWNER/REPO with the actual published path
+    repository: "ghcr.io/allodium-co/dataplane/spark-connect"   # not yet published — ALL-160
     tag: "4.0.0"
     pullPolicy: IfNotPresent
 
@@ -92,7 +92,7 @@ allodium-agent:
     # Same published Spark Connect image as spark.image above (the agent
     # spawns named Spark Connect clusters using this image); local/ overrides
     # this to the localhost/*-built image instead.
-    sparkImage: "ghcr.io/OWNER/REPO/spark-connect:4.0.0"   # replace OWNER/REPO with the actual published path
+    sparkImage: "ghcr.io/allodium-co/dataplane/spark-connect:4.0.0"   # not yet published — ALL-160
 
 networkPolicy:
   # CROSS-CLUSTER egress: the control plane runs in a SEPARATE cluster, so the

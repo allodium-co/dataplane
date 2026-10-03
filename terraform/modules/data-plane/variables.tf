@@ -1,13 +1,13 @@
-# For which of these variables are expected to differ between Allodium's own dev/uat/prd
-# reference tiers vs which stay fixed/structural across all of them, see the table in
-# ../../examples/allodium-reference-tiers/README.md. (Customers filling in their own
-# ../../examples/customer-root-module instead just need every variable below filled in
-# once, tiering doesn't apply to a single customer install.)
+# This module installs the published allodium-dataplane-compute and
+# allodium-dataplane-storage Helm charts (OCI, chart_registry + chart_version)
+# into the cluster your kubernetes/helm providers point at, plus the
+# allodium-agent auth Secret the agent token lives in. See README.md for what
+# it installs, how to call it, and the full input/output reference.
 
 variable "chart_registry" {
-  description = "OCI registry + path hosting the published data-plane charts, no oci:// prefix (e.g. ghcr.io/OWNER/REPO/charts)"
+  description = "OCI registry + path hosting the published data-plane charts, no oci:// prefix (e.g. ghcr.io/allodium-co/dataplane/charts)"
   type        = string
-  default     = "ghcr.io/OWNER/REPO/charts"
+  default     = "ghcr.io/allodium-co/dataplane/charts"
 }
 
 variable "chart_version" {

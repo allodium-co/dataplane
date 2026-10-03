@@ -3,7 +3,7 @@
 # Helm charts to an OCI registry. One release tag drives every chart's version.
 #
 # Usage:
-#   VERSION=0.3.0 REGISTRY=ghcr.io/OWNER/REPO/charts scripts/publish-charts.sh
+#   VERSION=0.3.0 REGISTRY=ghcr.io/allodium-co/dataplane/charts scripts/publish-charts.sh
 #
 # Env vars:
 #   VERSION       semver, no leading 'v' (required)
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 VERSION="${VERSION:?VERSION env var required, e.g. VERSION=0.3.0}"
-REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/OWNER/REPO/charts}"
+REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
 PUSH_FLAGS=()
 [ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 

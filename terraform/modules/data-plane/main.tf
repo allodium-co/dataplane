@@ -1,16 +1,3 @@
-terraform {
-  required_providers {
-    helm = {
-      source  = "hashicorp/helm"
-      version = "~> 2.12"
-    }
-    kubernetes = {
-      source  = "hashicorp/kubernetes"
-      version = "~> 2.27"
-    }
-  }
-}
-
 locals {
   # Single-agent-per-workspace is the common case; agent_id only needs to
   # diverge from workspace_id when running multiple agent instances against

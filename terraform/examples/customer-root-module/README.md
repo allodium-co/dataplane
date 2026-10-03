@@ -19,8 +19,9 @@ Two tfvars files are auto-loaded together: `terraform.tfvars` (infra
 settings you supply — S3, Postgres, chart version) and
 `allodium-<workspace>.auto.tfvars` (workspace identity — issued and
 downloaded from the accounts portal, applies unchanged). `chart_version`
-pins both the Helm chart version pulled from the OCI registry and the Git
-ref the `data-plane` module itself is sourced from.
+pins the Helm chart version pulled from the OCI registry; the `data-plane`
+module itself is sourced from the Terraform Registry with its own `version`
+pin in `main.tf`, and the two move together — bump both when upgrading.
 
 ## Images
 
