@@ -71,11 +71,12 @@ run_helm() {
 }
 
 # Root modules that cannot validate yet, with the issue that unblocks them.
-# customer-root-module sources the module from a placeholder git URL
-# (OWNER/REPO), so `terraform init` cannot download it. Remove the entry when
-# ALL-156/ALL-159 give it a resolvable source.
+# customer-root-module sources the module from the public Terraform Registry
+# address (allodium-co/allodium-dataplane/kubernetes), which isn't listed yet,
+# so `terraform init` cannot resolve/download it. Remove the entry once
+# ALL-159 lists the module on the Registry.
 TF_SKIP=(
-  "examples/customer-root-module"  # ALL-156 / ALL-159
+  "examples/customer-root-module"  # ALL-159
 )
 
 run_tf() {

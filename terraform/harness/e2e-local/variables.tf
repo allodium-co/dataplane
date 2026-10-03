@@ -15,7 +15,7 @@ variable "kube_context" {
 # Published artifacts ----------------------------------------------------------
 
 variable "chart_registry" {
-  description = "OCI registry + path hosting the PUBLISHED data-plane charts, no oci:// prefix (e.g. ghcr.io/OWNER/REPO/charts)"
+  description = "OCI registry + path hosting the PUBLISHED data-plane charts, no oci:// prefix (e.g. ghcr.io/allodium-co/dataplane/charts)"
   type        = string
 }
 

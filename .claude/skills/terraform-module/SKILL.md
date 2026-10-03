@@ -10,7 +10,7 @@ description: The customer-facing Terraform module (terraform/modules/data-plane)
 | Path | Who runs it | Sources the module from |
 |---|---|---|
 | `terraform/modules/data-plane` | The module itself | — |
-| `terraform/examples/customer-root-module` | Customers copy and fill it | A remote source. Today that's a placeholder `OWNER/REPO` git URL (ALL-156); after ALL-159 it's the Registry `allodium-co/allodium-dataplane/kubernetes` |
+| `terraform/examples/customer-root-module` | Customers copy and fill it | The Registry address `allodium-co/allodium-dataplane/kubernetes`, which won't resolve until the module is listed (ALL-159) |
 | `terraform/examples/allodium-reference-tiers` | Allodium's dev/uat, from a checkout | `../../modules/data-plane` |
 | `terraform/harness/e2e-local` | `scripts/e2e-published-tf.sh` only | `../../modules/data-plane` |
 

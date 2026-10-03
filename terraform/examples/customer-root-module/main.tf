@@ -23,9 +23,12 @@ provider "helm" {
 }
 
 module "data_plane" {
-  # Module source ref can't reference a variable (Terraform requires it to be
-  # a static string) — bump this tag alongside chart_version in tfvars on upgrade.
-  source = "git::https://github.com/OWNER/REPO.git//terraform/modules/data-plane?ref=v0.1.0"
+  # TODO(ALL-159): resolves once the module is listed on the public Terraform
+  # Registry. source/version can't reference a variable (Terraform requires
+  # both to be static strings) — bump version alongside chart_version in
+  # tfvars on upgrade; the two move together (see the module's README.md).
+  source  = "allodium-co/allodium-dataplane/kubernetes"
+  version = "0.1.0"
 
   chart_version = var.chart_version
 

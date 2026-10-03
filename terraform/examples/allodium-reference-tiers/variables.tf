@@ -23,7 +23,7 @@ variable "kube_context" {
 variable "chart_registry" {
   description = "[structural] OCI registry + path hosting the published data-plane charts, no oci:// prefix. Same registry on every tier — only chart_version below moves."
   type        = string
-  default     = "ghcr.io/OWNER/REPO/charts"
+  default     = "ghcr.io/allodium-co/dataplane/charts"
 }
 
 variable "chart_version" {

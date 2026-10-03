@@ -1,12 +1,12 @@
 replicaCount: 1
 
 image:
-  # Published agent image. Set repository to the OCI path this chart's agent
-  # image is published to (e.g. ghcr.io/OWNER/REPO/allodium-agent); the
+  # Published agent image. .github/workflows/publish-agent-image.yml pushes to
+  # ghcr.io/${{ github.repository }}/allodium-agent, i.e. this path; the
   # customer/standalone path pulls this pinned tag from there. The local-kind
   # dev path overrides repository+tag+pullPolicy:Never in
   # deployments/data-plane/local to use a build+kind-load'd localhost image.
-  repository: ghcr.io/OWNER/REPO/allodium-agent
+  repository: ghcr.io/allodium-co/dataplane/allodium-agent
   # Empty tag pins the image to this chart's appVersion — the publish pipeline
   # (scripts/publish-charts.sh) stamps both to the release semver on tag, so a
   # published chart always references a matching pinned image. Set explicitly to
