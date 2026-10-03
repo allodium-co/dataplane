@@ -1,5 +1,5 @@
 ---
-description: Open a PR for the work on this branch, run the gate on the pushed commit (there is no PR CI), run one reviewer pass over the integrated diff, and close out Linear.
+description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, run one reviewer pass over the integrated diff, and close out Linear.
 argument-hint: "[issue ids, e.g. ALL-156 ALL-157] — defaults to whatever this branch's commits reference"
 ---
 
@@ -17,13 +17,15 @@ git log --oneline main..HEAD     # what is actually on this branch
 
 If the gate is red, stop.
 
-**This repo has no CI on pull requests** — only tag-triggered publish
-workflows. This gate run is the only one the PR gets, so record its result
-against the exact commit:
+Record the result against the exact commit:
 
 ```bash
 git rev-parse --short HEAD
 ```
+
+The gate is the fast local mirror of CI (`.github/workflows/ci.yml`), which is
+the source of truth and runs on the PR once pushed. They must check the same
+things; if you notice they have drifted, say so in the PR body.
 
 Never push a tag as part of landing. A `v*.*.*` tag publishes to GHCR.
 
@@ -32,11 +34,15 @@ Never push a tag as part of landing. A `v*.*.*` tag publishes to GHCR.
 ```bash
 git push -u origin HEAD
 gh pr create --title "..." --body-file -
+gh pr checks --watch             # CI on the pushed commit
 ```
 
+If a CI job is red, stop and fix it (or report it). Do not hand a red PR to the
+reviewer.
+
 Write the body yourself: every Linear issue it closes; what changed at the level
-of intent; a **Gate** line (`gate.sh green at <sha>`, and anything in
-`TF_SKIP`); **Human steps** still owed, as a checklist; what to look at hardest
+of intent; a **Gate** line (`gate.sh green at <sha>`, CI result,
+and anything in `TF_SKIP`); **Human steps** still owed, as a checklist; what to look at hardest
 (start from the implementers' Flags). End with the attribution line this
 session was given.
 

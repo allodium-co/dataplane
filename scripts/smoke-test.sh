@@ -60,7 +60,7 @@ POLL_PF_PID=$!
 sleep 2  # give kubectl time to establish the tunnel
 
 CONNECTED=false
-for i in $(seq 1 "$TIMEOUT"); do
+for _ in $(seq 1 "$TIMEOUT"); do
   ROW=$(psql "$DB_DSN" --quiet --no-psqlrc -t -c \
         "SELECT tenant_id FROM agent_connections WHERE tenant_id = '${TENANT_ID}' LIMIT 1;" \
         2>/dev/null | tr -d '[:space:]') || true
@@ -84,7 +84,7 @@ step "Tearing down tenant $TENANT_NAME..."
 make -s down-tenant TENANT="$TENANT_NAME"
 
 # Wait for namespace to disappear (kubectl delete --ignore-not-found is async on GC).
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   kubectl get namespace "tenant-${TENANT_NAME}" >/dev/null 2>&1 || break
   sleep 1
 done

@@ -1,0 +1,235 @@
+name: CI
+
+# Pull-request and push-to-main checks for this repo: go build/vet/test/lint,
+# helm lint/unittest/template, terraform fmt/validate, a push-less docker
+# build of both images, actionlint on this directory, and shellcheck on
+# scripts/. One job per area, so a failure points at the right place.
+#
+# This workflow never pushes anything — no registry login, no `helm push`,
+# no `docker push`, no `terraform apply`. Publishing only happens from
+# publish-agent-image.yml / publish-charts.yml / publish-spark-connect-image.yml,
+# triggered by a v*.*.* tag.
+#
+# `.claude/scripts/gate.sh` is the fast local mirror of this file (minus the
+# docker builds, which are too slow for the local loop). CI is the source of
+# truth; keep the two checking the same things.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: go
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history: golangci-lint's --new-from-rev below needs the base
+          # commit present locally to diff against.
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+
+      - name: Determine golangci-lint baseline
+        id: lint_base
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # On a PR, diff against the branch it targets — same as gate.sh's
+          # default LINT_BASE=main, but using the actual base ref so a PR
+          # against a future non-main base still works.
+          #
+          # On a direct push to main (no open PR), there's no "base ref" to
+          # diff against, so use github.event.before: the sha main pointed at
+          # immediately before this push. That reports only what *this push*
+          # introduced, not the ~20 pre-existing findings already on main —
+          # matching gate.sh's "new code must be clean, the backlog is not
+          # this change's job". It only breaks down on main's very first-ever
+          # push, where `before` is the all-zero sha; this repo is long past
+          # that.
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "rev=origin/$BASE_REF" >> "$GITHUB_OUTPUT"
+          else
+            echo "rev=$BEFORE_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: golangci-lint (new issues only)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.12.2
+          args: --new-from-rev=${{ steps.lint_base.outputs.rev }}
+
+  helm:
+    name: helm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: "v3.19.0"
+
+      - name: Install helm-unittest plugin
+        run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.1.1
+
+      - name: Lint + unittest standalone charts
+        run: |
+          set -euo pipefail
+          for c in charts/*/; do
+            [ -f "${c}Chart.yaml" ] || continue
+            echo "::group::helm lint ${c}"
+            helm lint "$c"
+            echo "::endgroup::"
+            if [ -d "${c}tests" ]; then
+              echo "::group::helm unittest ${c}"
+              helm unittest "$c"
+              echo "::endgroup::"
+            fi
+          done
+
+      - name: Lint + template umbrellas
+        run: |
+          set -euo pipefail
+          # The umbrellas are what customers install (published to OCI,
+          # consumed by terraform/modules/data-plane). Render each with the
+          # public base values, then base + the local-kind overlay, so a
+          # subchart change that breaks the composed install fails here.
+          for u in deployments/common/*/; do
+            name="$(basename "$u")"
+            echo "::group::helm dependency build ${name}"
+            helm dependency build "$u"
+            echo "::endgroup::"
+            echo "::group::helm lint ${name}"
+            helm lint "$u"
+            echo "::endgroup::"
+            echo "::group::helm template ${name} (base)"
+            helm template ci "$u" -f "deployments/data-plane/base/${name}-values.yaml" >/dev/null
+            echo "::endgroup::"
+            echo "::group::helm template ${name} (base+local)"
+            helm template ci "$u" -f "deployments/data-plane/base/${name}-values.yaml" \
+              -f "deployments/data-plane/local/${name}-values.yaml" >/dev/null
+            echo "::endgroup::"
+          done
+
+  terraform:
+    name: terraform
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          # Module's required_version is >= 1.5; pin to the 1.5.x line used
+          # locally rather than always-latest, so CI validates what a
+          # customer on that floor version actually sees.
+          terraform_version: "1.5.7"
+          terraform_wrapper: false
+
+      - run: terraform fmt -check -recursive terraform
+
+      - name: Cache provider plugins
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/tf-plugin-cache
+          # No lock files are committed (each root resolves providers fresh),
+          # so key on the .tf sources themselves rather than a lock file hash.
+          key: tf-plugins-${{ runner.os }}-${{ hashFiles('**/*.tf') }}
+
+      - name: terraform init + validate
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: |
+          set -euo pipefail
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+          # terraform/examples/customer-root-module sources the module from
+          # the public Terraform Registry address
+          # (allodium-co/allodium-dataplane/kubernetes), which isn't listed
+          # yet, so `terraform init` can't resolve it. Skip until ALL-159
+          # lists the module on the Registry.
+          skip="terraform/examples/customer-root-module"
+
+          while IFS= read -r dir; do
+            if [ "$dir" = "$skip" ]; then
+              echo "::notice::skipping $dir (see ALL-159)"
+              continue
+            fi
+            echo "::group::terraform validate $dir"
+            ( cd "$dir" \
+              && terraform init -backend=false -input=false -no-color \
+              && terraform validate -no-color )
+            echo "::endgroup::"
+          done < <(find terraform -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u)
+
+  docker:
+    name: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build agent image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          # Context is the repo root (the agent module is the repo); contract
+          # is fetched from the published module, no sibling checkout needed
+          # — same as publish-agent-image.yml.
+          context: .
+          file: ./Dockerfile
+          push: false
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+
+      - name: Build spark-connect image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: charts/spark
+          file: charts/spark/Dockerfile
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha,scope=spark-connect
+          cache-to: type=gha,mode=max,scope=spark-connect
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install actionlint
+        run: bash <(curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash") 1.7.12
+
+      - name: Run actionlint
+        run: ./actionlint -color
+
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Warning severity only: scripts/*.sh carries ~15 pre-existing
+      # info/style findings. Tightening to those is its own follow-up, not
+      # part of standing up CI — same reasoning as golangci-lint's
+      # --new-from-rev above. ubuntu-latest ships shellcheck, no install step
+      # needed.
+      - run: shellcheck --severity=warning scripts/*.sh

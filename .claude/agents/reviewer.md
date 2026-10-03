@@ -18,9 +18,9 @@ module that sets it, a version bumped in one place and not its twin.
 ## Method
 
 1. **Read the diff first**: `gh pr diff <n>`, or `git diff main...HEAD`.
-2. **Do not run the gate.** This repo has no PR CI; the orchestrator ran
-   `.claude/scripts/gate.sh` on the pushed commit and gives you the result and
-   SHA in your brief. Check `git rev-parse HEAD` matches that SHA. If it does
+2. **Do not run the gate.** The orchestrator ran `.claude/scripts/gate.sh`,
+   and CI (`.github/workflows/ci.yml`) ran on the pushed commit; your brief
+   gives you both results and the SHA. Check `git rev-parse HEAD` matches that SHA. If it does
    not, or the brief reports red, stop and say so.
 3. **Follow the value across layers.** A chart value is set in up to four
    places: the subchart's `values.yaml`, the umbrella's `values.yaml`

@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# gate.sh — the agent quality gate for this repo, until the Makefile grows a
-# real `make test` (its Go targets still point at the pre-split platform/agent
-# and platform/ui paths, and `make arch-test` fails on those paths, not on the
-# code). When that lands, this script should collapse into a call to it.
+# gate.sh — the fast local mirror of CI (.github/workflows/ci.yml), until the
+# Makefile grows a real `make test` (its Go targets still point at the
+# pre-split platform/agent and platform/ui paths, and `make arch-test` fails
+# on those paths, not on the code). When that lands, this script should
+# collapse into a call to it.
+#
+# CI is the source of truth. This script exists so an agent (or a human) can
+# run the same checks locally in ~25s instead of waiting on a push. It
+# skips one thing CI does: the docker builds, which are slow and not worth
+# the local round-trip. Keep the two in sync — a change to one almost always
+# wants the matching change to the other.
 #
 # Usage:
-#   .claude/scripts/gate.sh            # everything: go, helm, tf
-#   .claude/scripts/gate.sh go helm    # just the named sections
+#   .claude/scripts/gate.sh                 # everything: go, helm, tf, lint
+#   .claude/scripts/gate.sh go helm         # just the named sections
 #
 # Exit 0 only if every section that ran is green. Leaves the working tree
 # untouched: Terraform validates a copy of terraform/ in a temp dir, so no
@@ -19,7 +26,7 @@ REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 SECTIONS=("$@")
-[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf)
+[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf lint)
 
 FAILED=()
 step() { printf '\n==> %s\n' "$*"; }
@@ -60,8 +67,11 @@ run_helm() {
   local u name
   for u in deployments/common/*/; do
     name="$(basename "$u")"
-    step "helm template $name"
+    step "helm dependency build $name"
     helm dependency build "$u" >/dev/null || { fail "helm dependency build $name"; continue; }
+    step "helm lint $name"
+    helm lint "$u" >/dev/null || { helm lint "$u"; fail "helm lint $name"; }
+    step "helm template $name"
     helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" >/dev/null \
       || fail "helm template $name (base)"
     helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" \
@@ -105,12 +115,31 @@ run_tf() {
   done < <(find "$tmp/terraform" -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u)
 }
 
+run_lint() {
+  step "actionlint"
+  if ! command -v actionlint >/dev/null 2>&1; then
+    fail "actionlint not installed (see https://github.com/rhysd/actionlint)"
+  else
+    actionlint || fail "actionlint"
+  fi
+
+  # Warning severity only: scripts/*.sh carries ~15 pre-existing info/style
+  # findings. Tightening to those is its own follow-up, not part of this gate.
+  step "shellcheck --severity=warning scripts/*.sh"
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    fail "shellcheck not installed (see https://github.com/koalaman/shellcheck)"
+  else
+    shellcheck --severity=warning scripts/*.sh || fail "shellcheck"
+  fi
+}
+
 for s in "${SECTIONS[@]}"; do
   case "$s" in
     go)   run_go ;;
     helm) run_helm ;;
     tf)   run_tf ;;
-    *)    echo "unknown section: $s (want go, helm, tf)" >&2; exit 2 ;;
+    lint) run_lint ;;
+    *)    echo "unknown section: $s (want go, helm, tf, lint)" >&2; exit 2 ;;
   esac
 done
 

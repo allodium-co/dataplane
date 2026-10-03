@@ -69,11 +69,13 @@ overwritten at release. Don't hand-bump them in a feature PR.
 
 - An agent never pushes a tag, and never runs `helm push` or `docker push`.
   Publishing can't be undone.
-- Workflows can't run locally. Check them by reading them, plus:
-  ```bash
-  ruby -ryaml -e 'YAML.load_file(ARGV[0])' .github/workflows/<file>.yml   # parses
-  go run github.com/rhysd/actionlint/cmd/actionlint@latest                # if network allows
-  ```
+- Workflows can't run locally. Check them by reading them, plus `actionlint`
+  (the gate's `lint` section; CI runs it too). The publish workflows only run
+  on a tag, so the PR CI's `docker` job, which builds both images without
+  pushing, is the only pre-release check that their Dockerfiles build.
+- `ci.yml` (PR + push to `main`) is the source of truth for checks;
+  `.claude/scripts/gate.sh` mirrors it locally. Change one, change the other.
+  CI has `contents: read` only and no secrets, and must never log in or push.
 - `publish-charts.sh` can be exercised end to end against a throwaway local
   registry (`PLAIN_HTTP=1`). That needs Docker and a running `registry:2`
   container, so ask before doing it.

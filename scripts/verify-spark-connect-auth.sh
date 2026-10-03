@@ -209,7 +209,7 @@ probe() {
 # is actually answering gRPC", not just "the port-forward's local socket
 # exists". This doubles as the first assertion below.
 NO_TOKEN_CODE=""
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   if NO_TOKEN_CODE=$(probe "" 2>/dev/null); then
     break
   fi

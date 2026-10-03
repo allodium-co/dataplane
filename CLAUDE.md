@@ -23,23 +23,30 @@ it. Every chart change is also checked for: no real secret defaulted in
 
 ## Quality gate
 
-`.claude/scripts/gate.sh` is the gate. Nothing is "done" until it is green.
+CI (`.github/workflows/ci.yml`, on every PR to `main` and every push to it) is
+the source of truth. `.claude/scripts/gate.sh` is its fast local mirror and the
+gate for agent work: nothing is "done" until it is green. **The two must check
+the same things.** A check added to one goes into the other, except the docker
+builds, which run only in CI.
 
 ```bash
-.claude/scripts/gate.sh             # all: go, helm, tf (~25s)
+.claude/scripts/gate.sh             # all: go, helm, tf, lint (~25s)
 .claude/scripts/gate.sh helm tf     # just the sections you touched
 ```
 
 - **go** — build, vet, `golangci-lint --new-from-rev=main`, `go test`. Lint is
   diffed against `main` because the tree carries ~20 older findings; new code
   must be clean, the backlog is not your task.
-- **helm** — `helm lint` every chart, `helm unittest` where a chart has
-  `tests/`, and a render of both umbrellas with `deployments/data-plane/base`
+- **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
+  chart has `tests/`, and a render of both umbrellas with `deployments/data-plane/base`
   values, then base + `local`.
 - **tf** — `terraform fmt -check`, then `init -backend=false` + `validate` on
   every root, in a temp copy so no lock files land in the repo.
   `examples/customer-root-module` is skipped until ALL-156/ALL-159 give it a
-  resolvable module source — remove it from `TF_SKIP` when they do.
+  resolvable module source — remove it from `TF_SKIP` (and the `skip` in
+  `ci.yml`) when they do.
+- **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
+  `scripts/*.sh`.
 
 **The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
 and the `e2e-*` targets still `cd` into `platform/agent` / `platform/ui`, which
@@ -49,10 +56,10 @@ known and parked. The cluster targets (`up-tenant`, `verify-*`, `smoke-test`,
 `arch-test-integration`, `e2e-*`) need the shared kind cluster from the
 controlplane repo — **never run them from a subagent**.
 
-**There is no CI on pull requests.** The only workflows are
-`publish-agent-image.yml` and `publish-charts.yml`, both triggered by a `v*.*.*`
-tag. So the gate run locally is the only check a PR gets; `/land` runs it on the
-exact commit it pushes and records the result in the PR body.
+**CI runs on pull requests** (`ci.yml`: go, helm, terraform, docker build
+without push, actionlint, shellcheck). The `publish-*.yml` workflows run only on
+a `v*.*.*` tag. `/land` runs the gate before pushing, then waits for CI on the
+pushed commit and records both in the PR body.
 
 ## Never without being told to, in so many words
 
