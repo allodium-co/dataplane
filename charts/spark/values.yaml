@@ -5,15 +5,25 @@
 # platform-ui connects to via sc://spark-connect:15002.  No Livy; no
 # separate executor pods in local mode.
 #
-# The official apache/spark:4.0.0 image is used.  The custom image adds
-# Iceberg + S3A JARs so no Maven download is needed at startup.
-# Build: bash scripts/build-spark-connect.sh
+# The custom image (charts/spark/Dockerfile) layers Iceberg + S3A JARs on top
+# of the official apache/spark image so no Maven download is needed at
+# startup, and is published to GHCR by
+# .github/workflows/publish-spark-connect-image.yml on every release tag
+# (ALL-160). The local-kind dev path instead builds+kind-loads its own
+# localhost image (scripts/build-spark-connect.sh) and overrides repository +
+# tag + pullPolicy:Never in deployments/data-plane/local.
 # -----------------------------------------------------------------------
 
 image:
-  repository: localhost/spark-connect
-  tag: "4.0.0"
-  pullPolicy: Never
+  # Published Spark Connect image. publish-spark-connect-image.yml pushes to
+  # ghcr.io/${{ github.repository }}/spark-connect, i.e. this path.
+  repository: ghcr.io/allodium-co/dataplane/spark-connect
+  # Empty tag pins the image to this chart's appVersion — the publish pipeline
+  # (scripts/publish-charts.sh) stamps both to the release semver on tag, so a
+  # published chart always references a matching pinned image. Set explicitly
+  # to override.
+  tag: ""
+  pullPolicy: IfNotPresent
 
 # -----------------------------------------------------------------------
 # Spark Connect server

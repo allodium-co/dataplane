@@ -1,0 +1,79 @@
+name: Publish Spark Connect image
+
+# Builds and publishes the custom Spark Connect image (charts/spark/Dockerfile
+# — apache/spark + Iceberg/S3A jars pre-staged, see that file's header) to GHCR
+# on every semver tag. Previously this image was built only locally by
+# scripts/build-spark-connect.sh into kind, so every customer install was
+# broken: charts/spark/values.yaml and the agent's compute.sparkImage both
+# pointed at localhost/*, which no customer cluster can pull (ALL-160).
+#
+# Three tags, each with a different contract:
+#   - <release version>  — the canonical, customer-facing tag. Matches the
+#     allodium-agent/spark chart appVersion stamped by the same release (see
+#     scripts/publish-charts.sh), so chart and image versions always agree.
+#     Immutable in practice: a later release never overwrites an earlier
+#     version's tag, so a customer pinned to it is never surprised by a
+#     rebuild.
+#   - latest              — same convention as publish-agent-image.yml.
+#   - spark-<spark ver>   — a convenience tag keyed to the upstream Spark
+#     version baked into the image (parsed from the Dockerfile's
+#     `FROM apache/spark:<ver>` line, not hard-coded — it moves independently
+#     of our release semver, e.g. 4.1.0 today though the local dev tag still
+#     says 4.0.0). This tag DOES move: every release that still bundles the
+#     same Spark version overwrites it, so it always points at our latest
+#     build for that Spark version. Never pin to it in production.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}/spark-connect
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Derive Spark version from Dockerfile
+        id: sparkver
+        run: |
+          ver=$(grep -oP '^FROM apache/spark:\K[0-9][0-9.]*' charts/spark/Dockerfile | head -n1)
+          if [ -z "$ver" ]; then
+            echo "::error::could not parse a Spark version from the FROM line in charts/spark/Dockerfile" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: charts/spark
+          file: charts/spark/Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.version.outputs.version }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:spark-${{ steps.sparkver.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

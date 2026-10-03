@@ -63,17 +63,13 @@ spark:
     # (accessKey/secretKey: minioadmin) so they never leak outside local/.
     accessKey: ""         # supply via secret/external-secrets/vault in production
     secretKey: ""
-  image:
-    # Published custom Spark Connect image (Iceberg + S3A jars pre-baked —
-    # see charts/spark/values.yaml top comment / scripts/build-spark-connect.sh).
-    # Same published image in every non-local environment; local/ overrides
-    # this to a localhost/*-built, kind-loaded image with pullPolicy Never.
-    # Without this override, charts/spark's own chart default (repository:
-    # localhost/spark-connect, pullPolicy: Never) would silently leak into
-    # dev/uat/prd and the pod would never actually pull an image.
-    repository: "ghcr.io/allodium-co/dataplane/spark-connect"   # not yet published — ALL-160
-    tag: "4.0.0"
-    pullPolicy: IfNotPresent
+  # ALL-160: no image override here — charts/spark's own chart default now
+  # points at the published image (ghcr.io/allodium-co/dataplane/spark-connect,
+  # pullPolicy IfNotPresent), pinned to the chart's appVersion, which
+  # scripts/publish-charts.sh stamps to the release semver on tag. Pinning a
+  # version here instead would point at a tag that never exists once the
+  # release moves past it. local/ still overrides to the localhost/*-built,
+  # kind-loaded image with pullPolicy Never.
 
 allodium-agent:
   enabled: true
@@ -89,10 +85,11 @@ allodium-agent:
     # Polaris principal-role OAuth scope convention — fixed by the catalog's
     # own security model, not environment-specific.
     icebergScope: "PRINCIPAL_ROLE:ALL"
-    # Same published Spark Connect image as spark.image above (the agent
-    # spawns named Spark Connect clusters using this image); local/ overrides
-    # this to the localhost/*-built image instead.
-    sparkImage: "ghcr.io/allodium-co/dataplane/spark-connect:4.0.0"   # not yet published — ALL-160
+    # ALL-160: no sparkImage override here — the allodium-agent chart's own
+    # default (compute.sparkImage: "") derives the same published image +
+    # pinned appVersion as spark.image above, from compute.sparkImageRepository
+    # + .Chart.AppVersion. local/ still overrides sparkImage to the
+    # localhost/*-built image.
 
 networkPolicy:
   # CROSS-CLUSTER egress: the control plane runs in a SEPARATE cluster, so the

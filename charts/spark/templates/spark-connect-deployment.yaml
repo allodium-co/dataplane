@@ -64,7 +64,7 @@ spec:
       {{- end }}
       containers:
         - name: spark-connect
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           # Start the Spark Connect server using the pre-staged spark-defaults.conf
           # mounted from the ConfigMap.  The Connect gRPC server listens on 15002.

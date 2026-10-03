@@ -1,0 +1,32 @@
+suite: deployment
+templates:
+  - templates/spark-connect-deployment.yaml
+  - templates/spark-connect-configmap.yaml
+tests:
+  - it: defaults to the published image pinned to the chart appVersion, pulled IfNotPresent
+    # ALL-160: image.tag is empty by default, so the rendered image pins to
+    # .Chart.AppVersion — the publish pipeline (scripts/publish-charts.sh)
+    # stamps appVersion to the release semver on tag, so a published chart
+    # always references a matching pinned image published by
+    # .github/workflows/publish-spark-connect-image.yml. Selected by
+    # container name, not index — the pod also has a wait-for-catalog-
+    # credential initContainer (and an auth-proxy sidecar when
+    # auth.jwt.enabled is true) in the same containers/initContainers lists.
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="spark-connect")].image
+          value: "ghcr.io/allodium-co/dataplane/spark-connect:latest"
+        template: templates/spark-connect-deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="spark-connect")].imagePullPolicy
+          value: IfNotPresent
+        template: templates/spark-connect-deployment.yaml
+
+  - it: an explicit image.tag wins over the chart appVersion
+    set:
+      image.tag: "4.1.0"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="spark-connect")].image
+          value: "ghcr.io/allodium-co/dataplane/spark-connect:4.1.0"
+        template: templates/spark-connect-deployment.yaml
