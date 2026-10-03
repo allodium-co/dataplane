@@ -1,0 +1,141 @@
+# dataplane — agent guide
+
+The customer-run half of the Allodium lakehouse: Helm charts for the engines
+(Polaris, Trino, Spark, Postgres), the reconciler **agent** (Go 1.26, module
+`github.com/allodium-co/dataplane`, ~6.6k lines), and the Terraform module a
+customer applies to install it all. Mostly YAML and HCL by volume; read
+[README.md](README.md) for the layout.
+
+The repo is **private**; what it publishes is **public** — the agent image and
+the charts on GHCR, and the Terraform module through a public mirror repo.
+Anything under `charts/`, `deployments/common/` or `terraform/modules/` is a
+customer-facing surface, not internal code.
+
+## The boundary invariant
+
+Read [docs/TRUST-BOUNDARY.md](docs/TRUST-BOUNDARY.md) before changing anything
+the agent sends, any NetworkPolicy, RBAC rule, or secret default. Query data,
+results, catalog metadata, grants and storage credentials **never** reach the
+control plane. A change that widens what the agent reads or what crosses the
+gRPC channel is wrong regardless of what the issue asked for — stop and raise
+it. Every chart change is also checked for: no real secret defaulted in
+`values.yaml`, least-privilege RBAC, default-deny egress kept intact.
+
+## Quality gate
+
+`.claude/scripts/gate.sh` is the gate. Nothing is "done" until it is green.
+
+```bash
+.claude/scripts/gate.sh             # all: go, helm, tf (~25s)
+.claude/scripts/gate.sh helm tf     # just the sections you touched
+```
+
+- **go** — build, vet, `golangci-lint --new-from-rev=main`, `go test`. Lint is
+  diffed against `main` because the tree carries ~20 older findings; new code
+  must be clean, the backlog is not your task.
+- **helm** — `helm lint` every chart, `helm unittest` where a chart has
+  `tests/`, and a render of both umbrellas with `deployments/data-plane/base`
+  values, then base + `local`.
+- **tf** — `terraform fmt -check`, then `init -backend=false` + `validate` on
+  every root, in a temp copy so no lock files land in the repo.
+  `examples/customer-root-module` is skipped until ALL-156/ALL-159 give it a
+  resolvable module source — remove it from `TF_SKIP` when they do.
+
+**The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
+and the `e2e-*` targets still `cd` into `platform/agent` / `platform/ui`, which
+no longer exist; `make arch-test` fails on those paths, not on the code; and
+`scripts/install-hooks.sh` calls a `make unit-test` that does not exist. This is
+known and parked. The cluster targets (`up-tenant`, `verify-*`, `smoke-test`,
+`arch-test-integration`, `e2e-*`) need the shared kind cluster from the
+controlplane repo — **never run them from a subagent**.
+
+**There is no CI on pull requests.** The only workflows are
+`publish-agent-image.yml` and `publish-charts.yml`, both triggered by a `v*.*.*`
+tag. So the gate run locally is the only check a PR gets; `/land` runs it on the
+exact commit it pushes and records the result in the PR body.
+
+## Never without being told to, in so many words
+
+- **Push a tag.** A `v*.*.*` tag publishes the image and every chart to GHCR,
+  and after ALL-158 pushes the module to the public mirror. That cannot be
+  unpublished.
+- `terraform apply`, `helm install/upgrade`, `kubectl apply` — against anything.
+- Change GitHub settings, secrets, deploy keys, package visibility, or the
+  Terraform Registry. Most of these are UI-only anyway.
+
+Several platform issues are partly **human steps** (flip a GHCR package public,
+publish on the Registry, create the mirror repo, add a deploy key). Do the code
+part, then hand the human part back as an explicit checklist in the Linear
+comment — never mark such an issue done on the code alone.
+
+## Skills
+
+Load on demand; don't duplicate them here.
+
+- `helm-charts` — chart layout, umbrella/subchart/values layering, unittest.
+- `terraform-module` — the customer module, roots, registry shape, validation.
+- `release-pipeline` — tag → image + charts (+ mirror), version coupling,
+  public packages. The ALL-156…159 chain lives here.
+- `golang-*` — 14 Go skills; `golang-testing`, `golang-error-handling` and
+  `golang-grpc` (the agent is a gRPC client) are the common ones.
+- `linear`, `triage`, `deps`, `link-deps`, `prd`, `cycle-plan`, `retro`.
+
+## Linear
+
+Team **Allodium**, key `ALL` (default in `.linear.yaml`). Project
+**platform** — pass `--project platform` on every list and create.
+
+`platform` is **cross-repo**: deployment and e2e for controlplane *and*
+dataplane. Many of its issues (CI deploys of the control plane, gRPC ingress)
+belong in the controlplane checkout, not here. Before claiming, check the issue
+actually changes files in this repo; if it lives in controlplane, say so and
+stop. Team ALL also holds the `controlplane` and `agent-worker` projects, so an
+unfiltered list is mostly not this repo's work.
+
+```bash
+linear i list --team ALL --project platform
+linear i get ALL-156 --format full
+```
+
+Auth is **OAuth in agent mode** (`linear auth login`, token at
+`~/.config/linear/token`, shared by every shell and subagent). `--assignee me`
+therefore sets the issue's `delegate` to the OAuth app and leaves `assignee`
+null — a claimed issue still reads "Unassigned". That is not a failed claim:
+
+```bash
+linear auth status   # → Mode: Agent
+linear i get ALL-156 --output json | jq '{state:.state.name, assignee, delegate}'
+```
+
+The bundled `linear` skill's examples use placeholder keys (`CEN`, `ENG`) —
+use `ALL`. States: Backlog, Todo, In Progress, In Review, Done.
+
+## Orchestration
+
+Same loop as controlplane. The **top-level session is the orchestrator** (Opus);
+subagents cannot spawn subagents.
+
+| Role | Model | Job |
+|---|---|---|
+| Orchestrator (this session) | Opus | Plan, read/write Linear, brief, verify, commit, integrate |
+| `implementer` | Sonnet | One issue or slice: change + tests, gate green |
+| `reviewer` | Sonnet | One read-only pass over the integrated PR |
+
+`.claude/commands/work.md` (`/work ALL-156`, once per issue, ends in a local
+commit) and `.claude/commands/land.md` (`/land`, once per PR, where review
+happens).
+
+- **Briefs are specs.** Subagents start cold. Give the issue intent, an explicit
+  file list (a boundary — the implementer stops rather than explores), the
+  conventions to copy, the definition of done, what is out of scope.
+- **~5 changed files per slice.** Bigger, split it.
+- **Parallel implementers need `isolation: "worktree"`.** One alone does not.
+- **The implementer tests its own code** and runs the gate; the orchestrator
+  re-runs it before committing. The reviewer does not re-run it.
+- **The orchestrator owns Linear, git and GitHub.** Subagents don't move
+  tickets, commit, push, or open PRs.
+- **Claim before you delegate** — In Progress + `--assignee me` + a claim
+  comment naming host and branch. The state is the lock; release to Todo if
+  abandoned. Full check-then-set in step 2 of `/work`.
+- Commit or push only when the user asks; nothing in this loop pushes on its own
+  before `/land`.

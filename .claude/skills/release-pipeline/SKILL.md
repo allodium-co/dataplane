@@ -1,0 +1,89 @@
+---
+name: release-pipeline
+description: How a dataplane release works — one v*.*.* tag publishes the agent image and the charts to GHCR (and, once ALL-158 lands, the Terraform module to a public mirror), how versions are coupled, what "public" means for a private repo, and which steps are human-only. Use for any change to .github/workflows, scripts/publish-charts.sh, published coordinates, or the ALL-156…159 issues.
+---
+
+# Release pipeline
+
+## The decision
+
+**Private repo, public artifacts.** `allodium-co/dataplane` stays private,
+including its Go source and history. Customers get:
+
+| Artifact | Where | Produced by |
+|---|---|---|
+| Agent image | `ghcr.io/allodium-co/dataplane/allodium-agent:<ver>` | `.github/workflows/publish-agent-image.yml` |
+| Charts (5 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
+| Terraform module | public mirror `allodium-co/terraform-kubernetes-allodium-dataplane`, then the Registry as `allodium-co/allodium-dataplane/kubernetes` | Release workflow to be added (ALL-158) |
+
+The background is on ALL-140 (decision comment). The chain is ALL-156 (real
+coordinates + registry-shaped module) → ALL-157 (first tag, packages public) →
+ALL-158 (mirror) → ALL-159 (Registry).
+
+## One tag, one version
+
+A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
+
+- `publish-charts.sh` sets every standalone chart's `version`, the umbrellas'
+  `version`, and the umbrellas' dependency pins to that version. It also sets
+  `allodium-agent`'s `appVersion`. The chart's image tag defaults to
+  `.Chart.AppVersion`, so a published chart pulls the image built from the same
+  tag.
+- The module's `chart_version` input is that same version, so module and chart
+  releases share one number.
+- **Ordering:** the mirror push has to run after the image and charts are
+  published. Otherwise the mirror tag points at charts that don't exist yet.
+  In one workflow that means `needs:`; across workflows it means
+  `workflow_run`, or folding the jobs together.
+
+The `version:` fields committed in `Chart.yaml` are placeholders that get
+overwritten at release. Don't hand-bump them in a feature PR.
+
+## Public packages from a private repo
+
+- A package pushed from a private repo starts out **private**. GHCR creates
+  one package per image or chart name: that's the image plus 7 charts, and each
+  has to be made public **once**. Later versions inherit the setting.
+- Changing visibility is **UI-only** (package → Settings → Change visibility).
+  There's no REST endpoint, and the org must allow public packages. An agent
+  can't do this step, so hand it back as a human step.
+- Adding a chart to `STANDALONE_CHARTS` creates a new package, which needs the
+  same one-time flip. A good guard: an anonymous `docker pull` / `helm pull`
+  step at the end of the release, after `docker logout` / `helm registry
+  logout`, so a private package fails the release.
+
+## Mirror rules (ALL-158)
+
+- Push a **snapshot**, never history. Use a fresh checkout of the mirror,
+  `rsync --delete` from `terraform/modules/data-plane/` plus the examples,
+  commit "release vX.Y.Z", then tag `vX.Y.Z`. Syncing history would leak
+  private commits and author emails.
+- `GITHUB_TOKEN` can't push to another repo. Use a deploy key with write access
+  on the mirror, stored as a dataplane secret. It has the smallest blast radius
+  of the options. Creating the key and the secret is a human step.
+
+## Working on workflows safely
+
+- An agent never pushes a tag, and never runs `helm push` or `docker push`.
+  Publishing can't be undone.
+- Workflows can't run locally. Check them by reading them, plus:
+  ```bash
+  ruby -ryaml -e 'YAML.load_file(ARGV[0])' .github/workflows/<file>.yml   # parses
+  go run github.com/rhysd/actionlint/cmd/actionlint@latest                # if network allows
+  ```
+- `publish-charts.sh` can be exercised end to end against a throwaway local
+  registry (`PLAIN_HTTP=1`). That needs Docker and a running `registry:2`
+  container, so ask before doing it.
+- Every `uses:` keeps a major-version pin, matching the existing workflows.
+  Grant permissions per job and only what's needed (`packages: write` only
+  where you push).
+
+## Human-only steps (always hand back as a checklist)
+
+- Push the release tag.
+- Flip each new GHCR package to public, and allow public packages in the org.
+- Create the mirror repo, its LICENSE, and its settings (PRs/issues disabled).
+- Create the deploy key and add it as a dataplane secret.
+- Sign in to registry.terraform.io as an org admin and publish the mirror.
+- Verify anonymously, from a machine with no credentials: `docker pull`,
+  `helm pull`, `terraform init`.

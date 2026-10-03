@@ -1,0 +1,108 @@
+---
+name: helm-charts
+description: How this repo's Helm charts are built, layered and tested — subcharts under charts/, the two published umbrellas under deployments/common/, base/local values overlays, helm-unittest, and the security checklist every chart change is reviewed against. Use before changing any chart, values file or chart test in the dataplane repo.
+---
+
+# Helm charts in dataplane
+
+## Layout
+
+| Path | What | Published? |
+|---|---|---|
+| `charts/polaris`, `trino`, `spark`, `allodium-agent`, `allodium-dataplane-postgres` | Engine subcharts | Yes, to GHCR, standalone and inside an umbrella |
+| `charts/keda`, `charts/minio` | Dev/cluster infra (minio is dev-only; customers bring S3) | No |
+| `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + trino + spark + agent, plus NetworkPolicies | Yes — what customers install |
+| `deployments/common/allodium-dataplane-storage` | Umbrella: postgres | Yes |
+| `deployments/data-plane/base/*-values.yaml` | Public defaults layered on the umbrellas | Repo only |
+| `deployments/data-plane/local/*-values.yaml` | Local-kind overlay on top of base | Repo only |
+
+The umbrellas pull subcharts with `file://../../../charts/<name>`. The
+dependency pins in the umbrella `Chart.yaml` must match each subchart's
+`version`. At release, `scripts/publish-charts.sh` rewrites every version to
+the tag's version (see `release-pipeline`), so between releases the pins only
+need to agree with each other.
+
+## A value lives in up to four places
+
+When you add or rename a value, follow it through every layer that sets it:
+
+1. `charts/<sub>/values.yaml` — the default, with a comment explaining it.
+2. `deployments/common/<umbrella>/values.yaml` — under the subchart's key
+   (`trino:`, `allodium-agent:`…). `fullnameOverride` is set here so service
+   names stay stable across release names; don't remove it.
+3. `deployments/data-plane/base/` and `local/` — environment defaults.
+4. `terraform/modules/data-plane/main.tf` — the `yamlencode({...})` values the
+   customer module passes. If customers should be able to set it, it also needs
+   a variable in `variables.tf` (see `terraform-module`).
+
+A rename that misses one layer still renders: Helm ignores unknown keys. So the
+gate can't catch it, and you have to grep for the old key yourself:
+
+```bash
+grep -rn 'oldKey' charts deployments terraform
+```
+
+## Template conventions
+
+- Every environment-specific thing (registry, hostname, CIDR, storage class,
+  credentials) is a value. No hard-coded secrets: a password value defaults to
+  empty or to an existing-secret reference, never a real string.
+- Image references are `repository` + `tag`, with the tag defaulting to
+  `.Chart.AppVersion`, as in `charts/allodium-agent/templates/deployment.yaml`.
+  `pullPolicy: Never` exists only for local kind; never make it a default.
+- Optional blocks use `{{- with }}` / `{{- if }}`, so an empty value renders
+  nothing instead of `null`.
+- Comment the *why* next to non-obvious values, with the issue key
+  (`ALL-150`, `al-5om.16`). Keep those comments true when behaviour changes.
+
+## Security checklist (reviewed on every chart PR)
+
+From [CONTRIBUTING.md](../../../CONTRIBUTING.md) and
+[docs/TRUST-BOUNDARY.md](../../../docs/TRUST-BOUNDARY.md):
+
+- Default-deny egress stays. The agent may dial the control plane only at
+  `networkPolicy.controlPlane.cidrs`; an empty list falls back to an in-cluster
+  selector and is valid only for co-located harnesses.
+- RBAC stays least-privilege. The agent's Role is verified live by
+  `scripts/verify-agent-rbac.sh` (needs a cluster, so don't run it from an
+  agent). Adding a verb or resource has to be justified in the PR.
+- Nothing new mounts or exposes catalog/storage credentials to the agent.
+- The agent Deployment keeps `strategy: Recreate` (ALL-150: the RWO usage PVC
+  and SampleID make overlapping pods double-bill). There's a unittest pinning
+  this.
+
+## Testing
+
+`helm-unittest` (plugin v1.1.x) is installed. Tests live in
+`charts/<chart>/tests/*_test.yaml`:
+
+```yaml
+suite: deployment
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: renders the published image when no tag is set
+    set:
+      image.repository: ghcr.io/allodium-co/dataplane/allodium-agent
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/allodium-agent:latest
+```
+
+Put a test on behaviour you'd hate to see regress, not on every field. When a
+chart has no `tests/` dir, create one for the behaviour you add.
+
+Run the checks:
+
+```bash
+.claude/scripts/gate.sh helm            # lint all, unittest, render both umbrellas
+helm unittest charts/allodium-agent     # one chart, fast
+helm template t deployments/common/allodium-dataplane-compute \
+  -f deployments/data-plane/base/allodium-dataplane-compute-values.yaml \
+  --set allodium-agent.enabled=true | less   # eyeball a render
+```
+
+The agent subchart is disabled by default in the umbrella. To render its
+templates in the composed install, pass `--set allodium-agent.enabled=true`,
+the same way the release smoke test does.
