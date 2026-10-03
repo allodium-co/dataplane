@@ -13,6 +13,7 @@ including its Go source and history. Customers get:
 | Artifact | Where | Produced by |
 |---|---|---|
 | Agent image | `ghcr.io/allodium-co/dataplane/allodium-agent:<ver>` | `.github/workflows/publish-agent-image.yml` |
+| Spark Connect image | `ghcr.io/allodium-co/dataplane/spark-connect:<ver>` (also `:latest` and the moving `:spark-<upstream spark ver>`) | `.github/workflows/publish-spark-connect-image.yml` (ALL-160) |
 | Charts (5 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
 | Terraform module | public mirror `allodium-co/terraform-kubernetes-allodium-dataplane`, then the Registry as `allodium-co/allodium-dataplane/kubernetes` | Release workflow to be added (ALL-158) |
 
@@ -26,9 +27,10 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
 
 - `publish-charts.sh` sets every standalone chart's `version`, the umbrellas'
   `version`, and the umbrellas' dependency pins to that version. It also sets
-  `allodium-agent`'s `appVersion`. The chart's image tag defaults to
-  `.Chart.AppVersion`, so a published chart pulls the image built from the same
-  tag.
+  `allodium-agent`'s and `spark`'s `appVersion`. Both charts' image tags
+  default to `.Chart.AppVersion` (spark's own image, and the agent's
+  `compute.sparkImage`, which derives the same tag from the agent chart's own
+  `AppVersion`), so a published chart pulls the image built from the same tag.
 - The module's `chart_version` input is that same version, so module and chart
   releases share one number.
 - **Ordering:** the mirror push has to run after the image and charts are
@@ -42,8 +44,9 @@ overwritten at release. Don't hand-bump them in a feature PR.
 ## Public packages from a private repo
 
 - A package pushed from a private repo starts out **private**. GHCR creates
-  one package per image or chart name: that's the image plus 7 charts, and each
-  has to be made public **once**. Later versions inherit the setting.
+  one package per image or chart name: that's 2 images (agent, spark-connect)
+  plus 7 charts, and each has to be made public **once**. Later versions
+  inherit the setting.
 - Changing visibility is **UI-only** (package → Settings → Change visibility).
   There's no REST endpoint, and the org must allow public packages. An agent
   can't do this step, so hand it back as a human step.

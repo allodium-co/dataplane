@@ -67,6 +67,17 @@ controlPlaneTokenSecret:
 # Optional Spark / Iceberg / S3 config passed to the executor.
 compute:
   trinoImage: "trinodb/trino:469"
+  # sparkImageRepository: the published Spark Connect image (same one
+  # charts/spark/values.yaml defaults to) the agent uses to spawn named Spark
+  # Connect clusters. .github/workflows/publish-spark-connect-image.yml pushes
+  # to ghcr.io/${{ github.repository }}/spark-connect, i.e. this path.
+  sparkImageRepository: ghcr.io/allodium-co/dataplane/spark-connect
+  # sparkImage: a full repository:tag override. Empty (the default) pins the
+  # image to sparkImageRepository + this chart's appVersion — the publish
+  # pipeline (scripts/publish-charts.sh) stamps appVersion to the release
+  # semver on tag, so a published chart always spawns the matching pinned
+  # Spark Connect image. Set to a full ref to override (e.g. the local-kind
+  # overlay's localhost/*-built image).
   sparkImage: ""
   sparkServiceAccount: "spark"
   icebergRestUrl: ""

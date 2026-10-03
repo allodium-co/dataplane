@@ -25,6 +25,12 @@ trap 'rm -rf "$OUT_DIR"' EXIT
 
 # Standalone charts published independently, keyed by their dependency name in
 # the umbrella Chart.yaml files (so we know which dependency version to bump).
+#
+# ALL-157: each chart/image name here is its own GHCR package, and a package
+# pushed from a private repo starts PRIVATE — it needs a one-time, UI-only
+# flip to public (no REST endpoint for this) before any customer can pull it.
+# Adding a chart here (or a new image to publish-*-image.yml) creates a new
+# package and a new manual step; it is not covered by any existing flip.
 STANDALONE_CHARTS=(
   "$REPO_ROOT/charts/polaris"
   "$REPO_ROOT/charts/trino"
@@ -49,6 +55,14 @@ done
 # (published by .github/workflows/publish-agent-image.yml on the same tag).
 echo "==> Pinning allodium-agent appVersion to $VERSION"
 yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/charts/allodium-agent/Chart.yaml"
+
+# Same for spark (ALL-160): its image tag also defaults to .Chart.AppVersion,
+# matching the Spark Connect image published by
+# .github/workflows/publish-spark-connect-image.yml on the same tag. The
+# agent's own compute.sparkImage default also derives from the agent chart's
+# AppVersion (set above), which is why both are stamped to the same $VERSION.
+echo "==> Pinning spark appVersion to $VERSION"
+yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/charts/spark/Chart.yaml"
 
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
 for u in "${UMBRELLAS[@]}"; do
