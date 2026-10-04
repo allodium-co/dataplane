@@ -89,6 +89,16 @@ func (e *Executor) createWarehouseResources(ctx context.Context, w domain.Wareho
 	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildWhCoordDeployment(w, pre, cmName, auth)); err != nil {
 		return fmt.Errorf("coordinator: %w", err)
 	}
+	return e.applyWarehouseWorkers(ctx, w, pre, cmName, auth)
+}
+
+// applyWarehouseWorkers creates the worker deployment (static/keda modes) and,
+// for keda, the KEDA ScaledObject that drives it. A no-op for WorkerMode ""
+// (single-coordinator warehouses never had worker/scaler resources). Split out
+// of createWarehouseResources to bring both functions' cyclomatic complexity
+// under the CRAP threshold (ALL-165) — a pure extraction, no behaviour change.
+func (e *Executor) applyWarehouseWorkers(ctx context.Context, w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) error {
+	ns := e.cfg.Namespace
 	if w.WorkerMode == "static" || w.WorkerMode == "keda" {
 		workerName := pre + "-worker"
 		if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", workerName, e.buildWhWorkerDeployment(w, pre, cmName, auth)); err != nil {
@@ -137,6 +147,34 @@ func whLabels(warehouseID string) map[string]string {
 	return map[string]string{"app": appLabel, "warehouse-id": warehouseID, "managed-by": managedBy}
 }
 
+// whCoordAuthConfig appends the coordinator's query-path JWT authentication
+// config (TenantSpec.identity.*) to coordConfig when auth is enabled, and
+// returns the extra ConfigMap data entries it requires (the static JWKS
+// document, when present). The coordinator is the only node that terminates
+// client requests, so only it carries the JWT authenticator config;
+// http-server.process-forwarded=true (set by the caller) makes Trino trust the
+// ingress' X-Forwarded-Proto=https, so the authenticator accepts Bearer tokens
+// over the TLS-terminated query path. The internal shared secret line is
+// required on ALL nodes once any authentication type is on — delivered via env
+// substitution so the actual value never lands in this (world-readable)
+// ConfigMap (al-5om.7). When auth is disabled, coordConfig and the returned map
+// are untouched: the no-auth legacy rendering is unchanged by construction.
+func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[string]string) {
+	if !auth.enabled {
+		return coordConfig, nil
+	}
+	coordConfig += auth.trino.Lines()
+	coordConfig += "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}\n"
+	extra := map[string]string{}
+	if auth.trino.JWKSFile != "" {
+		// Public keys only (RFC 7517 JWKS) — safe in a ConfigMap. Mounted into the
+		// coordinator at jwtKeyFilePath, which the JWT authenticator reads. Omitted
+		// in URI mode (auth.trino.JWKSFile == "") because Trino fetches keys live.
+		extra[jwksConfigKey] = auth.trino.JWKSFile
+	}
+	return coordConfig, extra
+}
+
 func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	// Heap is guaranteed >= 1 by WarehouseSpec.Validate (the control plane resolves
 	// t-shirt sizes to concrete numbers and rejects a zero heap), so there is no
@@ -159,19 +197,10 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 			"http-server.process-forwarded=true\nquery.max-memory-per-node=%s\nmemory.heap-headroom-per-node=%s\n",
 			trinoPort, trinoPort, maxQuery, headroom)
 	}
-	// Query-path JWT authentication (TenantSpec.identity.*). The coordinator is
-	// the only node that terminates client requests, so only it carries the JWT
-	// authenticator config. http-server.process-forwarded=true (set above) makes
-	// Trino trust the ingress' X-Forwarded-Proto=https, so the authenticator
-	// accepts Bearer tokens over the TLS-terminated query path. The internal
-	// shared secret is required on ALL nodes once any authentication type is on.
-	if auth.enabled {
-		coordConfig += auth.trino.Lines()
-		// The value is delivered as an env var from the per-warehouse k8s Secret and
-		// dereferenced by Trino's ${ENV:...} substitution, so the actual secret never
-		// lands in this (world-readable) ConfigMap (al-5om.7).
-		coordConfig += "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}\n"
-	}
+	// Query-path JWT authentication (TenantSpec.identity.*), isolated in its own
+	// helper so the no-auth legacy path through this function is visibly
+	// unchanged by construction.
+	coordConfig, coordAuthData := whCoordAuthConfig(coordConfig, auth)
 
 	jvmConfig := func(heap int) string {
 		return fmt.Sprintf("-server\n-Xmx%dG\n-XX:InitialRAMPercentage=80\n-XX:MaxRAMPercentage=80\n"+
@@ -195,11 +224,8 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		"tpch.properties":      "connector.name=tpch\n",
 		"lakehouse.properties": lakehouse,
 	}
-	if auth.enabled && auth.trino.JWKSFile != "" {
-		// Public keys only (RFC 7517 JWKS) — safe in a ConfigMap. Mounted into the
-		// coordinator at jwtKeyFilePath, which the JWT authenticator reads. Omitted
-		// in URI mode (auth.trino.JWKSFile == "") because Trino fetches keys live.
-		data[jwksConfigKey] = auth.trino.JWKSFile
+	for k, v := range coordAuthData {
+		data[k] = v
 	}
 	if hasWorkers {
 		wh := w.WorkerHeapSizeGb

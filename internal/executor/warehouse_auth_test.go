@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -287,6 +288,70 @@ func TestEnsureInternalSecret_ReusesExisting(t *testing.T) {
 	}
 	if len(fake.postBodies) != 0 {
 		t.Errorf("existing secret must not be rewritten/rotated, got %d POSTs", len(fake.postBodies))
+	}
+}
+
+// TestEnsureInternalSecret_GetError verifies a GET transport error propagates
+// without attempting to create the secret.
+func TestEnsureInternalSecret_GetError(t *testing.T) {
+	boom := errors.New("get boom")
+	fake := &fakeK8s{getDefault: fakeGetResp{err: boom}}
+	e := newWithClient(authCfg(), fake)
+	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
+	if !errors.Is(err, boom) {
+		t.Errorf("expected the GET error to propagate, got %v", err)
+	}
+	if len(fake.posts) != 0 {
+		t.Errorf("a GET error must not attempt to create the secret, got posts=%v", fake.posts)
+	}
+}
+
+// TestEnsureInternalSecret_GetOtherStatus verifies a GET status that is
+// neither 200 nor 404 (e.g. 500, 403) is surfaced as an error rather than
+// treated as "absent, go create it".
+func TestEnsureInternalSecret_GetOtherStatus(t *testing.T) {
+	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusInternalServerError}}
+	e := newWithClient(authCfg(), fake)
+	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
+	if err == nil {
+		t.Fatal("expected an error for a non-200/404 GET status")
+	}
+	if len(fake.posts) != 0 {
+		t.Errorf("a non-200/404 GET status must not attempt to create the secret, got posts=%v", fake.posts)
+	}
+}
+
+// TestCreateInternalSecret_ConflictMeansExistingValueWins verifies a 409 on
+// the create POST (a concurrent reconcile raced us) is treated as success —
+// the value the other reconcile wrote wins, not an error.
+func TestCreateInternalSecret_ConflictMeansExistingValueWins(t *testing.T) {
+	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postDefault: http.StatusConflict}
+	e := newWithClient(authCfg(), fake)
+	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
+		t.Errorf("a 409 on create must be treated as success (existing value wins), got %v", err)
+	}
+}
+
+// TestCreateInternalSecret_PostErrorStatus verifies a >=400, non-409 create
+// POST status is surfaced as an error.
+func TestCreateInternalSecret_PostErrorStatus(t *testing.T) {
+	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postDefault: http.StatusInternalServerError}
+	e := newWithClient(authCfg(), fake)
+	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
+	if err == nil {
+		t.Fatal("expected an error for a >=400 create POST status")
+	}
+}
+
+// TestCreateInternalSecret_PostError verifies a create POST transport error
+// propagates.
+func TestCreateInternalSecret_PostError(t *testing.T) {
+	boom := errors.New("post boom")
+	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postErr: boom}
+	e := newWithClient(authCfg(), fake)
+	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
+	if !errors.Is(err, boom) {
+		t.Errorf("expected the create POST's transport error to propagate, got %v", err)
 	}
 }
 
