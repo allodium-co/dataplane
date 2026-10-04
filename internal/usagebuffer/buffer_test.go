@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"testing"
+	"time"
+
+	bbolt "go.etcd.io/bbolt"
 
 	"github.com/allodium-co/contract/agentpb"
 )
@@ -104,6 +108,104 @@ func TestDurableAcrossReopen(t *testing.T) {
 	})
 	if got != "persist-me" {
 		t.Errorf("recovered sample = %q, want persist-me", got)
+	}
+}
+
+// Append cannot durably store a sample that doesn't even marshal to JSON — a
+// NaN resource quantity is the one way agentpb.UsageReport can hit that (the
+// JSON codec rejects NaN/Inf floats).
+func TestAppend_MarshalErrorPropagates(t *testing.T) {
+	b := openTemp(t)
+	bad := &agentpb.UsageReport{
+		SampleID: "s1",
+		Workloads: []agentpb.WorkloadUsage{{
+			WorkloadID: "wh-1",
+			Resources:  []agentpb.ResourceUsage{{ResourceType: "CPU", Quantity: math.NaN()}},
+		}},
+	}
+	if err := b.Append(bad); err == nil {
+		t.Fatal("expected Append to fail marshalling a NaN quantity")
+	}
+}
+
+// flushPending must not touch the db once ctx is already cancelled.
+func TestFlushPending_CtxCancelledReturnsCtxErr(t *testing.T) {
+	b := openTemp(t)
+	_ = b.Append(sample("s1"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := b.flushPending(ctx, func(*agentpb.UsageReport) error {
+		t.Fatal("send must not be called once ctx is already cancelled")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("flushPending err = %v, want context.Canceled", err)
+	}
+	if b.Len() != 1 {
+		t.Errorf("Len = %d, want 1 (sample untouched)", b.Len())
+	}
+}
+
+// A corrupt stored value (decode failure) must propagate as an error rather
+// than being silently skipped or dropped.
+func TestFlushPending_UnmarshalErrorPropagates(t *testing.T) {
+	b := openTemp(t)
+	if err := b.db.Update(func(tx *bbolt.Tx) error {
+		return tx.Bucket(bucketName).Put([]byte{0, 0, 0, 0, 0, 0, 0, 1}, []byte("not json"))
+	}); err != nil {
+		t.Fatalf("seed bad entry: %v", err)
+	}
+
+	err := b.flushPending(context.Background(), func(*agentpb.UsageReport) error { return nil })
+	if err == nil {
+		t.Fatal("expected flushPending to return the decode error")
+	}
+}
+
+// If the db goes away between a successful send and the delete that
+// acknowledges it, the delete's error must propagate rather than being
+// swallowed — losing track of what's still unsent would double-bill on replay.
+func TestFlushPending_DeleteErrorAfterSendPropagates(t *testing.T) {
+	b := openTemp(t)
+	_ = b.Append(sample("s1"))
+
+	err := b.flushPending(context.Background(), func(*agentpb.UsageReport) error {
+		_ = b.Close() // simulate the db going away mid-flush
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected flushPending to return the delete error after the db closed mid-flush")
+	}
+}
+
+// Drain returns flushPending's error immediately without ever reaching the
+// poll wait.
+func TestDrain_ReturnsErrorFromFlushPending(t *testing.T) {
+	b := openTemp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := b.Drain(ctx, func(*agentpb.UsageReport) error { return nil })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Drain err = %v, want context.Canceled", err)
+	}
+}
+
+// Once the buffer is drained, Drain waits on either the poll ticker or ctx —
+// cancelling ctx must return promptly without waiting out flushPoll (5s).
+func TestDrain_ReturnsCtxErrWhenCancelledDuringWait(t *testing.T) {
+	b := openTemp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err := b.Drain(ctx, func(*agentpb.UsageReport) error { return nil })
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Drain took %v, want well under flushPoll (5s)", elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Drain err = %v, want context.DeadlineExceeded", err)
 	}
 }
 

@@ -77,29 +77,35 @@ func (b *Buffer) Append(rep *agentpb.UsageReport) error {
 		if err := bk.Put(key, data); err != nil {
 			return err
 		}
-		// Enforce the bound: drop oldest while over capacity. Count via a cursor,
-		// which reflects this transaction's pending Put — Bucket.Stats() does not
-		// account for uncommitted writes mid-transaction. Dropping is rare and
-		// logged so a persistently disconnected agent's data loss is visible (also
-		// caught by the billing-integrity check, lakehouse_mvp-smr).
-		count := 0
-		c := bk.Cursor()
-		for k, _ := c.First(); k != nil; k, _ = c.Next() {
-			count++
-		}
-		for count > b.maxEntries {
-			dk, _ := bk.Cursor().First()
-			if dk == nil {
-				break
-			}
-			if err := bk.Delete(dk); err != nil {
-				return err
-			}
-			count--
-			slog.Warn("usagebuffer: over capacity, dropped oldest sample", "max", b.maxEntries)
-		}
-		return nil
+		return b.enforceCapacity(bk)
 	})
+}
+
+// enforceCapacity drops the oldest entries while bk is over b.maxEntries. Count
+// via a cursor, which reflects this transaction's pending Put — Bucket.Stats()
+// does not account for uncommitted writes mid-transaction. Dropping is rare and
+// logged so a persistently disconnected agent's data loss is visible (also
+// caught by the billing-integrity check, lakehouse_mvp-smr). Split out of
+// Append (ALL-167) so the capacity-bound loop's own branches don't add to
+// Append's complexity.
+func (b *Buffer) enforceCapacity(bk *bbolt.Bucket) error {
+	count := 0
+	c := bk.Cursor()
+	for k, _ := c.First(); k != nil; k, _ = c.Next() {
+		count++
+	}
+	for count > b.maxEntries {
+		dk, _ := bk.Cursor().First()
+		if dk == nil {
+			break
+		}
+		if err := bk.Delete(dk); err != nil {
+			return err
+		}
+		count--
+		slog.Warn("usagebuffer: over capacity, dropped oldest sample", "max", b.maxEntries)
+	}
+	return nil
 }
 
 // Len returns the number of buffered (unsent) samples.

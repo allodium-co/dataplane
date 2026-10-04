@@ -211,6 +211,17 @@ func (e *Executor) ensureInternalSecret(ctx context.Context, warehouseID, pre st
 	if status != http.StatusNotFound {
 		return fmt.Errorf("GET secret %s: HTTP %d", name, status)
 	}
+	return e.createInternalSecret(ctx, warehouseID, name)
+}
+
+// createInternalSecret generates fresh entropy and POSTs the per-warehouse
+// Secret. Only reached from ensureInternalSecret's GET-404 branch — the GET-200
+// reuse path above never calls it, so an already-provisioned secret is never
+// rotated. Like ensureInternalSecret, this deliberately does NOT go through
+// applyResource: its delete-then-recreate-on-conflict path would churn a secret
+// that running nodes already agreed on. A 409 here means a concurrent reconcile
+// won the race to create it first — the existing value wins (nil, not an error).
+func (e *Executor) createInternalSecret(ctx context.Context, warehouseID, name string) error {
 	secret, err := generateInternalSharedSecret()
 	if err != nil {
 		return err
@@ -219,7 +230,7 @@ func (e *Executor) ensureInternalSecret(ctx context.Context, warehouseID, pre st
 	if err != nil {
 		return err
 	}
-	status, err = e.k8s.Post(ctx, "/api/v1/namespaces/"+ns+"/secrets", body)
+	status, err := e.k8s.Post(ctx, "/api/v1/namespaces/"+e.cfg.Namespace+"/secrets", body)
 	if err != nil {
 		return err
 	}
