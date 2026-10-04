@@ -16,7 +16,14 @@ import (
 	"time"
 )
 
-const baseURL = "https://kubernetes.default.svc"
+// serviceAccountTokenPath and serviceAccountCAPath are the standard in-cluster
+// service account mount paths. Pulled into consts so newFromFiles can be
+// exercised against temp files in tests while New() keeps reading the real
+// mount.
+const (
+	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // a mount path, not a credential value
+	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+)
 
 // WatchEvent is a single event from a Kubernetes watch stream.
 type WatchEvent struct {
@@ -25,6 +32,7 @@ type WatchEvent struct {
 }
 
 type Client struct {
+	baseURL     string
 	token       string
 	httpClient  *http.Client
 	watchClient *http.Client // no timeout — used for long-lived watch streams
@@ -33,11 +41,19 @@ type Client struct {
 // New creates a Client from in-cluster service account credentials.
 // Returns an error when running outside a cluster.
 func New() (*Client, error) {
-	tokenBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	return newFromFiles("https://kubernetes.default.svc", serviceAccountTokenPath, serviceAccountCAPath)
+}
+
+// newFromFiles builds a Client from a base URL and the on-disk token/CA
+// paths. New() calls this with the real in-cluster mount paths; tests call it
+// with temp files so the service-account-reading behaviour stays covered
+// without touching the filesystem layout a production pod sees.
+func newFromFiles(baseURL, tokenPath, caPath string) (*Client, error) {
+	tokenBytes, err := os.ReadFile(tokenPath)
 	if err != nil {
 		return nil, fmt.Errorf("read service account token: %w", err)
 	}
-	caBytes, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+	caBytes, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, fmt.Errorf("read CA cert: %w", err)
 	}
@@ -48,7 +64,8 @@ func New() (*Client, error) {
 		TLSClientConfig: &tls.Config{RootCAs: pool},
 	}
 	return &Client{
-		token: strings.TrimSpace(string(tokenBytes)),
+		baseURL: baseURL,
+		token:   strings.TrimSpace(string(tokenBytes)),
 		httpClient: &http.Client{
 			Timeout:   15 * time.Second,
 			Transport: transport,
@@ -59,8 +76,25 @@ func New() (*Client, error) {
 	}, nil
 }
 
+// NewWithBaseURL builds a Client against an arbitrary base URL and HTTP
+// client. Intended for tests in other packages (an httptest.Server backing a
+// SpecStore) and non-default API servers — production code uses New().
+// The watch client shares httpClient's Transport but always has Timeout
+// zeroed, matching New()'s long-lived-watch behaviour regardless of what the
+// caller's client was configured with.
+func NewWithBaseURL(baseURL, token string, httpClient *http.Client) *Client {
+	watchClient := *httpClient
+	watchClient.Timeout = 0
+	return &Client{
+		baseURL:     baseURL,
+		token:       token,
+		httpClient:  httpClient,
+		watchClient: &watchClient,
+	}
+}
+
 func (c *Client) Get(ctx context.Context, path string) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -75,7 +109,7 @@ func (c *Client) Get(ctx context.Context, path string) ([]byte, int, error) {
 }
 
 func (c *Client) Post(ctx context.Context, path string, body []byte) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
@@ -90,7 +124,7 @@ func (c *Client) Post(ctx context.Context, path string, body []byte) (int, error
 }
 
 func (c *Client) Delete(ctx context.Context, path string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, baseURL+path, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.baseURL+path, nil)
 	if err != nil {
 		return err
 	}
@@ -108,7 +142,7 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 }
 
 func (c *Client) Patch(ctx context.Context, path string, body []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, baseURL+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -125,16 +159,21 @@ func (c *Client) Patch(ctx context.Context, path string, body []byte) error {
 	return nil
 }
 
+// watchURL appends the watch=1 query parameter to path, using "&" when path
+// already carries a query string and "?" otherwise. Split out of Watch so
+// the branch doesn't add to Watch's own cyclomatic complexity.
+func watchURL(base, path string) string {
+	url := base + path
+	if strings.Contains(url, "?") {
+		return url + "&watch=1"
+	}
+	return url + "?watch=1"
+}
+
 // Watch opens a long-running watch stream on path and calls handler for each event.
 // Blocks until ctx is cancelled, the stream closes, or handler returns an error.
 func (c *Client) Watch(ctx context.Context, path string, handler func(WatchEvent) error) error {
-	url := baseURL + path
-	if strings.Contains(url, "?") {
-		url += "&watch=1"
-	} else {
-		url += "?watch=1"
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, watchURL(c.baseURL, path), nil)
 	if err != nil {
 		return err
 	}

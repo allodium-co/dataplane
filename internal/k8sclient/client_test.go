@@ -1,0 +1,587 @@
+package k8sclient
+
+import (
+	"context"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+const testToken = "test-token-abc"
+
+// newTestClient wires a Client at srv via NewWithBaseURL, the same seam
+// ALL-163's reconciler tests use.
+func newTestClient(srv *httptest.Server) *Client {
+	// A dedicated Transport per client: tests run with t.Parallel(), and
+	// httptest.Server.Close() calls http.DefaultTransport.CloseIdleConnections()
+	// — sharing the default transport let one test's server teardown sever
+	// another test's in-flight connection.
+	return NewWithBaseURL(srv.URL, testToken, &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}})
+}
+
+func TestNewFromFiles(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing token file", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		caPath := filepath.Join(dir, "ca.crt")
+		if err := os.WriteFile(caPath, []byte("ca"), 0o600); err != nil {
+			t.Fatalf("write ca: %v", err)
+		}
+		_, err := newFromFiles("https://example.com", filepath.Join(dir, "missing-token"), caPath)
+		if err == nil {
+			t.Fatal("expected error for missing token file, got nil")
+		}
+	})
+
+	t.Run("missing CA file", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		tokenPath := filepath.Join(dir, "token")
+		if err := os.WriteFile(tokenPath, []byte(testToken), 0o600); err != nil {
+			t.Fatalf("write token: %v", err)
+		}
+		_, err := newFromFiles("https://example.com", tokenPath, filepath.Join(dir, "missing-ca"))
+		if err == nil {
+			t.Fatal("expected error for missing CA file, got nil")
+		}
+	})
+
+	t.Run("token whitespace trimmed", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		tokenPath := filepath.Join(dir, "token")
+		caPath := filepath.Join(dir, "ca.crt")
+		if err := os.WriteFile(tokenPath, []byte("  "+testToken+"\n"), 0o600); err != nil {
+			t.Fatalf("write token: %v", err)
+		}
+		if err := os.WriteFile(caPath, []byte("ca"), 0o600); err != nil {
+			t.Fatalf("write ca: %v", err)
+		}
+		c, err := newFromFiles("https://example.com", tokenPath, caPath)
+		if err != nil {
+			t.Fatalf("newFromFiles: %v", err)
+		}
+		if c.token != testToken {
+			t.Errorf("token = %q, want %q", c.token, testToken)
+		}
+	})
+
+	t.Run("happy path against a TLS server using the server's own cert as CA", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		dir := t.TempDir()
+		tokenPath := filepath.Join(dir, "token")
+		caPath := filepath.Join(dir, "ca.crt")
+		if err := os.WriteFile(tokenPath, []byte(testToken), 0o600); err != nil {
+			t.Fatalf("write token: %v", err)
+		}
+		caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+			t.Fatalf("write ca: %v", err)
+		}
+
+		c, err := newFromFiles(srv.URL, tokenPath, caPath)
+		if err != nil {
+			t.Fatalf("newFromFiles: %v", err)
+		}
+		if c.httpClient.Timeout != 15*time.Second {
+			t.Errorf("httpClient.Timeout = %v, want 15s", c.httpClient.Timeout)
+		}
+		if c.watchClient.Timeout != 0 {
+			t.Errorf("watchClient.Timeout = %v, want 0", c.watchClient.Timeout)
+		}
+
+		_, status, err := c.Get(context.Background(), "/healthz")
+		if err != nil {
+			t.Fatalf("Get: %v (CA pool not wired into transport)", err)
+		}
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200", status)
+		}
+	})
+}
+
+func TestNewWithBaseURL(t *testing.T) {
+	t.Parallel()
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	c := NewWithBaseURL("https://example.com", testToken, httpClient)
+
+	if c.httpClient != httpClient {
+		t.Error("httpClient should be the passed client")
+	}
+	if c.watchClient.Timeout != 0 {
+		t.Errorf("watchClient.Timeout = %v, want 0 even though the passed client had a timeout", c.watchClient.Timeout)
+	}
+	if c.watchClient.Transport != httpClient.Transport {
+		t.Error("watchClient should share the passed client's Transport")
+	}
+}
+
+func TestClient_Get(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("method = %s, want GET", r.Method)
+			}
+			if r.URL.Path != "/api/v1/pods" {
+				t.Errorf("path = %s, want /api/v1/pods", r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer "+testToken {
+				t.Errorf("Authorization = %q, want %q", got, "Bearer "+testToken)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		body, status, err := c.Get(context.Background(), "/api/v1/pods")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if status != http.StatusOK {
+			t.Errorf("status = %d, want 200", status)
+		}
+		if string(body) != `{"ok":true}` {
+			t.Errorf("body = %q, want %q", body, `{"ok":true}`)
+		}
+	})
+
+	t.Run("transport error on closed server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+
+		c := newTestClient(srv)
+		_, _, err := c.Get(context.Background(), "/anything")
+		if err == nil {
+			t.Fatal("expected a transport error against a closed server, got nil")
+		}
+	})
+
+	t.Run("request construction error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		_, _, err := c.Get(context.Background(), "/\x7f")
+		if err == nil {
+			t.Fatal("expected a request-construction error for a control character in the path, got nil")
+		}
+	})
+}
+
+func TestClient_Post(t *testing.T) {
+	t.Parallel()
+
+	t.Run("success", func(t *testing.T) {
+		t.Parallel()
+		const reqBody = `{"spec":"warehouse"}`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				t.Errorf("method = %s, want POST", r.Method)
+			}
+			if r.URL.Path != "/api/v1/namespaces/dp/pods" {
+				t.Errorf("path = %s, want /api/v1/namespaces/dp/pods", r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer "+testToken {
+				t.Errorf("Authorization = %q, want %q", got, "Bearer "+testToken)
+			}
+			if got := r.Header.Get("Content-Type"); got != "application/json" {
+				t.Errorf("Content-Type = %q, want application/json", got)
+			}
+			got, _ := io.ReadAll(r.Body)
+			if string(got) != reqBody {
+				t.Errorf("body = %q, want %q", got, reqBody)
+			}
+			w.WriteHeader(http.StatusCreated)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		status, err := c.Post(context.Background(), "/api/v1/namespaces/dp/pods", []byte(reqBody))
+		if err != nil {
+			t.Fatalf("Post: %v", err)
+		}
+		if status != http.StatusCreated {
+			t.Errorf("status = %d, want 201", status)
+		}
+	})
+
+	t.Run("transport error on closed server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+
+		c := newTestClient(srv)
+		_, err := c.Post(context.Background(), "/anything", nil)
+		if err == nil {
+			t.Fatal("expected a transport error against a closed server, got nil")
+		}
+	})
+
+	t.Run("request construction error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		_, err := c.Post(context.Background(), "/\x7f", nil)
+		if err == nil {
+			t.Fatal("expected a request-construction error for a control character in the path, got nil")
+		}
+	})
+}
+
+func TestClient_Delete(t *testing.T) {
+	t.Parallel()
+
+	t.Run("status codes", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			status  int
+			wantErr bool
+		}{
+			{http.StatusOK, false},
+			{http.StatusAccepted, false},
+			{http.StatusNoContent, false},
+			{http.StatusNotFound, false},
+			{http.StatusForbidden, true},
+			{http.StatusInternalServerError, true},
+		}
+		for _, tc := range cases {
+			t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+				t.Parallel()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodDelete {
+						t.Errorf("method = %s, want DELETE", r.Method)
+					}
+					if r.URL.Path != "/api/v1/pods/foo" {
+						t.Errorf("path = %s, want /api/v1/pods/foo", r.URL.Path)
+					}
+					if got := r.Header.Get("Authorization"); got != "Bearer "+testToken {
+						t.Errorf("Authorization = %q, want %q", got, "Bearer "+testToken)
+					}
+					w.WriteHeader(tc.status)
+				}))
+				defer srv.Close()
+
+				c := newTestClient(srv)
+				err := c.Delete(context.Background(), "/api/v1/pods/foo")
+				if tc.wantErr && err == nil {
+					t.Errorf("status %d: expected error, got nil", tc.status)
+				}
+				if !tc.wantErr && err != nil {
+					t.Errorf("status %d: expected nil, got %v", tc.status, err)
+				}
+			})
+		}
+	})
+
+	t.Run("transport error on closed server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+
+		c := newTestClient(srv)
+		if err := c.Delete(context.Background(), "/anything"); err == nil {
+			t.Fatal("expected a transport error against a closed server, got nil")
+		}
+	})
+
+	t.Run("request construction error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		if err := c.Delete(context.Background(), "/\x7f"); err == nil {
+			t.Fatal("expected a request-construction error for a control character in the path, got nil")
+		}
+	})
+}
+
+func TestClient_Patch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("status codes", func(t *testing.T) {
+		t.Parallel()
+		const reqBody = `{"spec":{"replicas":2}}`
+		cases := []struct {
+			status  int
+			wantErr bool
+		}{
+			{http.StatusOK, false},
+			{http.StatusCreated, false},
+			{http.StatusNoContent, false},
+			{http.StatusBadRequest, true},
+			{http.StatusInternalServerError, true},
+		}
+		for _, tc := range cases {
+			t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+				t.Parallel()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != http.MethodPatch {
+						t.Errorf("method = %s, want PATCH", r.Method)
+					}
+					if r.URL.Path != "/api/v1/pods/foo" {
+						t.Errorf("path = %s, want /api/v1/pods/foo", r.URL.Path)
+					}
+					if got := r.Header.Get("Authorization"); got != "Bearer "+testToken {
+						t.Errorf("Authorization = %q, want %q", got, "Bearer "+testToken)
+					}
+					if got := r.Header.Get("Content-Type"); got != "application/merge-patch+json" {
+						t.Errorf("Content-Type = %q, want application/merge-patch+json", got)
+					}
+					got, _ := io.ReadAll(r.Body)
+					if string(got) != reqBody {
+						t.Errorf("body = %q, want %q", got, reqBody)
+					}
+					w.WriteHeader(tc.status)
+				}))
+				defer srv.Close()
+
+				c := newTestClient(srv)
+				err := c.Patch(context.Background(), "/api/v1/pods/foo", []byte(reqBody))
+				if tc.wantErr && err == nil {
+					t.Errorf("status %d: expected error, got nil", tc.status)
+				}
+				if !tc.wantErr && err != nil {
+					t.Errorf("status %d: expected nil, got %v", tc.status, err)
+				}
+			})
+		}
+	})
+
+	t.Run("transport error on closed server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+
+		c := newTestClient(srv)
+		if err := c.Patch(context.Background(), "/anything", nil); err == nil {
+			t.Fatal("expected a transport error against a closed server, got nil")
+		}
+	})
+
+	t.Run("request construction error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		if err := c.Patch(context.Background(), "/\x7f", nil); err == nil {
+			t.Fatal("expected a request-construction error for a control character in the path, got nil")
+		}
+	})
+}
+
+func TestWatchURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		base string
+		path string
+		want string
+	}{
+		{"no existing query", "https://example.com", "/api/v1/pods", "https://example.com/api/v1/pods?watch=1"},
+		{"existing query", "https://example.com", "/api/v1/pods?labelSelector=app%3Dtrino", "https://example.com/api/v1/pods?labelSelector=app%3Dtrino&watch=1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := watchURL(tc.base, tc.path); got != tc.want {
+				t.Errorf("watchURL(%q, %q) = %q, want %q", tc.base, tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClient_Watch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("query building and headers", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name      string
+			path      string
+			wantQuery string
+		}{
+			{"no existing query", "/api/v1/pods", "watch=1"},
+			{"existing query", "/api/v1/pods?labelSelector=app%3Dtrino", "labelSelector=app%3Dtrino&watch=1"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				var gotRawQuery, gotAccept string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotRawQuery = r.URL.RawQuery
+					gotAccept = r.Header.Get("Accept")
+					w.WriteHeader(http.StatusOK)
+				}))
+				defer srv.Close()
+
+				c := newTestClient(srv)
+				err := c.Watch(context.Background(), tc.path, func(WatchEvent) error { return nil })
+				if !errors.Is(err, io.EOF) {
+					t.Fatalf("Watch: %v, want io.EOF", err)
+				}
+				if gotRawQuery != tc.wantQuery {
+					t.Errorf("raw query = %q, want %q", gotRawQuery, tc.wantQuery)
+				}
+				if gotAccept != "application/json" {
+					t.Errorf("Accept = %q, want application/json", gotAccept)
+				}
+			})
+		}
+	})
+
+	t.Run("non-200 returns status and trimmed body", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("  not authorized  \n"))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		err := c.Watch(context.Background(), "/api/v1/pods", func(WatchEvent) error { return nil })
+		if err == nil {
+			t.Fatal("expected an error for a non-200 response, got nil")
+		}
+		if !strings.Contains(err.Error(), "403") || !strings.Contains(err.Error(), "not authorized") {
+			t.Errorf("error = %q, want it to contain 403 and the trimmed body", err.Error())
+		}
+	})
+
+	t.Run("streams events in order", func(t *testing.T) {
+		t.Parallel()
+		const stream = `{"type":"ADDED","object":{"a":1}}` + "\n" +
+			`{"type":"MODIFIED","object":{"a":2}}` + "\n"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(stream))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		var got []string
+		err := c.Watch(context.Background(), "/api/v1/pods", func(evt WatchEvent) error {
+			got = append(got, evt.Type)
+			return nil
+		})
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("Watch: %v, want io.EOF", err)
+		}
+		if strings.Join(got, ",") != "ADDED,MODIFIED" {
+			t.Errorf("events = %v, want [ADDED MODIFIED]", got)
+		}
+	})
+
+	t.Run("handler error stops the stream and is returned", func(t *testing.T) {
+		t.Parallel()
+		const stream = `{"type":"ADDED","object":{"a":1}}` + "\n" +
+			`{"type":"MODIFIED","object":{"a":2}}` + "\n"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(stream))
+		}))
+		defer srv.Close()
+
+		wantErr := errors.New("handler stop")
+		c := newTestClient(srv)
+		calls := 0
+		err := c.Watch(context.Background(), "/api/v1/pods", func(_ WatchEvent) error {
+			calls++
+			return wantErr
+		})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Watch: %v, want %v", err, wantErr)
+		}
+		if calls != 1 {
+			t.Errorf("handler called %d times, want 1 (stops on first error)", calls)
+		}
+	})
+
+	t.Run("ctx cancel terminates a blocking stream", func(t *testing.T) {
+		t.Parallel()
+		firstEventSent := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Error("ResponseWriter does not support flushing")
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"type":"ADDED","object":{"a":1}}` + "\n"))
+			flusher.Flush()
+			close(firstEventSent)
+			<-r.Context().Done() // block until the client cancels
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		c := newTestClient(srv)
+
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Watch(ctx, "/api/v1/pods", func(WatchEvent) error { return nil })
+		}()
+
+		<-firstEventSent
+		cancel()
+
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("expected an error from the cancelled stream, got nil")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Watch did not return after ctx cancel")
+		}
+	})
+
+	t.Run("transport error on closed server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+
+		c := newTestClient(srv)
+		err := c.Watch(context.Background(), "/anything", func(WatchEvent) error { return nil })
+		if err == nil {
+			t.Fatal("expected a transport error against a closed server, got nil")
+		}
+	})
+
+	t.Run("request construction error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		err := c.Watch(context.Background(), "/\x7f", func(WatchEvent) error { return nil })
+		if err == nil {
+			t.Fatal("expected a request-construction error for a control character in the path, got nil")
+		}
+	})
+}
