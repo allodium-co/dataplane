@@ -1,5 +1,7 @@
 github.com/allodium-co/contract v0.1.0 h1:tg2wprrywPiaX1iXxgNP55APNSTtcMKe9VpW8ca/y9Y=
 github.com/allodium-co/contract v0.1.0/go.mod h1:KYY9NYQhNOhbzMTTAaLyksK1tqbaWP6FIJAl3KsIxV4=
+github.com/allodium-co/crap v0.0.0-20261004140244-5e202465e9a4 h1:mLIs+TTZ8ReozfT3eequKMNNH+dePH6IjijPY0Nfbb0=
+github.com/allodium-co/crap v0.0.0-20261004140244-5e202465e9a4/go.mod h1:syBT7jJvTiLfQweEooMYJAupgu2zhD9lNreSqkVHc8E=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=

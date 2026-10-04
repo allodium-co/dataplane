@@ -1,0 +1,7 @@
+{
+  "max": 8,
+  "exclude": [
+    "test/integration/spark-connect-auth/**",
+    "**/*test"
+  ]
+}

@@ -12,7 +12,7 @@
 # wants the matching change to the other.
 #
 # Usage:
-#   .claude/scripts/gate.sh                 # everything: go, helm, tf, lint
+#   .claude/scripts/gate.sh                 # everything: go (incl. crap), helm, tf, lint
 #   .claude/scripts/gate.sh go helm         # just the named sections
 #
 # Exit 0 only if every section that ran is green. Leaves the working tree
@@ -45,7 +45,18 @@ run_go() {
   step "golangci-lint (new issues vs $LINT_BASE)"
   golangci-lint run --new-from-rev="$LINT_BASE" ./... || fail "golangci-lint"
   step "go test"
-  go test -count=1 -timeout 120s ./... || fail "go test"
+  local cover
+  cover="$(mktemp)"
+  if go test -count=1 -timeout 120s -coverprofile="$cover" ./...; then
+    # CRAP reads the profile the test run just wrote instead of running the
+    # tests again. Settings live in scripts/crap.json; the crap skill says how
+    # to act on a failure.
+    step "crap (scripts/crap.json)"
+    go tool crap -config scripts/crap.json -coverprofile "$cover" || fail "crap"
+  else
+    fail "go test"
+  fi
+  rm -f "$cover"
 }
 
 run_helm() {

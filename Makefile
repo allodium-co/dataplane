@@ -416,12 +416,15 @@ arch-test-integration:
 	@bash scripts/arch-test.sh --integration TENANT=$(TENANT)
 
 # ---------------------------------------------------------------------------
-# crap — CRAP score report: cyclomatic complexity weighed against unit-test
-# coverage. Fails if any function scores above CRAP_MAX (default 8); runs
-# `go test ./...` with coverage on the way. ADVISORY: not part of
-# .claude/scripts/gate.sh or CI while the backlog sits above the threshold.
-#   CRAP_MAX=30 make crap   raise the threshold
-#   CRAP_FULL=1 make crap   print every function, not just the failures
+# crap — CRAP gate (github.com/allodium-co/crap, pinned as a go.mod tool):
+# cyclomatic complexity weighed against unit-test coverage. Runs `go test
+# ./...` with coverage and fails if any function scores above 8. Settings
+# live in scripts/crap.json. Also run by .claude/scripts/gate.sh and CI.
+#   make crap CRAP_FLAGS=-all               every function, not only failures
+#   make crap CRAP_FLAGS='-changed HEAD'    only what you touched
+#   make crap CRAP_FLAGS='-format json'     machine-readable
 # ---------------------------------------------------------------------------
+CRAP_FLAGS ?=
+
 crap:
-	@bash scripts/crap.sh
+	@go tool crap -config scripts/crap.json $(CRAP_FLAGS)
