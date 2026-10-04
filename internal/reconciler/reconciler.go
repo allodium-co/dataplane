@@ -48,10 +48,42 @@ func NewSpecStore(cfg Config, k8s *k8sclient.Client) *SpecStore {
 	return &SpecStore{cfg: cfg, k8s: k8s}
 }
 
+// objectPath is the URL of the single ClusterSpec CR this agent reconciles.
+// Shared by every method that reads or writes that one object — Get,
+// ObservedStatus, ApplySpec and PatchStatus all point at the same resource.
+func objectPath(namespace, name string) string {
+	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s",
+		crdGroup, crdVersion, namespace, crdResource, name)
+}
+
+// collectionPath is the URL of the clusterspecs collection in namespace — used
+// to create a new CR (POST) and to watch for changes across the collection.
+func collectionPath(namespace string) string {
+	return fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s",
+		crdGroup, crdVersion, namespace, crdResource)
+}
+
+// getResource fetches and decodes the ClusterSpec CR this agent reconciles.
+// A non-200 status is reported back to the caller rather than turned into an
+// error here: Get and ObservedStatus react to 404 differently, so the status
+// is theirs to interpret.
+func (s *SpecStore) getResource(ctx context.Context) (*clusterSpecResource, int, error) {
+	body, status, err := s.k8s.Get(ctx, objectPath(s.cfg.Namespace, s.cfg.SpecName))
+	if err != nil {
+		return nil, 0, err
+	}
+	if status != 200 {
+		return nil, status, nil
+	}
+	var cr clusterSpecResource
+	if err := json.Unmarshal(body, &cr); err != nil {
+		return nil, status, fmt.Errorf("unmarshal ClusterSpec: %w", err)
+	}
+	return &cr, status, nil
+}
+
 func (s *SpecStore) Get(ctx context.Context) (*domain.ClusterSpec, error) {
-	path := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s",
-		crdGroup, crdVersion, s.cfg.Namespace, crdResource, s.cfg.SpecName)
-	body, status, err := s.k8s.Get(ctx, path)
+	cr, status, err := s.getResource(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -60,10 +92,6 @@ func (s *SpecStore) Get(ctx context.Context) (*domain.ClusterSpec, error) {
 	}
 	if status != 200 {
 		return nil, fmt.Errorf("GET ClusterSpec: HTTP %d", status)
-	}
-	var cr clusterSpecResource
-	if err := json.Unmarshal(body, &cr); err != nil {
-		return nil, fmt.Errorf("unmarshal ClusterSpec: %w", err)
 	}
 	return &cr.Spec, nil
 }
@@ -74,9 +102,7 @@ func (s *SpecStore) Get(ctx context.Context) (*domain.ClusterSpec, error) {
 // real workload phases without ever reading the data-plane Kubernetes itself.
 // A missing CR reports empty status (nothing reconciled yet), not an error.
 func (s *SpecStore) ObservedStatus(ctx context.Context) (*clusterspec.ClusterStatus, error) {
-	path := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s",
-		crdGroup, crdVersion, s.cfg.Namespace, crdResource, s.cfg.SpecName)
-	body, status, err := s.k8s.Get(ctx, path)
+	cr, status, err := s.getResource(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -86,57 +112,37 @@ func (s *SpecStore) ObservedStatus(ctx context.Context) (*clusterspec.ClusterSta
 	if status != 200 {
 		return nil, fmt.Errorf("GET ClusterSpec status: HTTP %d", status)
 	}
-	var cr clusterSpecResource
-	if err := json.Unmarshal(body, &cr); err != nil {
-		return nil, fmt.Errorf("unmarshal ClusterSpec: %w", err)
-	}
 	return &cr.Status, nil
 }
 
-// ApplySpec writes the desired compute state into the ClusterSpec CR, creating
-// the CR if it does not yet exist. This is how desired state enters the data
-// plane: the control plane pushes a clusterspec.ClusterSpec over the wire and
-// the agent — never the control plane — reconciles it onto Kubernetes. The
-// reconcile loop then converges workloads from the updated CR.
-func (s *SpecStore) ApplySpec(ctx context.Context, spec *clusterspec.ClusterSpec) error {
-	if spec == nil {
-		return fmt.Errorf("ApplySpec: nil spec")
+// createSpec creates the ClusterSpec CR from spec — the 404 branch of
+// ApplySpec, split out so ApplySpec's own cyclomatic complexity stays low.
+func (s *SpecStore) createSpec(ctx context.Context, spec *clusterspec.ClusterSpec) error {
+	cr := map[string]any{
+		"apiVersion": crdGroup + "/" + crdVersion,
+		"kind":       "ClusterSpec",
+		"metadata":   map[string]any{"name": s.cfg.SpecName, "namespace": s.cfg.Namespace},
+		"spec":       spec,
 	}
-	objPath := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s",
-		crdGroup, crdVersion, s.cfg.Namespace, crdResource, s.cfg.SpecName)
-
-	_, status, err := s.k8s.Get(ctx, objPath)
+	body, err := json.Marshal(cr)
 	if err != nil {
-		return fmt.Errorf("ApplySpec: get ClusterSpec: %w", err)
+		return err
 	}
+	st, err := s.k8s.Post(ctx, collectionPath(s.cfg.Namespace), body)
+	if err != nil {
+		return fmt.Errorf("ApplySpec: create ClusterSpec: %w", err)
+	}
+	if st >= 400 {
+		return fmt.Errorf("ApplySpec: create ClusterSpec: HTTP %d", st)
+	}
+	slog.Info("reconciler: ClusterSpec created from desired state", "name", s.cfg.SpecName)
+	return nil
+}
 
-	if status == 404 {
-		cr := map[string]any{
-			"apiVersion": crdGroup + "/" + crdVersion,
-			"kind":       "ClusterSpec",
-			"metadata":   map[string]any{"name": s.cfg.SpecName, "namespace": s.cfg.Namespace},
-			"spec":       spec,
-		}
-		body, err := json.Marshal(cr)
-		if err != nil {
-			return err
-		}
-		collPath := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s",
-			crdGroup, crdVersion, s.cfg.Namespace, crdResource)
-		st, err := s.k8s.Post(ctx, collPath, body)
-		if err != nil {
-			return fmt.Errorf("ApplySpec: create ClusterSpec: %w", err)
-		}
-		if st >= 400 {
-			return fmt.Errorf("ApplySpec: create ClusterSpec: HTTP %d", st)
-		}
-		slog.Info("reconciler: ClusterSpec created from desired state", "name", s.cfg.SpecName)
-		return nil
-	}
-	if status != 200 {
-		return fmt.Errorf("ApplySpec: get ClusterSpec: HTTP %d", status)
-	}
-
+// patchSpec merge-patches the ClusterSpec CR's .spec with spec — the 200
+// branch of ApplySpec, split out so ApplySpec's own cyclomatic complexity
+// stays low.
+func (s *SpecStore) patchSpec(ctx context.Context, objPath string, spec *clusterspec.ClusterSpec) error {
 	patch := map[string]any{"spec": spec}
 	body, err := json.Marshal(patch)
 	if err != nil {
@@ -149,21 +155,44 @@ func (s *SpecStore) ApplySpec(ctx context.Context, spec *clusterspec.ClusterSpec
 	return nil
 }
 
+// ApplySpec writes the desired compute state into the ClusterSpec CR, creating
+// the CR if it does not yet exist. This is how desired state enters the data
+// plane: the control plane pushes a clusterspec.ClusterSpec over the wire and
+// the agent — never the control plane — reconciles it onto Kubernetes. The
+// reconcile loop then converges workloads from the updated CR.
+func (s *SpecStore) ApplySpec(ctx context.Context, spec *clusterspec.ClusterSpec) error {
+	if spec == nil {
+		return fmt.Errorf("ApplySpec: nil spec")
+	}
+	objPath := objectPath(s.cfg.Namespace, s.cfg.SpecName)
+
+	_, status, err := s.k8s.Get(ctx, objPath)
+	if err != nil {
+		return fmt.Errorf("ApplySpec: get ClusterSpec: %w", err)
+	}
+
+	switch {
+	case status == 404:
+		return s.createSpec(ctx, spec)
+	case status != 200:
+		return fmt.Errorf("ApplySpec: get ClusterSpec: HTTP %d", status)
+	default:
+		return s.patchSpec(ctx, objPath, spec)
+	}
+}
+
 func (s *SpecStore) PatchStatus(ctx context.Context, status domain.ClusterStatus) error {
 	patch := map[string]any{"status": status}
 	body, err := json.Marshal(patch)
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s/%s/status",
-		crdGroup, crdVersion, s.cfg.Namespace, crdResource, s.cfg.SpecName)
+	path := objectPath(s.cfg.Namespace, s.cfg.SpecName) + "/status"
 	return s.k8s.Patch(ctx, path, body)
 }
 
 func (s *SpecStore) Watch(ctx context.Context, onChange func()) error {
-	path := fmt.Sprintf("/apis/%s/%s/namespaces/%s/%s",
-		crdGroup, crdVersion, s.cfg.Namespace, crdResource)
-	return s.k8s.Watch(ctx, path, func(evt k8sclient.WatchEvent) error {
+	return s.k8s.Watch(ctx, collectionPath(s.cfg.Namespace), func(evt k8sclient.WatchEvent) error {
 		if evt.Type == "DELETED" {
 			return nil
 		}
