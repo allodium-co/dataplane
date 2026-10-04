@@ -50,6 +50,21 @@ type Connector struct {
 	applier     DesiredApplier
 	reporter    StatusReporter
 	connected   atomic.Bool
+
+	// initialBackoff and maxBackoff bound Run's reconnect backoff. Defaulted in
+	// New to the package consts of the same name; an unexported test seam
+	// (ALL-164) so connector_test.go can shrink them and observe retry/backoff
+	// behaviour without waiting on the real 1s-to-5m schedule. Never settable
+	// by a caller of New — the exported signature and the production values
+	// are unchanged.
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+
+	// runOnceFn is the per-connection session Run drives in its retry loop.
+	// Defaulted in New to c.runOnce; an unexported test seam (ALL-164) so
+	// connector_test.go can inject a stub that fails or blocks without a real
+	// gRPC dial. Never settable by a caller of New.
+	runOnceFn func(context.Context) error
 }
 
 // DesiredApplier receives the desired compute state pushed down by the control
@@ -77,13 +92,6 @@ type UsageDrainer interface {
 	Drain(ctx context.Context, send func(*agentpb.UsageReport) error) error
 }
 
-// usageSend is a usage frame awaiting delivery through the single send goroutine,
-// with a channel to receive the send outcome.
-type usageSend struct {
-	rep  *agentpb.UsageReport
-	resp chan error
-}
-
 // New constructs a Connector for the given control-plane dial target and
 // agent identity. caBundlePEM is an optional PEM-encoded CA bundle used to
 // validate the control-plane server certificate; pass nil to keep the default
@@ -99,34 +107,49 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 		caBundlePEM:     caBundlePEM,
 		applier:         applier,
 		reporter:        reporter,
+		initialBackoff:  initialBackoff,
+		maxBackoff:      maxBackoff,
 	}
 	// Guard against a typed-nil interface (e.g. a nil *Buffer) reading as non-nil.
 	if usage != nil {
 		c.usage = usage
 	}
+	c.runOnceFn = c.runOnce
 	return c
 }
 
 func (c *Connector) IsConnected() bool { return c.connected.Load() }
 
+// Run drives the reconnect loop: open one session via runOnceFn, and on any
+// exit (clean close or error) wait out an exponential backoff — starting at
+// initialBackoff, doubling, capped at maxBackoff — before trying again. It
+// returns as soon as ctx is done, whether that happens during the session or
+// during the backoff wait.
 func (c *Connector) Run(ctx context.Context) {
-	backoff := initialBackoff
+	backoff := c.initialBackoff
 	for {
-		err := c.runOnce(ctx)
+		err := c.runOnceFn(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		if err != nil && err != io.EOF {
-			slog.Warn("connector: stream error, reconnecting", "err", err, "backoff", backoff)
-		} else {
-			slog.Info("connector: stream closed, reconnecting", "backoff", backoff)
-		}
+		logRunOnceExit(err, backoff)
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(backoff):
 		}
-		backoff = min(backoff*2, maxBackoff)
+		backoff = min(backoff*2, c.maxBackoff)
+	}
+}
+
+// logRunOnceExit logs why one session ended, split out of Run so the
+// stream-error-vs-clean-close distinction (io.EOF is a clean close, not a
+// warning) doesn't add to Run's own branching.
+func logRunOnceExit(err error, backoff time.Duration) {
+	if err != nil && err != io.EOF {
+		slog.Warn("connector: stream error, reconnecting", "err", err, "backoff", backoff)
+	} else {
+		slog.Info("connector: stream closed, reconnecting", "backoff", backoff)
 	}
 }
 
@@ -170,157 +193,79 @@ func tlsConfig(caBundlePEM []byte) *tls.Config {
 	return &tls.Config{RootCAs: pool}
 }
 
-func (c *Connector) runOnce(ctx context.Context) error {
+// dial opens the gRPC client connection to the control plane. grpc.NewClient
+// is lazy (no network I/O happens here); a dial "failure" at this point is a
+// malformed target, not connectivity.
+func (c *Connector) dial() (*grpc.ClientConn, error) {
 	conn, err := grpc.NewClient(
 		c.controlPlaneURL,
 		grpc.WithTransportCredentials(transportCredentials(c.useTLS, c.caBundlePEM)),
 	)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return nil, fmt.Errorf("dial: %w", err)
 	}
-	defer conn.Close()
+	return conn, nil
+}
 
-	// Agent identity in metadata lets the server register the stream to the right workspace.
+// streamMetadata builds the outgoing gRPC metadata the control plane uses to
+// register the stream to the right workspace: agent-id and workspace-id
+// always, enrollment-token and agent-version only when set. Pure, so it's
+// table-tested directly rather than through a live dial.
+func streamMetadata(agentID, workspaceID, enrollmentToken, agentVersion string) metadata.MD {
 	pairs := []string{
-		"agent-id", c.agentID,
-		"workspace-id", c.workspaceID,
+		"agent-id", agentID,
+		"workspace-id", workspaceID,
 	}
-	if c.enrollmentToken != "" {
-		pairs = append(pairs, "enrollment-token", c.enrollmentToken)
+	if enrollmentToken != "" {
+		pairs = append(pairs, "enrollment-token", enrollmentToken)
 	}
-	if c.agentVersion != "" {
-		pairs = append(pairs, "agent-version", c.agentVersion)
+	if agentVersion != "" {
+		pairs = append(pairs, "agent-version", agentVersion)
 	}
-	md := metadata.Pairs(pairs...)
+	return metadata.Pairs(pairs...)
+}
+
+// openStream attaches streamMetadata to ctx and opens the StreamCommands
+// call on conn.
+func (c *Connector) openStream(ctx context.Context, conn *grpc.ClientConn) (agentpb.AgentService_StreamCommandsClient, error) {
+	md := streamMetadata(c.agentID, c.workspaceID, c.enrollmentToken, c.agentVersion)
 	streamCtx := metadata.NewOutgoingContext(ctx, md)
 
 	client := agentpb.NewAgentServiceClient(conn)
 	stream, err := client.StreamCommands(streamCtx)
 	if err != nil {
-		return fmt.Errorf("StreamCommands: %w", err)
+		return nil, fmt.Errorf("StreamCommands: %w", err)
+	}
+	return stream, nil
+}
+
+// runOnce is one control-plane connection: dial, open the stream, start the
+// usage-drain and status-reporter goroutines and the single send loop, then
+// read Desired frames until the stream errors. ctx outlives the connection
+// (Run reconnects on return); the session's own goroutines are bound to a
+// child context cancelled when recvLoop returns.
+func (c *Connector) runOnce(ctx context.Context) error {
+	conn, err := c.dial()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	stream, err := c.openStream(ctx, conn)
+	if err != nil {
+		return err
 	}
 
 	slog.Info("connector: stream opened", "agent_id", c.agentID, "control_plane", c.controlPlaneURL, "tls", c.useTLS)
 	c.connected.Store(true)
 	defer c.connected.Store(false)
 
-	// usageSendCh carries usage sends that need a delivery result: gRPC streams
-	// permit only one concurrent sender, so the flusher routes each frame through
-	// the single send goroutine and waits for the outcome before the buffer
-	// deletes the sample (at-least-once; control plane dedups on idempotency key).
-	usageSendCh := make(chan usageSend)
+	sess := c.newSession(ctx, stream)
+	defer sess.cancel()
 
-	// streamCtx2 is cancelled when the recv loop exits, which stops the usage
-	// drainer, the observed-status reporter, and the send goroutine on disconnect.
-	streamCtx2, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
+	sess.startUsageDrain()
+	sess.startStatusReporter()
+	go sess.sendLoop()
 
-	// Usage Reporter (billing epic cff.1.2): drain the durable buffer to the
-	// stream while connected. Sampling itself runs elsewhere on the agent's own
-	// clock (usagereporter.RunSampler), so a dropped stream never pauses metering
-	// — only delivery. Bound to streamCtx2 so the drain stops on disconnect;
-	// unsent samples stay buffered and replay on the next connection.
-	if c.usage != nil {
-		go func() {
-			send := func(rep *agentpb.UsageReport) error {
-				resp := make(chan error, 1)
-				select {
-				case usageSendCh <- usageSend{rep: rep, resp: resp}:
-				case <-streamCtx2.Done():
-					return context.Canceled
-				}
-				select {
-				case err := <-resp:
-					return err
-				case <-streamCtx2.Done():
-					return context.Canceled
-				}
-			}
-			if err := c.usage.Drain(streamCtx2, send); err != nil && streamCtx2.Err() == nil {
-				slog.Warn("connector: usage drain error", "err", err)
-			}
-		}()
-	}
-
-	// Forward the observed ClusterSpec status up: once immediately on connect (so
-	// the control plane re-hydrates real phases after a reconnect) and then on a
-	// ticker. Bound to streamCtx2 so it stops on disconnect. All frames go through
-	// observedCh into the single send goroutine — gRPC forbids concurrent Send.
-	observedCh := make(chan *clusterspec.ClusterStatus, 4)
-	if c.reporter != nil {
-		go func() {
-			report := func() {
-				qCtx, cancel := context.WithTimeout(streamCtx2, 10*time.Second)
-				defer cancel()
-				st, err := c.reporter.ObservedStatus(qCtx)
-				if err != nil {
-					slog.Warn("connector: observed status read failed", "err", err)
-					return
-				}
-				select {
-				case observedCh <- st:
-				case <-streamCtx2.Done():
-				}
-			}
-			report()
-			ticker := time.NewTicker(statusReportInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-streamCtx2.Done():
-					return
-				case <-ticker.C:
-					report()
-				}
-			}
-		}()
-	}
-
-	sendDone := make(chan struct{})
-	go func() {
-		defer close(sendDone)
-		ticker := time.NewTicker(heartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-streamCtx2.Done():
-				return
-			case obs := <-observedCh:
-				if err := stream.Send(&agentpb.AgentMessage{Observed: obs}); err != nil {
-					slog.Warn("connector: send observed status error", "err", err)
-					return
-				}
-			case us := <-usageSendCh:
-				err := stream.Send(&agentpb.AgentMessage{Usage: us.rep})
-				us.resp <- err // report the outcome so the buffer only deletes on success
-				if err != nil {
-					slog.Warn("connector: send usage error", "err", err)
-					return
-				}
-			case <-ticker.C:
-				hb := &agentpb.ClusterStatus{
-					Phase:     "heartbeat",
-					Timestamp: time.Now(),
-				}
-				if err := stream.Send(&agentpb.AgentMessage{Status: hb}); err != nil {
-					slog.Warn("connector: send heartbeat error", "err", err)
-					return
-				}
-			}
-		}
-	}()
-
-	for {
-		msg, err := stream.Recv()
-		if err != nil {
-			cancelStream() // stop the sender + reporters
-			<-sendDone
-			return err
-		}
-		if msg.Desired != nil && c.applier != nil {
-			if err := c.applier.ApplySpec(ctx, msg.Desired); err != nil {
-				slog.Warn("connector: apply desired state failed", "err", err)
-			}
-		}
-	}
+	return sess.recvLoop()
 }

@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,9 +9,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"io"
+	"log/slog"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -239,5 +245,311 @@ func TestRunOnceStreamsObservedStatusUp(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("observed status was not streamed up")
+	}
+}
+
+// TestStreamMetadata covers the pure metadata-building helper split out of
+// runOnce: agent-id and workspace-id always present, enrollment-token and
+// agent-version present only when set (so an agent with no enrollment token
+// or no self-reported version doesn't send an empty header for it).
+func TestStreamMetadata(t *testing.T) {
+	tests := []struct {
+		name            string
+		enrollmentToken string
+		agentVersion    string
+	}{
+		{name: "no enrollment token, no agent version"},
+		{name: "enrollment token only", enrollmentToken: "tok-123"},
+		{name: "agent version only", agentVersion: "v1.2.3"},
+		{name: "both set", enrollmentToken: "tok-123", agentVersion: "v1.2.3"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			md := streamMetadata("agent-1", "ws-1", tt.enrollmentToken, tt.agentVersion)
+
+			if got := md.Get("agent-id"); len(got) != 1 || got[0] != "agent-1" {
+				t.Fatalf("agent-id = %v, want [agent-1]", got)
+			}
+			if got := md.Get("workspace-id"); len(got) != 1 || got[0] != "ws-1" {
+				t.Fatalf("workspace-id = %v, want [ws-1]", got)
+			}
+
+			if tt.enrollmentToken == "" {
+				if got := md.Get("enrollment-token"); len(got) != 0 {
+					t.Fatalf("enrollment-token should be absent when unset, got %v", got)
+				}
+			} else if got := md.Get("enrollment-token"); len(got) != 1 || got[0] != tt.enrollmentToken {
+				t.Fatalf("enrollment-token = %v, want [%s]", got, tt.enrollmentToken)
+			}
+
+			if tt.agentVersion == "" {
+				if got := md.Get("agent-version"); len(got) != 0 {
+					t.Fatalf("agent-version should be absent when unset, got %v", got)
+				}
+			} else if got := md.Get("agent-version"); len(got) != 1 || got[0] != tt.agentVersion {
+				t.Fatalf("agent-version = %v, want [%s]", got, tt.agentVersion)
+			}
+		})
+	}
+}
+
+// fakeUsageDrainer sends one fixed UsageReport then blocks until ctx is done,
+// standing in for usagebuffer.Buffer.Drain (which keeps polling for newly
+// appended samples for the life of the connection).
+type fakeUsageDrainer struct{ rep *agentpb.UsageReport }
+
+func (f *fakeUsageDrainer) Drain(ctx context.Context, send func(*agentpb.UsageReport) error) error {
+	if err := send(f.rep); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestRunOnceDrainsUsageToStream verifies a buffered usage sample reaches the
+// stream as a Usage frame — exercising startUsageDrain, sendUsage, the
+// single send loop's usage case and sendUsageFrame together, the way
+// TestRunOnceStreamsObservedStatusUp does for the observed-status path.
+func TestRunOnceDrainsUsageToStream(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	got := make(chan *agentpb.AgentMessage, 1)
+	handler := func(_ interface{}, stream grpc.ServerStream) error {
+		for {
+			var msg agentpb.AgentMessage
+			if err := stream.RecvMsg(&msg); err != nil {
+				return err
+			}
+			if msg.Usage != nil {
+				got <- &msg
+				return status.Error(codes.Unavailable, "done")
+			}
+		}
+	}
+	desc := grpc.ServiceDesc{
+		ServiceName: "agent.v1.AgentService",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "StreamCommands",
+			Handler:       handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		}},
+	}
+	grpcServer := grpc.NewServer()
+	grpcServer.RegisterService(&desc, nil)
+	go func() { _ = grpcServer.Serve(lis) }()
+	defer grpcServer.Stop()
+
+	drainer := &fakeUsageDrainer{rep: &agentpb.UsageReport{WorkspaceID: "ws-1"}}
+	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, drainer, nil, nil)
+
+	go func() { _ = c.runOnce(context.Background()) }()
+
+	select {
+	case msg := <-got:
+		if msg.Usage == nil || msg.Usage.WorkspaceID != "ws-1" {
+			t.Fatalf("wrong usage frame forwarded: %+v", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("usage sample was not streamed up")
+	}
+}
+
+// captureLogs redirects the default slog logger to a buffer for the duration
+// of the test, restoring it on cleanup.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// TestLogRunOnceExit covers the distinction Run relies on to decide whether a
+// session ending is worth a warning: io.EOF (and no error) is a clean close,
+// logged at info; anything else is a warning.
+func TestLogRunOnceExit(t *testing.T) {
+	t.Run("stream error logs a warning", func(t *testing.T) {
+		buf := captureLogs(t)
+		logRunOnceExit(errors.New("boom"), 2*time.Second)
+		if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "connector: stream error, reconnecting") {
+			t.Fatalf("want a WARN stream-error log, got: %s", buf.String())
+		}
+	})
+	t.Run("io.EOF is a clean close, logged at info", func(t *testing.T) {
+		buf := captureLogs(t)
+		logRunOnceExit(io.EOF, 2*time.Second)
+		if !strings.Contains(buf.String(), "level=INFO") || !strings.Contains(buf.String(), "connector: stream closed, reconnecting") {
+			t.Fatalf("want an INFO stream-closed log for io.EOF, got: %s", buf.String())
+		}
+	})
+	t.Run("nil error is also a clean close", func(t *testing.T) {
+		buf := captureLogs(t)
+		logRunOnceExit(nil, 2*time.Second)
+		if !strings.Contains(buf.String(), "level=INFO") {
+			t.Fatalf("want an INFO stream-closed log for a nil err, got: %s", buf.String())
+		}
+	})
+}
+
+// TestRunRetriesAndBacksOff drives Run with a stubbed runOnceFn that always
+// fails immediately, and tiny backoff bounds (the ALL-164 test seam), to
+// verify the retry loop itself: it calls runOnceFn again after each backoff
+// wait, the wait grows (doubles) at least once, and it stays capped at
+// maxBackoff rather than growing unboundedly.
+func TestRunRetriesAndBacksOff(t *testing.T) {
+	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	c.initialBackoff = 5 * time.Millisecond
+	c.maxBackoff = 20 * time.Millisecond
+
+	var mu sync.Mutex
+	var calls []time.Time
+	c.runOnceFn = func(context.Context) error {
+		mu.Lock()
+		calls = append(calls, time.Now())
+		mu.Unlock()
+		return errors.New("boom")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.Run(ctx)
+		close(done)
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after ctx cancellation")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) < 4 {
+		t.Fatalf("want at least 4 runOnceFn calls in 150ms with a 5-20ms backoff, got %d", len(calls))
+	}
+
+	deltas := make([]time.Duration, 0, len(calls)-1)
+	for i := 1; i < len(calls); i++ {
+		deltas = append(deltas, calls[i].Sub(calls[i-1]))
+	}
+
+	// The first wait should be close to initialBackoff, not already at the
+	// cap — otherwise this isn't exercising the doubling at all.
+	if deltas[0] > c.maxBackoff {
+		t.Fatalf("first retry gap %v was already at/above maxBackoff %v — backoff did not start small", deltas[0], c.maxBackoff)
+	}
+	// Some later wait should have grown past the first — the "doubles" half
+	// of the contract.
+	maxDelta := deltas[0]
+	for _, d := range deltas {
+		if d > maxDelta {
+			maxDelta = d
+		}
+	}
+	if maxDelta <= deltas[0] {
+		t.Fatalf("backoff never grew: deltas=%v", deltas)
+	}
+	// But capped at maxBackoff (generous tolerance for scheduler jitter) —
+	// the "caps" half of the contract: it must not keep doubling unboundedly.
+	if maxDelta > c.maxBackoff*3 {
+		t.Fatalf("backoff was not capped: largest gap %v, maxBackoff %v, deltas=%v", maxDelta, c.maxBackoff, deltas)
+	}
+}
+
+// TestRunReturnsWhenCtxCancelledDuringRunOnce verifies Run returns right
+// after runOnceFn, without waiting out a backoff, when ctx was cancelled
+// while runOnceFn was running — and does not retry.
+func TestRunReturnsWhenCtxCancelledDuringRunOnce(t *testing.T) {
+	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	// Large relative to the cancellation delay below: if Run waited out a
+	// backoff instead of returning immediately, the test would catch it.
+	c.initialBackoff = time.Second
+	c.maxBackoff = time.Second
+
+	var calls int32
+	started := make(chan struct{})
+	c.runOnceFn = func(ctx context.Context) error {
+		atomic.AddInt32(&calls, 1)
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.Run(ctx)
+		close(done)
+	}()
+
+	<-started
+	start := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after ctx cancellation during runOnceFn")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("Run took %v to return after ctx cancellation — looks like it waited out the backoff instead of returning immediately", elapsed)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("want exactly one runOnceFn call (no retry after ctx cancellation), got %d", got)
+	}
+}
+
+// TestRunReturnsWhenCtxCancelledDuringBackoffWait verifies Run returns
+// promptly when ctx is cancelled while it is waiting out a backoff, instead
+// of waiting out the full duration.
+func TestRunReturnsWhenCtxCancelledDuringBackoffWait(t *testing.T) {
+	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	// Large relative to the cancellation delay below.
+	c.initialBackoff = time.Second
+	c.maxBackoff = time.Second
+
+	var calls int32
+	called := make(chan struct{}, 1)
+	c.runOnceFn = func(context.Context) error {
+		atomic.AddInt32(&calls, 1)
+		select {
+		case called <- struct{}{}:
+		default:
+		}
+		return errors.New("boom") // returns immediately, so Run moves into the wait
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.Run(ctx)
+		close(done)
+	}()
+
+	<-called                          // Run has called runOnceFn once and is heading into the 1s backoff wait
+	time.Sleep(10 * time.Millisecond) // best effort: cancel inside the wait rather than racing the log line
+	start := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after ctx cancellation during the backoff wait")
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("Run took %v to return after cancelling mid-backoff (initialBackoff=1s) — looks like it waited out the full backoff", elapsed)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("want exactly one runOnceFn call before cancellation, got %d", got)
 	}
 }
