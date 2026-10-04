@@ -1,0 +1,327 @@
+package bootstrap
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// validEnv is the smallest env that satisfies every required var. Each test
+// starts from a copy and overrides only what it's exercising.
+func validEnv() map[string]string {
+	return map[string]string{
+		"CONTROL_PLANE_URL": "control-plane:443",
+		"AGENT_ID":          "agent-1",
+		"WORKSPACE_ID":      "ws-1",
+		"K8S_NAMESPACE":     "tenant-ns",
+	}
+}
+
+// getenvFrom returns a getenv func backed by m; a key absent from m behaves
+// exactly like an unset env var (empty string).
+func getenvFrom(m map[string]string) func(string) string {
+	return func(key string) string { return m[key] }
+}
+
+var errReadFailed = errors.New("permission denied")
+
+// readFileFrom returns a readFile func backed by m: path -> contents. A path
+// not in m fails with errReadFailed, so tests can name an "unreadable" path
+// that isn't in the map.
+func readFileFrom(m map[string][]byte) func(string) ([]byte, error) {
+	return func(path string) ([]byte, error) {
+		data, ok := m[path]
+		if !ok {
+			return nil, errReadFailed
+		}
+		return data, nil
+	}
+}
+
+func noFiles(string) ([]byte, error) {
+	return nil, errReadFailed
+}
+
+func TestLoadConfig_RequiredVarMissing(t *testing.T) {
+	for _, key := range []string{"CONTROL_PLANE_URL", "AGENT_ID", "WORKSPACE_ID", "K8S_NAMESPACE"} {
+		t.Run(key, func(t *testing.T) {
+			env := validEnv()
+			delete(env, key)
+
+			_, err := LoadConfig(getenvFrom(env), noFiles)
+			if err == nil {
+				t.Fatalf("LoadConfig() with %s missing: got nil error, want one naming %s", key, key)
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("LoadConfig() error = %q, want it to name %s", err.Error(), key)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_BoolParsing(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string // value for the bool env var under test; "" means unset
+		want    bool
+		wantErr bool
+	}{
+		{name: "unset defaults false", value: "", want: false},
+		{name: "true", value: "true", want: true},
+		{name: "0 is false", value: "0", want: false},
+		{name: "garbage is an error", value: "not-a-bool", wantErr: true},
+	}
+
+	// Each of the three independent boolean env vars goes through the exact
+	// same envBool helper; table over all three to prove none of them
+	// special-cases parsing.
+	for _, boolVar := range []string{"CONTROL_PLANE_TLS", "WAREHOUSE_REQUIRE_AUTH", "SPARK_REQUIRE_AUTH"} {
+		for _, tt := range tests {
+			t.Run(boolVar+"/"+tt.name, func(t *testing.T) {
+				env := validEnv()
+				if tt.value != "" {
+					env[boolVar] = tt.value
+				}
+
+				cfg, err := LoadConfig(getenvFrom(env), noFiles)
+				if tt.wantErr {
+					if err == nil {
+						t.Fatalf("LoadConfig() with %s=%q: got nil error, want one naming %s", boolVar, tt.value, boolVar)
+					}
+					if !strings.Contains(err.Error(), boolVar) {
+						t.Errorf("LoadConfig() error = %q, want it to name %s", err.Error(), boolVar)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("LoadConfig() with %s=%q: unexpected error %v", boolVar, tt.value, err)
+				}
+
+				got := boolField(cfg, boolVar)
+				if got != tt.want {
+					t.Errorf("%s = %v, want %v", boolVar, got, tt.want)
+				}
+			})
+		}
+	}
+}
+
+// boolField reads the Config/executor.Config field that boolVar maps to, so
+// TestLoadConfig_BoolParsing can stay table-driven across all three vars.
+func boolField(cfg Config, boolVar string) bool {
+	switch boolVar {
+	case "CONTROL_PLANE_TLS":
+		return cfg.ControlPlaneTLS
+	case "WAREHOUSE_REQUIRE_AUTH":
+		return cfg.Executor.RequireWarehouseAuth
+	case "SPARK_REQUIRE_AUTH":
+		return cfg.Executor.RequireSparkClusterAuth
+	default:
+		panic(fmt.Sprintf("boolField: unknown var %s", boolVar))
+	}
+}
+
+func TestLoadConfig_CAFile(t *testing.T) {
+	t.Run("absent leaves CABundlePEM nil", func(t *testing.T) {
+		env := validEnv()
+
+		cfg, err := LoadConfig(getenvFrom(env), noFiles)
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if cfg.CABundlePEM != nil {
+			t.Errorf("CABundlePEM = %v, want nil", cfg.CABundlePEM)
+		}
+	})
+
+	t.Run("present reads contents", func(t *testing.T) {
+		env := validEnv()
+		env["CONTROL_PLANE_TLS_CA_FILE"] = "/ca.pem"
+		readFile := readFileFrom(map[string][]byte{"/ca.pem": []byte("PEM BYTES")})
+
+		cfg, err := LoadConfig(getenvFrom(env), readFile)
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if string(cfg.CABundlePEM) != "PEM BYTES" {
+			t.Errorf("CABundlePEM = %q, want %q", cfg.CABundlePEM, "PEM BYTES")
+		}
+	})
+
+	t.Run("unreadable is an error naming the path", func(t *testing.T) {
+		env := validEnv()
+		env["CONTROL_PLANE_TLS_CA_FILE"] = "/missing.pem"
+
+		_, err := LoadConfig(getenvFrom(env), noFiles)
+		if err == nil {
+			t.Fatal("LoadConfig() with unreadable CA file: got nil error")
+		}
+		if !strings.Contains(err.Error(), "/missing.pem") {
+			t.Errorf("LoadConfig() error = %q, want it to name the path", err.Error())
+		}
+		if !errors.Is(err, errReadFailed) {
+			t.Errorf("LoadConfig() error = %v, want it to wrap %v", err, errReadFailed)
+		}
+	})
+}
+
+func TestLoadConfig_Defaults(t *testing.T) {
+	cfg, err := LoadConfig(getenvFrom(validEnv()), noFiles)
+	if err != nil {
+		t.Fatalf("LoadConfig() unexpected error: %v", err)
+	}
+	if cfg.UsageBufferPath != defaultUsageBufferPath {
+		t.Errorf("UsageBufferPath = %q, want default %q", cfg.UsageBufferPath, defaultUsageBufferPath)
+	}
+	if cfg.HealthPort != defaultHealthPort {
+		t.Errorf("HealthPort = %q, want default %q", cfg.HealthPort, defaultHealthPort)
+	}
+}
+
+func TestLoadConfig_HappyPath(t *testing.T) {
+	env := validEnv()
+	env["CONTROL_PLANE_TLS"] = "true"
+	env["CONTROL_PLANE_TLS_CA_FILE"] = "/ca.pem"
+	env["CONTROL_PLANE_TOKEN"] = "tok-1"
+	env["AGENT_VERSION"] = "v1.2.3"
+	env["USAGE_BUFFER_PATH"] = "/var/lib/agent/custom.db"
+	env["BILLING_REGION"] = "eu-se-1"
+	env["CLUSTER_SPEC_NAME"] = "default"
+	env["HEALTH_PORT"] = "9999"
+
+	env["SPARK_IMAGE"] = "spark:1"
+	env["SPARK_SERVICE_ACCOUNT"] = "spark-sa"
+	env["TRINO_IMAGE"] = "trino:1"
+	env["ICEBERG_REST_URL"] = "https://rest.example"
+	env["TRINO_ICEBERG_CREDENTIAL"] = "trino-cred"
+	env["SPARK_ICEBERG_CREDENTIAL"] = "spark-cred"
+	env["ICEBERG_SCOPE"] = "scope"
+	env["CATALOG_NAME"] = "catalog"
+	env["WAREHOUSE"] = "wh-1"
+	env["S3_ENDPOINT"] = "https://s3.example"
+	env["S3_ACCESS_KEY"] = "ak"
+	env["S3_SECRET_KEY"] = "sk"
+	env["S3_REGION"] = "eu-se-1"
+	env["TRINO_JWT_ISSUER"] = "issuer"
+	env["TRINO_JWT_AUDIENCE"] = "audience"
+	env["TRINO_JWT_JWKS"] = "{\"keys\":[]}"
+	env["TRINO_JWT_JWKS_URI"] = "https://jwks.example"
+	env["WAREHOUSE_REQUIRE_AUTH"] = "true"
+	env["SPARK_AUTH_PROXY_IMAGE"] = "envoy:1"
+	env["SPARK_REQUIRE_AUTH"] = "true"
+
+	readFile := readFileFrom(map[string][]byte{"/ca.pem": []byte("ca-bytes")})
+
+	cfg, err := LoadConfig(getenvFrom(env), readFile)
+	if err != nil {
+		t.Fatalf("LoadConfig() unexpected error: %v", err)
+	}
+
+	if cfg.ControlPlaneURL != env["CONTROL_PLANE_URL"] {
+		t.Errorf("ControlPlaneURL = %q, want %q", cfg.ControlPlaneURL, env["CONTROL_PLANE_URL"])
+	}
+	if cfg.AgentID != env["AGENT_ID"] {
+		t.Errorf("AgentID = %q, want %q", cfg.AgentID, env["AGENT_ID"])
+	}
+	if cfg.WorkspaceID != env["WORKSPACE_ID"] {
+		t.Errorf("WorkspaceID = %q, want %q", cfg.WorkspaceID, env["WORKSPACE_ID"])
+	}
+	if cfg.K8sNamespace != env["K8S_NAMESPACE"] {
+		t.Errorf("K8sNamespace = %q, want %q", cfg.K8sNamespace, env["K8S_NAMESPACE"])
+	}
+	if !cfg.ControlPlaneTLS {
+		t.Error("ControlPlaneTLS = false, want true")
+	}
+	if string(cfg.CABundlePEM) != "ca-bytes" {
+		t.Errorf("CABundlePEM = %q, want %q", cfg.CABundlePEM, "ca-bytes")
+	}
+	if cfg.ControlPlaneToken != env["CONTROL_PLANE_TOKEN"] {
+		t.Errorf("ControlPlaneToken = %q, want %q", cfg.ControlPlaneToken, env["CONTROL_PLANE_TOKEN"])
+	}
+	if cfg.AgentVersion != env["AGENT_VERSION"] {
+		t.Errorf("AgentVersion = %q, want %q", cfg.AgentVersion, env["AGENT_VERSION"])
+	}
+	if cfg.UsageBufferPath != env["USAGE_BUFFER_PATH"] {
+		t.Errorf("UsageBufferPath = %q, want %q", cfg.UsageBufferPath, env["USAGE_BUFFER_PATH"])
+	}
+	if cfg.BillingRegion != env["BILLING_REGION"] {
+		t.Errorf("BillingRegion = %q, want %q", cfg.BillingRegion, env["BILLING_REGION"])
+	}
+	if cfg.ClusterSpecName != env["CLUSTER_SPEC_NAME"] {
+		t.Errorf("ClusterSpecName = %q, want %q", cfg.ClusterSpecName, env["CLUSTER_SPEC_NAME"])
+	}
+	if cfg.HealthPort != env["HEALTH_PORT"] {
+		t.Errorf("HealthPort = %q, want %q", cfg.HealthPort, env["HEALTH_PORT"])
+	}
+
+	// executor.Config mapping, including the Namespace/TenantID values
+	// LoadConfig carries over from K8sNamespace/WorkspaceID rather than
+	// re-reading.
+	if cfg.Executor.Namespace != cfg.K8sNamespace {
+		t.Errorf("Executor.Namespace = %q, want %q", cfg.Executor.Namespace, cfg.K8sNamespace)
+	}
+	if cfg.Executor.TenantID != cfg.WorkspaceID {
+		t.Errorf("Executor.TenantID = %q, want %q", cfg.Executor.TenantID, cfg.WorkspaceID)
+	}
+	if cfg.Executor.SparkImage != env["SPARK_IMAGE"] {
+		t.Errorf("Executor.SparkImage = %q, want %q", cfg.Executor.SparkImage, env["SPARK_IMAGE"])
+	}
+	if cfg.Executor.SparkServiceAccount != env["SPARK_SERVICE_ACCOUNT"] {
+		t.Errorf("Executor.SparkServiceAccount = %q, want %q", cfg.Executor.SparkServiceAccount, env["SPARK_SERVICE_ACCOUNT"])
+	}
+	if cfg.Executor.TrinoImage != env["TRINO_IMAGE"] {
+		t.Errorf("Executor.TrinoImage = %q, want %q", cfg.Executor.TrinoImage, env["TRINO_IMAGE"])
+	}
+	if cfg.Executor.IcebergRestURL != env["ICEBERG_REST_URL"] {
+		t.Errorf("Executor.IcebergRestURL = %q, want %q", cfg.Executor.IcebergRestURL, env["ICEBERG_REST_URL"])
+	}
+	if cfg.Executor.TrinoIcebergCredential != env["TRINO_ICEBERG_CREDENTIAL"] {
+		t.Errorf("Executor.TrinoIcebergCredential = %q, want %q", cfg.Executor.TrinoIcebergCredential, env["TRINO_ICEBERG_CREDENTIAL"])
+	}
+	if cfg.Executor.SparkIcebergCredential != env["SPARK_ICEBERG_CREDENTIAL"] {
+		t.Errorf("Executor.SparkIcebergCredential = %q, want %q", cfg.Executor.SparkIcebergCredential, env["SPARK_ICEBERG_CREDENTIAL"])
+	}
+	if cfg.Executor.IcebergScope != env["ICEBERG_SCOPE"] {
+		t.Errorf("Executor.IcebergScope = %q, want %q", cfg.Executor.IcebergScope, env["ICEBERG_SCOPE"])
+	}
+	if cfg.Executor.CatalogName != env["CATALOG_NAME"] {
+		t.Errorf("Executor.CatalogName = %q, want %q", cfg.Executor.CatalogName, env["CATALOG_NAME"])
+	}
+	if cfg.Executor.Warehouse != env["WAREHOUSE"] {
+		t.Errorf("Executor.Warehouse = %q, want %q", cfg.Executor.Warehouse, env["WAREHOUSE"])
+	}
+	if cfg.Executor.S3Endpoint != env["S3_ENDPOINT"] {
+		t.Errorf("Executor.S3Endpoint = %q, want %q", cfg.Executor.S3Endpoint, env["S3_ENDPOINT"])
+	}
+	if cfg.Executor.S3AccessKey != env["S3_ACCESS_KEY"] {
+		t.Errorf("Executor.S3AccessKey = %q, want %q", cfg.Executor.S3AccessKey, env["S3_ACCESS_KEY"])
+	}
+	if cfg.Executor.S3SecretKey != env["S3_SECRET_KEY"] {
+		t.Errorf("Executor.S3SecretKey = %q, want %q", cfg.Executor.S3SecretKey, env["S3_SECRET_KEY"])
+	}
+	if cfg.Executor.S3Region != env["S3_REGION"] {
+		t.Errorf("Executor.S3Region = %q, want %q", cfg.Executor.S3Region, env["S3_REGION"])
+	}
+	if cfg.Executor.TrinoJWTIssuer != env["TRINO_JWT_ISSUER"] {
+		t.Errorf("Executor.TrinoJWTIssuer = %q, want %q", cfg.Executor.TrinoJWTIssuer, env["TRINO_JWT_ISSUER"])
+	}
+	if cfg.Executor.TrinoJWTAudience != env["TRINO_JWT_AUDIENCE"] {
+		t.Errorf("Executor.TrinoJWTAudience = %q, want %q", cfg.Executor.TrinoJWTAudience, env["TRINO_JWT_AUDIENCE"])
+	}
+	if cfg.Executor.TrinoJWTJWKS != env["TRINO_JWT_JWKS"] {
+		t.Errorf("Executor.TrinoJWTJWKS = %q, want %q", cfg.Executor.TrinoJWTJWKS, env["TRINO_JWT_JWKS"])
+	}
+	if cfg.Executor.TrinoJWTJWKSURI != env["TRINO_JWT_JWKS_URI"] {
+		t.Errorf("Executor.TrinoJWTJWKSURI = %q, want %q", cfg.Executor.TrinoJWTJWKSURI, env["TRINO_JWT_JWKS_URI"])
+	}
+	if !cfg.Executor.RequireWarehouseAuth {
+		t.Error("Executor.RequireWarehouseAuth = false, want true")
+	}
+	if cfg.Executor.SparkAuthProxyImage != env["SPARK_AUTH_PROXY_IMAGE"] {
+		t.Errorf("Executor.SparkAuthProxyImage = %q, want %q", cfg.Executor.SparkAuthProxyImage, env["SPARK_AUTH_PROXY_IMAGE"])
+	}
+	if !cfg.Executor.RequireSparkClusterAuth {
+		t.Error("Executor.RequireSparkClusterAuth = false, want true")
+	}
+}
