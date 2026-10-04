@@ -48,6 +48,11 @@ builds, which run only in CI.
 - **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
   `scripts/*.sh`.
 
+`make crap` (`scripts/crap.sh`, ported from controlplane) is **advisory, not
+part of the gate or CI.** CRAP = CC² × (1-coverage)³ + CC, so since CRAP ≥ CC,
+a function above `CRAP_MAX` (8) cannot always be rescued by tests alone — some
+need decomposing. The agent carries a backlog above it; do not block work on it.
+
 **The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
 and the `e2e-*` targets still `cd` into `platform/agent` / `platform/ui`, which
 no longer exist; `make arch-test` fails on those paths, not on the code; and

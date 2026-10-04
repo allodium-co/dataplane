@@ -58,6 +58,8 @@ Stop and report rather than grinding:
 
 - The Makefile is not a gate: its test targets point at removed paths. Use
   `.claude/scripts/gate.sh`.
+- `make crap` is advisory. Do not restructure working code to chase it
+  unless the brief asks.
 - Never run cluster targets (`make up-tenant`, `verify-*`, `smoke-test`,
   `e2e-*`, `arch-test-integration`), `terraform apply`, `helm install/upgrade`,
   `helm push`, or `kubectl` against anything.

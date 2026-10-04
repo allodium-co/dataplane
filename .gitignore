@@ -26,3 +26,6 @@ platform/ui/tmp/
 /platform/ui/marketing
 /platform/ui/workspace
 .terraform/
+
+# crap4go coverage output (scripts/crap.sh)
+/target

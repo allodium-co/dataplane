@@ -114,7 +114,8 @@ E2E_TF_ROOT        ?= terraform/harness/e2e-local
         verify-catalog-credentials verify-catalog-credentials-lockdown \
         verify-controlplane-egress \
         dp-deps dp-unit-test \
-        e2e-test e2e-published smoke-test arch-test arch-test-integration
+        e2e-test e2e-published smoke-test arch-test arch-test-integration \
+        crap
 
 # ===========================================================================
 # Data-plane inner loop (formerly make/dataplane.mk)
@@ -413,3 +414,14 @@ arch-test:
 arch-test-integration:
 	@test -n "$(TENANT)" || { echo "usage: make arch-test-integration TENANT=<name>" >&2; exit 1; }
 	@bash scripts/arch-test.sh --integration TENANT=$(TENANT)
+
+# ---------------------------------------------------------------------------
+# crap — CRAP score report: cyclomatic complexity weighed against unit-test
+# coverage. Fails if any function scores above CRAP_MAX (default 8); runs
+# `go test ./...` with coverage on the way. ADVISORY: not part of
+# .claude/scripts/gate.sh or CI while the backlog sits above the threshold.
+#   CRAP_MAX=30 make crap   raise the threshold
+#   CRAP_FULL=1 make crap   print every function, not just the failures
+# ---------------------------------------------------------------------------
+crap:
+	@bash scripts/crap.sh
