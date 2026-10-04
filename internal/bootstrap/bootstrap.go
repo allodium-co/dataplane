@@ -1,0 +1,255 @@
+// Package bootstrap loads cmd/agent's configuration and wires its
+// dependencies. It exists so that logic is actually exercised by go test:
+// go test never calls func main(), so anything left in package main is
+// permanently pinned at 0% coverage, and the repo's CRAP gate
+// (CRAP = CC² × (1-coverage)³ + CC) collapses at 0% coverage to CC² + CC,
+// which a function above CC=2 can never pass no matter how it's decomposed
+// inside package main. Moving the wiring here, where the test binary
+// actually imports and exercises it, lets CRAP collapse back to plain CC
+// once the code is covered.
+package bootstrap
+
+import (
+	"fmt"
+	"strconv"
+
+	"github.com/allodium-co/dataplane/internal/executor"
+)
+
+// defaultUsageBufferPath and defaultHealthPort are today's defaults for
+// USAGE_BUFFER_PATH and HEALTH_PORT when those env vars are unset.
+const (
+	defaultUsageBufferPath = "/var/lib/agent/usage.db"
+	defaultHealthPort      = "8090"
+)
+
+// Config holds every value cmd/agent reads from the environment, resolved by
+// LoadConfig. Executor is the subset executor.New needs directly; Namespace
+// and TenantID inside it are populated from K8sNamespace and WorkspaceID
+// below rather than read a second time.
+type Config struct {
+	ControlPlaneURL string
+	AgentID         string
+	WorkspaceID     string
+	K8sNamespace    string
+
+	// ControlPlaneTLS opts the control-plane dial into real TLS (system root
+	// CAs, verified cert) instead of the default plaintext transport.
+	// Default is plaintext to keep in-cluster / kind dev working against a
+	// non-TLS agentserver; flip this on once the control-plane endpoint is
+	// externally exposed with a publicly-trusted cert (mirrors the opt-in
+	// server side).
+	ControlPlaneTLS bool
+	// CABundlePEM optionally holds a mounted PEM CA bundle used to validate
+	// the control-plane server cert instead of the system root CAs
+	// (al-eee.8) — e.g. a locally-trusted/self-signed cert for a kind dev
+	// cluster's agentserver ingress (al-bgd). nil keeps today's default:
+	// system root CA validation. Only meaningful when ControlPlaneTLS is
+	// set; the Helm-side wiring of the mount/values is a separate bead
+	// (al-eee.10). Sourced from CONTROL_PLANE_TLS_CA_FILE.
+	CABundlePEM []byte
+
+	ControlPlaneToken string
+	AgentVersion      string
+
+	// UsageBufferPath is where the durable on-disk usage buffer (billing
+	// epic cff.1) lives; defaults to defaultUsageBufferPath.
+	UsageBufferPath string
+	// BillingRegion is the geo+vendor code (e.g. eu-se-1) that keys the
+	// control-plane price book.
+	BillingRegion string
+	// ClusterSpecName, when set, is the ClusterSpec CR this agent
+	// reconciles; empty disables the reconciler loop and the desired/status
+	// stream paths.
+	ClusterSpecName string
+	// HealthPort is the port the /healthz liveness/readiness probe listens
+	// on; defaults to defaultHealthPort.
+	HealthPort string
+
+	Executor executor.Config
+}
+
+// LoadConfig reads the agent's entire environment-variable surface — the same
+// keys cmd/agent/main.go always read, once each — through getenv and readFile
+// so tests can inject deterministic env data instead of touching the real
+// process environment or filesystem (callers pass os.Getenv and os.ReadFile
+// in production). Required vars and parseable-or-fail vars are checked in
+// the same order main.go used to check them, so a config error's position in
+// that order is unchanged.
+func LoadConfig(getenv func(string) string, readFile func(string) ([]byte, error)) (Config, error) {
+	var cfg Config
+
+	if err := loadCore(&cfg, getenv); err != nil {
+		return Config{}, err
+	}
+	if err := loadTLS(&cfg, getenv, readFile); err != nil {
+		return Config{}, err
+	}
+	loadMisc(&cfg, getenv)
+
+	executorCfg, err := loadExecutorConfig(getenv)
+	if err != nil {
+		return Config{}, err
+	}
+	executorCfg.Namespace = cfg.K8sNamespace
+	executorCfg.TenantID = cfg.WorkspaceID
+	cfg.Executor = executorCfg
+
+	return cfg, nil
+}
+
+// loadCore reads the four env vars with no default and no fallback: an agent
+// cannot run without any of them, in the order main.go always checked them.
+func loadCore(cfg *Config, getenv func(string) string) error {
+	var err error
+	if cfg.ControlPlaneURL, err = requireEnv(getenv, "CONTROL_PLANE_URL"); err != nil {
+		return err
+	}
+	if cfg.AgentID, err = requireEnv(getenv, "AGENT_ID"); err != nil {
+		return err
+	}
+	if cfg.WorkspaceID, err = requireEnv(getenv, "WORKSPACE_ID"); err != nil {
+		return err
+	}
+	if cfg.K8sNamespace, err = requireEnv(getenv, "K8S_NAMESPACE"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// loadTLS reads the control-plane TLS toggle and its optional CA bundle —
+// see Config.ControlPlaneTLS and Config.CABundlePEM for what each means.
+func loadTLS(cfg *Config, getenv func(string) string, readFile func(string) ([]byte, error)) error {
+	var err error
+	if cfg.ControlPlaneTLS, err = envBool(getenv, "CONTROL_PLANE_TLS"); err != nil {
+		return err
+	}
+	if cfg.CABundlePEM, err = readOptionalFile(getenv, readFile, "CONTROL_PLANE_TLS_CA_FILE"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// loadMisc reads every remaining non-executor env var: all either optional
+// (empty string is a valid value) or defaulted, so none can fail.
+func loadMisc(cfg *Config, getenv func(string) string) {
+	cfg.ControlPlaneToken = getenv("CONTROL_PLANE_TOKEN")
+	cfg.AgentVersion = getenv("AGENT_VERSION")
+
+	cfg.UsageBufferPath = getenv("USAGE_BUFFER_PATH")
+	if cfg.UsageBufferPath == "" {
+		cfg.UsageBufferPath = defaultUsageBufferPath
+	}
+
+	cfg.BillingRegion = getenv("BILLING_REGION")
+	cfg.ClusterSpecName = getenv("CLUSTER_SPEC_NAME")
+
+	cfg.HealthPort = getenv("HEALTH_PORT")
+	if cfg.HealthPort == "" {
+		cfg.HealthPort = defaultHealthPort
+	}
+}
+
+// loadExecutorConfig reads every env var executor.New's Config needs, except
+// Namespace and TenantID — LoadConfig fills those in from K8sNamespace and
+// WorkspaceID, which it reads once and reuses in several other places (the
+// usage reporter and reconciler configs), rather than re-reading the same
+// two env vars here.
+func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
+	requireWarehouseAuth, err := envBool(getenv, "WAREHOUSE_REQUIRE_AUTH")
+	if err != nil {
+		return executor.Config{}, err
+	}
+	requireSparkClusterAuth, err := envBool(getenv, "SPARK_REQUIRE_AUTH")
+	if err != nil {
+		return executor.Config{}, err
+	}
+
+	return executor.Config{
+		SparkImage:             getenv("SPARK_IMAGE"),
+		SparkServiceAccount:    getenv("SPARK_SERVICE_ACCOUNT"),
+		TrinoImage:             getenv("TRINO_IMAGE"),
+		IcebergRestURL:         getenv("ICEBERG_REST_URL"),
+		TrinoIcebergCredential: getenv("TRINO_ICEBERG_CREDENTIAL"),
+		SparkIcebergCredential: getenv("SPARK_ICEBERG_CREDENTIAL"),
+		IcebergScope:           getenv("ICEBERG_SCOPE"),
+		CatalogName:            getenv("CATALOG_NAME"),
+		Warehouse:              getenv("WAREHOUSE"),
+		S3Endpoint:             getenv("S3_ENDPOINT"),
+		S3AccessKey:            getenv("S3_ACCESS_KEY"),
+		S3SecretKey:            getenv("S3_SECRET_KEY"),
+		S3Region:               getenv("S3_REGION"),
+		// Query-path JWT auth for Trino warehouses. These carry the tenant's
+		// TenantSpec.identity.* values into the agent's namespaced config
+		// (the JWKS is public keys only). RequireWarehouseAuth=true makes
+		// warehouse creation fail closed when no identity is configured —
+		// set it in production.
+		TrinoJWTIssuer:   getenv("TRINO_JWT_ISSUER"),
+		TrinoJWTAudience: getenv("TRINO_JWT_AUDIENCE"),
+		TrinoJWTJWKS:     getenv("TRINO_JWT_JWKS"),
+		// TRINO_JWT_JWKS_URI is a live HTTPS endpoint Trino fetches signing
+		// keys from, enabling automatic key rotation without a pod restart.
+		// When set it takes precedence over TRINO_JWT_JWKS for Trino's
+		// key-file config (al-7wr.1.7). Spark Connect's Envoy sidecar
+		// cannot use a live URI and continues to require TRINO_JWT_JWKS if
+		// Spark auth is also needed.
+		TrinoJWTJWKSURI:      getenv("TRINO_JWT_JWKS_URI"),
+		RequireWarehouseAuth: requireWarehouseAuth,
+		// gRPC-path auth for agent-spawned Spark Connect clusters. The
+		// identity is the same TenantSpec.identity.* data as Trino
+		// (TRINO_JWT_* above) — enforced by an Envoy jwt_authn sidecar
+		// since Spark Connect has no native JWKS validation.
+		// RequireSparkClusterAuth=true fails Spark cluster creation closed
+		// when no identity is configured — set it in production.
+		SparkAuthProxyImage:     getenv("SPARK_AUTH_PROXY_IMAGE"),
+		RequireSparkClusterAuth: requireSparkClusterAuth,
+	}, nil
+}
+
+// requireEnv returns getenv(key), or an error naming key when unset.
+func requireEnv(getenv func(string) string, key string) (string, error) {
+	v := getenv(key)
+	if v == "" {
+		return "", fmt.Errorf("required env var not set: %s", key)
+	}
+	return v, nil
+}
+
+// envBool reads an optional boolean env var. Unset or empty is false;
+// anything strconv.ParseBool accepts (1/t/true/0/f/false, case-insensitive)
+// is honoured, and an unparseable value is an error rather than a silent
+// default — a mistyped CONTROL_PLANE_TLS should not silently fall back to
+// plaintext.
+func envBool(getenv func(string) string, key string) (bool, error) {
+	v := getenv(key)
+	if v == "" {
+		return false, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean env var %s=%q: %w", key, v, err)
+	}
+	return b, nil
+}
+
+// readOptionalFile reads the file at the path named by an optional env var
+// and returns its contents, or nil if the env var is unset. A
+// configured-but-unreadable path is an error rather than a silent fallback
+// to system root CA validation — a mistyped or missing
+// CONTROL_PLANE_TLS_CA_FILE should not silently connect without the
+// intended custom trust.
+func readOptionalFile(getenv func(string) string, readFile func(string) ([]byte, error), key string) ([]byte, error) {
+	path := getenv(key)
+	if path == "" {
+		return nil, nil
+	}
+	// #nosec G703 G304 -- path is an operator-configured env var (e.g.
+	// CONTROL_PLANE_TLS_CA_FILE) naming a Helm-mounted file, not
+	// attacker/request-controlled input. readFile is os.ReadFile in
+	// production (injected by cmd/agent/main.go); a fake in tests.
+	data, err := readFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file for env var %s (path %s): %w", key, path, err)
+	}
+	return data, nil
+}
