@@ -68,6 +68,15 @@ func (ti TenantIdentity) Validate() error {
 	if strings.TrimSpace(ti.Audience) == "" {
 		return fmt.Errorf("tenant identity: audience is required when identity is configured")
 	}
+	return ti.validateKeySources()
+}
+
+// validateKeySources enforces that a configured identity carries at least one
+// usable signing key source, and that a live JWKS URI (when present) is safe
+// to fetch from. Split out of Validate so each guard stays small (ALL-168);
+// the order of checks — and therefore the first error returned for any given
+// input — is unchanged.
+func (ti TenantIdentity) validateKeySources() error {
 	// At least one key source is required. Both may be set simultaneously (e.g.,
 	// JWKSURI for Trino live-fetch alongside embedded JWKS for Spark Connect's
 	// Envoy sidecar which only supports inline keys).
@@ -82,6 +91,12 @@ func (ti TenantIdentity) Validate() error {
 	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" && !strings.HasPrefix(jwksURI, "https://") {
 		return fmt.Errorf("tenant identity: jwks_uri must use the https:// scheme (got %q); http:// and file:// are not permitted", jwksURI)
 	}
+	return ti.validateJWKSKeys()
+}
+
+// validateJWKSKeys checks that every embedded JWKS key is well-formed JSON.
+// Split out of Validate so each guard stays small (ALL-168).
+func (ti TenantIdentity) validateJWKSKeys() error {
 	for i, k := range ti.JWKS.Keys {
 		if !json.Valid(k) {
 			return fmt.Errorf("tenant identity: jwks key %d is not valid JSON", i)
