@@ -1,9 +1,9 @@
 name: CI
 
-# Pull-request and push-to-main checks for this repo: go build/vet/test/lint,
-# helm lint/unittest/template, terraform fmt/validate, a push-less docker
-# build of both images, actionlint on this directory, and shellcheck on
-# scripts/. One job per area, so a failure points at the right place.
+# Pull-request and push-to-main checks for this repo: go build/vet/test/lint
+# and the CRAP gate, helm lint/unittest/template, terraform fmt/validate, a
+# push-less docker build of both images, actionlint on this directory, and
+# shellcheck on scripts/. One job per area, so a failure points at the right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
@@ -21,6 +21,7 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
+      - "scripts/crap.json"
   push:
     branches: [main]
     paths:
@@ -28,6 +29,7 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
+      - "scripts/crap.json"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -54,7 +56,12 @@ jobs:
 
       - run: go build ./...
       - run: go vet ./...
-      - run: go test -count=1 ./...
+      - run: go test -count=1 -coverprofile=cover.out ./...
+
+      # Scores the profile above (no second test run) with the settings in
+      # scripts/crap.json, and writes its report to the job summary.
+      - name: CRAP gate
+        run: go tool crap -config scripts/crap.json -coverprofile cover.out
 
       - name: Determine golangci-lint baseline
         id: lint_base

@@ -47,11 +47,13 @@ builds, which run only in CI.
   `ci.yml`) when they do.
 - **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
   `scripts/*.sh`.
-
-`make crap` (`scripts/crap.sh`, ported from controlplane) is **advisory, not
-part of the gate or CI.** CRAP = CC² × (1-coverage)³ + CC, so since CRAP ≥ CC,
-a function above `CRAP_MAX` (8) cannot always be rescued by tests alone — some
-need decomposing. The agent carries a backlog above it; do not block work on it.
+- **crap** (inside **go**) — [allodium-co/crap](https://github.com/allodium-co/crap),
+  pinned as a `go.mod` tool, scores the `go test` coverage profile with
+  `scripts/crap.json`: any function above CRAP 8 fails. CRAP ≥ CC, so above
+  CC 8 tests alone cannot rescue a function; it must be split. The `crap`
+  skill covers reading the output and tests-vs-refactor. Locally:
+  `go tool crap -config scripts/crap.json -changed HEAD` (or `make crap`).
+  Never add an exclude, `//crap:ignore` or a baseline to get green.
 
 **The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
 and the `e2e-*` targets still `cd` into `platform/agent` / `platform/ui`, which
