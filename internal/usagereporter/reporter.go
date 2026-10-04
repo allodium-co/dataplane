@@ -92,6 +92,32 @@ func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageRepor
 // Sample reads the current pod state once and builds a usage report. Exported so
 // the future durable-buffer path (cff.1.2) can drive sampling on its own clock.
 func (r *Reporter) Sample(ctx context.Context) (*agentpb.UsageReport, error) {
+	items, err := r.listPods(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	observedAt := r.now().UTC()
+	groups, order := groupPods(items)
+
+	rep := &agentpb.UsageReport{
+		SampleID:     fmt.Sprintf("%s:%d", r.cfg.AgentID, observedAt.Unix()),
+		AgentID:      r.cfg.AgentID,
+		WorkspaceID:  r.cfg.WorkspaceID,
+		Region:       r.cfg.Region,
+		ObservedAt:   observedAt,
+		IntervalSecs: int(r.cfg.Interval / time.Second),
+	}
+	for _, key := range order {
+		if wu, ok := workloadUsage(key, groups[key]); ok {
+			rep.Workloads = append(rep.Workloads, wu)
+		}
+	}
+	return rep, nil
+}
+
+// listPods fetches and decodes the billable-pod list for this agent's namespace.
+func (r *Reporter) listPods(ctx context.Context) ([]pod, error) {
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=%s", r.cfg.Namespace, managedBySelector)
 	body, status, err := r.k8s.Get(ctx, path)
 	if err != nil {
@@ -104,14 +130,16 @@ func (r *Reporter) Sample(ctx context.Context) (*agentpb.UsageReport, error) {
 	if err := json.Unmarshal(body, &list); err != nil {
 		return nil, fmt.Errorf("decode pods: %w", err)
 	}
+	return list.Items, nil
+}
 
-	observedAt := r.now().UTC()
-
-	// Group Running/Ready pods by (workload, component). Replicas within a group
-	// share a size (same deployment), so we keep one per-replica request and a count.
+// groupPods groups Running/Ready billable pods by (workload, component), in
+// first-seen order. Replicas within a group share a size (same deployment), so
+// we keep one per-replica request and a count.
+func groupPods(items []pod) (map[groupKey]*groupAgg, []groupKey) {
 	groups := map[groupKey]*groupAgg{}
 	var order []groupKey
-	for _, p := range list.Items {
+	for _, p := range items {
 		if !podRunningReady(p) {
 			continue
 		}
@@ -129,36 +157,29 @@ func (r *Reporter) Sample(ctx context.Context) (*agentpb.UsageReport, error) {
 		}
 		g.replicas++
 	}
+	return groups, order
+}
 
-	rep := &agentpb.UsageReport{
-		SampleID:     fmt.Sprintf("%s:%d", r.cfg.AgentID, observedAt.Unix()),
-		AgentID:      r.cfg.AgentID,
-		WorkspaceID:  r.cfg.WorkspaceID,
-		Region:       r.cfg.Region,
-		ObservedAt:   observedAt,
-		IntervalSecs: int(r.cfg.Interval / time.Second),
-	}
-	for _, key := range order {
-		g := groups[key]
-		var res []agentpb.ResourceUsage
-		if g.cpuVCPU > 0 {
-			res = append(res, agentpb.ResourceUsage{
-				ResourceType: "CPU", Quantity: g.cpuVCPU, Unit: "vcpu", ReplicaCount: g.replicas,
-			})
-		}
-		if g.memGiB > 0 {
-			res = append(res, agentpb.ResourceUsage{
-				ResourceType: "MEMORY", Quantity: g.memGiB, Unit: "gib", ReplicaCount: g.replicas,
-			})
-		}
-		if len(res) == 0 {
-			continue // pod declared no requests — nothing to bill
-		}
-		rep.Workloads = append(rep.Workloads, agentpb.WorkloadUsage{
-			WorkloadID: key.id, WorkloadKind: key.kind, Component: key.comp, Resources: res,
+// workloadUsage builds the ResourceUsage lines for one group. ok is false when
+// the group declared no requests at all — nothing to bill, caller should skip it.
+func workloadUsage(key groupKey, g *groupAgg) (agentpb.WorkloadUsage, bool) {
+	var res []agentpb.ResourceUsage
+	if g.cpuVCPU > 0 {
+		res = append(res, agentpb.ResourceUsage{
+			ResourceType: "CPU", Quantity: g.cpuVCPU, Unit: "vcpu", ReplicaCount: g.replicas,
 		})
 	}
-	return rep, nil
+	if g.memGiB > 0 {
+		res = append(res, agentpb.ResourceUsage{
+			ResourceType: "MEMORY", Quantity: g.memGiB, Unit: "gib", ReplicaCount: g.replicas,
+		})
+	}
+	if len(res) == 0 {
+		return agentpb.WorkloadUsage{}, false // pod declared no requests — nothing to bill
+	}
+	return agentpb.WorkloadUsage{
+		WorkloadID: key.id, WorkloadKind: key.kind, Component: key.comp, Resources: res,
+	}, true
 }
 
 type groupKey struct{ id, kind, comp string }

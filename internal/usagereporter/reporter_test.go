@@ -3,8 +3,11 @@ package usagereporter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,16 +15,17 @@ import (
 	"github.com/allodium-co/contract/agentpb"
 )
 
-// fakeK8s returns a canned pod-list body for any Get.
+// fakeK8s returns a canned pod-list body (or error) for any Get.
 type fakeK8s struct {
 	body   []byte
 	status int
+	err    error
 	gotURL string
 }
 
 func (f *fakeK8s) Get(_ context.Context, path string) ([]byte, int, error) {
 	f.gotURL = path
-	return f.body, f.status, nil
+	return f.body, f.status, f.err
 }
 
 // podListJSON builds a k8s PodList body from a compact spec.
@@ -243,5 +247,121 @@ func TestUsageFrameRoundTrips(t *testing.T) {
 	}
 	if len(back.Usage.Workloads) != 1 || back.Usage.Workloads[0].WorkloadID != "wh-9" {
 		t.Errorf("round-trip lost workload: %s", data)
+	}
+}
+
+// --- listPods error branches (ALL-167 split) ---
+
+func TestSample_ListPodsGetError(t *testing.T) {
+	r := newReporter(&fakeK8s{err: errors.New("dial tcp: connection refused")})
+	_, err := r.Sample(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "list pods") {
+		t.Fatalf("Sample err = %v, want wrapped \"list pods\" error", err)
+	}
+}
+
+func TestSample_ListPodsNonOKStatus(t *testing.T) {
+	r := newReporter(&fakeK8s{body: []byte(`{}`), status: http.StatusForbidden})
+	_, err := r.Sample(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "list pods: HTTP 403") {
+		t.Fatalf("Sample err = %v, want \"list pods: HTTP 403\"", err)
+	}
+}
+
+func TestSample_ListPodsBadJSON(t *testing.T) {
+	r := newReporter(&fakeK8s{body: []byte("not json"), status: http.StatusOK})
+	_, err := r.Sample(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "decode pods") {
+		t.Fatalf("Sample err = %v, want wrapped \"decode pods\" error", err)
+	}
+}
+
+// A billable pod that declares no CPU/memory requests at all contributes no
+// resource lines, so the whole workload is skipped — nothing to bill.
+func TestSample_PodWithNoRequestsSkipped(t *testing.T) {
+	pods := []map[string]any{
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-2", "managed-by": "platform-agent"},
+			"Running", "True", "", ""),
+	}
+	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	if len(rep.Workloads) != 0 {
+		t.Errorf("expected workload with no requests to be skipped, got %+v", rep.Workloads)
+	}
+}
+
+// Pins the full UsageReport shape for a mixed pod list — several workloads,
+// replicas, non-ready and unrecognised pods, and a billable pod without
+// requests — so a future refactor of Sample cannot silently change what
+// crosses the gRPC channel to the control plane (docs/TRUST-BOUNDARY.md).
+func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
+	pods := []map[string]any{
+		// coordinator: 1 pod, 1 vCPU, 2Gi
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "managed-by": "platform-agent"},
+			"Running", "True", "1", "2Gi"),
+		// two Running/Ready workers, 500m + 1Gi each
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "True", "500m", "1Gi"),
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "True", "500m", "1Gi"),
+		// not ready — excluded
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Running", "False", "500m", "1Gi"),
+		// pending — excluded
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
+			"Pending", "False", "500m", "1Gi"),
+		// spark driver: 1 pod, 2 vCPU, 4Gi
+		mkPod(map[string]string{"app.kubernetes.io/component": "spark-connect", "managed-by": "platform-agent"},
+			"Running", "True", "2", "4Gi"),
+		// unrecognised workload — no billable labels, skipped entirely
+		mkPod(map[string]string{"app": "some-customer-thing", "managed-by": "platform-agent"},
+			"Running", "True", "8", "16Gi"),
+		// billable but declares no requests — group formed, then dropped
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-2", "managed-by": "platform-agent"},
+			"Running", "True", "", ""),
+	}
+	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+
+	want := &agentpb.UsageReport{
+		SampleID:     "agent-1:1700000000",
+		AgentID:      "agent-1",
+		WorkspaceID:  "ws-1",
+		Region:       "eu-se-1",
+		ObservedAt:   time.Unix(1_700_000_000, 0).UTC(),
+		IntervalSecs: 60,
+		Workloads: []agentpb.WorkloadUsage{
+			{
+				WorkloadID: "wh-1", WorkloadKind: "trino", Component: "coordinator",
+				Resources: []agentpb.ResourceUsage{
+					{ResourceType: "CPU", Quantity: 1, Unit: "vcpu", ReplicaCount: 1},
+					{ResourceType: "MEMORY", Quantity: 2, Unit: "gib", ReplicaCount: 1},
+				},
+			},
+			{
+				WorkloadID: "wh-1", WorkloadKind: "trino", Component: "worker",
+				Resources: []agentpb.ResourceUsage{
+					{ResourceType: "CPU", Quantity: 0.5, Unit: "vcpu", ReplicaCount: 2},
+					{ResourceType: "MEMORY", Quantity: 1, Unit: "gib", ReplicaCount: 2},
+				},
+			},
+			{
+				WorkloadID: "spark-connect", WorkloadKind: "spark", Component: "driver",
+				Resources: []agentpb.ResourceUsage{
+					{ResourceType: "CPU", Quantity: 2, Unit: "vcpu", ReplicaCount: 1},
+					{ResourceType: "MEMORY", Quantity: 4, Unit: "gib", ReplicaCount: 1},
+				},
+			},
+		},
+	}
+	if !reflect.DeepEqual(rep, want) {
+		t.Errorf("Sample report mismatch:\n got  %+v\n want %+v", rep, want)
 	}
 }

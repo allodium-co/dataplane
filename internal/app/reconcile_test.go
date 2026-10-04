@@ -161,6 +161,157 @@ func (w *watchOnceStore) Watch(_ context.Context, onChange func()) error {
 	return nil
 }
 
+func TestWatchAndReconcile_ReturnsCtxErrWhenAlreadyCancelled(t *testing.T) {
+	store := &mockSpecStore{}
+	wl := &mockWorkload{}
+	r := newReconciler(store, wl)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := r.watchAndReconcile(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("watchAndReconcile err = %v, want context.Canceled", err)
+	}
+}
+
+// --- watchTick: the per-iteration select, isolated from the 30s resync ticker ---
+
+func TestWatchTick_CtxDoneReturnsCtxErr(t *testing.T) {
+	r := newReconciler(&mockSpecStore{}, &mockWorkload{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done, err := r.watchTick(ctx, nil, nil, nil)
+	if !done || !errors.Is(err, context.Canceled) {
+		t.Errorf("watchTick = (%v, %v), want (true, context.Canceled)", done, err)
+	}
+}
+
+func TestWatchTick_WatchErrReturnsDone(t *testing.T) {
+	r := newReconciler(&mockSpecStore{}, &mockWorkload{})
+	watchErr := make(chan error, 1)
+	wantErr := errors.New("watch closed")
+	watchErr <- wantErr
+
+	done, err := r.watchTick(context.Background(), watchErr, nil, nil)
+	if !done || err != wantErr {
+		t.Errorf("watchTick = (%v, %v), want (true, %v)", done, err, wantErr)
+	}
+}
+
+func TestWatchTick_ResyncTriggersReconcileAndContinues(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{Warehouses: []domain.WarehouseSpec{{ID: "abc123"}}}}
+	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
+	r := newReconciler(store, wl)
+	resyncC := make(chan time.Time, 1)
+	resyncC <- time.Now()
+
+	done, err := r.watchTick(context.Background(), nil, nil, resyncC)
+	if done || err != nil {
+		t.Errorf("watchTick = (%v, %v), want (false, nil)", done, err)
+	}
+	if len(wl.startedWarehouseIDs) != 1 {
+		t.Error("expected resync tick to trigger a reconcile")
+	}
+}
+
+func TestWatchTick_ReconcileChTriggersReconcileAndContinues(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{Warehouses: []domain.WarehouseSpec{{ID: "abc123"}}}}
+	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
+	r := newReconciler(store, wl)
+	reconcileCh := make(chan struct{}, 1)
+	reconcileCh <- struct{}{}
+
+	done, err := r.watchTick(context.Background(), nil, reconcileCh, nil)
+	if done || err != nil {
+		t.Errorf("watchTick = (%v, %v), want (false, nil)", done, err)
+	}
+	if len(wl.startedWarehouseIDs) != 1 {
+		t.Error("expected a queued change to trigger a reconcile")
+	}
+}
+
+// --- Run: initial reconcile, then the watch/retry loop ---
+
+// cancelOnWatchStore cancels ctx as a side effect of Watch returning, modelling
+// "the watch stream ended because the agent is shutting down" rather than a
+// transient disconnect.
+type cancelOnWatchStore struct {
+	*mockSpecStore
+	cancel context.CancelFunc
+}
+
+func (c *cancelOnWatchStore) Watch(_ context.Context, _ func()) error {
+	c.cancel()
+	return c.watchErr
+}
+
+func TestRun_ReturnsImmediatelyWhenCtxCancelledAfterInitialReconcile(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{}}
+	wl := &mockWorkload{}
+	r := newReconciler(store, wl)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Run did not return when ctx was already cancelled after the initial reconcile")
+	}
+	if store.watchCalled {
+		t.Error("expected Watch not to be called once ctx is cancelled before the loop starts")
+	}
+}
+
+func TestRun_ReturnsAfterWatchEndsWithCtxCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	store := &cancelOnWatchStore{mockSpecStore: &mockSpecStore{spec: domain.ClusterSpec{}}, cancel: cancel}
+	wl := &mockWorkload{}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl)
+
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after the watch ended with ctx cancelled")
+	}
+}
+
+func TestRun_RetriesAfterWatchErrorThenCtxCancelledDuringWait(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{}, watchErr: errors.New("watch stream closed")}
+	wl := &mockWorkload{}
+	r := newReconciler(store, wl)
+
+	// Short-lived ctx: watchAndReconcile returns the watch error quickly without
+	// ctx being cancelled, so Run logs and enters the retry wait; ctx then expires
+	// well before watchRetryDelay (5s), exercising the select's ctx.Done() arm
+	// without sleeping for the real delay.
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		r.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Run did not return after ctx was cancelled during the retry wait")
+	}
+}
+
 // --- warehouse reconcile tests ---
 
 func TestReconcileWarehouse_StartsWhenStopped(t *testing.T) {

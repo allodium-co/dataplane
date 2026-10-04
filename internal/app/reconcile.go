@@ -68,16 +68,30 @@ func (r *Reconciler) watchAndReconcile(ctx context.Context) error {
 	defer resync.Stop()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case err := <-watchErr:
+		done, err := r.watchTick(ctx, watchErr, reconcileCh, resync.C)
+		if done {
 			return err
-		case <-resync.C:
-			r.reconcile(ctx)
-		case <-reconcileCh:
-			r.reconcile(ctx)
 		}
+	}
+}
+
+// watchTick handles one iteration of the watch loop: either the watch stream
+// ends (ctx done or Watch returns), in which case it's done, or a resync tick
+// or a queued change triggers a reconcile and the loop continues. Split out of
+// watchAndReconcile so the four-way select — the one branch (resync.C) that a
+// unit test can't wait 30s for — can be driven directly with a fake channel.
+func (r *Reconciler) watchTick(ctx context.Context, watchErr <-chan error, reconcileCh <-chan struct{}, resyncC <-chan time.Time) (done bool, err error) {
+	select {
+	case <-ctx.Done():
+		return true, ctx.Err()
+	case err := <-watchErr:
+		return true, err
+	case <-resyncC:
+		r.reconcile(ctx)
+		return false, nil
+	case <-reconcileCh:
+		r.reconcile(ctx)
+		return false, nil
 	}
 }
 
