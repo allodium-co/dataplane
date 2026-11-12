@@ -117,6 +117,8 @@ func (s *SpecStore) ObservedStatus(ctx context.Context) (*clusterspec.ClusterSta
 
 // createSpec creates the ClusterSpec CR from spec — the 404 branch of
 // ApplySpec, split out so ApplySpec's own cyclomatic complexity stays low.
+// Unlike patchSpec this needs no explicit empty lists: a POST creates the
+// object from scratch, so an omitted list simply means "none" (ALL-185).
 func (s *SpecStore) createSpec(ctx context.Context, spec *clusterspec.ClusterSpec) error {
 	cr := map[string]any{
 		"apiVersion": crdGroup + "/" + crdVersion,
@@ -139,12 +141,42 @@ func (s *SpecStore) createSpec(ctx context.Context, spec *clusterspec.ClusterSpe
 	return nil
 }
 
+// clearableSpecLists are the top-level clusterspec.ClusterSpec fields tagged
+// `omitempty` that a desired-state update must be able to empty. Under JSON
+// merge patch (RFC 7396) an omitted key keeps its old value, so without an
+// explicit [] stopping the last warehouse or Spark cluster never reached the
+// CR and its workload kept running (ALL-185). Nested omitempty fields (e.g.
+// SparkClusterSpec.Packages) need no entry: they live inside list elements,
+// and merge patch replaces a list wholesale.
+var clearableSpecLists = []string{"warehouses", "sparkClusters"}
+
+// specMergePatch builds the merge-patch body for .spec. It serializes spec as
+// the contract defines it — so a field added to the contract later still
+// flows through — then states every clearableSpecLists key explicitly,
+// writing [] where omitempty dropped an empty list.
+func specMergePatch(spec *clusterspec.ClusterSpec) ([]byte, error) {
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	fields := map[string]json.RawMessage{}
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	for _, key := range clearableSpecLists {
+		if _, ok := fields[key]; !ok {
+			fields[key] = json.RawMessage("[]")
+		}
+	}
+	return json.Marshal(map[string]any{"spec": fields})
+}
+
 // patchSpec merge-patches the ClusterSpec CR's .spec with spec — the 200
 // branch of ApplySpec, split out so ApplySpec's own cyclomatic complexity
-// stays low.
+// stays low. The body comes from specMergePatch so emptied lists are cleared
+// rather than silently kept.
 func (s *SpecStore) patchSpec(ctx context.Context, objPath string, spec *clusterspec.ClusterSpec) error {
-	patch := map[string]any{"spec": spec}
-	body, err := json.Marshal(patch)
+	body, err := specMergePatch(spec)
 	if err != nil {
 		return err
 	}
