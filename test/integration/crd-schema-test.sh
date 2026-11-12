@@ -265,13 +265,13 @@ fi
 # Status arrays are writable via the /status subresource.
 if kc patch clusterspec crd-test-warehouses -n "$NAMESPACE" \
     --subresource=status --type=merge \
-    -p '{"status":{"warehouses":[{"id":"00000000-0000-0000-0000-000000000001","name":"prod-warehouse","phase":"Running"}],"lastReconcileTime":"2026-06-29T10:00:00Z","agentVersion":"test"}}' >/dev/null 2>&1; then
+    -p '{"status":{"warehouses":[{"id":"00000000-0000-0000-0000-000000000001","name":"prod-warehouse","phase":"running"}],"lastReconcileTime":"2026-06-29T10:00:00Z","agentVersion":"test"}}' >/dev/null 2>&1; then
   phase=$(kc get clusterspec crd-test-warehouses -n "$NAMESPACE" -o jsonpath='{.status.warehouses[0].phase}')
   ver=$(kc get clusterspec crd-test-warehouses -n "$NAMESPACE" -o jsonpath='{.status.agentVersion}')
-  if [ "$phase" = "Running" ] && [ "$ver" = "test" ]; then
+  if [ "$phase" = "running" ] && [ "$ver" = "test" ]; then
     pass "status subresource patch writes warehouse phase and agentVersion"
   else
-    fail "status subresource patch: expected Running/test, got $phase/$ver"
+    fail "status subresource patch: expected running/test, got $phase/$ver"
   fi
 else
   fail "status subresource patch failed"
@@ -279,7 +279,7 @@ fi
 
 if kc patch clusterspec crd-test-spark-clusters -n "$NAMESPACE" \
     --subresource=status --type=merge \
-    -p '{"status":{"sparkClusters":[{"id":"00000000-0000-0000-0000-000000000010","phase":"Running","message":"ready"}]}}' >/dev/null 2>&1; then
+    -p '{"status":{"sparkClusters":[{"id":"00000000-0000-0000-0000-000000000010","phase":"running","message":"ready"}]}}' >/dev/null 2>&1; then
   pass "status.sparkClusters[] patch accepted"
 else
   fail "status.sparkClusters[] patch rejected"

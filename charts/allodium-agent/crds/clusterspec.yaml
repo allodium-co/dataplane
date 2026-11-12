@@ -160,7 +160,7 @@ spec:
                         type: string
                       phase:
                         type: string
-                        enum: [Pending, Running, Stopped, Error]
+                        enum: [starting, running, stopped, error]
                       message:
                         type: string
                 sparkClusters:
@@ -176,7 +176,7 @@ spec:
                         type: string
                       phase:
                         type: string
-                        enum: [Pending, Running, Stopped, Error]
+                        enum: [starting, running, stopped, error]
                       message:
                         type: string
                 lastReconcileTime:
