@@ -54,7 +54,7 @@ func TestClusterStatusFields(t *testing.T) {
 		t.Errorf("warehouse phase: want Running, got %q", st.Warehouses[0].Phase)
 	}
 	if st.SparkClusters[0].Phase != clusterspec.PhaseStopped {
-		t.Errorf("spark cluster phase: want Stopped, got %q", st.SparkClusters[0].Phase)
+		t.Errorf("spark cluster phase: want stopped, got %q", st.SparkClusters[0].Phase)
 	}
 }
 
@@ -117,7 +117,7 @@ func TestClusterStatusSubresourceUnmarshal(t *testing.T) {
 
 func TestPatchStatusBody(t *testing.T) {
 	st := domain.ClusterStatus{
-		Warehouses:        []domain.WarehouseStatus{{ID: "wh-1", Phase: "Stopped"}},
+		Warehouses:        []domain.WarehouseStatus{{ID: "wh-1", Phase: clusterspec.PhaseStopped}},
 		LastReconcileTime: "2026-06-29T12:00:00Z",
 		AgentVersion:      "v0.1.0",
 	}
@@ -142,8 +142,8 @@ func TestPatchStatusBody(t *testing.T) {
 		t.Fatalf("status.warehouses missing: %v", statusRaw["warehouses"])
 	}
 	wh0, _ := warehouses[0].(map[string]any)
-	if wh0["phase"] != "Stopped" {
-		t.Errorf("status.warehouses[0].phase: want Stopped, got %v", wh0["phase"])
+	if wh0["phase"] != string(clusterspec.PhaseStopped) {
+		t.Errorf("status.warehouses[0].phase: want stopped, got %v", wh0["phase"])
 	}
 	if statusRaw["lastReconcileTime"] != "2026-06-29T12:00:00Z" {
 		t.Errorf("lastReconcileTime: want 2026-06-29T12:00:00Z, got %v", statusRaw["lastReconcileTime"])
