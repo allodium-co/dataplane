@@ -471,7 +471,7 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir string) (TrinoJWTAuth, error) 
 // trinoKeyIDPlaceholder is the token Trino replaces with the JWT header's `kid`
 // in http-server.authentication.jwt.key-file before loading the file. Trino 469's
 // FileSigningKeyLocator matches the literal "${KID}"; any other spelling (e.g.
-// "${KID}", which some docs summaries give) makes Trino treat the path as ONE
+// "$KEYID", which some docs summaries give) makes Trino treat the path as ONE
 // static key file, fail to load it at startup, and crash with "Unknown signing
 // key ID".
 const trinoKeyIDPlaceholder = "${KID}"
