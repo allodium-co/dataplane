@@ -1,7 +1,15 @@
 package domain
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -94,13 +102,13 @@ func TestJWKSDocument(t *testing.T) {
 }
 
 func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
-	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino-t1", testJWK), "/etc/trino/jwt/jwks.json")
+	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino-t1", testJWK), "/etc/trino/jwt")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]string{
 		"http-server.authentication.type":                  "JWT",
-		"http-server.authentication.jwt.key-file":          "/etc/trino/jwt/jwks.json",
+		"http-server.authentication.jwt.key-file":          "/etc/trino/jwt/${KID}.pem",
 		"http-server.authentication.jwt.required-issuer":   "https://kc/realms/t1",
 		"http-server.authentication.jwt.required-audience": "trino-t1",
 		"http-server.authentication.jwt.principal-field":   "sub",
@@ -110,8 +118,8 @@ func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
 			t.Errorf("property %q = %q, want %q", k, auth.Properties[k], v)
 		}
 	}
-	if auth.JWKSFile == "" {
-		t.Error("expected a rendered JWKS file")
+	if len(auth.KeyFiles) != 1 || auth.KeyFiles[0].Name != "test-key-1.pem" || auth.KeyDir != "/etc/trino/jwt" {
+		t.Errorf("expected one test-key-1.pem key file under /etc/trino/jwt, got dir=%q files=%v", auth.KeyDir, auth.KeyFiles)
 	}
 	// Lines() must be deterministic and contain the type=JWT line.
 	if l1, l2 := auth.Lines(), auth.Lines(); l1 != l2 {
@@ -127,7 +135,7 @@ func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
 // required-audience are pinned to THIS tenant's values, so a JWT carrying a
 // different iss/aud is rejected by Trino even if its signature verifies.
 func TestDeriveTrinoJWTAuth_WrongTenantShapeRejected(t *testing.T) {
-	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/tenant-a", "trino-a", testJWK), "/etc/trino/jwt/jwks.json")
+	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/tenant-a", "trino-a", testJWK), "/etc/trino/jwt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,11 +150,11 @@ func TestDeriveTrinoJWTAuth_WrongTenantShapeRejected(t *testing.T) {
 }
 
 func TestDeriveTrinoJWTAuth_Unconfigured(t *testing.T) {
-	auth, err := DeriveTrinoJWTAuth(identity("", ""), "/etc/trino/jwt/jwks.json")
+	auth, err := DeriveTrinoJWTAuth(identity("", ""), "/etc/trino/jwt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(auth.Properties) != 0 || auth.JWKSFile != "" {
+	if len(auth.Properties) != 0 || len(auth.KeyFiles) != 0 {
 		t.Error("unconfigured identity must derive no auth (backward-compatible no-auth path)")
 	}
 }
@@ -163,7 +171,7 @@ func TestDeriveTrinoJWTAuth_PartialRejected(t *testing.T) {
 func TestDeriveTrinoJWTAuth_JWKSURI(t *testing.T) {
 	const jwksURI = "https://kc/realms/t1/protocol/openid-connect/certs"
 	ti := TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino-t1", JWKSURI: jwksURI}
-	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt/jwks.json")
+	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,11 +185,11 @@ func TestDeriveTrinoJWTAuth_JWKSURI(t *testing.T) {
 		t.Errorf("required-audience not set: %q", auth.Properties["http-server.authentication.jwt.required-audience"])
 	}
 	// No static file to mount — callers must not add a ConfigMap key or volume.
-	if auth.JWKSFile != "" {
-		t.Errorf("URI mode must not produce an embedded JWKS file, got: %q", auth.JWKSFile)
+	if len(auth.KeyFiles) != 0 {
+		t.Errorf("URI mode must not produce embedded key files, got: %v", auth.KeyFiles)
 	}
-	if auth.KeyFilePath != "" {
-		t.Errorf("URI mode must not set a KeyFilePath (nothing to mount), got: %q", auth.KeyFilePath)
+	if auth.KeyDir != "" {
+		t.Errorf("URI mode must not set a KeyDir (nothing to mount), got: %q", auth.KeyDir)
 	}
 	if !strings.Contains(auth.Lines(), "http-server.authentication.type=JWT") {
 		t.Errorf("Lines() missing type property:\n%s", auth.Lines())
@@ -198,7 +206,7 @@ func TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS(t *testing.T) {
 		JWKS:    JWKS{Keys: []json.RawMessage{json.RawMessage(testJWK)}},
 		JWKSURI: jwksURI,
 	}
-	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt/jwks.json")
+	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,8 +214,8 @@ func TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS(t *testing.T) {
 		t.Errorf("URI must take precedence over static JWKS: key-file = %q, want %q",
 			auth.Properties["http-server.authentication.jwt.key-file"], jwksURI)
 	}
-	if auth.JWKSFile != "" {
-		t.Errorf("URI-precedence mode must not produce an embedded JWKS file")
+	if len(auth.KeyFiles) != 0 || auth.KeyDir != "" {
+		t.Errorf("URI-precedence mode must not produce embedded key files")
 	}
 }
 
@@ -338,5 +346,177 @@ func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
 	requires := rules[0].(map[string]any)["requires"].(map[string]any)
 	if len(requires) != 1 || requires["provider_name"] != "tenant" {
 		t.Errorf("requires rule must only gate on provider_name (never idp_alias/amr): %v", requires)
+	}
+}
+
+// --- static JWKS → per-kid PEM conversion (ALL-170) ---
+
+func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+// rsaJWK renders pub as an RSA JWK with the given kid and use ("" omits use).
+func rsaJWK(t *testing.T, pub *rsa.PublicKey, kid, use string) string {
+	t.Helper()
+	m := map[string]any{
+		"kty": "RSA", "kid": kid, "alg": "RS256",
+		"n": b64url(pub.N.Bytes()), "e": b64url([]byte{1, 0, 1}),
+		"x5c": []string{"MIIBfake"},
+	}
+	if use != "" {
+		m["use"] = use
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func newRSAKey(t *testing.T) *rsa.PublicKey {
+	t.Helper()
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &k.PublicKey
+}
+
+func jwksOf(keys ...string) JWKS {
+	raw := make([]json.RawMessage, len(keys))
+	for i, k := range keys {
+		raw[i] = json.RawMessage(k)
+	}
+	return JWKS{Keys: raw}
+}
+
+// parsePEMPublicKey decodes a single PKIX PEM block, failing on trailing data.
+func parsePEMPublicKey(t *testing.T, s string) any {
+	t.Helper()
+	block, rest := pem.Decode([]byte(s))
+	if block == nil || block.Type != "PUBLIC KEY" || len(rest) != 0 {
+		t.Fatalf("not a single PUBLIC KEY PEM block:\n%s", s)
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		t.Fatalf("ParsePKIXPublicKey: %v", err)
+	}
+	return pub
+}
+
+// TestTrinoPEMKeyFiles_RealmJWKS mirrors the Keycloak realm JWKS seen live: one
+// RS256 `use: sig` key and one RSA-OAEP `use: enc` key. Only the sig key may be
+// rendered, as `<kid>.pem`, and it must parse back to the same modulus/exponent.
+func TestTrinoPEMKeyFiles_RealmJWKS(t *testing.T) {
+	sig, enc := newRSAKey(t), newRSAKey(t)
+	files, err := jwksOf(rsaJWK(t, sig, "sig-kid_1", "sig"), rsaJWK(t, enc, "enc-kid", "enc")).TrinoPEMKeyFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Name != "sig-kid_1.pem" {
+		t.Fatalf("want exactly sig-kid_1.pem (enc key skipped), got %v", files)
+	}
+	got, ok := parsePEMPublicKey(t, files[0].PEM).(*rsa.PublicKey)
+	if !ok {
+		t.Fatalf("PEM did not decode to an RSA key")
+	}
+	if got.N.Cmp(sig.N) != 0 || got.E != 65537 {
+		t.Errorf("round-tripped key differs: E=%d, N equal=%v", got.E, got.N.Cmp(sig.N) == 0)
+	}
+}
+
+// TestTrinoPEMKeyFiles_MultipleSorted verifies every signing key (use "sig" or
+// absent) gets its own file, sorted by name regardless of JWKS order, and that
+// repeated conversion is byte-identical (no ConfigMap churn).
+func TestTrinoPEMKeyFiles_MultipleSorted(t *testing.T) {
+	a, b := newRSAKey(t), newRSAKey(t)
+	set := jwksOf(rsaJWK(t, b, "zeta", ""), rsaJWK(t, a, "alpha", "sig"))
+	files, err := set.TrinoPEMKeyFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 || files[0].Name != "alpha.pem" || files[1].Name != "zeta.pem" {
+		t.Fatalf("want [alpha.pem zeta.pem], got %v", files)
+	}
+	if parsePEMPublicKey(t, files[0].PEM).(*rsa.PublicKey).N.Cmp(a.N) != 0 {
+		t.Error("alpha.pem does not hold the alpha key")
+	}
+	again, _ := set.TrinoPEMKeyFiles()
+	if fmt.Sprint(again) != fmt.Sprint(files) {
+		t.Error("conversion is not deterministic")
+	}
+}
+
+// TestTrinoPEMKeyFiles_EC verifies EC signing keys on each supported curve
+// round-trip to the same point.
+func TestTrinoPEMKeyFiles_EC(t *testing.T) {
+	for crv, curve := range map[string]elliptic.Curve{"P-256": elliptic.P256(), "P-384": elliptic.P384(), "P-521": elliptic.P521()} {
+		t.Run(crv, func(t *testing.T) {
+			k, err := ecdsa.GenerateKey(curve, rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := k.PublicKey.Bytes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			size := (len(raw) - 1) / 2
+			key := fmt.Sprintf(`{"kty":"EC","use":"sig","kid":"ec1","crv":%q,"x":%q,"y":%q}`, crv, b64url(raw[1:1+size]), b64url(raw[1+size:]))
+			files, err := jwksOf(key).TrinoPEMKeyFiles()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := parsePEMPublicKey(t, files[0].PEM).(*ecdsa.PublicKey)
+			if !ok || !got.Equal(&k.PublicKey) {
+				t.Errorf("EC key did not round-trip")
+			}
+		})
+	}
+}
+
+// TestTrinoPEMKeyFiles_Rejects verifies every input that would render a config
+// unable to authenticate anyone fails loudly instead.
+func TestTrinoPEMKeyFiles_Rejects(t *testing.T) {
+	pub := newRSAKey(t)
+	cases := []struct {
+		name    string
+		keys    []string
+		wantErr string
+	}{
+		{"no signing keys (only enc)", []string{rsaJWK(t, pub, "e1", "enc")}, "no signing keys"},
+		{"empty key set", nil, "no signing keys"},
+		{"sig key without kid", []string{rsaJWK(t, pub, "", "sig")}, "has no kid"},
+		{"kid with slash", []string{rsaJWK(t, pub, "a/b", "sig")}, "cannot be used as a key file name"},
+		{"kid with space", []string{rsaJWK(t, pub, "a b", "sig")}, "cannot be used as a key file name"},
+		// ConfigMap-legal but rewritten to "_" by Trino's key-file substitution.
+		{"kid with dot", []string{rsaJWK(t, pub, "a.b", "sig")}, "cannot be used as a key file name"},
+		{"kid too long", []string{rsaJWK(t, pub, strings.Repeat("k", 250), "sig")}, "cannot be used as a key file name"},
+		{"duplicate kid", []string{rsaJWK(t, pub, "k", "sig"), rsaJWK(t, pub, "k", "")}, "more than one signing key"},
+		{"symmetric key", []string{`{"kty":"oct","kid":"h","k":"c2VjcmV0"}`}, "unsupported key type"},
+		{"unsupported curve", []string{`{"kty":"EC","kid":"c","crv":"secp256k1","x":"AA","y":"AA"}`}, "unsupported EC curve"},
+		{"EC point off curve", []string{`{"kty":"EC","kid":"c","crv":"P-256","x":"AQ","y":"AQ"}`}, "invalid EC point"},
+		{"EC missing y", []string{`{"kty":"EC","kid":"c","crv":"P-256","x":"AQ"}`}, `missing "y"`},
+		{"EC bad x", []string{`{"kty":"EC","kid":"c","crv":"P-256","x":"!!","y":"AQ"}`}, `invalid base64url "x"`},
+		{"RSA missing n", []string{`{"kty":"RSA","kid":"r","e":"AQAB"}`}, `missing "n"`},
+		{"RSA bad e", []string{`{"kty":"RSA","kid":"r","n":"AQAB","e":"!!"}`}, `invalid base64url "e"`},
+		{"RSA exponent one", []string{`{"kty":"RSA","kid":"r","n":"AQAB","e":"AQ"}`}, "invalid RSA exponent"},
+		{"RSA exponent too large", []string{`{"kty":"RSA","kid":"r","n":"AQAB","e":"AQAAAAAB"}`}, "invalid RSA exponent"},
+		{"key is not an object", []string{`[1]`}, "jwks key 0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := jwksOf(tc.keys...).TrinoPEMKeyFiles()
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestDeriveTrinoJWTAuth_StaticBadJWKSFails verifies a static JWKS that cannot be
+// converted fails the derivation (and so the warehouse) rather than rendering a
+// key-file nobody can authenticate against.
+func TestDeriveTrinoJWTAuth_StaticBadJWKSFails(t *testing.T) {
+	encOnly := `{"kty":"RSA","use":"enc","kid":"e1","n":"abc","e":"AQAB"}`
+	if _, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino", encOnly), "/etc/trino/jwt"); err == nil {
+		t.Fatal("expected error for a JWKS with no signing keys")
 	}
 }

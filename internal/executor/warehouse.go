@@ -166,11 +166,12 @@ func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[stri
 	coordConfig += auth.trino.Lines()
 	coordConfig += "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}\n"
 	extra := map[string]string{}
-	if auth.trino.JWKSFile != "" {
-		// Public keys only (RFC 7517 JWKS) — safe in a ConfigMap. Mounted into the
-		// coordinator at jwtKeyFilePath, which the JWT authenticator reads. Omitted
-		// in URI mode (auth.trino.JWKSFile == "") because Trino fetches keys live.
-		extra[jwksConfigKey] = auth.trino.JWKSFile
+	// Public keys only (one PKIX PEM per signing key, `<kid>.pem`) — safe in a
+	// ConfigMap. Each is mounted into the coordinator under auth.trino.KeyDir,
+	// where key-file's ${KID} resolves it (ALL-170). None in URI mode because
+	// Trino fetches keys live.
+	for _, f := range auth.trino.KeyFiles {
+		extra[f.Name] = f.PEM
 	}
 	return coordConfig, extra
 }
@@ -280,12 +281,13 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 	}
 	var env []map[string]any
 	if auth.enabled {
-		if auth.trino.KeyFilePath != "" {
-			// Static JWKS mode: mount the JWKS document where the JWT authenticator's
-			// key-file points. Skipped in URI mode (KeyFilePath == "") because Trino
-			// fetches keys live from the endpoint — no file mount needed.
+		// Static JWKS mode: mount every `<kid>.pem` into KeyDir, where key-file's
+		// ${KID} placeholder resolves it (ALL-170). KeyFiles is sorted, so the
+		// mount list is stable. Empty in URI mode because Trino fetches keys live
+		// from the endpoint — no file mount needed.
+		for _, f := range auth.trino.KeyFiles {
 			mounts = append(mounts, map[string]any{
-				"name": "config", "mountPath": auth.trino.KeyFilePath, "subPath": jwksConfigKey,
+				"name": "config", "mountPath": auth.trino.KeyDir + "/" + f.Name, "subPath": f.Name,
 			})
 		}
 		// Inject the internal shared secret referenced by config.properties.

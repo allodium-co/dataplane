@@ -2,7 +2,7 @@ package executor
 
 // Tests for query-path JWT auth wiring: a TenantSpec-identity-configured agent
 // renders the correct Trino JWT authenticator config into the warehouse
-// ConfigMap and mounts the JWKS file; an agent with no identity renders the
+// ConfigMap and mounts one PEM file per signing key; an agent with no identity renders the
 // legacy no-auth config; and the fail-closed policy refuses to create an
 // unauthenticated warehouse (with zero k8s calls) when auth is required.
 
@@ -75,7 +75,7 @@ func TestBuildWhConfigMap_JWTAuthWired(t *testing.T) {
 	cfg := data["config.properties"]
 	for _, want := range []string{
 		"http-server.authentication.type=JWT",
-		"http-server.authentication.jwt.key-file=" + jwtKeyFilePath,
+		"http-server.authentication.jwt.key-file=/etc/trino/jwt/${KID}.pem\n",
 		"http-server.authentication.jwt.required-issuer=https://kc/realms/tenant-a",
 		"http-server.authentication.jwt.required-audience=trino-tenant-a",
 		"internal-communication.shared-secret=",
@@ -85,16 +85,63 @@ func TestBuildWhConfigMap_JWTAuthWired(t *testing.T) {
 		}
 	}
 
-	// The JWKS document must be present as a data key and be a valid key set.
-	jwks := data[jwksConfigKey]
-	if jwks == "" {
-		t.Fatal("expected jwks.json in ConfigMap data")
+	// The signing key must be present as `<kid>.pem` holding a PKIX public key —
+	// never the JWKS document, which Trino misreads as an HMAC secret (ALL-170).
+	if !strings.HasPrefix(data["k1.pem"], "-----BEGIN PUBLIC KEY-----\n") {
+		t.Fatalf("expected k1.pem PUBLIC KEY in ConfigMap data, got %q", data["k1.pem"])
 	}
-	var parsed struct {
-		Keys []map[string]any `json:"keys"`
+	if _, ok := data["jwks.json"]; ok {
+		t.Error("static mode must not emit a jwks.json key")
 	}
-	if err := json.Unmarshal([]byte(jwks), &parsed); err != nil || len(parsed.Keys) != 1 {
-		t.Fatalf("jwks.json is not a valid single-key JWKS: err=%v\n%s", err, jwks)
+}
+
+// TestBuildWhResources_RealmJWKS_PerKidPEM mirrors the live Keycloak realm JWKS
+// (one RS256 sig key, one RSA-OAEP enc key, multiple sig keys out of order):
+// only signing keys are rendered, each as its own ConfigMap key and coordinator
+// mount under /etc/trino/jwt, in sorted order.
+func TestBuildWhResources_RealmJWKS_PerKidPEM(t *testing.T) {
+	cfg := authCfg()
+	cfg.TrinoJWTJWKS = `{"keys":[` +
+		`{"kty":"RSA","use":"sig","kid":"zz-sig","alg":"RS256","n":"abc","e":"AQAB","x5c":["x"]},` +
+		`{"kty":"RSA","use":"enc","kid":"enc-1","alg":"RSA-OAEP","n":"abc","e":"AQAB","x5c":["x"]},` +
+		`{"kty":"RSA","kid":"aa-sig","n":"abd","e":"AQAB"}]}`
+	e := newTestExecutor(cfg)
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+	data := configMapData(t, e.buildWhConfigMap(spec, whShortName(spec.ID), "cm", auth))
+	var pemKeys []string
+	for k := range data {
+		if strings.HasSuffix(k, ".pem") {
+			pemKeys = append(pemKeys, k)
+		}
+	}
+	if len(pemKeys) != 2 || data["aa-sig.pem"] == "" || data["zz-sig.pem"] == "" {
+		t.Errorf("want ConfigMap keys aa-sig.pem and zz-sig.pem only (enc skipped), got %v", pemKeys)
+	}
+
+	var got []string
+	for _, m := range coordVolumeMounts(t, e.buildWhCoordDeployment(spec, whShortName(spec.ID), "cm", auth)) {
+		if strings.HasPrefix(m["mountPath"].(string), jwtKeyDir+"/") {
+			got = append(got, m["mountPath"].(string)+"<-"+m["subPath"].(string))
+		}
+	}
+	want := []string{"/etc/trino/jwt/aa-sig.pem<-aa-sig.pem", "/etc/trino/jwt/zz-sig.pem<-zz-sig.pem"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("coordinator key mounts = %v, want %v", got, want)
+	}
+}
+
+// TestResolveWarehouseAuth_UnusableStaticJWKSFails verifies a static JWKS that
+// cannot be turned into per-kid PEM files (here: the only key is an enc key)
+// fails the warehouse instead of rendering a config that authenticates nobody.
+func TestResolveWarehouseAuth_UnusableStaticJWKSFails(t *testing.T) {
+	cfg := authCfg()
+	cfg.TrinoJWTJWKS = `{"keys":[{"kty":"RSA","use":"enc","kid":"enc-1","n":"abc","e":"AQAB"}]}`
+	if _, err := newTestExecutor(cfg).resolveWarehouseAuth(); err == nil || !strings.Contains(err.Error(), "no signing keys") {
+		t.Fatalf("expected a no-signing-keys error, got %v", err)
 	}
 }
 
@@ -107,17 +154,17 @@ func TestBuildWhCoordDeployment_MountsJWKS(t *testing.T) {
 	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
 	dep := e.buildWhCoordDeployment(spec, whShortName(spec.ID), "cm", auth)
 
-	// Walk into spec.template.spec.containers[0].volumeMounts and assert the JWKS
-	// file is mounted at the key-file path.
+	// Walk into spec.template.spec.containers[0].volumeMounts and assert the
+	// signing key's PEM file is mounted where key-file's ${KID} resolves it.
 	mounts := coordVolumeMounts(t, dep)
 	found := false
 	for _, m := range mounts {
-		if m["mountPath"] == jwtKeyFilePath && m["subPath"] == jwksConfigKey {
+		if m["mountPath"] == jwtKeyDir+"/k1.pem" && m["subPath"] == "k1.pem" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("coordinator deployment does not mount JWKS at %s: %v", jwtKeyFilePath, mounts)
+		t.Errorf("coordinator deployment does not mount k1.pem under %s: %v", jwtKeyDir, mounts)
 	}
 }
 
@@ -131,7 +178,7 @@ func coordVolumeMounts(t *testing.T, dep map[string]any) []map[string]any {
 }
 
 // TestBuildWhConfigMap_NoAuthWhenUnconfigured verifies the legacy path: an agent
-// with no identity renders no JWT auth properties and no jwks file — Trino comes
+// with no identity renders no JWT auth properties and no key files — Trino comes
 // up exactly as before (backward compatible for dev clusters).
 func TestBuildWhConfigMap_NoAuthWhenUnconfigured(t *testing.T) {
 	e := newTestExecutor(Config{Namespace: "ns", TenantID: "tenant-a", TrinoImage: "trino:test"})
@@ -147,8 +194,10 @@ func TestBuildWhConfigMap_NoAuthWhenUnconfigured(t *testing.T) {
 	if strings.Contains(data["config.properties"], "authentication") {
 		t.Errorf("no-auth path must not emit authentication config:\n%s", data["config.properties"])
 	}
-	if _, ok := data[jwksConfigKey]; ok {
-		t.Error("no-auth path must not emit a jwks.json key")
+	for k := range data {
+		if strings.HasSuffix(k, ".pem") || k == "jwks.json" {
+			t.Errorf("no-auth path must not emit key file %q", k)
+		}
 	}
 }
 
@@ -194,8 +243,8 @@ func TestResolveWarehouseAuth_BareKeyArray(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !auth.enabled || auth.trino.JWKSFile == "" {
-		t.Error("bare key array should still produce enabled auth with a JWKS file")
+	if !auth.enabled || len(auth.trino.KeyFiles) != 1 {
+		t.Error("bare key array should still produce enabled auth with a key file")
 	}
 }
 
@@ -458,17 +507,17 @@ func TestResolveWarehouseAuth_JWKSURI(t *testing.T) {
 		t.Errorf("key-file = %q, want URI %q",
 			auth.trino.Properties["http-server.authentication.jwt.key-file"], authTestJWKSURI)
 	}
-	if auth.trino.JWKSFile != "" {
-		t.Error("URI mode must not produce an embedded JWKS file")
+	if len(auth.trino.KeyFiles) != 0 {
+		t.Error("URI mode must not produce embedded key files")
 	}
-	if auth.trino.KeyFilePath != "" {
-		t.Error("URI mode must not set a KeyFilePath (nothing to mount)")
+	if auth.trino.KeyDir != "" {
+		t.Error("URI mode must not set a KeyDir (nothing to mount)")
 	}
 }
 
 // TestBuildWhConfigMap_JWTAuthWired_JWKSURI verifies the URI mode renders the JWT
 // config.properties lines with the live URI as key-file, and does NOT add a
-// jwks.json key to the ConfigMap (no file to mount).
+// key file to the ConfigMap (no file to mount).
 func TestBuildWhConfigMap_JWTAuthWired_JWKSURI(t *testing.T) {
 	e := newTestExecutor(authURICfg())
 	auth, err := e.resolveWarehouseAuth()
@@ -491,9 +540,11 @@ func TestBuildWhConfigMap_JWTAuthWired_JWKSURI(t *testing.T) {
 			t.Errorf("config.properties missing %q:\n%s", want, cfg)
 		}
 	}
-	// URI mode must NOT emit a static jwks.json ConfigMap key — Trino fetches live.
-	if _, ok := data[jwksConfigKey]; ok {
-		t.Error("URI mode must not embed a jwks.json key in the ConfigMap")
+	// URI mode must NOT emit static key files in the ConfigMap — Trino fetches live.
+	for k := range data {
+		if strings.HasSuffix(k, ".pem") || k == "jwks.json" {
+			t.Errorf("URI mode must not embed key file %q in the ConfigMap", k)
+		}
 	}
 }
 
@@ -511,8 +562,8 @@ func TestBuildWhCoordDeployment_NoMountInURIMode(t *testing.T) {
 
 	mounts := coordVolumeMounts(t, dep)
 	for _, m := range mounts {
-		if m["subPath"] == jwksConfigKey {
-			t.Errorf("URI mode must not mount %s — no static JWKS file exists: %v", jwksConfigKey, m)
+		if strings.HasPrefix(m["mountPath"].(string), jwtKeyDir+"/") {
+			t.Errorf("URI mode must not mount anything under %s — no static key file exists: %v", jwtKeyDir, m)
 		}
 	}
 	// The internal shared secret must still be injected (required whenever any auth

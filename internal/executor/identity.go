@@ -12,13 +12,12 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// jwtKeyFilePath is where the per-warehouse JWKS document is mounted inside the
-// Trino coordinator container. Trino's JWT authenticator reads it via
-// http-server.authentication.jwt.key-file.
-const jwtKeyFilePath = "/etc/trino/jwt/jwks.json"
-
-// jwksConfigKey is the ConfigMap data key holding the JWKS document.
-const jwksConfigKey = "jwks.json"
+// jwtKeyDir is the directory inside the Trino coordinator container where each
+// static-JWKS signing key is mounted as `<kid>.pem` (also its ConfigMap data
+// key). Trino's JWT authenticator reads them via
+// http-server.authentication.jwt.key-file=/etc/trino/jwt/${KID}.pem; a single
+// JWKS file there would be misread as an HMAC secret (ALL-170).
+const jwtKeyDir = "/etc/trino/jwt"
 
 // internalSecretEnvVar is the environment variable, injected into every Trino
 // pod from the per-warehouse k8s Secret, that carries Trino's
@@ -93,7 +92,7 @@ func (e *Executor) resolveWarehouseAuth() (warehouseAuth, error) {
 		}
 		return warehouseAuth{}, nil // auth disabled — legacy/dev path, unchanged rendering
 	}
-	trino, err := domain.DeriveTrinoJWTAuth(ti, jwtKeyFilePath)
+	trino, err := domain.DeriveTrinoJWTAuth(ti, jwtKeyDir)
 	if err != nil {
 		return warehouseAuth{}, err
 	}

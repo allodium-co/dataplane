@@ -1,8 +1,16 @@
 package domain
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -38,8 +46,10 @@ type TenantIdentity struct {
 }
 
 // JWKS is an embedded RFC 7517 key set. Keys are kept as raw JSON so the agent
-// never has to model every JWK field (kty, use, kid, n, e, crv, x, y, …); it
-// only re-serialises them verbatim into the JWKS document Trino reads.
+// never has to model every JWK field (kty, use, kid, n, e, crv, x, y, …): it
+// re-serialises them verbatim into the JWKS document Spark Connect's Envoy
+// sidecar reads, and decodes only the fields TrinoPEMKeyFiles needs to render
+// Trino's per-key PEM files (ALL-170).
 type JWKS struct {
 	Keys []json.RawMessage `json:"keys"`
 }
@@ -106,8 +116,9 @@ func (ti TenantIdentity) validateJWKSKeys() error {
 }
 
 // JWKSDocument renders the embedded keys as a standard JWKS document
-// (`{"keys":[…]}`, RFC 7517) — the exact shape Trino's JWT authenticator reads
-// from `http-server.authentication.jwt.key-file`. Returns "" when unconfigured.
+// (`{"keys":[…]}`, RFC 7517) — the shape Envoy's jwt_authn local_jwks reads.
+// Not for Trino: its key-file misreads a JWKS file as an HMAC secret (ALL-170);
+// see TrinoPEMKeyFiles. Returns "" when unconfigured.
 func (ti TenantIdentity) JWKSDocument() (string, error) {
 	if len(ti.JWKS.Keys) == 0 {
 		return "", nil
@@ -123,15 +134,31 @@ func (ti TenantIdentity) JWKSDocument() (string, error) {
 
 // TrinoJWTAuth is the derived, engine-agnostic-ish description of how to make
 // Trino validate tokens for this tenant: the config.properties key/values to add
-// and the JWKS file that key-file must point at.
+// and, in static-JWKS mode, the per-key PEM files key-file must resolve to.
 type TrinoJWTAuth struct {
 	// Properties are the http-server.authentication.* entries to merge into the
 	// coordinator's config.properties. Deterministically ordered by Lines().
 	Properties map[string]string
-	// JWKSFile is the JWKS document (RFC 7517) that KeyFilePath must contain.
-	JWKSFile string
-	// KeyFilePath is where JWKSFile must be mounted for Trino to read it.
-	KeyFilePath string
+	// KeyFiles are the signing keys as one PEM public-key file each, named
+	// `<kid>.pem` and sorted by name (ALL-170). Trino's key-file only accepts a
+	// URL or a single-key PEM/HMAC file — a JWKS document on disk is misread as
+	// a base64 HMAC secret and the coordinator crashes on startup — so the
+	// static JWKS is split per key and key-file uses Trino's `${KID}`
+	// substitution to pick the file matching the token's `kid` header. Empty in
+	// URI mode.
+	KeyFiles []PEMKeyFile
+	// KeyDir is the directory every KeyFiles entry must be mounted into
+	// (as KeyDir/<Name>) for key-file to resolve. Empty in URI mode.
+	KeyDir string
+}
+
+// PEMKeyFile is one signing key rendered for Trino's JWT authenticator.
+type PEMKeyFile struct {
+	// Name is the file name, exactly `<kid>.pem`. It doubles as the ConfigMap
+	// data key, so it is restricted to ConfigMap-key characters.
+	Name string
+	// PEM is the PKIX `-----BEGIN PUBLIC KEY-----` encoding of the key.
+	PEM string
 }
 
 // Lines renders Properties as sorted `key=value` config.properties lines so the
@@ -368,14 +395,14 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 }
 
 // DeriveTrinoJWTAuth turns a tenant identity into Trino JWT authenticator
-// configuration. keyFilePath is where the agent will mount the JWKS document
-// inside the Trino container. It returns (zero, nil) when the identity is not
+// configuration. keyDir is the directory inside the Trino container where the
+// agent mounts one `<kid>.pem` file per signing key (static-JWKS mode). It returns (zero, nil) when the identity is not
 // configured — the caller decides whether that is allowed. Property names follow
 // Trino's JWT authenticator (verified against Trino's http-server.authentication
 // conventions and mirrored on Polaris' own JWKS/OIDC config in this repo):
 //
 //	http-server.authentication.type=JWT
-//	http-server.authentication.jwt.key-file=<keyFilePath>   (embedded JWKS file, not a live URL)
+//	http-server.authentication.jwt.key-file=<keyDir>/${KID}.pem   (static mode; or the jwks_uri in URI mode)
 //	http-server.authentication.jwt.required-issuer=<issuer>   (rejects a token whose iss differs)
 //	http-server.authentication.jwt.required-audience=<audience> (rejects a token minted for another context)
 //	http-server.authentication.jwt.principal-field=sub
@@ -395,7 +422,7 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 // today but not yet for Trino. Either way it remains detection/forensics only,
 // never an authz gate — a token without the claim still authenticates on both
 // engines.
-func DeriveTrinoJWTAuth(ti TenantIdentity, keyFilePath string) (TrinoJWTAuth, error) {
+func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir string) (TrinoJWTAuth, error) {
 	if !ti.Configured() {
 		return TrinoJWTAuth{}, nil
 	}
@@ -406,8 +433,8 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyFilePath string) (TrinoJWTAuth, er
 	// Live JWKS URI mode: Trino's key-file property accepts an HTTPS URL as well as
 	// a local file path, so the engine fetches and caches keys from the live
 	// endpoint — enabling key rotation without a pod restart.
-	// When JWKSURI is set it takes precedence over the embedded JWKS file; no
-	// ConfigMap key or volume mount is needed (JWKSFile and KeyFilePath are empty).
+	// When JWKSURI is set it takes precedence over the embedded JWKS; no
+	// ConfigMap key or volume mount is needed (KeyFiles and KeyDir are empty).
 	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" {
 		return TrinoJWTAuth{
 			Properties: map[string]string{
@@ -417,25 +444,213 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyFilePath string) (TrinoJWTAuth, er
 				"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
 				"http-server.authentication.jwt.principal-field":   "sub",
 			},
-			// JWKSFile and KeyFilePath remain zero — no static file to mount or embed.
+			// KeyFiles and KeyDir remain zero — no static file to mount or embed.
 		}, nil
 	}
 
-	// Static JWKS mode: embed the keys in a ConfigMap file mounted into the
-	// coordinator container (original path, preserved for backward compatibility).
-	doc, err := ti.JWKSDocument()
+	// Static JWKS mode: Trino cannot read a JWKS document from disk (ALL-170), so
+	// each signing key becomes its own PEM file under keyDir and key-file uses
+	// Trino's ${KID} placeholder, which it replaces with the token's `kid` header.
+	files, err := ti.JWKS.TrinoPEMKeyFiles()
 	if err != nil {
 		return TrinoJWTAuth{}, err
 	}
 	return TrinoJWTAuth{
 		Properties: map[string]string{
 			"http-server.authentication.type":                  "JWT",
-			"http-server.authentication.jwt.key-file":          keyFilePath,
+			"http-server.authentication.jwt.key-file":          strings.TrimSuffix(keyDir, "/") + "/" + trinoKeyIDPlaceholder + pemKeyFileSuffix,
 			"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 			"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
 			"http-server.authentication.jwt.principal-field":   "sub",
 		},
-		JWKSFile:    doc,
-		KeyFilePath: keyFilePath,
+		KeyFiles: files,
+		KeyDir:   keyDir,
 	}, nil
+}
+
+// trinoKeyIDPlaceholder is the token Trino replaces with the JWT header's `kid`
+// in http-server.authentication.jwt.key-file before loading the file. Trino 469's
+// FileSigningKeyLocator matches the literal "${KID}"; any other spelling (e.g.
+// "${KID}", which some docs summaries give) makes Trino treat the path as ONE
+// static key file, fail to load it at startup, and crash with "Unknown signing
+// key ID".
+const trinoKeyIDPlaceholder = "${KID}"
+
+// pemKeyFileSuffix is appended to the raw kid to form each key's file name.
+const pemKeyFileSuffix = ".pem"
+
+// maxConfigMapKeyLen is the Kubernetes limit on a ConfigMap data key (a DNS
+// subdomain-length name); the kid plus pemKeyFileSuffix must fit within it.
+const maxConfigMapKeyLen = 253
+
+// trinoKIDPattern is the kid character set that survives Trino's key-file
+// substitution unchanged: FileSigningKeyLocator rewrites every character outside
+// [a-zA-Z0-9_-] to '_' before building the path, so a kid with any other
+// character (even a ConfigMap-legal '.') would point at a file we never wrote.
+// Such kids are rejected instead of producing a config that authenticates
+// nobody; rejecting rather than mirroring the rewrite also rules out two kids
+// collapsing onto one file. The set is also a subset of what Kubernetes allows
+// in a ConfigMap data key.
+var trinoKIDPattern = regexp.MustCompile(`^[-_a-zA-Z0-9]+$`)
+
+// jwk is the subset of RFC 7517/7518 fields needed to turn a signing key into
+// a PEM public key. Unknown fields (alg, x5c, x5t, …) are ignored.
+type jwk struct {
+	Kty string `json:"kty"`
+	Use string `json:"use"`
+	Kid string `json:"kid"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+// TrinoPEMKeyFiles converts the key set into one PKIX PEM file per signing key
+// (`use` is "sig" or absent; "enc" and other uses are skipped), named
+// `<kid>.pem` and sorted by name so the rendered ConfigMap is byte-stable across
+// reconciles. RSA and EC (P-256/P-384/P-521) keys are supported. A signing key
+// without a usable kid, a duplicate kid, an unsupported key type, or a set with
+// no signing keys at all is an error: Trino selects the file by the token's
+// kid, so any of these would render a config that cannot authenticate anyone.
+func (j JWKS) TrinoPEMKeyFiles() ([]PEMKeyFile, error) {
+	keys, err := j.signingKeys()
+	if err != nil {
+		return nil, err
+	}
+	files := make([]PEMKeyFile, 0, len(keys))
+	seen := map[string]bool{}
+	for _, k := range keys {
+		f, err := k.pemKeyFile()
+		if err != nil {
+			return nil, err
+		}
+		if seen[f.Name] {
+			return nil, fmt.Errorf("tenant identity: jwks has more than one signing key with kid %q", k.Kid)
+		}
+		seen[f.Name] = true
+		files = append(files, f)
+	}
+	sort.Slice(files, func(a, b int) bool { return files[a].Name < files[b].Name })
+	return files, nil
+}
+
+// signingKeys decodes the keys and keeps only those usable for signature
+// verification. Zero signing keys is an error (see TrinoPEMKeyFiles).
+func (j JWKS) signingKeys() ([]jwk, error) {
+	var out []jwk
+	for i, raw := range j.Keys {
+		var k jwk
+		if err := json.Unmarshal(raw, &k); err != nil {
+			return nil, fmt.Errorf("tenant identity: jwks key %d: %w", i, err)
+		}
+		if k.Use == "" || k.Use == "sig" {
+			out = append(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("tenant identity: jwks contains no signing keys (use \"sig\" or no use); Trino would reject every token")
+	}
+	return out, nil
+}
+
+// pemKeyFile renders one signing key as a `<kid>.pem` PKIX public-key file.
+func (k jwk) pemKeyFile() (PEMKeyFile, error) {
+	if err := validateKeyID(k.Kid); err != nil {
+		return PEMKeyFile{}, err
+	}
+	pub, err := k.publicKey()
+	if err != nil {
+		return PEMKeyFile{}, fmt.Errorf("tenant identity: jwks key %q: %w", k.Kid, err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return PEMKeyFile{}, fmt.Errorf("tenant identity: jwks key %q: encode public key: %w", k.Kid, err)
+	}
+	block := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	return PEMKeyFile{Name: k.Kid + pemKeyFileSuffix, PEM: string(block)}, nil
+}
+
+// validateKeyID enforces that a signing key's kid can be used verbatim as a
+// ConfigMap data key / file name, because Trino substitutes the raw kid.
+func validateKeyID(kid string) error {
+	if kid == "" {
+		return fmt.Errorf("tenant identity: jwks signing key has no kid; Trino selects the key file by kid, so every signing key needs one")
+	}
+	if !trinoKIDPattern.MatchString(kid) || len(kid)+len(pemKeyFileSuffix) > maxConfigMapKeyLen {
+		return fmt.Errorf("tenant identity: jwks signing key kid %q cannot be used as a key file name (must match [-_a-zA-Z0-9]+, at most %d chars)", kid, maxConfigMapKeyLen-len(pemKeyFileSuffix))
+	}
+	return nil
+}
+
+// publicKey builds the crypto public key for the JWK's key type.
+func (k jwk) publicKey() (any, error) {
+	switch k.Kty {
+	case "RSA":
+		return k.rsaPublicKey()
+	case "EC":
+		return k.ecPublicKey()
+	default:
+		return nil, fmt.Errorf("unsupported key type %q for a signing key (want RSA or EC)", k.Kty)
+	}
+}
+
+// rsaPublicKey decodes the RSA modulus (n) and public exponent (e).
+func (k jwk) rsaPublicKey() (*rsa.PublicKey, error) {
+	n, err := decodeB64URL("n", k.N)
+	if err != nil {
+		return nil, err
+	}
+	e, err := decodeB64URL("e", k.E)
+	if err != nil {
+		return nil, err
+	}
+	exp := new(big.Int).SetBytes(e)
+	if len(e) > 4 || exp.Int64() < 2 {
+		return nil, fmt.Errorf("invalid RSA exponent")
+	}
+	return &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(exp.Int64())}, nil
+}
+
+// jwkCurves maps the JWK `crv` names Trino-relevant ES256/384/512 keys use.
+var jwkCurves = map[string]elliptic.Curve{
+	"P-256": elliptic.P256(),
+	"P-384": elliptic.P384(),
+	"P-521": elliptic.P521(),
+}
+
+// ecPublicKey decodes an EC point (x, y) on a supported NIST curve. The point
+// is validated on-curve by ecdsa.ParseUncompressedPublicKey.
+func (k jwk) ecPublicKey() (*ecdsa.PublicKey, error) {
+	curve, ok := jwkCurves[k.Crv]
+	if !ok {
+		return nil, fmt.Errorf("unsupported EC curve %q (want P-256, P-384 or P-521)", k.Crv)
+	}
+	x, err := decodeB64URL("x", k.X)
+	if err != nil {
+		return nil, err
+	}
+	y, err := decodeB64URL("y", k.Y)
+	if err != nil {
+		return nil, err
+	}
+	point := append(append([]byte{4}, x...), y...)
+	pub, err := ecdsa.ParseUncompressedPublicKey(curve, point)
+	if err != nil {
+		return nil, fmt.Errorf("invalid EC point: %w", err)
+	}
+	return pub, nil
+}
+
+// decodeB64URL decodes a required base64url JWK member (RFC 7518 uses the
+// unpadded form; trailing padding is tolerated).
+func decodeB64URL(field, v string) ([]byte, error) {
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(v, "="))
+	if err != nil {
+		return nil, fmt.Errorf("invalid base64url %q member: %w", field, err)
+	}
+	if len(b) == 0 {
+		return nil, fmt.Errorf("missing %q member", field)
+	}
+	return b, nil
 }
