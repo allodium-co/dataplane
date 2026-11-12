@@ -547,8 +547,12 @@ func TestSpecStore_ApplySpec(t *testing.T) {
 		if gotContentType != "application/merge-patch+json" {
 			t.Errorf("Content-Type = %q, want application/merge-patch+json", gotContentType)
 		}
-		if !deepEqual(t, gotBody["spec"], roundTrip(t, spec)) {
-			t.Errorf("spec = %+v, want %+v", gotBody["spec"], roundTrip(t, spec))
+		// The patched spec is the contract's serialization plus an explicit
+		// empty sparkClusters list (ALL-185: an omitted key would keep the
+		// CR's old value under merge patch).
+		want := roundTrip(t, map[string]any{"warehouses": spec.Warehouses, "sparkClusters": []any{}})
+		if !deepEqual(t, gotBody["spec"], want) {
+			t.Errorf("spec = %+v, want %+v", gotBody["spec"], want)
 		}
 	})
 
@@ -680,4 +684,104 @@ func TestSpecStore_Watch(t *testing.T) {
 			t.Fatal("Watch did not return after ctx cancel")
 		}
 	})
+}
+
+// TestSpecMergePatchBody covers ALL-185: the .spec merge patch must state both
+// lists explicitly, as [] when empty, because RFC 7396 keeps the old value of
+// an omitted key — so N→0 warehouses never reached the CR.
+func TestSpecMergePatchBody(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		spec *clusterspec.ClusterSpec
+		want string
+	}{
+		{
+			name: "nil lists become explicit empty arrays",
+			spec: &clusterspec.ClusterSpec{},
+			want: `{"spec":{"sparkClusters":[],"warehouses":[]}}`,
+		},
+		{
+			name: "empty non-nil lists become explicit empty arrays",
+			spec: &clusterspec.ClusterSpec{Warehouses: []clusterspec.WarehouseSpec{}, SparkClusters: []clusterspec.SparkClusterSpec{}},
+			want: `{"spec":{"sparkClusters":[],"warehouses":[]}}`,
+		},
+		{
+			name: "non-empty lists serialize as before",
+			spec: &clusterspec.ClusterSpec{
+				Warehouses:    []clusterspec.WarehouseSpec{{ID: "wh-1", Name: "sales", HeapSizeGb: 4}},
+				SparkClusters: []clusterspec.SparkClusterSpec{{ID: "sc-1", Packages: []string{"g:a:1"}}},
+			},
+			want: `{"spec":{"sparkClusters":[{"id":"sc-1","packages":["g:a:1"]}],"warehouses":[{"id":"wh-1","name":"sales","heap_size_gb":4}]}}`,
+		},
+		{
+			name: "one list empty, the other not",
+			spec: &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{{ID: "sc-1"}}},
+			want: `{"spec":{"sparkClusters":[{"id":"sc-1"}],"warehouses":[]}}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body, err := specMergePatch(tc.spec)
+			if err != nil {
+				t.Fatalf("specMergePatch: %v", err)
+			}
+			if string(body) != tc.want {
+				t.Errorf("body = %s\nwant   %s", body, tc.want)
+			}
+		})
+	}
+}
+
+// TestSpecStore_ApplySpec_ClearsLastWarehouse replays the ALL-185 incident
+// against a server that holds .spec and applies each PATCH with RFC 7396
+// semantics at the spec's top level: apply {1 warehouse}, then {} — the stored
+// spec must end with no warehouses.
+func TestSpecStore_ApplySpec_ClearsLastWarehouse(t *testing.T) {
+	t.Parallel()
+
+	stored := map[string]json.RawMessage{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"metadata":{"name":"default"},"spec":{}}`))
+		case http.MethodPatch:
+			var patch struct {
+				Spec map[string]json.RawMessage `json:"spec"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+				t.Errorf("decode PATCH body: %v", err)
+			}
+			for k, v := range patch.Spec {
+				if string(v) == "null" {
+					delete(stored, k)
+					continue
+				}
+				stored[k] = v
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+		}
+	}))
+	defer srv.Close()
+
+	store := newTestSpecStore(srv)
+	if err := store.ApplySpec(context.Background(), testSpec()); err != nil {
+		t.Fatalf("ApplySpec(1 warehouse): %v", err)
+	}
+	if err := store.ApplySpec(context.Background(), &clusterspec.ClusterSpec{}); err != nil {
+		t.Fatalf("ApplySpec(empty): %v", err)
+	}
+
+	var got []clusterspec.WarehouseSpec
+	if err := json.Unmarshal(stored["warehouses"], &got); err != nil {
+		t.Fatalf("stored warehouses %q: %v", stored["warehouses"], err)
+	}
+	if len(got) != 0 {
+		t.Errorf("stored warehouses = %+v, want none", got)
+	}
 }
