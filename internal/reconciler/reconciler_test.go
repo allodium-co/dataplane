@@ -122,10 +122,9 @@ func TestPatchStatusBody(t *testing.T) {
 		AgentVersion:      "v0.1.0",
 	}
 
-	patch := map[string]any{"status": st}
-	body, err := json.Marshal(patch)
+	body, err := listClearingPatch("status", st)
 	if err != nil {
-		t.Fatalf("marshal: %v", err)
+		t.Fatalf("listClearingPatch: %v", err)
 	}
 
 	var got map[string]any
@@ -147,6 +146,25 @@ func TestPatchStatusBody(t *testing.T) {
 	}
 	if statusRaw["lastReconcileTime"] != "2026-06-29T12:00:00Z" {
 		t.Errorf("lastReconcileTime: want 2026-06-29T12:00:00Z, got %v", statusRaw["lastReconcileTime"])
+	}
+}
+
+// TestPatchStatusBody_ClearsEmptiedLists: after the last warehouse is stopped
+// the reconciler reports no warehouses. Without explicit [] the merge patch
+// would omit the key and the CR would keep reporting the stopped warehouse
+// as running to the control plane (ALL-185 follow-up).
+func TestPatchStatusBody_ClearsEmptiedLists(t *testing.T) {
+	body, err := listClearingPatch("status", domain.ClusterStatus{
+		LastReconcileTime: "2026-06-29T12:00:00Z",
+		AgentVersion:      "v0.1.0",
+	})
+	if err != nil {
+		t.Fatalf("listClearingPatch: %v", err)
+	}
+	for _, want := range []string{`"warehouses":[]`, `"sparkClusters":[]`, `"agentVersion":"v0.1.0"`, `"lastReconcileTime":"2026-06-29T12:00:00Z"`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("status patch body missing %s: %s", want, body)
+		}
 	}
 }
 
@@ -606,8 +624,11 @@ func TestSpecStore_PatchStatus(t *testing.T) {
 	if gotContentType != "application/merge-patch+json" {
 		t.Errorf("Content-Type = %q, want application/merge-patch+json", gotContentType)
 	}
-	if !deepEqual(t, gotBody["status"], roundTrip(t, st)) {
-		t.Errorf("status = %+v, want %+v", gotBody["status"], roundTrip(t, st))
+	// Both lists are stated explicitly even though st has none: an omitted key
+	// would leave a stopped workload's stale entry in .status (ALL-185).
+	want := map[string]any{"agentVersion": "v0.3.0", "warehouses": []any{}, "sparkClusters": []any{}}
+	if !deepEqual(t, gotBody["status"], want) {
+		t.Errorf("status = %+v, want %+v", gotBody["status"], want)
 	}
 }
 

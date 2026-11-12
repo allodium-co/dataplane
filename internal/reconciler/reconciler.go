@@ -141,13 +141,14 @@ func (s *SpecStore) createSpec(ctx context.Context, spec *clusterspec.ClusterSpe
 	return nil
 }
 
-// clearableSpecLists are the top-level clusterspec.ClusterSpec fields tagged
-// `omitempty` that a desired-state update must be able to empty. Under JSON
-// merge patch (RFC 7396) an omitted key keeps its old value, so without an
-// explicit [] stopping the last warehouse or Spark cluster never reached the
-// CR and its workload kept running (ALL-185). Nested omitempty fields (e.g.
-// SparkClusterSpec.Packages) need no entry: they live inside list elements,
-// and merge patch replaces a list wholesale.
+// clearableSpecLists are the top-level list fields, tagged `omitempty` in both
+// clusterspec.ClusterSpec and the ClusterStatus, that an update must be able
+// to empty. Under JSON merge patch (RFC 7396) an omitted key keeps its old
+// value, so without an explicit [] stopping the last warehouse or Spark
+// cluster never reached the CR's spec (ALL-185), and its stale entry stayed
+// in .status reporting "running" to the control plane forever. Nested
+// omitempty fields (e.g. SparkClusterSpec.Packages) need no entry: they live
+// inside list elements, and merge patch replaces a list wholesale.
 var clearableSpecLists = []string{"warehouses", "sparkClusters"}
 
 // specMergePatch builds the merge-patch body for .spec. It serializes spec as
@@ -155,7 +156,15 @@ var clearableSpecLists = []string{"warehouses", "sparkClusters"}
 // flows through — then states every clearableSpecLists key explicitly,
 // writing [] where omitempty dropped an empty list.
 func specMergePatch(spec *clusterspec.ClusterSpec) ([]byte, error) {
-	raw, err := json.Marshal(spec)
+	return listClearingPatch("spec", spec)
+}
+
+// listClearingPatch builds a merge-patch body {field: v}, serialising v by
+// its own JSON tags and then stating every clearableSpecLists key explicitly,
+// writing [] where omitempty dropped an empty list. Shared by the .spec and
+// .status writers so neither can strand a stale list (ALL-185).
+func listClearingPatch(field string, v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +177,7 @@ func specMergePatch(spec *clusterspec.ClusterSpec) ([]byte, error) {
 			fields[key] = json.RawMessage("[]")
 		}
 	}
-	return json.Marshal(map[string]any{"spec": fields})
+	return json.Marshal(map[string]any{field: fields})
 }
 
 // patchSpec merge-patches the ClusterSpec CR's .spec with spec — the 200
@@ -214,8 +223,7 @@ func (s *SpecStore) ApplySpec(ctx context.Context, spec *clusterspec.ClusterSpec
 }
 
 func (s *SpecStore) PatchStatus(ctx context.Context, status domain.ClusterStatus) error {
-	patch := map[string]any{"status": status}
-	body, err := json.Marshal(patch)
+	body, err := listClearingPatch("status", status)
 	if err != nil {
 		return err
 	}
