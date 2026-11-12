@@ -247,7 +247,7 @@ func (e *Executor) buildScService(clusterID, pre string) map[string]any {
 }
 
 // buildScNetworkPolicy closes the same-namespace loopback bypass left open by the
-// Envoy auth sidecar (al-5om.3): without it, any pod in the namespace could reach
+// Envoy auth sidecar: without it, any pod in the namespace could reach
 // the Spark Connect driver directly on podIP:sparkConnectInternalPort (15003) and
 // skip the sidecar's jwt_authn check entirely, since NetworkPolicy is the only
 // thing that governs traffic crossing the pod network boundary — the sidecar
@@ -356,7 +356,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		// never the auth-conditional sparkPort. When auth is enabled sparkPort is
 		// the internal upstream port (sparkConnectInternalPort, 15003), which
 		// buildScNetworkPolicy deliberately blocks from all pod-to-pod ingress to
-		// close the loopback bypass around the Envoy jwt_authn sidecar (al-5om.13)
+		// close the loopback bypass around the Envoy jwt_authn sidecar
 		// — including kubelet-sourced probe traffic, which crosses the same pod
 		// network boundary under policy-enforcing CNIs. Probing sparkConnectPort
 		// instead sidesteps that collision entirely and is arguably the better

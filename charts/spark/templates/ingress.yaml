@@ -5,10 +5,10 @@
   Enable this only if you need external gRPC access and have configured the
   nginx TCP ConfigMap passthrough.
 
-  SECURITY (al-5om.12): when auth.jwt.enabled is true, the Envoy sidecar
-  (al-5om.3) requires a Bearer token on every request. If this Ingress is
+  SECURITY: when auth.jwt.enabled is true, the Envoy sidecar
+  requires a Bearer token on every request. If this Ingress is
   ever enabled without TLS, that token would cross the external network in
-  cleartext — the same class of gap al-5om.4 fixed for Trino. Fail the render
+  cleartext — the same class of gap already fixed for Trino. Fail the render
   instead of silently producing an insecure Ingress: configure ingress.tls
   (cert-manager or an imported/wildcard cert — same shape as charts/trino and
   charts/polaris ingress.tls) before turning ingress.enabled on for any
@@ -26,13 +26,13 @@ metadata:
     {{- include "spark.labels" . | nindent 4 }}
   annotations:
     {{- /*
-      SECURITY (al-5om.12): ingress.annotations below is free-form
+      SECURITY: ingress.annotations below is free-form
       user/operator input. If we appended it after our own annotations (or
       let toYaml emit both keys), a caller could pass
       nginx.ingress.kubernetes.io/ssl-redirect: "false" and silently defeat
       the hard-redirect protection below even with ingress.tls correctly
       configured — exactly the "fail loudly, never silently forwarded in
-      cleartext" property this bead is supposed to guarantee. So we compute
+      cleartext" property this template is supposed to guarantee. So we compute
       our own security-relevant annotations first and `merge` the user's
       annotations into them with our keys taking precedence (sprig `merge`
       gives priority to the first/dest map) — user annotations can add

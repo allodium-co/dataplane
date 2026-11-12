@@ -1,5 +1,5 @@
 {{- if and .Values.auth.jwt.jwksUri (not (hasPrefix "https://" .Values.auth.jwt.jwksUri)) }}
-{{- fail (printf "auth.jwt.jwksUri must be an https:// URL (got %q) — this is Trino's JWT trust anchor and must not be fetched over plaintext HTTP (see al-7wr.1.6)" .Values.auth.jwt.jwksUri) }}
+{{- fail (printf "auth.jwt.jwksUri must be an https:// URL (got %q) — this is Trino's JWT trust anchor and must not be fetched over plaintext HTTP" .Values.auth.jwt.jwksUri) }}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -41,7 +41,7 @@ data:
     {{- if .Values.auth.jwt.jwksUri }}
     # Live JWKS endpoint (e.g. the tenant's Keycloak realm certs URL). Trino
     # polls/refreshes this on its own periodic schedule, so a rotated signing
-    # key propagates without a redeploy — see al-7wr.1. Mutually exclusive
+    # key propagates without a redeploy. Mutually exclusive
     # with key-file below.
     http-server.authentication.jwt.jwks-uri={{ .Values.auth.jwt.jwksUri }}
     {{- else }}

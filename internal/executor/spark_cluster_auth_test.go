@@ -1,6 +1,6 @@
 package executor
 
-// Tests for the Spark Connect gRPC auth wiring (al-5om.3). A TenantSpec-identity-
+// Tests for the Spark Connect gRPC auth wiring. A TenantSpec-identity-
 // configured agent fronts the Spark Connect port with an Envoy jwt_authn sidecar
 // (rebinding Spark to an internal loopback port); an agent with no identity
 // renders the legacy no-auth config (gRPC exposed directly); and the fail-closed
@@ -153,7 +153,7 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	// The Spark container's own readiness/liveness probes must target the
 	// sidecar-exposed port (sparkConnectPort), never the auth-conditional
 	// internal port (sparkConnectInternalPort) — that internal port is exactly
-	// what buildScNetworkPolicy blocks from cross-pod ingress (al-5om.13), and
+	// what buildScNetworkPolicy blocks from cross-pod ingress, and
 	// kubelet-sourced probe traffic crosses that same boundary under
 	// policy-enforcing CNIs. Probing sparkConnectPort instead relies on the pod's
 	// shared network namespace: it only succeeds once the auth-proxy sidecar is

@@ -42,11 +42,11 @@ type Config struct {
 	ControlPlaneTLS bool
 	// CABundlePEM optionally holds a mounted PEM CA bundle used to validate
 	// the control-plane server cert instead of the system root CAs
-	// (al-eee.8) — e.g. a locally-trusted/self-signed cert for a kind dev
-	// cluster's agentserver ingress (al-bgd). nil keeps today's default:
+	// — e.g. a locally-trusted/self-signed cert for a kind dev
+	// cluster's agentserver ingress. nil keeps today's default:
 	// system root CA validation. Only meaningful when ControlPlaneTLS is
-	// set; the Helm-side wiring of the mount/values is a separate bead
-	// (al-eee.10). Sourced from CONTROL_PLANE_TLS_CA_FILE.
+	// set; the Helm-side wiring of the mount/values lives in the agent chart.
+	// Sourced from CONTROL_PLANE_TLS_CA_FILE.
 	CABundlePEM []byte
 
 	ControlPlaneToken string
@@ -190,7 +190,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// TRINO_JWT_JWKS_URI is a live HTTPS endpoint Trino fetches signing
 		// keys from, enabling automatic key rotation without a pod restart.
 		// When set it takes precedence over TRINO_JWT_JWKS for Trino's
-		// key-file config (al-7wr.1.7). Spark Connect's Envoy sidecar
+		// key-file config. Spark Connect's Envoy sidecar
 		// cannot use a live URI and continues to require TRINO_JWT_JWKS if
 		// Spark auth is also needed.
 		TrinoJWTJWKSURI:      getenv("TRINO_JWT_JWKS_URI"),

@@ -86,7 +86,7 @@ func (ti TenantIdentity) validateKeySources() error {
 	// JWKSURI, when present, must use https:// so keys are always fetched over
 	// TLS. http:// would expose the key material to network interception;
 	// file:// would allow arbitrary local file reads from the Trino coordinator
-	// container. The Terraform boundary enforces the same invariant (al-7wr.1.8),
+	// container. The Terraform boundary enforces the same invariant,
 	// but defence in depth requires the Go domain layer to enforce it too.
 	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" && !strings.HasPrefix(jwksURI, "https://") {
 		return fmt.Errorf("tenant identity: jwks_uri must use the https:// scheme (got %q); http:// and file:// are not permitted", jwksURI)
@@ -195,12 +195,12 @@ const payloadInMetadataKey = "jwt_payload"
 // provides. listenPort is the exposed gRPC port Envoy owns; upstreamPort is the
 // loopback port the Spark Connect server is rebound to.
 //
-// The rendered access log also surfaces (never enforces — al-d59.3) the
+// The rendered access log also surfaces (never enforces) the
 // idp_alias/amr login-provenance claims a control-plane-issued token may carry
-// (al-d59.2's protocol mappers): forensic/detection value distinguishing a
-// federated-IdP login from a bootstrap local-user one, per the al-d59 decision
+// (set by the control plane's protocol mappers): forensic/detection value
+// distinguishing a federated-IdP login from a bootstrap local-user one, per the decision
 // that broker-realm-key compromise, not upstream-IdP chaining, is the actual
-// trust boundary. A token without the claim (pre-al-d59.2, or any token source
+// trust boundary. A token without the claim (issued before the mappers existed, or any token source
 // that never set it) still authenticates normally — the access log field is
 // simply empty; jwt_authn's accept/reject decision never looks at it.
 func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath string) (SparkConnectAuth, error) {
@@ -252,7 +252,7 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 				"local_jwks": map[string]any{"inline_string": jwksDoc},
 				// Stash the verified token's decoded claims (incl. idp_alias/amr, when
 				// present) as dynamic metadata so the access log below can surface them
-				// — detection/forensics only (al-d59.3); never consulted by jwt_authn's
+				// — detection/forensics only; never consulted by jwt_authn's
 				// own accept/reject decision, so a token without these claims still
 				// authenticates normally.
 				"payload_in_metadata": payloadInMetadataKey,
@@ -294,11 +294,11 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 		// Stdout access log (captured as container logs, same as every other
 		// workload here) recording, per request, whether the caller authenticated
 		// via a federated upstream IdP or the bootstrap local-user realm
-		// (idp_alias/amr — al-d59.2's provenance claims, surfaced via
-		// payload_in_metadata above). This is the data-plane half of al-d59.3:
+		// (idp_alias/amr — the control plane's provenance claims, surfaced via
+		// payload_in_metadata above). This is the data-plane half of provenance surfacing:
 		// forensic/detection value distinguishing login provenance, analogous to
 		// the control plane's logLoginProvenance — NOT an authorization gate. A
-		// request whose token carries no such claim (pre-al-d59.2 tokens, or any
+		// request whose token carries no such claim (older tokens, or any
 		// token source that never set it) is authenticated identically; the log
 		// fields are simply empty for it.
 		"access_log": []map[string]any{
@@ -385,7 +385,7 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 // against some key — reinforcing the per-tenant isolation the embedded-per-tenant
 // JWKS already provides structurally.
 //
-// al-d59.3 (idp_alias/amr login-provenance surfacing): unlike Spark Connect's
+// Login-provenance surfacing (idp_alias/amr): unlike Spark Connect's
 // Envoy sidecar (DeriveSparkConnectAuth), Trino's built-in JWT authenticator
 // has no config-level mechanism to pass an arbitrary claim through to a log —
 // principal-field maps exactly one claim to Trino's "user" and nothing else is
@@ -405,7 +405,7 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyFilePath string) (TrinoJWTAuth, er
 
 	// Live JWKS URI mode: Trino's key-file property accepts an HTTPS URL as well as
 	// a local file path, so the engine fetches and caches keys from the live
-	// endpoint — enabling key rotation without a pod restart (al-7wr.1).
+	// endpoint — enabling key rotation without a pod restart.
 	// When JWKSURI is set it takes precedence over the embedded JWKS file; no
 	// ConfigMap key or volume mount is needed (JWKSFile and KeyFilePath are empty).
 	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" {

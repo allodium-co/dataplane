@@ -20,7 +20,7 @@ wrong list in one message far cheaper than you can rediscover it.
 
 1. **Read the files the brief names**, including its convention examples.
    Charts and the module here carry dense comments explaining *why* a value is
-   what it is (issue keys like `al-5om.16`, `ALL-150`). Keep that style and keep
+   what it is (Linear issue keys like `ALL-150`). Keep that style and keep
    those comments accurate when you change what they describe. Load the skill
    that matches the work: `helm-charts`, `terraform-module`,
    `release-pipeline`, or a `golang-*` skill.

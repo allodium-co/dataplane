@@ -59,10 +59,10 @@ auth:
     # priority over jwksJson/key-file below: Trino fetches keys from this URI
     # and refreshes them on its own periodic schedule
     # (http-server.authentication.jwt.jwks-uri), so a rotated Keycloak signing
-    # key propagates without a chart upgrade — see al-7wr.1. Requires the
-    # dataplane namespace to reach this URI (NetworkPolicy — see al-7wr.11).
-    # Left empty by default; wired from controlplane/terraform in
-    # al-7wr.1.2/al-7wr.1.3. When empty, falls back to the static
+    # key propagates without a chart upgrade. Requires the
+    # dataplane namespace to reach this URI (NetworkPolicy).
+    # Left empty by default; wired from controlplane/terraform.
+    # When empty, falls back to the static
     # jwksJson/key-file path below.
     jwksUri: ""
     # jwksJson: embedded RFC 7517 key set (public keys) as a RAW JSON STRING.
@@ -153,9 +153,9 @@ ingress:
   # tls: cert-manager-issued or imported TLS secret(s), same shape as
   # charts/spark / charts/polaris ingress.tls.
   #
-  # al-5om.19: REQUIRED (template fails the render otherwise) once both
+  # REQUIRED (template fails the render otherwise) once both
   # ingress.enabled and auth.jwt.enabled are true — the JWT Bearer token
-  # (al-5om.1/al-5om.4) must never cross this ingress in cleartext.
+  # must never cross this ingress in cleartext.
   #
   # No deployments/data-plane/{base,local} overlay currently sets
   # trino.auth.jwt.enabled, so today this ingress is exposed with auth

@@ -32,7 +32,7 @@ deployments/data-plane/         ← base (public defaults) + local (kind dev) va
 terraform/
   modules/data-plane/                    ← the customer install module (consumes published OCI charts)
   examples/customer-root-module/         ← copy-and-fill customer root module
-  examples/allodium-reference-tiers/     ← Allodium's own dev/uat reference-tier tfvars (al-eee epic)
+  examples/allodium-reference-tiers/     ← Allodium's own dev/uat reference-tier tfvars
   harness/e2e-local/                     ← repo-internal e2e harness (not customer/reference-facing)
 test/integration/               ← Trino/Iceberg integration + CRD schema tests
 ```
@@ -74,9 +74,9 @@ MinIO, KEDA, monitoring). Check both repos out side by side, bring the cluster u
 the control-plane repo first, then run this repo's `make up-tenant TENANT=<name>` against
 it. Real deploys are Terraform against published artifacts, not `make`.
 
-`up-tenant` also runs `controlplane-ca-secret` (al-eee.14), which copies **only** the
+`up-tenant` also runs `controlplane-ca-secret`, which copies **only** the
 public cert (never the private key) written by the controlplane repo's
-`agent-gateway-tls-setup` (al-eee.12) — read straight off the sibling checkout's
+`agent-gateway-tls-setup` — read straight off the sibling checkout's
 gitignored `.tls/agent-gateway/tls.crt` — into this tenant namespace as the
 `controlplane-ingress-ca` Secret (`ca.crt` key). Kubernetes Secrets are namespace-scoped,
 so this is the only way the agent pod here can trust controlplane's local-kind ingress

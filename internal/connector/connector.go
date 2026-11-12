@@ -43,7 +43,7 @@ type Connector struct {
 	useTLS bool
 	// caBundlePEM is an optional custom CA bundle (PEM-encoded) used to validate
 	// the control-plane server certificate instead of the system root CAs — e.g.
-	// a locally-trusted/self-signed cert for a kind dev cluster (al-eee.8). Nil
+	// a locally-trusted/self-signed cert for a kind dev cluster. Nil
 	// or empty keeps the default system-root-CA validation.
 	caBundlePEM []byte
 	usage       UsageDrainer
@@ -160,7 +160,7 @@ func logRunOnceExit(err error, backoff time.Duration) {
 // validates against the host's system root CAs — the decided CA strategy for
 // a publicly-trusted cert on the external control-plane endpoint. When
 // caBundlePEM is non-empty (e.g. a locally-trusted/self-signed cert for a kind
-// dev cluster, al-eee.8), it is parsed into a custom x509.CertPool and used as
+// dev cluster), it is parsed into a custom x509.CertPool and used as
 // tls.Config.RootCAs instead, so the client trusts that CA in addition to
 // nothing else — system roots are not merged in, matching how RootCAs works.
 // If the bundle contains no valid certificates, this falls back to system

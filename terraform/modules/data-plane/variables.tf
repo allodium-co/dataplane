@@ -86,8 +86,8 @@ variable "enrollment_token" {
 # Query-path JWT identity for agent-spawned Trino warehouses. Carries the tenant's
 # TenantSpec.identity.* (issuer/audience/jwks) into the agent so it can validate
 # JWTs on the direct data-plane query path. Onboarding/control-plane populates
-# these from the same identity data the TenantSpec models (see al-5om.10, which
-# generates tfvars matching these exact names — do NOT rename without updating it).
+# these from the same identity data the TenantSpec models (the control plane's
+# tfvars generator emits tfvars matching these exact names — do NOT rename without updating it).
 # All default to a no-auth posture so existing tenants render exactly as today.
 variable "jwt_issuer" {
   description = "OIDC issuer (iss) the agent-spawned Trino warehouse validates JWTs against. Empty = no query-path JWT identity configured (today's default)."

@@ -4,9 +4,9 @@
 # `build-dataplane-images`, `seed-*`, `verify-*`, `dp-*`) and the cross-plane
 # e2e harness (`e2e-*`, `smoke-test`, `arch-test*`).
 #
-# al-eee.2: this repo does NOT own the shared local-kind cluster or any
+# This repo does NOT own the shared local-kind cluster or any
 # cluster-scoped infra (Calico, ingress-nginx, dev MinIO, KEDA, monitoring) —
-# that ownership moved to the control-plane repo in al-eee.1. Bring the
+# that ownership moved to the control-plane repo. Bring the
 # cluster up from the control-plane repo (`make cluster && make up`) first;
 # every target below assumes it is already running. There is no `cluster` /
 # `cluster-down` / `ingress` target here anymore, and make/harness.mk (the old
@@ -60,7 +60,7 @@ SPARK_IMAGE := localhost/spark-connect:4.0.0
 # helm --set-file so its commas/braces are never mangled by --set comma-splitting.
 # REQUIRE_AUTH drives BOTH compute.jwt.requireAuth (Trino) and
 # compute.spark.requireAuth (Spark Connect gRPC) — both paths reuse the same
-# tenant identity, so one switch fail-closes both (al-5om.16).
+# tenant identity, so one switch fail-closes both.
 JWT_ISSUER   ?=
 JWT_AUDIENCE ?=
 JWKS_JSON    ?=
@@ -69,11 +69,11 @@ REQUIRE_AUTH ?=
 DP_BASE  := deployments/data-plane/base
 DP_LOCAL := deployments/data-plane/local
 
-# al-eee.14: local-kind-only cross-repo CA bundle bootstrap. Kubernetes
+# Local-kind-only cross-repo CA bundle bootstrap. Kubernetes
 # Secrets are namespace- (and cluster-) scoped, so the tenant namespace's
 # agent pod can never reference controlplane's "agent-gateway-tls" Secret
 # (allodium-controlplane namespace) directly. controlplane's
-# `agent-gateway-tls-setup` (al-eee.12) already writes the PUBLIC cert (never
+# `agent-gateway-tls-setup` already writes the PUBLIC cert (never
 # the private key) to a gitignored local path in that sibling checkout; this
 # repo reads that file straight off disk — no network transfer, no shared
 # volume, just the two repos checked out side by side (this repo's README
@@ -146,14 +146,14 @@ up-tenant:
 	  echo "WORKSPACE_ID not set. Run first:" >&2; \
 	  echo "  eval \$$(make -s enroll-tenant TENANT=$(TENANT))" >&2; \
 	  exit 1; }
-	# al-eee.13 (interim): label the tenant namespace so controlplane's
+	# Interim: label the tenant namespace so controlplane's
 	# allodium-workspace NetworkPolicy can namespaceSelector-match it precisely
 	# for the direct co-located gRPC dial path (deployments/data-plane/local/
 	# allodium-dataplane-compute-values.yaml's allodium-agent.controlPlaneUrl:
 	# allodium-workspace.allodium-controlplane.svc.cluster.local:50051),
-	# instead of falling back to something looser. TEMPORARY: remove once
-	# al-eee.6 repoints the agent through the grpcIngress and the
-	# controlplane-side interim rule is retired.
+	# instead of falling back to something looser. TEMPORARY: the agent already
+	# dials through the grpcIngress; remove this once the controlplane-side
+	# interim rule (grpcIngress.allowDirectTenantAgent) is retired.
 	kubectl create namespace $(NS_TENANT) --dry-run=client -o yaml \
 		| kubectl label --local -f - allodium.io/tenant=true -o yaml \
 		| kubectl apply -f -
@@ -195,8 +195,8 @@ up-tenant:
 	@echo ""
 
 # ---------------------------------------------------------------------------
-# controlplane-ca-secret — al-eee.14: copy ONLY the public cert (never
-#   tls.key) that controlplane's `agent-gateway-tls-setup` (al-eee.12) wrote
+# controlplane-ca-secret — copy ONLY the public cert (never
+#   tls.key) that controlplane's `agent-gateway-tls-setup` wrote
 #   to its own local .tls/ working dir, into a Secret this tenant namespace's
 #   agent pod can mount as its CONTROL_PLANE_TLS_CA_FILE bundle
 #   (allodium-agent.controlPlaneTlsCaBundleSecretRef in
@@ -207,7 +207,7 @@ up-tenant:
 #   NOT best-effort: charts/allodium-agent's deployment template mounts this
 #   Secret whenever controlPlaneTlsCaBundleSecretRef.name is non-empty,
 #   regardless of controlPlaneTls's value — the local values overlay sets
-#   that name unconditionally (al-eee.14), so a missing Secret here would
+#   that name unconditionally, so a missing Secret here would
 #   leave the agent Deployment referencing a Secret that doesn't exist and
 #   the pod stuck in ContainerCreating/FailedMount. Fail fast instead, same
 #   as the ENROLLMENT_TOKEN/WORKSPACE_ID guards above: the documented bring-

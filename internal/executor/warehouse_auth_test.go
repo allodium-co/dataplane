@@ -441,7 +441,7 @@ func (f *secretFake) Post(_ context.Context, _ string, body []byte) (int, error)
 func (f *secretFake) Delete(context.Context, string) error        { return nil }
 func (f *secretFake) Patch(context.Context, string, []byte) error { return nil }
 
-// --- JWKS URI mode tests (al-7wr.1.7) ---
+// --- JWKS URI mode tests ---
 
 // TestResolveWarehouseAuth_JWKSURI verifies that a live JWKS URI wires Trino auth
 // with the URI as the key-file value (no embedded file).

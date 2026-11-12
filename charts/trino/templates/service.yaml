@@ -1,9 +1,9 @@
 # External-facing service — routes to coordinator only (web UI + query submission).
 {{- /*
-  SECURITY (al-5om.19): Trino's JWT auth (http-server.authentication.type=JWT,
-  al-5om.1/al-5om.4) sits directly on the plain-HTTP coordinator port — there
+  SECURITY: Trino's JWT auth (http-server.authentication.type=JWT)
+  sits directly on the plain-HTTP coordinator port — there
   is no TLS listener anywhere in this chart, same shape as the pre-fix
-  charts/spark/templates/spark-connect-service.yaml (al-5om.12). The
+  charts/spark/templates/spark-connect-service.yaml. The
   templates/ingress.yaml fail-guard only protects the ingress path; it never
   has to be exercised if this Service is independently set to a
   cluster-external type (LoadBalancer, NodePort), which would hand the

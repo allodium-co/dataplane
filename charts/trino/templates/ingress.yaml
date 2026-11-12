@@ -1,7 +1,7 @@
 {{- /*
-  SECURITY (al-5om.19): when auth.jwt.enabled is true, Trino requires a
-  Bearer token on every query-path request (al-5om.1/al-5om.4:
-  http-server.authentication.type=JWT). If this Ingress is ever enabled
+  SECURITY: when auth.jwt.enabled is true, Trino requires a
+  Bearer token on every query-path request
+  (http-server.authentication.type=JWT). If this Ingress is ever enabled
   without TLS, that token would cross the external network in cleartext.
   Unlike charts/spark, Trino's ingress is enabled=true by default, so this
   gap is live rather than dormant — fail the render instead of silently
@@ -21,7 +21,7 @@ metadata:
     {{- include "trino.labels" . | nindent 4 }}
   annotations:
     {{- /*
-      SECURITY (al-5om.19): ingress.annotations below is free-form
+      SECURITY: ingress.annotations below is free-form
       user/operator input. If we appended it after our own annotations (or
       let toYaml emit both keys), a caller could pass
       nginx.ingress.kubernetes.io/ssl-redirect: "false" and silently defeat
@@ -30,7 +30,7 @@ metadata:
       and `merge` the user's annotations into them with our keys taking
       precedence (sprig `merge` gives priority to the first/dest map) — user
       annotations can add anything else, but cannot override ssl-redirect
-      once TLS is on. Mirrors charts/spark/templates/ingress.yaml (al-5om.12).
+      once TLS is on. Mirrors charts/spark/templates/ingress.yaml.
     */}}
     {{- $ownAnnotations := dict }}
     {{- if .Values.ingress.tls }}

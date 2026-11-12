@@ -52,8 +52,8 @@ grep -rn 'oldKey' charts deployments terraform
   `pullPolicy: Never` exists only for local kind; never make it a default.
 - Optional blocks use `{{- with }}` / `{{- if }}`, so an empty value renders
   nothing instead of `null`.
-- Comment the *why* next to non-obvious values, with the issue key
-  (`ALL-150`, `al-5om.16`). Keep those comments true when behaviour changes.
+- Comment the *why* next to non-obvious values, with the Linear issue key
+  (`ALL-150`) when there is one. Keep those comments true when behaviour changes.
 
 ## Security checklist (reviewed on every chart PR)
 
