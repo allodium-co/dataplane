@@ -293,12 +293,12 @@ func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
 	}
 }
 
-// TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced covers al-d59.3: the
+// TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced covers login-provenance surfacing: the
 // idp_alias/amr login-provenance claims a control-plane-issued token may carry
-// (al-d59.2) are surfaced into the sidecar's access log via Envoy's
+// are surfaced into the sidecar's access log via Envoy's
 // payload_in_metadata + DYNAMIC_METADATA access log formatter, but never
 // consulted by jwt_authn's own accept/reject "requires" rule — so a token
-// without the claim (e.g. any pre-al-d59.2 token) still authenticates.
+// without the claim (e.g. any older token) still authenticates.
 func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
 	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x")
 	if err != nil {

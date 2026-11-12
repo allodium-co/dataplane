@@ -1,4 +1,4 @@
-# Allodium's own dev-tier reference deploy (al-eee epic: local kind -> dev k8s -> uat k8s
+# Allodium's own dev-tier reference deploy (local kind -> dev k8s -> uat k8s
 # -> prd k8s). Copy to dev.tfvars, fill in the CHANGE_ME values, then:
 #   terraform init
 #   terraform apply -var-file=dev.tfvars

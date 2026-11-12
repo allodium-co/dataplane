@@ -100,13 +100,13 @@ resource "helm_release" "pl_compute" {
         # passed as a raw JSON string so JWK fields are never coerced to YAML
         # types. jwksUri takes precedence over jwksJson when both are supplied —
         # Trino fetches keys live from the URI on each rotation rather than
-        # reading a static key-file baked at deploy time (see al-7wr.1).
+        # reading a static key-file baked at deploy time.
         #
         # require_auth also fail-closes the Spark Connect gRPC path
         # (compute.spark.requireAuth): Spark Connect reuses this SAME tenant
         # identity (enforced by an Envoy jwt_authn sidecar, since Spark Connect
         # has no native JWKS validation), so one identity gets one auth switch
-        # rather than a separate spark-specific toggle. See al-5om.16.
+        # rather than a separate spark-specific toggle.
         compute = {
           jwt = {
             issuer      = var.jwt_issuer

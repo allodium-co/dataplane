@@ -30,7 +30,7 @@ spec:
         - podSelector: {}
 ---
 # 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. Since
-#    al-eee.6 the agent always dials THROUGH the CP's gRPC ingress
+#    the agent always dials THROUGH the CP's gRPC ingress
 #    (controlPlaneUrl, e.g. agent-gateway.localhost:443) rather than
 #    the CP's Service DNS directly — there is no more direct-dial path.
 #    The destination shape is selected by networkPolicy.controlPlane.cidrs:
@@ -40,10 +40,10 @@ spec:
 #        (mirrors the apiserver rule below). An in-cluster namespace selector would
 #        match nothing off-cluster → default-deny would silently block the agent.
 #      - cidrs EMPTY → LOCAL co-located harness: the gRPC ingress hostname resolves
-#        (via a CoreDNS rewrite, al-eee.6) to ingress-nginx-controller's Service —
+#        (via a CoreDNS rewrite) to ingress-nginx-controller's Service —
 #        a namespace in the same kind cluster — so allow egress to THAT namespace
 #        (networkPolicy.controlPlane.namespace/port, default ingress-nginx:443),
-#        not to the control plane's own namespace (al-eee.18: the old direct-dial
+#        not to the control plane's own namespace (the old direct-dial
 #        destination is unreachable now and default-deny silently blocked it).
 #    Either way only the agent pod is opened, and only on the gateway port; all
 #    other control-plane destinations (Postgres, Keycloak internals) stay blocked.

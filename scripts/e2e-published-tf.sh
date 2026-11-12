@@ -3,8 +3,7 @@
 # path (af9z.12). Deploys/destroys ONE tenant's data plane from PUBLISHED OCI
 # charts into the local kind cluster, via terraform/harness/e2e-local.
 #
-# Wired from the root Makefile's e2e-published target (al-eee.2 flattened
-# make/e2e.mk into it) as the E2E_DEPLOY_CMD / E2E_DESTROY_CMD harness hooks.
+# Wired from the root Makefile's e2e-published target as the E2E_DEPLOY_CMD / E2E_DESTROY_CMD harness hooks.
 # The e2e harness (platform/ui/test/e2e) appends
 # WORKSPACE_ID / ENROLLMENT_TOKEN / TENANT / TFVARS_FILE to the environment.
 #

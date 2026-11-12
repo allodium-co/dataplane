@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # verify-spark-connect-auth.sh — kind-cluster integration test for the Envoy
-# jwt_authn sidecar fronting Spark Connect (al-5om.3, follow-up al-5om.11).
+# jwt_authn sidecar fronting Spark Connect.
 #
 # Deploys the standalone charts/spark dev chart with auth.jwt.enabled=true, a
 # locally-minted RSA keypair as the tenant JWKS, mints matching test JWTs, and
@@ -33,7 +33,7 @@
 #                                         backend, not just that Envoy liked
 #                                         the token).
 #
-# Checks 3-5 are forgery-coverage additions (al-5om.21): Envoy's jwt_authn
+# Checks 3-5 are forgery-coverage additions: Envoy's jwt_authn
 # filter is already vetted upstream, so these aren't chasing a suspected
 # vuln in Envoy itself -- they broaden this test's own assertions beyond the
 # single "obviously not a JWT" malformed-token case in check 2, so a
@@ -118,7 +118,7 @@ OTHER_TOKEN=$(go run "$GENTOKEN" --issuer "$OTHER_ISSUER" --audience "$OTHER_AUD
 [ -n "$OTHER_TOKEN" ] || fail "gentoken produced no JWT for the wrong-tenant case"
 pass "Minted a second, well-signed JWT for a DIFFERENT tenant (issuer=$OTHER_ISSUER)"
 
-# Forgery coverage (al-5om.21): all three reuse the tenant's OWN key
+# Forgery coverage: all three reuse the tenant's OWN key
 # (--priv-key-in "$TENANT_KEY", the same key backing $JWKS_FILE) and the
 # tenant's own issuer/audience, so each forged token's only defect is the
 # specific one under test -- not an incidental key/tenant mismatch that
@@ -238,7 +238,7 @@ else
   fail "Malformed-token probe hit a transport error instead of a gRPC status"
 fi
 
-# Forgery coverage (al-5om.21): broaden past the single "obviously not a
+# Forgery coverage: broaden past the single "obviously not a
 # JWT" malformed-token case above with three structurally valid forgeries,
 # each carrying the tenant's own issuer/audience so only the one flaw under
 # test is exercised.

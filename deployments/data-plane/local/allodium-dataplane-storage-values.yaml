@@ -1,5 +1,5 @@
 # Data plane storage — local Kind overlay.
-# Stacking order (al-eee.5): helm -f base/... -f local/... — this is the ONLY
+# Stacking order: helm -f base/... -f local/... — this is the ONLY
 # overlay allowed to re-enable chart-owned Secret creation (createSecret:true
 # below) for convenience; dev/uat/prd must never do this (see base's comment).
 allodium-dataplane-postgres:

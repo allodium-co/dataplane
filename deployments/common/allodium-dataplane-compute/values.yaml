@@ -30,7 +30,7 @@ networkPolicy:
     # out-of-the-box behavior is unchanged for anyone using it standalone;
     # deployments/data-plane/base sets this to false (the object store is an
     # external customer dependency everywhere except local-kind) and
-    # deployments/data-plane/local re-enables it — see al-eee.5.
+    # deployments/data-plane/local re-enables it.
     enabled: true
   # CIDR of the default namespace where minio-dev runs (only relevant when
   # networkPolicy.minio.enabled is true).
@@ -54,11 +54,11 @@ networkPolicy:
   #                   controlPlaneUrl through the control plane's gRPC
   #                   ingress (agent-gateway.localhost:443), which
   #                   CoreDNS rewrites to ingress-nginx-controller's Service —
-  #                   itself a namespace in the SAME kind cluster (al-eee.6),
+  #                   itself a namespace in the SAME kind cluster,
   #                   so egress is allowed to `namespace`/`port` below
   #                   (ingress-nginx:443 by default), NOT to the control
   #                   plane's own namespace directly (there is no longer a
-  #                   direct-dial path — al-eee.18).
+  #                   direct-dial path).
   #   cidrs SET    -> CROSS-CLUSTER (production): the control plane runs in a SEPARATE
   #                   cluster and the agent dials the SAME gRPC ingress, but now an
   #                   EXTERNAL endpoint (ingress / LB) reached over the internet/VPC.

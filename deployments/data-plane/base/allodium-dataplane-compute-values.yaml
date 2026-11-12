@@ -3,7 +3,7 @@
 # pre-production/production reference clusters, mirroring the shape a real
 # customer install takes).
 #
-# Overlay stacking order (al-eee.5): every deploy composes exactly two -f
+# Overlay stacking order: every deploy composes exactly two -f
 # layers, base first, then exactly one env overlay on top:
 #   helm ... -f base/allodium-dataplane-compute-values.yaml \
 #            -f <env>/allodium-dataplane-compute-values.yaml   # env = local|dev|uat|prd

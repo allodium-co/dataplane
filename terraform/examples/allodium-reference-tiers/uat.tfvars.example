@@ -1,4 +1,4 @@
-# Allodium's own uat-tier reference deploy (al-eee epic: local kind -> dev k8s -> uat k8s
+# Allodium's own uat-tier reference deploy (local kind -> dev k8s -> uat k8s
 # -> prd k8s). uat is production-like — no real customers, billing does not produce real
 # invoices — so it mirrors prd's scale and pinning discipline more closely than dev does.
 # Copy to uat.tfvars, fill in the CHANGE_ME values, then:

@@ -8,8 +8,7 @@
 // it (RFC 7515 §3.1).
 //
 // Beyond minting a valid token, gentoken can also produce three forgery
-// shapes for negative test coverage against Envoy's jwt_authn filter
-// (al-5om.21):
+// shapes for negative test coverage against Envoy's jwt_authn filter:
 //
 //   - -tamper-signature: sign normally, then flip a bit in the signature so
 //     the token is structurally valid (decodable header/claims) but the

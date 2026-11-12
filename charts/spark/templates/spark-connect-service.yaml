@@ -1,12 +1,12 @@
 {{- /*
-  SECURITY (al-5om.12): the Envoy jwt_authn sidecar (al-5om.3) that fronts
+  SECURITY: the Envoy jwt_authn sidecar that fronts
   this Service when auth.jwt.enabled=true has NO transport_socket / TLS
   configured anywhere (see internal/domain/identity.go DeriveSparkConnectAuth)
   — it only ever validates the Bearer token over plaintext HTTP/2. ClusterIP
   keeps that plaintext traffic inside the cluster network. Any other Service
   type (LoadBalancer, NodePort) hands the same plaintext Bearer-token gRPC
   port straight to the node network / an external LB with no TLS termination
-  in front of it, which is the exact cleartext-token exposure this bead
+  in front of it, which is the exact cleartext-token exposure this guard
   exists to close — and it bypasses the ingress.yaml fail-guard entirely,
   since ingress.enabled never has to be true for this to happen. There is no
   TLS knob to satisfy on this path today, so fail unconditionally rather than

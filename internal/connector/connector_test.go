@@ -43,7 +43,7 @@ func TestTransportCredentialsPlaintext(t *testing.T) {
 // skip-verify downgrade. A full handshake needs a live TLS endpoint + cert
 // fixture (none exists yet), so this asserts the credentials that get
 // dialled; the RootCAs decision itself is covered directly via tlsConfig in
-// TestTLSConfig below (al-eee.8), since credentials.TransportCredentials does
+// TestTLSConfig below, since credentials.TransportCredentials does
 // not expose the tls.Config it wraps for inspection.
 func TestTransportCredentialsTLS(t *testing.T) {
 	for _, caBundlePEM := range [][]byte{nil, mustSelfSignedCertPEM(t)} {
@@ -55,7 +55,7 @@ func TestTransportCredentialsTLS(t *testing.T) {
 }
 
 // TestTLSConfig covers both the fallback-to-system-CA path (no bundle, or an
-// unparseable one) and the custom-CA-pool path (al-eee.8): once al-bgd adds a
+// unparseable one) and the custom-CA-pool path: once the control plane adds a
 // TLS controlplane agentserver ingress with a locally-trusted/self-signed
 // cert, the agent needs RootCAs set to a pool built from the mounted CA
 // bundle instead of the (unchanged) default system root pool.

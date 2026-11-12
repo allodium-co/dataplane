@@ -31,7 +31,7 @@ image:
 sparkConnect:
   replicaCount: 1
   service:
-    # al-5om.12: REQUIRED to stay ClusterIP (template fails the render
+    # REQUIRED to stay ClusterIP (template fails the render
     # otherwise) whenever auth.jwt.enabled is true — the Envoy sidecar has
     # no TLS support, so any other Service type (LoadBalancer, NodePort)
     # would hand the plaintext Bearer-token gRPC port straight to an
@@ -53,7 +53,7 @@ sparkConnect:
 # the exposed gRPC port (15002) and validates a tenant-signed JWT before
 # forwarding to the Spark Connect server, which is rebound to a loopback-only
 # internal port (15003). This mirrors the query-path JWT auth added to Trino
-# and the agent-rendered Spark path (al-5om.1 / al-5om.3).
+# and the agent-rendered Spark path.
 #
 # jwksJson is a RAW JSON STRING (RFC 7517 `{"keys":[…]}`, public keys only) —
 # a string, not a YAML structure, so JWK field names like `n` are not coerced
@@ -135,9 +135,9 @@ ingress:
   # tls: cert-manager-issued or imported TLS secret(s), same shape as
   # charts/trino / charts/polaris ingress.tls.
   #
-  # al-5om.12: REQUIRED (template fails the render otherwise) once both
+  # REQUIRED (template fails the render otherwise) once both
   # ingress.enabled and auth.jwt.enabled are true — the Envoy sidecar
-  # (al-5om.3) puts a Bearer token on every request, and it must never cross
+  # puts a Bearer token on every request, and it must never cross
   # this ingress in cleartext.
   #
   # No deployments/data-plane/{base,local} overlay currently sets

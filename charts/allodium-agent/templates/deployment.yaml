@@ -101,7 +101,7 @@ spec:
               value: {{ .Values.controlPlaneTls | quote }}
             {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
             # Custom CA bundle to validate the control-plane server cert against
-            # (al-eee.8 / al-eee.10), mounted below from
+            # mounted below from
             # controlPlaneTlsCaBundleSecretRef. Unset by default — system root
             # CA validation, no mount, no env var (zero behavior change).
             - name: CONTROL_PLANE_TLS_CA_FILE

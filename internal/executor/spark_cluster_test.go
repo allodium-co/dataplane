@@ -10,7 +10,7 @@ import (
 
 // TestEnsureSparkClusterRunning_AppliesNetworkPolicy verifies the NetworkPolicy
 // is actually applied as part of standing up a Spark cluster, alongside the
-// ConfigMap/Service/Deployment (al-5om.13).
+// ConfigMap/Service/Deployment.
 func TestEnsureSparkClusterRunning_AppliesNetworkPolicy(t *testing.T) {
 	fake := &recordingK8s{}
 	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa"}, fake)

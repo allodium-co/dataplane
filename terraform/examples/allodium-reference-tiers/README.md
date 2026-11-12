@@ -1,7 +1,7 @@
 # Allodium reference tiers (dev / uat)
 
 Reference Terraform root for Allodium's own dev-k8s and uat-k8s environments, per the
-al-eee epic's environment ladder:
+environment ladder:
 
 ```
 local kind  -> fast iterations (inner loop; terraform/harness/e2e-local)

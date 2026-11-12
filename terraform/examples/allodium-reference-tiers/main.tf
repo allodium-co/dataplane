@@ -1,5 +1,5 @@
 # terraform/examples/allodium-reference-tiers — Allodium's OWN dev/uat reference-tier
-# examples (al-eee epic environment ladder: local kind -> dev k8s -> uat k8s -> prd k8s).
+# examples (environment ladder: local kind -> dev k8s -> uat k8s -> prd k8s).
 #
 # Sources the data-plane module LOCALLY (same reasoning as terraform/harness/e2e-local)
 # rather than by a pinned git ref, because these are repo-internal reference deploys run

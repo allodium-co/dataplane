@@ -74,7 +74,7 @@ func (e *Executor) createWarehouseResources(ctx context.Context, w domain.Wareho
 	// Provision the internal shared secret before the pods that consume it. This
 	// generates real entropy once and reuses it on every later reconcile, so the
 	// coordinator and workers agree on internal-communication.shared-secret without
-	// it being derivable from public IDs (al-5om.7).
+	// it being derivable from public IDs.
 	if auth.enabled {
 		if err := e.ensureInternalSecret(ctx, w.ID, pre); err != nil {
 			return fmt.Errorf("internal secret: %w", err)
@@ -157,7 +157,7 @@ func whLabels(warehouseID string) map[string]string {
 // over the TLS-terminated query path. The internal shared secret line is
 // required on ALL nodes once any authentication type is on — delivered via env
 // substitution so the actual value never lands in this (world-readable)
-// ConfigMap (al-5om.7). When auth is disabled, coordConfig and the returned map
+// ConfigMap. When auth is disabled, coordConfig and the returned map
 // are untouched: the no-auth legacy rendering is unchanged by construction.
 func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[string]string) {
 	if !auth.enabled {
@@ -238,7 +238,7 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		if auth.enabled {
 			// Workers do not terminate client requests, but the internal shared
 			// secret must match the coordinator on every node once auth is enabled.
-			// Same env-var indirection as the coordinator (al-5om.7).
+			// Same env-var indirection as the coordinator.
 			workerConfig += "internal-communication.shared-secret=${ENV:" + internalSecretEnvVar + "}\n"
 		}
 		data["worker-config.properties"] = workerConfig
