@@ -82,6 +82,16 @@ publish on the Registry, create the mirror repo, add a deploy key). Do the code
 part, then hand the human part back as an explicit checklist in the Linear
 comment — never mark such an issue done on the code alone.
 
+## Comments
+
+A comment explains **why** the code is the way it is, in terms that stay true
+for as long as the code does. Never put Linear IDs (`ALL-123`), old tracker
+IDs, PR numbers or change history ("added for", "fixed in", "previously",
+"was") in code, tests, YAML, HCL or scripts. That is what commit messages, PR
+titles and branch names are for, and `git blame` / `git log -L` find it from
+the line. A comment that only makes sense next to an issue is noise that goes
+stale the next time someone edits the code: state the constraint itself.
+
 ## Skills
 
 Load on demand; don't duplicate them here.
