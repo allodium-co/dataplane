@@ -46,7 +46,9 @@ networkPolicy:
 # Browser access for local kind. Services resolve at <name>.lakehouse.localhost,
 # which browsers send to loopback without any DNS setup. The certificate for
 # *.lakehouse.localhost is locally trusted (mkcert) and loaded into the
-# lakehouse-localhost-tls Secret by scripts/local-dataplane-cert.sh.
+# lakehouse-localhost-tls Secret by scripts/local-dataplane-cert.sh, run after
+# install with NAMESPACE set to this release's namespace (tenant-<name> for
+# make up-tenant).
 # workspaceOrigin is plain http only because the local control plane serves
 # its UI over http under .localhost; the chart accepts http for .localhost
 # hosts only.

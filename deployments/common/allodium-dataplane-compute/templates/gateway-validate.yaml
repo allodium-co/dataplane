@@ -49,6 +49,9 @@
 {{- if and $secretName $issuerName }}
 {{- fail "allodium-dataplane-compute: gateway.tls.secretName and gateway.tls.certManager.issuerName are both set. Choose exactly one certificate source for *.<gateway.domain>: an existing kubernetes.io/tls Secret, or a cert-manager issuer." }}
 {{- end }}
+{{- if and $secretName (or (gt (len $secretName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $secretName))) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.tls.secretName %q is not a valid Kubernetes Secret name: use lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters." $secretName) }}
+{{- end }}
 {{- if not (or $secretName $issuerName) }}
 {{- fail "allodium-dataplane-compute: gateway.domain is set but no TLS certificate source is configured. TLS is mandatory: set gateway.tls.secretName to an existing kubernetes.io/tls Secret holding a certificate for *.<gateway.domain>, or gateway.tls.certManager.issuerName to a cert-manager issuer." }}
 {{- end }}

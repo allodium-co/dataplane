@@ -104,7 +104,7 @@ variable "workspace_origin" {
 }
 
 variable "tls" {
-  description = "Certificate source for *.<dataplane_domain>. The default Secret is created by scripts/local-dataplane-cert.sh with a locally trusted mkcert certificate."
+  description = "Certificate source for *.<dataplane_domain>. The default Secret is created by scripts/local-dataplane-cert.sh (run after apply) with a locally trusted mkcert certificate."
   type = object({
     secret_name = optional(string, "")
     cert_manager = optional(object({

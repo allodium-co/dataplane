@@ -13,14 +13,22 @@
 # certificate are written to a temp dir that is removed on exit, so nothing is
 # left on disk outside the cluster and mkcert's own CA directory.
 #
+# Run it after the data plane is installed: the Secret must live in the
+# compute chart's namespace, and that namespace is owned by whatever installed
+# the chart (the Terraform module creates it and fails if it already exists),
+# so this script never creates it.
+#
 # Usage: scripts/local-dataplane-cert.sh
+#        NAMESPACE=tenant-acme scripts/local-dataplane-cert.sh   (make up-tenant TENANT=acme)
 # Optional env:
 #   KUBE_CONTEXT   kubeconfig context to target (default kind-allodium)
+#   NAMESPACE      compute namespace (default allodium-dataplane-compute, the
+#                  Terraform module's; make up-tenant installs into tenant-<name>)
 set -euo pipefail
 
 KUBE_CONTEXT="${KUBE_CONTEXT:-kind-allodium}"
 DOMAIN="lakehouse.localhost"
-NAMESPACE="allodium-dataplane-compute"
+NAMESPACE="${NAMESPACE:-allodium-dataplane-compute}"
 SECRET_NAME="lakehouse-localhost-tls"
 
 for tool in mkcert kubectl; do
@@ -46,7 +54,8 @@ mkcert -cert-file "$workdir/tls.crt" -key-file "$workdir/tls.key" \
 kctl=(kubectl --context "$KUBE_CONTEXT")
 
 if ! "${kctl[@]}" get namespace "$NAMESPACE" >/dev/null 2>&1; then
-  "${kctl[@]}" create namespace "$NAMESPACE"
+  echo "error: namespace $NAMESPACE not found in context $KUBE_CONTEXT. Install the data plane first, or set NAMESPACE to its compute namespace." >&2
+  exit 1
 fi
 
 # Rendered client-side and applied, so a second run updates the existing

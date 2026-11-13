@@ -48,6 +48,15 @@ tests:
       - failedTemplate:
           errorPattern: "both set"
 
+  - it: fails when the TLS Secret name is not a valid Kubernetes name
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: Lakehouse_TLS
+    asserts:
+      - failedTemplate:
+          errorPattern: "not a valid Kubernetes Secret name"
+
   - it: fails when no TLS source is set, because there is no plaintext option
     set:
       gateway.domain: lakehouse.acme.internal
