@@ -1,7 +1,7 @@
 ---
 name: implementer
 description: Implements one scoped unit of work in the dataplane repo — Helm charts, Terraform, GitHub workflows or the Go agent — with its tests, then gets .claude/scripts/gate.sh green before returning. Use for a single Linear issue or one slice of one. Not for exploration, planning, or multi-issue work.
-model: sonnet
+model: opus
 tools: Bash, Read, Write, Edit, Glob, Grep
 ---
 

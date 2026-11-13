@@ -1,0 +1,64 @@
+{{- /*
+  Render-time validation of the gateway inputs. This template never emits an
+  object: it only fails the render when the values in the `gateway` block
+  could not be served safely, so a bad domain, origin or certificate source
+  is caught at `helm template` / `terraform apply` rather than when the
+  gateway that consumes them is installed.
+
+  The checks run only when gateway.domain is set. An empty domain means the
+  caller has not configured browser access, and the chart renders exactly
+  what it rendered without this block.
+
+  TLS is mandatory once a domain is set: the browser carries the user's
+  token to every service under the domain, so there is no plaintext mode to
+  fall back to. The Terraform module validates the same rules with fuller
+  messages; these checks keep a direct Helm install to the same contract.
+*/}}
+{{- $gw := .Values.gateway | default dict }}
+{{- $domain := $gw.domain | default "" }}
+{{- if $domain }}
+{{- /*
+  A lowercase DNS name of at least two labels, each 1-63 chars of [a-z0-9-]
+  with no leading or trailing hyphen. Services are served at
+  <name>.<domain> under one wildcard certificate, so a wildcard, scheme,
+  port, path or trailing dot here would produce an unservable hostname.
+*/}}
+{{- if or (gt (len $domain) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $domain)) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.domain %q is not a valid parent domain. Use a lowercase DNS name of at least two labels (e.g. lakehouse.acme.internal), with no wildcard, scheme, port, path or trailing dot — services are served at <name>.<gateway.domain>." $domain) }}
+{{- end }}
+
+{{- $origin := $gw.workspaceOrigin | default "" }}
+{{- if not $origin }}
+{{- fail "allodium-dataplane-compute: gateway.domain is set but gateway.workspaceOrigin is empty. Set it to the exact origin of your workspace UI (e.g. https://acme.app.allodium.io); the gateway only accepts cross-origin requests from that origin." }}
+{{- end }}
+{{- /*
+  https is required. http is accepted only for localhost and *.localhost:
+  browsers treat those as loopback secure contexts, so the exception is
+  usable for local development and never for a real deployment.
+*/}}
+{{- $httpsOrigin := regexMatch "^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$" $origin }}
+{{- $localOrigin := regexMatch "^http://([a-z0-9]([a-z0-9.-]*[a-z0-9])?\\.)?localhost(:[0-9]{1,5})?$" $origin }}
+{{- if not (or $httpsOrigin $localOrigin) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.workspaceOrigin %q must be an origin of the form https://host[:port] with no path, trailing slash or query (e.g. https://acme.app.allodium.io). Plain http is accepted only for localhost or *.localhost." $origin) }}
+{{- end }}
+
+{{- $tls := $gw.tls | default dict }}
+{{- $secretName := $tls.secretName | default "" }}
+{{- $certManager := $tls.certManager | default dict }}
+{{- $issuerName := $certManager.issuerName | default "" }}
+{{- if and $secretName $issuerName }}
+{{- fail "allodium-dataplane-compute: gateway.tls.secretName and gateway.tls.certManager.issuerName are both set. Choose exactly one certificate source for *.<gateway.domain>: an existing kubernetes.io/tls Secret, or a cert-manager issuer." }}
+{{- end }}
+{{- if and $secretName (or (gt (len $secretName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $secretName))) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.tls.secretName %q is not a valid Kubernetes Secret name: use lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters." $secretName) }}
+{{- end }}
+{{- if not (or $secretName $issuerName) }}
+{{- fail "allodium-dataplane-compute: gateway.domain is set but no TLS certificate source is configured. TLS is mandatory: set gateway.tls.secretName to an existing kubernetes.io/tls Secret holding a certificate for *.<gateway.domain>, or gateway.tls.certManager.issuerName to a cert-manager issuer." }}
+{{- end }}
+{{- if $issuerName }}
+{{- $issuerKind := $certManager.issuerKind | default "ClusterIssuer" }}
+{{- if not (has $issuerKind (list "Issuer" "ClusterIssuer")) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.tls.certManager.issuerKind %q must be Issuer or ClusterIssuer." $issuerKind) }}
+{{- end }}
+{{- end }}
+{{- end }}

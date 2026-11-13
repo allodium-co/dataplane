@@ -127,9 +127,9 @@ func TestSample_TrinoCoordinatorAndAutoscaledWorkers(t *testing.T) {
 	}
 }
 
-func TestSample_SparkAndFrameFields(t *testing.T) {
+func TestSample_FrameFields(t *testing.T) {
 	pods := []map[string]any{
-		mkPod(map[string]string{"app.kubernetes.io/component": "spark-connect", "managed-by": "platform-agent"},
+		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "managed-by": "platform-agent"},
 			"Running", "True", "2", "4Gi"),
 	}
 	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
@@ -147,9 +147,8 @@ func TestSample_SparkAndFrameFields(t *testing.T) {
 	if rep.SampleID != "agent-1:1700000000" {
 		t.Errorf("SampleID = %q, want stable agent-1:1700000000", rep.SampleID)
 	}
-	sp := findWorkload(rep, "spark-connect", "driver")
-	if sp == nil || sp.WorkloadKind != "spark" {
-		t.Fatalf("spark workload missing/wrong: %+v", rep.Workloads)
+	if wl := findWorkload(rep, "wh-1", "coordinator"); wl == nil || wl.WorkloadKind != "trino" {
+		t.Fatalf("trino workload missing/wrong: %+v", rep.Workloads)
 	}
 }
 
@@ -313,9 +312,6 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 		// pending — excluded
 		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
 			"Pending", "False", "500m", "1Gi"),
-		// spark driver: 1 pod, 2 vCPU, 4Gi
-		mkPod(map[string]string{"app.kubernetes.io/component": "spark-connect", "managed-by": "platform-agent"},
-			"Running", "True", "2", "4Gi"),
 		// unrecognised workload — no billable labels, skipped entirely
 		mkPod(map[string]string{"app": "some-customer-thing", "managed-by": "platform-agent"},
 			"Running", "True", "8", "16Gi"),
@@ -350,13 +346,6 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 				Resources: []agentpb.ResourceUsage{
 					{ResourceType: "CPU", Quantity: 0.5, Unit: "vcpu", ReplicaCount: 2},
 					{ResourceType: "MEMORY", Quantity: 1, Unit: "gib", ReplicaCount: 2},
-				},
-			},
-			{
-				WorkloadID: "spark-connect", WorkloadKind: "spark", Component: "driver",
-				Resources: []agentpb.ResourceUsage{
-					{ResourceType: "CPU", Quantity: 2, Unit: "vcpu", ReplicaCount: 1},
-					{ResourceType: "MEMORY", Quantity: 4, Unit: "gib", ReplicaCount: 1},
 				},
 			},
 		},

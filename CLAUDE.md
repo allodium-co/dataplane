@@ -1,8 +1,9 @@
 # dataplane — agent guide
 
-The customer-run half of the Allodium lakehouse: Helm charts for the engines
-(Polaris, Trino, Spark, Postgres), the reconciler **agent** (Go 1.26, module
-`github.com/allodium-co/dataplane`, ~6.6k lines), and the Terraform module a
+The customer-run half of the Allodium lakehouse: Helm charts for Polaris,
+Postgres and the reconciler **agent** (Go 1.26, module
+`github.com/allodium-co/dataplane`, ~6.6k lines), which spawns the Trino
+warehouses and Spark Connect clusters users create, and the Terraform module a
 customer applies to install it all. Mostly YAML and HCL by volume; read
 [README.md](README.md) for the layout.
 
@@ -81,6 +82,16 @@ Several platform issues are partly **human steps** (flip a GHCR package public,
 publish on the Registry, create the mirror repo, add a deploy key). Do the code
 part, then hand the human part back as an explicit checklist in the Linear
 comment — never mark such an issue done on the code alone.
+
+## Comments
+
+A comment explains **why** the code is the way it is, in terms that stay true
+for as long as the code does. Never put Linear IDs (`ALL-123`), old tracker
+IDs, PR numbers or change history ("added for", "fixed in", "previously",
+"was") in code, tests, YAML, HCL or scripts. That is what commit messages, PR
+titles and branch names are for, and `git blame` / `git log -L` find it from
+the line. A comment that only makes sense next to an issue is noise that goes
+stale the next time someone edits the code: state the constraint itself.
 
 ## Skills
 

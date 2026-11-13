@@ -24,6 +24,8 @@ from pyiceberg.types import (
 
 POLARIS_URL = os.environ.get("POLARIS_URL", "http://localhost:8181")
 ICEBERG_REST_URL = os.environ.get("ICEBERG_REST_URL", f"{POLARIS_URL}/api/catalog")
+# TRINO_URL must reach a Trino warehouse you created in the workspace: the data
+# plane runs no Trino of its own. TPC-H rows are read from its tpch catalog.
 TRINO_URL = os.environ.get("TRINO_URL", "http://localhost:8889")
 # Object store is bring-your-own: every setting is env-driven with a MinIO
 # default. S3_ENDPOINT must be reachable from wherever this script runs.
@@ -139,7 +141,7 @@ def trino_to_arrow(table_name, columns_def, limit=10000):
     col_list = ", ".join(columns_def.keys())
     sql = f"SELECT {col_list} FROM tpch.sf1.{table_name} LIMIT {limit}"
     print(f"    Fetching {limit} rows from tpch.sf1.{table_name}...", flush=True)
-    cols, rows = trino_query(sql)
+    cols, rows = trino_query(sql, TRINO_URL)
     arrays = {}
     for i, (name, dtype) in enumerate(columns_def.items()):
         raw = [r[i] for r in rows]

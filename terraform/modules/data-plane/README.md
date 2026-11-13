@@ -10,8 +10,10 @@ control-plane credential.
 - Two namespaces: one for storage, one for compute.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace.
-- The `allodium-dataplane-compute` chart (the Polaris catalog, Trino, Spark,
-  and the reconciler agent) into the compute namespace.
+- The `allodium-dataplane-compute` chart (the Polaris catalog and the
+  reconciler agent) into the compute namespace. The agent runs the Trino
+  warehouses and Spark Connect clusters your users create; none are installed
+  by default.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 
@@ -38,6 +40,10 @@ module "data_plane" {
   control_plane_cidrs    = ["203.0.113.10/32"]
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
+
+  dataplane_domain = "lakehouse.acme.internal"
+  workspace_origin = "https://acme.app.allodium.io"
+  tls              = { secret_name = "lakehouse-tls" }
 }
 ```
 
@@ -72,6 +78,9 @@ provider "helm" {
 | `control_plane_cidrs` | CIDR(s) `control_plane_endpoint`'s DNS name resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
+| `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
+| `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
+| `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
 
 ### Optional
 
@@ -110,6 +119,31 @@ FQDN-based, an incorrect or stale CIDR here silently blocks the agent from
 ever registering. Leaving `control_plane_cidrs` empty falls back to an
 in-cluster namespace selector, which only works when the control plane runs
 in the same cluster — never in a real cross-cluster install.
+
+## Domain and TLS
+
+Your browser reaches each data-plane service directly at
+`https://<name>.<dataplane_domain>`, so the data plane needs one wildcard
+certificate for `*.<dataplane_domain>`. TLS is mandatory: there is no
+plaintext option. Provide the certificate in one of two ways through `tls`:
+
+- `secret_name`: an existing `kubernetes.io/tls` Secret in the
+  `allodium-dataplane-compute` namespace that holds a certificate (and key)
+  for `*.<dataplane_domain>`. You create and rotate it.
+- `cert_manager`: the name and kind (`ClusterIssuer`, the default, or
+  `Issuer`) of a cert-manager issuer in your cluster that issues the
+  certificate.
+
+```hcl
+tls = { secret_name = "lakehouse-tls" }
+# or
+tls = { cert_manager = { issuer_kind = "ClusterIssuer", issuer_name = "letsencrypt" } }
+```
+
+Point DNS for `*.<dataplane_domain>` at your cluster's ingress. In this
+release the chart only validates these inputs; the services are served
+under the domain once the data-plane gateway ships, and the DNS record is
+used from then on.
 
 ## Versioning
 

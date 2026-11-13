@@ -87,8 +87,6 @@ resource "helm_release" "pl_compute" {
           port    = 5432
         }
       }
-      trino = { s3 = { endpoint = var.s3_endpoint } }
-      spark = { s3 = { endpoint = var.s3_endpoint } }
       "allodium-agent" = {
         enabled         = true
         controlPlaneUrl = var.control_plane_endpoint
@@ -130,6 +128,21 @@ resource "helm_release" "pl_compute" {
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
+        }
+      }
+      # Browser access through the auth gateway at <name>.<dataplane_domain>.
+      # The chart validates this block at render time and renders nothing
+      # from it yet. certManager is null when the certificate comes from an
+      # existing Secret; the chart treats an absent issuer as "not set".
+      gateway = {
+        domain          = var.dataplane_domain
+        workspaceOrigin = var.workspace_origin
+        tls = {
+          secretName = var.tls.secret_name
+          certManager = var.tls.cert_manager == null ? null : {
+            issuerKind = var.tls.cert_manager.issuer_kind
+            issuerName = var.tls.cert_manager.issuer_name
+          }
         }
       }
     })

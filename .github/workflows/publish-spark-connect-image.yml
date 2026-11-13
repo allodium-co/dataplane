@@ -1,15 +1,14 @@
 name: Publish Spark Connect image
 
-# Builds and publishes the custom Spark Connect image (charts/spark/Dockerfile
+# Builds and publishes the custom Spark Connect image (images/spark-connect/Dockerfile
 # — apache/spark + Iceberg/S3A jars pre-staged, see that file's header) to GHCR
-# on every semver tag. Previously this image was built only locally by
-# scripts/build-spark-connect.sh into kind, so every customer install was
-# broken: charts/spark/values.yaml and the agent's compute.sparkImage both
-# pointed at localhost/*, which no customer cluster can pull (ALL-160).
+# on every semver tag. The agent's compute.sparkImage default points here, so
+# the Spark Connect clusters it spawns pull from a registry every customer
+# cluster can reach; scripts/build-spark-connect.sh is only for local kind.
 #
 # Three tags, each with a different contract:
 #   - <release version>  — the canonical, customer-facing tag. Matches the
-#     allodium-agent/spark chart appVersion stamped by the same release (see
+#     allodium-agent chart appVersion stamped by the same release (see
 #     scripts/publish-charts.sh), so chart and image versions always agree.
 #     Immutable in practice: a later release never overwrites an earlier
 #     version's tag, so a customer pinned to it is never surprised by a
@@ -47,9 +46,9 @@ jobs:
       - name: Derive Spark version from Dockerfile
         id: sparkver
         run: |
-          ver=$(grep -oP '^FROM apache/spark:\K[0-9][0-9.]*' charts/spark/Dockerfile | head -n1)
+          ver=$(grep -oP '^FROM apache/spark:\K[0-9][0-9.]*' images/spark-connect/Dockerfile | head -n1)
           if [ -z "$ver" ]; then
-            echo "::error::could not parse a Spark version from the FROM line in charts/spark/Dockerfile" >&2
+            echo "::error::could not parse a Spark version from the FROM line in images/spark-connect/Dockerfile" >&2
             exit 1
           fi
           echo "version=$ver" >> "$GITHUB_OUTPUT"
@@ -67,8 +66,8 @@ jobs:
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
-          context: charts/spark
-          file: charts/spark/Dockerfile
+          context: images/spark-connect
+          file: images/spark-connect/Dockerfile
           push: true
           platforms: linux/amd64
           tags: |

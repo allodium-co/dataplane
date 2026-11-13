@@ -1,0 +1,58 @@
+{{- if .Values.rbac.create }}
+{{- /*
+Identity for the Spark Connect drivers the agent spawns. Each driver runs in
+client mode against the in-cluster API server (spark.master=k8s://...) and
+creates, watches and deletes its own executor pods, plus the ConfigMap it hands
+those executors. The agent sets both the pod's serviceAccountName and
+spark.kubernetes.authenticate.driver.serviceAccountName from
+SPARK_SERVICE_ACCOUNT, which deployment.yaml renders from the same
+compute.sparkServiceAccount value used here, so the two cannot drift.
+*/}}
+{{- $sa := required "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount" .Values.compute.sparkServiceAccount }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-driver
+---
+# Namespace-scoped Role: executor pods live in the tenant namespace only, so no
+# ClusterRole and no cross-namespace access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-driver
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["get", "list", "watch", "create", "delete", "deletecollection", "patch"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-driver
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $sa }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

@@ -8,6 +8,9 @@
 # Safe to re-run — existing tables are replaced.
 set -euo pipefail
 
+# TRINO_URL must reach a Trino warehouse you created in the workspace: the data
+# plane runs no Trino of its own. The seed reads TPC-H rows from that
+# warehouse's tpch catalog.
 TRINO_URL="${TRINO_URL:-http://localhost:8889}"
 POLARIS_URL="${POLARIS_URL:-http://localhost:8181}"
 ICEBERG_REST_URL="${ICEBERG_REST_URL:-${POLARIS_URL}/api/catalog}"

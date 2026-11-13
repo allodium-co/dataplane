@@ -1,0 +1,129 @@
+suite: gateway validation
+templates:
+  - templates/gateway-validate.yaml
+tests:
+  - it: renders nothing and does not fail when gateway.domain is empty
+    # An install that has not configured browser access must render exactly
+    # as it does without the gateway block.
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts an existing TLS Secret as the certificate source
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts a cert-manager issuer as the certificate source
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.certManager.issuerKind: Issuer
+      gateway.tls.certManager.issuerName: acme-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts a Secret source when certManager is null, as the Terraform module renders it
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.tls.certManager: null
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when both TLS sources are set
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.tls.certManager.issuerName: acme-ca
+    asserts:
+      - failedTemplate:
+          errorPattern: "both set"
+
+  - it: fails when the TLS Secret name is not a valid Kubernetes name
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: Lakehouse_TLS
+    asserts:
+      - failedTemplate:
+          errorPattern: "not a valid Kubernetes Secret name"
+
+  - it: fails when no TLS source is set, because there is no plaintext option
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+    asserts:
+      - failedTemplate:
+          errorPattern: "TLS is mandatory"
+
+  - it: fails on an unknown cert-manager issuer kind
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.certManager.issuerKind: Certificate
+      gateway.tls.certManager.issuerName: acme-ca
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be Issuer or ClusterIssuer"
+
+  - it: fails when the workspace origin is missing
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "workspaceOrigin is empty"
+
+  - it: fails on a plain http origin that is not localhost
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: http://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "Plain http is accepted only for localhost"
+
+  - it: fails on an origin with a trailing slash
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io/
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "no path, trailing slash or query"
+
+  - it: accepts a plain http origin under .localhost for local development
+    set:
+      gateway.domain: lakehouse.localhost
+      gateway.workspaceOrigin: http://app.localhost
+      gateway.tls.secretName: lakehouse-localhost-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails on a wildcard domain
+    set:
+      gateway.domain: "*.lakehouse.acme.internal"
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "is not a valid parent domain"
+
+  - it: fails on a single-label domain
+    set:
+      gateway.domain: lakehouse
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "is not a valid parent domain"

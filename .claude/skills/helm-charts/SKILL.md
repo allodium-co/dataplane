@@ -9,9 +9,9 @@ description: How this repo's Helm charts are built, layered and tested — subch
 
 | Path | What | Published? |
 |---|---|---|
-| `charts/polaris`, `trino`, `spark`, `allodium-agent`, `allodium-dataplane-postgres` | Engine subcharts | Yes, to GHCR, standalone and inside an umbrella |
+| `charts/polaris`, `allodium-agent`, `allodium-dataplane-postgres` | Subcharts. The agent spawns Trino warehouses and Spark Connect clusters at runtime; neither has a chart | Yes, to GHCR, standalone and inside an umbrella |
 | `charts/keda`, `charts/minio` | Dev/cluster infra (minio is dev-only; customers bring S3) | No |
-| `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + trino + spark + agent, plus NetworkPolicies | Yes — what customers install |
+| `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + agent, plus NetworkPolicies | Yes — what customers install |
 | `deployments/common/allodium-dataplane-storage` | Umbrella: postgres | Yes |
 | `deployments/data-plane/base/*-values.yaml` | Public defaults layered on the umbrellas | Repo only |
 | `deployments/data-plane/local/*-values.yaml` | Local-kind overlay on top of base | Repo only |
@@ -28,7 +28,7 @@ When you add or rename a value, follow it through every layer that sets it:
 
 1. `charts/<sub>/values.yaml` — the default, with a comment explaining it.
 2. `deployments/common/<umbrella>/values.yaml` — under the subchart's key
-   (`trino:`, `allodium-agent:`…). `fullnameOverride` is set here so service
+   (`polaris:`, `allodium-agent:`…). `fullnameOverride` is set here so service
    names stay stable across release names; don't remove it.
 3. `deployments/data-plane/base/` and `local/` — environment defaults.
 4. `terraform/modules/data-plane/main.tf` — the `yamlencode({...})` values the

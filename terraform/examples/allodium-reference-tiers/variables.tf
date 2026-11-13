@@ -104,3 +104,26 @@ variable "agent_id" {
   type        = string
   default     = ""
 }
+
+# Browser access -------------------------------------------------------------------
+
+variable "dataplane_domain" {
+  description = "[tier-specific] Parent domain this tier's data-plane services are served under; each service is reached at <name>.<dataplane_domain>. Each tier gets its own domain and wildcard certificate."
+  type        = string
+}
+
+variable "workspace_origin" {
+  description = "[tier-specific] Exact https origin of this tier's workspace UI in the control plane; the gateway accepts cross-origin requests from it only."
+  type        = string
+}
+
+variable "tls" {
+  description = "[tier-specific] Source of the certificate for *.<dataplane_domain>; TLS is mandatory. Set exactly one of secret_name (an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace) or cert_manager (a cert-manager issuer)."
+  type = object({
+    secret_name = optional(string, "")
+    cert_manager = optional(object({
+      issuer_kind = optional(string, "ClusterIssuer")
+      issuer_name = string
+    }), null)
+  })
+}

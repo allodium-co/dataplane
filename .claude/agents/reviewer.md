@@ -1,7 +1,7 @@
 ---
 name: reviewer
 description: Read-only independent review of an integrated dataplane pull request (charts, Terraform, workflows, Go agent) before a human merges it. Returns a blocking/non-blocking verdict. Cannot edit files.
-model: sonnet
+model: opus
 tools: Bash, Read, Glob, Grep
 ---
 

@@ -124,7 +124,7 @@ E2E_TF_ROOT        ?= terraform/harness/e2e-local
 # ---------------------------------------------------------------------------
 # up-tenant — deploy the data-plane stack into namespace tenant-<TENANT>.
 # Both allodium-dataplane-storage (Postgres) and allodium-dataplane-compute
-# (Polaris, Trino, Spark, Agent) land in the same tenant namespace so intra-tenant
+# (Polaris, Agent) land in the same tenant namespace so intra-tenant
 # service DNS is simple.
 #
 # Usage:
@@ -241,16 +241,14 @@ down-tenant:
 
 # ---------------------------------------------------------------------------
 # build-dataplane-images — build & load the data-plane images (spark, agent)
-#   into the kind cluster. Pass TENANT=<name> to also restart those deployments
-#   in that tenant namespace.
+#   into the kind cluster. Pass TENANT=<name> to also restart the agent
+#   deployment in that tenant namespace. Spark Connect clusters the agent has
+#   already spawned keep their image until they are recreated.
 # ---------------------------------------------------------------------------
 build-dataplane-images:
 	@echo "==> Building spark-connect"
-	podman build -t $(SPARK_IMAGE) charts/spark
+	podman build -t $(SPARK_IMAGE) images/spark-connect
 	podman save $(SPARK_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
-	@if [ -n "$(TENANT)" ]; then \
-	  kubectl rollout restart deployment/spark-connect -n $(NS_TENANT) 2>/dev/null || true; \
-	fi
 	@echo "==> Building allodium-agent"
 	podman build -f Dockerfile -t $(AGENT_IMAGE) .
 	podman save $(AGENT_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)

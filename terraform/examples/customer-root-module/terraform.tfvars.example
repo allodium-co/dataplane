@@ -8,6 +8,18 @@ s3_region     = "us-east-1"
 
 postgres_password = "CHANGE_ME"
 
+# Services are served at <name>.lakehouse.acme.internal. Point DNS for
+# *.lakehouse.acme.internal at your cluster's ingress.
+dataplane_domain = "lakehouse.acme.internal"
+workspace_origin = "https://acme.app.allodium.io"
+
+# Certificate for *.lakehouse.acme.internal. TLS is mandatory; set exactly one
+# source. Either an existing kubernetes.io/tls Secret in the
+# allodium-dataplane-compute namespace:
+tls = { secret_name = "lakehouse-tls" }
+# or a cert-manager issuer that issues it:
+# tls = { cert_manager = { issuer_kind = "ClusterIssuer", issuer_name = "letsencrypt" } }
+
 # control_plane_endpoint, workspace_id, and enrollment_token are NOT set here —
 # they come from the allodium-<workspace>.auto.tfvars file you download from
 # the accounts portal. Drop that file in this directory unchanged; Terraform

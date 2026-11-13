@@ -123,3 +123,79 @@ variable "require_auth" {
   type        = bool
   default     = false
 }
+
+# Browser access. The browser reaches each data-plane service directly at
+# https://<name>.<dataplane_domain>, through an auth gateway that serves every
+# name under one wildcard certificate for *.<dataplane_domain>. These three
+# inputs are passed to the compute chart's gateway block, which validates
+# them; no object is rendered from them until the gateway ships.
+
+variable "dataplane_domain" {
+  description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain> under one wildcard certificate for *.<dataplane_domain> (see tls). A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."
+  type        = string
+  nullable    = false
+
+  validation {
+    # Each label is 1-63 chars of [a-z0-9-] with no leading or trailing
+    # hyphen; at least two labels so the wildcard *.<dataplane_domain> is
+    # never a bare top-level name.
+    condition     = length(var.dataplane_domain) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", var.dataplane_domain))
+    error_message = "dataplane_domain must be a lowercase DNS name of at least two labels (e.g. lakehouse.acme.internal): each label 1-63 characters of a-z, 0-9 and '-', not starting or ending with '-', at most 253 characters in total, with no wildcard, scheme, port, path or trailing dot."
+  }
+}
+
+variable "workspace_origin" {
+  description = "Exact origin of your workspace UI in the hosted control plane, e.g. https://acme.app.allodium.io. The gateway accepts cross-origin browser requests from this origin only. Format scheme://host[:port], with no path, trailing slash or query. The scheme must be https. The only exception is http for localhost or a *.localhost host: browsers treat those as loopback secure contexts, so the exception is usable for local development and cannot serve a real deployment."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z]+://[^/?#]+$", var.workspace_origin))
+    error_message = "workspace_origin must be an origin of the form scheme://host[:port] (e.g. https://acme.app.allodium.io), with no path, trailing slash, query or fragment."
+  }
+
+  validation {
+    condition = (
+      can(regex("^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$", var.workspace_origin)) ||
+      can(regex("^http://([a-z0-9]([a-z0-9.-]*[a-z0-9])?\\.)?localhost(:[0-9]{1,5})?$", var.workspace_origin))
+    )
+    error_message = "workspace_origin must use https with a lowercase host (e.g. https://acme.app.allodium.io). Plain http is accepted only for localhost or a *.localhost host, for local development."
+  }
+}
+
+variable "tls" {
+  description = <<-EOT
+    Source of the certificate for *.<dataplane_domain>. TLS is mandatory; there is no plaintext option. Set exactly one of:
+      secret_name  - an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace that holds a certificate for *.<dataplane_domain>.
+      cert_manager - a cert-manager issuer (issuer_kind Issuer or ClusterIssuer, default ClusterIssuer; issuer_name required) that will issue that certificate.
+    Example: { secret_name = "lakehouse-tls" } or { cert_manager = { issuer_name = "acme-ca" } }.
+  EOT
+  type = object({
+    secret_name = optional(string, "")
+    cert_manager = optional(object({
+      issuer_kind = optional(string, "ClusterIssuer")
+      issuer_name = string
+    }), null)
+  })
+  nullable = false
+
+  validation {
+    condition     = (var.tls.secret_name != "") != (var.tls.cert_manager != null)
+    error_message = "tls must set exactly one certificate source: secret_name (an existing kubernetes.io/tls Secret) or cert_manager (a cert-manager issuer). TLS is mandatory, so setting neither is not allowed."
+  }
+
+  validation {
+    condition     = var.tls.secret_name == "" || (length(var.tls.secret_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.tls.secret_name)))
+    error_message = "tls.secret_name must be a valid Kubernetes Secret name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+
+  validation {
+    condition     = var.tls.cert_manager == null ? true : contains(["Issuer", "ClusterIssuer"], var.tls.cert_manager.issuer_kind)
+    error_message = "tls.cert_manager.issuer_kind must be Issuer or ClusterIssuer."
+  }
+
+  validation {
+    condition     = var.tls.cert_manager == null ? true : var.tls.cert_manager.issuer_name != ""
+    error_message = "tls.cert_manager.issuer_name must name the cert-manager issuer that issues the certificate for *.<dataplane_domain>."
+  }
+}

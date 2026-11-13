@@ -122,7 +122,7 @@ jobs:
             fi
           done
 
-      - name: Lint + template umbrellas
+      - name: Lint + unittest + template umbrellas
         run: |
           set -euo pipefail
           # The umbrellas are what customers install (published to OCI,
@@ -137,6 +137,13 @@ jobs:
             echo "::group::helm lint ${name}"
             helm lint "$u"
             echo "::endgroup::"
+            # Umbrella unittests run after the dependency build: they render
+            # the umbrella's own templates with its subcharts in charts/.
+            if [ -d "${u}tests" ]; then
+              echo "::group::helm unittest ${name}"
+              helm unittest "$u"
+              echo "::endgroup::"
+            fi
             echo "::group::helm template ${name} (base)"
             helm template ci "$u" -f "deployments/data-plane/base/${name}-values.yaml" >/dev/null
             echo "::endgroup::"
@@ -219,8 +226,8 @@ jobs:
       - name: Build spark-connect image (no push)
         uses: docker/build-push-action@v6
         with:
-          context: charts/spark
-          file: charts/spark/Dockerfile
+          context: images/spark-connect
+          file: images/spark-connect/Dockerfile
           push: false
           platforms: linux/amd64
           cache-from: type=gha,scope=spark-connect

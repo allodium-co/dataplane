@@ -20,6 +20,10 @@ postgres_password     = "CHANGE_ME"
 postgres_storage_size = "50Gi"     # sized closer to prd so storage behavior under load is representative
 storage_class          = ""        # empty = cluster default; set only if the uat cluster needs a specific StorageClass
 
+dataplane_domain = "CHANGE_ME"     # parent domain for uat's services; DNS *.<domain> -> the uat cluster's ingress
+workspace_origin = "CHANGE_ME"     # https origin of uat's workspace UI
+tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_name = "CHANGE_ME" } }
+
 control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block uat's control-plane endpoint resolves to
 
 # control_plane_endpoint, workspace_id, and enrollment_token are NOT set here — they come

@@ -33,8 +33,6 @@ trap 'rm -rf "$OUT_DIR"' EXIT
 # package and a new manual step; it is not covered by any existing flip.
 STANDALONE_CHARTS=(
   "$REPO_ROOT/charts/polaris"
-  "$REPO_ROOT/charts/trino"
-  "$REPO_ROOT/charts/spark"
   "$REPO_ROOT/charts/allodium-agent"
   "$REPO_ROOT/charts/allodium-dataplane-postgres"
 )
@@ -53,16 +51,11 @@ done
 # the image tag as `.Values.image.tag | default .Chart.AppVersion`, so this
 # makes the published chart reference the matching pinned agent image
 # (published by .github/workflows/publish-agent-image.yml on the same tag).
+# The agent's compute.sparkImage default derives its tag from the same
+# AppVersion, so spawned Spark Connect clusters use the image
+# .github/workflows/publish-spark-connect-image.yml publishes on this tag.
 echo "==> Pinning allodium-agent appVersion to $VERSION"
 yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/charts/allodium-agent/Chart.yaml"
-
-# Same for spark (ALL-160): its image tag also defaults to .Chart.AppVersion,
-# matching the Spark Connect image published by
-# .github/workflows/publish-spark-connect-image.yml on the same tag. The
-# agent's own compute.sparkImage default also derives from the agent chart's
-# AppVersion (set above), which is why both are stamped to the same $VERSION.
-echo "==> Pinning spark appVersion to $VERSION"
-yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/charts/spark/Chart.yaml"
 
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
 for u in "${UMBRELLAS[@]}"; do

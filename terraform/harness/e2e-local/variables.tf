@@ -88,3 +88,29 @@ variable "control_plane_cidrs" {
   type        = list(string)
   default     = []
 }
+
+# Browser access (defaults match deployments/data-plane/local) -----------------
+
+variable "dataplane_domain" {
+  description = "Parent domain the data-plane services are served under. lakehouse.localhost resolves to loopback in browsers with no DNS setup."
+  type        = string
+  default     = "lakehouse.localhost"
+}
+
+variable "workspace_origin" {
+  description = "Origin of the local workspace UI. Plain http is accepted only because the host is under .localhost."
+  type        = string
+  default     = "http://app.localhost"
+}
+
+variable "tls" {
+  description = "Certificate source for *.<dataplane_domain>. The default Secret is created by scripts/local-dataplane-cert.sh (run after apply) with a locally trusted mkcert certificate."
+  type = object({
+    secret_name = optional(string, "")
+    cert_manager = optional(object({
+      issuer_kind = optional(string, "ClusterIssuer")
+      issuer_name = string
+    }), null)
+  })
+  default = { secret_name = "lakehouse-localhost-tls" }
+}

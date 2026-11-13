@@ -3,8 +3,9 @@
 #
 # Usage:  bash scripts/build-spark-connect.sh
 #
-# The resulting image (spark-connect:4.0.0) is used by charts/spark/ for
-# the Spark Connect gRPC server pod.
+# The resulting image (localhost/spark-connect:4.0.0) is what the agent spawns
+# Spark Connect clusters from in local kind (allodium-agent.compute.sparkImage
+# in deployments/data-plane/local).
 
 set -euo pipefail
 
@@ -13,7 +14,7 @@ IMAGE_TAG="4.0.0"
 KIND_CLUSTER="allodium"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DOCKERFILE_DIR="${SCRIPT_DIR}/../charts/spark"
+DOCKERFILE_DIR="${SCRIPT_DIR}/../images/spark-connect"
 
 echo "==> Building ${IMAGE_NAME}:${IMAGE_TAG} ..."
 podman build -t "${IMAGE_NAME}:${IMAGE_TAG}" "${DOCKERFILE_DIR}"

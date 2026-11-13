@@ -2,14 +2,8 @@ dependencies:
 - name: polaris
   repository: file://../../../charts/polaris
   version: 0.1.0
-- name: trino
-  repository: file://../../../charts/trino
-  version: 0.1.4
-- name: spark
-  repository: file://../../../charts/spark
-  version: 0.2.2
 - name: allodium-agent
   repository: file://../../../charts/allodium-agent
   version: 0.1.2
-digest: sha256:e5d9b1499c53487c96051879c4140014983543d8ebfb7ac50ec4a2c9ccfd5be0
-generated: "2026-07-21T23:32:07.403647+02:00"
+digest: sha256:f0aeba90ba59e9c0ec93ac277f348648fc0245aacd712a109c3d05f7bfb2bcde
+generated: "2026-11-13T19:29:13.181362+01:00"

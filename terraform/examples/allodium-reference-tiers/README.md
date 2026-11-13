@@ -61,6 +61,7 @@ short version:
 | `postgres_storage_size` | yes | dev runs smaller; uat sizes closer to prd |
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |
 | `control_plane_cidrs` | yes | each tier's control plane resolves to a different address |
+| `dataplane_domain`, `workspace_origin`, `tls` | yes | each tier has its own domain, wildcard certificate and workspace UI origin |
 | `kubeconfig_path` | structural | same path convention on every runner; `kube_context` is what actually changes cluster |
 | `chart_registry` | structural | same OCI registry for every tier |
 | `s3_region` | structural | same default unless a tier's bucket genuinely lives elsewhere |
