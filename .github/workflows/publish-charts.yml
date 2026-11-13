@@ -48,13 +48,12 @@ jobs:
           helm pull "oci://${REGISTRY}/allodium-dataplane-compute" --version "$VERSION" --untar
           helm template smoke-test allodium-dataplane-compute --set allodium-agent.enabled=true > rendered.yaml
 
-          # ALL-160: a published chart must never default to the localhost/*
-          # kind-only Spark Connect image or Never pull policy — those broke
-          # every customer install until the chart defaults were fixed to
-          # point at the image published by
-          # .github/workflows/publish-spark-connect-image.yml on this same
-          # tag. Guard both the spark Deployment's image and the agent's
-          # SPARK_IMAGE env var.
+          # A published chart must never default to the localhost/*
+          # kind-only Spark Connect image or Never pull policy: no customer
+          # cluster can pull those. The agent's SPARK_IMAGE env var is what
+          # spawned Spark Connect clusters run, so it has to name the image
+          # .github/workflows/publish-spark-connect-image.yml published on
+          # this same tag.
           if ! grep -q "ghcr.io/${{ github.repository }}/spark-connect:${VERSION}" rendered.yaml; then
             echo "::error::rendered compute umbrella does not reference the published spark-connect:${VERSION} image" >&2
             exit 1

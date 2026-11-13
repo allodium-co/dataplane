@@ -1,6 +1,0 @@
-apiVersion: v2
-name: trino
-description: Single-node Trino with Unity Catalog Iceberg REST connector
-type: application
-version: 0.1.4
-appVersion: "469"

@@ -13,9 +13,9 @@ tests:
             type: Recreate
 
   - it: SPARK_IMAGE defaults to sparkImageRepository pinned to the chart appVersion
-    # ALL-160: compute.sparkImage is empty by default, so the agent spawns
-    # named Spark Connect clusters using the published image — the same
-    # publish-charts.sh-stamped appVersion as charts/spark's own default.
+    # compute.sparkImage is empty by default, so the agent spawns named Spark
+    # Connect clusters from the published image at the appVersion
+    # publish-charts.sh stamps to the release version.
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -32,3 +32,14 @@ tests:
           content:
             name: SPARK_IMAGE
             value: "ghcr.io/example/custom-spark:1.2.3"
+
+  - it: SPARK_SERVICE_ACCOUNT carries compute.sparkServiceAccount
+    # spark-rbac.yaml names the driver ServiceAccount from the same value.
+    set:
+      compute.sparkServiceAccount: custom-spark
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_SERVICE_ACCOUNT
+            value: "custom-spark"

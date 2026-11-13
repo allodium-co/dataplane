@@ -226,8 +226,8 @@ jobs:
       - name: Build spark-connect image (no push)
         uses: docker/build-push-action@v6
         with:
-          context: charts/spark
-          file: charts/spark/Dockerfile
+          context: images/spark-connect
+          file: images/spark-connect/Dockerfile
           push: false
           platforms: linux/amd64
           cache-from: type=gha,scope=spark-connect

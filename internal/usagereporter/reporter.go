@@ -192,8 +192,7 @@ type groupAgg struct {
 
 // classify maps a pod's labels to (workloadID, kind, component). Returns an
 // empty kind for pods that are not a billable workload. Trino warehouses carry
-// app=trino-warehouse + warehouse-id (+ role=worker for the worker pool); Spark
-// carries app.kubernetes.io/component=spark-connect.
+// app=trino-warehouse + warehouse-id (+ role=worker for the worker pool).
 func classify(labels map[string]string) (id, kind, component string) {
 	if labels["app"] == "trino-warehouse" || labels["warehouse-id"] != "" {
 		comp := "coordinator"
@@ -201,9 +200,6 @@ func classify(labels map[string]string) (id, kind, component string) {
 			comp = "worker"
 		}
 		return labels["warehouse-id"], "trino", comp
-	}
-	if labels["app.kubernetes.io/component"] == "spark-connect" {
-		return "spark-connect", "spark", "driver"
 	}
 	return "", "", ""
 }

@@ -124,8 +124,8 @@ spec:
           port: 9000
 {{- end }}
 ---
-# 6. Allow ingress from the ingress-nginx controller so Trino and Polaris are
-#    reachable via their Ingress resources (trino.localhost, polaris.localhost).
+# 6. Allow ingress from the ingress-nginx controller so Polaris is reachable
+#    via its Ingress resource (polaris.localhost).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -20,15 +20,14 @@ internal/  cmd/            ← the data-plane agent (Go module github.com/allodi
   cmd/agent/main.go        ← agent entrypoint
 charts/
   polaris/                 ← Apache Polaris Iceberg REST catalog
-  trino/                   ← SQL query engine
-  spark/                   ← Spark Connect gRPC server
-  allodium-agent/          ← the reconciler agent
+  allodium-agent/          ← the reconciler agent (spawns Trino warehouses and Spark Connect clusters)
   allodium-dataplane-postgres/
   keda/ minio/             ← dev/runtime infra (minio is dev-only; customers bring their own S3)
 deployments/common/
-  allodium-dataplane-compute/   ← umbrella: polaris + trino + spark + agent (published to OCI)
+  allodium-dataplane-compute/   ← umbrella: polaris + agent (published to OCI)
   allodium-dataplane-storage/   ← umbrella: dataplane-postgres (published to OCI)
 deployments/data-plane/         ← base (public defaults) + local (kind dev) values
+images/spark-connect/           ← Spark Connect image the agent spawns clusters from
 terraform/
   modules/data-plane/                    ← the customer install module (consumes published OCI charts)
   examples/customer-root-module/         ← copy-and-fill customer root module

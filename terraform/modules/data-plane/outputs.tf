@@ -4,7 +4,7 @@ output "storage_namespace" {
 }
 
 output "compute_namespace" {
-  description = "Kubernetes namespace the allodium-dataplane-compute chart (Polaris, Trino, Spark, the agent) is installed into."
+  description = "Kubernetes namespace the allodium-dataplane-compute chart (Polaris, the agent) is installed into."
   value       = kubernetes_namespace.pl_compute.metadata[0].name
 }
 

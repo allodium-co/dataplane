@@ -5,15 +5,6 @@ polaris:
   fullnameOverride: polaris
   replicaCount: 1
 
-trino:
-  fullnameOverride: trino
-  worker:
-    replicaCount: 0   # scale via KEDA; start with no workers
-
-spark:
-  fullnameOverride: spark   # service.yaml appends -connect → final name: spark-connect
-  replicaCount: 1
-
 # Agent is disabled by default.
 # Enable and configure per data-plane deployment.
 allodium-agent:

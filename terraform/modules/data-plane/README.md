@@ -10,8 +10,10 @@ control-plane credential.
 - Two namespaces: one for storage, one for compute.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace.
-- The `allodium-dataplane-compute` chart (the Polaris catalog, Trino, Spark,
-  and the reconciler agent) into the compute namespace.
+- The `allodium-dataplane-compute` chart (the Polaris catalog and the
+  reconciler agent) into the compute namespace. The agent runs the Trino
+  warehouses and Spark Connect clusters your users create; none are installed
+  by default.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 

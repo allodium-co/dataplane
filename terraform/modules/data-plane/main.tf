@@ -87,8 +87,6 @@ resource "helm_release" "pl_compute" {
           port    = 5432
         }
       }
-      trino = { s3 = { endpoint = var.s3_endpoint } }
-      spark = { s3 = { endpoint = var.s3_endpoint } }
       "allodium-agent" = {
         enabled         = true
         controlPlaneUrl = var.control_plane_endpoint

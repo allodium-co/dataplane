@@ -67,7 +67,6 @@ helm upgrade --install "$REL" "$CHART" -n "$NS" \
   --set polaris.catalogCredentials.rootSecret= \
   --set networkPolicy.enabled=$NP_ENABLED \
   --set polaris.ingress.enabled=false \
-  --set trino.ingress.enabled=false \
   --timeout 5m --wait=false >/dev/null
 kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=polaris -n "$NS" --timeout=180s >/dev/null 2>&1 || true
 

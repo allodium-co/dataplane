@@ -36,7 +36,8 @@ bootstrap:
 # Catalog OAuth2 credentials (root principal + Trino service principal),
 # delivered via a Kubernetes Secret instead of a plaintext literal in this
 # chart. The Secret is the single source of truth: this chart's deployment and
-# bootstrap jobs, plus the spark and trino charts, all read from it by name.
+# bootstrap jobs, plus the allodium-agent chart (compute.catalogCredentialSecret,
+# for the warehouses and clusters it spawns), all read from it by name.
 #
 #   create=true  → this chart owns the Secret (default). Leave rootSecret /
 #                  trinoSecret empty to auto-generate a random secret on first

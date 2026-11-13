@@ -76,7 +76,7 @@ polaris:
     # AWS_SECRET_ACCESS_KEY env vars (charts/polaris/templates/deployment.yaml)
     # are used for its own object-store credential vending, so local/ must
     # repopulate them with MinIO's real local-kind root credentials, same as
-    # trino/spark below and allodium-agent.compute.s3AccessKey/s3SecretKey
+    # allodium-agent.compute.s3AccessKey/s3SecretKey below
     # — must match the literal rootUser/rootPassword controlplane's
     # minio-dev-deploy Makefile target actually starts MinIO with.
     accessKey: "root"
@@ -95,67 +95,6 @@ polaris:
     enabled: true
     className: nginx
     host: polaris.localhost
-
-trino:
-  coordinator:
-    heapSizeGb: 2
-    maxQueryMemoryPerNode: "768MB"
-    heapHeadroom: "512MB"
-    resources:
-      requests:
-        memory: "1.5Gi"
-        cpu: "500m"
-      limits:
-        memory: "3Gi"
-  worker:
-    resources:
-      requests:
-        memory: "1.5Gi"
-        cpu: "500m"
-      limits:
-        memory: "3Gi"
-  ingress:
-    enabled: true
-    className: nginx
-    host: trino.localhost
-  s3:
-    endpoint: "http://minio.default.svc.cluster.local:9000"
-    # base/ blanks accessKey/secretKey (to shadow charts/trino's own
-    # minioadmin chart default outside local/), but never re-populated here.
-    # Trino's coordinator eagerly initializes its Iceberg REST catalog's
-    # S3FileSystemFactory at boot (separate from OAuth2/REST-catalog metadata
-    # credential vending, which doesn't cover raw S3 I/O) and crash-loops with
-    # "Access key ID cannot be blank" if these are left blank. Must match the
-    # literal rootUser/rootPassword controlplane's minio-dev-deploy Makefile
-    # target actually starts this MinIO instance with (see
-    # ../controlplane/Makefile), same value as allodium-agent.compute.s3AccessKey/
-    # s3SecretKey below.
-    accessKey: "root"
-    secretKey: "s3cr3t123"
-
-spark:
-  image:
-    repository: "localhost/spark-connect"
-    tag: "4.0.0"
-    pullPolicy: Never
-  sparkConnect:
-    resources:
-      requests:
-        memory: "1Gi"
-        cpu: "500m"
-      limits:
-        memory: "2Gi"
-  s3:
-    endpoint: "http://minio.default.svc.cluster.local:9000"
-    # base/ blanks accessKey/secretKey (to shadow charts/spark's own
-    # minioadmin chart default outside local/), never re-populated here.
-    # Spark's Iceberg/S3A filesystem config needs static accessKey/secretKey
-    # for the same reason as trino.s3 above. Must match the literal
-    # rootUser/rootPassword controlplane's minio-dev-deploy Makefile target
-    # actually starts this MinIO instance with, same value as
-    # allodium-agent.compute.s3AccessKey/s3SecretKey below.
-    accessKey: "root"
-    secretKey: "s3cr3t123"
 
 allodium-agent:
   enabled: true
@@ -202,10 +141,3 @@ allodium-agent:
     s3SecretKey: "s3cr3t123"
   reconciler:
     clusterSpecName: "default"
-  # Default ClusterSpec bootstrap: both disabled — compute is managed via named
-  # warehouses and Spark clusters rather than the always-on default instances.
-  clusterSpec:
-    trino:
-      enabled: false
-    spark:
-      enabled: false

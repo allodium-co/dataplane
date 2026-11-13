@@ -1,8 +1,9 @@
 # dataplane — agent guide
 
-The customer-run half of the Allodium lakehouse: Helm charts for the engines
-(Polaris, Trino, Spark, Postgres), the reconciler **agent** (Go 1.26, module
-`github.com/allodium-co/dataplane`, ~6.6k lines), and the Terraform module a
+The customer-run half of the Allodium lakehouse: Helm charts for Polaris,
+Postgres and the reconciler **agent** (Go 1.26, module
+`github.com/allodium-co/dataplane`, ~6.6k lines), which spawns the Trino
+warehouses and Spark Connect clusters users create, and the Terraform module a
 customer applies to install it all. Mostly YAML and HCL by volume; read
 [README.md](README.md) for the layout.
 
