@@ -82,6 +82,12 @@ run_helm() {
     helm dependency build "$u" >/dev/null || { fail "helm dependency build $name"; continue; }
     step "helm lint $name"
     helm lint "$u" >/dev/null || { helm lint "$u"; fail "helm lint $name"; }
+    # Umbrella unittests run after the dependency build: they render the
+    # umbrella's own templates with its subcharts present in charts/.
+    if [ -d "$u/tests" ]; then
+      step "helm unittest $name"
+      helm unittest "$u" || fail "helm unittest $name"
+    fi
     step "helm template $name"
     helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" >/dev/null \
       || fail "helm template $name (base)"

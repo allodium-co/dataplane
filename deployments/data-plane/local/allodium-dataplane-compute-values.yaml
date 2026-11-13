@@ -43,6 +43,19 @@ networkPolicy:
   minio:
     enabled: true
 
+# Browser access for local kind. Services resolve at <name>.lakehouse.localhost,
+# which browsers send to loopback without any DNS setup. The certificate for
+# *.lakehouse.localhost is locally trusted (mkcert) and loaded into the
+# lakehouse-localhost-tls Secret by scripts/local-dataplane-cert.sh.
+# workspaceOrigin is plain http only because the local control plane serves
+# its UI over http under .localhost; the chart accepts http for .localhost
+# hosts only.
+gateway:
+  domain: lakehouse.localhost
+  workspaceOrigin: http://app.localhost
+  tls:
+    secretName: lakehouse-localhost-tls
+
 polaris:
   # Pin the ROOT catalog credential to the well-known dev value so out-of-band
   # local consumers that hardcode it keep working — the local control-plane UI

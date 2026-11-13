@@ -71,3 +71,34 @@ networkPolicy:
     cidrs: []
     port: 443
     namespace: ingress-nginx
+
+# Browser access to the data plane. The browser reaches each service directly
+# at https://<name>.<domain>, through an auth gateway that serves every name
+# under one wildcard certificate for *.<domain>. The Terraform module sets this
+# whole block from its dataplane_domain, workspace_origin and tls inputs.
+#
+# Nothing is rendered from it yet: templates/gateway-validate.yaml only checks
+# it, so a bad value fails the render now rather than when the gateway that
+# consumes it is installed. Leaving domain empty skips the checks.
+#
+# TLS is mandatory once domain is set. There is no plaintext option.
+gateway:
+  # Parent domain the services are served under, e.g. lakehouse.acme.internal.
+  # A lowercase DNS name of at least two labels; no wildcard, scheme, port,
+  # path or trailing dot.
+  domain: ""
+  # Exact origin of the workspace UI in the hosted control plane, e.g.
+  # https://acme.app.allodium.io. The gateway accepts cross-origin requests
+  # from this origin only. https://host[:port], no path or trailing slash;
+  # http is accepted only for localhost and *.localhost.
+  workspaceOrigin: ""
+  # Source of the certificate for *.<domain>. Set exactly one of secretName
+  # or certManager.issuerName.
+  tls:
+    # An existing kubernetes.io/tls Secret in this release's namespace that
+    # holds a certificate for *.<domain>.
+    secretName: ""
+    # A cert-manager issuer that will issue the certificate for *.<domain>.
+    certManager:
+      issuerKind: ClusterIssuer   # Issuer or ClusterIssuer
+      issuerName: ""

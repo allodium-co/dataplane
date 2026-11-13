@@ -18,6 +18,10 @@ postgres_password     = "CHANGE_ME"
 postgres_storage_size = "20Gi"     # smaller than uat/prd — dev doesn't need production-scale storage
 storage_class          = ""        # empty = cluster default; set only if the dev cluster needs a specific StorageClass
 
+dataplane_domain = "CHANGE_ME"     # parent domain for dev's services; DNS *.<domain> -> the dev cluster's ingress
+workspace_origin = "CHANGE_ME"     # https origin of dev's workspace UI
+tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_name = "CHANGE_ME" } }
+
 control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block dev's control-plane endpoint resolves to
 
 # control_plane_endpoint, workspace_id, and enrollment_token are NOT set here — they come

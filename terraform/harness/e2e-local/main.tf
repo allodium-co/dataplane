@@ -58,4 +58,8 @@ module "data_plane" {
   workspace_id        = var.workspace_id
   enrollment_token    = var.enrollment_token
   agent_id            = var.agent_id
+
+  dataplane_domain = var.dataplane_domain
+  workspace_origin = var.workspace_origin
+  tls              = var.tls
 }

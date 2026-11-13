@@ -76,3 +76,24 @@ variable "agent_id" {
   type        = string
   default     = ""
 }
+
+variable "dataplane_domain" {
+  description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain>; point DNS for *.<dataplane_domain> at your cluster's ingress."
+  type        = string
+}
+
+variable "workspace_origin" {
+  description = "Exact origin of your workspace UI in the hosted control plane, e.g. https://acme.app.allodium.io. Must be https, with no path or trailing slash."
+  type        = string
+}
+
+variable "tls" {
+  description = "Source of the certificate for *.<dataplane_domain>; TLS is mandatory. Set exactly one of secret_name (an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace) or cert_manager (a cert-manager issuer that issues it)."
+  type = object({
+    secret_name = optional(string, "")
+    cert_manager = optional(object({
+      issuer_kind = optional(string, "ClusterIssuer")
+      issuer_name = string
+    }), null)
+  })
+}
