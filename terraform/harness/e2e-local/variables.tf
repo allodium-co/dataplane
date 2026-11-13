@@ -89,6 +89,12 @@ variable "control_plane_cidrs" {
   default     = []
 }
 
+variable "control_plane_ca_bundle" {
+  description = "PEM CA bundle the data plane trusts for the control plane's endpoints (agent gRPC, Keycloak JWKS). Empty = system root CAs; a local run with a mkcert-issued Keycloak cert sets it to the agent-gateway cert plus mkcert's rootCA.pem."
+  type        = string
+  default     = ""
+}
+
 # Browser access (defaults match deployments/data-plane/local) -----------------
 
 variable "dataplane_domain" {

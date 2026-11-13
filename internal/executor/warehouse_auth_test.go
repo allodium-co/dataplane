@@ -587,3 +587,137 @@ func TestEnsureWarehouseRunning_URIMode_Succeeds(t *testing.T) {
 		t.Error("expected k8s POSTs to create the warehouse")
 	}
 }
+
+// --- JWKS fetch CA bundle tests ---
+
+// podSpecOf returns spec.template.spec of a built Deployment.
+func podSpecOf(t *testing.T, dep map[string]any) map[string]any {
+	t.Helper()
+	spec := dep["spec"].(map[string]any)
+	tmpl := spec["template"].(map[string]any)
+	return tmpl["spec"].(map[string]any)
+}
+
+// findJWKSCA returns the volume or mount in list named jwksCAVolumeName, or nil.
+func findJWKSCA(list []map[string]any) map[string]any {
+	for _, m := range list {
+		if m["name"] == jwksCAVolumeName {
+			return m
+		}
+	}
+	return nil
+}
+
+// TestBuildWhCoordDeployment_JWKSCABundle verifies the control-plane CA bundle
+// reaches the coordinator exactly when Trino fetches JWKS live and a CA Secret
+// is configured: the Secret volume (one key only), its read-only mount and the
+// trust-store property appear together, and never in static mode, without a
+// Secret, or on workers.
+func TestBuildWhCoordDeployment_JWKSCABundle(t *testing.T) {
+	const property = "jwk.http-client.trust-store-path"
+	withCA := func(cfg Config, name, key string) Config {
+		cfg.TrinoJWTJWKSCASecretName = name
+		cfg.TrinoJWTJWKSCASecretKey = key
+		return cfg
+	}
+	tests := []struct {
+		name     string
+		cfg      Config
+		wantKey  string // "" means no volume, mount or property
+		wantName string
+	}{
+		{name: "uri mode with secret and key", cfg: withCA(authURICfg(), "cp-ca", "bundle.pem"), wantName: "cp-ca", wantKey: "bundle.pem"},
+		{name: "uri mode with secret defaults key", cfg: withCA(authURICfg(), "cp-ca", ""), wantName: "cp-ca", wantKey: defaultJWKSCASecretKey},
+		{name: "uri mode without secret", cfg: authURICfg()},
+		{name: "uri mode key without secret", cfg: withCA(authURICfg(), "", "bundle.pem")},
+		{name: "static mode with secret", cfg: withCA(authCfg(), "cp-ca", "ca.crt")},
+		{name: "auth off with secret", cfg: withCA(Config{Namespace: "ns", TrinoImage: "trino:test"}, "cp-ca", "ca.crt")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestExecutor(tt.cfg)
+			auth, err := e.resolveWarehouseAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, WorkerMode: "static", WorkerHeapSizeGb: 2}
+			pre := whShortName(spec.ID)
+			coord := e.buildWhCoordDeployment(spec, pre, "cm", auth)
+			podSpec := podSpecOf(t, coord)
+			volume := findJWKSCA(podSpec["volumes"].([]map[string]any))
+			mount := findJWKSCA(coordVolumeMounts(t, coord))
+			cfgProps := configMapData(t, e.buildWhConfigMap(spec, pre, "cm", auth))["config.properties"]
+
+			if tt.wantKey == "" {
+				if volume != nil || mount != nil {
+					t.Errorf("expected no CA volume/mount, got volume=%v mount=%v", volume, mount)
+				}
+				if strings.Contains(cfgProps, property) {
+					t.Errorf("config.properties must not set %s:\n%s", property, cfgProps)
+				}
+				return
+			}
+
+			if volume == nil {
+				t.Fatalf("coordinator missing %s volume", jwksCAVolumeName)
+			}
+			secret := volume["secret"].(map[string]any)
+			if secret["secretName"] != tt.wantName {
+				t.Errorf("secretName = %v, want %q", secret["secretName"], tt.wantName)
+			}
+			items := secret["items"].([]map[string]any)
+			if len(items) != 1 || items[0]["key"] != tt.wantKey || items[0]["path"] != tt.wantKey {
+				t.Errorf("volume must project exactly key %q, got items %v", tt.wantKey, items)
+			}
+			if mount == nil || mount["mountPath"] != jwksCADir || mount["readOnly"] != true {
+				t.Errorf("want read-only mount at %s, got %v", jwksCADir, mount)
+			}
+			wantLine := property + "=" + jwksCADir + "/" + tt.wantKey + "\n"
+			if !strings.Contains(cfgProps, wantLine) {
+				t.Errorf("config.properties missing %q:\n%s", wantLine, cfgProps)
+			}
+
+			// Only the coordinator authenticates users, so workers never get it.
+			worker := e.buildWhWorkerDeployment(spec, pre, "cm", auth)
+			if findJWKSCA(podSpecOf(t, worker)["volumes"].([]map[string]any)) != nil ||
+				findJWKSCA(coordVolumeMounts(t, worker)) != nil {
+				t.Error("worker deployment must not mount the JWKS CA bundle")
+			}
+			workerProps := configMapData(t, e.buildWhConfigMap(spec, pre, "cm", auth))["worker-config.properties"]
+			if strings.Contains(workerProps, property) {
+				t.Errorf("worker-config.properties must not set %s:\n%s", property, workerProps)
+			}
+		})
+	}
+}
+
+// TestBuildWhCoordDeployment_RoleLabel verifies the coordinator pod carries
+// role=coordinator (the label a NetworkPolicy selects it by) while the
+// Deployment selector keeps its original, immutable shape.
+func TestBuildWhCoordDeployment_RoleLabel(t *testing.T) {
+	for name, cfg := range map[string]Config{
+		"auth off":    {Namespace: "ns", TrinoImage: "trino:test"},
+		"static jwks": authCfg(),
+		"jwks uri":    authURICfg(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newTestExecutor(cfg)
+			auth, err := e.resolveWarehouseAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+			dep := e.buildWhCoordDeployment(spec, whShortName(spec.ID), "cm", auth)
+			depSpec := dep["spec"].(map[string]any)
+			podLabels := depSpec["template"].(map[string]any)["metadata"].(map[string]any)["labels"].(map[string]string)
+			if podLabels["role"] != "coordinator" || podLabels["app"] != appLabel || podLabels["warehouse-id"] != spec.ID {
+				t.Errorf("coordinator pod labels = %v, want role=coordinator app=%s warehouse-id=%s", podLabels, appLabel, spec.ID)
+			}
+			selector := depSpec["selector"].(map[string]any)["matchLabels"].(map[string]string)
+			want := map[string]string{"app": appLabel, "warehouse-id": spec.ID}
+			if len(selector) != len(want) || selector["app"] != want["app"] || selector["warehouse-id"] != want["warehouse-id"] {
+				t.Errorf("coordinator selector = %v, want unchanged %v", selector, want)
+			}
+		})
+	}
+}

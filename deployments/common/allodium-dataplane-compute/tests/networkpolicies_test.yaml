@@ -1,0 +1,116 @@
+suite: network policies
+templates:
+  - templates/networkpolicies.yaml
+tests:
+  - it: does not open JWKS egress when no live JWKS URI is configured
+    # A static jwksJson, or no identity at all, needs nothing outside the
+    # namespace, so default-deny stays closed for warehouses.
+    set:
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+    asserts:
+      # Checked against every rendered policy: none may be the JWKS rule.
+      - notEqual:
+          path: metadata.name
+          value: allow-warehouse-jwks-egress
+
+  - it: renders without failing when the agent's compute values are absent
+    # A disabled agent subchart contributes no defaults to .Values.
+    set:
+      allodium-agent.compute: null
+    asserts:
+      # Checked against every rendered policy: none may be the JWKS rule.
+      - notEqual:
+          path: metadata.name
+          value: allow-warehouse-jwks-egress
+
+  - it: renders no JWKS egress when NetworkPolicy is disabled
+    set:
+      networkPolicy.enabled: false
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: selects warehouse coordinators only
+    # Workers carry role=worker and never validate JWTs; they must stay denied.
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: allow-warehouse-jwks-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: trino-warehouse
+              role: coordinator
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+
+  - it: falls back to the control-plane namespace on 443 when no CIDRs are set
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: allow-warehouse-jwks-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 443
+
+  - it: allows only the control-plane CIDRs and port when CIDRs are set
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.10/32
+        - 198.51.100.0/24
+      networkPolicy.controlPlane.port: 8443
+    documentSelector:
+      path: metadata.name
+      value: allow-warehouse-jwks-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 203.0.113.10/32
+                - ipBlock:
+                    cidr: 198.51.100.0/24
+              ports:
+                - protocol: TCP
+                  port: 8443
+
+  - it: keeps the agent gateway rule on the same control-plane destination
+    # The agent gateway and the JWKS rule share one destination definition.
+    set:
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-gateway-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-agent
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 203.0.113.10/32
+              ports:
+                - protocol: TCP
+                  port: 443

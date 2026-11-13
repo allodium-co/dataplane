@@ -26,6 +26,24 @@ resource "kubernetes_secret" "agent_token" {
   }
 }
 
+# The control plane's CA bundle, when it uses certificates that are not
+# publicly trusted. Lives in the compute namespace because both consumers do:
+# the agent mounts it for its gRPC connection, and the Trino warehouse
+# coordinators the agent spawns mount it to trust Keycloak for the live JWKS
+# fetch. Only public certificates go in here, never a private key.
+resource "kubernetes_secret" "control_plane_ca" {
+  count = var.control_plane_ca_bundle != "" ? 1 : 0
+
+  metadata {
+    name      = "control-plane-ca"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    "ca.crt" = var.control_plane_ca_bundle
+  }
+}
+
 resource "helm_release" "pl_storage" {
   name       = "allodium-dataplane-storage"
   repository = "oci://${var.chart_registry}"
@@ -92,6 +110,12 @@ resource "helm_release" "pl_compute" {
         controlPlaneUrl = var.control_plane_endpoint
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
+        # Empty name keeps the chart's default: system root CAs, nothing
+        # mounted. The key matches the data key of control_plane_ca above.
+        controlPlaneTlsCaBundleSecretRef = {
+          name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
+          key  = "ca.crt"
+        }
         # Query-path JWT identity for agent-spawned Trino warehouses. Defaults
         # keep today's no-auth rendering when the tenant sets no identity: empty
         # issuer/audience/jwksJson/jwksUri and requireAuth=false. jwksJson is
@@ -119,12 +143,14 @@ resource "helm_release" "pl_compute" {
         }
       }
       # The data plane runs default-deny egress. The agent may dial the control
-      # plane ONLY at these CIDR(s) — the IP block that control_plane_endpoint
-      # resolves to (its ingress / load-balancer). Since NetworkPolicy is CIDR-only
-      # (no FQDN), supply the CIDR your gRPC endpoint's DNS name resolves to. Empty
-      # falls back to an in-cluster namespace selector, valid ONLY for a co-located
-      # same-cluster harness; off-cluster an empty list silently blocks the agent
-      # from ever registering (af9z.33).
+      # plane, and Trino warehouse coordinators may fetch the JWKS from its
+      # Keycloak (only when jwks_uri is set), ONLY at these CIDR(s) — the IP
+      # block(s) of the control plane's public endpoints (its ingress /
+      # load-balancer). Since NetworkPolicy is CIDR-only (no FQDN), supply the
+      # CIDR(s) that control_plane_endpoint's and jwks_uri's hosts resolve to.
+      # Empty falls back to an in-cluster namespace selector, valid ONLY for a
+      # co-located same-cluster harness; off-cluster an empty list silently
+      # blocks the agent from ever registering.
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
@@ -148,5 +174,7 @@ resource "helm_release" "pl_compute" {
     })
   ]
 
-  depends_on = [helm_release.pl_storage, kubernetes_secret.agent_token]
+  # The agent pod mounts control_plane_ca when it is set; installing before
+  # the Secret exists would leave the pod stuck on a failed mount.
+  depends_on = [helm_release.pl_storage, kubernetes_secret.agent_token, kubernetes_secret.control_plane_ca]
 }

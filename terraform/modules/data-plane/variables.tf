@@ -62,8 +62,20 @@ variable "control_plane_endpoint" {
 }
 
 variable "control_plane_cidrs" {
-  description = "CIDR(s) the control_plane_endpoint's DNS name resolves to — its ingress / load-balancer IP block. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home only to these CIDRs. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
+  description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and, when jwks_uri is set, the JWKS (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
   type        = list(string)
+}
+
+variable "control_plane_ca_bundle" {
+  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the Trino warehouses' live JWKS fetch from Keycloak (jwks_uri) and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.control_plane_ca_bundle == "" || strcontains(var.control_plane_ca_bundle, "-----BEGIN CERTIFICATE-----")
+    error_message = "control_plane_ca_bundle must be empty or contain at least one PEM certificate (-----BEGIN CERTIFICATE-----)."
+  }
 }
 
 variable "workspace_id" {

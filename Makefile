@@ -52,18 +52,27 @@ SPARK_IMAGE := localhost/spark-connect:4.0.0
 
 # Optional query-path JWT identity for local end-to-end auth testing. Names mirror
 # the terraform/modules/data-plane variables (jwt_issuer, jwt_audience, jwks_json,
-# require_auth) so the local inner loop exercises the same values production sets.
+# jwks_uri, require_auth) so the local inner loop exercises the same values
+# production sets.
 # ALL unset by default => the agent renders exactly as today (no-auth). Set any of:
 #   make up-tenant TENANT=acme JWT_ISSUER=https://kc/realms/acme JWT_AUDIENCE=trino \
 #     JWKS_JSON="$$(cat jwks.json)" REQUIRE_AUTH=true
+# or, to have the warehouses fetch keys live from the control plane's Keycloak:
+#   make up-tenant TENANT=acme JWT_ISSUER=https://keycloak.localhost/realms/<realm> \
+#     JWT_AUDIENCE=trino \
+#     JWKS_URI=https://keycloak.localhost/realms/<realm>/protocol/openid-connect/certs
 # JWKS_JSON is a raw JSON string (RFC 7517); it is injected via a temp file +
 # helm --set-file so its commas/braces are never mangled by --set comma-splitting.
+# JWKS_URI takes precedence over JWKS_JSON. Setting it also renders the
+# allow-warehouse-jwks-egress NetworkPolicy; the coordinators trust Keycloak's
+# mkcert-issued cert through the controlplane-ca-secret bundle below.
 # REQUIRE_AUTH drives BOTH compute.jwt.requireAuth (Trino) and
 # compute.spark.requireAuth (Spark Connect gRPC) — both paths reuse the same
 # tenant identity, so one switch fail-closes both.
 JWT_ISSUER   ?=
 JWT_AUDIENCE ?=
 JWKS_JSON    ?=
+JWKS_URI     ?=
 REQUIRE_AUTH ?=
 
 DP_BASE  := deployments/data-plane/base
@@ -174,6 +183,8 @@ up-tenant:
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.issuer=$(JWT_ISSUER)"; fi; \
 	 if [ -n "$(JWT_AUDIENCE)" ]; then \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.audience=$(JWT_AUDIENCE)"; fi; \
+	 if [ -n "$(JWKS_URI)" ]; then \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.jwksUri=$(JWKS_URI)"; fi; \
 	 if [ -n "$(REQUIRE_AUTH)" ]; then \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.requireAuth=$(REQUIRE_AUTH)"; \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.spark.requireAuth=$(REQUIRE_AUTH)"; fi; \
@@ -195,14 +206,22 @@ up-tenant:
 	@echo ""
 
 # ---------------------------------------------------------------------------
-# controlplane-ca-secret — copy ONLY the public cert (never
-#   tls.key) that controlplane's `agent-gateway-tls-setup` wrote
-#   to its own local .tls/ working dir, into a Secret this tenant namespace's
-#   agent pod can mount as its CONTROL_PLANE_TLS_CA_FILE bundle
+# controlplane-ca-secret — build the local control-plane CA bundle into a
+#   Secret this tenant namespace's pods can mount
 #   (allodium-agent.controlPlaneTlsCaBundleSecretRef in
 #   deployments/data-plane/local/allodium-dataplane-compute-values.yaml).
-#   The private key never leaves the controlplane checkout/namespace: this
-#   target reads only tls.crt off disk and never touches tls.key.
+#   One bundle covers every control-plane endpoint the data plane dials, so
+#   ca.crt is the concatenation of:
+#     - the agent-gateway PUBLIC cert that controlplane's
+#       `agent-gateway-tls-setup` wrote to its own local .tls/ working dir:
+#       the agent trusts it for its gRPC connection (CONTROL_PLANE_TLS_CA_FILE);
+#     - mkcert's local root CA ($$(mkcert -CAROOT)/rootCA.pem), which issues
+#       the control plane's local Keycloak cert (https://keycloak.localhost):
+#       warehouse coordinators trust it for the live JWKS fetch.
+#   The bundle replaces the system roots for those connections, so both must
+#   be in it. Only public certificates are read: never tls.key, never
+#   mkcert's rootCA-key.pem. The bundle is piped straight into kubectl, so
+#   nothing is written to disk.
 #
 #   NOT best-effort: charts/allodium-agent's deployment template mounts this
 #   Secret whenever controlPlaneTlsCaBundleSecretRef.name is non-empty,
@@ -212,8 +231,9 @@ up-tenant:
 #   the pod stuck in ContainerCreating/FailedMount. Fail fast instead, same
 #   as the ENROLLMENT_TOKEN/WORKSPACE_ID guards above: the documented bring-
 #   up order (controlplane `make cluster` -> `make up` -> this repo's
-#   `make up-tenant`) always runs agent-gateway-tls-setup first, so the cert
-#   should already exist by the time this runs.
+#   `make up-tenant`) always runs agent-gateway-tls-setup and the Keycloak
+#   cert setup (`scripts/cluster.sh keycloak-tls`, part of `make infra`)
+#   first, so both certs should already exist by the time this runs.
 # ---------------------------------------------------------------------------
 controlplane-ca-secret:
 	@test -n "$(TENANT)" || { echo "usage: make controlplane-ca-secret TENANT=<name>" >&2; exit 1; }
@@ -223,10 +243,25 @@ controlplane-ca-secret:
 		echo "(CONTROLPLANE_DIR=$(CONTROLPLANE_DIR) if your sibling checkout has a different name)," >&2; \
 		echo "then re-run 'make controlplane-ca-secret TENANT=$(TENANT)'." >&2; \
 		exit 1; }
-	@echo "==> Copying controlplane agent-gateway public cert ($(AGENT_GATEWAY_TLS_CERT), tls.crt only — never tls.key) into $(NS_TENANT)/$(CONTROL_PLANE_CA_SECRET)"
-	kubectl create secret generic $(CONTROL_PLANE_CA_SECRET) \
-		--from-file=ca.crt=$(AGENT_GATEWAY_TLS_CERT) \
-		-n $(NS_TENANT) --dry-run=client -o yaml | kubectl apply -f -
+	@command -v mkcert >/dev/null 2>&1 || { \
+		echo "mkcert not found. The control plane's local Keycloak (https://keycloak.localhost)" >&2; \
+		echo "uses a mkcert-issued cert, so mkcert's root CA must be in the bundle." >&2; \
+		echo "Install mkcert (macOS: brew install mkcert; others: https://github.com/FiloSottile/mkcert#installation)," >&2; \
+		echo "run 'scripts/cluster.sh keycloak-tls' (or 'make infra') in the controlplane repo," >&2; \
+		echo "then re-run 'make controlplane-ca-secret TENANT=$(TENANT)'." >&2; \
+		exit 1; }
+	@test -f "$$(mkcert -CAROOT)/rootCA.pem" || { \
+		echo "$$(mkcert -CAROOT)/rootCA.pem not found: mkcert has no local CA, so the" >&2; \
+		echo "control plane's local Keycloak cert cannot have been issued by it." >&2; \
+		echo "Run 'scripts/cluster.sh keycloak-tls' (or 'make infra') in the controlplane repo first," >&2; \
+		echo "then re-run 'make controlplane-ca-secret TENANT=$(TENANT)'." >&2; \
+		exit 1; }
+	@echo "==> Writing control-plane CA bundle into $(NS_TENANT)/$(CONTROL_PLANE_CA_SECRET): $(AGENT_GATEWAY_TLS_CERT) (tls.crt only, never tls.key) + $$(mkcert -CAROOT)/rootCA.pem (never rootCA-key.pem)"
+	cat "$(AGENT_GATEWAY_TLS_CERT)" "$$(mkcert -CAROOT)/rootCA.pem" \
+		| kubectl create secret generic $(CONTROL_PLANE_CA_SECRET) \
+			--from-file=ca.crt=/dev/stdin \
+			-n $(NS_TENANT) --dry-run=client -o yaml \
+		| kubectl apply -f -
 
 # ---------------------------------------------------------------------------
 # down-tenant — tear down one tenant's data plane without touching allodium-

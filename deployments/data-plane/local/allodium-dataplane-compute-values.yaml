@@ -115,11 +115,15 @@ allodium-agent:
   # true here — dialing the in-cluster Service directly (no ingress, no TLS)
   # is no longer supported.
   #
-  # The CA-bundle Secret is live-wired — `make
-  # up-tenant`'s controlplane-ca-secret step copies ONLY the public cert
-  # (never tls.key) from the sibling controlplane checkout's
-  # agent-gateway-tls-setup output into this namespace as
-  # controlplane-ingress-ca/ca.crt (see this repo's root Makefile).
+  # The CA-bundle Secret is live-wired — `make up-tenant`'s
+  # controlplane-ca-secret step writes controlplane-ingress-ca/ca.crt into
+  # this namespace as one bundle of two PUBLIC certs (never a private key):
+  # the agent-gateway cert from the sibling controlplane checkout's
+  # agent-gateway-tls-setup output, and mkcert's local root CA, which issues
+  # the control plane's local Keycloak cert (https://keycloak.localhost).
+  # The agent trusts the bundle for its gRPC connection; the Trino warehouse
+  # coordinators it spawns trust the same bundle for the live JWKS fetch
+  # (JWKS_URI) from that Keycloak. See this repo's root Makefile.
   controlPlaneTls: true
   controlPlaneTlsCaBundleSecretRef:
     name: controlplane-ingress-ca

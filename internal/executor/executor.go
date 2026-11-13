@@ -57,6 +57,19 @@ type Config struct {
 	// Envoy sidecar requires embedded static keys (TrinoJWTJWKS) and ignores this.
 	// Corresponds to the TRINO_JWT_JWKS_URI environment variable.
 	TrinoJWTJWKSURI string
+	// TrinoJWTJWKSCASecretName names a Secret in Namespace holding the PEM CA
+	// bundle the Trino coordinator trusts for its live JWKS fetch, so a JWKS
+	// endpoint whose certificate chains to a private CA verifies. It is the same
+	// Secret the agent trusts for its control-plane connection. The agent only
+	// references it by name in the coordinator pod spec — the kubelet mounts it;
+	// the agent never reads its contents. Empty keeps the JVM's default trust.
+	// Ignored in static-JWKS mode, where Trino fetches nothing.
+	// Corresponds to the TRINO_JWT_JWKS_CA_SECRET_NAME environment variable.
+	TrinoJWTJWKSCASecretName string
+	// TrinoJWTJWKSCASecretKey is the data key inside TrinoJWTJWKSCASecretName
+	// holding the PEM bundle. Empty defaults to defaultJWKSCASecretKey.
+	// Corresponds to the TRINO_JWT_JWKS_CA_SECRET_KEY environment variable.
+	TrinoJWTJWKSCASecretKey string
 	// RequireWarehouseAuth fails warehouse creation closed when true and no tenant
 	// identity is configured, so a production data plane can never start a Trino
 	// warehouse that accepts unauthenticated queries. Default false keeps dev

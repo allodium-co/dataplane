@@ -60,6 +60,12 @@ variable "control_plane_cidrs" {
   type        = list(string)
 }
 
+variable "control_plane_ca_bundle" {
+  description = "PEM CA certificate(s) to trust for the control plane's endpoints (the warehouses' JWKS fetch from Keycloak and the agent's gRPC connection); a heredoc in tfvars, or TF_VAR_control_plane_ca_bundle=\"$(cat ca.pem)\". Replaces the default root CAs for those connections, so include every CA in their chains. Leave empty when the control plane uses publicly trusted certificates."
+  type        = string
+  default     = ""
+}
+
 variable "workspace_id" {
   description = "Workspace ID issued at provisioning (from your downloaded allodium-<workspace>.auto.tfvars)"
   type        = string

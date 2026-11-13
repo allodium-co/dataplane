@@ -150,6 +150,11 @@ type TrinoJWTAuth struct {
 	// KeyDir is the directory every KeyFiles entry must be mounted into
 	// (as KeyDir/<Name>) for key-file to resolve. Empty in URI mode.
 	KeyDir string
+	// JWKSTrustStorePath is the PEM CA bundle file Trino's JWKS fetch client
+	// trusts, which the caller must mount at exactly this path. Set only in URI
+	// mode and only when the caller supplied one; empty otherwise, meaning the
+	// fetch uses the JVM's default trust and nothing needs mounting.
+	JWKSTrustStorePath string
 }
 
 // PEMKeyFile is one signing key rendered for Trino's JWT authenticator.
@@ -396,16 +401,27 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 
 // DeriveTrinoJWTAuth turns a tenant identity into Trino JWT authenticator
 // configuration. keyDir is the directory inside the Trino container where the
-// agent mounts one `<kid>.pem` file per signing key (static-JWKS mode). It returns (zero, nil) when the identity is not
-// configured — the caller decides whether that is allowed. Property names follow
-// Trino's JWT authenticator (verified against Trino's http-server.authentication
-// conventions and mirrored on Polaris' own JWKS/OIDC config in this repo):
+// agent mounts one `<kid>.pem` file per signing key (static-JWKS mode).
+// jwksTrustStorePath, when non-empty, is a PEM CA bundle inside the container
+// that the live JWKS fetch (URI mode) trusts instead of the JVM defaults — needed
+// when the JWKS endpoint's certificate chains to a private CA. Static mode
+// fetches nothing, so it ignores the path. It returns (zero, nil) when the
+// identity is not configured — the caller decides whether that is allowed.
+// Property names follow Trino's JWT authenticator (verified against Trino's
+// http-server.authentication conventions and mirrored on Polaris' own JWKS/OIDC
+// config in this repo):
 //
 //	http-server.authentication.type=JWT
 //	http-server.authentication.jwt.key-file=<keyDir>/${KID}.pem   (static mode; or the jwks_uri in URI mode)
 //	http-server.authentication.jwt.required-issuer=<issuer>   (rejects a token whose iss differs)
 //	http-server.authentication.jwt.required-audience=<audience> (rejects a token minted for another context)
 //	http-server.authentication.jwt.principal-field=sub
+//	jwk.http-client.trust-store-path=<jwksTrustStorePath>   (URI mode, only when a path is given)
+//
+// The trust-store property belongs to the HTTP client Trino binds for JWK
+// fetches (config prefix `jwk`), so it affects that fetch alone. It replaces
+// rather than extends the default trust for that client: the bundle must
+// contain every CA the JWKS endpoint's chain can terminate at.
 //
 // required-issuer + required-audience are what make a structurally-valid JWT
 // from a *different* tenant/realm fail even though its signature might verify
@@ -422,7 +438,7 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 // today but not yet for Trino. Either way it remains detection/forensics only,
 // never an authz gate — a token without the claim still authenticates on both
 // engines.
-func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir string) (TrinoJWTAuth, error) {
+func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (TrinoJWTAuth, error) {
 	if !ti.Configured() {
 		return TrinoJWTAuth{}, nil
 	}
@@ -436,7 +452,7 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir string) (TrinoJWTAuth, error) 
 	// When JWKSURI is set it takes precedence over the embedded JWKS; no
 	// ConfigMap key or volume mount is needed (KeyFiles and KeyDir are empty).
 	if jwksURI := strings.TrimSpace(ti.JWKSURI); jwksURI != "" {
-		return TrinoJWTAuth{
+		auth := TrinoJWTAuth{
 			Properties: map[string]string{
 				"http-server.authentication.type":                  "JWT",
 				"http-server.authentication.jwt.key-file":          jwksURI,
@@ -445,7 +461,12 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir string) (TrinoJWTAuth, error) 
 				"http-server.authentication.jwt.principal-field":   "sub",
 			},
 			// KeyFiles and KeyDir remain zero — no static file to mount or embed.
-		}, nil
+		}
+		if path := strings.TrimSpace(jwksTrustStorePath); path != "" {
+			auth.Properties[trinoJWKTrustStoreProperty] = path
+			auth.JWKSTrustStorePath = path
+		}
+		return auth, nil
 	}
 
 	// Static JWKS mode: Trino cannot read a JWKS document from disk (ALL-170), so
@@ -475,6 +496,11 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir string) (TrinoJWTAuth, error) 
 // static key file, fail to load it at startup, and crash with "Unknown signing
 // key ID".
 const trinoKeyIDPlaceholder = "${KID}"
+
+// trinoJWKTrustStoreProperty points the HTTP client Trino 469's JWT
+// authenticator uses for JWKS fetches at a trust store. Airlift's HTTP client
+// accepts a PEM CA bundle at this path.
+const trinoJWKTrustStoreProperty = "jwk.http-client.trust-store-path"
 
 // pemKeyFileSuffix is appended to the raw kid to form each key's file name.
 const pemKeyFileSuffix = ".pem"
