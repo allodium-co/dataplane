@@ -102,7 +102,7 @@ func TestJWKSDocument(t *testing.T) {
 }
 
 func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
-	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino-t1", testJWK), "/etc/trino/jwt")
+	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino-t1", testJWK), "/etc/trino/jwt", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +135,7 @@ func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
 // required-audience are pinned to THIS tenant's values, so a JWT carrying a
 // different iss/aud is rejected by Trino even if its signature verifies.
 func TestDeriveTrinoJWTAuth_WrongTenantShapeRejected(t *testing.T) {
-	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/tenant-a", "trino-a", testJWK), "/etc/trino/jwt")
+	auth, err := DeriveTrinoJWTAuth(identity("https://kc/realms/tenant-a", "trino-a", testJWK), "/etc/trino/jwt", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestDeriveTrinoJWTAuth_WrongTenantShapeRejected(t *testing.T) {
 }
 
 func TestDeriveTrinoJWTAuth_Unconfigured(t *testing.T) {
-	auth, err := DeriveTrinoJWTAuth(identity("", ""), "/etc/trino/jwt")
+	auth, err := DeriveTrinoJWTAuth(identity("", ""), "/etc/trino/jwt", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestDeriveTrinoJWTAuth_Unconfigured(t *testing.T) {
 }
 
 func TestDeriveTrinoJWTAuth_PartialRejected(t *testing.T) {
-	if _, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "", testJWK), "/x"); err == nil {
+	if _, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "", testJWK), "/x", ""); err == nil {
 		t.Error("expected error for identity missing audience")
 	}
 }
@@ -171,7 +171,7 @@ func TestDeriveTrinoJWTAuth_PartialRejected(t *testing.T) {
 func TestDeriveTrinoJWTAuth_JWKSURI(t *testing.T) {
 	const jwksURI = "https://kc/realms/t1/protocol/openid-connect/certs"
 	ti := TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino-t1", JWKSURI: jwksURI}
-	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt")
+	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -206,7 +206,7 @@ func TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS(t *testing.T) {
 		JWKS:    JWKS{Keys: []json.RawMessage{json.RawMessage(testJWK)}},
 		JWKSURI: jwksURI,
 	}
-	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt")
+	auth, err := DeriveTrinoJWTAuth(ti, "/etc/trino/jwt", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +216,55 @@ func TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS(t *testing.T) {
 	}
 	if len(auth.KeyFiles) != 0 || auth.KeyDir != "" {
 		t.Errorf("URI-precedence mode must not produce embedded key files")
+	}
+}
+
+// TestDeriveTrinoJWTAuth_JWKSTrustStore verifies the JWKS fetch trust store is
+// wired only where Trino actually fetches keys: URI mode with a path sets the
+// jwk.http-client property and tells the caller where to mount the bundle; URI
+// mode without a path, and static mode with or without one, leave both unset.
+func TestDeriveTrinoJWTAuth_JWKSTrustStore(t *testing.T) {
+	const (
+		jwksURI   = "https://kc/realms/t1/protocol/openid-connect/certs"
+		trustPath = "/etc/trino/control-plane-ca/ca.crt"
+		property  = "jwk.http-client.trust-store-path"
+	)
+	uri := TenantIdentity{Issuer: "https://kc/realms/t1", Audience: "trino-t1", JWKSURI: jwksURI}
+	static := identity("https://kc/realms/t1", "trino-t1", testJWK)
+	tests := []struct {
+		name      string
+		ti        TenantIdentity
+		trustPath string
+		wantPath  string
+	}{
+		{name: "uri mode with trust store", ti: uri, trustPath: trustPath, wantPath: trustPath},
+		{name: "uri mode trims trust store path", ti: uri, trustPath: "  " + trustPath + " ", wantPath: trustPath},
+		{name: "uri mode without trust store", ti: uri, trustPath: "", wantPath: ""},
+		{name: "uri mode blank trust store", ti: uri, trustPath: "   ", wantPath: ""},
+		{name: "static mode ignores trust store", ti: static, trustPath: trustPath, wantPath: ""},
+		{name: "static mode without trust store", ti: static, trustPath: "", wantPath: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			auth, err := DeriveTrinoJWTAuth(tt.ti, "/etc/trino/jwt", tt.trustPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, ok := auth.Properties[property]
+			if tt.wantPath == "" {
+				if ok {
+					t.Errorf("%s must be absent, got %q", property, got)
+				}
+			} else if got != tt.wantPath {
+				t.Errorf("%s = %q, want %q", property, got, tt.wantPath)
+			}
+			if auth.JWKSTrustStorePath != tt.wantPath {
+				t.Errorf("JWKSTrustStorePath = %q, want %q", auth.JWKSTrustStorePath, tt.wantPath)
+			}
+			if tt.wantPath != "" && !strings.Contains(auth.Lines(), property+"="+tt.wantPath+"\n") {
+				t.Errorf("Lines() missing %s:\n%s", property, auth.Lines())
+			}
+		})
 	}
 }
 
@@ -516,7 +565,7 @@ func TestTrinoPEMKeyFiles_Rejects(t *testing.T) {
 // key-file nobody can authenticate against.
 func TestDeriveTrinoJWTAuth_StaticBadJWKSFails(t *testing.T) {
 	encOnly := `{"kty":"RSA","use":"enc","kid":"e1","n":"abc","e":"AQAB"}`
-	if _, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino", encOnly), "/etc/trino/jwt"); err == nil {
+	if _, err := DeriveTrinoJWTAuth(identity("https://kc/realms/t1", "trino", encOnly), "/etc/trino/jwt", ""); err == nil {
 		t.Fatal("expected error for a JWKS with no signing keys")
 	}
 }

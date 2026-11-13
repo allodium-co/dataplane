@@ -1,3 +1,26 @@
+{{- /*
+One egress rule to the control plane's public endpoints, the agent gateway's
+gRPC ingress and Keycloak's JWKS endpoint alike, at networkPolicy.controlPlane:
+cidrs set renders ipBlocks (cross-cluster); cidrs empty renders a
+namespaceSelector on controlPlane.namespace (co-located harness). #3 and #9
+share it so they can never disagree about where the control plane is.
+*/ -}}
+{{- define "allodium-dataplane-compute.controlPlaneEgress" -}}
+- to:
+    {{- with .Values.networkPolicy.controlPlane.cidrs }}
+    {{- range . }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+    {{- else }}
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ .Values.networkPolicy.controlPlane.namespace | default "ingress-nginx" }}
+    {{- end }}
+  ports:
+    - protocol: TCP
+      port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 # Enforce the cp/dp boundary for this tenant namespace.
 # Applied automatically by 'make up-tenant' via the allodium-dataplane-compute umbrella chart.
@@ -47,6 +70,7 @@ spec:
 #        destination is unreachable now and default-deny silently blocked it).
 #    Either way only the agent pod is opened, and only on the gateway port; all
 #    other control-plane destinations (Postgres, Keycloak internals) stay blocked.
+#    #9 opens this same destination to warehouse coordinators for the JWKS fetch.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -59,20 +83,7 @@ spec:
   policyTypes:
     - Egress
   egress:
-    - to:
-        {{- with .Values.networkPolicy.controlPlane.cidrs }}
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-        {{- else }}
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.controlPlane.namespace | default "ingress-nginx" }}
-        {{- end }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
+    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
 ---
 # 4. Allow all pods to reach kube-dns for in-cluster name resolution.
 apiVersion: networking.k8s.io/v1
@@ -199,5 +210,42 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+{{- end }}
+{{- /* Read the subchart value defensively: a disabled allodium-agent
+       contributes no defaults, so any level of compute.jwt may be absent or
+       null. */}}
+{{- $agent := index .Values "allodium-agent" | default dict }}
+{{- $jwt := ($agent.compute | default dict).jwt | default dict }}
+{{- if $jwt.jwksUri }}
+---
+# 9. Allow Trino warehouse COORDINATORS to fetch the tenant's JWKS live from
+#    the control plane's Keycloak (allodium-agent.compute.jwt.jwksUri). Rendered
+#    only when a live JWKS URI is configured; with a static jwksJson, or no
+#    identity at all, nothing leaves the namespace for keys.
+#    Only coordinators get it: the coordinator is the one Trino node that
+#    authenticates clients and so the only one that validates JWTs. Workers
+#    (role: worker) take work from the coordinator and never fetch keys, so
+#    they stay denied.
+#    Keycloak is one of the control plane's public endpoints, reached through
+#    the same ingress / load balancer as the agent gateway, so this rule shares
+#    #3's destination and port (networkPolicy.controlPlane) instead of adding
+#    a second one. NetworkPolicy is CIDR-only, not FQDN-based: in production
+#    networkPolicy.controlPlane.cidrs must also list the CIDR the jwksUri host
+#    resolves to, or default-deny silently blocks the fetch and every
+#    authenticated query fails.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-warehouse-jwks-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: trino-warehouse
+      role: coordinator
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
 {{- end }}
 {{- end }}

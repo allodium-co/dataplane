@@ -37,13 +37,23 @@ controlPlaneUrl: ""
 controlPlaneTls: false
 
 # Optional custom CA bundle used to validate the control-plane server cert,
-# instead of the image's system root CAs. Only meaningful when
-# controlPlaneTls is true. Leave name empty for today's default: system root
+# instead of the image's system root CAs. For the agent's own gRPC connection
+# it only takes effect when controlPlaneTls is true; for the warehouses' JWKS
+# fetch (below) it applies whenever it is set. Leave name empty for today's default: system root
 # CA validation, nothing mounted, no CONTROL_PLANE_TLS_CA_FILE env var set —
 # zero behavior change. Set name to an existing Secret (created out-of-band)
 # containing the PEM-encoded CA cert to trust — e.g. a locally-trusted CA for
 # local kind's control-plane ingress (see deployments/data-plane/local).
 # key is the data key inside that Secret holding the PEM bytes.
+#
+# The same bundle is what agent-spawned Trino warehouses trust when they fetch
+# signing keys from compute.jwt.jwksUri: each coordinator mounts this Secret
+# (by name; the agent never reads it) and uses it as the trust store for the
+# JWKS fetch only. That trust store replaces the JVM defaults for the fetch, so
+# the bundle must cover the JWKS endpoint's issuing CA — a publicly-issued
+# endpoint cert then needs its public root in here too. Warehouses run in
+# k8sNamespace, so the Secret must exist there. Static compute.jwt.jwksJson
+# fetches nothing and ignores it.
 controlPlaneTlsCaBundleSecretRef:
   name: ""
   key: ca.crt

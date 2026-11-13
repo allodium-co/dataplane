@@ -41,11 +41,12 @@ module "data_plane" {
   postgres_storage_size = var.postgres_storage_size
   storage_class         = var.storage_class
 
-  control_plane_endpoint = var.control_plane_endpoint
-  control_plane_cidrs    = var.control_plane_cidrs
-  workspace_id           = var.workspace_id
-  enrollment_token       = var.enrollment_token
-  agent_id               = var.agent_id
+  control_plane_endpoint  = var.control_plane_endpoint
+  control_plane_cidrs     = var.control_plane_cidrs
+  control_plane_ca_bundle = var.control_plane_ca_bundle
+  workspace_id            = var.workspace_id
+  enrollment_token        = var.enrollment_token
+  agent_id                = var.agent_id
 
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin

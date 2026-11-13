@@ -294,7 +294,43 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		// Required on every auth-enabled node (both URI and static JWKS modes).
 		env = internalSecretEnv(pre)
 	}
-	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, 1, whLabels(w.ID), map[string]string{"app": appLabel, "warehouse-id": w.ID}, mounts, env)
+	mount, volume, ok := jwksCAMount(auth)
+	var volumes []map[string]any
+	if ok {
+		mounts = append(mounts, mount)
+		volumes = append(volumes, volume)
+	}
+	// role=coordinator lets a NetworkPolicy single out the pod that terminates
+	// client requests. It is a pod label only: the selector stays as it was,
+	// because Deployment selectors are immutable and already-running warehouses
+	// must keep reconciling in place.
+	labels := whLabels(w.ID)
+	labels["role"] = "coordinator"
+	selector := map[string]string{"app": appLabel, "warehouse-id": w.ID}
+	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, 1, labels, selector, mounts, volumes, env)
+}
+
+// jwksCAMount returns the coordinator's volume mount and Secret volume for the
+// JWKS-fetch CA bundle, and false when the domain wired no trust store (auth
+// off, static JWKS, or no CA Secret configured). Only the configured key is
+// projected, so trust-store-path names exactly the bundle and nothing else
+// from that Secret reaches the pod's filesystem. It is a directory mount with
+// items rather than a subPath mount because subPath mounts never pick up
+// Secret updates, and a rotated CA must reach running coordinators.
+// Coordinator only: workers do not authenticate users, so they never fetch JWKS.
+func jwksCAMount(auth warehouseAuth) (map[string]any, map[string]any, bool) {
+	if auth.trino.JWKSTrustStorePath == "" || auth.jwksCA.name == "" {
+		return nil, nil, false
+	}
+	mount := map[string]any{"name": jwksCAVolumeName, "mountPath": jwksCADir, "readOnly": true}
+	volume := map[string]any{
+		"name": jwksCAVolumeName,
+		"secret": map[string]any{
+			"secretName": auth.jwksCA.name,
+			"items":      []map[string]any{{"key": auth.jwksCA.key, "path": auth.jwksCA.key}},
+		},
+	}
+	return mount, volume, true
 }
 
 func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
@@ -327,10 +363,12 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 	if auth.enabled {
 		env = internalSecretEnv(pre)
 	}
-	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, env)
+	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, nil, env)
 }
 
-func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any, env []map[string]any) map[string]any {
+// buildWhPodDeployment renders a Trino Deployment. volumes are appended after
+// the shared config ConfigMap volume, for mounts that need another source.
+func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts, volumes []map[string]any, env []map[string]any) map[string]any {
 	memReqMi := heapSizeGb*1024 + 512
 	memLimMi := heapSizeGb*1024 + 1024
 	container := map[string]any{
@@ -363,7 +401,7 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, repl
 				"metadata": map[string]any{"labels": labels},
 				"spec": map[string]any{
 					"containers": []map[string]any{container},
-					"volumes":    []map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}},
+					"volumes":    append([]map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}}, volumes...),
 				},
 			},
 		},

@@ -16,6 +16,8 @@ control-plane credential.
   by default.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
+- Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
+  (key `ca.crt`) in the compute namespace holding that CA bundle.
 
 Both charts are pulled from an OCI registry (`chart_registry`) at a pinned
 version (`chart_version`) — never a local chart tree, so this module has no
@@ -75,7 +77,7 @@ provider "helm" {
 | `s3_secret_key` | S3 secret key. Sensitive. |
 | `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
-| `control_plane_cidrs` | CIDR(s) `control_plane_endpoint`'s DNS name resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
+| `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name resolves to and, when `jwks_uri` is set, what its (Keycloak) host resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
@@ -92,6 +94,7 @@ provider "helm" {
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
 | `jwt_issuer`, `jwt_audience`, `jwks_json`, `jwks_uri` | `""` | Query-path JWT identity for agent-spawned Trino warehouses and Spark Connect clusters. Leave all empty for no-auth (today's default). `jwks_json` is a raw JSON string (RFC 7517), PUBLIC keys only; `jwks_uri` takes precedence over `jwks_json` when both are set. |
+| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the Trino warehouses' live JWKS fetch from Keycloak (`jwks_uri`) and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured above. |
 
 None of these defaults embed a secret — every credential-shaped input has no
@@ -114,9 +117,14 @@ No secret or credential value is exposed as an output.
 The data plane runs default-deny egress. The agent is allowed to dial out
 only to the CIDR(s) in `control_plane_cidrs` — the IP block your
 `control_plane_endpoint` DNS name resolves to (its ingress / load-balancer).
-Because the NetworkPolicy this module configures is CIDR-only, not
-FQDN-based, an incorrect or stale CIDR here silently blocks the agent from
-ever registering. Leaving `control_plane_cidrs` empty falls back to an
+When `jwks_uri` is set, the coordinators of the Trino warehouses the agent
+runs may also reach those same CIDR(s), on the same port, to fetch the JWKS
+from the control plane's Keycloak; workers stay blocked. If the `jwks_uri`
+host resolves to a different address than `control_plane_endpoint`, add its
+CIDR to `control_plane_cidrs` too. Because the NetworkPolicy this module
+configures is CIDR-only, not FQDN-based, an incorrect or stale CIDR here
+silently blocks the agent from ever registering, or fails every
+authenticated query. Leaving `control_plane_cidrs` empty falls back to an
 in-cluster namespace selector, which only works when the control plane runs
 in the same cluster — never in a real cross-cluster install.
 

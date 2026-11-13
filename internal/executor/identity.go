@@ -19,6 +19,20 @@ import (
 // JWKS file there would be misread as an HMAC secret (ALL-170).
 const jwtKeyDir = "/etc/trino/jwt"
 
+// jwksCADir is the directory inside the Trino coordinator container where the
+// control-plane CA bundle is mounted for the live JWKS fetch. Only the one
+// configured Secret key is projected into it, so the directory holds nothing
+// else from that Secret.
+const jwksCADir = "/etc/trino/control-plane-ca"
+
+// jwksCAVolumeName names the coordinator pod volume carrying that bundle.
+const jwksCAVolumeName = "control-plane-ca"
+
+// defaultJWKSCASecretKey is the bundle's data key when only the Secret name is
+// configured. It matches the agent chart's controlPlaneTlsCaBundleSecretRef.key
+// default.
+const defaultJWKSCASecretKey = "ca.crt"
+
 // internalSecretEnvVar is the environment variable, injected into every Trino
 // pod from the per-warehouse k8s Secret, that carries Trino's
 // internal-communication.shared-secret. config.properties references it via
@@ -36,6 +50,40 @@ const internalSecretDataKey = "shared-secret"
 type warehouseAuth struct {
 	trino   domain.TrinoJWTAuth
 	enabled bool
+	// jwksCA is the Secret projected at trino.JWKSTrustStorePath. Zero unless
+	// the domain wired a JWKS trust store (URI mode with a CA Secret configured).
+	jwksCA jwksCASecret
+}
+
+// jwksCASecret names the Secret key holding the PEM CA bundle the coordinator
+// trusts for its live JWKS fetch. The agent only references it in the pod spec;
+// the kubelet mounts it.
+type jwksCASecret struct {
+	name string
+	key  string
+}
+
+// jwksCASecretRef returns the configured CA Secret reference, defaulting the key,
+// or the zero value when no Secret name is configured.
+func (e *Executor) jwksCASecretRef() jwksCASecret {
+	name := strings.TrimSpace(e.cfg.TrinoJWTJWKSCASecretName)
+	if name == "" {
+		return jwksCASecret{}
+	}
+	key := strings.TrimSpace(e.cfg.TrinoJWTJWKSCASecretKey)
+	if key == "" {
+		key = defaultJWKSCASecretKey
+	}
+	return jwksCASecret{name: name, key: key}
+}
+
+// trustStorePath is where ref's bundle lands in the coordinator, or "" when no
+// Secret is configured (the JWKS fetch then keeps the JVM's default trust).
+func (ref jwksCASecret) trustStorePath() string {
+	if ref.name == "" {
+		return ""
+	}
+	return jwksCADir + "/" + ref.key
 }
 
 // tenantIdentity assembles the domain TenantIdentity from the agent's namespaced
@@ -92,14 +140,22 @@ func (e *Executor) resolveWarehouseAuth() (warehouseAuth, error) {
 		}
 		return warehouseAuth{}, nil // auth disabled — legacy/dev path, unchanged rendering
 	}
-	trino, err := domain.DeriveTrinoJWTAuth(ti, jwtKeyDir)
+	caRef := e.jwksCASecretRef()
+	trino, err := domain.DeriveTrinoJWTAuth(ti, jwtKeyDir, caRef.trustStorePath())
 	if err != nil {
 		return warehouseAuth{}, err
 	}
-	return warehouseAuth{
+	auth := warehouseAuth{
 		trino:   trino,
 		enabled: true,
-	}, nil
+	}
+	// The domain decides whether the bundle is used (URI mode only); mount it
+	// exactly when it did, so a static-JWKS coordinator never references a
+	// Secret it has no use for.
+	if trino.JWKSTrustStorePath != "" {
+		auth.jwksCA = caRef
+	}
+	return auth, nil
 }
 
 // sparkConnectInternalPort is the loopback port the Spark Connect gRPC server is

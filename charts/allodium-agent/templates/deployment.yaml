@@ -162,8 +162,9 @@ spec:
             # identity.*). JWKS is public keys only, delivered as a JSON string
             # (TRINO_JWT_JWKS) or as a live endpoint URL (TRINO_JWT_JWKS_URI).
             # When TRINO_JWT_JWKS_URI is set the agent passes it as Trino's
-            # http-server.authentication.jwt.jwks-uri so keys are fetched live
-            # on rotation; TRINO_JWT_JWKS is used when the URI is absent.
+            # http-server.authentication.jwt.key-file (which accepts a URL) so
+            # keys are fetched live on rotation; TRINO_JWT_JWKS is used when the
+            # URI is absent.
             - name: TRINO_JWT_ISSUER
               value: {{ .Values.compute.jwt.issuer | quote }}
             - name: TRINO_JWT_AUDIENCE
@@ -172,6 +173,18 @@ spec:
               value: {{ .Values.compute.jwt.jwksJson | quote }}
             - name: TRINO_JWT_JWKS_URI
               value: {{ .Values.compute.jwt.jwksUri | quote }}
+            {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+            # The live JWKS endpoint is served by the control plane, so its cert
+            # chains to the same CA the agent trusts for gRPC. The agent passes
+            # only the Secret's name and key; each warehouse coordinator mounts
+            # it and points Trino's JWKS fetch at it (live-URI mode only). The
+            # Secret must therefore also exist in k8sNamespace, where warehouses
+            # run.
+            - name: TRINO_JWT_JWKS_CA_SECRET_NAME
+              value: {{ .Values.controlPlaneTlsCaBundleSecretRef.name | quote }}
+            - name: TRINO_JWT_JWKS_CA_SECRET_KEY
+              value: {{ .Values.controlPlaneTlsCaBundleSecretRef.key | quote }}
+            {{- end }}
             - name: WAREHOUSE_REQUIRE_AUTH
               value: {{ .Values.compute.jwt.requireAuth | quote }}
             # gRPC-path auth for agent-spawned Spark Connect clusters. Reuses the

@@ -43,3 +43,47 @@ tests:
           content:
             name: SPARK_SERVICE_ACCOUNT
             value: "custom-spark"
+
+  - it: passes the control-plane CA Secret ref to warehouses for the JWKS fetch
+    # The agent forwards only the Secret's name and key; warehouse coordinators
+    # mount it as the trust store for Trino's live JWKS fetch.
+    set:
+      controlPlaneTlsCaBundleSecretRef.name: controlplane-ingress-ca
+      controlPlaneTlsCaBundleSecretRef.key: bundle.pem
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_NAME
+            value: "controlplane-ingress-ca"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_KEY
+            value: "bundle.pem"
+
+  - it: the JWKS CA Secret key defaults to the bundle's ca.crt
+    set:
+      controlPlaneTlsCaBundleSecretRef.name: controlplane-ingress-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_KEY
+            value: "ca.crt"
+
+  - it: renders no JWKS CA Secret env when no CA bundle is configured
+    # Default trust for the JWKS fetch: nothing to mount, nothing to pass.
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_NAME
+            value: ""
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_KEY
+            value: "ca.crt"
+          any: true

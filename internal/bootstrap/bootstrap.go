@@ -193,8 +193,13 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// key-file config. Spark Connect's Envoy sidecar
 		// cannot use a live URI and continues to require TRINO_JWT_JWKS if
 		// Spark auth is also needed.
-		TrinoJWTJWKSURI:      getenv("TRINO_JWT_JWKS_URI"),
-		RequireWarehouseAuth: requireWarehouseAuth,
+		TrinoJWTJWKSURI: getenv("TRINO_JWT_JWKS_URI"),
+		// The Secret holding the CA bundle Trino trusts for that live JWKS
+		// fetch — the same one the agent trusts for the control plane. Only
+		// its name and key travel; the kubelet mounts it into the coordinator.
+		TrinoJWTJWKSCASecretName: getenv("TRINO_JWT_JWKS_CA_SECRET_NAME"),
+		TrinoJWTJWKSCASecretKey:  getenv("TRINO_JWT_JWKS_CA_SECRET_KEY"),
+		RequireWarehouseAuth:     requireWarehouseAuth,
 		// gRPC-path auth for agent-spawned Spark Connect clusters. The
 		// identity is the same TenantSpec.identity.* data as Trino
 		// (TRINO_JWT_* above) — enforced by an Envoy jwt_authn sidecar

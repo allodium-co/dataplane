@@ -58,6 +58,10 @@ networkPolicy:
   #                   the in-cluster namespace selector no longer applies. Without
   #                   this, default-deny-egress silently blocks the agent from ever
   #                   registering — a failure co-location cannot surface (af9z.33).
+  # The same destination also covers the control plane's Keycloak: when
+  # allodium-agent.compute.jwt.jwksUri is set, warehouse coordinators may reach
+  # it here to fetch the JWKS (templates/networkpolicies.yaml #9), so in
+  # production cidrs must include the CIDR the JWKS host resolves to as well.
   controlPlane:
     cidrs: []
     port: 443

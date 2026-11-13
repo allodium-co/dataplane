@@ -54,10 +54,11 @@ module "data_plane" {
   # agent dials in-cluster service DNS and the empty list makes the chart fall back
   # to an in-cluster namespace selector. A real cross-cluster deploy sets this to
   # the CP ingress/LB CIDR instead (af9z.33).
-  control_plane_cidrs = var.control_plane_cidrs
-  workspace_id        = var.workspace_id
-  enrollment_token    = var.enrollment_token
-  agent_id            = var.agent_id
+  control_plane_cidrs     = var.control_plane_cidrs
+  control_plane_ca_bundle = var.control_plane_ca_bundle
+  workspace_id            = var.workspace_id
+  enrollment_token        = var.enrollment_token
+  agent_id                = var.agent_id
 
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
