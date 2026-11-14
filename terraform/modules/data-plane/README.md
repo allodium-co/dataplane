@@ -19,11 +19,17 @@ control-plane credential.
   wildcard Ingress for `*.<dataplane_domain>`. It is the single entry point
   for browser traffic: it checks each request's access token and DPoP proof
   against your tenant identity (`jwt_issuer`, `jwt_audience`, `jwks_uri` or
-  `jwks_json`) and routes it to the warehouse its hostname names. It is
-  always installed, so the identity inputs are required.
+  `jwks_json`) and routes it by hostname: `wh-<id>.<dataplane_domain>` to
+  that warehouse, `catalog.<dataplane_domain>` to Polaris. It is always
+  installed, so the identity inputs are required.
 - NetworkPolicies that keep the engines behind the gateway: Trino warehouse
   coordinators admit traffic only from the gateway and from warehouse pods,
-  and Valkey only from the gateway. See "Network policies" below.
+  Polaris only from the gateway and the engines, and Valkey only from the
+  gateway. See "Network policies" below.
+- A ValidatingAdmissionPolicy and binding (cluster-scoped, named after the
+  compute namespace) that let Spark drivers, which run your users' code,
+  create only Spark executor pods: no API token, no Secrets, no host access,
+  and nothing that could pass as the gateway.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
@@ -32,6 +38,16 @@ control-plane credential.
 Both charts are pulled from an OCI registry (`chart_registry`) at a pinned
 version (`chart_version`) — never a local chart tree, so this module has no
 filesystem dependency on anything outside itself.
+
+## Requirements
+
+- Kubernetes 1.30 or later, for `admissionregistration.k8s.io/v1`
+  ValidatingAdmissionPolicy. On an older cluster the install fails rather than
+  running Spark without the policy.
+- The credentials Terraform's Helm and Kubernetes providers use must be able
+  to create namespaces and ValidatingAdmissionPolicies and their bindings, all
+  cluster-scoped.
+- A CNI that enforces NetworkPolicy.
 
 ## Usage
 

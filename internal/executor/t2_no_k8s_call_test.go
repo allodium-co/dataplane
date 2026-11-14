@@ -40,9 +40,10 @@ func (r *recordingK8s) Patch(_ context.Context, path string, _ []byte) error {
 
 func testCfg() Config {
 	return Config{
-		Namespace:  "allodium-dataplane-compute",
-		TrinoImage: "trino:test",
-		SparkImage: "spark:test",
+		Namespace:                   "allodium-dataplane-compute",
+		TrinoImage:                  "trino:test",
+		SparkImage:                  "spark:test",
+		SparkExecutorServiceAccount: "spark-executor",
 	}
 }
 

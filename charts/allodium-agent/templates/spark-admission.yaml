@@ -1,0 +1,221 @@
+{{- if .Values.compute.sparkAdmissionPolicy.enabled }}
+{{- /*
+Limits what the Spark driver's ServiceAccount can do with its pod rights.
+
+The driver runs tenant code, and its Role (spark-rbac.yaml) lets it create and
+delete pods anywhere in this namespace. RBAC can't say which pods. Without
+this policy, tenant code could start a pod labelled as the auth gateway, which
+the NetworkPolicies then admit to Trino, Valkey and Polaris; start a pod that
+mounts any Secret here, Polaris's root and service_admin credentials included;
+or delete the gateway, Polaris or Trino pods. This policy admits only pods
+that look like Spark executors: the executor ServiceAccount, no API token,
+spark-* labels only, emptyDir volumes only, no Secret or ConfigMap reads, and
+nothing on the host. The driver may delete only executor pods.
+
+Cluster-scoped, so the names carry the release namespace: each tenant
+namespace on a cluster gets its own policy and binding, scoped to its own
+driver ServiceAccount.
+
+Rendered whether or not this chart creates the RBAC (rbac.create): an
+externally managed driver Role has the same pod rights and needs the same
+limit, and the policy names the ServiceAccounts, not the Role.
+
+Requires Kubernetes 1.30+ (admissionregistration.k8s.io/v1). Deliberately not
+gated on .Capabilities: on a cluster without the API the install fails loudly
+instead of silently going without the protection. Turn it off with
+compute.sparkAdmissionPolicy.enabled only where an equivalent control exists.
+*/}}
+{{- $sa := required "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount" .Values.compute.sparkServiceAccount }}
+{{- $execSa := required "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount" .Values.compute.sparkExecutorServiceAccount }}
+{{- $name := printf "allodium-spark-driver-pods.%s" .Release.Namespace }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-driver
+spec:
+  # A request this policy can't evaluate is denied, never let through.
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      # Subresources, chosen deliberately. The driver's Role grants none of
+      # them; these are matched so the policy still holds if something else
+      # grants the driver more.
+      #   - status and ephemeralcontainers carry a whole Pod and change what a
+      #     pod is or runs, so they are judged by the same rules as an UPDATE.
+      #     The kubelet writes pod status as its node, not as the driver, so
+      #     the matchCondition never selects it.
+      #   - eviction deletes a pod without a DELETE admission check, so the
+      #     executor-only DELETE rule can't hold through it, and binding picks
+      #     a pod's node, as nodeName does. Spark uses neither: both are denied.
+      #   - exec, attach, portforward, proxy, log and resize are not matched:
+      #     they don't create, delete or relabel a pod, and RBAC is their lock.
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods/status", "pods/ephemeralcontainers"]
+        operations: ["UPDATE"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods/eviction", "pods/binding"]
+        operations: ["CREATE"]
+  # Only the driver is judged. The agent, the kubelet, controllers and humans
+  # are untouched.
+  matchConditions:
+    - name: spark-driver-service-account
+      expression: request.userInfo.username == 'system:serviceaccount:{{ .Release.Namespace }}:{{ $sa }}'
+  # Variables are evaluated only when a validation reads them. Every rule that
+  # reads `object` first checks podWrite, because `object` is null on DELETE
+  # and is an Eviction or Binding, not a Pod, on those subresources.
+  variables:
+    # request.subResource is absent, not empty, on the pod itself.
+    - name: evictOrBind
+      expression: >-
+        has(request.subResource) &&
+        request.subResource in ['eviction', 'binding']
+    - name: podWrite
+      expression: >-
+        request.operation in ['CREATE', 'UPDATE'] && !variables.evictOrBind
+    - name: containers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : [])
+    - name: ephemeralContainers
+      expression: >-
+        has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : []
+    - name: oldIsExecutor
+      expression: >-
+        has(oldObject.metadata.labels) &&
+        'spark-role' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['spark-role'] == 'executor'
+  validations:
+    - expression: "!variables.evictOrBind"
+      message: The Spark driver may not evict or bind pods.
+    # DELETE judges the pod being deleted. Each pod a deletecollection removes
+    # is judged the same way.
+    - expression: "request.operation != 'DELETE' || variables.oldIsExecutor"
+      message: The Spark driver may delete only Spark executor pods (label spark-role=executor).
+    - expression: "request.operation != 'UPDATE' || variables.oldIsExecutor"
+      message: The Spark driver may modify only Spark executor pods (label spark-role=executor).
+    # Executors run tenant code, so they run as a ServiceAccount with no RBAC,
+    # never as the driver. Spark also sets the deprecated serviceAccount
+    # field. The API server already resolves the two before this runs
+    # (serviceAccountName wins and serviceAccount is rewritten to match; a
+    # pod with only serviceAccount gets it copied over), so checking
+    # serviceAccountName is enough. serviceAccount is checked too, so the rule
+    # doesn't depend on that resolution.
+    - expression: >-
+        !variables.podWrite ||
+        (has(object.spec.serviceAccountName) && object.spec.serviceAccountName == '{{ $execSa }}' &&
+         (!has(object.spec.serviceAccount) || object.spec.serviceAccount == '{{ $execSa }}'))
+      message: Pods created by the Spark driver must run as ServiceAccount {{ $execSa }}.
+    - expression: >-
+        !variables.podWrite ||
+        (has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false)
+      message: Pods created by the Spark driver must set automountServiceAccountToken to false.
+    # The NetworkPolicies and Services select gateway, Polaris, Trino, driver
+    # and agent pods by app and app.kubernetes.io labels; none starts with
+    # spark-. User-set spark.kubernetes.executor.label.* keys must too.
+    - expression: >-
+        !variables.podWrite ||
+        !has(object.metadata.labels) ||
+        object.metadata.labels.all(k, k.startsWith('spark-'))
+      message: Pods created by the Spark driver may carry only label keys that start with spark-.
+    - expression: >-
+        !variables.podWrite ||
+        (has(object.metadata.labels) &&
+         'spark-role' in object.metadata.labels &&
+         object.metadata.labels['spark-role'] == 'executor')
+      message: Pods created by the Spark driver must carry the label spark-role=executor.
+    # Spark's executor local dirs are emptyDir. Every other source can read
+    # something outside the pod: a Secret, a ConfigMap, a token, a claim, the
+    # node. The API server rejects a volume with more than one source before
+    # this runs, so an emptyDir volume has no other.
+    # imagePullSecrets are deliberately not restricted: only the kubelet reads
+    # them, to pull the image, and nothing in the pod can see them. They are
+    # how spark.kubernetes.container.image.pullSecrets reaches a private
+    # registry.
+    - expression: >-
+        !variables.podWrite ||
+        !has(object.spec.volumes) ||
+        object.spec.volumes.all(v, has(v.emptyDir))
+      message: Pods created by the Spark driver may use only emptyDir volumes.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, !has(c.envFrom) || size(c.envFrom) == 0) &&
+         variables.ephemeralContainers.all(c, !has(c.envFrom) || size(c.envFrom) == 0))
+      message: Containers in pods created by the Spark driver may not use envFrom.
+    # An allowlist, not a denylist: fieldRef and resourceFieldRef read only
+    # the pod's own fields (Spark uses fieldRef for the pod IP); every other
+    # source, today secretKeyRef and configMapKeyRef, reads outside the pod.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, !has(c.env) || c.env.all(e,
+           !has(e.valueFrom) || has(e.valueFrom.fieldRef) || has(e.valueFrom.resourceFieldRef))) &&
+         variables.ephemeralContainers.all(c, !has(c.env) || c.env.all(e,
+           !has(e.valueFrom) || has(e.valueFrom.fieldRef) || has(e.valueFrom.resourceFieldRef))))
+      message: Container env in pods created by the Spark driver may use valueFrom only with fieldRef or resourceFieldRef, never a Secret or ConfigMap.
+    - expression: >-
+        !variables.podWrite ||
+        !has(object.spec.hostNetwork) || object.spec.hostNetwork == false
+      message: Pods created by the Spark driver may not use hostNetwork.
+    - expression: >-
+        !variables.podWrite ||
+        !has(object.spec.hostPID) || object.spec.hostPID == false
+      message: Pods created by the Spark driver may not use hostPID.
+    - expression: >-
+        !variables.podWrite ||
+        !has(object.spec.hostIPC) || object.spec.hostIPC == false
+      message: Pods created by the Spark driver may not use hostIPC.
+    # CREATE only: the scheduler sets nodeName once the pod is placed, and the
+    # API server never lets an UPDATE change it.
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.spec.nodeName) || object.spec.nodeName == ''
+      message: Pods created by the Spark driver may not set nodeName.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, !has(c.ports) ||
+           c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) &&
+         variables.ephemeralContainers.all(c, !has(c.ports) ||
+           c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)))
+      message: Containers in pods created by the Spark driver may not use hostPort.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, !has(c.securityContext) ||
+           !has(c.securityContext.privileged) || c.securityContext.privileged == false) &&
+         variables.ephemeralContainers.all(c, !has(c.securityContext) ||
+           !has(c.securityContext.privileged) || c.securityContext.privileged == false))
+      message: Containers in pods created by the Spark driver may not be privileged.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, !has(c.securityContext) ||
+           !has(c.securityContext.capabilities) ||
+           !has(c.securityContext.capabilities.add) ||
+           size(c.securityContext.capabilities.add) == 0) &&
+         variables.ephemeralContainers.all(c, !has(c.securityContext) ||
+           !has(c.securityContext.capabilities) ||
+           !has(c.securityContext.capabilities.add) ||
+           size(c.securityContext.capabilities.add) == 0))
+      message: Containers in pods created by the Spark driver may not add capabilities.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-driver
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+{{- end }}

@@ -1,0 +1,216 @@
+suite: spark driver admission policy
+templates:
+  - templates/spark-admission.yaml
+tests:
+  - it: renders a cluster-scoped policy and binding named after the release namespace
+    # Several tenant namespaces can share a cluster; each gets its own pair.
+    release:
+      namespace: tenant-acme
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: ValidatingAdmissionPolicy
+        documentIndex: 0
+      - isAPIVersion:
+          of: admissionregistration.k8s.io/v1
+        documentIndex: 0
+      - isKind:
+          of: ValidatingAdmissionPolicyBinding
+        documentIndex: 1
+      - isAPIVersion:
+          of: admissionregistration.k8s.io/v1
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: allodium-spark-driver-pods.tenant-acme
+      - notExists:
+          path: metadata.namespace
+
+  - it: renders even when the cluster does not advertise the API
+    # Never gated on .Capabilities: an install on a cluster without
+    # admissionregistration.k8s.io/v1 must fail, not silently drop the policy.
+    capabilities:
+      majorVersion: 1
+      minorVersion: 29
+      apiVersions: []
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: judges only requests made by the driver ServiceAccount
+    set:
+      compute.sparkServiceAccount: custom-spark
+    release:
+      namespace: tenant-acme
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.matchConditions
+          value:
+            - name: spark-driver-service-account
+              expression: request.userInfo.username == 'system:serviceaccount:tenant-acme:custom-spark'
+
+  - it: fails closed
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.failurePolicy
+          value: Fail
+
+  - it: matches pod create, update and delete plus the subresources that write or remove a pod
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.matchConstraints.resourceRules
+          value:
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              resources: ["pods"]
+              operations: ["CREATE", "UPDATE", "DELETE"]
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              resources: ["pods/status", "pods/ephemeralcontainers"]
+              operations: ["UPDATE"]
+            - apiGroups: [""]
+              apiVersions: ["v1"]
+              resources: ["pods/eviction", "pods/binding"]
+              operations: ["CREATE"]
+
+  - it: binds the policy in Deny mode to the release namespace only
+    release:
+      namespace: tenant-acme
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: allodium-spark-driver-pods.tenant-acme
+      - notExists:
+          path: metadata.namespace
+      - equal:
+          path: spec
+          value:
+            policyName: allodium-spark-driver-pods.tenant-acme
+            validationActions: [Deny]
+            matchResources:
+              namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: tenant-acme
+
+  - it: requires driver-created pods to run as the executor ServiceAccount
+    set:
+      compute.sparkExecutorServiceAccount: custom-executor
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver must run as ServiceAccount custom-executor.
+          any: true
+      - matchRegex:
+          path: spec.validations[3].expression
+          pattern: "object.spec.serviceAccountName == 'custom-executor'"
+
+  - it: carries one validation per rule
+    # Each rule is its own validation so a denial names the rule it broke.
+    documentIndex: 0
+    asserts:
+      - lengthEqual:
+          path: spec.validations
+          count: 17
+      - contains:
+          path: spec.validations
+          content:
+            message: The Spark driver may delete only Spark executor pods (label spark-role=executor).
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: The Spark driver may modify only Spark executor pods (label spark-role=executor).
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: The Spark driver may not evict or bind pods.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver must set automountServiceAccountToken to false.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver may carry only label keys that start with spark-.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver must carry the label spark-role=executor.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver may use only emptyDir volumes.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Containers in pods created by the Spark driver may not use envFrom.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Container env in pods created by the Spark driver may use valueFrom only with fieldRef or resourceFieldRef, never a Secret or ConfigMap.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver may not use hostNetwork.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver may not use hostPID.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver may not use hostIPC.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver may not set nodeName.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Containers in pods created by the Spark driver may not use hostPort.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Containers in pods created by the Spark driver may not be privileged.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Containers in pods created by the Spark driver may not add capabilities.
+          any: true
+
+  - it: renders nothing when the policy is disabled
+    set:
+      compute.sparkAdmissionPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: still limits the driver when RBAC is managed externally
+    # An externally created driver Role has the same pod rights, so the
+    # policy must not depend on this chart creating the RBAC.
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 2

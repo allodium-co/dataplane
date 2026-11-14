@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -14,7 +15,45 @@ import (
 const (
 	scAppLabel  = "spark-cluster"
 	scManagedBy = "platform-agent"
+
+	// sparkConfDir is where the driver container mounts the cluster's
+	// ConfigMap, read-only.
+	sparkConfDir = "/etc/spark/conf"
+	// sparkExecutorPodTemplateKey is the ConfigMap key holding the executor
+	// pod template. The driver runs in client mode, so Spark reads
+	// spark.kubernetes.executor.podTemplateFile from the driver's own
+	// filesystem each time it builds an executor pod. The path points at the
+	// read-only ConfigMap mount rather than the writable SPARK_CONF_DIR copy
+	// in /tmp, so nothing running in the driver container can rewrite it.
+	sparkExecutorPodTemplateKey = "executor-pod-template.json"
 )
+
+// sparkExecutorPodTemplate is the base Spark builds every executor pod on.
+// The executor ServiceAccount has no RBAC, so its token is not mounted.
+// Without a token the API server's ServiceAccount admission adds no projected
+// volume either, which keeps the pod inside the admission policy that allows
+// the driver's ServiceAccount to create emptyDir-only pods. The container
+// name is Spark's default executor container name; Spark fills in image,
+// command, env, resources and the local-dir emptyDir. runAsUser stays unset
+// so the image's non-root user applies. Labels, volumes, env sources and
+// host settings must not be added here: the admission policy rejects them.
+const sparkExecutorPodTemplate = `{
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "spec": {
+    "automountServiceAccountToken": false,
+    "containers": [
+      {
+        "name": "spark-kubernetes-executor",
+        "securityContext": {
+          "allowPrivilegeEscalation": false,
+          "capabilities": {"drop": ["ALL"]}
+        }
+      }
+    ]
+  }
+}
+`
 
 func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (clusterspec.Phase, error) {
 	name := scShortName(clusterID)
@@ -58,7 +97,25 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 	if err != nil {
 		return err
 	}
+	if err := e.checkSparkExecutorServiceAccount(); err != nil {
+		return err
+	}
 	return e.createSparkClusterResources(ctx, c, auth)
+}
+
+// checkSparkExecutorServiceAccount refuses a configuration that would run
+// executors under the driver's ServiceAccount. Spark falls back to the
+// driver's account when no executor account is set, and that account can
+// create pods, so user code on executors would hold the same rights.
+func (e *Executor) checkSparkExecutorServiceAccount() error {
+	sa := e.cfg.SparkExecutorServiceAccount
+	if sa == "" {
+		return errors.New("spark executor service account not configured (SPARK_EXECUTOR_SERVICE_ACCOUNT): executors would inherit the driver's service account")
+	}
+	if sa == e.cfg.SparkServiceAccount {
+		return fmt.Errorf("spark executor service account %q must differ from the driver's (SPARK_SERVICE_ACCOUNT)", sa)
+	}
+	return nil
 }
 
 func (e *Executor) EnsureSparkClusterStopped(ctx context.Context, clusterID string) error {
@@ -203,7 +260,10 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 		region, e.cfg.S3AccessKey, e.cfg.S3SecretKey,
 	)
 
-	data := map[string]string{"spark-defaults.conf": sparkDefaults}
+	data := map[string]string{
+		"spark-defaults.conf":       sparkDefaults + e.sparkExecutorIsolationConf(),
+		sparkExecutorPodTemplateKey: sparkExecutorPodTemplate,
+	}
 	if auth.enabled {
 		// Rebind the Spark Connect gRPC server to a loopback-facing internal port so
 		// the only externally-reachable path is the Envoy sidecar, which validates
@@ -223,6 +283,21 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 		},
 		"data": data,
 	}
+}
+
+// sparkExecutorIsolationConf is the spark-defaults block that confines what
+// the driver asks the API server for, so its Role can be limited to pods:
+//   - executors run as their own ServiceAccount, built on the pod template;
+//   - Spark creates no executor ConfigMap, and so mounts none;
+//   - on shutdown Spark skips the label-selected Service and PVC deletes it
+//     would otherwise issue. In client mode it never creates either, so the
+//     deletes have nothing to remove and would only fail on RBAC.
+func (e *Executor) sparkExecutorIsolationConf() string {
+	return "spark.kubernetes.authenticate.executor.serviceAccountName=" + e.cfg.SparkExecutorServiceAccount + "\n" +
+		"spark.kubernetes.executor.podTemplateFile=" + sparkConfDir + "/" + sparkExecutorPodTemplateKey + "\n" +
+		"spark.kubernetes.executor.disableConfigMap=true\n" +
+		"spark.kubernetes.driver.service.deleteOnTermination=false\n" +
+		"spark.kubernetes.driver.ownPersistentVolumeClaim=false\n"
 }
 
 func (e *Executor) buildScService(clusterID, pre string) map[string]any {
@@ -255,7 +330,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		driverMemGB = 2
 	}
 
-	startCmd := "cp -r /etc/spark/conf /tmp/spark-conf && " +
+	startCmd := "cp -r " + sparkConfDir + " /tmp/spark-conf && " +
 		"echo \"spark.driver.host=$(hostname -i | awk '{print $1}')\" >> /tmp/spark-conf/spark-defaults.conf && " +
 		"echo 'spark.driver.bindAddress=0.0.0.0' >> /tmp/spark-conf/spark-defaults.conf && " +
 		"export SPARK_CONF_DIR=/tmp/spark-conf && " +
@@ -332,7 +407,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 			},
 		},
 		"volumeMounts": []map[string]any{
-			{"name": "spark-conf", "mountPath": "/etc/spark/conf"},
+			{"name": "spark-conf", "mountPath": sparkConfDir},
 		},
 	}
 

@@ -192,6 +192,7 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 
 	env["SPARK_IMAGE"] = "spark:1"
 	env["SPARK_SERVICE_ACCOUNT"] = "spark-sa"
+	env["SPARK_EXECUTOR_SERVICE_ACCOUNT"] = "spark-executor-sa"
 	env["TRINO_IMAGE"] = "trino:1"
 	env["ICEBERG_REST_URL"] = "https://rest.example"
 	env["TRINO_ICEBERG_CREDENTIAL"] = "trino-cred"
@@ -273,6 +274,9 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.SparkServiceAccount != env["SPARK_SERVICE_ACCOUNT"] {
 		t.Errorf("Executor.SparkServiceAccount = %q, want %q", cfg.Executor.SparkServiceAccount, env["SPARK_SERVICE_ACCOUNT"])
+	}
+	if cfg.Executor.SparkExecutorServiceAccount != env["SPARK_EXECUTOR_SERVICE_ACCOUNT"] {
+		t.Errorf("Executor.SparkExecutorServiceAccount = %q, want %q", cfg.Executor.SparkExecutorServiceAccount, env["SPARK_EXECUTOR_SERVICE_ACCOUNT"])
 	}
 	if cfg.Executor.TrinoImage != env["TRINO_IMAGE"] {
 		t.Errorf("Executor.TrinoImage = %q, want %q", cfg.Executor.TrinoImage, env["TRINO_IMAGE"])

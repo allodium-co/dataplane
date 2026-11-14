@@ -72,6 +72,23 @@ privilege for managing principals. Polaris generates the credential inside
 your data plane, it never leaves it, and of the gateway's containers it is
 mounted only into the verifier, not into Envoy.
 
+Spark runs your users' code, so it gets no way around the gateway either.
+A Spark Connect driver starts its own executor pods, and that is the only
+thing it may do with the Kubernetes API: its Role covers pods and nothing
+else, so no ConfigMaps, Secrets or Services. Executors run as a separate
+ServiceAccount with no permissions and no API token. Because RBAC can't say
+*which* pods, the agent chart also installs a ValidatingAdmissionPolicy for
+each tenant namespace (needs Kubernetes 1.30+). It admits a pod from the
+driver only if the pod looks like a Spark executor: it runs as the executor
+ServiceAccount without a token, carries only `spark-` labels including
+`spark-role: executor`, uses only `emptyDir` volumes, reads no Secret or
+ConfigMap through its environment, and takes nothing from the host (host
+network, PID or IPC, host ports, a chosen node, privileged mode, added
+capabilities). The driver may delete only executor pods. So code running in
+Spark can't start a pod that passes for the gateway and slips past the
+NetworkPolicies above, can't mount the namespace's Secrets (Polaris's
+credentials among them), and can't delete the gateway, Polaris or Trino.
+
 ## Honest framing (we will not overstate this)
 
 "The vendor sees only compute usage" would be **too strong**, and we won't say

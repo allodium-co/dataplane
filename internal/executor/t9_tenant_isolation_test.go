@@ -18,10 +18,11 @@ import (
 
 func tenantCfg(tenantID string) Config {
 	return Config{
-		Namespace:  "allodium-dataplane-compute",
-		TenantID:   tenantID,
-		TrinoImage: "trino:test",
-		SparkImage: "spark:test",
+		Namespace:                   "allodium-dataplane-compute",
+		TenantID:                    tenantID,
+		TrinoImage:                  "trino:test",
+		SparkImage:                  "spark:test",
+		SparkExecutorServiceAccount: "spark-executor",
 	}
 }
 

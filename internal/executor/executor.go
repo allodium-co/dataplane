@@ -18,8 +18,14 @@ type Config struct {
 	TenantID            string
 	SparkImage          string
 	SparkServiceAccount string
-	TrinoImage          string
-	IcebergRestURL      string
+	// SparkExecutorServiceAccount is the ServiceAccount Spark executor pods
+	// run as. It must differ from SparkServiceAccount and hold no RBAC: user
+	// code (UDFs) runs on the executors, while the driver's account may
+	// create and delete pods. Spark cluster creation refuses to start without
+	// it rather than let executors inherit the driver's account.
+	SparkExecutorServiceAccount string
+	TrinoImage                  string
+	IcebergRestURL              string
 	// Catalog credentials are per-engine least-privilege service principals
 	// (never root): agent-spawned Trino authenticates with the Trino principal,
 	// Spark with the Spark principal. A single shared credential cannot be

@@ -1,14 +1,29 @@
 {{- if .Values.rbac.create }}
 {{- /*
-Identity for the Spark Connect drivers the agent spawns. Each driver runs in
-client mode against the in-cluster API server (spark.master=k8s://...) and
-creates, watches and deletes its own executor pods, plus the ConfigMap it hands
-those executors. The agent sets both the pod's serviceAccountName and
+Identities for the Spark Connect clusters the agent spawns.
+
+The driver runs in client mode against the in-cluster API server
+(spark.master=k8s://...) and creates, watches and deletes its own executor
+pods. The agent sets both the pod's serviceAccountName and
 spark.kubernetes.authenticate.driver.serviceAccountName from
 SPARK_SERVICE_ACCOUNT, which deployment.yaml renders from the same
 compute.sparkServiceAccount value used here, so the two cannot drift.
+
+Executors run tenant code, so they get a ServiceAccount of their own with no
+Role, no RoleBinding and no API token: nothing an executor runs can call the
+Kubernetes API. The agent sets
+spark.kubernetes.authenticate.executor.serviceAccountName from
+SPARK_EXECUTOR_SERVICE_ACCOUNT, rendered from compute.sparkExecutorServiceAccount.
+
+The driver also runs tenant code (Spark Connect plans and session artifacts),
+so its own rights are kept to executor pods, and spark-admission.yaml limits
+which pods those can be.
 */}}
 {{- $sa := required "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount" .Values.compute.sparkServiceAccount }}
+{{- $execSa := required "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount" .Values.compute.sparkExecutorServiceAccount }}
+{{- if eq $sa $execSa }}
+{{- fail "compute.sparkExecutorServiceAccount must differ from compute.sparkServiceAccount: executors run tenant code and must not hold the driver's pod rights" }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -18,8 +33,32 @@ metadata:
     {{- include "agent.labels" . | nindent 4 }}
     app.kubernetes.io/component: spark-driver
 ---
+# No Role or RoleBinding names this ServiceAccount, and no token is mounted by
+# default. The admission policy also requires every executor pod to set
+# automountServiceAccountToken: false itself, so a pod can't opt back in.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $execSa }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-executor
+automountServiceAccountToken: false
+---
 # Namespace-scoped Role: executor pods live in the tenant namespace only, so no
-# ClusterRole and no cross-namespace access.
+# ClusterRole and no cross-namespace access. Pods only:
+#   - no ConfigMaps: the agent sets spark.kubernetes.executor.disableConfigMap,
+#     so the driver hands executors no ConfigMap. ConfigMap access would let it
+#     rewrite other workloads' config, the gateway's routes among them.
+#   - no Services: a client-mode driver creates none.
+#   - no pods/log: Spark never reads executor logs through the API.
+#   - no patch: Spark patches executor pods only to label them when
+#     spark.kubernetes.executor.deleteOnTermination is false or a
+#     decommission label is configured, and the agent sets neither.
+# get covers the driver reading its own pod to own its executors; list and
+# watch, the executor pod snapshots; deletecollection, Spark's label-selected
+# cleanup of all its executors on stop.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -30,14 +69,8 @@ metadata:
     app.kubernetes.io/component: spark-driver
 rules:
   - apiGroups: [""]
-    resources: ["pods", "pods/log"]
-    verbs: ["get", "list", "watch", "create", "delete", "deletecollection", "patch"]
-  - apiGroups: [""]
-    resources: ["services"]
-    verbs: ["get", "list", "watch", "create", "delete"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "watch", "create", "delete"]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "create", "delete", "deletecollection"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
