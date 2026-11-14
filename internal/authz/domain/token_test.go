@@ -81,6 +81,24 @@ func TestVerifyAccessToken(t *testing.T) {
 		{name: "no audience", token: func(t *testing.T) string {
 			return newToken(t, func(c map[string]any) { delete(c, "aud") })
 		}, want: ReasonTokenAudience},
+		{name: "ID token for our audience, with cnf.jkt", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["typ"] = "ID" })
+		}, want: ReasonTokenType},
+		{name: "Bearer access token", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["typ"] = "Bearer" })
+		}, want: ReasonTokenType},
+		{name: "no typ", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { delete(c, "typ") })
+		}, want: ReasonTokenType},
+		{name: "typ differs in case", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["typ"] = "dpop" })
+		}, want: ReasonTokenType},
+		{name: "typ not a string", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["typ"] = 1 })
+		}, want: ReasonTokenMalformed},
+		{name: "ID token without cnf fails on type, not binding", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["typ"] = "ID"; delete(c, "cnf") })
+		}, want: ReasonTokenType},
 		{name: "no exp", token: func(t *testing.T) string {
 			return newToken(t, func(c map[string]any) { delete(c, "exp") })
 		}, want: ReasonTokenMalformed},

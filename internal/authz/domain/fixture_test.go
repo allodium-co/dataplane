@@ -109,6 +109,7 @@ func tokenClaimsMap(t *testing.T) map[string]any {
 		"aud": testAudience,
 		"exp": testNow.Add(5 * time.Minute).Unix(),
 		"iat": testNow.Unix(),
+		"typ": "DPoP",
 		"cnf": map[string]any{"jkt": jktOf(t, loadKeys().browser)},
 	}
 }
