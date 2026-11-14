@@ -76,6 +76,14 @@ check_allowed list   pods
 check_allowed create pods/exec
 check_allowed get    "clusterspecs.lakehouse.allodium.dev"
 check_allowed patch  "clusterspecs/status.lakehouse.allodium.dev"
+# can-i on an API group the cluster doesn't serve is not meaningful, so the
+# ScaledObject checks run only where KEDA is installed.
+if kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1; then
+  check_allowed create "scaledobjects.keda.sh"
+  check_allowed delete "scaledobjects.keda.sh"
+else
+  echo "  (skip scaledobjects checks — KEDA CRDs not installed)"
+fi
 
 # ── Live: ops that MUST be denied ────────────────────────────────────────────
 section "Live: denied out-of-scope ops (expect: no)"
@@ -110,6 +118,12 @@ if [ -n "$OTHER_NS" ]; then
 else
   echo "  (skip cross-tenant check — no other tenant-* namespace found)"
 fi
+
+# NetworkPolicies are the tenant's trust boundary: the agent may not create
+# (widen egress past default-deny), delete (remove default-deny), or edit them.
+for verb in create delete patch update; do
+  check_denied "$verb" "networkpolicies.networking.k8s.io" "$NS"
+done
 
 # TenantSpec is cluster-scoped; agent must NOT be able to read it
 check_denied get "tenantspecs.lakehouse.allodium.dev"

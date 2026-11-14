@@ -249,3 +249,55 @@ spec:
     {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
 {{- end }}
 {{- end }}
+{{- /* Must equal sparkConnectInternalPort in internal/executor/identity.go. */}}
+{{- $sparkInternalPort := 15003 }}
+---
+# 10. Close the Spark Connect driver's internal port to every other pod.
+#     With auth on, the Spark Connect server binds this port and the Envoy
+#     sidecar in the same pod owns the exposed "grpc" port, verifying the tenant
+#     JWT before proxying to Spark over 127.0.0.1. Without this policy any pod
+#     could reach podIP:15003 directly and skip the JWT check. Loopback traffic
+#     inside the pod never crosses NetworkPolicy, so the sidecar is unaffected.
+#     Static and chart-owned on purpose: the agent has no NetworkPolicy access,
+#     because NetworkPolicies are the tenant's trust boundary.
+#     Selects every agent-started Spark Connect driver (app: spark-cluster, with
+#     a cluster-id). Executors carry no agent labels and are not selected.
+#     allow-ingress-nginx (#6) selects every pod for Ingress, so every pod is
+#     isolated and only ingress-nginx gets in. This policy is what admits
+#     executor->driver traffic: every other port is open, not only the Envoy
+#     port, because the driver also serves driver<->executor RPC and the block
+#     manager on ports the JVM assigns at runtime, which can't be listed here.
+#     Sources are limited to pods in this namespace (executors, engines),
+#     the same pattern as polaris-allow-ingress and postgres-allow-ingress.
+#     Rendered outside networkPolicy.enabled on purpose: closing 15003 is part
+#     of Spark Connect auth, not of the optional namespace lockdown, so a
+#     tenant that manages its own policies keeps it. With the lockdown off,
+#     same-namespace sources are still the only ones admitted; nothing outside
+#     the namespace needs Spark Connect directly.
+#     endPort needs Kubernetes 1.25+.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: spark-connect-internal-port
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: spark-cluster
+    matchExpressions:
+      - key: cluster-id
+        operator: Exists
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: 1
+          endPort: {{ sub $sparkInternalPort 1 }}
+        - protocol: TCP
+          port: {{ add $sparkInternalPort 1 }}
+          endPort: 65535
+        - protocol: UDP
+        - protocol: SCTP

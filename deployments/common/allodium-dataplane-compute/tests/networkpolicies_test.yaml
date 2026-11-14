@@ -28,8 +28,13 @@ tests:
       networkPolicy.enabled: false
       allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
     asserts:
+      # Only the Spark driver policy renders with the lockdown off; it is part
+      # of Spark Connect auth, not of the lockdown.
       - hasDocuments:
-          count: 0
+          count: 1
+      - equal:
+          path: metadata.name
+          value: spark-connect-internal-port
 
   - it: selects warehouse coordinators only
     # Workers carry role=worker and never validate JWTs; they must stay denied.
@@ -114,3 +119,80 @@ tests:
               ports:
                 - protocol: TCP
                   port: 443
+
+  - it: selects every agent-started Spark Connect driver, and governs ingress only
+    # Drivers carry app=spark-cluster and a cluster-id. Requiring cluster-id
+    # keeps the selection to the pods the agent starts, the same set the old
+    # per-cluster policies covered.
+    documentSelector:
+      path: metadata.name
+      value: spark-connect-internal-port
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: spark-cluster
+            matchExpressions:
+              - key: cluster-id
+                operator: Exists
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+
+  - it: closes the Spark Connect internal port and admits same-namespace pods on every other port
+    # 15003 is where Spark Connect binds behind the Envoy JWT sidecar; reaching
+    # it from another pod would skip the JWT check. Every other port stays open
+    # to pods in the namespace, because driver<->executor RPC and the block
+    # manager use ports the JVM picks at runtime, and allow-ingress-nginx
+    # isolates every pod so nothing else admits that traffic. Other namespaces
+    # get nothing.
+    documentSelector:
+      path: metadata.name
+      value: spark-connect-internal-port
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector: {}
+              ports:
+                - protocol: TCP
+                  port: 1
+                  endPort: 15002
+                - protocol: TCP
+                  port: 15004
+                  endPort: 65535
+                - protocol: UDP
+                - protocol: SCTP
+
+  - it: renders the Spark driver policy even when the agent subchart is disabled
+    # The policy is the only thing closing the port; it must not depend on how
+    # the agent is installed.
+    set:
+      allodium-agent.enabled: false
+      allodium-agent.compute: null
+    documentSelector:
+      path: metadata.name
+      value: spark-connect-internal-port
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+
+  - it: renders the Spark driver policy even when the namespace lockdown is off
+    # Closing 15003 is part of Spark Connect auth, not of the optional lockdown.
+    # A tenant that turns networkPolicy.enabled off to manage its own policies
+    # must still not be able to reach Spark past the Envoy JWT check.
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: spark-connect-internal-port
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector: {}

@@ -1,0 +1,64 @@
+suite: agent rbac
+templates:
+  - templates/rbac.yaml
+tests:
+  - it: renders the ServiceAccount, a namespaced Role and its RoleBinding
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+      - isKind:
+          of: Role
+        documentIndex: 1
+      - isKind:
+          of: RoleBinding
+        documentIndex: 2
+
+  - it: gives the agent no access to NetworkPolicies or the networking API group
+    # NetworkPolicies are the tenant's trust boundary. Create would let a
+    # compromised agent widen egress past default-deny, and delete would let it
+    # remove default-deny itself. The Spark driver lockdown is a static policy
+    # in the compute umbrella, so the agent never needs this.
+    documentIndex: 1
+    asserts:
+      - notContains:
+          path: rules[*].resources
+          content: networkpolicies
+      - notContains:
+          path: rules[*].apiGroups
+          content: networking.k8s.io
+
+  - it: lets the agent create and delete KEDA ScaledObjects for keda-mode warehouse workers
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["keda.sh"]
+            resources: ["scaledobjects"]
+            verbs: ["create", "delete"]
+          count: 1
+
+  - it: grants no wildcard API groups, resources or verbs
+    documentIndex: 1
+    asserts:
+      - notContains:
+          path: rules[*].apiGroups
+          content: "*"
+      - notContains:
+          path: rules[*].resources
+          content: "*"
+      - notContains:
+          path: rules[*].verbs
+          content: "*"
+
+  - it: renders only the ServiceAccount when rbac.create is false
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ServiceAccount

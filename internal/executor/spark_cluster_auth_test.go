@@ -153,7 +153,8 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	// The Spark container's own readiness/liveness probes must target the
 	// sidecar-exposed port (sparkConnectPort), never the auth-conditional
 	// internal port (sparkConnectInternalPort) — that internal port is exactly
-	// what buildScNetworkPolicy blocks from cross-pod ingress, and
+	// what the compute umbrella's spark-connect-internal-port NetworkPolicy
+	// blocks from cross-pod ingress, and
 	// kubelet-sourced probe traffic crosses that same boundary under
 	// policy-enforcing CNIs. Probing sparkConnectPort instead relies on the pod's
 	// shared network namespace: it only succeeds once the auth-proxy sidecar is

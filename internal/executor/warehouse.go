@@ -117,10 +117,13 @@ func (e *Executor) applyWarehouseWorkers(ctx context.Context, w domain.Warehouse
 func (e *Executor) deleteWarehouseResources(ctx context.Context, warehouseID string) error {
 	pre := whShortName(warehouseID)
 	ns := e.cfg.Namespace
-	_ = e.k8s.Delete(ctx, "/apis/keda.sh/v1alpha1/namespaces/"+ns+"/scaledobjects/"+pre+"-worker-scaler")
-	_ = e.k8s.Delete(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments/"+pre+"-worker")
 	var errs []string
+	// The scaler goes first so KEDA stops scaling the workers before they are
+	// removed. Warehouses without workers (or clusters without KEDA) have no
+	// scaler or worker Deployment; the client treats that 404 as success.
 	for _, path := range []string{
+		"/apis/keda.sh/v1alpha1/namespaces/" + ns + "/scaledobjects/" + pre + "-worker-scaler",
+		"/apis/apps/v1/namespaces/" + ns + "/deployments/" + pre + "-worker",
 		"/apis/apps/v1/namespaces/" + ns + "/deployments/" + pre,
 		"/api/v1/namespaces/" + ns + "/services/" + pre,
 		"/api/v1/namespaces/" + ns + "/configmaps/" + pre + "-config",
