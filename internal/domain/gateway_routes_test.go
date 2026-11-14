@@ -1,0 +1,297 @@
+package domain
+
+import (
+	"bytes"
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+const (
+	testGatewayDomain = "dp.example.com"
+	testWarehouseA    = "0a1b2c3d-0000-4000-8000-000000000001"
+	testWarehouseB    = "7f8e9d0c-0000-4000-8000-000000000002"
+	testWarehouseC    = "f0e1d2c3-0000-4000-8000-000000000003"
+)
+
+func upstream(id string) WarehouseUpstream {
+	short := id
+	if len(short) > 8 {
+		short = short[:8]
+	}
+	return WarehouseUpstream{ID: id, Host: "trino-" + short + ".compute.svc.cluster.local", Port: 8080}
+}
+
+// decoded is the rendered pair unmarshalled back into generic JSON, so tests
+// assert on the structure Envoy will parse rather than on formatting.
+type decoded struct {
+	rds map[string]any
+	cds map[string]any
+}
+
+func render(t *testing.T, ups []WarehouseUpstream) (decoded, []string) {
+	t.Helper()
+	rds, cds, skipped, err := RenderGatewayRoutes(testGatewayDomain, ups)
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	var d decoded
+	if err := json.Unmarshal(rds, &d.rds); err != nil {
+		t.Fatalf("rds is not JSON: %v\n%s", err, rds)
+	}
+	if err := json.Unmarshal(cds, &d.cds); err != nil {
+		t.Fatalf("cds is not JSON: %v\n%s", err, cds)
+	}
+	return d, skipped
+}
+
+func (d decoded) virtualHosts(t *testing.T) []any {
+	t.Helper()
+	resources := d.rds["resources"].([]any)
+	if len(resources) != 1 {
+		t.Fatalf("rds resources = %d, want exactly one RouteConfiguration", len(resources))
+	}
+	vhs, ok := resources[0].(map[string]any)["virtual_hosts"].([]any)
+	if !ok {
+		t.Fatalf("virtual_hosts is not a JSON array: %#v", resources[0])
+	}
+	return vhs
+}
+
+func (d decoded) clusters(t *testing.T) []any {
+	t.Helper()
+	clusters, ok := d.cds["resources"].([]any)
+	if !ok {
+		t.Fatalf("cds resources is not a JSON array: %#v", d.cds["resources"])
+	}
+	return clusters
+}
+
+func names(items []any) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.(map[string]any)["name"].(string))
+	}
+	return out
+}
+
+func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
+	d, skipped := render(t, []WarehouseUpstream{upstream(testWarehouseA)})
+	if len(skipped) != 0 {
+		t.Errorf("skipped = %v, want none", skipped)
+	}
+
+	wantRoute := map[string]any{
+		"@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+		"name":  "warehouses",
+		"virtual_hosts": []any{map[string]any{
+			"name":    "wh-" + testWarehouseA,
+			"domains": []any{"wh-" + testWarehouseA + "." + testGatewayDomain},
+			"routes": []any{map[string]any{
+				"match": map[string]any{"prefix": "/"},
+				"route": map[string]any{"cluster": "wh-" + testWarehouseA, "timeout": "60s"},
+			}},
+		}},
+	}
+	if got := d.rds["resources"]; !reflect.DeepEqual(got, []any{wantRoute}) {
+		t.Errorf("rds resources =\n%#v\nwant\n%#v", got, []any{wantRoute})
+	}
+
+	wantCluster := map[string]any{
+		"@type":             "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+		"name":              "wh-" + testWarehouseA,
+		"type":              "STRICT_DNS",
+		"connect_timeout":   "5s",
+		"dns_lookup_family": "V4_ONLY",
+		"load_assignment": map[string]any{
+			"cluster_name": "wh-" + testWarehouseA,
+			"endpoints": []any{map[string]any{
+				"lb_endpoints": []any{map[string]any{
+					"endpoint": map[string]any{"address": map[string]any{"socket_address": map[string]any{
+						"address":    "trino-0a1b2c3d.compute.svc.cluster.local",
+						"port_value": float64(8080),
+					}}},
+				}},
+			}},
+		},
+	}
+	if got := d.cds["resources"]; !reflect.DeepEqual(got, []any{wantCluster}) {
+		t.Errorf("cds resources =\n%#v\nwant\n%#v", got, []any{wantCluster})
+	}
+
+	for name, doc := range map[string]map[string]any{"rds": d.rds, "cds": d.cds} {
+		if v, _ := doc["version_info"].(string); len(v) != 64 {
+			t.Errorf("%s version_info = %q, want a sha256 hex digest", name, v)
+		}
+	}
+}
+
+func TestRenderGatewayRoutes_WarehouseSets(t *testing.T) {
+	cases := []struct {
+		name        string
+		ups         []WarehouseUpstream
+		wantNames   []string
+		wantSkipped []string
+	}{
+		{
+			name:      "zero warehouses render an empty but valid config",
+			ups:       nil,
+			wantNames: []string{},
+		},
+		{
+			name:      "one warehouse",
+			ups:       []WarehouseUpstream{upstream(testWarehouseA)},
+			wantNames: []string{"wh-" + testWarehouseA},
+		},
+		{
+			name:      "several warehouses are sorted by ID",
+			ups:       []WarehouseUpstream{upstream(testWarehouseC), upstream(testWarehouseA), upstream(testWarehouseB)},
+			wantNames: []string{"wh-" + testWarehouseA, "wh-" + testWarehouseB, "wh-" + testWarehouseC},
+		},
+		{
+			name: "invalid IDs are skipped without dropping the valid ones",
+			ups: []WarehouseUpstream{
+				upstream(testWarehouseB),
+				upstream("Upper-Case"),
+				upstream("evil.example.com"),
+				upstream("*"),
+				upstream(""),
+				upstream("-leading"),
+				upstream("trailing-"),
+				upstream(strings.Repeat("a", 61)),
+				upstream(testWarehouseA),
+			},
+			wantNames:   []string{"wh-" + testWarehouseA, "wh-" + testWarehouseB},
+			wantSkipped: []string{"", "*", "-leading", "Upper-Case", strings.Repeat("a", 61), "evil.example.com", "trailing-"},
+		},
+		{
+			name:      "an ID of exactly 60 characters still fits one DNS label",
+			ups:       []WarehouseUpstream{upstream(strings.Repeat("a", 60))},
+			wantNames: []string{"wh-" + strings.Repeat("a", 60)},
+		},
+		{
+			name:      "a duplicated ID renders once, since Envoy rejects repeated domains",
+			ups:       []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseA)},
+			wantNames: []string{"wh-" + testWarehouseA},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, skipped := render(t, tc.ups)
+			if got := names(d.virtualHosts(t)); !reflect.DeepEqual(got, tc.wantNames) {
+				t.Errorf("virtual hosts = %v, want %v", got, tc.wantNames)
+			}
+			if got := names(d.clusters(t)); !reflect.DeepEqual(got, tc.wantNames) {
+				t.Errorf("clusters = %v, want %v", got, tc.wantNames)
+			}
+			if !reflect.DeepEqual(skipped, tc.wantSkipped) {
+				t.Errorf("skipped = %q, want %q", skipped, tc.wantSkipped)
+			}
+		})
+	}
+}
+
+func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
+	// Envoy needs [] here, not null, to accept the file as an empty set.
+	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, nil)
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	if !bytes.Contains(rds, []byte(`"virtual_hosts": []`)) {
+		t.Errorf("rds does not carry an empty virtual_hosts array:\n%s", rds)
+	}
+	if !bytes.Contains(cds, []byte(`"resources": []`)) {
+		t.Errorf("cds does not carry an empty resources array:\n%s", cds)
+	}
+}
+
+func TestRenderGatewayRoutes_NoCatchAllVirtualHost(t *testing.T) {
+	d, _ := render(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB)})
+	for _, vh := range d.virtualHosts(t) {
+		for _, dom := range vh.(map[string]any)["domains"].([]any) {
+			if s := dom.(string); strings.Contains(s, "*") || !strings.HasSuffix(s, "."+testGatewayDomain) {
+				t.Errorf("virtual host domain %q is not an exact warehouse hostname", s)
+			}
+		}
+	}
+}
+
+func TestRenderGatewayRoutes_Deterministic(t *testing.T) {
+	forward := []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)}
+	reversed := []WarehouseUpstream{upstream(testWarehouseC), upstream(testWarehouseB), upstream(testWarehouseA)}
+
+	rds1, cds1, _, err := RenderGatewayRoutes(testGatewayDomain, forward)
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	rds2, cds2, _, err := RenderGatewayRoutes(testGatewayDomain, reversed)
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	if !bytes.Equal(rds1, rds2) || !bytes.Equal(cds1, cds2) {
+		t.Error("the same warehouse set in a different order rendered different bytes")
+	}
+	if forward[0].ID != testWarehouseA {
+		t.Error("RenderGatewayRoutes reordered the caller's slice")
+	}
+
+	rds3, cds3, _, err := RenderGatewayRoutes(testGatewayDomain, forward[:2])
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	if versionOf(t, rds1) == versionOf(t, rds3) || versionOf(t, cds1) == versionOf(t, cds3) {
+		t.Error("a different warehouse set kept the same version_info")
+	}
+}
+
+func versionOf(t *testing.T, doc []byte) string {
+	t.Helper()
+	var v struct {
+		VersionInfo string `json:"version_info"`
+	}
+	if err := json.Unmarshal(doc, &v); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return v.VersionInfo
+}
+
+func TestRenderGatewayRoutes_RejectsUnusableDomain(t *testing.T) {
+	for _, dom := range []string{
+		"",
+		"Example.com",
+		"*.example.com",
+		"example.com:443",
+		"example.com.",
+		"exa mple.com",
+		strings.Repeat("a.", 95) + "com",
+	} {
+		t.Run(dom, func(t *testing.T) {
+			if _, _, _, err := RenderGatewayRoutes(dom, []WarehouseUpstream{upstream(testWarehouseA)}); err == nil {
+				t.Errorf("RenderGatewayRoutes(%q) returned no error", dom)
+			}
+		})
+	}
+}
+
+func TestValidGatewayWarehouseID(t *testing.T) {
+	cases := map[string]bool{
+		testWarehouseA:          true,
+		"a":                     true,
+		"0":                     true,
+		strings.Repeat("a", 60): true,
+		strings.Repeat("a", 61): false,
+		"":                      false,
+		"A":                     false,
+		"a_b":                   false,
+		"a.b":                   false,
+		"-a":                    false,
+		"a-":                    false,
+		"a\nb":                  false,
+	}
+	for id, want := range cases {
+		if got := ValidGatewayWarehouseID(id); got != want {
+			t.Errorf("ValidGatewayWarehouseID(%q) = %v, want %v", id, got, want)
+		}
+	}
+}

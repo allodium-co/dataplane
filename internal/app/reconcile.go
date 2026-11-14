@@ -22,10 +22,13 @@ type Reconciler struct {
 	cfg      ReconcilerConfig
 	store    SpecStore
 	workload WorkloadManager
+	routes   RouteTable
 }
 
-func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManager) *Reconciler {
-	return &Reconciler{cfg: cfg, store: store, workload: workload}
+// NewReconciler builds a Reconciler. routes may be nil, which skips the
+// gateway route sync.
+func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManager, routes RouteTable) *Reconciler {
+	return &Reconciler{cfg: cfg, store: store, workload: workload, routes: routes}
 }
 
 func (r *Reconciler) Run(ctx context.Context) {
@@ -98,6 +101,10 @@ func (r *Reconciler) watchTick(ctx context.Context, watchErr <-chan error, recon
 func (r *Reconciler) reconcile(ctx context.Context) {
 	slog.Info("reconciler: reconcile start")
 
+	// Routes come first and do not depend on the spec: a ClusterSpec read
+	// failure must not stop the gateway's routes from healing.
+	r.syncRoutes(ctx)
+
 	spec, err := r.store.Get(ctx)
 	if err != nil {
 		slog.Warn("reconciler: get ClusterSpec failed", "err", err)
@@ -110,6 +117,10 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	}
 
 	status.Warehouses = r.reconcileWarehouses(ctx, spec.Warehouses)
+	// Again once warehouses have converged, so a warehouse started or stopped
+	// in this pass gets its route updated in this pass rather than the next.
+	// An unchanged set costs two reads and no write.
+	r.syncRoutes(ctx)
 	status.SparkClusters = r.reconcileSparkClusters(ctx, spec.SparkClusters)
 
 	if err := r.store.PatchStatus(ctx, status); err != nil {
@@ -119,6 +130,18 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	slog.Info("reconciler: reconcile done",
 		"warehouses", len(status.Warehouses),
 		"spark_clusters", len(status.SparkClusters))
+}
+
+// syncRoutes refreshes the gateway's routes. A failure only means stale routes
+// until the next reconcile, so it is logged rather than allowed to stop
+// workload convergence.
+func (r *Reconciler) syncRoutes(ctx context.Context) {
+	if r.routes == nil {
+		return
+	}
+	if err := r.routes.SyncWarehouseRoutes(ctx); err != nil {
+		slog.Warn("reconciler: sync gateway routes failed", "err", err)
+	}
 }
 
 func (r *Reconciler) reconcileSparkClusters(ctx context.Context, desired []domain.SparkClusterSpec) []domain.SparkClusterStatus {

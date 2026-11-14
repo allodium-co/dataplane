@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -20,9 +21,11 @@ type mockSpecStore struct {
 
 	patchedStatus domain.ClusterStatus
 	watchCalled   bool
+	getCalls      int
 }
 
 func (m *mockSpecStore) Get(_ context.Context) (*domain.ClusterSpec, error) {
+	m.getCalls++
 	return &m.spec, m.getErr
 }
 
@@ -96,7 +99,7 @@ func (m *mockWorkload) EnsureSparkClusterStopped(_ context.Context, id string) e
 }
 
 func newReconciler(store *mockSpecStore, workload *mockWorkload) *Reconciler {
-	return NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, workload)
+	return NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, workload, nil)
 }
 
 // --- error handling ---
@@ -142,7 +145,7 @@ func TestWatchAndReconcile_TriggersReconcileOnChange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store2, wl)
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store2, wl, nil)
 	// watchAndReconcile returns after Watch closes, so this doesn't block forever.
 	_ = r.watchAndReconcile(ctx)
 
@@ -274,7 +277,7 @@ func TestRun_ReturnsAfterWatchEndsWithCtxCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &cancelOnWatchStore{mockSpecStore: &mockSpecStore{spec: domain.ClusterSpec{}}, cancel: cancel}
 	wl := &mockWorkload{}
-	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl)
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, nil)
 
 	done := make(chan struct{})
 	go func() {
@@ -553,7 +556,7 @@ func TestReconcileSparkCluster_EmptySpecNoOp(t *testing.T) {
 func TestReconcile_StatusCarriesAgentVersion(t *testing.T) {
 	store := &mockSpecStore{spec: domain.ClusterSpec{}}
 	wl := &mockWorkload{}
-	r := NewReconciler(ReconcilerConfig{AgentVersion: "v1.2.3"}, store, wl)
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "v1.2.3"}, store, wl, nil)
 	r.reconcile(context.Background())
 
 	if store.patchedStatus.AgentVersion != "v1.2.3" {
@@ -565,5 +568,98 @@ func TestReconcile_StatusCarriesAgentVersion(t *testing.T) {
 	_, err := time.Parse(time.RFC3339, store.patchedStatus.LastReconcileTime)
 	if err != nil {
 		t.Errorf("LastReconcileTime not RFC3339: %v", err)
+	}
+}
+
+// --- gateway route sync ---
+
+type mockRouteTable struct {
+	err   error
+	calls int
+	// store and workload, when set, let each sync record what the reconcile
+	// had already done when it ran, so a test can pin the ordering.
+	store    *mockSpecStore
+	workload *mockWorkload
+	atSync   []syncPoint
+}
+
+type syncPoint struct {
+	specReads         int
+	warehousesStarted int
+}
+
+func (m *mockRouteTable) SyncWarehouseRoutes(_ context.Context) error {
+	m.calls++
+	var p syncPoint
+	if m.store != nil {
+		p.specReads = m.store.getCalls
+	}
+	if m.workload != nil {
+		p.warehousesStarted = len(m.workload.startedWarehouseIDs)
+	}
+	m.atSync = append(m.atSync, p)
+	return m.err
+}
+
+func TestReconcile_SyncsRoutesBeforeSpecReadAndAfterWarehouses(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{
+		Warehouses: []domain.WarehouseSpec{{ID: "abc123", Profile: "s"}},
+	}}
+	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
+	routes := &mockRouteTable{store: store, workload: wl}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, routes)
+
+	r.reconcile(context.Background())
+
+	// First sync: before the spec read, nothing started yet. Second sync: after
+	// the spec read and after the warehouse it started, so its route lands in
+	// the same pass.
+	want := []syncPoint{{specReads: 0, warehousesStarted: 0}, {specReads: 1, warehousesStarted: 1}}
+	if !reflect.DeepEqual(routes.atSync, want) {
+		t.Errorf("sync points = %+v, want %+v", routes.atSync, want)
+	}
+}
+
+func TestReconcile_SyncsRoutesEvenWhenSpecReadFails(t *testing.T) {
+	store := &mockSpecStore{getErr: errors.New("CRD not found")}
+	routes := &mockRouteTable{}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, &mockWorkload{}, routes)
+
+	r.reconcile(context.Background())
+
+	if routes.calls != 1 {
+		t.Errorf("SyncWarehouseRoutes calls = %d, want exactly 1 when the spec read fails", routes.calls)
+	}
+}
+
+func TestReconcile_RouteSyncErrorDoesNotStopConvergence(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{
+		Warehouses: []domain.WarehouseSpec{{ID: "abc123", Profile: "s"}},
+	}}
+	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
+	routes := &mockRouteTable{err: errors.New("configmap patch failed")}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, routes)
+
+	r.reconcile(context.Background())
+
+	if len(wl.startedWarehouseIDs) != 1 {
+		t.Errorf("expected the warehouse to start despite the route sync error, got %v", wl.startedWarehouseIDs)
+	}
+	if store.patchedStatus.AgentVersion != "test" {
+		t.Error("expected status to be patched despite the route sync error")
+	}
+	if routes.calls != 2 {
+		t.Errorf("SyncWarehouseRoutes calls = %d, want both syncs attempted (2)", routes.calls)
+	}
+}
+
+func TestReconcile_NilRouteTableIsSafe(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{}}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, &mockWorkload{}, nil)
+
+	r.reconcile(context.Background())
+
+	if store.patchedStatus.AgentVersion != "test" {
+		t.Error("expected a normal reconcile with no route table")
 	}
 }

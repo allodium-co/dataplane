@@ -208,6 +208,9 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// when no identity is configured — set it in production.
 		SparkAuthProxyImage:     getenv("SPARK_AUTH_PROXY_IMAGE"),
 		RequireSparkClusterAuth: requireSparkClusterAuth,
+		// The data-plane domain the browser gateway serves warehouses
+		// under. Empty leaves the gateway off: no route ConfigMap.
+		GatewayDomain: getenv("GATEWAY_DOMAIN"),
 	}, nil
 }
 

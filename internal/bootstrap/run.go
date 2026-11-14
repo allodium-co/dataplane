@@ -134,14 +134,16 @@ func wireSpecStore(cfg Config, exec *executor.Executor) *reconciler.SpecStore {
 // an agent with no CLUSTER_SPEC_NAME — and, only when specStore is
 // configured, starts the reconciler loop against it. Reconciler (app use
 // case) drives workload convergence via WorkloadManager (executor adapter),
-// reading the CR that ApplySpec keeps in sync with desired state.
+// reading the CR that ApplySpec keeps in sync with desired state. The
+// executor is also its RouteTable, so the gateway's routes are only kept in
+// step while the reconciler loop runs.
 func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor) (connector.DesiredApplier, connector.StatusReporter) {
 	if specStore == nil {
 		return nil, nil
 	}
 	rec := app.NewReconciler(app.ReconcilerConfig{
 		AgentVersion: cfg.AgentVersion,
-	}, specStore, exec)
+	}, specStore, exec, exec)
 	go rec.Run(ctx)
 	return specStore, specStore
 }

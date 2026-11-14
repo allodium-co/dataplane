@@ -4,6 +4,7 @@
 // Port implementations:
 //   - WorkloadManager → internal/executor
 //   - SpecStore       → internal/reconciler (k8s CRD adapter)
+//   - RouteTable      → internal/executor
 //
 // Wired together by cmd/agent/main.go (the composition root).
 package app
@@ -31,4 +32,11 @@ type SpecStore interface {
 	PatchStatus(ctx context.Context, status domain.ClusterStatus) error
 	// Watch calls onChange whenever the ClusterSpec changes; caller should re-read via Get.
 	Watch(ctx context.Context, onChange func()) error
+}
+
+// RouteTable keeps the browser gateway's routes in step with the warehouses
+// that exist in the cluster. It derives from cluster state, not from the
+// ClusterSpec, so it can heal even when the spec cannot be read.
+type RouteTable interface {
+	SyncWarehouseRoutes(ctx context.Context) error
 }

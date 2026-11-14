@@ -87,6 +87,14 @@ type Config struct {
 	// same TenantSpec.identity.* data (TrinoJWTIssuer/Audience/JWKS) — one identity
 	// model across both engines.
 	RequireSparkClusterAuth bool
+
+	// GatewayDomain is the data-plane domain the browser gateway serves
+	// warehouses under, as wh-<warehouse-id>.<GatewayDomain>. When set, the
+	// agent keeps the gateway's route ConfigMap in step with the warehouse
+	// Services in Namespace. Empty means no gateway: the agent creates and
+	// touches nothing for it.
+	// Corresponds to the GATEWAY_DOMAIN environment variable.
+	GatewayDomain string
 }
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation

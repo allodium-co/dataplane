@@ -212,6 +212,7 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["WAREHOUSE_REQUIRE_AUTH"] = "true"
 	env["SPARK_AUTH_PROXY_IMAGE"] = "envoy:1"
 	env["SPARK_REQUIRE_AUTH"] = "true"
+	env["GATEWAY_DOMAIN"] = "dp.example.com"
 
 	readFile := readFileFrom(map[string][]byte{"/ca.pem": []byte("ca-bytes")})
 
@@ -331,5 +332,20 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if !cfg.Executor.RequireSparkClusterAuth {
 		t.Error("Executor.RequireSparkClusterAuth = false, want true")
+	}
+	if cfg.Executor.GatewayDomain != env["GATEWAY_DOMAIN"] {
+		t.Errorf("Executor.GatewayDomain = %q, want %q", cfg.Executor.GatewayDomain, env["GATEWAY_DOMAIN"])
+	}
+}
+
+// An unset GATEWAY_DOMAIN leaves the browser gateway off, so the agent
+// creates no route ConfigMap.
+func TestLoadConfig_GatewayDomainUnsetMeansOff(t *testing.T) {
+	cfg, err := LoadConfig(getenvFrom(validEnv()), noFiles)
+	if err != nil {
+		t.Fatalf("LoadConfig() unexpected error: %v", err)
+	}
+	if cfg.Executor.GatewayDomain != "" {
+		t.Errorf("Executor.GatewayDomain = %q, want empty", cfg.Executor.GatewayDomain)
 	}
 }
