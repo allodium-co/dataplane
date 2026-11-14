@@ -95,6 +95,34 @@ variable "control_plane_ca_bundle" {
   default     = ""
 }
 
+# Tenant identity — from the harness tfvars the control plane issues ------------
+# The module always runs the browser auth gateway, which can't start without an
+# identity to verify tokens against. The control plane's tfvars carries all four
+# for the workspace's own realm, so issuer and audience have no default here: a
+# guessed realm would install a gateway that rejects every real token.
+
+variable "jwt_issuer" {
+  description = "Token issuer of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>; from the downloaded tfvars"
+  type        = string
+}
+
+variable "jwt_audience" {
+  description = "Audience the workspace's access tokens carry; from the downloaded tfvars"
+  type        = string
+}
+
+variable "jwks_json" {
+  description = "Static JWKS of the workspace's realm (PUBLIC keys); from the downloaded tfvars. Empty when jwks_uri is set."
+  type        = string
+  default     = ""
+}
+
+variable "jwks_uri" {
+  description = "Live JWKS endpoint of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>/protocol/openid-connect/certs; from the downloaded tfvars. Empty when jwks_json is set."
+  type        = string
+  default     = ""
+}
+
 # Browser access (defaults match deployments/data-plane/local) -----------------
 
 variable "dataplane_domain" {

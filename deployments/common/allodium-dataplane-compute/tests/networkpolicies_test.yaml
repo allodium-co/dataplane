@@ -232,6 +232,22 @@ tests:
                 - protocol: TCP
                   port: 8181
 
+  - it: admits the configured ingress controller namespace to Polaris
+    # Clusters that run their controller elsewhere than ingress-nginx would
+    # otherwise have every Polaris request through the Ingress dropped.
+    set:
+      networkPolicy.ingressController.namespace: kube-ingress
+    documentSelector:
+      path: metadata.name
+      value: allow-ingress-nginx
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-ingress
+
   - it: follows the Polaris API port when it is overridden
     # The Ingress backend targets the container's apiPort, so the policy must
     # move with it or ingress-nginx is silently cut off.
@@ -247,19 +263,20 @@ tests:
             - protocol: TCP
               port: 9181
 
-  - it: admits same-namespace pods to every Trino warehouse pod on the HTTP port
-    # Coordinator and workers both carry app=trino-warehouse; worker
-    # registration, discovery and task exchange all run on 8080. Other
-    # namespaces get nothing.
+  - it: admits only warehouse pods to coordinators on the HTTP port without the gateway
+    # Workers announce themselves to the coordinator's discovery service on
+    # 8080. Nothing else calls a coordinator, so the agent, Spark and other
+    # namespaces get nothing. With no gateway there is no gateway source.
     documentSelector:
       path: metadata.name
-      value: allow-trino-warehouse-intra-tenant-ingress
+      value: allow-trino-coordinator-ingress
     asserts:
       - equal:
           path: spec.podSelector
           value:
             matchLabels:
               app: trino-warehouse
+              role: coordinator
       - equal:
           path: spec.policyTypes
           value:
@@ -268,10 +285,49 @@ tests:
           path: spec.ingress
           value:
             - from:
-                - podSelector: {}
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
               ports:
                 - protocol: TCP
                   port: 8080
+
+  - it: admits only warehouse pods to workers on the HTTP port
+    # Coordinator<->worker task and data exchange runs on 8080. Workers serve
+    # no client queries, so nothing else is admitted.
+    documentSelector:
+      path: metadata.name
+      value: allow-trino-worker-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: trino-warehouse
+              role: worker
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
+              ports:
+                - protocol: TCP
+                  port: 8080
+
+  - it: no longer admits every same-namespace pod to warehouse pods
+    # The blanket rule would let any pod in the namespace reach a
+    # coordinator around the gateway, and policies are additive, so no other
+    # policy could take that back.
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-trino-warehouse-intra-tenant-ingress
 
   - it: admits same-namespace pods to Spark executors on every port
     # Block manager and RPC ports are assigned by the JVM at runtime, so no
@@ -296,8 +352,9 @@ tests:
                 - podSelector: {}
 
   - it: isolates every pod for ingress with no allow rules of its own
-    # The allows (#6, #10, #11, #12, the Polaris and Postgres subcharts) are
-    # the whole ingress allowlist; nothing gets in on this policy alone.
+    # The allows (#6, #6b, #10, #11, #11b, #12, #13, the Polaris and Postgres
+    # subcharts) are the whole ingress allowlist; nothing gets in on this
+    # policy alone.
     documentSelector:
       path: metadata.name
       value: default-deny-ingress
@@ -313,10 +370,10 @@ tests:
           path: spec.ingress
 
   - it: renders the ingress lockdown policies only with the lockdown on
-    # They are part of the namespace lockdown. With it off nothing in this
-    # chart isolates Trino or executor pods, and rendering the deny or the
-    # Trino and executor allows would newly isolate them for a tenant that
-    # manages its own policies.
+    # They are part of the namespace lockdown. With it off, and no gateway,
+    # nothing in this chart isolates Trino or executor pods, and rendering
+    # the deny or the Trino and executor allows would newly isolate them for
+    # a tenant that manages its own policies.
     set:
       networkPolicy.enabled: false
     asserts:
@@ -328,7 +385,10 @@ tests:
           value: allow-ingress-nginx
       - notEqual:
           path: metadata.name
-          value: allow-trino-warehouse-intra-tenant-ingress
+          value: allow-trino-coordinator-ingress
+      - notEqual:
+          path: metadata.name
+          value: allow-trino-worker-ingress
       - notEqual:
           path: metadata.name
           value: allow-spark-executor-intra-tenant-ingress

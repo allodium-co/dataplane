@@ -1,0 +1,16 @@
+# Placeholder tenant identity for the base+local render check in
+# .claude/scripts/gate.sh and .github/workflows/ci.yml, never for an install.
+#
+# The local overlay sets gateway.domain, and the compute umbrella refuses to
+# render the browser auth gateway without an identity to verify tokens
+# against. A real local install gets its identity from
+# `make up-tenant JWT_ISSUER=… JWT_AUDIENCE=… JWKS_URI=…`, so the overlay
+# can't carry one. This file stands in for those arguments, so the render
+# check covers every gateway object instead of failing on the missing
+# identity. Keys the storage umbrella doesn't use are ignored there.
+allodium-agent:
+  compute:
+    jwt:
+      issuer: https://keycloak.localhost/realms/render-check
+      audience: dataplane-render-check
+      jwksUri: https://keycloak.localhost/realms/render-check/protocol/openid-connect/certs

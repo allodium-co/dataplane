@@ -1,0 +1,713 @@
+suite: gateway
+templates:
+  - templates/gateway-envoy-config.yaml
+  - templates/gateway-deployment.yaml
+  - templates/gateway-ingress.yaml
+  - templates/gateway-valkey.yaml
+# A complete, valid gateway configuration with a static JWKS. Tests override
+# single values on top of it.
+set: &base
+  allodium-agent.enabled: true
+  allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+  allodium-agent.compute.jwt.audience: dataplane-acme
+  allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+  allodium-agent.gatewayDomain: lakehouse.acme.internal
+  allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+  gateway.domain: lakehouse.acme.internal
+  gateway.workspaceOrigin: https://acme.app.allodium.io
+  gateway.tls.secretName: lakehouse-tls
+tests:
+  # --- When the gateway renders ---------------------------------------------
+
+  - it: renders nothing without a domain
+    # An install that has not configured browser access must not grow a
+    # gateway.
+    set:
+      <<: *base
+      gateway.domain: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing when the agent is disabled
+    # Nothing would write the routes the gateway serves.
+    set:
+      <<: *base
+      allodium-agent.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The identity and consistency checks run in every gateway template, and
+  # the render stops at the first one Helm evaluates: gateway-valkey.yaml. A
+  # change in that order makes these fail loudly rather than pass.
+  - it: fails without a token issuer, since it could verify nothing
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.issuer: ""
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.jwt.issuer is empty"
+
+  - it: fails without an audience
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.audience: ""
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.jwt.audience is empty"
+
+  - it: fails without a key source
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.jwksJson: ""
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "no token signing keys are configured"
+
+  # The agent's gatewayDomain and gatewayWorkspaceOrigin can't be derived from
+  # the gateway block, so a caller that sets one pair and not the other must
+  # fail at install time rather than serve names nothing routes.
+  - it: fails when the agent's domain differs from the gateway's
+    set:
+      <<: *base
+      allodium-agent.gatewayDomain: other.acme.internal
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayDomain \"other.acme.internal\" must equal gateway.domain \"lakehouse.acme.internal\""
+
+  - it: fails when the agent has no domain while the gateway has one
+    set:
+      <<: *base
+      allodium-agent.gatewayDomain: ""
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayDomain \"\" must equal gateway.domain"
+
+  - it: fails when the agent's workspace origin differs from the gateway's
+    set:
+      <<: *base
+      allodium-agent.gatewayWorkspaceOrigin: https://other.app.allodium.io
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayWorkspaceOrigin \"https://other.app.allodium.io\" must equal gateway.workspaceOrigin"
+
+  - it: fails when the agent has no workspace origin while the gateway has one
+    set:
+      <<: *base
+      allodium-agent.gatewayWorkspaceOrigin: null
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayWorkspaceOrigin \"\" must equal gateway.workspaceOrigin"
+
+  - it: does not check the pairs when the gateway is off
+    # Without a domain nothing is served, so a leftover agent value is not
+    # an error.
+    set:
+      <<: *base
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.gatewayWorkspaceOrigin: https://other.app.allodium.io
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # --- Deployment -------------------------------------------------------------
+
+  - it: runs Envoy and the verifier with the labels NetworkPolicies select on
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: allodium-gateway
+            app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.replicas
+          value: 2
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: envoy
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: envoyproxy/envoy@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865
+      # Envoy refuses to start while a route file is missing, so it waits
+      # for the agent's ConfigMap before it execs.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: "(?s)until \\[ -f /etc/envoy/routes/rds.yaml \\] && \\[ -f /etc/envoy/routes/cds.yaml \\].*exec envoy -c /etc/envoy/envoy.yaml"
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: authz
+      - equal:
+          path: spec.template.spec.containers[1].command
+          value: ["/app/authz"]
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.volumes[1].configMap
+          value:
+            name: gateway-routes
+            optional: true
+
+  - it: locks both containers down
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: ["ALL"]
+      - equal:
+          path: spec.template.spec.containers[1].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[1].securityContext.capabilities.drop
+          value: ["ALL"]
+
+  - it: maps a static JWKS and the workspace origin into the verifier's env
+    set:
+      <<: *base
+      # Static mode fetches nothing, so the CA must not be mounted.
+      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_ISSUER
+            value: https://idp.acme.internal/realms/acme
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_AUDIENCE
+            value: dataplane-acme
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_ALLOWED_ORIGIN
+            value: https://acme.app.allodium.io
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_JSON
+            value: '{"keys":[]}'
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_VALKEY_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: gateway-valkey
+                key: password
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_URI
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_CA_FILE
+          any: true
+      - notExists:
+          path: spec.template.spec.containers[1].volumeMounts
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: control-plane-ca
+          any: true
+      # Empty proof windows leave the verifier's defaults.
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_PROOF_MAX_AGE
+          any: true
+
+  - it: prefers a live JWKS URI and mounts only the CA key when configured
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
+      allodium-agent.controlPlaneTlsCaBundleSecretRef.key: bundle.pem
+      gateway.authz.proofMaxAge: 30s
+      gateway.authz.proofMaxFuture: 10s
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_URI
+            value: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      # The verifier refuses both key sources at once.
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_JSON
+          any: true
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_CA_FILE
+            value: /etc/authz/control-plane-ca/bundle.pem
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: control-plane-ca
+            mountPath: /etc/authz/control-plane-ca
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: control-plane-ca
+            secret:
+              secretName: controlplane-ca
+              items:
+                - key: bundle.pem
+                  path: bundle.pem
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_PROOF_MAX_AGE
+            value: 30s
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_PROOF_MAX_FUTURE
+            value: 10s
+
+  - it: mounts no CA in URI mode when none is configured
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.jwksJson: ""
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/certs
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_JWKS_CA_FILE
+          any: true
+      - notExists:
+          path: spec.template.spec.containers[1].volumeMounts
+
+  - it: tags the verifier image with the umbrella's appVersion by default
+    # The release stamps the umbrella's appVersion, so the published chart
+    # runs the verifier built from the same tag.
+    set: *base
+    chart:
+      appVersion: 1.2.3
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: ghcr.io/allodium-co/dataplane/allodium-agent:1.2.3
+
+  - it: uses an explicit verifier image tag when set
+    set:
+      <<: *base
+      gateway.authz.image.tag: 0.9.0
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: ghcr.io/allodium-co/dataplane/allodium-agent:0.9.0
+
+  - it: runs the verifier from a mirrored or locally built agent image
+    # The verifier ships in the agent image, so a customer who mirrors that
+    # image, or local kind with its locally loaded one, configures it once.
+    set:
+      <<: *base
+      allodium-agent.image.repository: registry.acme.internal/allodium-agent
+      allodium-agent.image.tag: 2.0.0
+      allodium-agent.image.pullPolicy: Never
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: registry.acme.internal/allodium-agent:2.0.0
+      - equal:
+          path: spec.template.spec.containers[1].imagePullPolicy
+          value: Never
+
+  - it: lets an explicit verifier image override the agent image
+    set:
+      <<: *base
+      allodium-agent.image.repository: registry.acme.internal/allodium-agent
+      allodium-agent.image.tag: 2.0.0
+      gateway.authz.image.repository: registry.acme.internal/authz
+      gateway.authz.image.pullPolicy: Always
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: registry.acme.internal/authz:2.0.0
+      - equal:
+          path: spec.template.spec.containers[1].imagePullPolicy
+          value: Always
+
+  - it: renders no pull secrets on the gateway pods by default
+    set: *base
+    templates:
+      - templates/gateway-deployment.yaml
+      - templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
+  - it: gives the gateway and Valkey pods the agent's pull secret
+    # The verifier follows the agent's image, so a private mirror set up on
+    # the agent must be pullable by the gateway with the same credentials.
+    set:
+      <<: *base
+      allodium-agent.image.repository: registry.acme.internal/allodium-agent
+      allodium-agent.imagePullSecrets:
+        - name: regcred
+    templates:
+      - templates/gateway-deployment.yaml
+      - templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: regcred
+
+  - it: adds gateway.imagePullSecrets to the agent's on both pods
+    # The verifier still pulls the agent image, so the agent's secret must
+    # stay when the Envoy and Valkey images need other credentials.
+    set:
+      <<: *base
+      allodium-agent.imagePullSecrets:
+        - name: regcred
+      gateway.imagePullSecrets:
+        - name: mirror-all
+        - name: regcred
+    templates:
+      - templates/gateway-deployment.yaml
+      - templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: regcred
+            - name: mirror-all
+
+  - it: lets at most one gateway pod be disrupted
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: PodDisruptionBudget
+    asserts:
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: allodium-gateway
+            app.kubernetes.io/component: gateway
+
+  - it: exposes Envoy's request port as the gateway Service
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Service
+    asserts:
+      - equal:
+          path: metadata.name
+          value: gateway
+      - equal:
+          path: spec.ports
+          value:
+            - name: http
+              port: 80
+              targetPort: http
+              protocol: TCP
+
+  # --- Ingress ------------------------------------------------------------------
+
+  - it: serves every name under the domain from the existing TLS Secret
+    set: *base
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: spec.ingressClassName
+          value: nginx
+      - equal:
+          path: spec.rules[0].host
+          value: "*.lakehouse.acme.internal"
+      - equal:
+          path: spec.rules[0].http.paths[0]
+          value:
+            path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  name: http
+      - equal:
+          path: spec.tls
+          value:
+            - hosts: ["*.lakehouse.acme.internal"]
+              secretName: lakehouse-tls
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/proxy-body-size"]
+          value: 16m
+      # Envoy owns CORS; nginx must not add a second set of headers.
+      - notExists:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/enable-cors"]
+      - notExists:
+          path: metadata.annotations["cert-manager.io/cluster-issuer"]
+      - notExists:
+          path: metadata.annotations["cert-manager.io/issuer"]
+
+  - it: asks a cert-manager ClusterIssuer for the wildcard certificate
+    set:
+      <<: *base
+      gateway.tls.secretName: ""
+      gateway.tls.certManager.issuerKind: ClusterIssuer
+      gateway.tls.certManager.issuerName: letsencrypt-dns
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["cert-manager.io/cluster-issuer"]
+          value: letsencrypt-dns
+      - notExists:
+          path: metadata.annotations["cert-manager.io/issuer"]
+      - equal:
+          path: spec.tls[0].secretName
+          value: allodium-gateway-tls
+
+  - it: asks a namespaced cert-manager Issuer for the wildcard certificate
+    set:
+      <<: *base
+      gateway.tls.secretName: ""
+      gateway.tls.certManager.issuerKind: Issuer
+      gateway.tls.certManager.issuerName: acme-ca
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["cert-manager.io/issuer"]
+          value: acme-ca
+      - notExists:
+          path: metadata.annotations["cert-manager.io/cluster-issuer"]
+
+  - it: takes the ingress class and extra annotations from values
+    set:
+      <<: *base
+      gateway.ingress.className: internal-nginx
+      gateway.ingress.annotations:
+        nginx.ingress.kubernetes.io/proxy-body-size: 64m
+        example.com/team: data
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: spec.ingressClassName
+          value: internal-nginx
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/proxy-body-size"]
+          value: 64m
+      - equal:
+          path: metadata.annotations["example.com/team"]
+          value: data
+      - equal:
+          path: metadata.annotations["nginx.ingress.kubernetes.io/proxy-read-timeout"]
+          value: "300"
+
+  # --- Valkey -------------------------------------------------------------------
+
+  - it: runs Valkey with no persistence and without evicting replay keys
+    set: *base
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: allodium-gateway
+            app.kubernetes.io/component: valkey
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            - --maxmemory
+            - 64mb
+            - --maxmemory-policy
+            - noeviction
+            - --protected-mode
+            - "yes"
+            - --requirepass
+            - $(VALKEY_PASSWORD)
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: "^valkey/valkey@sha256:[0-9a-f]{64}$"
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+
+  - it: generates a long random Valkey password
+    set: *base
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Secret
+    asserts:
+      - equal:
+          path: metadata.name
+          value: gateway-valkey
+      # 48 random characters, base64-encoded.
+      - matchRegex:
+          path: data.password
+          pattern: "^[A-Za-z0-9+/]{64}$"
+
+  - it: uses an existing Valkey Secret instead of generating one
+    set:
+      <<: *base
+      gateway.valkey.existingSecret: my-valkey
+    template: templates/gateway-valkey.yaml
+    asserts:
+      # The Deployment and its Service; no Secret.
+      - hasDocuments:
+          count: 2
+      - notEqual:
+          path: kind
+          value: Secret
+      - equal:
+          path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name
+          value: my-valkey
+        documentSelector:
+          path: kind
+          value: Deployment
+
+  - it: points the verifier at an existing Valkey Secret
+    set:
+      <<: *base
+      gateway.valkey.existingSecret: my-valkey
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_VALKEY_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: my-valkey
+                key: password
+
+  # --- Envoy bootstrap ----------------------------------------------------------
+
+  - it: runs CORS, then ext_authz, then the router
+    # CORS first answers preflights without credentials and decorates
+    # ext_authz denials so the browser can read them.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)- name: envoy\\.filters\\.http\\.cors\\n.*- name: envoy\\.filters\\.http\\.ext_authz\\n.*- name: envoy\\.filters\\.http\\.router\\n"
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)- name: envoy\\.filters\\.http\\.(ext_authz|router)\\n.*- name: envoy\\.filters\\.http\\.cors\\n"
+
+  - it: fails closed and sends the verifier only parsed headers
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "failure_mode_allow: false"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)status_on_error:\\s+code: ServiceUnavailable"
+      # The verifier reads the parsed headers map; raw headers would leave
+      # it empty.
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "encode_raw_headers"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\n"
+
+  - it: reads routes from the agent's files and keeps admin on loopback
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)admin:\\s+address:\\s+socket_address: \\{ address: 127\\.0\\.0\\.1, port_value: 9901 \\}"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)route_config_name: warehouses.*path: /etc/envoy/routes/rds\\.yaml"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "path: /etc/envoy/routes/cds\\.yaml"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "use_remote_address: false"

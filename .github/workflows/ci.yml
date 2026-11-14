@@ -149,7 +149,8 @@ jobs:
             echo "::endgroup::"
             echo "::group::helm template ${name} (base+local)"
             helm template ci "$u" -f "deployments/data-plane/base/${name}-values.yaml" \
-              -f "deployments/data-plane/local/${name}-values.yaml" >/dev/null
+              -f "deployments/data-plane/local/${name}-values.yaml" \
+              -f deployments/data-plane/local/render-identity-values.yaml >/dev/null
             echo "::endgroup::"
           done
 

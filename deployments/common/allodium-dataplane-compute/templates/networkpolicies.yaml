@@ -2,8 +2,8 @@
 One egress rule to the control plane's public endpoints, the agent gateway's
 gRPC ingress and Keycloak's JWKS endpoint alike, at networkPolicy.controlPlane:
 cidrs set renders ipBlocks (cross-cluster); cidrs empty renders a
-namespaceSelector on controlPlane.namespace (co-located harness). #3, #9 and
-#9b share it so they can never disagree about where the control plane is.
+namespaceSelector on controlPlane.namespace (co-located harness). #3, #9, #9b
+and #9c share it so they can never disagree about where the control plane is.
 */ -}}
 {{- define "allodium-dataplane-compute.controlPlaneEgress" -}}
 - to:
@@ -21,6 +21,11 @@ namespaceSelector on controlPlane.namespace (co-located harness). #3, #9 and
     - protocol: TCP
       port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
 {{- end }}
+{{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #6b,
+       #9c, #11 and #13 depend on it. */}}
+{{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
+{{- $gatewayPort := 8080 }}
 {{- if .Values.networkPolicy.enabled }}
 # Enforce the cp/dp boundary for this tenant namespace.
 # Applied automatically by 'make up-tenant' via the allodium-dataplane-compute umbrella chart.
@@ -39,11 +44,14 @@ spec:
 ---
 # 1b. Default-deny all ingress: every pod in the namespace is isolated and
 #     admits only what an allow policy names. The full ingress allowlist is
-#     allow-ingress-nginx (#6), spark-connect-internal-port (#10), the Trino
-#     (#11) and Spark executor (#12) same-namespace allows, plus the Polaris
-#     and Postgres subcharts' own allow-ingress policies. Any new pod that
-#     takes traffic from another pod needs its own allow, or this policy
-#     silently drops it. Kubelet probes are not affected under Calico.
+#     allow-ingress-nginx (#6), the gateway's ingress-controller allow (#6b),
+#     spark-connect-internal-port (#10), the Trino coordinator (#11) and
+#     worker (#11b) allows, the Spark executor same-namespace allow (#12),
+#     the gateway Valkey allow (#13), plus the Polaris and Postgres
+#     subcharts' own allow-ingress policies. #6b and #13 render only with the
+#     gateway. Any new pod that takes traffic from another pod needs its own
+#     allow, or this policy silently drops it. Kubelet probes are not
+#     affected under Calico.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -55,7 +63,11 @@ spec:
     - Ingress
 ---
 # 2. Allow intra-namespace egress so services in the same tenant can talk
-#    (Polaris↔Postgres, Trino↔Polaris, Agent→Spark, etc.).
+#    (Polaris↔Postgres, Trino↔Polaris, Agent→Spark, etc.). This also covers
+#    the auth gateway's calls to the warehouse coordinators and to its Valkey:
+#    both are in this namespace, so the gateway needs no egress rule of its
+#    own for them. What those pods admit is decided on the ingress side (#11,
+#    #13).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -87,7 +99,8 @@ spec:
 #        destination is unreachable now and default-deny silently blocked it).
 #    Either way only the agent pod is opened, and only on the gateway port; all
 #    other control-plane destinations (Postgres, Keycloak internals) stay blocked.
-#    #9 opens this same destination to warehouse coordinators for the JWKS fetch.
+#    #9, #9b and #9c open this same destination to warehouse coordinators,
+#    Spark Connect drivers and the auth gateway for the JWKS fetch.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -152,12 +165,15 @@ spec:
           port: 9000
 {{- end }}
 ---
-# 6. Allow ingress from the ingress-nginx controller to the pods that sit behind
+# 6. Allow ingress from the ingress controller's namespace
+#    (networkPolicy.ingressController.namespace) to the pods that sit behind
 #    an Ingress resource, and only on the port that Ingress routes to.
 #    The selector is "pods behind an Ingress"; a new Ingress-served workload
-#    gets added here, not in a policy of its own. Today that is only the
-#    Polaris server (polaris.ingress, e.g. polaris.localhost). The bootstrap
-#    Job (component: bootstrap) is never routed to and stays unselected.
+#    gets added here, not in a policy of its own, unless it renders under a
+#    condition of its own. Today that is the Polaris server (polaris.ingress,
+#    e.g. polaris.localhost) here, and the auth gateway in #6b, which renders
+#    only with the gateway. The bootstrap Job (component: bootstrap) is never
+#    routed to and stays unselected.
 #    The Polaris Ingress routes to the Service's "api" port, which targets the
 #    container's apiPort; NetworkPolicy matches the pod port, so the port
 #    comes from the same polaris.service.apiPort value. The mgmt port (health,
@@ -168,6 +184,7 @@ spec:
 #    Envoy JWT check (#10), and policies are additive, so no other policy
 #    could take that back.
 {{- $polarisSvc := (.Values.polaris | default dict).service | default dict }}
+{{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -184,10 +201,45 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: ingress-nginx
+              kubernetes.io/metadata.name: {{ $ingressNs }}
       ports:
         - protocol: TCP
           port: {{ $polarisSvc.apiPort | default 8181 }}
+{{- if $gateway }}
+---
+# 6b. Allow ingress from the ingress controller's namespace to the auth
+#     gateway, on Envoy's request port only. The wildcard Ingress for
+#     *.<gateway.domain> routes every browser request here; nothing else
+#     calls the gateway. Envoy's health port (8081) is for the kubelet and
+#     the verifier's ports are on loopback or for the kubelet, so none of
+#     them is opened.
+#     A policy of its own rather than a second selector in #6: it renders
+#     only with the gateway, and its port differs from Polaris's, which one
+#     policy would open on both.
+#     Rendered inside networkPolicy.enabled because it only compensates for
+#     default-deny-ingress (#1b). With the lockdown off nothing in this chart
+#     selects the gateway, and it needs no allow: every request it takes is
+#     authenticated by the verifier anyway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs }}
+      ports:
+        - protocol: TCP
+          port: {{ $gatewayPort }}
+{{- end }}
 {{- with .Values.networkPolicy.apiServer.cidrs }}
 ---
 # 7. Allow the Agent to reach the Kubernetes API server. The agent's reconciler
@@ -316,6 +368,33 @@ spec:
     - Egress
   egress:
     {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+{{- if $gateway }}
+---
+# 9c. Allow the auth GATEWAY to fetch the same JWKS live. The verifier
+#     sidecar checks every browser request's access token and, with a live
+#     JWKS URI, fetches the keys itself, so it needs the same destination as
+#     #9. Rendered under the same condition, and only with the gateway: a
+#     static jwksJson is handed to the verifier directly and needs no egress.
+#     The rule covers the whole gateway pod, so Envoy shares it, on the
+#     control-plane port only.
+#     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production
+#     networkPolicy.controlPlane.cidrs must list the CIDR the jwksUri host
+#     resolves to, or default-deny silently blocks the fetch and the gateway
+#     denies every browser request.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-jwks-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- /* Must equal sparkConnectInternalPort in internal/executor/identity.go. */}}
@@ -373,41 +452,95 @@ spec:
           endPort: 65535
         - protocol: UDP
         - protocol: SCTP
-{{- if .Values.networkPolicy.enabled }}
 {{- /* Must equal trinoPort in internal/executor/warehouse.go. */}}
 {{- $trinoPort := 8080 }}
+{{- if or $gateway .Values.networkPolicy.enabled }}
 ---
-# 11. Admit same-namespace pods to Trino warehouse pods on Trino's HTTP port.
-#     Selects every agent-started warehouse pod (app: trino-warehouse), the
-#     coordinator and its workers alike. Trino runs everything on that one
+# 11. Admit only the auth gateway and warehouse pods to Trino warehouse
+#     COORDINATORS, on Trino's HTTP port. Trino runs everything on that one
 #     port: client queries, worker registration with the coordinator's
 #     discovery service, and coordinator<->worker task and data exchange.
-#     default-deny-ingress (#1b) isolates these pods and no other policy lets
-#     anything in, so without this rule workers can't register and the
-#     coordinator can't reach them. Sources are limited to pods in this
-#     namespace (the agent, Spark, other warehouse pods), the same pattern as
-#     #10, polaris-allow-ingress and postgres-allow-ingress; other
-#     namespaces, ingress-nginx included, get nothing.
-#     Rendered inside networkPolicy.enabled because it only compensates for
-#     #1b. With the lockdown off, no policy in this chart selects warehouse
-#     pods, so nothing cuts them off and they need no allow. Rendering it
-#     anyway would newly isolate them for a tenant that manages its own
-#     policies, and cut off any caller outside the namespace that tenant
-#     relies on.
+#     Sources:
+#       - the gateway (only when it renders), the one way client queries
+#         reach a coordinator;
+#       - warehouse pods (app: trino-warehouse), because workers announce
+#         themselves to the coordinator and exchange task data with it.
+#     Nothing else calls a coordinator: the agent manages warehouses through
+#     the Kubernetes API and never queries them, and nothing scrapes them.
+#     The agent, Spark, Polaris, ingress-nginx and other namespaces get
+#     nothing.
+#     Any warehouse's pods can reach any coordinator, not only their own
+#     warehouse's. A peer selector can't say "the same warehouse as the pod
+#     being selected", and per-warehouse policies would need the agent to
+#     write NetworkPolicies, which it has no access to because they are the
+#     tenant's trust boundary (#10).
+#     Rendered whenever the gateway renders, regardless of
+#     networkPolicy.enabled, the same reasoning as #10: Trino accepts a
+#     DPoP-bound token sent as a plain bearer token, so the proof binding
+#     holds only if the gateway is the only client that can reach a
+#     coordinator. Selecting coordinators isolates them for Ingress on their
+#     own, with or without default-deny-ingress (#1b), so this policy is
+#     their only way in.
+#     Without the gateway it renders only with the lockdown, where it
+#     compensates for #1b; with neither, no policy in this chart selects
+#     warehouse pods, and rendering it would newly isolate them for a tenant
+#     that manages its own policies.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-trino-warehouse-intra-tenant-ingress
+  name: allow-trino-coordinator-ingress
   namespace: {{ .Release.Namespace }}
 spec:
   podSelector:
     matchLabels:
       app: trino-warehouse
+      role: coordinator
   policyTypes:
     - Ingress
   ingress:
     - from:
-        - podSelector: {}
+        {{- if $gateway }}
+        - podSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
+        {{- end }}
+        - podSelector:
+            matchLabels:
+              app: trino-warehouse
+      ports:
+        - protocol: TCP
+          port: {{ $trinoPort }}
+{{- end }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# 11b. Admit warehouse pods to Trino warehouse WORKERS, on Trino's HTTP port.
+#      Workers take tasks from their coordinator and exchange data with each
+#      other, all on that port; they never serve client queries, so the
+#      gateway has no reason to reach them. Same cross-warehouse caveat as
+#      #11: any warehouse's pods are admitted, not only the worker's own.
+#      Rendered inside networkPolicy.enabled because it only compensates for
+#      default-deny-ingress (#1b). With the lockdown off nothing in this
+#      chart selects workers, so coordinators reach them unhindered, and
+#      rendering it would newly isolate them for a tenant that manages its
+#      own policies. Unlike a coordinator, a worker is not a client entry
+#      point, so leaving it unselected doesn't weaken the gateway's binding.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-trino-worker-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: trino-warehouse
+      role: worker
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: trino-warehouse
       ports:
         - protocol: TCP
           port: {{ $trinoPort }}
@@ -424,7 +557,7 @@ spec:
 #     driver, other executors): the same pattern as #10,
 #     polaris-allow-ingress and postgres-allow-ingress. Other namespaces,
 #     ingress-nginx included, can't reach executors.
-#     Rendered inside networkPolicy.enabled for the same reason as #11. Unlike
+#     Rendered inside networkPolicy.enabled for the same reason as #11b. Unlike
 #     the driver's 15003 (#10), no executor port sits in front of an auth
 #     check, so a tenant without the lockdown loses nothing without it.
 apiVersion: networking.k8s.io/v1
@@ -441,4 +574,38 @@ spec:
   ingress:
     - from:
         - podSelector: {}
+{{- end }}
+{{- if $gateway }}
+{{- /* Must equal Valkey's port in gateway-valkey.yaml. */}}
+{{- $valkeyPort := 6379 }}
+---
+# 13. Admit only the auth gateway to its Valkey, on Valkey's port. Valkey is
+#     the replay cache for DPoP proof IDs: a pod that could reach it could
+#     delete or pre-seed entries and so replay a captured proof, or fill the
+#     cache until the gateway denies every request. Its password is a second
+#     lock; this is the first.
+#     Rendered whenever the gateway renders, regardless of
+#     networkPolicy.enabled, the same reasoning as #10 and #11: it protects
+#     the gateway's proof check, not the optional namespace lockdown.
+#     Selecting Valkey isolates it on its own; kubelet probes are not
+#     affected under Calico.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-valkey-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $valkeyPort }}
 {{- end }}

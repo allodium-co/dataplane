@@ -1,0 +1,164 @@
+// Package extauthz is the auth gateway's Envoy adapter: an ext_authz v3 gRPC
+// Authorization service that turns Envoy's CheckRequest into a
+// domain.Request, asks the checker, and turns the Decision back into the
+// response Envoy acts on.
+package extauthz
+
+import (
+	"context"
+	"log/slog"
+	"maps"
+	"net/http"
+	"slices"
+
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+)
+
+// Checker decides one request. *app.Checker satisfies it.
+type Checker interface {
+	Check(ctx context.Context, req domain.Request) domain.Decision
+}
+
+// reasonNoHTTPAttributes denies a CheckRequest without HTTP attributes. Only
+// a misconfigured Envoy (a network-level ext_authz filter rather than the
+// HTTP one) sends one, and nothing in it could be checked.
+const reasonNoHTTPAttributes domain.Reason = "http_attributes_missing"
+
+// Server implements Envoy's Authorization service.
+type Server struct {
+	authv3.UnimplementedAuthorizationServer
+	checker Checker
+	log     *slog.Logger
+}
+
+// New returns a Server deciding with checker and logging one line per
+// decision to log.
+func New(checker Checker, log *slog.Logger) *Server {
+	return &Server{checker: checker, log: log}
+}
+
+// Register adds the Authorization service and the standard gRPC health
+// service to g. It returns the health server so the caller can mark the
+// service not serving on shutdown.
+func Register(g *grpc.Server, s *Server) *health.Server {
+	authv3.RegisterAuthorizationServer(g, s)
+	hs := health.NewServer()
+	hs.SetServingStatus(authv3.Authorization_ServiceDesc.ServiceName, healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(g, hs)
+	return hs
+}
+
+// Check answers one ext_authz call. It never returns a gRPC error: every
+// outcome, including a malformed call, is a response Envoy can act on, so a
+// deny is never mistaken for a transport failure.
+func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
+	httpReq := req.GetAttributes().GetRequest().GetHttp()
+	if httpReq == nil {
+		d := domain.Decision{Status: http.StatusForbidden, Reason: reasonNoHTTPAttributes}
+		s.logDecision(ctx, d, domain.Request{})
+		return denied(d), nil
+	}
+	r := toDomain(httpReq)
+	d := s.checker.Check(ctx, r)
+	s.logDecision(ctx, d, r)
+	if d.Allow {
+		return allowed(d), nil
+	}
+	return denied(d), nil
+}
+
+// toDomain copies what the checker needs. Envoy lower-cases header names, so
+// the lookups are exact.
+func toDomain(h *authv3.AttributeContext_HttpRequest) domain.Request {
+	headers := h.GetHeaders()
+	return domain.Request{
+		Method:        h.GetMethod(),
+		Host:          h.GetHost(),
+		Path:          h.GetPath(),
+		Authorization: headers["authorization"],
+		DPoP:          headers["dpop"],
+		Origin:        headers["origin"],
+	}
+}
+
+// logDecision writes one line per decision. It names the request by method
+// and host only: the path can carry a query string with user data, and the
+// Authorization and DPoP headers are bearer credentials.
+func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Request) {
+	verdict, status := "deny", d.Status
+	if d.Allow {
+		verdict, status = "allow", http.StatusOK
+	}
+	s.log.InfoContext(ctx, "authz decision",
+		"decision", verdict,
+		"reason", string(d.Reason),
+		"status", status,
+		"subject", d.Subject,
+		"method", r.Method,
+		"host", r.Host,
+	)
+}
+
+// allowed forwards the request with the Decision's header changes. Set
+// headers overwrite, never append: the browser's DPoP Authorization header
+// must be replaced by the Bearer one, not joined to it.
+func allowed(d domain.Decision) *authv3.CheckResponse {
+	return &authv3.CheckResponse{
+		Status: &rpcstatus.Status{Code: int32(codes.OK)},
+		HttpResponse: &authv3.CheckResponse_OkResponse{OkResponse: &authv3.OkHttpResponse{
+			Headers:         overwrite(d.SetHeaders),
+			HeadersToRemove: d.RemoveHeaders,
+		}},
+	}
+}
+
+// denied answers the browser directly. The body is the reason code alone,
+// so a client can tell a retryable 503 from a credential problem without
+// learning anything about the token.
+func denied(d domain.Decision) *authv3.CheckResponse {
+	headers := map[string]string{"content-type": "text/plain"}
+	if d.WWWAuthenticate != "" {
+		headers["www-authenticate"] = d.WWWAuthenticate
+	}
+	return &authv3.CheckResponse{
+		Status: &rpcstatus.Status{Code: rpcCode(d.Status), Message: string(d.Reason)},
+		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
+			Status:  &typev3.HttpStatus{Code: typev3.StatusCode(d.Status)}, //nolint:gosec // an HTTP status code, 401..503
+			Headers: overwrite(headers),
+			Body:    string(d.Reason),
+		}},
+	}
+}
+
+// rpcCode is the gRPC status for a denial: UNAVAILABLE when a dependency is
+// down, PERMISSION_DENIED otherwise. Envoy denies on either; the code keeps
+// its own stats honest about which is which.
+func rpcCode(httpStatus int) int32 {
+	if httpStatus == http.StatusServiceUnavailable {
+		return int32(codes.Unavailable)
+	}
+	return int32(codes.PermissionDenied)
+}
+
+// overwrite turns headers into options that replace any existing value, in
+// key order so responses are deterministic.
+func overwrite(headers map[string]string) []*corev3.HeaderValueOption {
+	keys := slices.Sorted(maps.Keys(headers))
+	out := make([]*corev3.HeaderValueOption, len(keys))
+	for i, k := range keys {
+		out[i] = &corev3.HeaderValueOption{
+			Header:       &corev3.HeaderValue{Key: k, Value: headers[k]},
+			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+		}
+	}
+	return out
+}

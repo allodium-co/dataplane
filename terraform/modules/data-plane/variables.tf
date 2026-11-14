@@ -67,7 +67,7 @@ variable "control_plane_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the Trino warehouses' live JWKS fetch from Keycloak (jwks_uri) and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
+  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses and the auth gateway, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
   type        = string
   default     = ""
   nullable    = false
@@ -95,34 +95,48 @@ variable "enrollment_token" {
   sensitive   = true
 }
 
-# Query-path JWT identity for agent-spawned Trino warehouses. Carries the tenant's
-# TenantSpec.identity.* (issuer/audience/jwks) into the agent so it can validate
-# JWTs on the direct data-plane query path. Onboarding/control-plane populates
-# these from the same identity data the TenantSpec models (the control plane's
-# tfvars generator emits tfvars matching these exact names — do NOT rename without updating it).
-# All default to a no-auth posture so existing tenants render exactly as today.
+# The tenant identity: the data-plane auth gateway verifies every browser
+# request's token against it, and the agent hands it to the Trino warehouses
+# and Spark Connect clusters it spawns. The control plane's tfvars generator
+# emits tfvars matching these exact names, so do NOT rename one without
+# updating it. The gateway always runs, so the identity is mandatory:
+# jwt_issuer and jwt_audience are required, and helm_release.pl_compute's
+# precondition requires jwks_uri or jwks_json, a check that spans two
+# variables.
 variable "jwt_issuer" {
-  description = "OIDC issuer (iss) the agent-spawned Trino warehouse validates JWTs against. Empty = no query-path JWT identity configured (today's default)."
+  description = "OIDC issuer (iss) of the tenant's access tokens, e.g. https://keycloak.example.com/realms/TENANT. The auth gateway and the agent-spawned Trino warehouses accept only tokens from this issuer. From the allodium-<workspace>.auto.tfvars file the control plane issues."
   type        = string
-  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = trimspace(var.jwt_issuer) != ""
+    error_message = "jwt_issuer must be set: the data-plane auth gateway verifies every browser request's access token against this issuer. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
+  }
 }
 
 variable "jwt_audience" {
-  description = "Expected JWT audience (aud) for agent-spawned Trino warehouses. Empty = no audience check (today's default)."
+  description = "Audience (aud) the tenant's access tokens must carry for this data plane. The auth gateway and the agent-spawned Trino warehouses reject tokens without it. From the allodium-<workspace>.auto.tfvars file the control plane issues."
   type        = string
-  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = trimspace(var.jwt_audience) != ""
+    error_message = "jwt_audience must be set: the data-plane auth gateway rejects every access token that does not carry this audience. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
+  }
 }
 
 variable "jwks_json" {
-  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Empty = no verification keys (today's default)."
+  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set."
   type        = string
   default     = ""
+  nullable    = false
 }
 
 variable "jwks_uri" {
-  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). When set, Trino fetches keys live from this URI on each key-rotation event rather than reading a static file baked at deploy time. Takes precedence over jwks_json when both are supplied. Empty = no live JWKS URI configured (today's default)."
+  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). The auth gateway, Trino warehouses and Spark Connect clusters fetch the signing keys live from it, so key rotation needs no redeploy. Takes precedence over jwks_json when both are supplied. Set this or jwks_json; empty when jwks_json is set."
   type        = string
   default     = ""
+  nullable    = false
 
   validation {
     condition     = var.jwks_uri == "" || can(regex("^https://", var.jwks_uri))
@@ -131,7 +145,7 @@ variable "jwks_uri" {
 }
 
 variable "require_auth" {
-  description = "Fail closed: when true, both agent-spawned Trino warehouse creation AND agent-spawned Spark Connect cluster creation fail if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse or Spark Connect endpoint. Drives both compute.jwt.requireAuth (Trino) and compute.spark.requireAuth (Spark Connect gRPC, fronted by the Envoy jwt_authn sidecar) since both reuse the same tenant identity. Defaults false to stay backward compatible with tenants that don't set identity (today's no-auth rendering)."
+  description = "Fail closed: when true, both agent-spawned Trino warehouse creation AND agent-spawned Spark Connect cluster creation fail if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse or Spark Connect endpoint. Drives both compute.jwt.requireAuth (Trino) and compute.spark.requireAuth (Spark Connect gRPC, fronted by the Envoy jwt_authn sidecar) since both reuse the same tenant identity. This module requires the identity, so it is always passed; the switch is a fail-closed guard on the agent's side and defaults false."
   type        = bool
   default     = false
 }
@@ -140,7 +154,8 @@ variable "require_auth" {
 # https://<name>.<dataplane_domain>, through an auth gateway that serves every
 # name under one wildcard certificate for *.<dataplane_domain>. These three
 # inputs are passed to the compute chart's gateway block, which validates
-# them; no object is rendered from them until the gateway ships.
+# them and renders the gateway from them; dataplane_domain and
+# workspace_origin also go to the agent, which writes the gateway's routes.
 
 variable "dataplane_domain" {
   description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain> under one wildcard certificate for *.<dataplane_domain> (see tls). A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."

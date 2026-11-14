@@ -1,0 +1,171 @@
+package domain
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
+)
+
+func TestVerifyAccessToken(t *testing.T) {
+	k := loadKeys()
+	otherIssuer := newP256()
+
+	cases := []struct {
+		name  string
+		token func(t *testing.T) string
+		keys  func() jose.JSONWebKeySet
+		want  Reason
+	}{
+		{name: "valid", token: func(t *testing.T) string { return newToken(t, nil) }},
+		{name: "audience as single-element array", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["aud"] = []string{testAudience} })
+		}},
+		{name: "nbf in the past", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["nbf"] = testNow.Add(-time.Minute).Unix() })
+		}},
+		{name: "nbf within leeway", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["nbf"] = testNow.Add(5 * time.Second).Unix() })
+		}},
+		{name: "exp within leeway", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["exp"] = testNow.Add(-5 * time.Second).Unix() })
+		}},
+		{name: "empty", token: func(*testing.T) string { return "" }, want: ReasonTokenMalformed},
+		{name: "too large", token: func(*testing.T) string { return strings.Repeat("a", maxTokenBytes+1) }, want: ReasonTokenMalformed},
+		{name: "not a JWS", token: func(*testing.T) string { return "not.a.jws" }, want: ReasonTokenMalformed},
+		{name: "alg not accepted", token: func(t *testing.T) string {
+			key := jose.SigningKey{Algorithm: jose.ES384, Key: jose.JSONWebKey{Key: newP384(t), KeyID: testKID}}
+			return sign(t, key, &jose.SignerOptions{}, tokenClaimsMap(t))
+		}, want: ReasonTokenMalformed},
+		{name: "alg none", token: func(t *testing.T) string {
+			return unsignedJWS(t, map[string]any{"alg": "none", "kid": testKID}, tokenClaimsMap(t))
+		}, want: ReasonTokenMalformed},
+		{name: "unknown kid", token: func(t *testing.T) string {
+			return signToken(t, "rotated-away", tokenClaimsMap(t))
+		}, want: ReasonTokenSignature},
+		{name: "signed by another key under our kid", token: func(t *testing.T) string {
+			key := jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: otherIssuer, KeyID: testKID}}
+			return sign(t, key, &jose.SignerOptions{}, tokenClaimsMap(t))
+		}, want: ReasonTokenSignature},
+		{name: "symmetric key in the set never verifies", token: func(t *testing.T) string { return newToken(t, nil) },
+			keys: func() jose.JSONWebKeySet {
+				return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: []byte("0123456789abcdef0123456789abcdef"), KeyID: testKID}}}
+			}, want: ReasonTokenSignature},
+		{name: "claims not JSON object", token: func(t *testing.T) string {
+			key := jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: k.issuer, KeyID: testKID}}
+			signer, err := jose.NewSigner(key, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj, err := signer.Sign([]byte(`"just a string"`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := obj.CompactSerialize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return s
+		}, want: ReasonTokenMalformed},
+		{name: "bad issuer", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["iss"] = "https://evil.example.com" })
+		}, want: ReasonTokenIssuer},
+		{name: "other audience", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["aud"] = "some-other-service" })
+		}, want: ReasonTokenAudience},
+		{name: "extra second audience", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["aud"] = []string{testAudience, "some-other-service"} })
+		}, want: ReasonTokenAudience},
+		{name: "no audience", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { delete(c, "aud") })
+		}, want: ReasonTokenAudience},
+		{name: "no exp", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { delete(c, "exp") })
+		}, want: ReasonTokenMalformed},
+		{name: "expired", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["exp"] = testNow.Add(-time.Minute).Unix() })
+		}, want: ReasonTokenExpired},
+		{name: "expires exactly at now plus leeway", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["exp"] = testNow.Add(-DefaultLeeway).Unix() })
+		}, want: ReasonTokenExpired},
+		{name: "nbf in the future", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["nbf"] = testNow.Add(time.Minute).Unix() })
+		}, want: ReasonTokenNotYetValid},
+		{name: "no cnf", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { delete(c, "cnf") })
+		}, want: ReasonTokenUnbound},
+		{name: "cnf without jkt", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["cnf"] = map[string]any{"x5t#S256": "abc"} })
+		}, want: ReasonTokenUnbound},
+		{name: "cnf.jkt not a string", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["cnf"] = map[string]any{"jkt": 42} })
+		}, want: ReasonTokenUnbound},
+		{name: "cnf.jkt empty", token: func(t *testing.T) string {
+			return newToken(t, func(c map[string]any) { c["cnf"] = map[string]any{"jkt": ""} })
+		}, want: ReasonTokenUnbound},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			keys := testKeySet()
+			if tc.keys != nil {
+				keys = tc.keys()
+			}
+			raw := tc.token(t)
+			got, err := VerifyAccessToken(raw, keys, testConfig(), testNow)
+			wantReason(t, err, tc.want)
+			if tc.want != "" {
+				return
+			}
+			if got.Subject != "user-42" || got.JKT != jktOf(t, k.browser) || got.raw != raw {
+				t.Fatalf("unexpected token %+v", got)
+			}
+		})
+	}
+}
+
+func TestVerifyAccessTokenTriesEveryKeyWithTheKid(t *testing.T) {
+	keys := testKeySet()
+	decoy := jose.JSONWebKey{Key: &newP256().PublicKey, KeyID: testKID}
+	keys.Keys = append([]jose.JSONWebKey{decoy}, keys.Keys...)
+	if _, err := VerifyAccessToken(newToken(t, nil), keys, testConfig(), testNow); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestVerifyAccessTokenErrorHidesToken(t *testing.T) {
+	raw := newToken(t, func(c map[string]any) { c["iss"] = "https://evil.example.com" })
+	_, err := VerifyAccessToken(raw, testKeySet(), testConfig(), testNow)
+	if err == nil || strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), "evil") {
+		t.Fatalf("error leaks token contents: %v", err)
+	}
+}
+
+// An unknown kid and a bad signature are the same public reason, so a client
+// learns nothing about the key set, but the app layer can tell them apart:
+// only an unknown kid is worth a key set refresh.
+func TestVerifyAccessTokenDistinguishesUnknownKid(t *testing.T) {
+	ourKIDOtherKey := func(t *testing.T) string {
+		key := jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: newP256(), KeyID: testKID}}
+		return sign(t, key, &jose.SignerOptions{}, tokenClaimsMap(t))
+	}
+	cases := []struct {
+		name        string
+		token       func(t *testing.T) string
+		wantUnknown bool
+	}{
+		{name: "unknown kid", token: func(t *testing.T) string { return signToken(t, "rotated-in", tokenClaimsMap(t)) }, wantUnknown: true},
+		{name: "no kid at all", token: func(t *testing.T) string { return signToken(t, "", tokenClaimsMap(t)) }, wantUnknown: true},
+		{name: "known kid, bad signature", token: ourKIDOtherKey},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := VerifyAccessToken(tc.token(t), testKeySet(), testConfig(), testNow)
+			wantReason(t, err, ReasonTokenSignature)
+			if got := errors.Is(err, ErrUnknownKeyID); got != tc.wantUnknown {
+				t.Fatalf("errors.Is(err, ErrUnknownKeyID) = %v, want %v (err: %v)", got, tc.wantUnknown, err)
+			}
+		})
+	}
+}

@@ -83,6 +83,28 @@ variable "agent_id" {
   default     = ""
 }
 
+variable "jwt_issuer" {
+  description = "Issuer of your users' access tokens; the data-plane auth gateway accepts only tokens from it (from your downloaded allodium-<workspace>.auto.tfvars)"
+  type        = string
+}
+
+variable "jwt_audience" {
+  description = "Audience your users' access tokens carry for this data plane (from your downloaded allodium-<workspace>.auto.tfvars)"
+  type        = string
+}
+
+variable "jwks_json" {
+  description = "Static JWKS (PUBLIC keys) the tokens are signed with, empty when jwks_uri is set (from your downloaded allodium-<workspace>.auto.tfvars)"
+  type        = string
+  default     = ""
+}
+
+variable "jwks_uri" {
+  description = "Live JWKS endpoint the tokens' signing keys are fetched from, empty when jwks_json is set (from your downloaded allodium-<workspace>.auto.tfvars)"
+  type        = string
+  default     = ""
+}
+
 variable "dataplane_domain" {
   description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain>; point DNS for *.<dataplane_domain> at your cluster's ingress."
   type        = string

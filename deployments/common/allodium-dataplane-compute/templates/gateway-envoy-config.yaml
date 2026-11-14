@@ -1,0 +1,179 @@
+{{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+# Bootstrap of the browser gateway's Envoy. Only the shape of the proxy lives
+# here; the per-warehouse routes and clusters come from the gateway-routes
+# ConfigMap the agent writes, read through filesystem xDS, so adding or
+# removing a warehouse never restarts the gateway.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-envoy
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+data:
+  envoy.yaml: |
+    # Admin bound to loopback only: it can drain listeners and dump config,
+    # so it is never reachable from the pod network.
+    admin:
+      address:
+        socket_address: { address: 127.0.0.1, port_value: 9901 }
+    # No client is internal. By default this Envoy treats any RFC1918 address
+    # in X-Forwarded-For as internal and then honours client-sent request
+    # headers such as x-envoy-upstream-rq-timeout-ms and x-envoy-retry-on, so
+    # a browser on a private network could tune timeouts and retries against
+    # the warehouses. An empty internal_address_config does not change that
+    # in this Envoy; this runtime guard does. Envoy still logs
+    # "internal_address_config is not configured" at start, announcing this
+    # behaviour as its coming default.
+    layered_runtime:
+      layers:
+        - name: static
+          static_layer:
+            envoy.reloadable_features.explicit_internal_address_config: true
+    node:
+      id: allodium-gateway
+      cluster: allodium-gateway
+    # Warehouse clusters. The agent rewrites cds.yaml in the gateway-routes
+    # ConfigMap; the kubelet swaps a ConfigMap volume's files by renaming
+    # its ..data symlink, which is the move watched_directory reacts to.
+    dynamic_resources:
+      cds_config:
+        resource_api_version: V3
+        path_config_source:
+          path: /etc/envoy/routes/cds.yaml
+          watched_directory:
+            path: /etc/envoy/routes
+    static_resources:
+      listeners:
+        - name: gateway
+          # Plain HTTP: TLS terminates at the ingress in front of this.
+          address:
+            socket_address: { address: 0.0.0.0, port_value: 8080 }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: gateway
+                    # Virtual hosts name bare hostnames (wh-<id>.<domain>),
+                    # so a Host with a port must still match one.
+                    strip_any_host_port: true
+                    # The ingress is the edge, not Envoy. Envoy keeps the
+                    # X-Forwarded-For and X-Forwarded-Proto the ingress set:
+                    # Trino builds the nextUri it returns from
+                    # X-Forwarded-Proto and Host, and must hand the browser
+                    # https URLs although this hop is plain HTTP.
+                    use_remote_address: false
+                    rds:
+                      route_config_name: warehouses
+                      config_source:
+                        resource_api_version: V3
+                        path_config_source:
+                          path: /etc/envoy/routes/rds.yaml
+                          watched_directory:
+                            path: /etc/envoy/routes
+                    http_filters:
+                      # CORS runs first. It answers a preflight itself,
+                      # before authz, because a browser never sends
+                      # credentials on a preflight. It also sits on the
+                      # response path of every later filter, so it decorates
+                      # an ext_authz denial with the CORS headers the browser
+                      # needs to read the 401. The policy itself is per
+                      # virtual host in the agent's routes, looked up under
+                      # this exact filter name.
+                      - name: envoy.filters.http.cors
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors
+                      - name: envoy.filters.http.ext_authz
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz
+                          transport_api_version: V3
+                          # Fail closed: an unreachable or erroring verifier
+                          # denies with 503, never forwards unverified.
+                          failure_mode_allow: false
+                          status_on_error:
+                            code: ServiceUnavailable
+                          # Only what the verifier reads; method, host and
+                          # path travel as request attributes regardless.
+                          # Cookies and every other header stay out of the
+                          # verifier.
+                          allowed_headers:
+                            patterns:
+                              - exact: authorization
+                              - exact: dpop
+                              - exact: origin
+                          grpc_service:
+                            envoy_grpc:
+                              cluster_name: authz
+                            # Room for the verifier's first JWKS fetch after
+                            # a start or a key rotation.
+                            timeout: 6s
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                    # One JSON line per request on stdout. No request headers
+                    # and no path: the Authorization and DPoP headers are
+                    # bearer credentials and a query string can carry user
+                    # data. The verifier logs the subject of each decision.
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              start_time: "%START_TIME%"
+                              protocol: "%PROTOCOL%"
+                              response_code: "%RESPONSE_CODE%"
+                              response_code_details: "%RESPONSE_CODE_DETAILS%"
+                              response_flags: "%RESPONSE_FLAGS%"
+                              duration_ms: "%DURATION%"
+                              bytes_received: "%BYTES_RECEIVED%"
+                              bytes_sent: "%BYTES_SENT%"
+                              upstream_cluster: "%UPSTREAM_CLUSTER%"
+                              upstream_host: "%UPSTREAM_HOST%"
+                              downstream_remote_address: "%DOWNSTREAM_REMOTE_ADDRESS%"
+        - name: health
+          # For the kubelet only: the Service does not expose this port.
+          # Answered by Envoy itself, so it reports whether Envoy is up and
+          # serving, independent of which warehouses exist.
+          address:
+            socket_address: { address: 0.0.0.0, port_value: 8081 }
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: health
+                    route_config:
+                      name: health
+                      virtual_hosts:
+                        - name: health
+                          domains: ["*"]
+                          routes:
+                            - match: { path: /ready }
+                              direct_response:
+                                status: 200
+                                body: { inline_string: "ok\n" }
+                    http_filters:
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+      clusters:
+        # The authz sidecar, over loopback. Its gRPC address must equal
+        # AUTHZ_GRPC_ADDR in gateway-deployment.yaml.
+        - name: authz
+          type: STATIC
+          connect_timeout: 1s
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
+          load_assignment:
+            cluster_name: authz
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address: { address: 127.0.0.1, port_value: 9191 }
+{{- end }}

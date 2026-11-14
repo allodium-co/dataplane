@@ -92,7 +92,8 @@ run_helm() {
     helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" >/dev/null \
       || fail "helm template $name (base)"
     helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" \
-      -f "deployments/data-plane/local/$name-values.yaml" >/dev/null \
+      -f "deployments/data-plane/local/$name-values.yaml" \
+      -f deployments/data-plane/local/render-identity-values.yaml >/dev/null \
       || fail "helm template $name (base+local)"
   done
 }

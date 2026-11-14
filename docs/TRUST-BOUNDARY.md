@@ -49,6 +49,14 @@ not by a promise to behave:
 - The **data-path trust root is your own IdP.** Data access is authorized by
   tokens from your identity provider, verified in the data plane.
 
+In the data plane, browser traffic has **one entry point: the auth gateway.**
+It checks every request's access token, and the DPoP proof that binds the
+token to the browser holding its key, before routing the request to a
+warehouse. The engines are reachable only through it: NetworkPolicies admit
+traffic to the Trino coordinators only from the gateway and the warehouses'
+own pods, so a stolen token without its key can't be replayed against an
+engine directly.
+
 ## Honest framing (we will not overstate this)
 
 "The vendor sees only compute usage" would be **too strong**, and we won't say

@@ -3,6 +3,9 @@ name: allodium-dataplane-compute
 description: Data plane — compute namespace (polaris, agent)
 type: application
 version: 0.1.7
+# The gateway's verifier image tag defaults to this. scripts/publish-charts.sh
+# sets it to the release version, matching the agent chart's appVersion.
+appVersion: "latest"
 dependencies:
   - name: polaris
     version: "0.1.0"

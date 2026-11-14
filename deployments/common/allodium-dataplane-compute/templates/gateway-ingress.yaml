@@ -1,0 +1,61 @@
+{{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- $gw := .Values.gateway }}
+{{- $ingress := $gw.ingress | default dict }}
+{{- $tls := $gw.tls | default dict }}
+{{- $certManager := $tls.certManager | default dict }}
+{{- $host := printf "*.%s" $gw.domain }}
+{{- /*
+  The nginx settings the gateway relies on. Trino's client protocol polls
+  short requests, but a statement POST can carry a large query text and a
+  coordinator can take a while to answer the first poll under load. CORS is
+  deliberately not enabled here: Envoy answers it per warehouse, and a second
+  layer would add duplicate headers that browsers reject.
+*/}}
+{{- $annotations := dict
+      "nginx.ingress.kubernetes.io/proxy-read-timeout" "300"
+      "nginx.ingress.kubernetes.io/proxy-send-timeout" "300"
+      "nginx.ingress.kubernetes.io/proxy-body-size" "16m" }}
+{{- /*
+  With a cert-manager issuer, cert-manager's ingress-shim issues the
+  certificate for the TLS hosts below into the generated Secret. *.<domain>
+  is a wildcard, which ACME issuers can only validate with a DNS-01 solver;
+  an HTTP-01 issuer never issues it.
+*/}}
+{{- if and (not $tls.secretName) $certManager.issuerName }}
+{{- if eq ($certManager.issuerKind | default "ClusterIssuer") "Issuer" }}
+{{- $_ := set $annotations "cert-manager.io/issuer" $certManager.issuerName }}
+{{- else }}
+{{- $_ := set $annotations "cert-manager.io/cluster-issuer" $certManager.issuerName }}
+{{- end }}
+{{- end }}
+{{- $annotations = mustMergeOverwrite $annotations ($ingress.annotations | default dict) }}
+# Every name under the domain goes to the gateway, which routes by Host to the
+# warehouse it names and answers 404 for any other. TLS terminates here with
+# one wildcard certificate; there is no plaintext host.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+  annotations:
+    {{- toYaml $annotations | nindent 4 }}
+spec:
+  ingressClassName: {{ $ingress.className | default "nginx" }}
+  tls:
+    - hosts:
+        - {{ $host | quote }}
+      secretName: {{ include "allodium-dataplane-compute.gateway.tlsSecretName" . }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  name: http
+{{- end }}

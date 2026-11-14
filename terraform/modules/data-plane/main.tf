@@ -27,10 +27,11 @@ resource "kubernetes_secret" "agent_token" {
 }
 
 # The control plane's CA bundle, when it uses certificates that are not
-# publicly trusted. Lives in the compute namespace because both consumers do:
-# the agent mounts it for its gRPC connection, and the Trino warehouse
-# coordinators the agent spawns mount it to trust Keycloak for the live JWKS
-# fetch. Only public certificates go in here, never a private key.
+# publicly trusted. Lives in the compute namespace because every consumer
+# does: the agent mounts it for its gRPC connection, and the Trino warehouse
+# coordinators the agent spawns and the auth gateway's verifier mount it to
+# trust Keycloak for the live JWKS fetch. Only public certificates go in
+# here, never a private key.
 resource "kubernetes_secret" "control_plane_ca" {
   count = var.control_plane_ca_bundle != "" ? 1 : 0
 
@@ -116,13 +117,21 @@ resource "helm_release" "pl_compute" {
           name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
           key  = "ca.crt"
         }
-        # Query-path JWT identity for agent-spawned Trino warehouses. Defaults
-        # keep today's no-auth rendering when the tenant sets no identity: empty
-        # issuer/audience/jwksJson/jwksUri and requireAuth=false. jwksJson is
-        # passed as a raw JSON string so JWK fields are never coerced to YAML
-        # types. jwksUri takes precedence over jwksJson when both are supplied —
-        # Trino fetches keys live from the URI on each rotation rather than
-        # reading a static key-file baked at deploy time.
+        # The agent writes the gateway's per-warehouse routes for this domain,
+        # with this origin as their CORS origin. Helm can't hand them down
+        # from the gateway block, so they repeat its values; the chart refuses
+        # to render when the two differ.
+        gatewayDomain          = var.dataplane_domain
+        gatewayWorkspaceOrigin = var.workspace_origin
+        # The tenant identity, shared by the auth gateway, which verifies
+        # every browser request's token against it, and by the agent-spawned
+        # Trino warehouses. Always complete here: the gateway always renders
+        # (see gateway below), and the precondition on this release refuses
+        # an incomplete identity. jwksJson is passed as a raw JSON string so
+        # JWK fields are never coerced to YAML types. jwksUri takes precedence
+        # over jwksJson when both are supplied: keys are fetched live from the
+        # URI on each rotation rather than read from a static key-file baked
+        # at deploy time.
         #
         # require_auth also fail-closes the Spark Connect gRPC path
         # (compute.spark.requireAuth): Spark Connect reuses this SAME tenant
@@ -143,9 +152,9 @@ resource "helm_release" "pl_compute" {
         }
       }
       # The data plane runs default-deny egress. The agent may dial the control
-      # plane, and Trino warehouse coordinators and Spark Connect drivers may
-      # fetch the JWKS from its Keycloak (only when jwks_uri is set), ONLY at
-      # these CIDR(s) — the IP
+      # plane, and Trino warehouse coordinators, Spark Connect drivers and the
+      # auth gateway may fetch the JWKS from its Keycloak (only when jwks_uri
+      # is set), ONLY at these CIDR(s) — the IP
       # block(s) of the control plane's public endpoints (its ingress /
       # load-balancer). Since NetworkPolicy is CIDR-only (no FQDN), supply the
       # CIDR(s) that control_plane_endpoint's and jwks_uri's hosts resolve to.
@@ -157,10 +166,13 @@ resource "helm_release" "pl_compute" {
           cidrs = var.control_plane_cidrs
         }
       }
-      # Browser access through the auth gateway at <name>.<dataplane_domain>.
-      # The chart validates this block at render time and renders nothing
-      # from it yet. certManager is null when the certificate comes from an
-      # existing Secret; the chart treats an absent issuer as "not set".
+      # Browser access through the auth gateway at <name>.<dataplane_domain>:
+      # the gateway (Envoy and the token verifier), its Valkey replay cache
+      # and the wildcard Ingress. dataplane_domain is required, so module
+      # installs always run the gateway, and warehouse coordinators then
+      # admit traffic only from it and from warehouse pods. certManager is
+      # null when the certificate comes from an existing Secret; the chart
+      # treats an absent issuer as "not set".
       gateway = {
         domain          = var.dataplane_domain
         workspaceOrigin = var.workspace_origin
@@ -178,4 +190,15 @@ resource "helm_release" "pl_compute" {
   # The agent pod mounts control_plane_ca when it is set; installing before
   # the Secret exists would leave the pod stuck on a failed mount.
   depends_on = [helm_release.pl_storage, kubernetes_secret.agent_token, kubernetes_secret.control_plane_ca]
+
+  lifecycle {
+    # Checked here because it spans two variables, which a variable's own
+    # validation can't do before Terraform 1.9. The gateway always renders,
+    # and it can verify no token without signing keys; the chart would fail
+    # the same way, but only after Terraform has started the install.
+    precondition {
+      condition     = var.jwks_uri != "" || var.jwks_json != ""
+      error_message = "Set jwks_uri (the tenant's live JWKS endpoint, e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs) or jwks_json (a static JWKS document). The data-plane auth gateway verifies every browser request's access token, so it needs the keys that sign them. Both come from the allodium-<workspace>.auto.tfvars file the control plane issues."
+    }
+  }
 }

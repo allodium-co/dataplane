@@ -26,7 +26,8 @@ tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_
 
 control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block uat's control-plane endpoint resolves to
 
-# control_plane_endpoint, workspace_id, and enrollment_token are NOT set here — they come
+# control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
+# (jwt_issuer, jwt_audience, jwks_uri / jwks_json) are NOT set here — they come
 # from the allodium-<workspace>.auto.tfvars file issued for the uat-tier workspace. Drop
 # that file in this directory unchanged; Terraform auto-loads every *.auto.tfvars file
 # alongside this one. See README.md.

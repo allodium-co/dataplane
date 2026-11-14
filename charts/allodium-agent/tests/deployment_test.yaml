@@ -87,3 +87,42 @@ tests:
             name: TRINO_JWT_JWKS_CA_SECRET_KEY
             value: "ca.crt"
           any: true
+
+  - it: GATEWAY_DOMAIN is empty by default, leaving the browser gateway off
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_DOMAIN
+            value: ""
+
+  - it: GATEWAY_DOMAIN carries gatewayDomain
+    # The agent renders wh-<id>.<gatewayDomain> virtual hosts from it.
+    set:
+      gatewayDomain: dp.example.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_DOMAIN
+            value: "dp.example.com"
+
+  - it: GATEWAY_WORKSPACE_ORIGIN carries gatewayWorkspaceOrigin
+    # The agent renders it as the only allowed CORS origin on warehouse routes.
+    set:
+      gatewayDomain: dp.example.com
+      gatewayWorkspaceOrigin: https://acme.app.example.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_WORKSPACE_ORIGIN
+            value: "https://acme.app.example.com"
+
+  - it: GATEWAY_WORKSPACE_ORIGIN is empty by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_WORKSPACE_ORIGIN
+            value: ""
