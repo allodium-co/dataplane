@@ -3,9 +3,13 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 
 	"github.com/allodium-co/dataplane/internal/domain"
 )
@@ -20,13 +24,16 @@ const (
 )
 
 // SyncWarehouseRoutes renders the gateway's routes from the warehouse Services
-// that exist and writes them to the gateway-routes ConfigMap. Every created
-// warehouse gets a route whether or not its coordinator is ready yet: Envoy
-// answers 503 for an unready one, which tells a browser more than a 404.
+// that exist, plus the catalog route to Polaris, and writes them to the
+// gateway-routes ConfigMap. Every created warehouse gets a route whether or
+// not its coordinator is ready yet: Envoy answers 503 for an unready one,
+// which tells a browser more than a 404.
 //
 // It is a no-op when no gateway domain is configured. With a domain but no
 // valid workspace origin it writes nothing and returns the render error, so
-// the routes Envoy already has stay in place until the config is fixed.
+// the routes Envoy already has stay in place until the config is fixed. An
+// unusable catalog URL only drops the catalog route, with a warning: the
+// warehouse routes do not depend on it.
 func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if e.cfg.GatewayDomain == "" {
 		return nil
@@ -35,7 +42,7 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rds, cds, skipped, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups)
+	rds, cds, skipped, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream())
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
@@ -87,6 +94,61 @@ func (e *Executor) warehouseUpstream(id string) domain.WarehouseUpstream {
 		Host: fmt.Sprintf("%s.%s.svc.cluster.local", whShortName(id), e.cfg.Namespace),
 		Port: trinoPort,
 	}
+}
+
+// gatewayCatalogUpstream is the Polaris address the catalog route forwards
+// to, taken from the same Iceberg REST URL the warehouses use, or nil (with
+// a warning) when that URL gives no usable address.
+func (e *Executor) gatewayCatalogUpstream() *domain.CatalogUpstream {
+	up, err := parseCatalogUpstream(e.cfg.IcebergRestURL, e.cfg.Namespace)
+	if err != nil {
+		slog.Warn("gateway routes: no catalog route", "iceberg_rest_url", e.cfg.IcebergRestURL, "error", err)
+		return nil
+	}
+	return up
+}
+
+// parseCatalogUpstream takes the host and port from an Iceberg REST URL such
+// as http://polaris:8181/api/catalog; the path is ignored, since the gateway
+// routes Polaris's API prefixes itself. A port left out defaults by scheme. A
+// host without a dot is a Service name in namespace and is qualified to its
+// cluster FQDN, as the warehouse coordinators are, so Envoy's resolution does
+// not depend on the pod's DNS search domains.
+func parseCatalogUpstream(rawURL, namespace string) (*domain.CatalogUpstream, error) {
+	if rawURL == "" {
+		return nil, errors.New("the Iceberg REST URL is not set")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("parse the Iceberg REST URL: %w", err)
+	}
+	port, err := catalogPort(u)
+	if err != nil {
+		return nil, err
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "" && !strings.Contains(host, ".") {
+		host = fmt.Sprintf("%s.%s.svc.cluster.local", host, namespace)
+	}
+	up := domain.CatalogUpstream{Host: host, Port: port}
+	if !up.Valid() {
+		return nil, fmt.Errorf("the Iceberg REST URL has no usable host and port (got %q, %d)", host, port)
+	}
+	return &up, nil
+}
+
+// catalogPort is the URL's explicit port, or the scheme's default.
+func catalogPort(u *url.URL) (int, error) {
+	if p := u.Port(); p != "" {
+		return strconv.Atoi(p)
+	}
+	switch u.Scheme {
+	case "http":
+		return 80, nil
+	case "https":
+		return 443, nil
+	}
+	return 0, fmt.Errorf("the Iceberg REST URL scheme %q has no default port", u.Scheme)
 }
 
 // writeGatewayRoutes creates the ConfigMap, or merge-patches its data when it

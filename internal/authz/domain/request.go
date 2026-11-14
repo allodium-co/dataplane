@@ -66,6 +66,9 @@ const (
 	ReasonProofReplayed          Reason = "proof_replayed"
 	ReasonReplayStoreUnavailable Reason = "replay_store_unavailable"
 	ReasonKeySourceUnavailable   Reason = "key_source_unavailable"
+	// ReasonIdentitySyncUnavailable is a catalog request whose principal and
+	// role assignments could not be brought in line with the token.
+	ReasonIdentitySyncUnavailable Reason = "identity_sync_unavailable"
 )
 
 // HTTP statuses a Decision carries. Plain ints keep net/http out of the domain.
@@ -83,7 +86,7 @@ func (r Reason) Status() int {
 	switch r {
 	case ReasonOriginMismatch:
 		return statusForbidden
-	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable:
+	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable, ReasonIdentitySyncUnavailable:
 		return statusServiceUnavailable
 	default:
 		return statusUnauthorized

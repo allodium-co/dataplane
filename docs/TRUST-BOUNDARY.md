@@ -52,10 +52,25 @@ not by a promise to behave:
 In the data plane, browser traffic has **one entry point: the auth gateway.**
 It checks every request's access token, and the DPoP proof that binds the
 token to the browser holding its key, before routing the request to a
-warehouse. The engines are reachable only through it: NetworkPolicies admit
-traffic to the Trino coordinators only from the gateway and the warehouses'
-own pods, so a stolen token without its key can't be replayed against an
-engine directly.
+warehouse or, at `catalog.<domain>`, to Polaris. Trino and Polaris each
+validate the token again themselves, but both accept it without its proof,
+so they are reachable only through the gateway and from inside the data
+plane. NetworkPolicies admit traffic to the Trino coordinators only from the
+gateway and the warehouses' own pods, and to Polaris only from the gateway,
+the warehouses, Spark, the agent's catalog-credential check and Polaris's own
+bootstrap job. Polaris has no Ingress, and nothing outside the namespace
+reaches it, the control plane included. A stolen token without its key can't
+be replayed against an engine or the catalog directly.
+
+The gateway also keeps Polaris's principals in step with your IdP: after
+verifying a request, its verifier creates the signed-in user's Polaris
+principal and sets that principal's role assignments. For this the verifier
+holds a Polaris credential with `service_admin`, which is full catalog
+administration. This is a **documented bridge**, not the intended end state:
+Polaris 1.5 authorizes only principals it has stored, and has no narrower
+privilege for managing principals. Polaris generates the credential inside
+your data plane, it never leaves it, and of the gateway's containers it is
+mounted only into the verifier, not into Envoy.
 
 ## Honest framing (we will not overstate this)
 

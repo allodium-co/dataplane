@@ -101,10 +101,6 @@ polaris:
   waitForPostgres:
     host: postgres
     port: 5432
-  ingress:
-    enabled: true
-    className: nginx
-    host: polaris.localhost
 
 allodium-agent:
   enabled: true

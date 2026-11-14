@@ -166,6 +166,15 @@ type scenario struct {
 	// not produce.
 	rawProof func(t *testing.T, token string) string
 	req      func(r *domain.Request)
+	// host is the request's Host and the proof's htu host; "" means host.
+	host string
+}
+
+func (s scenario) hostOrDefault() string {
+	if s.host != "" {
+		return s.host
+	}
+	return host
 }
 
 func (s scenario) build(t *testing.T) domain.Request {
@@ -187,7 +196,7 @@ func (s scenario) build(t *testing.T) domain.Request {
 
 	proof := s.signProof(t, token)
 	req := domain.Request{
-		Method: "POST", Host: host, Path: path,
+		Method: "POST", Host: s.hostOrDefault(), Path: path,
 		Authorization: "DPoP " + token, DPoP: proof, Origin: origin,
 	}
 	if s.req != nil {
@@ -202,7 +211,7 @@ func (s scenario) signProof(t *testing.T, token string) string {
 		return s.rawProof(t, token)
 	}
 	pc := map[string]any{
-		"jti": "proof-1", "htm": "POST", "htu": "https://" + host + path,
+		"jti": "proof-1", "htm": "POST", "htu": "https://" + s.hostOrDefault() + path,
 		"iat": now.Unix(), "ath": ath(token),
 	}
 	if s.proof != nil {
@@ -512,5 +521,218 @@ func TestCheckLogsPortFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// --- identity sync ---
+
+const catalogHost = "catalog.dp.example.com"
+
+// newSyncingChecker is a checker with identity sync enabled for catalogHost
+// over store, logging to buf.
+func newSyncingChecker(t *testing.T, store IdentityStore, rs ReplayStore, buf *bytes.Buffer) *Checker {
+	t.Helper()
+	c := newTestChecker(t, &fakeKeys{set: keySet()}, rs)
+	c.log = slog.New(slog.NewTextHandler(buf, nil))
+	s, err := NewIdentitySync(store, 0, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.EnableIdentitySync(catalogHost, s); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestCheckIdentitySync(t *testing.T) {
+	cases := []struct {
+		name      string
+		s         scenario
+		wantCalls []string // nil means the store is never called
+		reason    domain.Reason
+	}{
+		{name: "catalog host syncs the token's sub and groups",
+			s:         scenario{host: catalogHost, token: setClaim("groups", []string{"analysts", "marketing"})},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "single-string groups claim",
+			s:         scenario{host: catalogHost, token: setClaim("groups", "analysts")},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "catalog host with a port",
+			s:         scenario{host: catalogHost + ":443", token: setClaim("groups", []string{"analysts"})},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "catalog host in mixed case",
+			s:         scenario{host: "Catalog.DP.Example.com", token: setClaim("groups", []string{"analysts"})},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "catalog host with a trailing dot",
+			s:         scenario{host: catalogHost + ".", token: setClaim("groups", []string{"analysts"})},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "no groups claim syncs no roles",
+			s:         scenario{host: catalogHost},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42"}},
+		{name: "warehouse host never syncs",
+			s: scenario{token: setClaim("groups", []string{"analysts"})}},
+		{name: "another subdomain of the catalog host never syncs",
+			s: scenario{host: "x." + catalogHost, token: setClaim("groups", []string{"analysts"})}},
+		{name: "catalog host without sub", s: scenario{host: catalogHost, token: func(c map[string]any) { delete(c, "sub") }},
+			reason: domain.ReasonTokenMalformed},
+		{name: "catalog host with a request that fails verification", s: scenario{host: catalogHost, token: setClaim("iss", "https://evil.example.com")},
+			reason: domain.ReasonTokenIssuer},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore("analysts")
+			var buf bytes.Buffer
+			req := tc.s.build(t)
+
+			d := newSyncingChecker(t, store, &fakeReplay{}, &buf).Check(context.Background(), req)
+
+			wantCalls(t, store.takeCalls(), tc.wantCalls...)
+			if tc.reason == "" {
+				assertAllowed(t, d, req)
+				return
+			}
+			if d.Allow || d.Reason != tc.reason || d.Status != 401 {
+				t.Fatalf("decision = %+v, want deny 401 %s", d, tc.reason)
+			}
+		})
+	}
+}
+
+// Polaris unavailable fails closed: an error from any store method denies
+// with 503, is logged without credential material, and is not cached.
+func TestCheckIdentitySyncUnavailableFailsClosed(t *testing.T) {
+	for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
+		t.Run(method, func(t *testing.T) {
+			store := newFakeStore("analysts", "engineers")
+			store.assigned["user-42"] = []string{"engineers"}
+			store.errs[method] = errors.New("polaris: 503 Service Unavailable")
+			var buf bytes.Buffer
+			c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
+			req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+
+			d := c.Check(context.Background(), req)
+
+			if d.Allow || d.Reason != domain.ReasonIdentitySyncUnavailable || d.Status != 503 || d.WWWAuthenticate != "" {
+				t.Fatalf("decision = %+v, want deny 503 identity_sync_unavailable", d)
+			}
+			if d.SetHeaders != nil || d.RemoveHeaders != nil {
+				t.Fatalf("deny rewrites headers: %+v", d)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "reason=identity_sync_unavailable") || !strings.Contains(out, "503 Service Unavailable") {
+				t.Fatalf("log = %q, want the reason and the store's error", out)
+			}
+			token := req.Authorization[len("DPoP "):]
+			for _, secret := range []string{token, req.DPoP, strings.Split(token, ".")[1], strings.Split(req.DPoP, ".")[1]} {
+				if strings.Contains(out, secret) {
+					t.Fatalf("log leaks credential material: %q", out)
+				}
+			}
+
+			// Nothing was cached: a fresh request syncs again.
+			delete(store.errs, method)
+			store.takeCalls()
+			fresh := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"}), proof: setClaim("jti", "proof-2")}.build(t)
+			if d := c.Check(context.Background(), fresh); !d.Allow {
+				t.Fatalf("retry denied: %+v", d)
+			}
+			if len(store.takeCalls()) == 0 {
+				t.Fatal("retry made no store calls")
+			}
+		})
+	}
+}
+
+// The sync runs after the replay claim: a replayed proof is denied before
+// it can write, and a replay store outage writes nothing.
+func TestCheckIdentitySyncAfterReplayClaim(t *testing.T) {
+	t.Run("replayed proof", func(t *testing.T) {
+		store := newFakeStore("analysts")
+		store.errs["EnsurePrincipal"] = errors.New("polaris: timeout")
+		var buf bytes.Buffer
+		c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
+		req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+
+		if d := c.Check(context.Background(), req); d.Reason != domain.ReasonIdentitySyncUnavailable {
+			t.Fatalf("first use = %+v, want identity_sync_unavailable", d)
+		}
+		store.takeCalls()
+		delete(store.errs, "EnsurePrincipal")
+
+		if d := c.Check(context.Background(), req); d.Reason != domain.ReasonProofReplayed {
+			t.Fatalf("replay = %+v, want proof_replayed", d)
+		}
+		wantCalls(t, store.takeCalls())
+	})
+	t.Run("replay store outage", func(t *testing.T) {
+		store := newFakeStore("analysts")
+		var buf bytes.Buffer
+		c := newSyncingChecker(t, store, &fakeReplay{err: errors.New("valkey: timeout")}, &buf)
+		req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+
+		if d := c.Check(context.Background(), req); d.Reason != domain.ReasonReplayStoreUnavailable {
+			t.Fatalf("decision = %+v, want replay_store_unavailable", d)
+		}
+		wantCalls(t, store.takeCalls())
+	})
+}
+
+func TestEnableIdentitySync(t *testing.T) {
+	s, err := NewIdentitySync(newFakeStore(), 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		host    string
+		sync    *IdentitySync
+		wantErr bool
+	}{
+		{name: "valid", host: catalogHost, sync: s},
+		{name: "single label", host: "catalog", sync: s},
+		{name: "digits and hyphens", host: "catalog-1.dp-2.example.com", sync: s},
+		{name: "label of 63", host: strings.Repeat("a", 63) + ".example.com", sync: s},
+		{name: "nil sync", host: catalogHost, wantErr: true},
+		{name: "empty", host: "", sync: s, wantErr: true},
+		{name: "upper case", host: "Catalog.dp.example.com", sync: s, wantErr: true},
+		{name: "port", host: catalogHost + ":443", sync: s, wantErr: true},
+		{name: "trailing dot", host: catalogHost + ".", sync: s, wantErr: true},
+		{name: "empty label", host: "catalog..example.com", sync: s, wantErr: true},
+		{name: "leading hyphen", host: "-catalog.example.com", sync: s, wantErr: true},
+		{name: "trailing hyphen", host: "catalog-.example.com", sync: s, wantErr: true},
+		{name: "underscore", host: "cata_log.example.com", sync: s, wantErr: true},
+		{name: "scheme", host: "https://" + catalogHost, sync: s, wantErr: true},
+		{name: "label of 64", host: strings.Repeat("a", 64) + ".example.com", sync: s, wantErr: true},
+		{name: "longer than 253", host: strings.Repeat(strings.Repeat("a", 63)+".", 4) + "com", sync: s, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
+			err := c.EnableIdentitySync(tc.host, tc.sync)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if enabled := c.identity != nil; enabled == tc.wantErr {
+				t.Fatalf("identity sync enabled = %v after err %v", enabled, err)
+			}
+		})
+	}
+}
+
+func TestRequestHost(t *testing.T) {
+	cases := map[string]string{
+		"catalog.dp.example.com":      "catalog.dp.example.com",
+		"Catalog.DP.example.com":      "catalog.dp.example.com",
+		"catalog.dp.example.com:443":  "catalog.dp.example.com",
+		"catalog.dp.example.com.":     "catalog.dp.example.com",
+		"catalog.dp.example.com.:443": "catalog.dp.example.com",
+		"[::1]:443":                   "[::1]",
+		"[::1]":                       "[::1]",
+		"":                            "",
+	}
+	for in, want := range cases {
+		if got := requestHost(in); got != want {
+			t.Errorf("requestHost(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

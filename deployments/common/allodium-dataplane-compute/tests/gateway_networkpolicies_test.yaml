@@ -72,18 +72,24 @@ tests:
                 matchLabels:
                   app: trino-warehouse
 
-  - it: renders only the gateway's own policies and the Spark driver's with the lockdown off
+  - it: renders only the policies that protect the gateway's binding and Spark auth with the lockdown off
     # Workers stay unselected without the lockdown: nothing isolates them, so
     # coordinators reach them, and they serve no client queries. The gateway
-    # itself needs no allow and no egress rule without default-deny.
+    # itself needs no allow and no egress rule without default-deny. Polaris
+    # stays behind the gateway, like the coordinators.
     set:
       <<: *base
       networkPolicy.enabled: false
       allodium-agent.compute.jwt.jwksJson: ""
       allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      # A live JWKS requires Polaris to trust the same identity.
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
     asserts:
       - hasDocuments:
-          count: 3
+          count: 4
       - equal:
           path: metadata.name
           value: spark-connect-internal-port
@@ -96,6 +102,10 @@ tests:
           path: metadata.name
           value: gateway-valkey-ingress
         documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: allow-polaris-ingress
+        documentIndex: 3
 
   - it: still admits only warehouse pods to workers with the gateway on
     # Workers are not a client entry point, so the gateway is not a source.
@@ -203,6 +213,11 @@ tests:
       <<: *base
       allodium-agent.compute.jwt.jwksJson: ""
       allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      # A live JWKS requires Polaris to trust the same identity.
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
       networkPolicy.controlPlane.cidrs:
         - 203.0.113.10/32
     documentSelector:

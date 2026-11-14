@@ -98,25 +98,53 @@ persistence:
     password: ""
 
 # -----------------------------------------------------------------------
-# OIDC — configure Polaris to validate Keycloak-issued JWTs data-plane-local.
-# When enabled, Polaris (Quarkus) fetches JWKS from Keycloak and caches them;
-# user JWTs can then be presented directly to the Iceberg REST API without a
-# live Keycloak call on the query path (TARGET-ARCHITECTURE "Identity & tokens").
+# OIDC — let Polaris validate the tenant issuer's user access tokens itself.
 #
-# T8 note: to enforce the full trust chain (tokens chained to the CUSTOMER's
-# corporate IdP, not just Keycloak), also set tokenIssuerClaim to the claim
-# name carrying the upstream IdP identifier and expectedIssuerPrefix to the
-# customer IdP base URL. Leave both empty to accept any Keycloak-issued token.
+# Users reach Polaris through the browser auth gateway, which checks the DPoP
+# binding and forwards the user's access token as `Authorization: Bearer`.
+# Polaris must still verify that JWT on its own: the gateway is not a trust
+# anchor for catalog authorization. Enabling this switches Polaris to MIXED
+# authentication: Polaris-issued client-credential tokens (Trino, Spark, the
+# bootstrap jobs) are tried first, and anything they don't verify falls back
+# to OIDC against the tenant issuer below.
+#
+# A user token maps to the Polaris principal named by its `sub` claim, and its
+# `groups` claim (array of strings) maps one-to-one to PRINCIPAL_ROLE:<group>.
+# Polaris activates the roles that are both granted to that principal and
+# present in the token. A group named exactly ALL is ignored: Polaris reads
+# PRINCIPAL_ROLE:ALL as "every granted role", which would break that rule.
+# Caveat (Polaris 1.5 behaviour): when that intersection is empty (no groups,
+# or none of them granted), Polaris activates EVERY role granted to the
+# principal, so a principal's grants must never exceed what its groups allow.
+# The principals themselves are created elsewhere; a token whose `sub` names
+# no principal is rejected.
+#
+# With enabled=true the render fails unless issuer, audience and jwksUri are
+# all set and jwksUri is https. Keys come from the live jwksUri only, with no
+# OIDC discovery, so Polaris trusts exactly the key set the gateway trusts and
+# needs egress to that one URL.
 # -----------------------------------------------------------------------
 oidc:
   enabled: false
-  # authServerUrl: internal Keycloak realm URL, e.g.
-  #   http://keycloak.allodium-controlplane.svc.cluster.local:8080/realms/lakehouse
-  authServerUrl: ""
-  # clientId: Keycloak client registered for Polaris (audience claim must match).
-  clientId: "polaris"
-  # jwksCacheMaxSize: maximum number of JWKS keys kept in memory.
-  jwksCacheMaxSize: 500
+  # The exact `iss` of the tenant's access tokens, compared byte for byte
+  # (mind any trailing slash). Must be an absolute URL: Quarkus also uses it
+  # as the OIDC server base URL.
+  issuer: ""
+  # The data-plane audience. A token is accepted only if its `aud` contains
+  # it, so tokens minted for other services can't be replayed at Polaris.
+  audience: ""
+  # https URL of the issuer's JSON Web Key Set. Polaris fetches it at start-up
+  # and again when a token arrives signed with an unknown key.
+  jwksUri: ""
+  # Optional: a Secret holding a PEM CA bundle for the jwksUri fetch, for an
+  # issuer whose TLS certificate is not publicly trusted. When name is set,
+  # Polaris trusts ONLY this bundle for that fetch, not the system CAs. Only
+  # `key` is mounted from the Secret. Polaris reads it at start-up, so a
+  # rotated CA takes effect on the next pod restart. Leave name empty to use
+  # the JVM's default trust store.
+  caSecretRef:
+    name: ""
+    key: ca.crt
 
 # -----------------------------------------------------------------------
 # Trino service principal — a dedicated, non-root Polaris principal for
@@ -145,6 +173,27 @@ spark:
     enabled: true
     clientId: spark
 
+# -----------------------------------------------------------------------
+# Identity-sync principal — the Polaris principal the browser auth gateway's
+# verifier uses to mirror each signed-in user into Polaris: it creates the
+# user's principal and sets that principal's role assignments. Created by the
+# bootstrap job when enabled; the secret is Polaris-generated and captured into
+# the catalogCredentials Secret (identity-sync-credential key), which the
+# compute umbrella mounts into the verifier container only.
+#
+# This principal holds service_admin, i.e. full Polaris administration.
+# Polaris 1.5 has no narrower grant for managing principals (its grants API
+# covers catalog roles only), so this is a bridge, to be removed once Polaris
+# authorizes principals from the user's own token. It is still not root:
+# Polaris generates its credential, it rotates independently, and its calls
+# are audited under its own name. Set enabled=false when the gateway does not
+# run, so no admin credential is minted for nothing.
+# -----------------------------------------------------------------------
+identitySync:
+  principal:
+    enabled: true
+    clientId: gateway-identity-sync
+
 # Extra env vars (Quarkus/Polaris config). Use the SCREAMING_SNAKE form, e.g.
 #   QUARKUS_LOG_LEVEL: DEBUG
 extraEnv: {}
@@ -163,14 +212,22 @@ tolerations: []
 affinity: {}
 
 # -----------------------------------------------------------------------
-# Ingress — routes the Iceberg REST / management API via ingress-nginx.
+# NetworkPolicy — who may reach Polaris. This chart ships no Ingress: Polaris
+# accepts a DPoP-bound user token sent as a plain bearer token, so the proof
+# binding holds only while the browser auth gateway is the one way in from
+# outside. To reach it for seeding or debugging, port-forward the Service
+# (`kubectl port-forward svc/polaris 8181:8181` in the compute umbrella): that
+# goes through the kubelet, not the pod network, so this policy doesn't block it.
+#
+# enabled=true renders a policy admitting only pods in this namespace, on the
+# API and management ports: the right default for a standalone install. The
+# allodium-dataplane-compute umbrella sets it false and renders its own,
+# narrower policy, because only the umbrella knows the gateway's and engines'
+# labels. Turn it off elsewhere only when something else selects Polaris for
+# Ingress; otherwise every pod in every namespace can reach it.
 # -----------------------------------------------------------------------
-ingress:
-  enabled: false
-  className: nginx
-  annotations: {}
-  host: polaris.local
-  tls: []
+networkPolicy:
+  enabled: true
 
 # -----------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog and grants the catalog_admin

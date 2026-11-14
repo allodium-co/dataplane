@@ -1,8 +1,8 @@
 {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
 # Bootstrap of the browser gateway's Envoy. Only the shape of the proxy lives
-# here; the per-warehouse routes and clusters come from the gateway-routes
-# ConfigMap the agent writes, read through filesystem xDS, so adding or
-# removing a warehouse never restarts the gateway.
+# here; the per-warehouse and catalog routes and clusters come from the
+# gateway-routes ConfigMap the agent writes, read through filesystem xDS, so
+# adding or removing a warehouse never restarts the gateway.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -33,9 +33,10 @@ data:
     node:
       id: allodium-gateway
       cluster: allodium-gateway
-    # Warehouse clusters. The agent rewrites cds.yaml in the gateway-routes
-    # ConfigMap; the kubelet swaps a ConfigMap volume's files by renaming
-    # its ..data symlink, which is the move watched_directory reacts to.
+    # Warehouse and catalog clusters. The agent rewrites cds.yaml in the
+    # gateway-routes ConfigMap; the kubelet swaps a ConfigMap volume's files
+    # by renaming its ..data symlink, which is the move watched_directory
+    # reacts to.
     dynamic_resources:
       cds_config:
         resource_api_version: V3
@@ -55,9 +56,21 @@ data:
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                     stat_prefix: gateway
-                    # Virtual hosts name bare hostnames (wh-<id>.<domain>),
-                    # so a Host with a port must still match one.
+                    # Virtual hosts name bare hostnames (wh-<id>.<domain>,
+                    # catalog.<domain>), so a Host with a port must still
+                    # match one.
                     strip_any_host_port: true
+                    # Routing is by path prefix, and some prefixes are
+                    # blocked (the catalog's token endpoint), so the path
+                    # Envoy matches must be the path the upstream serves.
+                    # Resolve "." and ".." segments, collapse "//", and
+                    # reject an encoded slash (%2F, %5C) outright, so none
+                    # of them can step a request past a block into a
+                    # forwarded prefix. Trino's client paths
+                    # (/v1/statement/...) contain none of these.
+                    normalize_path: true
+                    merge_slashes: true
+                    path_with_escaped_slashes_action: REJECT_REQUEST
                     # The ingress is the edge, not Envoy. Envoy keeps the
                     # X-Forwarded-For and X-Forwarded-Proto the ingress set:
                     # Trino builds the nextUri it returns from

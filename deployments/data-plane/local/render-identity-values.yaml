@@ -14,3 +14,17 @@ allodium-agent:
       issuer: https://keycloak.localhost/realms/render-check
       audience: dataplane-render-check
       jwksUri: https://keycloak.localhost/realms/render-check/protocol/openid-connect/certs
+
+# Polaris verifies the same tokens, so with a live jwksUri the umbrella
+# requires the same identity here, and the CA the local overlay gives the agent
+# (allodium-agent.controlPlaneTlsCaBundleSecretRef). make up-tenant sets these
+# from the same arguments.
+polaris:
+  oidc:
+    enabled: true
+    issuer: https://keycloak.localhost/realms/render-check
+    audience: dataplane-render-check
+    jwksUri: https://keycloak.localhost/realms/render-check/protocol/openid-connect/certs
+    caSecretRef:
+      name: controlplane-ingress-ca
+      key: ca.crt

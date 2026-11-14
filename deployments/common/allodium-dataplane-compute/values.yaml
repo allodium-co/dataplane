@@ -4,6 +4,24 @@
 polaris:
   fullnameOverride: polaris
   replicaCount: 1
+  # polaris.oidc (see charts/polaris/values.yaml) lets Polaris verify the user
+  # tokens the gateway forwards from catalog.<gateway.domain>. Helm can't pass
+  # the agent's identity down to Polaris, so when the gateway renders the
+  # render fails unless polaris.oidc matches it:
+  #   - allodium-agent.compute.jwt.jwksUri set: oidc.enabled true, and
+  #     oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's;
+  #     oidc.caSecretRef equal to allodium-agent.controlPlaneTlsCaBundleSecretRef.
+  #   - only a static allodium-agent.compute.jwt.jwksJson: oidc.enabled false.
+  #     Polaris can only fetch keys from a URL, so in this mode every catalog
+  #     request through the gateway gets 401 from Polaris. Warehouses keep
+  #     working; serving the catalog to browsers needs a live jwksUri.
+  # Without the gateway there is no constraint.
+  # This chart owns the policy for who may reach Polaris
+  # (templates/networkpolicies.yaml #14), because only it knows the auth
+  # gateway's labels. The subchart's own same-namespace policy would admit
+  # every pod in the namespace alongside it, so it stays off.
+  networkPolicy:
+    enabled: false
 
 # Agent is disabled by default.
 # Enable and configure per data-plane deployment.
@@ -60,18 +78,18 @@ networkPolicy:
   #                   registering — a failure co-location cannot surface (af9z.33).
   # The same destination also covers the control plane's Keycloak: when
   # allodium-agent.compute.jwt.jwksUri is set, warehouse coordinators, Spark
-  # Connect drivers and the auth gateway may reach it here to fetch the JWKS
-  # (templates/networkpolicies.yaml #9, #9b, #9c), so in production cidrs must
-  # include the CIDR the JWKS host resolves to as well.
+  # Connect drivers, the auth gateway and the Polaris server may reach it here
+  # to fetch the JWKS (templates/networkpolicies.yaml #9, #9b, #9c, #9d), so
+  # in production cidrs must include the CIDR the JWKS host resolves to as well.
   controlPlane:
     cidrs: []
     port: 443
     namespace: ingress-nginx
-  # Namespace of the ingress controller that serves this release's Ingresses
-  # (the Polaris Ingress and the gateway's wildcard Ingress). With the lockdown
-  # on, the Polaris server and the gateway admit ingress from this namespace
-  # only (templates/networkpolicies.yaml #6, #6b), so it must be where the
-  # controller pods run, or every request through the Ingress is dropped.
+  # Namespace of the ingress controller that serves the gateway's wildcard
+  # Ingress, the only Ingress in this release. With the lockdown on, the
+  # gateway admits ingress from this namespace only
+  # (templates/networkpolicies.yaml #6b), so it must be where the controller
+  # pods run, or every request through the Ingress is dropped.
   ingressController:
     namespace: ingress-nginx
 
@@ -166,6 +184,19 @@ gateway:
         memory: 32Mi
       limits:
         memory: 128Mi
+  # Polaris identity sync for catalog.<domain>. After verifying a request for
+  # that host, the verifier creates the user's Polaris principal and sets its
+  # principal-role assignments, so Polaris knows the user before the request
+  # reaches it. The verifier, and only the verifier, gets the
+  # gateway-identity-sync credential from polaris-catalog-credentials. That
+  # principal holds service_admin, full Polaris administration, since Polaris
+  # has no narrower grant for managing principals. Also off when
+  # polaris.catalog.enabled or polaris.identitySync.principal.enabled is false,
+  # since nothing then provisions the credential. When turning it off here,
+  # set polaris.identitySync.principal.enabled to false as well, so the admin
+  # principal is not created for nothing.
+  identitySync:
+    enabled: true
   ingress:
     # IngressClass that serves *.<domain>. The template's nginx annotations
     # assume ingress-nginx, which also sets the X-Forwarded-Proto: https that

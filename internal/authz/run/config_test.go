@@ -169,3 +169,145 @@ func TestLoadConfigErrors(t *testing.T) {
 		})
 	}
 }
+
+func identitySyncEnv() map[string]string {
+	env := baseEnv()
+	env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
+	env["AUTHZ_POLARIS_URL"] = " http://polaris:8181 "
+	env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = "/etc/authz/polaris/identity-sync-credential"
+	return env
+}
+
+func TestLoadConfigIdentitySync(t *testing.T) {
+	t.Run("none set disables it", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(baseEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IdentitySync.Enabled() || cfg.IdentitySync != (IdentitySyncConfig{}) {
+			t.Fatalf("identity sync = %+v, want zero", cfg.IdentitySync)
+		}
+	})
+	t.Run("all set enables it", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(identitySyncEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := IdentitySyncConfig{ //nolint:gosec // a mount path, not a credential value
+			CatalogHost:    "catalog.lakehouse.acme.internal",
+			PolarisURL:     "http://polaris:8181",
+			CredentialFile: "/etc/authz/polaris/identity-sync-credential",
+		}
+		if cfg.IdentitySync != want || !cfg.IdentitySync.Enabled() {
+			t.Fatalf("identity sync = %+v, want %+v", cfg.IdentitySync, want)
+		}
+	})
+	t.Run("ttl", func(t *testing.T) {
+		env := identitySyncEnv()
+		env["AUTHZ_IDENTITY_SYNC_TTL"] = "90s"
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IdentitySync.TTL != 90*time.Second {
+			t.Fatalf("ttl = %s", cfg.IdentitySync.TTL)
+		}
+	})
+}
+
+func TestLoadConfigIdentitySyncErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want []string
+	}{
+		{
+			name: "only the host",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_POLARIS_URL")
+				delete(env, "AUTHZ_POLARIS_CREDENTIAL_FILE")
+			},
+			want: []string{"missing AUTHZ_POLARIS_URL, AUTHZ_POLARIS_CREDENTIAL_FILE"},
+		},
+		{
+			name: "no credential file",
+			edit: func(env map[string]string) { env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = "  " },
+			want: []string{"missing AUTHZ_POLARIS_CREDENTIAL_FILE"},
+		},
+		{
+			name: "no host",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_CATALOG_HOST") },
+			want: []string{"missing AUTHZ_CATALOG_HOST"},
+		},
+		{
+			name: "ttl without the sync",
+			edit: func(env map[string]string) {
+				for _, n := range identitySyncVars {
+					delete(env, n)
+				}
+				env["AUTHZ_IDENTITY_SYNC_TTL"] = "1m"
+			},
+			want: []string{"AUTHZ_IDENTITY_SYNC_TTL is only used with"},
+		},
+		{
+			name: "bad ttl",
+			edit: func(env map[string]string) { env["AUTHZ_IDENTITY_SYNC_TTL"] = "-5m" },
+			want: []string{"AUTHZ_IDENTITY_SYNC_TTL must be positive"},
+		},
+		{
+			name: "unparsable ttl",
+			edit: func(env map[string]string) { env["AUTHZ_IDENTITY_SYNC_TTL"] = "soon" },
+			want: []string{"AUTHZ_IDENTITY_SYNC_TTL:", "not a Go duration"},
+		},
+		{
+			name: "host with a port",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOG_HOST"] = "catalog.acme.internal:443" },
+			want: []string{"AUTHZ_CATALOG_HOST:", "without a port"},
+		},
+		{
+			name: "host in upper case",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOG_HOST"] = "Catalog.acme.internal" },
+			want: []string{"AUTHZ_CATALOG_HOST:"},
+		},
+		{
+			name: "url with a query",
+			edit: func(env map[string]string) { env["AUTHZ_POLARIS_URL"] = "http://polaris:8181?realm=x" },
+			want: []string{"AUTHZ_POLARIS_URL:", "no query"},
+		},
+		{
+			name: "url not http",
+			edit: func(env map[string]string) { env["AUTHZ_POLARIS_URL"] = "polaris:8181" },
+			want: []string{"AUTHZ_POLARIS_URL:"},
+		},
+		{
+			name: "url without host",
+			edit: func(env map[string]string) { env["AUTHZ_POLARIS_URL"] = "https:///api" },
+			want: []string{"AUTHZ_POLARIS_URL:"},
+		},
+		{
+			name: "every problem at once",
+			edit: func(env map[string]string) {
+				env["AUTHZ_CATALOG_HOST"] = "catalog_bad"
+				env["AUTHZ_POLARIS_URL"] = "ftp://polaris"
+				env["AUTHZ_IDENTITY_SYNC_TTL"] = "0s"
+				delete(env, "AUTHZ_ISSUER")
+			},
+			want: []string{"AUTHZ_CATALOG_HOST:", "AUTHZ_POLARIS_URL:", "AUTHZ_IDENTITY_SYNC_TTL must be positive", "AUTHZ_ISSUER is required"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := identitySyncEnv()
+			tc.edit(env)
+			cfg, err := LoadConfig(getenvFrom(env))
+			if err == nil {
+				t.Fatalf("LoadConfig succeeded: %+v", cfg.IdentitySync)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+		})
+	}
+}

@@ -1,8 +1,9 @@
 // Package app holds the auth gateway's use case: deciding whether Envoy may
-// forward a browser request to a warehouse. It composes the pure checks in
-// internal/authz/domain with the two things they cannot do themselves,
-// reading the issuer's key set and remembering used proofs, behind the
-// ports declared here. No framework imports.
+// forward a browser request to a warehouse or the catalog. It composes the
+// pure checks in internal/authz/domain with what they cannot do themselves,
+// reading the issuer's key set, remembering used proofs and syncing the
+// catalog's principals, behind the ports declared here. No framework
+// imports.
 package app
 
 import (
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -53,6 +55,10 @@ type Checker struct {
 	now    func() time.Time
 	// log records why a port failed; the Decision carries only the reason.
 	log *slog.Logger
+	// identity, when set, syncs the catalog principal for requests whose
+	// host is catalogHost (lower case, no port).
+	identity    *IdentitySync
+	catalogHost string
 }
 
 // NewChecker returns a Checker for cfg, with defaults applied. It refuses an
@@ -77,10 +83,85 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 // unavailable dependency, is a deny.
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
 	token, err := c.verify(ctx, req)
+	if err == nil {
+		err = c.syncIdentity(ctx, req, token)
+	}
 	if err != nil {
 		return domain.Deny(domain.ReasonOf(err), c.cfg)
 	}
 	return domain.Allow(token)
+}
+
+// EnableIdentitySync makes requests to catalogHost sync the token's principal
+// into the catalog before they are allowed. catalogHost is the bare host,
+// lower case and without a port, e.g. catalog.acme.example.com. Call it
+// before the checker serves requests; it is not safe to call concurrently
+// with Check.
+//
+// The sync reads only the token's claims, never the host, so enabling it
+// for other hosts would change only the host test in syncIdentity. Only the
+// catalog needs it, because only Polaris authorizes by stored principal.
+func (c *Checker) EnableIdentitySync(catalogHost string, sync *IdentitySync) error {
+	if sync == nil {
+		return errors.New("authz checker: identity sync is nil")
+	}
+	if !isDNSName(catalogHost) {
+		return fmt.Errorf("authz checker: catalog host %q must be a lower-case DNS name without a port", catalogHost)
+	}
+	c.identity, c.catalogHost = sync, catalogHost
+	return nil
+}
+
+// syncIdentity runs after verify, and so after the replay claim: a request
+// that fails any check, a replayed proof included, never writes to the
+// catalog. A sync error denies: an assignment that may be stale is never
+// assumed fine (fail closed).
+func (c *Checker) syncIdentity(ctx context.Context, req domain.Request, token domain.AccessToken) error {
+	if c.identity == nil || requestHost(req.Host) != c.catalogHost {
+		return nil
+	}
+	if token.Subject == "" {
+		return domain.NewError(domain.ReasonTokenMalformed, "access token has no sub to name the catalog principal")
+	}
+	if err := c.identity.Sync(ctx, token.Subject, token.Groups); err != nil {
+		return c.portFailed(ctx, domain.ReasonIdentitySyncUnavailable, "catalog identity sync is unavailable", err)
+	}
+	return nil
+}
+
+// requestHost reduces a Host header to the bare host compared with the
+// catalog host: lower case, with any port and trailing dot removed.
+// Normalising generously is the safe direction: a needless match costs only
+// an idempotent sync, while a missed one would let a stale assignment
+// through to the catalog.
+func requestHost(h string) string {
+	h = strings.ToLower(h)
+	if i := strings.LastIndexByte(h, ':'); i >= 0 && !strings.Contains(h[i:], "]") {
+		h = h[:i]
+	}
+	return strings.TrimSuffix(h, ".")
+}
+
+// isDNSName reports whether name is a lower-case DNS name: dot-separated
+// labels of a-z, 0-9 and '-', none empty, longer than 63 bytes, or starting
+// or ending with '-', and 253 bytes at most in all.
+func isDNSName(name string) bool {
+	if len(name) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if !isDNSLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDNSLabel(label string) bool {
+	if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	return strings.Trim(label, "abcdefghijklmnopqrstuvwxyz0123456789-") == ""
 }
 
 // verify runs the checks cheapest and most structural first. The replay
@@ -139,8 +220,10 @@ func (c *Checker) keySourceUnavailable(ctx context.Context, err error) error {
 // portFailed logs why a port failed and returns the denial for it. The
 // Decision carries only the reason code, so without this log an operator
 // sees a 503 and nothing about its cause. Port errors come from the key set
-// fetch and the replay store, whose inputs are the jwks_uri, public keys and
-// a hash of the proof's jkt and jti, so err never carries a credential.
+// fetch, whose inputs are the jwks_uri and public keys; the replay store,
+// whose input is a hash of the proof's jkt and jti; and the identity store,
+// whose errors IdentitySync wraps without the token's sub or groups. So err
+// never carries a credential.
 func (c *Checker) portFailed(ctx context.Context, reason domain.Reason, detail string, err error) error {
 	c.log.ErrorContext(ctx, "authz: dependency failed", "reason", string(reason), "err", err)
 	return domain.NewError(reason, detail)

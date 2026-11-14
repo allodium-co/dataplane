@@ -18,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
@@ -184,6 +185,13 @@ func TestRunWiringErrors(t *testing.T) {
 		{name: "unusable static keys", edit: func(cfg *Config) { cfg.JWKSJSON = `{"keys":[]}` }, want: "AUTHZ_JWKS_JSON"},
 		{name: "invalid policy", edit: func(cfg *Config) { cfg.Policy.Issuer = "" }, want: "issuer is required"},
 		{
+			name: "invalid catalog host",
+			edit: func(cfg *Config) {
+				cfg.IdentitySync = IdentitySyncConfig{CatalogHost: "Catalog:443", PolarisURL: "http://polaris:8181", CredentialFile: "/c"}
+			},
+			want: "AUTHZ_CATALOG_HOST",
+		},
+		{
 			name: "health port cannot be bound",
 			edit: func(cfg *Config) { cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "256.0.0.1:1" },
 			want: "AUTHZ_HEALTH_ADDR",
@@ -254,4 +262,97 @@ func writeFile(t *testing.T, content string) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// recordingTarget records EnableIdentitySync calls.
+type recordingTarget struct {
+	calls []string
+	sync  *app.IdentitySync
+	err   error
+}
+
+func (r *recordingTarget) EnableIdentitySync(host string, sync *app.IdentitySync) error {
+	r.calls = append(r.calls, host)
+	r.sync = sync
+	return r.err
+}
+
+func TestEnableIdentitySync(t *testing.T) {
+	enabled := IdentitySyncConfig{
+		CatalogHost:    "catalog.lakehouse.acme.internal",
+		PolarisURL:     "http://polaris:8181",
+		CredentialFile: filepath.Join(t.TempDir(), "not-yet-written"),
+	}
+
+	t.Run("disabled when not configured", func(t *testing.T) {
+		target := &recordingTarget{}
+		if err := enableIdentitySync(target, IdentitySyncConfig{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(target.calls) != 0 {
+			t.Fatalf("EnableIdentitySync called %v", target.calls)
+		}
+	})
+	t.Run("enabled when configured, before the credential exists", func(t *testing.T) {
+		target := &recordingTarget{}
+		if err := enableIdentitySync(target, enabled); err != nil {
+			t.Fatal(err)
+		}
+		if len(target.calls) != 1 || target.calls[0] != enabled.CatalogHost || target.sync == nil {
+			t.Fatalf("calls = %v, sync = %v", target.calls, target.sync)
+		}
+	})
+	t.Run("accepted by the real checker", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(baseEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys, err := newKeySource(cfg, os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checker, err := app.NewChecker(cfg.Policy, keys, fakeReplay{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := enableIdentitySync(checker, enabled); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	tests := []struct {
+		name   string
+		edit   func(cfg *IdentitySyncConfig)
+		target *recordingTarget
+		want   string
+	}{
+		{name: "bad url", edit: func(cfg *IdentitySyncConfig) { cfg.PolarisURL = "ftp://polaris" }, target: &recordingTarget{}, want: "AUTHZ_POLARIS_URL"},
+		{name: "negative ttl", edit: func(cfg *IdentitySyncConfig) { cfg.TTL = -time.Second }, target: &recordingTarget{}, want: "AUTHZ_IDENTITY_SYNC_TTL"},
+		{name: "host refused", edit: func(*IdentitySyncConfig) {}, target: &recordingTarget{err: errors.New("bad host")}, want: "AUTHZ_CATALOG_HOST: bad host"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := enabled
+			tc.edit(&cfg)
+			if err := enableIdentitySync(tc.target, cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+type fakeReplay struct{}
+
+func (fakeReplay) FirstUse(context.Context, string, time.Duration) (bool, error) { return true, nil }
+
+func TestMainStartsWithIdentitySyncBeforeTheCredentialExists(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	env := runEnv(t)
+	env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
+	env["AUTHZ_POLARIS_URL"] = "http://127.0.0.1:1"
+	env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = filepath.Join(t.TempDir(), "missing")
+	if code := Main(cancelled, getenvFrom(env)); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
 }

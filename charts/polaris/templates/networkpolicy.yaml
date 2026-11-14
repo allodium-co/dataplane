@@ -1,3 +1,12 @@
+{{- if dig "enabled" true (.Values.networkPolicy | default dict) }}
+{{- /*
+  Standalone protection: admit only pods in this namespace (engines, the
+  bootstrap Job) to Polaris, on its API and management ports. Nothing outside
+  the namespace reaches Polaris, the control plane included: catalog metadata
+  stays in the data plane. A parent chart that knows its clients' labels turns
+  this off and owns a narrower policy instead; see networkPolicy.enabled in
+  values.yaml.
+*/}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -11,19 +20,11 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Same namespace — Trino, Spark, bootstrap jobs, and intra-tenant services
     - from:
         - podSelector: {}
       ports:
         - protocol: TCP
-          port: 8181
+          port: {{ .Values.service.apiPort }}
         - protocol: TCP
-          port: 8182
-    # allodium-controlplane — platform-ui catalog browsing
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: allodium-controlplane
-      ports:
-        - protocol: TCP
-          port: 8181
+          port: {{ .Values.service.mgmtPort }}
+{{- end }}

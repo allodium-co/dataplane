@@ -3,9 +3,10 @@ Helpers shared by the browser auth gateway's templates (gateway-*.yaml).
 
 The gateway is an Envoy that terminates browser requests behind the
 TLS-terminating ingress, asks the authz verifier sidecar about each one
-(ext_authz), and routes allowed requests to the warehouse named by the Host.
-Its routes come from the gateway-routes ConfigMap the agent maintains, so the
-gateway is only useful together with the agent.
+(ext_authz), and routes allowed requests by Host: wh-<id>.<domain> to that
+warehouse's Trino coordinator, catalog.<domain> to Polaris. Its routes come
+from the gateway-routes ConfigMap the agent maintains, so the gateway is only
+useful together with the agent.
 */ -}}
 
 {{- /*
@@ -24,6 +25,8 @@ subchart from the umbrella's, so every caller sets both pairs, and a mismatch
 fails quietly at runtime: the Ingress serves *.<gateway.domain> while the
 agent writes routes only for its own domain, or Envoy's CORS answers the
 agent's origin while the verifier admits only gateway.workspaceOrigin.
+For the same reason polaris.oidc must match the agent's identity; see
+checkPolarisOIDC below.
 
 The agent's values are read defensively: a disabled subchart contributes no
 defaults, so any level of compute.jwt may be absent or null.
@@ -51,7 +54,67 @@ defaults, so any level of compute.jwt may be absent or null.
 {{- if ne $agentOrigin $gwOrigin -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayWorkspaceOrigin %q must equal gateway.workspaceOrigin %q. The agent's value becomes the CORS origin on every route while the verifier admits only gateway.workspaceOrigin, so a mismatch makes the browser's requests fail. Set both to the same origin." $agentOrigin $gwOrigin) -}}
 {{- end -}}
+{{- include "allodium-dataplane-compute.gateway.checkPolarisOIDC" . -}}
 true
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Fails the render unless Polaris trusts exactly the tenant identity the
+gateway does; renders nothing otherwise. Called only when the gateway renders:
+without it no user token reaches Polaris, so there is nothing to agree on.
+
+The gateway forwards each catalog.<domain> request's access token to Polaris,
+which verifies it again on its own (polaris.oidc). Helm can't hand
+allodium-agent.compute.jwt to the polaris subchart, so every caller sets both,
+and a mismatch fails quietly at runtime: Polaris answers every user with 401,
+or trusts tokens the gateway would not.
+
+- Live JWKS (allodium-agent.compute.jwt.jwksUri set): polaris.oidc must be
+  enabled with the same issuer, audience and jwksUri, and caSecretRef must
+  name the same Secret and key as allodium-agent.controlPlaneTlsCaBundleSecretRef,
+  the CA the gateway's verifier trusts for that same fetch. The agent's values
+  are compared trimmed, as the gateway uses them; Polaris's verbatim, as
+  Polaris uses them.
+- Static JWKS only (jwksJson): Polaris can only fetch keys from a URL, so
+  polaris.oidc must stay disabled. The catalog route then answers 401 for
+  every user; warehouses are unaffected.
+
+The Polaris values are read defensively, like the agent's.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.checkPolarisOIDC" -}}
+{{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
+{{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
+{{- if $jwt.jwksUri -}}
+{{- if not $oidc.enabled -}}
+{{- fail "allodium-dataplane-compute: allodium-agent.compute.jwt.jwksUri is set but polaris.oidc.enabled is false. The gateway forwards each catalog request's access token to Polaris, which must verify it itself, so without OIDC Polaris answers every user with 401. Set polaris.oidc.enabled to true, with polaris.oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's." -}}
+{{- end -}}
+{{- $issuer := $oidc.issuer | default "" | toString -}}
+{{- if ne $issuer $jwt.issuer -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.issuer %q must equal allodium-agent.compute.jwt.issuer %q. The gateway admits tokens from the agent's issuer, so a different one makes Polaris either reject every user with 401 or trust an issuer the gateway does not. Set both to the same issuer." $issuer $jwt.issuer) -}}
+{{- end -}}
+{{- $audience := $oidc.audience | default "" | toString -}}
+{{- if ne $audience $jwt.audience -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.audience %q must equal allodium-agent.compute.jwt.audience %q. The gateway admits tokens for the agent's audience, so a different one makes Polaris either reject every user with 401 or accept tokens minted for another service. Set both to the same audience." $audience $jwt.audience) -}}
+{{- end -}}
+{{- $jwksUri := $oidc.jwksUri | default "" | toString -}}
+{{- if ne $jwksUri $jwt.jwksUri -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.jwksUri %q must equal allodium-agent.compute.jwt.jwksUri %q. The key set decides which signatures are trusted, so a different one makes Polaris either reject every user with 401 or trust keys the gateway does not. Set both to the same URL." $jwksUri $jwt.jwksUri) -}}
+{{- end -}}
+{{- $want := include "allodium-dataplane-compute.gateway.jwksCA" . | fromYaml -}}
+{{- $wantName := $want.name | default "" -}}
+{{- $ca := $oidc.caSecretRef | default dict -}}
+{{- $caName := $ca.name | default "" | toString -}}
+{{- if ne $caName $wantName -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.caSecretRef.name %q must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.name %q. Both trust a CA for the same jwksUri fetch, so with a different bundle Polaris fails to fetch the keys and answers every user with 401, or trusts a CA the gateway does not. Set both to the same Secret (both empty for the system CAs)." $caName $wantName) -}}
+{{- end -}}
+{{- /* The key matters only when a Secret is mounted. */ -}}
+{{- $caKey := $ca.key | default "ca.crt" | toString -}}
+{{- if and $wantName (ne $caKey $want.key) -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.caSecretRef.key %q must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.key %q. Both read the CA bundle for the same jwksUri fetch from Secret %q, so a different key makes Polaris trust a different bundle than the gateway, or fail to mount one. Set both to the same key (default ca.crt)." $caKey $want.key $wantName) -}}
+{{- end -}}
+{{- else if $oidc.enabled -}}
+{{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the tenant's keys are a static allodium-agent.compute.jwt.jwksJson, with no jwksUri. Polaris can only fetch keys from a URL, so it would not trust the keys the gateway verifies against. Set polaris.oidc.enabled to false (catalog requests through the gateway then get 401 from Polaris), or set allodium-agent.compute.jwt.jwksUri and point polaris.oidc at the same identity." -}}
 {{- end -}}
 {{- end -}}
 
@@ -81,6 +144,39 @@ JWKS fetches nothing. The key defaults to ca.crt, the agent chart's default.
 {{- if and $jwt.jwksUri $ref.name -}}
 name: {{ $ref.name | quote }}
 key: {{ $ref.key | default "ca.crt" | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The verifier's Polaris identity sync, as YAML (catalogHost, polarisUrl,
+secretName), or empty when it is off. After verifying a request for
+catalog.<domain>, the verifier creates the user's Polaris principal and sets
+its principal-role assignments, using the gateway-identity-sync credential the
+Polaris bootstrap job writes into the catalog-credentials Secret.
+
+Off when gateway.identitySync.enabled is false, and also when the Polaris side
+will never write that credential: the bootstrap job is off
+(polaris.catalog.enabled) or the principal is (polaris.identitySync.principal.enabled).
+Polaris itself has no enable switch in this umbrella; it always renders.
+
+The Polaris values are read defensively, defaulting to the subchart's own
+defaults. The Service name follows polaris.fullname: fullnameOverride (this
+umbrella sets "polaris"), else the release-derived name.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.identitySync" -}}
+{{- $gw := .Values.gateway | default dict -}}
+{{- $sync := $gw.identitySync | default dict -}}
+{{- $polaris := .Values.polaris | default dict -}}
+{{- if and (dig "enabled" true $sync) (dig "catalog" "enabled" true $polaris) (dig "identitySync" "principal" "enabled" true $polaris) -}}
+{{- $name := $polaris.fullnameOverride | default "" -}}
+{{- if not $name -}}
+{{- $chartName := $polaris.nameOverride | default "polaris" -}}
+{{- $name = ternary .Release.Name (printf "%s-%s" .Release.Name $chartName) (contains $chartName .Release.Name) -}}
+{{- end -}}
+{{- $port := dig "service" "apiPort" 8181 $polaris | int -}}
+catalogHost: {{ printf "catalog.%s" $gw.domain | quote }}
+polarisUrl: {{ printf "http://%s:%d" ($name | trunc 63 | trimSuffix "-") $port | quote }}
+secretName: {{ dig "catalogCredentials" "secretName" "polaris-catalog-credentials" $polaris | quote }}
 {{- end -}}
 {{- end -}}
 

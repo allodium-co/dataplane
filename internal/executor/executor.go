@@ -88,11 +88,12 @@ type Config struct {
 	// model across both engines.
 	RequireSparkClusterAuth bool
 
-	// GatewayDomain is the data-plane domain the browser gateway serves
-	// warehouses under, as wh-<warehouse-id>.<GatewayDomain>. When set, the
-	// agent keeps the gateway's route ConfigMap in step with the warehouse
-	// Services in Namespace. Empty means no gateway: the agent creates and
-	// touches nothing for it.
+	// GatewayDomain is the data-plane domain the browser gateway serves under:
+	// warehouses as wh-<warehouse-id>.<GatewayDomain>, and the catalog at
+	// IcebergRestURL as catalog.<GatewayDomain>. When set, the agent keeps the
+	// gateway's route ConfigMap in step with the warehouse Services in
+	// Namespace. Empty means no gateway: the agent creates and touches nothing
+	// for it.
 	// Corresponds to the GATEWAY_DOMAIN environment variable.
 	GatewayDomain string
 	// GatewayWorkspaceOrigin is the exact origin of the workspace UI, the only

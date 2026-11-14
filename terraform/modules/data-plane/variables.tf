@@ -67,7 +67,7 @@ variable "control_plane_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses and the auth gateway, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
+  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
   type        = string
   default     = ""
   nullable    = false
@@ -126,7 +126,7 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set."
+  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set. Limitation: Polaris can only fetch keys from a URL, so with jwks_json alone it does not verify user tokens and every catalog request through the auth gateway (catalog.<dataplane_domain>) gets 401. The Trino warehouses and Spark Connect clusters are unaffected. Use jwks_uri to serve the catalog to browsers."
   type        = string
   default     = ""
   nullable    = false
