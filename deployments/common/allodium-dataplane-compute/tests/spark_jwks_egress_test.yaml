@@ -1,0 +1,88 @@
+suite: spark driver jwks egress
+templates:
+  - templates/networkpolicies.yaml
+tests:
+  - it: does not open Spark driver JWKS egress when no live JWKS URI is configured
+    # A static jwksJson is inlined into the Envoy sidecar, so default-deny
+    # stays closed for Spark drivers.
+    set:
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+    asserts:
+      # Checked against every rendered policy: none may be the Spark JWKS rule.
+      - notEqual:
+          path: metadata.name
+          value: allow-spark-driver-jwks-egress
+
+  - it: renders no Spark driver JWKS egress when NetworkPolicy is disabled
+    set:
+      networkPolicy.enabled: false
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-spark-driver-jwks-egress
+
+  - it: selects Spark Connect drivers only, for egress
+    # The Envoy sidecar that fetches keys runs in the driver pod; executors
+    # carry no agent labels and must stay denied.
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-jwks-egress
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: spark-cluster
+            matchExpressions:
+              - key: cluster-id
+                operator: Exists
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+
+  - it: falls back to the control-plane namespace on 443 when no CIDRs are set
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-jwks-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 443
+
+  - it: allows only the control-plane CIDRs and port when CIDRs are set
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.10/32
+        - 198.51.100.0/24
+      networkPolicy.controlPlane.port: 8443
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-jwks-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 203.0.113.10/32
+                - ipBlock:
+                    cidr: 198.51.100.0/24
+              ports:
+                - protocol: TCP
+                  port: 8443

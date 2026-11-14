@@ -25,7 +25,12 @@ const jwtKeyDir = "/etc/trino/jwt"
 // else from that Secret.
 const jwksCADir = "/etc/trino/control-plane-ca"
 
-// jwksCAVolumeName names the coordinator pod volume carrying that bundle.
+// sparkJWKSCADir is the same bundle's directory inside the Spark Connect
+// driver's auth-proxy (Envoy) container, for the sidecar's live JWKS fetch.
+const sparkJWKSCADir = "/etc/envoy/control-plane-ca"
+
+// jwksCAVolumeName names the pod volume carrying that bundle, in coordinator
+// and Spark driver pods alike.
 const jwksCAVolumeName = "control-plane-ca"
 
 // defaultJWKSCASecretKey is the bundle's data key when only the Secret name is
@@ -77,13 +82,28 @@ func (e *Executor) jwksCASecretRef() jwksCASecret {
 	return jwksCASecret{name: name, key: key}
 }
 
-// trustStorePath is where ref's bundle lands in the coordinator, or "" when no
-// Secret is configured (the JWKS fetch then keeps the JVM's default trust).
-func (ref jwksCASecret) trustStorePath() string {
+// trustStorePath is where ref's bundle lands when mounted at dir, or "" when no
+// Secret is configured (the JWKS fetch then keeps the engine's default trust).
+func (ref jwksCASecret) trustStorePath(dir string) string {
 	if ref.name == "" {
 		return ""
 	}
-	return jwksCADir + "/" + ref.key
+	return dir + "/" + ref.key
+}
+
+// mountAt returns the read-only volume mount at dir and the Secret volume that
+// projects only ref's key. A directory mount with items rather than a subPath
+// mount, because subPath mounts never pick up Secret updates.
+func (ref jwksCASecret) mountAt(dir string) (map[string]any, map[string]any) {
+	mount := map[string]any{"name": jwksCAVolumeName, "mountPath": dir, "readOnly": true}
+	volume := map[string]any{
+		"name": jwksCAVolumeName,
+		"secret": map[string]any{
+			"secretName": ref.name,
+			"items":      []map[string]any{{"key": ref.key, "path": ref.key}},
+		},
+	}
+	return mount, volume
 }
 
 // tenantIdentity assembles the domain TenantIdentity from the agent's namespaced
@@ -141,7 +161,7 @@ func (e *Executor) resolveWarehouseAuth() (warehouseAuth, error) {
 		return warehouseAuth{}, nil // auth disabled — legacy/dev path, unchanged rendering
 	}
 	caRef := e.jwksCASecretRef()
-	trino, err := domain.DeriveTrinoJWTAuth(ti, jwtKeyDir, caRef.trustStorePath())
+	trino, err := domain.DeriveTrinoJWTAuth(ti, jwtKeyDir, caRef.trustStorePath(jwksCADir))
 	if err != nil {
 		return warehouseAuth{}, err
 	}
@@ -187,36 +207,44 @@ const defaultSparkAuthProxyImage = "envoyproxy/envoy@sha256:caa5b411be1633b90023
 type sparkClusterAuth struct {
 	spark   domain.SparkConnectAuth
 	enabled bool
+	// jwksCA is the Secret projected at spark.JWKSCAPath in the auth-proxy
+	// container. Zero unless the domain wired a JWKS CA (URI mode with a CA
+	// Secret configured).
+	jwksCA jwksCASecret
 }
 
 // resolveSparkClusterAuth derives the Spark Connect cluster's auth config from the
 // same tenant identity used for Trino, applying the fail-closed policy. It does no
 // k8s IO, so callers can invoke it before any resource creation (mirroring the
-// Validate-before-k8s discipline in T2/T9 and resolveWarehouseAuth).
+// Validate-before-k8s discipline in T2/T9 and resolveWarehouseAuth). Either key
+// source counts as configured: the sidecar inlines a static JWKS or fetches a
+// live jwks_uri, with the same precedence Trino uses.
 func (e *Executor) resolveSparkClusterAuth() (sparkClusterAuth, error) {
 	ti, err := e.tenantIdentity()
 	if err != nil {
 		return sparkClusterAuth{}, err
 	}
-	// Spark Connect's Envoy sidecar uses inline JWKS (local_jwks) and cannot fetch
-	// a live URI endpoint. Treat the identity as configured for Spark only when
-	// static embedded keys are present. A URI-only identity (TRINO_JWT_JWKS_URI set,
-	// no TRINO_JWT_JWKS) wires Trino auth but leaves Spark unconfigured — the
-	// RequireSparkClusterAuth gate then applies as normal rather than silently
-	// producing an Envoy bootstrap with an empty key set.
-	sparkConfigured := ti.Configured() && len(ti.JWKS.Keys) > 0
-	if !sparkConfigured {
+	if !ti.Configured() {
 		if e.cfg.RequireSparkClusterAuth {
 			return sparkClusterAuth{}, fmt.Errorf(
-				"spark connect auth required (RequireSparkClusterAuth) but tenant identity (issuer/audience/jwks) is not configured — refusing to start an unauthenticated Spark Connect endpoint")
+				"spark connect auth required (RequireSparkClusterAuth) but tenant identity (issuer/audience/jwks or jwks_uri) is not configured — refusing to start an unauthenticated Spark Connect endpoint")
 		}
 		return sparkClusterAuth{}, nil // auth disabled — legacy/dev path, unchanged rendering
 	}
-	spark, err := domain.DeriveSparkConnectAuth(ti, sparkConnectPort, sparkConnectInternalPort, sparkEnvoyConfigPath)
+	// The sidecar's live JWKS fetch reaches the same control-plane endpoint as
+	// the coordinator's, so it trusts the same CA bundle.
+	caRef := e.jwksCASecretRef()
+	spark, err := domain.DeriveSparkConnectAuth(ti, sparkConnectPort, sparkConnectInternalPort, sparkEnvoyConfigPath, caRef.trustStorePath(sparkJWKSCADir))
 	if err != nil {
 		return sparkClusterAuth{}, err
 	}
-	return sparkClusterAuth{spark: spark, enabled: true}, nil
+	auth := sparkClusterAuth{spark: spark, enabled: true}
+	// Mount the bundle exactly when the domain used it, so a static-JWKS driver
+	// never references a Secret it has no use for.
+	if spark.JWKSCAPath != "" {
+		auth.jwksCA = caRef
+	}
+	return auth, nil
 }
 
 // sparkAuthProxyImage returns the configured Envoy sidecar image or the default.

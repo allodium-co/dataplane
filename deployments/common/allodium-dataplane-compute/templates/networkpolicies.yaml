@@ -2,8 +2,8 @@
 One egress rule to the control plane's public endpoints, the agent gateway's
 gRPC ingress and Keycloak's JWKS endpoint alike, at networkPolicy.controlPlane:
 cidrs set renders ipBlocks (cross-cluster); cidrs empty renders a
-namespaceSelector on controlPlane.namespace (co-located harness). #3 and #9
-share it so they can never disagree about where the control plane is.
+namespaceSelector on controlPlane.namespace (co-located harness). #3, #9 and
+#9b share it so they can never disagree about where the control plane is.
 */ -}}
 {{- define "allodium-dataplane-compute.controlPlaneEgress" -}}
 - to:
@@ -280,6 +280,38 @@ spec:
     matchLabels:
       app: trino-warehouse
       role: coordinator
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+---
+# 9b. Allow Spark Connect DRIVERS to fetch the same JWKS live. The driver pod's
+#     Envoy auth-proxy sidecar validates every Spark Connect session's JWT and,
+#     when a live JWKS URI is configured, fetches the keys itself (Envoy
+#     remote_jwks), so it needs the same destination as #9. Rendered under the
+#     same condition: a static jwksJson is inlined into the sidecar and needs
+#     no egress.
+#     Only drivers get it, selected exactly as #10 selects them (app:
+#     spark-cluster with a cluster-id): the sidecar runs only in the driver pod.
+#     Executors carry no agent labels, never validate tokens and never fetch
+#     keys, so they stay denied. The rule covers the whole driver pod, so the
+#     Spark container shares it, on the control-plane port only.
+#     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production
+#     networkPolicy.controlPlane.cidrs must list the CIDR the jwksUri host
+#     resolves to, or default-deny silently blocks the fetch and every Spark
+#     Connect session is rejected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-spark-driver-jwks-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: spark-cluster
+    matchExpressions:
+      - key: cluster-id
+        operator: Exists
   policyTypes:
     - Egress
   egress:

@@ -176,10 +176,11 @@ spec:
             {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
             # The live JWKS endpoint is served by the control plane, so its cert
             # chains to the same CA the agent trusts for gRPC. The agent passes
-            # only the Secret's name and key; each warehouse coordinator mounts
-            # it and points Trino's JWKS fetch at it (live-URI mode only). The
-            # Secret must therefore also exist in k8sNamespace, where warehouses
-            # run.
+            # only the Secret's name and key; each warehouse coordinator and
+            # Spark Connect driver (its Envoy auth-proxy) mounts it and points
+            # its JWKS fetch at it (live-URI mode only). The Secret must
+            # therefore also exist in k8sNamespace, where warehouses and Spark
+            # clusters run.
             - name: TRINO_JWT_JWKS_CA_SECRET_NAME
               value: {{ .Values.controlPlaneTlsCaBundleSecretRef.name | quote }}
             - name: TRINO_JWT_JWKS_CA_SECRET_KEY
@@ -190,6 +191,7 @@ spec:
             # gRPC-path auth for agent-spawned Spark Connect clusters. Reuses the
             # same TenantSpec identity.* (TRINO_JWT_* above) — enforced by an Envoy
             # jwt_authn sidecar since Spark Connect has no native JWKS validation.
+            # It fetches TRINO_JWT_JWKS_URI live when set, else inlines TRINO_JWT_JWKS.
             - name: SPARK_AUTH_PROXY_IMAGE
               value: {{ .Values.compute.spark.authProxyImage | quote }}
             - name: SPARK_REQUIRE_AUTH

@@ -221,46 +221,166 @@ func TestEnsureSparkClusterRunning_AuthConfigured_Succeeds(t *testing.T) {
 	}
 }
 
-// TestResolveSparkClusterAuth_URIOnly_Unconfigured verifies that a URI-only identity
-// (TRINO_JWT_JWKS_URI set, no static TRINO_JWT_JWKS) leaves Spark Connect auth
-// disabled — Envoy's local_jwks cannot use a live endpoint, so no sidecar is wired.
-func TestResolveSparkClusterAuth_URIOnly_Unconfigured(t *testing.T) {
-	cfg := Config{
-		Namespace:        "ns",
-		TenantID:         "tenant-a",
-		SparkImage:       "spark:test",
-		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
-		TrinoJWTAudience: "spark-tenant-a",
-		TrinoJWTJWKSURI:  authTestJWKSURI,
+// sparkAuthURICfg is sparkAuthCfg with a live JWKS URI instead of static keys,
+// the shape every jwks_uri install delivers.
+func sparkAuthURICfg() Config {
+	cfg := sparkAuthCfg()
+	cfg.TrinoJWTJWKS = ""
+	cfg.TrinoJWTJWKSURI = authTestJWKSURI
+	return cfg
+}
+
+// envoyProvider parses an Envoy bootstrap and returns its jwt_authn provider.
+func envoyProvider(t *testing.T, envoyConfig string) map[string]any {
+	t.Helper()
+	var boot map[string]any
+	if err := json.Unmarshal([]byte(envoyConfig), &boot); err != nil {
+		t.Fatalf("envoy.json is not valid JSON: %v", err)
 	}
+	hcm := boot["static_resources"].(map[string]any)["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	return hcm["http_filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)["providers"].(map[string]any)["tenant"].(map[string]any)
+}
+
+// TestEnsureSparkClusterRunning_URIOnly_RequireAuth_Succeeds verifies a
+// URI-only identity (jwks_uri set, no static jwks) counts as configured for
+// Spark: with RequireSparkClusterAuth on, the cluster is created rather than
+// refused, and the sidecar fetches keys live (remote_jwks) instead of inlining
+// them.
+func TestEnsureSparkClusterRunning_URIOnly_RequireAuth_Succeeds(t *testing.T) {
+	cfg := sparkAuthURICfg()
+	cfg.RequireSparkClusterAuth = true
+	fake := &recordingK8s{}
+	e := newWithClient(cfg, fake)
+	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1", TenantID: "tenant-a"}); err != nil {
+		t.Fatalf("URI-only identity must satisfy RequireSparkClusterAuth: %v", err)
+	}
+	if len(fake.posts) == 0 {
+		t.Error("expected k8s POSTs to create the spark cluster")
+	}
+
+	auth, err := e.resolveSparkClusterAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !auth.enabled {
+		t.Fatal("expected Spark auth enabled for a URI-only identity")
+	}
+	provider := envoyProvider(t, auth.spark.EnvoyConfig)
+	remote, ok := provider["remote_jwks"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected remote_jwks in the jwt_authn provider: %v", provider)
+	}
+	if uri := remote["http_uri"].(map[string]any)["uri"]; uri != authTestJWKSURI {
+		t.Errorf("remote_jwks uri = %v, want %s", uri, authTestJWKSURI)
+	}
+	if _, ok := provider["local_jwks"]; ok {
+		t.Error("URI-only identity must not render local_jwks")
+	}
+}
+
+// TestResolveSparkClusterAuth_PartialIdentityRejected verifies an identity
+// with a key source but no audience fails rather than starting an
+// unauthenticated or unpinned endpoint, as resolveWarehouseAuth does.
+func TestResolveSparkClusterAuth_PartialIdentityRejected(t *testing.T) {
+	cfg := sparkAuthURICfg()
+	cfg.TrinoJWTAudience = ""
+	if _, err := newTestExecutor(cfg).resolveSparkClusterAuth(); err == nil || !strings.Contains(err.Error(), "audience is required") {
+		t.Fatalf("expected audience error, got %v", err)
+	}
+}
+
+// TestBuildScDeployment_JWKSCABundle verifies the control-plane CA bundle
+// reaches the auth-proxy exactly when the sidecar fetches JWKS live and a CA
+// Secret is configured: the Secret volume (one key only), its read-only mount
+// on the auth-proxy and Envoy's trusted_ca appear together, and never in
+// static mode, without a Secret, or on the Spark container. Without a Secret
+// the fetch trusts the Envoy image's system bundle.
+func TestBuildScDeployment_JWKSCABundle(t *testing.T) {
+	const systemBundle = "/etc/ssl/certs/ca-certificates.crt"
+	withCA := func(cfg Config, name, key string) Config {
+		cfg.TrinoJWTJWKSCASecretName = name
+		cfg.TrinoJWTJWKSCASecretKey = key
+		return cfg
+	}
+	both := sparkAuthCfg()
+	both.TrinoJWTJWKSURI = authTestJWKSURI
+	tests := []struct {
+		name      string
+		cfg       Config
+		wantName  string
+		wantKey   string // "" means no volume or mount
+		wantTrust string // trusted_ca filename; "" means no fetch cluster (static mode)
+	}{
+		{name: "uri mode with secret and key", cfg: withCA(sparkAuthURICfg(), "cp-ca", "bundle.pem"), wantName: "cp-ca", wantKey: "bundle.pem", wantTrust: sparkJWKSCADir + "/bundle.pem"},
+		{name: "uri mode with secret defaults key", cfg: withCA(sparkAuthURICfg(), "cp-ca", ""), wantName: "cp-ca", wantKey: defaultJWKSCASecretKey, wantTrust: sparkJWKSCADir + "/" + defaultJWKSCASecretKey},
+		{name: "uri wins over static jwks", cfg: withCA(both, "cp-ca", "ca.crt"), wantName: "cp-ca", wantKey: "ca.crt", wantTrust: sparkJWKSCADir + "/ca.crt"},
+		{name: "uri mode without secret", cfg: sparkAuthURICfg(), wantTrust: systemBundle},
+		{name: "uri mode key without secret", cfg: withCA(sparkAuthURICfg(), "", "bundle.pem"), wantTrust: systemBundle},
+		{name: "static mode with secret", cfg: withCA(sparkAuthCfg(), "cp-ca", "ca.crt")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestExecutor(tt.cfg)
+			auth, err := e.resolveSparkClusterAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := domain.SparkClusterSpec{ID: "abc12345"}
+			pre := scShortName(c.ID)
+			dep := e.buildScDeployment(c, pre, pre+"-conf", auth)
+			containers := scContainers(t, dep)
+			proxy := containerByName(containers, "auth-proxy")
+			volume := findJWKSCA(scPodSpec(t, dep)["volumes"].([]map[string]any))
+			mount := findJWKSCA(proxy["volumeMounts"].([]map[string]any))
+			if findJWKSCA(containerByName(containers, pre)["volumeMounts"].([]map[string]any)) != nil {
+				t.Error("the Spark container must never mount the JWKS CA bundle")
+			}
+			if tt.wantTrust == "" {
+				if strings.Contains(auth.spark.EnvoyConfig, "trusted_ca") {
+					t.Error("static mode must not render a JWKS fetch cluster")
+				}
+			} else if !strings.Contains(auth.spark.EnvoyConfig, `"filename": "`+tt.wantTrust+`"`) {
+				t.Errorf("envoy.json must trust %s:\n%s", tt.wantTrust, auth.spark.EnvoyConfig)
+			}
+
+			if tt.wantKey == "" {
+				if volume != nil || mount != nil {
+					t.Errorf("expected no CA volume/mount, got volume=%v mount=%v", volume, mount)
+				}
+				return
+			}
+			if volume == nil {
+				t.Fatalf("spark pod missing %s volume", jwksCAVolumeName)
+			}
+			secret := volume["secret"].(map[string]any)
+			if secret["secretName"] != tt.wantName {
+				t.Errorf("secretName = %v, want %q", secret["secretName"], tt.wantName)
+			}
+			items := secret["items"].([]map[string]any)
+			if len(items) != 1 || items[0]["key"] != tt.wantKey || items[0]["path"] != tt.wantKey {
+				t.Errorf("volume must project exactly key %q, got items %v", tt.wantKey, items)
+			}
+			if mount == nil || mount["mountPath"] != sparkJWKSCADir || mount["readOnly"] != true {
+				t.Errorf("want read-only auth-proxy mount at %s, got %v", sparkJWKSCADir, mount)
+			}
+		})
+	}
+}
+
+// TestBuildScDeployment_NoCAWhenAuthOff verifies a configured CA Secret alone
+// changes nothing on the legacy no-auth path.
+func TestBuildScDeployment_NoCAWhenAuthOff(t *testing.T) {
+	cfg := Config{Namespace: "ns", SparkImage: "spark:test", TrinoJWTJWKSCASecretName: "cp-ca"}
 	e := newTestExecutor(cfg)
 	auth, err := e.resolveSparkClusterAuth()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if auth.enabled {
-		t.Error("Spark auth must be disabled when only a JWKS URI is configured (no embedded static keys)")
-	}
-}
-
-// TestResolveSparkClusterAuth_URIOnly_FailClosed verifies that when
-// RequireSparkClusterAuth is true and only a JWKS URI is configured (no embedded
-// static keys), Spark cluster creation is refused — same fail-closed guarantee as
-// when no identity is configured at all.
-func TestResolveSparkClusterAuth_URIOnly_FailClosed(t *testing.T) {
-	cfg := Config{
-		Namespace:               "ns",
-		TenantID:                "tenant-a",
-		SparkImage:              "spark:test",
-		TrinoJWTIssuer:          "https://kc/realms/tenant-a",
-		TrinoJWTAudience:        "spark-tenant-a",
-		TrinoJWTJWKSURI:         authTestJWKSURI,
-		RequireSparkClusterAuth: true,
-	}
-	e := newTestExecutor(cfg)
-	_, err := e.resolveSparkClusterAuth()
-	if err == nil || !strings.Contains(err.Error(), "auth required") {
-		t.Fatalf("expected fail-closed auth error, got %v", err)
+	c := domain.SparkClusterSpec{ID: "abc12345"}
+	pre := scShortName(c.ID)
+	dep := e.buildScDeployment(c, pre, pre+"-conf", auth)
+	if findJWKSCA(scPodSpec(t, dep)["volumes"].([]map[string]any)) != nil {
+		t.Error("auth-off spark pod must not reference the CA Secret")
 	}
 }
 

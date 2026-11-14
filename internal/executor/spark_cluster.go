@@ -350,6 +350,9 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 				"items": []map[string]any{{"key": sparkEnvoyConfigKey, "path": sparkEnvoyConfigKey}},
 			},
 		})
+		if _, volume, ok := sparkJWKSCAMount(auth); ok {
+			volumes = append(volumes, volume)
+		}
 	}
 
 	return map[string]any{
@@ -381,6 +384,12 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 // the Service targets, so with auth enabled no traffic reaches Spark without a
 // valid token.
 func (e *Executor) buildScAuthProxyContainer(auth sparkClusterAuth) map[string]any {
+	mounts := []map[string]any{
+		{"name": "envoy-conf", "mountPath": auth.spark.ConfigPath, "subPath": sparkEnvoyConfigKey},
+	}
+	if mount, _, ok := sparkJWKSCAMount(auth); ok {
+		mounts = append(mounts, mount)
+	}
 	return map[string]any{
 		"name":            "auth-proxy",
 		"image":           e.sparkAuthProxyImage(),
@@ -406,8 +415,19 @@ func (e *Executor) buildScAuthProxyContainer(auth sparkClusterAuth) map[string]a
 			"requests": map[string]any{"memory": "64Mi", "cpu": "50m"},
 			"limits":   map[string]any{"memory": "128Mi"},
 		},
-		"volumeMounts": []map[string]any{
-			{"name": "envoy-conf", "mountPath": auth.spark.ConfigPath, "subPath": sparkEnvoyConfigKey},
-		},
+		"volumeMounts": mounts,
 	}
+}
+
+// sparkJWKSCAMount returns the auth-proxy's mount and the pod's Secret volume
+// for the control-plane CA bundle the sidecar's live JWKS fetch trusts, and
+// false when the domain wired none (static JWKS, or no CA Secret configured,
+// in which case the fetch trusts the Envoy image's system bundle). Only the
+// auth-proxy mounts it: the Spark container never fetches keys.
+func sparkJWKSCAMount(auth sparkClusterAuth) (map[string]any, map[string]any, bool) {
+	if auth.spark.JWKSCAPath == "" || auth.jwksCA.name == "" {
+		return nil, nil, false
+	}
+	mount, volume := auth.jwksCA.mountAt(sparkJWKSCADir)
+	return mount, volume, true
 }
