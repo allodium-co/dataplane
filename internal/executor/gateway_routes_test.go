@@ -15,6 +15,7 @@ import (
 const (
 	gwNamespace     = "compute"
 	gwDomain        = "dp.example.com"
+	gwOrigin        = "https://acme.app.example.com"
 	gwServicesPath  = "/api/v1/namespaces/compute/services?labelSelector=app=trino-warehouse,managed-by=platform-agent"
 	gwConfigMapPath = "/api/v1/namespaces/compute/configmaps/gateway-routes"
 	gwCollection    = "/api/v1/namespaces/compute/configmaps"
@@ -57,7 +58,7 @@ func renderedData(t *testing.T, ids ...string) map[string]string {
 	for _, id := range ids {
 		ups = append(ups, domain.WarehouseUpstream{ID: id, Host: whShortName(id) + "." + gwNamespace + ".svc.cluster.local", Port: trinoPort})
 	}
-	rds, cds, _, err := domain.RenderGatewayRoutes(gwDomain, ups)
+	rds, cds, _, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -74,7 +75,7 @@ func configMapJSON(data map[string]string) []byte {
 
 func newGatewayExecutor(f *fakeK8s) (*Executor, *patchRecordingK8s) {
 	k := &patchRecordingK8s{fakeK8s: f}
-	return newWithClient(Config{Namespace: gwNamespace, GatewayDomain: gwDomain}, k), k
+	return newWithClient(Config{Namespace: gwNamespace, GatewayDomain: gwDomain, GatewayWorkspaceOrigin: gwOrigin}, k), k
 }
 
 func TestSyncWarehouseRoutes_OffWhenNoDomain(t *testing.T) {
@@ -219,6 +220,7 @@ func TestSyncWarehouseRoutes_Errors(t *testing.T) {
 	cases := []struct {
 		name      string
 		domain    string
+		origin    string
 		gets      map[string]fakeGetResp
 		postSeq   []fakePostResp
 		patchErr  error
@@ -228,6 +230,7 @@ func TestSyncWarehouseRoutes_Errors(t *testing.T) {
 		{name: "list non-200", gets: map[string]fakeGetResp{gwServicesPath: {status: http.StatusForbidden}}, wantInErr: "HTTP 403"},
 		{name: "list undecodable", gets: map[string]fakeGetResp{gwServicesPath: {body: []byte("{"), status: http.StatusOK}}, wantInErr: "decode warehouse services"},
 		{name: "invalid domain", domain: "*.example.com", gets: map[string]fakeGetResp{gwServicesPath: okServices}, wantInErr: "render gateway routes"},
+		{name: "invalid origin", origin: "http://evil.localhost.io", gets: map[string]fakeGetResp{gwServicesPath: okServices}, wantInErr: "workspace origin"},
 		{name: "configmap get error", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {err: errBoom}}, wantInErr: "connection refused"},
 		{name: "configmap get non-200", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {status: http.StatusInternalServerError}}, wantInErr: "HTTP 500"},
 		{name: "configmap undecodable", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {body: []byte("nope"), status: http.StatusOK}}, wantInErr: "decode configmap"},
@@ -239,11 +242,11 @@ func TestSyncWarehouseRoutes_Errors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeK8s{getByPath: tc.gets, postSeq: tc.postSeq}
 			k := &patchRecordingK8s{fakeK8s: f, patchErr: tc.patchErr}
-			dom := gwDomain
-			if tc.domain != "" {
-				dom = tc.domain
-			}
-			e := newWithClient(Config{Namespace: gwNamespace, GatewayDomain: dom}, k)
+			e := newWithClient(Config{
+				Namespace:              gwNamespace,
+				GatewayDomain:          orDef(tc.domain, gwDomain),
+				GatewayWorkspaceOrigin: orDef(tc.origin, gwOrigin),
+			}, k)
 
 			err := e.SyncWarehouseRoutes(context.Background())
 			if err == nil || !strings.Contains(err.Error(), tc.wantInErr) {
@@ -253,5 +256,26 @@ func TestSyncWarehouseRoutes_Errors(t *testing.T) {
 				t.Errorf("the route ConfigMap must never be deleted, got deletes=%v", f.deletes)
 			}
 		})
+	}
+}
+
+// With the gateway on, a missing workspace origin is a config error: nothing
+// is written, so whatever routes Envoy already serves stay as they are.
+func TestSyncWarehouseRoutes_EmptyOriginWithDomainIsAnError(t *testing.T) {
+	f := &fakeK8s{
+		getByPath: map[string]fakeGetResp{
+			gwServicesPath:  {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+			gwConfigMapPath: {status: http.StatusNotFound},
+		},
+		postDefault: http.StatusCreated,
+	}
+	e := newWithClient(Config{Namespace: gwNamespace, GatewayDomain: gwDomain}, f)
+
+	err := e.SyncWarehouseRoutes(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "workspace origin") {
+		t.Fatalf("SyncWarehouseRoutes err = %v, want a workspace origin error", err)
+	}
+	if len(f.posts)+len(f.patches)+len(f.deletes) != 0 {
+		t.Errorf("expected no writes, got posts=%v patches=%v deletes=%v", f.posts, f.patches, f.deletes)
 	}
 }

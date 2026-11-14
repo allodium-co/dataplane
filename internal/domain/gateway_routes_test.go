@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	testGatewayDomain = "dp.example.com"
-	testWarehouseA    = "0a1b2c3d-0000-4000-8000-000000000001"
-	testWarehouseB    = "7f8e9d0c-0000-4000-8000-000000000002"
-	testWarehouseC    = "f0e1d2c3-0000-4000-8000-000000000003"
+	testGatewayDomain   = "dp.example.com"
+	testWorkspaceOrigin = "https://acme.app.example.com"
+	testWarehouseA      = "0a1b2c3d-0000-4000-8000-000000000001"
+	testWarehouseB      = "7f8e9d0c-0000-4000-8000-000000000002"
+	testWarehouseC      = "f0e1d2c3-0000-4000-8000-000000000003"
 )
 
 func upstream(id string) WarehouseUpstream {
@@ -32,7 +33,7 @@ type decoded struct {
 
 func render(t *testing.T, ups []WarehouseUpstream) (decoded, []string) {
 	t.Helper()
-	rds, cds, skipped, err := RenderGatewayRoutes(testGatewayDomain, ups)
+	rds, cds, skipped, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -92,6 +93,7 @@ func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 				"match": map[string]any{"prefix": "/"},
 				"route": map[string]any{"cluster": "wh-" + testWarehouseA, "timeout": "60s"},
 			}},
+			"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
 		}},
 	}
 	if got := d.rds["resources"]; !reflect.DeepEqual(got, []any{wantRoute}) {
@@ -194,7 +196,7 @@ func TestRenderGatewayRoutes_WarehouseSets(t *testing.T) {
 
 func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
 	// Envoy needs [] here, not null, to accept the file as an empty set.
-	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, nil)
+	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -221,11 +223,11 @@ func TestRenderGatewayRoutes_Deterministic(t *testing.T) {
 	forward := []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)}
 	reversed := []WarehouseUpstream{upstream(testWarehouseC), upstream(testWarehouseB), upstream(testWarehouseA)}
 
-	rds1, cds1, _, err := RenderGatewayRoutes(testGatewayDomain, forward)
+	rds1, cds1, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, forward)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	rds2, cds2, _, err := RenderGatewayRoutes(testGatewayDomain, reversed)
+	rds2, cds2, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, reversed)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -236,7 +238,7 @@ func TestRenderGatewayRoutes_Deterministic(t *testing.T) {
 		t.Error("RenderGatewayRoutes reordered the caller's slice")
 	}
 
-	rds3, cds3, _, err := RenderGatewayRoutes(testGatewayDomain, forward[:2])
+	rds3, cds3, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, forward[:2])
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -264,10 +266,11 @@ func TestRenderGatewayRoutes_RejectsUnusableDomain(t *testing.T) {
 		"example.com:443",
 		"example.com.",
 		"exa mple.com",
+		"localhost",
 		strings.Repeat("a.", 95) + "com",
 	} {
 		t.Run(dom, func(t *testing.T) {
-			if _, _, _, err := RenderGatewayRoutes(dom, []WarehouseUpstream{upstream(testWarehouseA)}); err == nil {
+			if _, _, _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}); err == nil {
 				t.Errorf("RenderGatewayRoutes(%q) returned no error", dom)
 			}
 		})
@@ -292,6 +295,100 @@ func TestValidGatewayWarehouseID(t *testing.T) {
 	for id, want := range cases {
 		if got := ValidGatewayWarehouseID(id); got != want {
 			t.Errorf("ValidGatewayWarehouseID(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
+// wantCORSPolicy is the CORS block every warehouse virtual host must carry,
+// written out in full so a change to any header list shows up here.
+func wantCORSPolicy() map[string]any {
+	return map[string]any{
+		"@type":                     "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+		"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
+		"allow_methods":             "GET, POST, DELETE, OPTIONS",
+		"allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, " +
+			"x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, " +
+			"x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, " +
+			"x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, " +
+			"x-trino-resource-estimate, x-trino-extra-credential, x-trino-query-data-encoding",
+		"expose_headers": "www-authenticate, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, " +
+			"x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, " +
+			"x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, " +
+			"x-trino-set-authorization-user, x-trino-reset-authorization-user",
+		"allow_credentials": false,
+		"max_age":           "600",
+	}
+}
+
+func TestRenderGatewayRoutes_EveryVirtualHostCarriesTheCORSPolicy(t *testing.T) {
+	d, _ := render(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)})
+	for _, vh := range d.virtualHosts(t) {
+		got := vh.(map[string]any)["typed_per_filter_config"]
+		want := map[string]any{"envoy.filters.http.cors": wantCORSPolicy()}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("virtual host %v CORS config =\n%#v\nwant\n%#v", vh.(map[string]any)["name"], got, want)
+		}
+	}
+}
+
+func TestRenderGatewayRoutes_CORSNeverAdvertisesIdentityHeaders(t *testing.T) {
+	// The gateway strips these so identity only comes from the verified token.
+	for _, h := range []string{"x-trino-user", "x-trino-original-user"} {
+		for _, field := range strings.Split(gatewayCORSAllowHeaders, ", ") {
+			if field == h {
+				t.Errorf("allow_headers advertises %s", h)
+			}
+		}
+	}
+}
+
+func TestRenderGatewayRoutes_RequiresAValidWorkspaceOrigin(t *testing.T) {
+	for _, origin := range []string{"", "http://evil.example.com", "https://Acme.example.com/"} {
+		t.Run(origin, func(t *testing.T) {
+			_, _, _, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)})
+			if err == nil || !strings.Contains(err.Error(), "workspace origin") {
+				t.Errorf("RenderGatewayRoutes with origin %q: err = %v, want a workspace origin error", origin, err)
+			}
+		})
+	}
+}
+
+func TestValidGatewayWorkspaceOrigin(t *testing.T) {
+	cases := []struct {
+		origin string
+		want   bool
+	}{
+		{"https://acme.app.allodium.io", true},
+		{"https://acme.app.allodium.io:8443", true},
+		{"https://localhost", true},
+		{"https://a", true},
+		{"http://localhost", true},
+		{"http://localhost:5173", true},
+		{"http://acme.localhost", true},
+		{"http://acme.localhost:3000", true},
+		{"", false},
+		{"http://acme.app.allodium.io", false},
+		{"http://evil.localhost.io", false},
+		{"http://localhost.evil.io", false},
+		{"http://evillocalhost", false},
+		{"https://acme.app.allodium.io/", false},
+		{"https://acme.app.allodium.io/path", false},
+		{"https://acme.app.allodium.io?q=1", false},
+		{"https://Acme.app.allodium.io", false},
+		{"HTTPS://acme.app.allodium.io", false},
+		{"https://*.allodium.io", false},
+		{"https://acme.app.allodium.io:123456", false},
+		{"https://user@acme.app.allodium.io", false},
+		{"https://-acme.io", false},
+		{"https://acme.io.", false},
+		{"acme.app.allodium.io", false},
+		{"null", false},
+		{"*", false},
+		{"https://acme.app.allodium.io\nhttps://evil.io", false},
+	}
+	for _, tc := range cases {
+		if got := ValidGatewayWorkspaceOrigin(tc.origin); got != tc.want {
+			t.Errorf("ValidGatewayWorkspaceOrigin(%q) = %v, want %v", tc.origin, got, tc.want)
 		}
 	}
 }

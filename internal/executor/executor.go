@@ -95,6 +95,12 @@ type Config struct {
 	// touches nothing for it.
 	// Corresponds to the GATEWAY_DOMAIN environment variable.
 	GatewayDomain string
+	// GatewayWorkspaceOrigin is the exact origin of the workspace UI, the only
+	// origin the gateway accepts cross-origin requests from. Required once
+	// GatewayDomain is set: without a valid origin the routes are not
+	// rendered, the sync fails, and the next reconcile retries.
+	// Corresponds to the GATEWAY_WORKSPACE_ORIGIN environment variable.
+	GatewayWorkspaceOrigin string
 }
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation

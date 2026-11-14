@@ -203,6 +203,10 @@ spec:
             # CLUSTER_SPEC_NAME.
             - name: GATEWAY_DOMAIN
               value: {{ .Values.gatewayDomain | quote }}
+            # The one origin the gateway's CORS policy admits; required once
+            # GATEWAY_DOMAIN is set.
+            - name: GATEWAY_WORKSPACE_ORIGIN
+              value: {{ .Values.gatewayWorkspaceOrigin | quote }}
             - name: AGENT_VERSION
               value: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
             # Billing & metering (usage reporter, epic cff.1).

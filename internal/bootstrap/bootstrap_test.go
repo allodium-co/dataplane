@@ -213,6 +213,7 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_AUTH_PROXY_IMAGE"] = "envoy:1"
 	env["SPARK_REQUIRE_AUTH"] = "true"
 	env["GATEWAY_DOMAIN"] = "dp.example.com"
+	env["GATEWAY_WORKSPACE_ORIGIN"] = "https://acme.app.example.com"
 
 	readFile := readFileFrom(map[string][]byte{"/ca.pem": []byte("ca-bytes")})
 
@@ -335,6 +336,9 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.GatewayDomain != env["GATEWAY_DOMAIN"] {
 		t.Errorf("Executor.GatewayDomain = %q, want %q", cfg.Executor.GatewayDomain, env["GATEWAY_DOMAIN"])
+	}
+	if cfg.Executor.GatewayWorkspaceOrigin != env["GATEWAY_WORKSPACE_ORIGIN"] {
+		t.Errorf("Executor.GatewayWorkspaceOrigin = %q, want %q", cfg.Executor.GatewayWorkspaceOrigin, env["GATEWAY_WORKSPACE_ORIGIN"])
 	}
 }
 

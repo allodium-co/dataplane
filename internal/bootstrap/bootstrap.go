@@ -211,6 +211,9 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// The data-plane domain the browser gateway serves warehouses
 		// under. Empty leaves the gateway off: no route ConfigMap.
 		GatewayDomain: getenv("GATEWAY_DOMAIN"),
+		// The workspace UI's origin, the one origin the gateway's CORS
+		// policy admits. Validated when the routes are rendered.
+		GatewayWorkspaceOrigin: getenv("GATEWAY_WORKSPACE_ORIGIN"),
 	}, nil
 }
 

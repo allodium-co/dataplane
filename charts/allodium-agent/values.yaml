@@ -167,6 +167,15 @@ reconciler:
 # creates no ConfigMap.
 gatewayDomain: ""
 
+# Exact origin of the workspace UI (e.g. https://acme.app.allodium.io), the
+# only origin the gateway accepts cross-origin requests from: it becomes the
+# CORS allowed origin on every warehouse route. Set together with
+# gatewayDomain, by the same caller. https://host[:port] with no path or
+# trailing slash; plain http only for localhost and *.localhost. Required when
+# gatewayDomain is set: if it is empty or invalid the agent writes no routes
+# and logs a warning on every reconcile.
+gatewayWorkspaceOrigin: ""
+
 # Port for the /healthz HTTP liveness probe.
 healthPort: "8090"
 

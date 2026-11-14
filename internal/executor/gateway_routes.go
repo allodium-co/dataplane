@@ -24,7 +24,9 @@ const (
 // warehouse gets a route whether or not its coordinator is ready yet: Envoy
 // answers 503 for an unready one, which tells a browser more than a 404.
 //
-// It is a no-op when no gateway domain is configured.
+// It is a no-op when no gateway domain is configured. With a domain but no
+// valid workspace origin it writes nothing and returns the render error, so
+// the routes Envoy already has stay in place until the config is fixed.
 func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if e.cfg.GatewayDomain == "" {
 		return nil
@@ -33,7 +35,7 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rds, cds, skipped, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, ups)
+	rds, cds, skipped, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups)
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
