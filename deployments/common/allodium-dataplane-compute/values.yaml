@@ -72,9 +72,14 @@ networkPolicy:
 # under one wildcard certificate for *.<domain>. The Terraform module sets this
 # whole block from its dataplane_domain, workspace_origin and tls inputs.
 #
-# Nothing is rendered from it yet: templates/gateway-validate.yaml only checks
-# it, so a bad value fails the render now rather than when the gateway that
-# consumes it is installed. Leaving domain empty skips the checks.
+# The gateway (templates/gateway-*.yaml) renders when domain is set and
+# allodium-agent is enabled: an Envoy with the authz verifier as a sidecar,
+# a Valkey replay cache, a Service and a wildcard Ingress. The agent writes the
+# per-warehouse routes into the gateway-routes ConfigMap. The gateway checks
+# every request's DPoP-bound access token against allodium-agent.compute.jwt,
+# so the render fails when that identity is incomplete.
+# templates/gateway-validate.yaml checks this block's values. Leaving domain
+# empty renders nothing and skips the checks.
 #
 # TLS is mandatory once domain is set. There is no plaintext option.
 gateway:
@@ -97,3 +102,67 @@ gateway:
     certManager:
       issuerKind: ClusterIssuer   # Issuer or ClusterIssuer
       issuerName: ""
+  # Gateway pods. Each runs Envoy and the verifier; two keep browser access
+  # up through a node drain or a rollout, with a PodDisruptionBudget that lets
+  # only one go at a time and a soft spread across nodes.
+  replicas: 2
+  envoy:
+    # Envoy image, pinned by digest so a repointed tag cannot change the proxy
+    # in front of every warehouse (envoyproxy/envoy:v1.31.10, the same
+    # pin as the agent's Spark Connect auth sidecar). Override to mirror it
+    # into a private registry; re-pin tag comment and digest together.
+    image: envoyproxy/envoy@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865
+    resources:
+      requests:
+        cpu: 100m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+  authz:
+    # The verifier ships in the agent image as /app/authz. An empty tag means
+    # this chart's appVersion, which a release sets to its own version, so
+    # the published chart runs the verifier built from the same tag.
+    image:
+      repository: ghcr.io/allodium-co/dataplane/allodium-agent
+      tag: ""
+      pullPolicy: IfNotPresent
+    # How old, and how far in the future, a DPoP proof's iat may be, as a Go
+    # duration such as 60s. Empty uses the verifier's default (60s each).
+    # Longer accepts more browser clock skew; shorter narrows the window a
+    # captured proof is usable in.
+    proofMaxAge: ""
+    proofMaxFuture: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+  ingress:
+    # IngressClass that serves *.<domain>. The template's nginx annotations
+    # assume ingress-nginx, which also sets the X-Forwarded-Proto: https that
+    # Trino needs to hand the browser https URLs.
+    className: nginx
+    # Extra Ingress annotations, merged over the template's (the nginx
+    # timeouts and body size, and the cert-manager issuer). Do not enable
+    # nginx CORS here: Envoy answers CORS, and two layers would send
+    # duplicate headers the browser rejects.
+    annotations: {}
+  # Replay cache for DPoP proof IDs. Ephemeral by design: an entry only
+  # matters for as long as its proof could still be accepted, so nothing is
+  # persisted and a restart costs nothing but that window.
+  valkey:
+    # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
+    image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+    # Name of an existing Secret in this namespace holding the Valkey
+    # password under the key "password". Empty makes the chart generate a
+    # random one and keep it across upgrades.
+    existingSecret: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 96Mi
+      # Above Valkey's 64mb maxmemory, so a full cache refuses writes (and the
+      # gateway denies) before the kernel kills the pod.
+      limits:
+        memory: 128Mi

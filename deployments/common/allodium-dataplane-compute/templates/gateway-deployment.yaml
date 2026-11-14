@@ -1,0 +1,268 @@
+{{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- $gw := .Values.gateway }}
+{{- $envoy := $gw.envoy | default dict }}
+{{- $authz := $gw.authz | default dict }}
+{{- $authzImage := $authz.image | default dict }}
+{{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml }}
+{{- $ca := include "allodium-dataplane-compute.gateway.jwksCA" . | fromYaml }}
+{{- /* Where the verifier finds the projected CA bundle. */}}
+{{- $caDir := "/etc/authz/control-plane-ca" }}
+{{- /*
+  Both containers sleep in preStop so that, after the pod leaves the Service
+  endpoints, the ingress stops sending to it before Envoy gets SIGTERM; Envoy
+  exits on SIGTERM without draining. The verifier sleeps longer, so it still
+  answers Envoy's checks for the requests Envoy finishes last.
+*/}}
+{{- $envoyDrainSeconds := 15 }}
+{{- $authzDrainSeconds := 20 }}
+# The browser gateway: Envoy in front of every warehouse, with the authz
+# verifier as a sidecar. Envoy asks the verifier about every request over
+# loopback; nothing else can reach the verifier.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $gw.replicas | default 2 }}
+  # Start a new pod before stopping an old one, so a rollout never drops
+  # browser capacity.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 8 }}
+      annotations:
+        # Envoy reads its bootstrap only at start; roll the pods when it changes.
+        checksum/envoy-config: {{ include (print $.Template.BasePath "/gateway-envoy-config.yaml") . | sha256sum }}
+    spec:
+      # Neither container talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ add $authzDrainSeconds 10 }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      # Soft spread: prefer one gateway per node, but still schedule on a
+      # single-node cluster.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
+      containers:
+        - name: envoy
+          image: {{ $envoy.image | quote }}
+          imagePullPolicy: IfNotPresent
+          # Envoy will not start while a filesystem-xDS path is missing, and
+          # the agent may not have written gateway-routes yet when this pod
+          # starts. The kubelet fills the optional ConfigMap volume once the
+          # ConfigMap exists, so wait for both files, then hand the process
+          # over to Envoy. Waiting here rather than crash-looping keeps the
+          # pod from backing off for minutes after the routes appear. The
+          # shell is invoked directly, bypassing the image's entrypoint
+          # wrapper, so the config path is unambiguous across Envoy image
+          # variants.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              trap 'exit 0' TERM
+              until [ -f /etc/envoy/routes/rds.yaml ] && [ -f /etc/envoy/routes/cds.yaml ]; do
+                echo "waiting for the gateway-routes ConfigMap (rds.yaml, cds.yaml)"
+                sleep 2
+              done
+              exec envoy -c /etc/envoy/envoy.yaml --disable-hot-restart
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          # Readiness only. A liveness probe would restart Envoy while it is
+          # still waiting for its routes, which only restarts the wait.
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: health
+            periodSeconds: 5
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ $envoyDrainSeconds }}"]
+          securityContext:
+            # The envoy user of the official image.
+            runAsUser: 101
+            runAsGroup: 101
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($envoy.resources | default dict) | nindent 12 }}
+          volumeMounts:
+            - name: envoy-config
+              mountPath: /etc/envoy/envoy.yaml
+              subPath: envoy.yaml
+              readOnly: true
+            # A directory mount, not subPath: subPath mounts never see
+            # ConfigMap updates, and the routes change whenever a warehouse
+            # does.
+            - name: routes
+              mountPath: /etc/envoy/routes
+              readOnly: true
+        - name: authz
+          image: {{ include "allodium-dataplane-compute.gateway.authzImage" . | quote }}
+          imagePullPolicy: {{ $authzImage.pullPolicy | default "IfNotPresent" }}
+          command: ["/app/authz"]
+          env:
+            - name: AUTHZ_ISSUER
+              value: {{ $jwt.issuer | quote }}
+            - name: AUTHZ_AUDIENCE
+              value: {{ $jwt.audience | quote }}
+            - name: AUTHZ_ALLOWED_ORIGIN
+              value: {{ $gw.workspaceOrigin | quote }}
+            {{- /*
+              One key source, with the agent's precedence: a live jwksUri
+              wins over a static jwksJson, so the gateway trusts exactly the
+              keys the warehouses' Trino does. The verifier refuses both.
+            */}}
+            {{- if $jwt.jwksUri }}
+            - name: AUTHZ_JWKS_URI
+              value: {{ $jwt.jwksUri | quote }}
+            {{- if $ca.name }}
+            - name: AUTHZ_JWKS_CA_FILE
+              value: {{ printf "%s/%s" $caDir $ca.key | quote }}
+            {{- end }}
+            {{- else }}
+            - name: AUTHZ_JWKS_JSON
+              value: {{ $jwt.jwksJson | quote }}
+            {{- end }}
+            - name: AUTHZ_VALKEY_ADDR
+              value: "gateway-valkey:6379"
+            - name: AUTHZ_VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
+                  key: password
+            {{- with $authz.proofMaxAge }}
+            - name: AUTHZ_PROOF_MAX_AGE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $authz.proofMaxFuture }}
+            - name: AUTHZ_PROOF_MAX_FUTURE
+              value: {{ . | quote }}
+            {{- end }}
+            # Loopback only: Envoy in this pod is the verifier's one client.
+            # Must equal the authz cluster in gateway-envoy-config.yaml.
+            - name: AUTHZ_GRPC_ADDR
+              value: "127.0.0.1:9191"
+            - name: AUTHZ_HEALTH_ADDR
+              value: ":9192"
+          ports:
+            - name: authz-health
+              containerPort: 9192
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: authz-health
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: authz-health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ $authzDrainSeconds }}"]
+          securityContext:
+            # nobody, the user the agent image runs as.
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($authz.resources | default dict) | nindent 12 }}
+          {{- if $ca.name }}
+          volumeMounts:
+            - name: control-plane-ca
+              mountPath: {{ $caDir }}
+              readOnly: true
+          {{- end }}
+      volumes:
+        - name: envoy-config
+          configMap:
+            name: gateway-envoy
+        # Written by the agent. Optional because the agent may not have
+        # created it yet; the envoy container waits for it.
+        - name: routes
+          configMap:
+            name: gateway-routes
+            optional: true
+        {{- if $ca.name }}
+        # Only the configured key is projected, so nothing else in that
+        # Secret reaches the pod. A directory mount with items rather than
+        # subPath, so a rotated CA reaches running pods.
+        - name: control-plane-ca
+          secret:
+            secretName: {{ $ca.name }}
+            items:
+              - key: {{ $ca.key }}
+                path: {{ $ca.key }}
+        {{- end }}
+---
+# At most one gateway pod down at a time for voluntary disruptions (node
+# drains), so browser access survives them with the default two replicas.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
+---
+# The ingress's backend. Only Envoy's request port: the health port is for
+# the kubelet and the verifier listens on loopback.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+{{- end }}

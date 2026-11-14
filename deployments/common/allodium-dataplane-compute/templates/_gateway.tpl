@@ -1,0 +1,111 @@
+{{- /*
+Helpers shared by the browser auth gateway's templates (gateway-*.yaml).
+
+The gateway is an Envoy that terminates browser requests behind the
+TLS-terminating ingress, asks the authz verifier sidecar about each one
+(ext_authz), and routes allowed requests to the warehouse named by the Host.
+Its routes come from the gateway-routes ConfigMap the agent maintains, so the
+gateway is only useful together with the agent.
+*/ -}}
+
+{{- /*
+"true" when the gateway is rendered, "" otherwise. It renders only when
+gateway.domain is set and the agent is enabled: without a domain there is no
+browser access to serve, and without the agent nothing writes the routes.
+
+When it renders, the tenant identity must be complete. The verifier checks
+every request's token against that issuer, audience and key set, so a gateway
+without them could only deny everything; failing the render says so at
+install time instead of as a crash-looping pod.
+
+The agent's values are read defensively: a disabled subchart contributes no
+defaults, so any level of compute.jwt may be absent or null.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.enabled" -}}
+{{- $gw := .Values.gateway | default dict -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- if and $gw.domain $agent.enabled -}}
+{{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
+{{- if not $jwt.issuer -}}
+{{- fail "allodium-dataplane-compute: gateway.domain is set but allodium-agent.compute.jwt.issuer is empty. The gateway verifies every browser request's access token, so it needs the tenant identity: set allodium-agent.compute.jwt.issuer to the token issuer." -}}
+{{- end -}}
+{{- if not $jwt.audience -}}
+{{- fail "allodium-dataplane-compute: gateway.domain is set but allodium-agent.compute.jwt.audience is empty. The gateway verifies every browser request's access token, so it needs the tenant identity: set allodium-agent.compute.jwt.audience to the data-plane audience." -}}
+{{- end -}}
+{{- if not (or $jwt.jwksUri $jwt.jwksJson) -}}
+{{- fail "allodium-dataplane-compute: gateway.domain is set but no token signing keys are configured. The gateway verifies every browser request's access token, so it needs a key source: set allodium-agent.compute.jwt.jwksUri (live JWKS endpoint) or allodium-agent.compute.jwt.jwksJson (static JWKS)." -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The tenant identity, as YAML: issuer, audience, jwksUri, jwksJson, trimmed.
+The same values the agent hands its warehouses, so the gateway and Trino
+always agree on which tokens are valid.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.jwt" -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- $jwt := ($agent.compute | default dict).jwt | default dict -}}
+issuer: {{ $jwt.issuer | default "" | trim | quote }}
+audience: {{ $jwt.audience | default "" | trim | quote }}
+jwksUri: {{ $jwt.jwksUri | default "" | trim | quote }}
+jwksJson: {{ $jwt.jwksJson | default "" | trim | quote }}
+{{- end -}}
+
+{{- /*
+The control-plane CA Secret the verifier trusts for a live JWKS fetch, as
+YAML (name, key), or empty when none applies. Only in jwksUri mode: a static
+JWKS fetches nothing. The key defaults to ca.crt, the agent chart's default.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.jwksCA" -}}
+{{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- $ref := $agent.controlPlaneTlsCaBundleSecretRef | default dict -}}
+{{- if and $jwt.jwksUri $ref.name -}}
+name: {{ $ref.name | quote }}
+key: {{ $ref.key | default "ca.crt" | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Pod labels. NetworkPolicies select the gateway and its Valkey on exactly
+these, so they are part of the chart's contract, not decoration.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.labels" -}}
+app.kubernetes.io/name: allodium-gateway
+app.kubernetes.io/component: gateway
+{{- end -}}
+
+{{- define "allodium-dataplane-compute.gateway.valkeyLabels" -}}
+app.kubernetes.io/name: allodium-gateway
+app.kubernetes.io/component: valkey
+{{- end -}}
+
+{{- /*
+The Secret holding the Valkey password under the key "password": the
+caller's existing Secret, or the one this chart generates.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.valkeySecretName" -}}
+{{- $valkey := (.Values.gateway | default dict).valkey | default dict -}}
+{{- $valkey.existingSecret | default "gateway-valkey" -}}
+{{- end -}}
+
+{{- /*
+The Secret holding the *.<domain> certificate: the caller's own, or the one
+cert-manager writes for the issuer.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.tlsSecretName" -}}
+{{- $tls := (.Values.gateway | default dict).tls | default dict -}}
+{{- $tls.secretName | default "allodium-gateway-tls" -}}
+{{- end -}}
+
+{{- /*
+The verifier image: the agent image, whose tag defaults to this chart's
+appVersion. The release stamps that to the release version, so a published
+umbrella runs the verifier built from the same tag.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.authzImage" -}}
+{{- $img := ((.Values.gateway | default dict).authz | default dict).image | default dict -}}
+{{- printf "%s:%s" ($img.repository | default "ghcr.io/allodium-co/dataplane/allodium-agent") ($img.tag | default .Chart.AppVersion) -}}
+{{- end -}}

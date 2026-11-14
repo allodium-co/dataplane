@@ -1,0 +1,142 @@
+{{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- $valkey := .Values.gateway.valkey | default dict }}
+{{- if not $valkey.existingSecret }}
+{{- /*
+  A random password, generated once and then read back from the live Secret
+  on every upgrade: regenerating it would leave the running Valkey and the
+  gateway pods disagreeing until both restarted. Under `helm template` (no
+  cluster) lookup finds nothing, so each render shows a fresh value.
+*/}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "gateway-valkey" }}
+{{- $password := "" }}
+{{- if and $existing $existing.data (index $existing.data "password") }}
+{{- $password = index $existing.data "password" }}
+{{- else }}
+{{- $password = randAlphaNum 48 | b64enc }}
+{{- end }}
+# Password of the gateway's replay cache. Only the gateway pods and Valkey
+# read it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gateway-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
+type: Opaque
+data:
+  password: {{ $password }}
+---
+{{- end }}
+# The gateway's DPoP replay cache: each proof ID is written once with a TTL
+# and a second sight of it is a replay. One replica, shared by every gateway
+# pod, so a proof replayed against another pod is still caught.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Never two at once: a second, empty cache would accept proofs the first
+  # has already seen.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        # The valkey user and group of the official image.
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: valkey
+          image: {{ $valkey.image | quote }}
+          imagePullPolicy: IfNotPresent
+          # valkey-server directly, bypassing the image's entrypoint, which
+          # expects to start as root and drop privileges.
+          command: ["valkey-server"]
+          args:
+            # Nothing on disk: the entries only matter while their proofs are
+            # young, so a restart loses nothing worth keeping.
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            # Bounded, and never evicting: evicting a proof ID would let its
+            # replay through. When full, writes fail and the gateway denies
+            # with 503 (fail closed) until entries expire.
+            - --maxmemory
+            - 64mb
+            - --maxmemory-policy
+            - noeviction
+            - --protected-mode
+            - "yes"
+            - --requirepass
+            - $(VALKEY_PASSWORD)
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
+                  key: password
+          ports:
+            - name: valkey
+              containerPort: 6379
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: valkey
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: valkey
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($valkey.resources | default dict) | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        # Valkey's working directory. Nothing is persisted, but it must be
+        # writable under a read-only root filesystem.
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey
+      protocol: TCP
+{{- end }}

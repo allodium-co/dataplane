@@ -57,6 +57,13 @@ done
 echo "==> Pinning allodium-agent appVersion to $VERSION"
 yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/charts/allodium-agent/Chart.yaml"
 
+# The compute umbrella runs the browser gateway's verifier (/app/authz) from
+# the same agent image, with the tag defaulting to the umbrella's own
+# appVersion. Pin it the same way, so the published umbrella runs the verifier
+# built from this tag rather than whatever "latest" points at.
+echo "==> Pinning allodium-dataplane-compute appVersion to $VERSION"
+yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/deployments/common/allodium-dataplane-compute/Chart.yaml"
+
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
 for u in "${UMBRELLAS[@]}"; do
   yq -i ".version = \"$VERSION\"" "$u/Chart.yaml"
