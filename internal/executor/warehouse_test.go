@@ -269,20 +269,52 @@ func TestCreateWarehouseResources(t *testing.T) {
 	})
 }
 
-// TestDeleteWarehouseResources verifies the best-effort scaledobject/worker
-// deletes are ignored (never surfaced as an error) while the four required
-// deletes' errors are joined with "; ".
+// TestDeleteWarehouseResources verifies teardown removes every warehouse
+// resource, scaler first, and surfaces each failed delete instead of discarding
+// it. NotFound is success at the client (see k8sclient TestClient_Delete), so a
+// warehouse without workers or KEDA still tears down cleanly.
 func TestDeleteWarehouseResources(t *testing.T) {
 	pre := whShortName("wh-1")
 
-	t.Run("best-effort deletes ignored, required deletes clean", func(t *testing.T) {
-		fake := &fakeK8s{deleteErrByPath: map[string]error{
-			"/apis/keda.sh/v1alpha1/namespaces/ns/scaledobjects/" + pre + "-worker-scaler": errors.New("no scaledobject"),
-			"/apis/apps/v1/namespaces/ns/deployments/" + pre + "-worker":                   errors.New("no worker"),
-		}}
+	t.Run("deletes every resource, scaler first", func(t *testing.T) {
+		fake := &recordingK8s{}
 		e := newWithClient(Config{Namespace: "ns"}, fake)
 		if err := e.deleteWarehouseResources(context.Background(), "wh-1"); err != nil {
-			t.Fatalf("best-effort delete failures must not surface: %v", err)
+			t.Fatalf("deleteWarehouseResources: %v", err)
+		}
+		want := []string{
+			"/apis/keda.sh/v1alpha1/namespaces/ns/scaledobjects/" + pre + "-worker-scaler",
+			"/apis/apps/v1/namespaces/ns/deployments/" + pre + "-worker",
+			"/apis/apps/v1/namespaces/ns/deployments/" + pre,
+			"/api/v1/namespaces/ns/services/" + pre,
+			"/api/v1/namespaces/ns/configmaps/" + pre + "-config",
+			"/api/v1/namespaces/ns/secrets/" + whSecretName(pre),
+		}
+		if strings.Join(fake.deletes, "\n") != strings.Join(want, "\n") {
+			t.Errorf("deletes =\n%s\nwant\n%s", strings.Join(fake.deletes, "\n"), strings.Join(want, "\n"))
+		}
+	})
+
+	t.Run("scaler and worker delete errors are surfaced, and teardown continues", func(t *testing.T) {
+		// A 403 on the ScaledObject used to be discarded, silently leaving the
+		// scaler behind while the warehouse reported as stopped.
+		soErr := errors.New("DELETE scaledobject returned 403")
+		workerErr := errors.New("DELETE worker returned 500")
+		fake := &fakeK8s{deleteErrByPath: map[string]error{
+			"/apis/keda.sh/v1alpha1/namespaces/ns/scaledobjects/" + pre + "-worker-scaler": soErr,
+			"/apis/apps/v1/namespaces/ns/deployments/" + pre + "-worker":                   workerErr,
+		}}
+		e := newWithClient(Config{Namespace: "ns"}, fake)
+		err := e.deleteWarehouseResources(context.Background(), "wh-1")
+		if err == nil {
+			t.Fatal("expected the scaler and worker delete errors to surface")
+		}
+		want := soErr.Error() + "; " + workerErr.Error()
+		if err.Error() != want {
+			t.Errorf("err = %q, want %q", err.Error(), want)
+		}
+		if len(fake.deletes) != 6 {
+			t.Errorf("a failed delete must not stop teardown: %d of 6 deletes attempted: %v", len(fake.deletes), fake.deletes)
 		}
 	})
 

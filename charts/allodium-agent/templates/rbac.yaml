@@ -41,6 +41,20 @@ rules:
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
+  # No networkpolicies access, deliberately. NetworkPolicies are the tenant's
+  # trust boundary: an agent that could create them could widen egress past
+  # default-deny, and one that could delete them could remove default-deny
+  # itself. The Spark Connect driver's port lockdown is a static policy in the
+  # compute umbrella instead.
+  #
+  # scaledobjects: a Trino warehouse with workerMode=keda gets a KEDA
+  # ScaledObject driving its worker Deployment. The agent applies it as POST
+  # (DELETE + POST on conflict) and removes it on teardown, and never reads it
+  # back, hence create/delete only. Harmless on clusters without KEDA: a rule
+  # for an absent API group grants nothing, and only keda-mode warehouses call it.
+  - apiGroups: ["keda.sh"]
+    resources: ["scaledobjects"]
+    verbs: ["create", "delete"]
   # ClusterSpec CRD is Namespaced-scope — Role access covers only this namespace.
   # The agent OWNS the ClusterSpec lifecycle: it creates the CR from wire-fed
   # desired state (control plane no longer writes CRDs directly, per af9z.20) and
