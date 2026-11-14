@@ -387,6 +387,60 @@ tests:
           path: spec.template.spec.containers[1].imagePullPolicy
           value: Always
 
+  - it: renders no pull secrets on the gateway pods by default
+    set: *base
+    templates:
+      - templates/gateway-deployment.yaml
+      - templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
+  - it: gives the gateway and Valkey pods the agent's pull secret
+    # The verifier follows the agent's image, so a private mirror set up on
+    # the agent must be pullable by the gateway with the same credentials.
+    set:
+      <<: *base
+      allodium-agent.image.repository: registry.acme.internal/allodium-agent
+      allodium-agent.imagePullSecrets:
+        - name: regcred
+    templates:
+      - templates/gateway-deployment.yaml
+      - templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: regcred
+
+  - it: lets gateway.imagePullSecrets replace the agent's for both pods
+    set:
+      <<: *base
+      allodium-agent.imagePullSecrets:
+        - name: regcred
+      gateway.imagePullSecrets:
+        - name: mirror-all
+    templates:
+      - templates/gateway-deployment.yaml
+      - templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: mirror-all
+
   - it: lets at most one gateway pod be disrupted
     set: *base
     template: templates/gateway-deployment.yaml

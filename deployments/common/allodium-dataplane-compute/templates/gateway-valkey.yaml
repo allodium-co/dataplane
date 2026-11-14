@@ -54,6 +54,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
       securityContext:
         runAsNonRoot: true
         # The valkey user and group of the official image.

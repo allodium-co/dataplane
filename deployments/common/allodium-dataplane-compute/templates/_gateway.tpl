@@ -141,6 +141,22 @@ pullPolicy: {{ $img.pullPolicy | default $agent.pullPolicy | default "IfNotPrese
 {{- printf "%s:%s" $s.repository $s.tag -}}
 {{- end -}}
 
+{{- /*
+  Pull secrets for the gateway and Valkey pods. The verifier follows the
+  agent's image, so a private mirror configured on the agent must come with
+  the agent's pull secret too, or the gateway cannot pull. gateway.imagePullSecrets,
+  when set, replaces it for both pods (a full mirror also carries the Envoy
+  and Valkey images). Renders nothing when neither is set.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.imagePullSecrets" -}}
+{{- $own := (.Values.gateway | default dict).imagePullSecrets -}}
+{{- $agent := ((index .Values "allodium-agent") | default dict).imagePullSecrets -}}
+{{- with ($own | default $agent) }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
 {{- define "allodium-dataplane-compute.gateway.authzPullPolicy" -}}
 {{- (include "allodium-dataplane-compute.gateway.authzImageSettings" . | fromYaml).pullPolicy -}}
 {{- end -}}

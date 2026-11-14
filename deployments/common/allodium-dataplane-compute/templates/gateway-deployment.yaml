@@ -47,6 +47,7 @@ spec:
       # Neither container talks to the Kubernetes API.
       automountServiceAccountToken: false
       enableServiceLinks: false
+      {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ add $authzDrainSeconds 10 }}
       securityContext:
         runAsNonRoot: true
