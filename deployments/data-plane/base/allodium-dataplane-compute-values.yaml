@@ -74,9 +74,10 @@ networkPolicy:
   # CROSS-CLUSTER egress: the control plane runs in a SEPARATE cluster, so the
   # agent's default-deny egress must explicitly allow the control-plane gateway
   # endpoint. Set this to the CIDR(s) of your control plane's gRPC ingress / load
-  # balancer (matching controlPlaneUrl above). When warehouses fetch the JWKS
-  # live (allodium-agent.compute.jwt.jwksUri), coordinators reach Keycloak
-  # through the same destination, so the CIDRs must cover Keycloak's address
+  # balancer (matching controlPlaneUrl above). When the JWKS is fetched live
+  # (allodium-agent.compute.jwt.jwksUri), warehouse coordinators and Spark
+  # Connect drivers reach Keycloak through the same destination, so the CIDRs
+  # must cover Keycloak's address
   # too. Leaving it empty falls back to an
   # in-cluster namespace selector, which only works for the co-located local-kind
   # harness — off-cluster it silently blocks the agent from registering (af9z.33).

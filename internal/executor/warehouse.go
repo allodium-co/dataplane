@@ -261,8 +261,9 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 // the coordinator only: workers carry the same app and warehouse-id labels, and
 // discovery.uri points here, so a selector without role would spread worker
 // announcements and client queries across workers, which serve neither and
-// answer 404. No worker would ever register. Unlike a Deployment's, a Service
-// selector is mutable, so running warehouses pick this up when re-applied.
+// answer 404. No worker would ever register. A warehouse that is already
+// running is not re-applied, so it keeps its old Service until its next start,
+// which recreates every resource.
 func (e *Executor) buildWhService(warehouseID, pre string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1", "kind": "Service",

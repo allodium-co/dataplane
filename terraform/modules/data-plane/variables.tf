@@ -62,7 +62,7 @@ variable "control_plane_endpoint" {
 }
 
 variable "control_plane_cidrs" {
-  description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and, when jwks_uri is set, the JWKS (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
+  description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and, when jwks_uri is set, the JWKS (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators and Spark Connect drivers may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
   type        = list(string)
 }
 

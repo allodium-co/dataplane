@@ -143,8 +143,9 @@ resource "helm_release" "pl_compute" {
         }
       }
       # The data plane runs default-deny egress. The agent may dial the control
-      # plane, and Trino warehouse coordinators may fetch the JWKS from its
-      # Keycloak (only when jwks_uri is set), ONLY at these CIDR(s) — the IP
+      # plane, and Trino warehouse coordinators and Spark Connect drivers may
+      # fetch the JWKS from its Keycloak (only when jwks_uri is set), ONLY at
+      # these CIDR(s) — the IP
       # block(s) of the control plane's public endpoints (its ingress /
       # load-balancer). Since NetworkPolicy is CIDR-only (no FQDN), supply the
       # CIDR(s) that control_plane_endpoint's and jwks_uri's hosts resolve to.
