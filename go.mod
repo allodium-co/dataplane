@@ -3,6 +3,7 @@ module github.com/allodium-co/dataplane
 go 1.26
 
 require (
+	github.com/go-jose/go-jose/v4 v4.1.9
 	go.etcd.io/bbolt v1.4.3
 	google.golang.org/grpc v1.79.3
 )

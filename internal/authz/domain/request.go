@@ -1,0 +1,235 @@
+// Package domain holds the pure rules of the data-plane auth gateway: the
+// decision Envoy's ext_authz filter asks for before it forwards a browser
+// request to a warehouse at https://wh-<warehouse-id>.<domain>.
+//
+// Browsers present a short-lived access token bound to a browser-held key
+// with DPoP (RFC 9449). Trino can verify the token's signature but not the
+// DPoP binding, so the gateway verifies both and hands Trino a plain Bearer
+// token. Everything here is a function of its inputs: no network, no clock,
+// no framework. The key set, the replay store and the clock are supplied by
+// the app layer (internal/authz/app).
+package domain
+
+import (
+	"errors"
+	"strings"
+)
+
+// Request is what the ext_authz adapter extracts from Envoy's CheckRequest.
+// Header values are raw: absent headers are "", and Envoy joins duplicate
+// headers with ',' so a value can carry more than one occurrence.
+type Request struct {
+	// Method is the HTTP method, e.g. "POST".
+	Method string
+	// Host is :authority as received; it may include a port.
+	Host string
+	// Path is :path as received; it may include a ?query.
+	Path string
+	// Authorization is the raw Authorization header value.
+	Authorization string
+	// DPoP is the raw DPoP header value. A comma means the browser sent more
+	// than one, which RFC 9449 §4.3 requires us to reject.
+	DPoP string
+	// Origin is the raw Origin header value.
+	Origin string
+}
+
+// Reason is a stable machine-readable code for why a request was denied. It
+// goes to logs and metrics, so values must not change once shipped.
+type Reason string
+
+// Deny reasons, grouped by the check that produces them.
+const (
+	ReasonOriginMismatch Reason = "origin_mismatch"
+
+	ReasonMissingToken  Reason = "missing_token"
+	ReasonBadAuthScheme Reason = "bad_auth_scheme"
+
+	ReasonTokenMalformed         Reason = "token_malformed"
+	ReasonTokenSignature         Reason = "token_signature"
+	ReasonTokenIssuer            Reason = "token_issuer"
+	ReasonTokenAudience          Reason = "token_audience"
+	ReasonTokenExpired           Reason = "token_expired"
+	ReasonTokenNotYetValid       Reason = "token_not_yet_valid" //nolint:gosec // a reason code, not a credential value
+	ReasonTokenUnbound           Reason = "token_unbound"
+	ReasonProofMissing           Reason = "proof_missing"
+	ReasonProofMalformed         Reason = "proof_malformed"
+	ReasonProofTyp               Reason = "proof_typ"
+	ReasonProofAlg               Reason = "proof_alg"
+	ReasonProofSignature         Reason = "proof_signature"
+	ReasonProofHTM               Reason = "proof_htm"
+	ReasonProofHTU               Reason = "proof_htu"
+	ReasonProofIAT               Reason = "proof_iat"
+	ReasonProofATH               Reason = "proof_ath"
+	ReasonProofKeyMismatch       Reason = "proof_key_mismatch"
+	ReasonProofReplayed          Reason = "proof_replayed"
+	ReasonReplayStoreUnavailable Reason = "replay_store_unavailable"
+	ReasonKeySourceUnavailable   Reason = "key_source_unavailable"
+)
+
+// HTTP statuses a Decision carries. Plain ints keep net/http out of the domain.
+const (
+	statusUnauthorized       = 401
+	statusForbidden          = 403
+	statusServiceUnavailable = 503
+)
+
+// Status is the HTTP status a denial with this reason returns. A foreign
+// Origin is a 403 because no credential would make it acceptable; a
+// dependency outage is a 503 so clients retry rather than re-authenticate;
+// every credential problem is a 401 with a DPoP challenge.
+func (r Reason) Status() int {
+	switch r {
+	case ReasonOriginMismatch:
+		return statusForbidden
+	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable:
+		return statusServiceUnavailable
+	default:
+		return statusUnauthorized
+	}
+}
+
+// Error is a failed check. It carries the Reason so callers map it to a
+// Decision without parsing strings. Its message never contains token or
+// proof contents: those are bearer credentials and must not reach logs.
+type Error struct {
+	Reason Reason
+	detail string
+}
+
+// NewError returns an Error for reason. detail must be a fixed description,
+// never request contents.
+func NewError(reason Reason, detail string) *Error {
+	return &Error{Reason: reason, detail: detail}
+}
+
+func (e *Error) Error() string {
+	return "authz: " + string(e.Reason) + ": " + e.detail
+}
+
+// ReasonOf returns the Reason carried by err. An error without one is treated
+// as malformed input, so an unexpected failure still denies (fail closed).
+func ReasonOf(err error) Reason {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Reason
+	}
+	return ReasonTokenMalformed
+}
+
+// Decision is the verdict handed back to Envoy.
+type Decision struct {
+	Allow bool
+	// Status is 0 on allow; 401, 403 or 503 on deny.
+	Status int
+	Reason Reason
+	// WWWAuthenticate is set on 401 only (RFC 9449 §7.1).
+	WWWAuthenticate string
+	// Subject is the token's sub on allow, for access logs.
+	Subject string
+	// SetHeaders are the request headers Envoy sets before forwarding.
+	SetHeaders map[string]string
+	// RemoveHeaders are the lower-case request headers Envoy strips before
+	// forwarding.
+	RemoveHeaders []string
+}
+
+// Deny is the Decision for a request that failed with reason. cfg supplies
+// the proof algorithms advertised in the challenge.
+func Deny(reason Reason, cfg Config) Decision {
+	d := Decision{Status: reason.Status(), Reason: reason}
+	if d.Status == statusUnauthorized {
+		d.WWWAuthenticate = challenge(reason, cfg)
+	}
+	return d
+}
+
+// challenge builds the DPoP WWW-Authenticate value. A request with no
+// credentials at all gets no error code (RFC 6750 §3.1); proof failures are
+// invalid_dpop_proof and everything else about the credential invalid_token.
+func challenge(reason Reason, cfg Config) string {
+	c := `DPoP algs="` + strings.Join(cfg.ProofAlgs, " ") + `"`
+	switch {
+	case reason == ReasonMissingToken:
+		return c
+	case strings.HasPrefix(string(reason), "proof_"):
+		return c + `, error="invalid_dpop_proof"`
+	default:
+		return c + `, error="invalid_token"`
+	}
+}
+
+// Allow is the Decision for a request whose token and proof verified.
+//
+// Trino receives the access token as a plain Bearer token and verifies it
+// again on its side. The DPoP proof is useless past the gateway. The Trino
+// impersonation headers are stripped because access policy belongs to the
+// customer and is enforced in the catalog: a user must never choose the
+// identity Trino runs a query as.
+func Allow(token AccessToken) Decision {
+	return Decision{
+		Allow:      true,
+		Subject:    token.Subject,
+		SetHeaders: map[string]string{"authorization": "Bearer " + token.raw},
+		RemoveHeaders: []string{
+			"dpop",
+			"x-trino-user",
+			"x-trino-original-user",
+		},
+	}
+}
+
+// Credentials are the raw access token and DPoP proof a request carries,
+// after the structural checks Precheck makes.
+type Credentials struct {
+	Token string
+	Proof string
+}
+
+// Precheck runs the checks that need no keys and no crypto: the Origin, the
+// Authorization scheme and the shape of the DPoP header. They come first so
+// a request that is wrong on its face costs nothing else.
+func Precheck(req Request, cfg Config) (Credentials, error) {
+	if req.Origin != "" && req.Origin != cfg.AllowedOrigin {
+		return Credentials{}, NewError(ReasonOriginMismatch, "origin is not the workspace origin")
+	}
+	token, err := parseAuthorization(req.Authorization)
+	if err != nil {
+		return Credentials{}, err
+	}
+	proof, err := parseDPoPHeader(req.DPoP)
+	if err != nil {
+		return Credentials{}, err
+	}
+	return Credentials{Token: token, Proof: proof}, nil
+}
+
+// parseAuthorization accepts exactly "DPoP <token>". Only the browser path
+// exists: a Bearer token, which anyone who copied it could replay, is
+// refused outright.
+func parseAuthorization(h string) (string, error) {
+	if h == "" {
+		return "", NewError(ReasonMissingToken, "no authorization header")
+	}
+	scheme, token, _ := strings.Cut(h, " ")
+	if !strings.EqualFold(scheme, "DPoP") {
+		return "", NewError(ReasonBadAuthScheme, "authorization scheme must be DPoP")
+	}
+	if token == "" || len(token) > maxTokenBytes || strings.ContainsAny(token, " \t\r\n,") {
+		return "", NewError(ReasonTokenMalformed, "authorization header is not DPoP <token>")
+	}
+	return token, nil
+}
+
+// parseDPoPHeader requires exactly one DPoP header value of bounded size.
+func parseDPoPHeader(h string) (string, error) {
+	switch {
+	case h == "":
+		return "", NewError(ReasonProofMissing, "no DPoP header")
+	case strings.Contains(h, ","):
+		return "", NewError(ReasonProofMalformed, "more than one DPoP header")
+	case len(h) > maxProofBytes:
+		return "", NewError(ReasonProofMalformed, "DPoP proof too large")
+	}
+	return h, nil
+}

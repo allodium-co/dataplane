@@ -1,0 +1,385 @@
+package app
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+)
+
+// --- fake ports ---
+
+type fakeKeys struct {
+	set   jose.JSONWebKeySet
+	err   error
+	calls int
+}
+
+func (f *fakeKeys) KeySet(_ context.Context) (jose.JSONWebKeySet, error) {
+	f.calls++
+	return f.set, f.err
+}
+
+// fakeReplay behaves like SET NX: a key is a first use only once.
+type fakeReplay struct {
+	seen map[string]bool
+	err  error
+	keys []string
+	ttls []time.Duration
+}
+
+func (f *fakeReplay) FirstUse(_ context.Context, key string, ttl time.Duration) (bool, error) {
+	f.keys = append(f.keys, key)
+	f.ttls = append(f.ttls, ttl)
+	if f.err != nil {
+		return false, f.err
+	}
+	if f.seen == nil {
+		f.seen = map[string]bool{}
+	}
+	first := !f.seen[key]
+	f.seen[key] = true
+	return first, nil
+}
+
+// --- fixtures: real keys, real signed tokens and proofs ---
+
+const (
+	issuer   = "https://idp.example.com/realms/acme"
+	audience = "allodium-data-plane"
+	origin   = "https://acme.app.allodium.io"
+	kid      = "issuer-1"
+	host     = "wh-abc123.dp.example.com"
+	path     = "/v1/statement"
+)
+
+var now = time.Unix(1_800_000_000, 0)
+
+type keys struct {
+	issuer  *rsa.PrivateKey
+	browser *ecdsa.PrivateKey
+	other   *ecdsa.PrivateKey
+}
+
+var loadKeys = sync.OnceValue(func() keys {
+	iss, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		panic(err)
+	}
+	return keys{issuer: iss, browser: p256(), other: p256()}
+})
+
+func p256() *ecdsa.PrivateKey {
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+func keySet() jose.JSONWebKeySet {
+	return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &loadKeys().issuer.PublicKey, KeyID: kid, Algorithm: "RS256", Use: "sig"}}}
+}
+
+func jkt(t *testing.T, k *ecdsa.PrivateKey) string {
+	t.Helper()
+	tp, err := (&jose.JSONWebKey{Key: &k.PublicKey}).Thumbprint(crypto.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(tp)
+}
+
+func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func ath(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return b64(sum[:])
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func sign(t *testing.T, key jose.SigningKey, opts *jose.SignerOptions, claims map[string]any) string {
+	t.Helper()
+	signer, err := jose.NewSigner(key, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := signer.Sign(mustJSON(t, claims))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := obj.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// scenario describes one request; the zero value is a valid one.
+type scenario struct {
+	tokenKID    string
+	token       func(c map[string]any)
+	proof       func(c map[string]any)
+	proofKey    *ecdsa.PrivateKey
+	proofHeader map[jose.HeaderKey]any
+	// rawProof replaces the signed proof entirely, for proofs go-jose will
+	// not produce.
+	rawProof func(t *testing.T, token string) string
+	req      func(r *domain.Request)
+}
+
+func (s scenario) build(t *testing.T) domain.Request {
+	t.Helper()
+	k := loadKeys()
+	tc := map[string]any{
+		"iss": issuer, "sub": "user-42", "aud": audience,
+		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
+		"cnf": map[string]any{"jkt": jkt(t, k.browser)},
+	}
+	if s.token != nil {
+		s.token(tc)
+	}
+	tokenKID := kid
+	if s.tokenKID != "" {
+		tokenKID = s.tokenKID
+	}
+	token := sign(t, jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: k.issuer, KeyID: tokenKID}}, nil, tc)
+
+	proof := s.signProof(t, token)
+	req := domain.Request{
+		Method: "POST", Host: host, Path: path,
+		Authorization: "DPoP " + token, DPoP: proof, Origin: origin,
+	}
+	if s.req != nil {
+		s.req(&req)
+	}
+	return req
+}
+
+func (s scenario) signProof(t *testing.T, token string) string {
+	t.Helper()
+	if s.rawProof != nil {
+		return s.rawProof(t, token)
+	}
+	pc := map[string]any{
+		"jti": "proof-1", "htm": "POST", "htu": "https://" + host + path,
+		"iat": now.Unix(), "ath": ath(token),
+	}
+	if s.proof != nil {
+		s.proof(pc)
+	}
+	key := loadKeys().browser
+	if s.proofKey != nil {
+		key = s.proofKey
+	}
+	opts := (&jose.SignerOptions{EmbedJWK: true}).WithType("dpop+jwt")
+	for h, v := range s.proofHeader {
+		opts = opts.WithHeader(h, v)
+	}
+	return sign(t, jose.SigningKey{Algorithm: jose.ES256, Key: key}, opts, pc)
+}
+
+func setClaim(key string, v any) func(map[string]any) {
+	return func(c map[string]any) { c[key] = v }
+}
+
+func newTestChecker(t *testing.T, ks KeySource, rs ReplayStore) *Checker {
+	t.Helper()
+	c, err := NewChecker(domain.Config{Issuer: issuer, Audience: audience, AllowedOrigin: origin}, ks, rs, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// --- tests ---
+
+func TestCheck(t *testing.T) {
+	k := loadKeys()
+	cases := []struct {
+		name     string
+		s        scenario
+		keysErr  error
+		replay   error
+		reason   domain.Reason // "" means allow
+		status   int
+		touchesR bool // whether the replay store is consulted
+	}{
+		{name: "happy path", touchesR: true},
+		{name: "htu with a query string", s: scenario{proof: setClaim("htu", "https://"+host+path+"?q=1")}, touchesR: true},
+		{name: "htu with :443", s: scenario{proof: setClaim("htu", "https://"+host+":443"+path)}, touchesR: true},
+		{name: "no origin", s: scenario{req: func(r *domain.Request) { r.Origin = "" }}, touchesR: true},
+
+		{name: "wrong origin", s: scenario{req: func(r *domain.Request) { r.Origin = "https://evil.example.com" }}, reason: domain.ReasonOriginMismatch, status: 403},
+		{name: "bearer scheme", s: scenario{req: func(r *domain.Request) {
+			r.Authorization = "Bearer " + r.Authorization[len("DPoP "):]
+		}}, reason: domain.ReasonBadAuthScheme, status: 401},
+		{name: "missing token", s: scenario{req: func(r *domain.Request) { r.Authorization = "" }}, reason: domain.ReasonMissingToken, status: 401},
+		{name: "missing DPoP", s: scenario{req: func(r *domain.Request) { r.DPoP = "" }}, reason: domain.ReasonProofMissing, status: 401},
+		{name: "two DPoP values", s: scenario{req: func(r *domain.Request) { r.DPoP = r.DPoP + "," + r.DPoP }}, reason: domain.ReasonProofMalformed, status: 401},
+
+		{name: "unknown kid", s: scenario{tokenKID: "rotated-away"}, reason: domain.ReasonTokenSignature, status: 401},
+		{name: "bad issuer", s: scenario{token: setClaim("iss", "https://evil.example.com")}, reason: domain.ReasonTokenIssuer, status: 401},
+		{name: "wrong audience", s: scenario{token: setClaim("aud", "other-service")}, reason: domain.ReasonTokenAudience, status: 401},
+		{name: "extra second audience", s: scenario{token: setClaim("aud", []string{audience, "other-service"})}, reason: domain.ReasonTokenAudience, status: 401},
+		{name: "expired token", s: scenario{token: setClaim("exp", now.Add(-time.Minute).Unix())}, reason: domain.ReasonTokenExpired, status: 401},
+		{name: "nbf in the future", s: scenario{token: setClaim("nbf", now.Add(time.Minute).Unix())}, reason: domain.ReasonTokenNotYetValid, status: 401},
+		{name: "token without cnf", s: scenario{token: func(c map[string]any) { delete(c, "cnf") }}, reason: domain.ReasonTokenUnbound, status: 401},
+
+		{name: "typ wrong", s: scenario{proofHeader: map[jose.HeaderKey]any{"typ": "JWT"}}, reason: domain.ReasonProofTyp, status: 401},
+		{name: "alg none", s: scenario{rawProof: func(t *testing.T, token string) string {
+			h := mustJSON(t, map[string]any{"alg": "none", "typ": "dpop+jwt", "jwk": jose.JSONWebKey{Key: &k.browser.PublicKey}})
+			c := mustJSON(t, map[string]any{"jti": "j", "htm": "POST", "htu": "https://" + host + path, "iat": now.Unix(), "ath": ath(token)})
+			return b64(h) + "." + b64(c) + "."
+		}}, reason: domain.ReasonProofAlg, status: 401},
+		{name: "alg HS256", s: scenario{rawProof: func(t *testing.T, token string) string {
+			opts := (&jose.SignerOptions{}).WithType("dpop+jwt").WithHeader("jwk", jose.JSONWebKey{Key: &k.browser.PublicKey})
+			return sign(t, jose.SigningKey{Algorithm: jose.HS256, Key: []byte("0123456789abcdef0123456789abcdef")}, opts,
+				map[string]any{"jti": "j", "htm": "POST", "htu": "https://" + host + path, "iat": now.Unix(), "ath": ath(token)})
+		}}, reason: domain.ReasonProofAlg, status: 401},
+		{name: "private jwk in header", s: scenario{proofHeader: map[jose.HeaderKey]any{"jwk": jose.JSONWebKey{Key: k.browser}}}, reason: domain.ReasonProofMalformed, status: 401},
+		{name: "wrong key", s: scenario{proofKey: k.other}, reason: domain.ReasonProofKeyMismatch, status: 401},
+		{name: "htm mismatch", s: scenario{proof: setClaim("htm", "GET")}, reason: domain.ReasonProofHTM, status: 401},
+		{name: "wrong htu", s: scenario{proof: setClaim("htu", "https://wh-other.dp.example.com"+path)}, reason: domain.ReasonProofHTU, status: 401},
+		{name: "http scheme in htu", s: scenario{proof: setClaim("htu", "http://"+host+path)}, reason: domain.ReasonProofHTU, status: 401},
+		{name: "iat too old", s: scenario{proof: setClaim("iat", now.Add(-61*time.Second).Unix())}, reason: domain.ReasonProofIAT, status: 401},
+		{name: "iat too far in the future", s: scenario{proof: setClaim("iat", now.Add(61*time.Second).Unix())}, reason: domain.ReasonProofIAT, status: 401},
+		{name: "ath mismatch", s: scenario{proof: setClaim("ath", ath("some other token"))}, reason: domain.ReasonProofATH, status: 401},
+
+		{name: "key source error", keysErr: errors.New("jwks: connection refused"), reason: domain.ReasonKeySourceUnavailable, status: 503},
+		{name: "replay store error", replay: errors.New("valkey: timeout"), reason: domain.ReasonReplayStoreUnavailable, status: 503, touchesR: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := &fakeKeys{set: keySet(), err: tc.keysErr}
+			rs := &fakeReplay{err: tc.replay}
+			req := tc.s.build(t)
+
+			d := newTestChecker(t, ks, rs).Check(context.Background(), req)
+
+			if got := len(rs.keys) > 0; got != tc.touchesR {
+				t.Fatalf("replay store consulted = %v, want %v", got, tc.touchesR)
+			}
+			if tc.reason == "" {
+				assertAllowed(t, d, req)
+				return
+			}
+			if d.Allow || d.Reason != tc.reason || d.Status != tc.status {
+				t.Fatalf("decision = %+v, want deny %d %s", d, tc.status, tc.reason)
+			}
+			if (d.Status == 401) != (d.WWWAuthenticate != "") {
+				t.Fatalf("WWW-Authenticate %q on status %d", d.WWWAuthenticate, d.Status)
+			}
+			if d.SetHeaders != nil || d.RemoveHeaders != nil {
+				t.Fatalf("deny rewrites headers: %+v", d)
+			}
+		})
+	}
+}
+
+func assertAllowed(t *testing.T, d domain.Decision, req domain.Request) {
+	t.Helper()
+	token := req.Authorization[len("DPoP "):]
+	if !d.Allow || d.Status != 0 || d.Reason != "" || d.Subject != "user-42" {
+		t.Fatalf("decision = %+v, want allow", d)
+	}
+	if d.SetHeaders["authorization"] != "Bearer "+token {
+		t.Fatal("authorization is not the access token as Bearer")
+	}
+	if !slices.Equal(d.RemoveHeaders, []string{"dpop", "x-trino-user", "x-trino-original-user"}) {
+		t.Fatalf("RemoveHeaders = %v", d.RemoveHeaders)
+	}
+}
+
+func TestCheckRecordsProofForReplayWindow(t *testing.T) {
+	t.Parallel()
+	rs := &fakeReplay{}
+	newTestChecker(t, &fakeKeys{set: keySet()}, rs).Check(context.Background(), scenario{}.build(t))
+
+	sum := sha256.Sum256([]byte(jkt(t, loadKeys().browser) + "\x00proof-1"))
+	if len(rs.keys) != 1 || rs.keys[0] != hex.EncodeToString(sum[:]) {
+		t.Fatalf("replay keys = %v", rs.keys)
+	}
+	if rs.ttls[0] != 120*time.Second {
+		t.Fatalf("replay ttl = %v, want ProofMaxAge+ProofMaxFuture", rs.ttls[0])
+	}
+}
+
+func TestCheckReplayedJTI(t *testing.T) {
+	t.Parallel()
+	c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
+	req := scenario{}.build(t)
+
+	if d := c.Check(context.Background(), req); !d.Allow {
+		t.Fatalf("first use denied: %+v", d)
+	}
+	d := c.Check(context.Background(), req)
+	if d.Allow || d.Reason != domain.ReasonProofReplayed || d.Status != 401 {
+		t.Fatalf("replay = %+v, want deny 401 proof_replayed", d)
+	}
+	if d.WWWAuthenticate != `DPoP algs="ES256", error="invalid_dpop_proof"` {
+		t.Fatalf("WWW-Authenticate = %q", d.WWWAuthenticate)
+	}
+}
+
+func TestCheckDoesNotFetchKeysForStructuralFailures(t *testing.T) {
+	t.Parallel()
+	ks := &fakeKeys{set: keySet()}
+	req := scenario{req: func(r *domain.Request) { r.DPoP = "" }}.build(t)
+	newTestChecker(t, ks, &fakeReplay{}).Check(context.Background(), req)
+	if ks.calls != 0 {
+		t.Fatalf("key source called %d times for a request without a proof", ks.calls)
+	}
+}
+
+func TestNewChecker(t *testing.T) {
+	valid := domain.Config{Issuer: issuer, Audience: audience, AllowedOrigin: origin}
+	cases := []struct {
+		name    string
+		cfg     domain.Config
+		keys    KeySource
+		replay  ReplayStore
+		wantErr bool
+	}{
+		{name: "valid", cfg: valid, keys: &fakeKeys{}, replay: &fakeReplay{}},
+		{name: "invalid config", cfg: domain.Config{Issuer: issuer}, keys: &fakeKeys{}, replay: &fakeReplay{}, wantErr: true},
+		{name: "symmetric token alg", cfg: func() domain.Config { c := valid; c.TokenAlgs = []string{"HS256"}; return c }(),
+			keys: &fakeKeys{}, replay: &fakeReplay{}, wantErr: true},
+		{name: "no key source", cfg: valid, replay: &fakeReplay{}, wantErr: true},
+		{name: "no replay store", cfg: valid, keys: &fakeKeys{}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := NewChecker(tc.cfg, tc.keys, tc.replay, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err == nil && (c.now == nil || c.cfg.ProofMaxAge != domain.DefaultProofMaxAge) {
+				t.Fatalf("defaults not applied: %+v", c.cfg)
+			}
+		})
+	}
+}
