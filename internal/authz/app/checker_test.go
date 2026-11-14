@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -12,7 +13,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,6 +36,20 @@ type fakeKeys struct {
 func (f *fakeKeys) KeySet(_ context.Context) (jose.JSONWebKeySet, error) {
 	f.calls++
 	return f.set, f.err
+}
+
+// fakeRefresher is a key source that can refresh: KeySet serves the current
+// set, RefreshKeySet the one a refetch would return.
+type fakeRefresher struct {
+	fakeKeys
+	refreshed  jose.JSONWebKeySet
+	refreshErr error
+	refreshes  int
+}
+
+func (f *fakeRefresher) RefreshKeySet(_ context.Context) (jose.JSONWebKeySet, error) {
+	f.refreshes++
+	return f.refreshed, f.refreshErr
 }
 
 // fakeReplay behaves like SET NX: a key is a first use only once.
@@ -379,6 +396,119 @@ func TestNewChecker(t *testing.T) {
 			}
 			if err == nil && (c.now == nil || c.cfg.ProofMaxAge != domain.DefaultProofMaxAge) {
 				t.Fatalf("defaults not applied: %+v", c.cfg)
+			}
+		})
+	}
+}
+
+// rotatedKID is a kid the issuer starts signing with after the gateway
+// fetched its key set.
+const rotatedKID = "issuer-2"
+
+// withRotatedKey is keySet plus the issuer key published under rotatedKID.
+func withRotatedKey() jose.JSONWebKeySet {
+	set := keySet()
+	set.Keys = append(set.Keys, jose.JSONWebKey{Key: &loadKeys().issuer.PublicKey, KeyID: rotatedKID, Algorithm: "RS256", Use: "sig"})
+	return set
+}
+
+func TestCheckRefreshesKeysForUnknownKid(t *testing.T) {
+	// A key under our kid that did not sign the token: a bad signature.
+	wrongKeyUnderKID := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &loadKeys().other.PublicKey, KeyID: kid}}}
+	cases := []struct {
+		name          string
+		s             scenario
+		current       jose.JSONWebKeySet
+		refreshed     jose.JSONWebKeySet
+		refreshErr    error
+		wantReason    domain.Reason // "" means allow
+		wantStatus    int
+		wantRefreshes int
+	}{
+		{name: "unknown kid, refreshed set has it", s: scenario{tokenKID: rotatedKID},
+			current: keySet(), refreshed: withRotatedKey(), wantRefreshes: 1},
+		{name: "unknown kid, refreshed set still lacks it", s: scenario{tokenKID: rotatedKID},
+			current: keySet(), refreshed: keySet(), wantReason: domain.ReasonTokenSignature, wantStatus: 401, wantRefreshes: 1},
+		{name: "unknown kid, refresh fails with nothing usable", s: scenario{tokenKID: rotatedKID},
+			current: keySet(), refreshErr: errors.New("jwks: fetch: HTTP 500"),
+			wantReason: domain.ReasonKeySourceUnavailable, wantStatus: 503, wantRefreshes: 1},
+		{name: "known kid, bad signature", current: wrongKeyUnderKID, refreshed: keySet(),
+			wantReason: domain.ReasonTokenSignature, wantStatus: 401},
+		{name: "known kid, valid", current: keySet(), refreshed: withRotatedKey()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := &fakeRefresher{fakeKeys: fakeKeys{set: tc.current}, refreshed: tc.refreshed, refreshErr: tc.refreshErr}
+			req := tc.s.build(t)
+
+			d := newTestChecker(t, ks, &fakeReplay{}).Check(context.Background(), req)
+
+			if ks.refreshes != tc.wantRefreshes {
+				t.Fatalf("refreshes = %d, want %d", ks.refreshes, tc.wantRefreshes)
+			}
+			if ks.calls != 1 {
+				t.Fatalf("KeySet calls = %d, want 1", ks.calls)
+			}
+			if tc.wantReason == "" {
+				assertAllowed(t, d, req)
+				return
+			}
+			if d.Allow || d.Reason != tc.wantReason || d.Status != tc.wantStatus {
+				t.Fatalf("decision = %+v, want deny %d %s", d, tc.wantStatus, tc.wantReason)
+			}
+		})
+	}
+}
+
+// A key source without the refresh capability, such as a pinned set, is
+// asked once and the unknown kid is denied.
+func TestCheckUnknownKidWithoutRefresher(t *testing.T) {
+	t.Parallel()
+	ks := &fakeKeys{set: keySet()}
+	d := newTestChecker(t, ks, &fakeReplay{}).Check(context.Background(), scenario{tokenKID: rotatedKID}.build(t))
+	if d.Allow || d.Reason != domain.ReasonTokenSignature || d.Status != 401 {
+		t.Fatalf("decision = %+v, want deny 401 token_signature", d)
+	}
+	if ks.calls != 1 {
+		t.Fatalf("KeySet calls = %d, want 1", ks.calls)
+	}
+}
+
+func TestCheckLogsPortFailures(t *testing.T) {
+	cases := []struct {
+		name    string
+		keys    KeySource
+		replay  error
+		reason  domain.Reason
+		wantErr string
+	}{
+		{name: "key source", keys: &fakeKeys{err: errors.New("jwks: fetch: connection refused")},
+			reason: domain.ReasonKeySourceUnavailable, wantErr: "connection refused"},
+		{name: "key refresh", keys: &fakeRefresher{fakeKeys: fakeKeys{set: jose.JSONWebKeySet{}}, refreshErr: errors.New("jwks: fetch: HTTP 502")},
+			reason: domain.ReasonKeySourceUnavailable, wantErr: "HTTP 502"},
+		{name: "replay store", keys: &fakeKeys{set: keySet()}, replay: errors.New("replay: set: i/o timeout"),
+			reason: domain.ReasonReplayStoreUnavailable, wantErr: "i/o timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			c := newTestChecker(t, tc.keys, &fakeReplay{err: tc.replay})
+			c.log = slog.New(slog.NewTextHandler(&buf, nil))
+			req := scenario{}.build(t)
+
+			if d := c.Check(context.Background(), req); d.Reason != tc.reason {
+				t.Fatalf("decision = %+v, want %s", d, tc.reason)
+			}
+
+			out := buf.String()
+			if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "reason="+string(tc.reason)) || !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("log = %q, want an error with reason %s and cause %q", out, tc.reason, tc.wantErr)
+			}
+			token := req.Authorization[len("DPoP "):]
+			for _, secret := range []string{token, req.DPoP, strings.Split(token, ".")[1], strings.Split(req.DPoP, ".")[1]} {
+				if strings.Contains(out, secret) {
+					t.Fatalf("log leaks credential material: %q", out)
+				}
 			}
 		})
 	}

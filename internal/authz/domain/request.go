@@ -95,6 +95,9 @@ func (r Reason) Status() int {
 type Error struct {
 	Reason Reason
 	detail string
+	// cause is an internal distinction the public Reason deliberately does
+	// not make, such as ErrUnknownKeyID. Callers reach it with errors.Is.
+	cause error
 }
 
 // NewError returns an Error for reason. detail must be a fixed description,
@@ -105,6 +108,11 @@ func NewError(reason Reason, detail string) *Error {
 
 func (e *Error) Error() string {
 	return "authz: " + string(e.Reason) + ": " + e.detail
+}
+
+// Unwrap exposes the internal cause, if any, to errors.Is.
+func (e *Error) Unwrap() error {
+	return e.cause
 }
 
 // ReasonOf returns the Reason carried by err. An error without one is treated

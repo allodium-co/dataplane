@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -33,9 +34,18 @@ type tokenClaims struct {
 	Confirmation map[string]any `json:"cnf"`
 }
 
+// ErrUnknownKeyID marks a token whose kid matches no key in the set. It is
+// still denied as ReasonTokenSignature, so clients cannot tell it from a bad
+// signature, but the app layer tests for it with errors.Is: an unknown kid
+// usually means the issuer has rotated in a key published after the set was
+// fetched, so the app asks the key source for a rate-limited refresh and
+// verifies once more. A bad signature under a known kid never refreshes.
+var ErrUnknownKeyID = errors.New("authz: no key in the issuer key set has the access token's kid")
+
 // VerifyAccessToken verifies a compact JWS access token against the issuer's
-// key set. The key is chosen by kid; an unknown kid fails rather than
-// triggering a refetch, which is the key source's concern.
+// key set. The key is chosen by kid. This function never refetches: an
+// unknown kid fails with an Error wrapping ErrUnknownKeyID, and retrying with
+// a newer set is up to the caller.
 func VerifyAccessToken(raw string, keys jose.JSONWebKeySet, cfg Config, now time.Time) (AccessToken, error) {
 	if raw == "" || len(raw) > maxTokenBytes {
 		return AccessToken{}, NewError(ReasonTokenMalformed, "access token is empty or too large")
@@ -62,7 +72,11 @@ func VerifyAccessToken(raw string, keys jose.JSONWebKeySet, cfg Config, now time
 // a set to repeat a kid. Only the public half of a key is used, so a
 // symmetric key in the set can never verify anything.
 func verifyWithKeySet(jws *jose.JSONWebSignature, keys jose.JSONWebKeySet) ([]byte, error) {
-	for _, k := range keys.Key(jws.Signatures[0].Header.KeyID) {
+	candidates := keys.Key(jws.Signatures[0].Header.KeyID)
+	if len(candidates) == 0 {
+		return nil, &Error{Reason: ReasonTokenSignature, detail: "no key in the issuer key set has the access token's kid", cause: ErrUnknownKeyID}
+	}
+	for _, k := range candidates {
 		if payload, err := jws.Verify(k.Public()); err == nil {
 			return payload, nil
 		}

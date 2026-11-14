@@ -141,6 +141,9 @@ func TestStatic(t *testing.T) {
 	if err != nil || kids(set) != "ec" {
 		t.Fatalf("KeySet = %q, %v", kids(set), err)
 	}
+	if set, err := s.RefreshKeySet(t.Context()); err != nil || kids(set) != "ec" {
+		t.Fatalf("RefreshKeySet = %q, %v; want the pinned set", kids(set), err)
+	}
 	if _, err := NewStatic(`[]`); err == nil {
 		t.Fatal("NewStatic with no keys must fail")
 	}
@@ -355,6 +358,132 @@ func TestLiveFetchesOneAtATime(t *testing.T) {
 	run() // nothing cached: everyone waits on the one fetch
 	clock.Advance(cacheTTL)
 	run() // stale: one caller fetches, the rest get the previous set
+
+	if got := p.maxSeen.Load(); got != 1 {
+		t.Fatalf("max concurrent fetches = %d, want 1", got)
+	}
+	if got := p.hits.Load(); got != 2 {
+		t.Fatalf("fetches = %d, want 2", got)
+	}
+}
+
+func TestLiveForcedRefreshIsRateLimited(t *testing.T) {
+	k := newTestKeys(t)
+	p := newIDP(t, `[`+k.ec+`]`)
+	clock := newClock()
+	s := newLive(t, p, clock)
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+
+	step := func(advance time.Duration, wantKids string, wantHits int32) {
+		t.Helper()
+		clock.Advance(advance)
+		set, err := s.RefreshKeySet(t.Context())
+		if err != nil || kids(set) != wantKids {
+			t.Fatalf("RefreshKeySet = %q, %v; want %q", kids(set), err, wantKids)
+		}
+		if got := p.hits.Load(); got != wantHits {
+			t.Fatalf("fetches = %d, want %d", got, wantHits)
+		}
+	}
+
+	// The issuer rotates in a key while the cached set is still fresh.
+	p.set(http.StatusOK, `[`+k.ec+`,`+k.rsa+`]`)
+	step(time.Second, "ec,rsa", 2)
+	// Inside the window: the current set, no fetch.
+	p.set(http.StatusOK, `[`+k.ed+`]`)
+	step(forcedRefreshInterval-2*time.Second, "ec,rsa", 2)
+	// The window has passed: fetches again.
+	step(2*time.Second, "ed", 3)
+	// KeySet is unaffected: the set a forced fetch got is fresh.
+	if set, err := s.KeySet(t.Context()); err != nil || kids(set) != "ed" || p.hits.Load() != 3 {
+		t.Fatalf("KeySet = %q, %v after %d fetches", kids(set), err, p.hits.Load())
+	}
+}
+
+func TestLiveForcedRefreshRespectsBackoff(t *testing.T) {
+	k := newTestKeys(t)
+	p := newIDP(t, `[`+k.ec+`]`)
+	clock := newClock()
+	s := newLive(t, p, clock)
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatalf("first fetch: %v", err)
+	}
+
+	p.set(http.StatusInternalServerError, "down")
+	clock.Advance(time.Second)
+	// A failed forced fetch still serves the usable cached set, so the
+	// caller denies for the signature, not for an outage.
+	if set, err := s.RefreshKeySet(t.Context()); err != nil || kids(set) != "ec" {
+		t.Fatalf("failed forced fetch = %q, %v; want the cached set", kids(set), err)
+	}
+	if got := p.hits.Load(); got != 2 {
+		t.Fatalf("fetches = %d, want 2", got)
+	}
+
+	// Well past the forced window, a TTL refetch fails and starts a backoff.
+	clock.Advance(cacheTTL)
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatalf("stale KeySet: %v", err)
+	}
+	if got := p.hits.Load(); got != 3 {
+		t.Fatalf("fetches = %d, want 3", got)
+	}
+	// Inside the backoff a forced refresh does not fetch.
+	clock.Advance(retryInterval / 2)
+	if set, err := s.RefreshKeySet(t.Context()); err != nil || kids(set) != "ec" {
+		t.Fatalf("RefreshKeySet in backoff = %q, %v", kids(set), err)
+	}
+	if got := p.hits.Load(); got != 3 {
+		t.Fatalf("fetches in backoff = %d, want 3", got)
+	}
+
+	// After the backoff the forced fetch runs and picks up the new key.
+	p.set(http.StatusOK, `[`+k.rsa+`]`)
+	clock.Advance(retryInterval)
+	if set, err := s.RefreshKeySet(t.Context()); err != nil || kids(set) != "rsa" {
+		t.Fatalf("RefreshKeySet after backoff = %q, %v", kids(set), err)
+	}
+	if got := p.hits.Load(); got != 4 {
+		t.Fatalf("fetches after backoff = %d, want 4", got)
+	}
+}
+
+func TestLiveForcedRefreshFailsClosedWithoutUsableSet(t *testing.T) {
+	p := newIDP(t, "down")
+	p.set(http.StatusInternalServerError, "down")
+	s := newLive(t, p, newClock())
+	if _, err := s.RefreshKeySet(t.Context()); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("err = %v, want the fetch error", err)
+	}
+}
+
+func TestLiveForcedRefreshFetchesOneAtATime(t *testing.T) {
+	k := newTestKeys(t)
+	p := newIDP(t, `[`+k.ec+`]`)
+	p.delay = 50 * time.Millisecond
+	clock := newClock()
+	s := newLive(t, p, clock)
+
+	run := func() {
+		var wg sync.WaitGroup
+		for i := range 20 {
+			wg.Go(func() {
+				get := s.RefreshKeySet
+				if i%2 == 0 {
+					get = s.KeySet
+				}
+				if _, err := get(t.Context()); err != nil {
+					t.Errorf("key set: %v", err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	run() // nothing cached: one fetch, the rest wait on it and reuse it
+	clock.Advance(forcedRefreshInterval)
+	run() // fresh but past the window: one forced fetch, the rest get the cached set
 
 	if got := p.maxSeen.Load(); got != 1 {
 		t.Fatalf("max concurrent fetches = %d, want 1", got)

@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -138,5 +139,33 @@ func TestVerifyAccessTokenErrorHidesToken(t *testing.T) {
 	_, err := VerifyAccessToken(raw, testKeySet(), testConfig(), testNow)
 	if err == nil || strings.Contains(err.Error(), raw) || strings.Contains(err.Error(), "evil") {
 		t.Fatalf("error leaks token contents: %v", err)
+	}
+}
+
+// An unknown kid and a bad signature are the same public reason, so a client
+// learns nothing about the key set, but the app layer can tell them apart:
+// only an unknown kid is worth a key set refresh.
+func TestVerifyAccessTokenDistinguishesUnknownKid(t *testing.T) {
+	ourKIDOtherKey := func(t *testing.T) string {
+		key := jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: newP256(), KeyID: testKID}}
+		return sign(t, key, &jose.SignerOptions{}, tokenClaimsMap(t))
+	}
+	cases := []struct {
+		name        string
+		token       func(t *testing.T) string
+		wantUnknown bool
+	}{
+		{name: "unknown kid", token: func(t *testing.T) string { return signToken(t, "rotated-in", tokenClaimsMap(t)) }, wantUnknown: true},
+		{name: "no kid at all", token: func(t *testing.T) string { return signToken(t, "", tokenClaimsMap(t)) }, wantUnknown: true},
+		{name: "known kid, bad signature", token: ourKIDOtherKey},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := VerifyAccessToken(tc.token(t), testKeySet(), testConfig(), testNow)
+			wantReason(t, err, ReasonTokenSignature)
+			if got := errors.Is(err, ErrUnknownKeyID); got != tc.wantUnknown {
+				t.Fatalf("errors.Is(err, ErrUnknownKeyID) = %v, want %v (err: %v)", got, tc.wantUnknown, err)
+			}
+		})
 	}
 }

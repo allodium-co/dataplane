@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -16,11 +17,26 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// KeySource supplies the issuer's current signing keys. Fetching, caching
-// and refreshing on rotation are the implementation's concern; the checker
-// asks once per request and never retries.
+// KeySource supplies the issuer's current signing keys. Fetching and
+// caching are the implementation's concern; the checker asks once per
+// request, plus at most one KeyRefresher call when the token's kid is
+// unknown.
 type KeySource interface {
 	KeySet(ctx context.Context) (jose.JSONWebKeySet, error)
+}
+
+// KeyRefresher is an optional KeySource capability, found by type
+// assertion so a pinned set need not implement it. When a token's kid is in
+// no key of the current set, the issuer has most likely rotated in a key
+// published after the set was fetched; the checker calls RefreshKeySet once
+// and verifies again with what it returns.
+//
+// Any client can send a token with a made-up kid, so an implementation must
+// rate-limit the fetches this causes, shared across callers, and return its
+// current set when it declines to fetch. It errors only when it holds no
+// usable set, which the checker treats like a KeySet error.
+type KeyRefresher interface {
+	RefreshKeySet(ctx context.Context) (jose.JSONWebKeySet, error)
 }
 
 // ReplayStore remembers DPoP proofs that have been used.
@@ -35,6 +51,8 @@ type Checker struct {
 	keys   KeySource
 	replay ReplayStore
 	now    func() time.Time
+	// log records why a port failed; the Decision carries only the reason.
+	log *slog.Logger
 }
 
 // NewChecker returns a Checker for cfg, with defaults applied. It refuses an
@@ -52,7 +70,7 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 	if now == nil {
 		now = time.Now
 	}
-	return &Checker{cfg: cfg, keys: keys, replay: replay, now: now}, nil
+	return &Checker{cfg: cfg, keys: keys, replay: replay, now: now, log: slog.Default()}, nil
 }
 
 // Check decides req. It never returns an error: every failure, including an
@@ -91,9 +109,41 @@ func (c *Checker) verify(ctx context.Context, req domain.Request) (domain.Access
 func (c *Checker) verifyToken(ctx context.Context, raw string, now time.Time) (domain.AccessToken, error) {
 	keys, err := c.keys.KeySet(ctx)
 	if err != nil {
-		return domain.AccessToken{}, domain.NewError(domain.ReasonKeySourceUnavailable, "issuer key set is unavailable")
+		return domain.AccessToken{}, c.keySourceUnavailable(ctx, err)
+	}
+	token, err := domain.VerifyAccessToken(raw, keys, c.cfg, now)
+	if !errors.Is(err, domain.ErrUnknownKeyID) {
+		return token, err
+	}
+	return c.verifyWithRefreshedKeys(ctx, raw, now, err)
+}
+
+// verifyWithRefreshedKeys retries a token whose kid was unknown, once, with
+// a refreshed set. Without a refresher the original denial stands.
+func (c *Checker) verifyWithRefreshedKeys(ctx context.Context, raw string, now time.Time, unknownKid error) (domain.AccessToken, error) {
+	r, ok := c.keys.(KeyRefresher)
+	if !ok {
+		return domain.AccessToken{}, unknownKid
+	}
+	keys, err := r.RefreshKeySet(ctx)
+	if err != nil {
+		return domain.AccessToken{}, c.keySourceUnavailable(ctx, err)
 	}
 	return domain.VerifyAccessToken(raw, keys, c.cfg, now)
+}
+
+func (c *Checker) keySourceUnavailable(ctx context.Context, err error) error {
+	return c.portFailed(ctx, domain.ReasonKeySourceUnavailable, "issuer key set is unavailable", err)
+}
+
+// portFailed logs why a port failed and returns the denial for it. The
+// Decision carries only the reason code, so without this log an operator
+// sees a 503 and nothing about its cause. Port errors come from the key set
+// fetch and the replay store, whose inputs are the jwks_uri, public keys and
+// a hash of the proof's jkt and jti, so err never carries a credential.
+func (c *Checker) portFailed(ctx context.Context, reason domain.Reason, detail string, err error) error {
+	c.log.ErrorContext(ctx, "authz: dependency failed", "reason", string(reason), "err", err)
+	return domain.NewError(reason, detail)
 }
 
 // claimProof records the proof as used. A store error denies: without it a
@@ -101,7 +151,7 @@ func (c *Checker) verifyToken(ctx context.Context, raw string, now time.Time) (d
 func (c *Checker) claimProof(ctx context.Context, proof domain.Proof) error {
 	first, err := c.replay.FirstUse(ctx, proof.ReplayKey(), domain.ReplayTTL(c.cfg))
 	if err != nil {
-		return domain.NewError(domain.ReasonReplayStoreUnavailable, "replay store is unavailable")
+		return c.portFailed(ctx, domain.ReasonReplayStoreUnavailable, "replay store is unavailable", err)
 	}
 	if !first {
 		return domain.NewError(domain.ReasonProofReplayed, "proof has been used before")

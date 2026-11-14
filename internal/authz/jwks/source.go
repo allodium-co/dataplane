@@ -1,6 +1,7 @@
 // Package jwks is the auth gateway's key source: the issuer's public signing
 // keys, either pinned in configuration (static) or fetched from the issuer's
-// jwks_uri and cached (live). It implements app.KeySource.
+// jwks_uri and cached (live). It implements app.KeySource and
+// app.KeyRefresher.
 package jwks
 
 import (
@@ -33,8 +34,9 @@ const (
 	// the cap stops a misbehaving endpoint from exhausting the sidecar's
 	// memory.
 	maxBodyBytes = 1 << 20
-	// cacheTTL is how long a fetched set is used before it is refetched, and
-	// so the longest a key the issuer has published stays unknown here.
+	// cacheTTL is how long a fetched set is used before it is refetched. A
+	// key the issuer publishes in between is picked up sooner, by
+	// RefreshKeySet, once a token signed with it arrives.
 	cacheTTL = 5 * time.Minute
 	// maxStale is how long the last good set keeps being served while every
 	// refetch fails. Past it the source errors and the checker denies with
@@ -46,6 +48,13 @@ const (
 	// unreachable issuer gets one attempt per interval rather than one per
 	// request.
 	retryInterval = 15 * time.Second
+	// forcedRefreshInterval is the least time between two fetches forced by
+	// RefreshKeySet, across all callers. A forced fetch is triggered by a
+	// token whose kid is unknown, which any client can send, so this caps
+	// what made-up kids can cost the issuer at one fetch per interval, while
+	// a key the issuer rotates in is picked up within the interval instead
+	// of cacheTTL.
+	forcedRefreshInterval = 30 * time.Second
 )
 
 // Source supplies the issuer's public signing keys. Build one with NewStatic
@@ -66,6 +75,8 @@ type Source struct {
 	mu sync.Mutex
 	// failedAt is when the last fetch failed; guarded by mu.
 	failedAt time.Time
+	// forcedAt is when RefreshKeySet last fetched; guarded by mu.
+	forcedAt time.Time
 }
 
 type snapshot struct {
@@ -176,20 +187,45 @@ func (s *Source) KeySet(ctx context.Context) (jose.JSONWebKeySet, error) {
 	return s.refresh(ctx)
 }
 
-// refresh fetches under mu. A caller that already has a usable set to fall
-// back on does not queue behind a fetch in flight; only a caller with
-// nothing usable waits for it.
+// RefreshKeySet returns a newly fetched set even while the cached one is
+// fresh, for a token whose kid the cached set lacks. Forced fetches are
+// rate-limited to one per forcedRefreshInterval across all callers and
+// respect the failure backoff; when one is not allowed, RefreshKeySet
+// behaves like KeySet. A fetch that fails falls back to the cached set while
+// it is usable, so the token is denied for its signature rather than for an
+// outage. A static Source has nothing to refresh and returns its pinned set.
+func (s *Source) RefreshKeySet(ctx context.Context) (jose.JSONWebKeySet, error) {
+	if s.static != nil {
+		return *s.static, nil
+	}
+	c := s.cached.Load()
+	if !s.lock(c) {
+		return c.set, nil
+	}
+	defer s.mu.Unlock()
+	return s.forceLocked(ctx, c)
+}
+
+// refresh fetches under mu when the cached set is stale.
 func (s *Source) refresh(ctx context.Context) (jose.JSONWebKeySet, error) {
 	c := s.cached.Load()
-	if c.usable(s.now()) {
-		if !s.mu.TryLock() {
-			return c.set, nil
-		}
-	} else {
-		s.mu.Lock()
+	if !s.lock(c) {
+		return c.set, nil
 	}
 	defer s.mu.Unlock()
 	return s.refreshLocked(ctx)
+}
+
+// lock takes mu for a fetch and reports whether it did. A caller that
+// already has a usable set c to fall back on does not queue behind a fetch
+// in flight: it gets false and serves c. Only a caller with nothing usable
+// waits for the fetch.
+func (s *Source) lock(c *snapshot) bool {
+	if c.usable(s.now()) {
+		return s.mu.TryLock()
+	}
+	s.mu.Lock()
+	return true
 }
 
 func (s *Source) refreshLocked(ctx context.Context) (jose.JSONWebKeySet, error) {
@@ -198,7 +234,38 @@ func (s *Source) refreshLocked(ctx context.Context) (jose.JSONWebKeySet, error) 
 	if c.fresh(now) {
 		return c.set, nil // another caller refreshed while this one waited
 	}
-	if !s.failedAt.IsZero() && now.Sub(s.failedAt) < retryInterval {
+	return s.fetchLocked(ctx, c, now)
+}
+
+// forceLocked fetches regardless of freshness. It does not when another
+// caller stored a set after this one read seen, since that set is already
+// newer than the one the caller is retrying; and it falls back to the
+// ordinary TTL refresh when a forced fetch ran within forcedRefreshInterval
+// or the last fetch failed within retryInterval.
+func (s *Source) forceLocked(ctx context.Context, seen *snapshot) (jose.JSONWebKeySet, error) {
+	if c := s.cached.Load(); c != seen {
+		return c.set, nil // another caller fetched while this one waited
+	}
+	now := s.now()
+	if s.inBackoff(now) || s.forcedRecently(now) {
+		return s.refreshLocked(ctx)
+	}
+	s.forcedAt = now
+	return s.fetchLocked(ctx, seen, now)
+}
+
+func (s *Source) forcedRecently(now time.Time) bool {
+	return !s.forcedAt.IsZero() && now.Sub(s.forcedAt) < forcedRefreshInterval
+}
+
+func (s *Source) inBackoff(now time.Time) bool {
+	return !s.failedAt.IsZero() && now.Sub(s.failedAt) < retryInterval
+}
+
+// fetchLocked fetches unless the failure backoff applies, and stores a good
+// result. On failure it serves c while c is usable.
+func (s *Source) fetchLocked(ctx context.Context, c *snapshot, now time.Time) (jose.JSONWebKeySet, error) {
+	if s.inBackoff(now) {
 		return c.fallback(now, errors.New("jwks: issuer key set fetch failed recently"))
 	}
 	set, err := s.fetch(ctx)
