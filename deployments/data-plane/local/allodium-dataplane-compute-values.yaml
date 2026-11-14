@@ -51,7 +51,15 @@ networkPolicy:
 # make up-tenant).
 # workspaceOrigin is plain http only because the local control plane serves
 # its UI over http under .localhost; the chart accepts http for .localhost
-# hosts only.
+# hosts only. http://app.localhost is a default, not the origin a real
+# workspace uses: the local control plane serves each workspace on its own
+# http://ws-XXXX.localhost origin, and the gateway accepts exactly one. Pass
+# that origin with `make up-tenant WORKSPACE_ORIGIN=http://ws-XXXX.localhost`,
+# which sets it here and on the agent together.
+# The agent's gatewayDomain and gatewayWorkspaceOrigin below must equal these
+# two values; the chart refuses to render when they differ.
+# `make up-tenant` without JWT_ISSUER installs no gateway: it can't verify
+# tokens without an identity.
 gateway:
   domain: lakehouse.localhost
   workspaceOrigin: http://app.localhost
@@ -106,6 +114,11 @@ allodium-agent:
     pullPolicy: Never
   controlPlaneUrl: "agent-gateway.localhost:443"
   agentId: "local-kind"
+  # The agent writes the gateway's routes for these. Helm can't copy them
+  # from gateway.domain and gateway.workspaceOrigin above, so they repeat
+  # them, and must change together with them.
+  gatewayDomain: lakehouse.localhost
+  gatewayWorkspaceOrigin: http://app.localhost
   # controlPlaneUrl now dials THROUGH controlplane's gRPC ingress
   # (agent-gateway.localhost:443.12's grpcIngress in
   # charts/allodium-workspace/values.yaml in the controlplane repo) rather

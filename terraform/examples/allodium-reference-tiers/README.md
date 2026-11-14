@@ -39,7 +39,8 @@ terraform apply -var-file=dev.tfvars
 ```
 
 As with the customer example, `allodium-<workspace>.auto.tfvars` (workspace identity —
-`control_plane_endpoint`, `workspace_id`, `enrollment_token`) is auto-loaded by Terraform
+`control_plane_endpoint`, `workspace_id`, `enrollment_token`, and the tenant identity
+`jwt_issuer`, `jwt_audience`, `jwks_uri` / `jwks_json`) is auto-loaded by Terraform
 alongside the tier's own tfvars file; it is downloaded per-tier from the accounts portal,
 not hand-edited.
 
@@ -60,6 +61,7 @@ short version:
 | `postgres_password` | yes | per-tier credential |
 | `postgres_storage_size` | yes | dev runs smaller; uat sizes closer to prd |
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |
+| `jwt_issuer`, `jwt_audience`, `jwks_uri` / `jwks_json` | yes | each tier's workspace has its own tenant identity, issued in the same `*.auto.tfvars`; required, because the auth gateway verifies every browser request against it |
 | `control_plane_cidrs` | yes | each tier's control plane resolves to a different address |
 | `dataplane_domain`, `workspace_origin`, `tls` | yes | each tier has its own domain, wildcard certificate and workspace UI origin |
 | `kubeconfig_path` | structural | same path convention on every runner; `kube_context` is what actually changes cluster |

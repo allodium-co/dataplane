@@ -14,6 +14,16 @@ control-plane credential.
   reconciler agent) into the compute namespace. The agent runs the Trino
   warehouses and Spark Connect clusters your users create; none are installed
   by default.
+- The browser auth gateway, part of the compute chart: an Envoy proxy with a
+  token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
+  wildcard Ingress for `*.<dataplane_domain>`. It is the single entry point
+  for browser traffic: it checks each request's access token and DPoP proof
+  against your tenant identity (`jwt_issuer`, `jwt_audience`, `jwks_uri` or
+  `jwks_json`) and routes it to the warehouse its hostname names. It is
+  always installed, so the identity inputs are required.
+- NetworkPolicies that keep the engines behind the gateway: Trino warehouse
+  coordinators admit traffic only from the gateway and from warehouse pods,
+  and Valkey only from the gateway. See "Network policies" below.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
@@ -42,6 +52,10 @@ module "data_plane" {
   control_plane_cidrs    = ["203.0.113.10/32"]
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
+
+  jwt_issuer   = var.jwt_issuer
+  jwt_audience = var.jwt_audience
+  jwks_uri     = var.jwks_uri
 
   dataplane_domain = "lakehouse.acme.internal"
   workspace_origin = "https://acme.app.allodium.io"
@@ -80,6 +94,9 @@ provider "helm" {
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name resolves to and, when `jwks_uri` is set, what its (Keycloak) host resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
+| `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
+| `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
+| `jwks_uri` or `jwks_json` | The keys the access tokens are signed with; set at least one. `jwks_uri` is the HTTPS JWKS endpoint, fetched live so key rotation needs no redeploy (see "Egress"). `jwks_json` is a static JWKS document as a raw JSON string (RFC 7517), PUBLIC keys only. `jwks_uri` takes precedence when both are set. The plan fails when neither is set. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
 | `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
@@ -93,9 +110,8 @@ provider "helm" {
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
-| `jwt_issuer`, `jwt_audience`, `jwks_json`, `jwks_uri` | `""` | Query-path JWT identity for agent-spawned Trino warehouses and Spark Connect clusters. Leave all empty for no-auth (today's default). `jwks_json` is a raw JSON string (RFC 7517), PUBLIC keys only; `jwks_uri` takes precedence over `jwks_json` when both are set. |
-| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the Trino warehouses' live JWKS fetch from Keycloak (`jwks_uri`) and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
-| `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured above. |
+| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses and the auth gateway, and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
+| `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 
 None of these defaults embed a secret — every credential-shaped input has no
 default and is marked sensitive.
@@ -118,8 +134,9 @@ The data plane runs default-deny egress. The agent is allowed to dial out
 only to the CIDR(s) in `control_plane_cidrs` — the IP block your
 `control_plane_endpoint` DNS name resolves to (its ingress / load-balancer).
 When `jwks_uri` is set, the coordinators of the Trino warehouses the agent
-runs may also reach those same CIDR(s), on the same port, to fetch the JWKS
-from the control plane's Keycloak; workers stay blocked. If the `jwks_uri`
+runs, the Spark Connect drivers and the auth gateway may also reach those
+same CIDR(s), on the same port, to fetch the JWKS from the control plane's
+Keycloak; workers stay blocked. If the `jwks_uri`
 host resolves to a different address than `control_plane_endpoint`, add its
 CIDR to `control_plane_cidrs` too. Because the NetworkPolicy this module
 configures is CIDR-only, not FQDN-based, an incorrect or stale CIDR here
@@ -127,6 +144,26 @@ silently blocks the agent from ever registering, or fails every
 authenticated query. Leaving `control_plane_cidrs` empty falls back to an
 in-cluster namespace selector, which only works when the control plane runs
 in the same cluster — never in a real cross-cluster install.
+
+## Network policies
+
+The compute chart locks its namespace down with NetworkPolicies: default-deny
+egress and ingress, with narrow allows. The ones around the auth gateway:
+
+- Trino warehouse coordinators admit traffic on Trino's port only from the
+  gateway and from warehouse pods (workers register with their coordinator).
+  Trino would accept a DPoP-bound token sent without its proof, so the proof
+  binding holds only while the gateway is the one way in. Nothing else in the
+  namespace can query a coordinator directly.
+- Trino workers admit traffic only from warehouse pods.
+- The gateway admits traffic only from the ingress controller's namespace
+  (`ingress-nginx` by default), on its request port.
+- Valkey admits traffic only from the gateway.
+
+The coordinator and Valkey policies are part of the gateway, not of the
+namespace lockdown, so they apply even if the chart's own lockdown is turned
+off. A NetworkPolicy can't tell one warehouse from another, so any
+warehouse's pods can reach any coordinator in the namespace.
 
 ## Domain and TLS
 
@@ -148,10 +185,10 @@ tls = { secret_name = "lakehouse-tls" }
 tls = { cert_manager = { issuer_kind = "ClusterIssuer", issuer_name = "letsencrypt" } }
 ```
 
-Point DNS for `*.<dataplane_domain>` at your cluster's ingress. In this
-release the chart only validates these inputs; the services are served
-under the domain once the data-plane gateway ships, and the DNS record is
-used from then on.
+Point DNS for `*.<dataplane_domain>` at your cluster's ingress. The
+gateway's wildcard Ingress serves every name under the domain with this
+certificate. `workspace_origin` is the only origin it accepts cross-origin
+browser requests from.
 
 ## Versioning
 

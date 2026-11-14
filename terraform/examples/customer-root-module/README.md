@@ -17,7 +17,9 @@ terraform apply
 
 Two tfvars files are auto-loaded together: `terraform.tfvars` (infra
 settings you supply — S3, Postgres, chart version) and
-`allodium-<workspace>.auto.tfvars` (workspace identity — issued and
+`allodium-<workspace>.auto.tfvars` (workspace and tenant identity, including
+the `jwt_issuer` / `jwt_audience` / `jwks_uri` the auth gateway verifies
+tokens against — issued and
 downloaded from the accounts portal, applies unchanged). `chart_version`
 pins the Helm chart version pulled from the OCI registry; the `data-plane`
 module itself is sourced from the Terraform Registry with its own `version`

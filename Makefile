@@ -54,7 +54,9 @@ SPARK_IMAGE := localhost/spark-connect:4.0.0
 # the terraform/modules/data-plane variables (jwt_issuer, jwt_audience, jwks_json,
 # jwks_uri, require_auth) so the local inner loop exercises the same values
 # production sets.
-# ALL unset by default => the agent renders exactly as today (no-auth). Set any of:
+# ALL unset by default => a no-auth tenant. Without JWT_ISSUER the browser auth
+# gateway is skipped (gateway.domain is cleared): it verifies every request's
+# token, so it can't run without an identity. Set any of:
 #   make up-tenant TENANT=acme JWT_ISSUER=https://kc/realms/acme JWT_AUDIENCE=trino \
 #     JWKS_JSON="$$(cat jwks.json)" REQUIRE_AUTH=true
 # or, to have the warehouses fetch keys live from the control plane's Keycloak:
@@ -74,6 +76,16 @@ JWT_AUDIENCE ?=
 JWKS_JSON    ?=
 JWKS_URI     ?=
 REQUIRE_AUTH ?=
+
+# Origin of the workspace UI the browser auth gateway accepts requests from.
+# The local control plane serves each workspace on its own ws-XXXX.localhost
+# origin and the gateway accepts exactly one, so pass the workspace's:
+#   make up-tenant TENANT=acme JWT_ISSUER=… JWT_AUDIENCE=… JWKS_URI=… \
+#     WORKSPACE_ORIGIN=http://ws-XXXX.localhost
+# It sets gateway.workspaceOrigin and allodium-agent.gatewayWorkspaceOrigin
+# together, since the chart refuses to render when they differ. Unset keeps
+# the local overlay's default (http://app.localhost).
+WORKSPACE_ORIGIN ?=
 
 DP_BASE  := deployments/data-plane/base
 DP_LOCAL := deployments/data-plane/local
@@ -138,7 +150,9 @@ E2E_TF_ROOT        ?= terraform/harness/e2e-local
 #
 # Usage:
 #   eval $(make -s enroll-tenant TENANT=acme)   # control-plane issues the token
-#   make up-tenant TENANT=acme
+#   make up-tenant TENANT=acme                  # no auth, no browser gateway
+#   make up-tenant TENANT=acme JWT_ISSUER=… JWT_AUDIENCE=… JWKS_URI=… \
+#     WORKSPACE_ORIGIN=http://ws-XXXX.localhost # with the browser gateway
 #
 # enroll-tenant exports WORKSPACE_ID, ENROLLMENT_TOKEN, and
 # CONTROL_PLANE_ENDPOINT. Make inherits them from the shell environment.
@@ -180,7 +194,13 @@ up-tenant:
 	@AUTH_ARGS=""; JWKS_TMP=""; \
 	 trap '[ -n "$$JWKS_TMP" ] && rm -f "$$JWKS_TMP"' EXIT; \
 	 if [ -n "$(JWT_ISSUER)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.issuer=$(JWT_ISSUER)"; fi; \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.issuer=$(JWT_ISSUER)"; \
+	 else \
+	   echo "==> No JWT_ISSUER: skipping the browser auth gateway, which needs an identity to verify tokens."; \
+	   AUTH_ARGS="$$AUTH_ARGS --set gateway.domain="; fi; \
+	 if [ -n "$(WORKSPACE_ORIGIN)" ]; then \
+	   AUTH_ARGS="$$AUTH_ARGS --set gateway.workspaceOrigin=$(WORKSPACE_ORIGIN)"; \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.gatewayWorkspaceOrigin=$(WORKSPACE_ORIGIN)"; fi; \
 	 if [ -n "$(JWT_AUDIENCE)" ]; then \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.audience=$(JWT_AUDIENCE)"; fi; \
 	 if [ -n "$(JWKS_URI)" ]; then \

@@ -1,0 +1,275 @@
+suite: gateway network policies
+templates:
+  - templates/networkpolicies.yaml
+# A complete, valid gateway configuration with a static JWKS, the lockdown on
+# (the chart default). Tests override single values on top of it.
+set: &base
+  allodium-agent.enabled: true
+  allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+  allodium-agent.compute.jwt.audience: dataplane-acme
+  allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+  allodium-agent.gatewayDomain: lakehouse.acme.internal
+  allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+  gateway.domain: lakehouse.acme.internal
+  gateway.workspaceOrigin: https://acme.app.allodium.io
+  gateway.tls.secretName: lakehouse-tls
+tests:
+  # --- Coordinators -----------------------------------------------------------
+
+  - it: admits only the gateway and warehouse pods to coordinators
+    # Trino accepts a DPoP-bound token sent as a plain bearer token, so the
+    # gateway must be the only client that can reach a coordinator. Workers
+    # still announce to the coordinator's discovery service.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-trino-coordinator-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: trino-warehouse
+              role: coordinator
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
+              ports:
+                - protocol: TCP
+                  port: 8080
+
+  - it: keeps coordinators behind the gateway with the lockdown off
+    # The binding is part of the gateway, not of the optional lockdown: a
+    # tenant that manages its own policies must still not reach Trino around
+    # the gateway.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: allow-trino-coordinator-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: allodium-gateway
+                  app.kubernetes.io/component: gateway
+            - podSelector:
+                matchLabels:
+                  app: trino-warehouse
+
+  - it: renders only the gateway's own policies and the Spark driver's with the lockdown off
+    # Workers stay unselected without the lockdown: nothing isolates them, so
+    # coordinators reach them, and they serve no client queries. The gateway
+    # itself needs no allow and no egress rule without default-deny.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+      allodium-agent.compute.jwt.jwksJson: ""
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: spark-connect-internal-port
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: allow-trino-coordinator-ingress
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: gateway-valkey-ingress
+        documentIndex: 2
+
+  - it: still admits only warehouse pods to workers with the gateway on
+    # Workers are not a client entry point, so the gateway is not a source.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-trino-worker-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector:
+                matchLabels:
+                  app: trino-warehouse
+
+  # --- Gateway ingress -----------------------------------------------------
+
+  - it: admits only the ingress controller's namespace to the gateway, on Envoy's request port
+    # Envoy's health port and the verifier's ports are not for other pods.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 8080
+
+  - it: follows the configured ingress controller namespace
+    set:
+      <<: *base
+      networkPolicy.ingressController.namespace: kube-ingress
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-ingress
+
+  # --- Valkey -----------------------------------------------------------------
+
+  - it: admits only gateway pods to Valkey, on Valkey's port
+    # The replay cache is the DPoP proof check's memory; any other pod that
+    # reached it could clear or flood it.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: gateway-valkey-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: valkey
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+              ports:
+                - protocol: TCP
+                  port: 6379
+
+  # --- JWKS egress --------------------------------------------------------------
+
+  - it: does not open gateway JWKS egress with a static JWKS
+    # The verifier gets static keys directly and fetches nothing.
+    set: *base
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-jwks-egress
+
+  - it: lets the gateway fetch a live JWKS from the control plane's endpoints
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.jwksJson: ""
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-jwks-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 203.0.113.10/32
+              ports:
+                - protocol: TCP
+                  port: 443
+
+  # --- Gateway off ---------------------------------------------------------
+
+  - it: renders none of the gateway's policies without the gateway
+    # A live JWKS URI alone must not open egress for pods that don't exist.
+    set:
+      <<: *base
+      gateway.domain: ""
+      allodium-agent.compute.jwt.jwksJson: ""
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-ingress
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-jwks-egress
+      - notEqual:
+          path: metadata.name
+          value: gateway-valkey-ingress
+
+  - it: drops the gateway as a coordinator source without the gateway
+    set:
+      <<: *base
+      allodium-agent.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: allow-trino-coordinator-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector:
+                matchLabels:
+                  app: trino-warehouse
+
+  - it: fails the render when the agent's gateway values disagree with the gateway's
+    # The policies depend on whether the gateway renders, so they run the same
+    # checks as the gateway's own templates.
+    set:
+      <<: *base
+      allodium-agent.gatewayDomain: other.acme.internal
+    asserts:
+      - failedTemplate:
+          errorPattern: "must equal gateway.domain"

@@ -18,6 +18,13 @@ every request's token against that issuer, audience and key set, so a gateway
 without them could only deny everything; failing the render says so at
 install time instead of as a crash-looping pod.
 
+The agent's own gatewayDomain and gatewayWorkspaceOrigin must also equal
+gateway.domain and gateway.workspaceOrigin. Helm can't hand one value to a
+subchart from the umbrella's, so every caller sets both pairs, and a mismatch
+fails quietly at runtime: the Ingress serves *.<gateway.domain> while the
+agent writes routes only for its own domain, or Envoy's CORS answers the
+agent's origin while the verifier admits only gateway.workspaceOrigin.
+
 The agent's values are read defensively: a disabled subchart contributes no
 defaults, so any level of compute.jwt may be absent or null.
 */ -}}
@@ -34,6 +41,15 @@ defaults, so any level of compute.jwt may be absent or null.
 {{- end -}}
 {{- if not (or $jwt.jwksUri $jwt.jwksJson) -}}
 {{- fail "allodium-dataplane-compute: gateway.domain is set but no token signing keys are configured. The gateway verifies every browser request's access token, so it needs a key source: set allodium-agent.compute.jwt.jwksUri (live JWKS endpoint) or allodium-agent.compute.jwt.jwksJson (static JWKS)." -}}
+{{- end -}}
+{{- $agentDomain := $agent.gatewayDomain | default "" -}}
+{{- if ne $agentDomain $gw.domain -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayDomain %q must equal gateway.domain %q. The Ingress serves *.<gateway.domain>, but the agent writes the gateway's routes only for names under allodium-agent.gatewayDomain, so a mismatch leaves every browser request unrouted. Set both to the same domain." $agentDomain $gw.domain) -}}
+{{- end -}}
+{{- $agentOrigin := $agent.gatewayWorkspaceOrigin | default "" -}}
+{{- $gwOrigin := $gw.workspaceOrigin | default "" -}}
+{{- if ne $agentOrigin $gwOrigin -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayWorkspaceOrigin %q must equal gateway.workspaceOrigin %q. The agent's value becomes the CORS origin on every route while the verifier admits only gateway.workspaceOrigin, so a mismatch makes the browser's requests fail. Set both to the same origin." $agentOrigin $gwOrigin) -}}
 {{- end -}}
 true
 {{- end -}}

@@ -59,12 +59,20 @@ networkPolicy:
   #                   this, default-deny-egress silently blocks the agent from ever
   #                   registering — a failure co-location cannot surface (af9z.33).
   # The same destination also covers the control plane's Keycloak: when
-  # allodium-agent.compute.jwt.jwksUri is set, warehouse coordinators may reach
-  # it here to fetch the JWKS (templates/networkpolicies.yaml #9), so in
-  # production cidrs must include the CIDR the JWKS host resolves to as well.
+  # allodium-agent.compute.jwt.jwksUri is set, warehouse coordinators, Spark
+  # Connect drivers and the auth gateway may reach it here to fetch the JWKS
+  # (templates/networkpolicies.yaml #9, #9b, #9c), so in production cidrs must
+  # include the CIDR the JWKS host resolves to as well.
   controlPlane:
     cidrs: []
     port: 443
+    namespace: ingress-nginx
+  # Namespace of the ingress controller that serves this release's Ingresses
+  # (the Polaris Ingress and the gateway's wildcard Ingress). With the lockdown
+  # on, the Polaris server and the gateway admit ingress from this namespace
+  # only (templates/networkpolicies.yaml #6, #6b), so it must be where the
+  # controller pods run, or every request through the Ingress is dropped.
+  ingressController:
     namespace: ingress-nginx
 
 # Browser access to the data plane. The browser reaches each service directly
@@ -77,7 +85,16 @@ networkPolicy:
 # a Valkey replay cache, a Service and a wildcard Ingress. The agent writes the
 # per-warehouse routes into the gateway-routes ConfigMap. The gateway checks
 # every request's DPoP-bound access token against allodium-agent.compute.jwt,
-# so the render fails when that identity is incomplete.
+# so the render fails when that identity is incomplete. Helm can't pass these
+# values down to the agent, so allodium-agent.gatewayDomain and
+# allodium-agent.gatewayWorkspaceOrigin must be set to the same domain and
+# workspaceOrigin as below; the render fails when they differ.
+#
+# Whenever the gateway renders, warehouse coordinators admit traffic only from
+# the gateway and from warehouse pods, and Valkey only from the gateway, with
+# or without networkPolicy.enabled (templates/networkpolicies.yaml #11, #13):
+# Trino accepts a DPoP-bound token sent as a plain bearer token, so the proof
+# binding holds only while the gateway is the one way in.
 # templates/gateway-validate.yaml checks this block's values. Leaving domain
 # empty renders nothing and skips the checks.
 #

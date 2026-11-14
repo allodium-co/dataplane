@@ -11,6 +11,8 @@ set: &base
   allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
   allodium-agent.compute.jwt.audience: dataplane-acme
   allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+  allodium-agent.gatewayDomain: lakehouse.acme.internal
+  allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
   gateway.domain: lakehouse.acme.internal
   gateway.workspaceOrigin: https://acme.app.allodium.io
   gateway.tls.secretName: lakehouse-tls
@@ -36,9 +38,9 @@ tests:
       - hasDocuments:
           count: 0
 
-  # The identity check runs in every gateway template, and the render stops at
-  # the first one Helm evaluates: gateway-valkey.yaml. A change in that order
-  # makes these fail loudly rather than pass.
+  # The identity and consistency checks run in every gateway template, and
+  # the render stops at the first one Helm evaluates: gateway-valkey.yaml. A
+  # change in that order makes these fail loudly rather than pass.
   - it: fails without a token issuer, since it could verify nothing
     set:
       <<: *base
@@ -65,6 +67,57 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "no token signing keys are configured"
+
+  # The agent's gatewayDomain and gatewayWorkspaceOrigin can't be derived from
+  # the gateway block, so a caller that sets one pair and not the other must
+  # fail at install time rather than serve names nothing routes.
+  - it: fails when the agent's domain differs from the gateway's
+    set:
+      <<: *base
+      allodium-agent.gatewayDomain: other.acme.internal
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayDomain \"other.acme.internal\" must equal gateway.domain \"lakehouse.acme.internal\""
+
+  - it: fails when the agent has no domain while the gateway has one
+    set:
+      <<: *base
+      allodium-agent.gatewayDomain: ""
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayDomain \"\" must equal gateway.domain"
+
+  - it: fails when the agent's workspace origin differs from the gateway's
+    set:
+      <<: *base
+      allodium-agent.gatewayWorkspaceOrigin: https://other.app.allodium.io
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayWorkspaceOrigin \"https://other.app.allodium.io\" must equal gateway.workspaceOrigin"
+
+  - it: fails when the agent has no workspace origin while the gateway has one
+    set:
+      <<: *base
+      allodium-agent.gatewayWorkspaceOrigin: null
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayWorkspaceOrigin \"\" must equal gateway.workspaceOrigin"
+
+  - it: does not check the pairs when the gateway is off
+    # Without a domain nothing is served, so a leftover agent value is not
+    # an error.
+    set:
+      <<: *base
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.gatewayWorkspaceOrigin: https://other.app.allodium.io
+    asserts:
+      - hasDocuments:
+          count: 0
 
   # --- Deployment -------------------------------------------------------------
 
