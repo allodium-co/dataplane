@@ -421,13 +421,16 @@ tests:
           value:
             - name: regcred
 
-  - it: lets gateway.imagePullSecrets replace the agent's for both pods
+  - it: adds gateway.imagePullSecrets to the agent's on both pods
+    # The verifier still pulls the agent image, so the agent's secret must
+    # stay when the Envoy and Valkey images need other credentials.
     set:
       <<: *base
       allodium-agent.imagePullSecrets:
         - name: regcred
       gateway.imagePullSecrets:
         - name: mirror-all
+        - name: regcred
     templates:
       - templates/gateway-deployment.yaml
       - templates/gateway-valkey.yaml
@@ -439,6 +442,7 @@ tests:
       - equal:
           path: spec.template.spec.imagePullSecrets
           value:
+            - name: regcred
             - name: mirror-all
 
   - it: lets at most one gateway pod be disrupted

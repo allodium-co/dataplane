@@ -123,11 +123,12 @@ gateway:
   # up through a node drain or a rollout, with a PodDisruptionBudget that lets
   # only one go at a time and a soft spread across nodes.
   replicas: 2
-  # Pull secrets for the gateway and Valkey pods, as a list of
-  # {name: <Secret>}. Empty uses allodium-agent.imagePullSecrets: the verifier
-  # runs from the agent image, so a private mirror set up for the agent works
-  # for the gateway without configuring it twice. Set this when the Envoy and
-  # Valkey images come from a registry with different credentials.
+  # Extra pull secrets for the gateway and Valkey pods, as a list of
+  # {name: <Secret>}. Both pods always get allodium-agent.imagePullSecrets:
+  # the verifier runs from the agent image, so a private mirror set up for
+  # the agent works for the gateway without configuring it twice. List more
+  # here when the Envoy and Valkey images come from a registry with different
+  # credentials; they are added to the agent's, never replace them.
   imagePullSecrets: []
   envoy:
     # Envoy image, pinned by digest so a repointed tag cannot change the proxy
