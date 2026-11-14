@@ -257,6 +257,12 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	}
 }
 
+// buildWhService is the warehouse's client and discovery endpoint. It selects
+// the coordinator only: workers carry the same app and warehouse-id labels, and
+// discovery.uri points here, so a selector without role would spread worker
+// announcements and client queries across workers, which serve neither and
+// answer 404. No worker would ever register. Unlike a Deployment's, a Service
+// selector is mutable, so running warehouses pick this up when re-applied.
 func (e *Executor) buildWhService(warehouseID, pre string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1", "kind": "Service",
@@ -264,7 +270,7 @@ func (e *Executor) buildWhService(warehouseID, pre string) map[string]any {
 		"spec": map[string]any{
 			"type":     "ClusterIP",
 			"ports":    []map[string]any{{"name": "http", "port": trinoPort, "targetPort": "http", "protocol": "TCP"}},
-			"selector": map[string]string{"app": appLabel, "warehouse-id": warehouseID},
+			"selector": map[string]string{"app": appLabel, "warehouse-id": warehouseID, "role": "coordinator"},
 		},
 	}
 }
