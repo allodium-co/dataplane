@@ -1,0 +1,257 @@
+package run
+
+import (
+	"context"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+)
+
+type fakeReady bool
+
+func (f fakeReady) Ready() bool { return bool(f) }
+
+type fakePinger struct{ err error }
+
+func (f fakePinger) Ping(context.Context) error { return f.err }
+
+func TestHealthHandlers(t *testing.T) {
+	tests := []struct {
+		name       string
+		path       string
+		ready      bool
+		pingErr    error
+		wantStatus int
+	}{
+		{name: "healthz ignores dependencies", path: "/healthz", ready: false, pingErr: errors.New("down"), wantStatus: http.StatusOK},
+		{name: "ready", path: "/readyz", ready: true, wantStatus: http.StatusOK},
+		{name: "keys not ready", path: "/readyz", ready: false, wantStatus: http.StatusServiceUnavailable},
+		{name: "valkey down", path: "/readyz", ready: true, pingErr: errors.New("down"), wantStatus: http.StatusServiceUnavailable},
+		{name: "unknown path", path: "/metrics", ready: true, wantStatus: http.StatusNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := newHealthMux(fakeReady(tc.ready), fakePinger{err: tc.pingErr})
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, http.NoBody))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("GET %s = %d, want %d", tc.path, rec.Code, tc.wantStatus)
+			}
+		})
+	}
+}
+
+// denyAll is a checker that denies every request with a fixed reason.
+type denyAll struct{}
+
+func (denyAll) Check(context.Context, domain.Request) domain.Decision {
+	return domain.Decision{Status: http.StatusUnauthorized, Reason: domain.ReasonMissingToken}
+}
+
+func localListener(t *testing.T) net.Listener {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+func httpGet(t *testing.T, url string) int {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+func TestServeAnswersAndShutsDown(t *testing.T) {
+	ls := listeners{grpc: localListener(t), health: localListener(t)}
+	ping := &fakePinger{}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping) }()
+
+	conn, err := grpc.NewClient(ls.grpc.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	resp, err := authv3.NewAuthorizationClient(conn).Check(t.Context(), &authv3.CheckRequest{
+		Attributes: &authv3.AttributeContext{Request: &authv3.AttributeContext_Request{
+			Http: &authv3.AttributeContext_HttpRequest{Method: "GET", Host: "wh-1.example.com", Path: "/"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if resp.GetDeniedResponse().GetBody() != string(domain.ReasonMissingToken) {
+		t.Fatalf("response = %v", resp)
+	}
+
+	base := "http://" + ls.health.Addr().String()
+	if got := httpGet(t, base+"/healthz"); got != http.StatusOK {
+		t.Fatalf("/healthz = %d", got)
+	}
+	if got := httpGet(t, base+"/readyz"); got != http.StatusOK {
+		t.Fatalf("/readyz = %d", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve after cancel = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not shut down")
+	}
+}
+
+func TestServeReturnsServerFailure(t *testing.T) {
+	health := localListener(t)
+	_ = health.Close() // Serve fails at once on a closed listener
+	ls := listeners{grpc: localListener(t), health: health}
+	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{})
+	if err == nil {
+		t.Fatal("serve must return the failed server's error")
+	}
+}
+
+func runEnv(t *testing.T) map[string]string {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	env := baseEnv()
+	env["AUTHZ_VALKEY_ADDR"] = mr.Addr()
+	env["AUTHZ_GRPC_ADDR"] = "127.0.0.1:0"
+	env["AUTHZ_HEALTH_ADDR"] = "127.0.0.1:0"
+	return env
+}
+
+func TestMainExitCode(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	t.Run("runs and stops cleanly", func(t *testing.T) {
+		if code := Main(cancelled, getenvFrom(runEnv(t))); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+	})
+	t.Run("invalid config", func(t *testing.T) {
+		if code := Main(cancelled, getenvFrom(map[string]string{})); code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+	})
+	t.Run("port cannot be bound", func(t *testing.T) {
+		env := runEnv(t)
+		env["AUTHZ_GRPC_ADDR"] = "256.0.0.1:1"
+		if code := Main(cancelled, getenvFrom(env)); code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+	})
+}
+
+func TestRunWiringErrors(t *testing.T) {
+	valid, err := LoadConfig(getenvFrom(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		edit func(cfg *Config)
+		want string
+	}{
+		{name: "unusable static keys", edit: func(cfg *Config) { cfg.JWKSJSON = `{"keys":[]}` }, want: "AUTHZ_JWKS_JSON"},
+		{name: "invalid policy", edit: func(cfg *Config) { cfg.Policy.Issuer = "" }, want: "issuer is required"},
+		{
+			name: "health port cannot be bound",
+			edit: func(cfg *Config) { cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "256.0.0.1:1" },
+			want: "AUTHZ_HEALTH_ADDR",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid
+			tc.edit(&cfg)
+			if err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Run err = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewKeySourceLive(t *testing.T) {
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(testJWKS))
+	}))
+	defer idp.Close()
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caFile, pemCert(idp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	src, err := newKeySource(Config{JWKSURI: idp.URL, JWKSCAFile: caFile}, os.ReadFile)
+	if err != nil {
+		t.Fatalf("newKeySource: %v", err)
+	}
+	if _, err := src.KeySet(t.Context()); err != nil {
+		t.Fatalf("live fetch through the CA bundle: %v", err)
+	}
+	if !src.Ready() {
+		t.Fatal("ready after a good fetch")
+	}
+
+	if _, err := newKeySource(Config{JWKSURI: idp.URL}, os.ReadFile); err != nil {
+		t.Fatalf("system roots: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{name: "missing CA file", cfg: Config{JWKSURI: idp.URL, JWKSCAFile: filepath.Join(t.TempDir(), "nope")}, want: "AUTHZ_JWKS_CA_FILE"},
+		{name: "CA file without PEM", cfg: Config{JWKSURI: idp.URL, JWKSCAFile: writeFile(t, "garbage")}, want: "AUTHZ_JWKS_CA_FILE"},
+		{name: "bad uri", cfg: Config{JWKSURI: "http://idp"}, want: "AUTHZ_JWKS_URI"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := newKeySource(tc.cfg, os.ReadFile); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func pemCert(srv *httptest.Server) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+}
+
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}

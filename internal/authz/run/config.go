@@ -1,0 +1,169 @@
+// Package run is the auth gateway's composition root: it reads the
+// environment, wires the key source, the replay store and the checker
+// behind the ext_authz gRPC server, and serves health probes. It is the
+// testable body of cmd/authz, which go test never executes.
+package run
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/authz/jwks"
+)
+
+const (
+	// defaultGRPCAddr is loopback-only: the verifier runs as a sidecar, and
+	// only the Envoy container in the same pod may ask it for decisions.
+	defaultGRPCAddr = "127.0.0.1:9191"
+	// defaultHealthAddr listens on every interface so the kubelet can probe it.
+	defaultHealthAddr = ":9192"
+)
+
+// Config is everything the gateway reads from its environment.
+type Config struct {
+	// Policy is the verification policy, defaults applied and validated.
+	Policy domain.Config
+
+	// Exactly one of JWKSURI (live) and JWKSJSON (static) is set.
+	JWKSURI  string
+	JWKSJSON string
+	// JWKSCAFile is an optional PEM bundle that replaces the system roots
+	// for the JWKSURI fetch.
+	JWKSCAFile string
+
+	ValkeyAddr     string
+	ValkeyPassword string
+
+	GRPCAddr   string
+	HealthAddr string
+}
+
+// LoadConfig reads the gateway's configuration through getenv. Problems are
+// reported together, each naming the variable to fix; the origin's format is
+// checked once everything else is valid.
+func LoadConfig(getenv func(string) string) (Config, error) {
+	l := loader{getenv: getenv}
+	policy := domain.Config{
+		Issuer:         l.required("AUTHZ_ISSUER"),
+		Audience:       l.required("AUTHZ_AUDIENCE"),
+		AllowedOrigin:  l.required("AUTHZ_ALLOWED_ORIGIN"),
+		ProofMaxAge:    l.duration("AUTHZ_PROOF_MAX_AGE"),
+		ProofMaxFuture: l.duration("AUTHZ_PROOF_MAX_FUTURE"),
+		Leeway:         l.duration("AUTHZ_LEEWAY"),
+	}.WithDefaults()
+	cfg := Config{
+		Policy:         policy,
+		JWKSURI:        l.get("AUTHZ_JWKS_URI"),
+		JWKSJSON:       l.get("AUTHZ_JWKS_JSON"),
+		JWKSCAFile:     l.get("AUTHZ_JWKS_CA_FILE"),
+		ValkeyAddr:     l.hostPort("AUTHZ_VALKEY_ADDR", ""),
+		ValkeyPassword: l.secret("AUTHZ_VALKEY_PASSWORD"),
+		GRPCAddr:       l.hostPort("AUTHZ_GRPC_ADDR", defaultGRPCAddr),
+		HealthAddr:     l.hostPort("AUTHZ_HEALTH_ADDR", defaultHealthAddr),
+	}
+	l.check(validateKeySource(cfg))
+	if len(l.errs) == 0 {
+		// Only the origin's shape is left for Validate to catch: presence,
+		// durations and algorithms were checked above or are defaults.
+		l.check(wrap("AUTHZ_ALLOWED_ORIGIN", policy.Validate()))
+	}
+	if err := errors.Join(l.errs...); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// validateKeySource requires exactly one key source, an https jwks_uri, and
+// a CA bundle only where it is used.
+func validateKeySource(cfg Config) error {
+	switch {
+	case cfg.JWKSURI != "" && cfg.JWKSJSON != "":
+		return errors.New("set only one of AUTHZ_JWKS_URI and AUTHZ_JWKS_JSON")
+	case cfg.JWKSURI == "" && cfg.JWKSJSON == "":
+		return errors.New("one of AUTHZ_JWKS_URI and AUTHZ_JWKS_JSON is required")
+	case cfg.JWKSCAFile != "" && cfg.JWKSURI == "":
+		return errors.New("AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI")
+	case cfg.JWKSURI != "":
+		return wrap("AUTHZ_JWKS_URI", jwks.ValidateURI(cfg.JWKSURI))
+	default:
+		return nil
+	}
+}
+
+// loader reads variables and collects every problem rather than stopping at
+// the first, so one restart fixes a misconfigured pod.
+type loader struct {
+	getenv func(string) string
+	errs   []error
+}
+
+func (l *loader) check(err error) {
+	if err != nil {
+		l.errs = append(l.errs, err)
+	}
+}
+
+func (l *loader) get(name string) string {
+	return strings.TrimSpace(l.getenv(name))
+}
+
+func (l *loader) required(name string) string {
+	v := l.get(name)
+	if v == "" {
+		l.check(fmt.Errorf("%s is required", name))
+	}
+	return v
+}
+
+// secret reads a credential exactly as given: whitespace may be part of it.
+func (l *loader) secret(name string) string {
+	v := l.getenv(name)
+	if v == "" {
+		l.check(fmt.Errorf("%s is required", name))
+	}
+	return v
+}
+
+// duration reads an optional Go duration; unset leaves the policy default.
+func (l *loader) duration(name string) time.Duration {
+	v := l.get(name)
+	if v == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(v)
+	switch {
+	case err != nil:
+		l.check(fmt.Errorf("%s: %q is not a Go duration such as 60s", name, v))
+	case d <= 0:
+		l.check(fmt.Errorf("%s must be positive, got %s", name, v))
+	}
+	return d
+}
+
+// hostPort reads a host:port listen or dial address. An empty def makes it
+// required. The host may be empty (all interfaces); the port may not.
+func (l *loader) hostPort(name, def string) string {
+	v := l.get(name)
+	if v == "" && def == "" {
+		l.check(fmt.Errorf("%s is required (host:port)", name))
+		return ""
+	}
+	if v == "" {
+		return def
+	}
+	if _, port, err := net.SplitHostPort(v); err != nil || port == "" {
+		l.check(fmt.Errorf("%s: %q is not host:port", name, v))
+	}
+	return v
+}
+
+func wrap(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", name, err)
+}
