@@ -37,6 +37,23 @@ spec:
   policyTypes:
     - Egress
 ---
+# 1b. Default-deny all ingress: every pod in the namespace is isolated and
+#     admits only what an allow policy names. The full ingress allowlist is
+#     allow-ingress-nginx (#6), spark-connect-internal-port (#10), the Trino
+#     (#11) and Spark executor (#12) same-namespace allows, plus the Polaris
+#     and Postgres subcharts' own allow-ingress policies. Any new pod that
+#     takes traffic from another pod needs its own allow, or this policy
+#     silently drops it. Kubelet probes are not affected under Calico.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
 # 2. Allow intra-namespace egress so services in the same tenant can talk
 #    (Polaris↔Postgres, Trino↔Polaris, Agent→Spark, etc.).
 apiVersion: networking.k8s.io/v1
@@ -135,15 +152,32 @@ spec:
           port: 9000
 {{- end }}
 ---
-# 6. Allow ingress from the ingress-nginx controller so Polaris is reachable
-#    via its Ingress resource (polaris.localhost).
+# 6. Allow ingress from the ingress-nginx controller to the pods that sit behind
+#    an Ingress resource, and only on the port that Ingress routes to.
+#    The selector is "pods behind an Ingress"; a new Ingress-served workload
+#    gets added here, not in a policy of its own. Today that is only the
+#    Polaris server (polaris.ingress, e.g. polaris.localhost). The bootstrap
+#    Job (component: bootstrap) is never routed to and stays unselected.
+#    The Polaris Ingress routes to the Service's "api" port, which targets the
+#    container's apiPort; NetworkPolicy matches the pod port, so the port
+#    comes from the same polaris.service.apiPort value. The mgmt port (health,
+#    metrics) is not exposed through the Ingress and stays closed to it.
+#    This policy only allows; isolation comes from default-deny-ingress (#1b).
+#    Scoped on purpose: selecting every pod here would open every port of
+#    every pod to ingress-nginx, including the Spark driver's 15003 behind the
+#    Envoy JWT check (#10), and policies are additive, so no other policy
+#    could take that back.
+{{- $polarisSvc := (.Values.polaris | default dict).service | default dict }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-ingress-nginx
   namespace: {{ .Release.Namespace }}
 spec:
-  podSelector: {}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: polaris
+      app.kubernetes.io/component: server
   policyTypes:
     - Ingress
   ingress:
@@ -151,6 +185,9 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: {{ $polarisSvc.apiPort | default 8181 }}
 {{- with .Values.networkPolicy.apiServer.cidrs }}
 ---
 # 7. Allow the Agent to reach the Kubernetes API server. The agent's reconciler
@@ -262,11 +299,14 @@ spec:
 #     because NetworkPolicies are the tenant's trust boundary.
 #     Selects every agent-started Spark Connect driver (app: spark-cluster, with
 #     a cluster-id). Executors carry no agent labels and are not selected.
-#     allow-ingress-nginx (#6) selects every pod for Ingress, so every pod is
-#     isolated and only ingress-nginx gets in. This policy is what admits
-#     executor->driver traffic: every other port is open, not only the Envoy
-#     port, because the driver also serves driver<->executor RPC and the block
-#     manager on ports the JVM assigns at runtime, which can't be listed here.
+#     Selecting the driver here isolates it for Ingress on its own, with or
+#     without default-deny-ingress (#1b), and no other allow selects it
+#     (allow-ingress-nginx, #6, covers only pods behind an Ingress), so this
+#     policy's same-namespace rule is the driver's only way in: ingress-nginx
+#     and other namespaces can't reach any driver port, 15003 included.
+#     Every port but 15003 is open, not only the Envoy port, because the
+#     driver also serves driver<->executor RPC and the block manager on ports
+#     the JVM assigns at runtime, which can't be listed here.
 #     Sources are limited to pods in this namespace (executors, engines),
 #     the same pattern as polaris-allow-ingress and postgres-allow-ingress.
 #     Rendered outside networkPolicy.enabled on purpose: closing 15003 is part
@@ -301,3 +341,72 @@ spec:
           endPort: 65535
         - protocol: UDP
         - protocol: SCTP
+{{- if .Values.networkPolicy.enabled }}
+{{- /* Must equal trinoPort in internal/executor/warehouse.go. */}}
+{{- $trinoPort := 8080 }}
+---
+# 11. Admit same-namespace pods to Trino warehouse pods on Trino's HTTP port.
+#     Selects every agent-started warehouse pod (app: trino-warehouse), the
+#     coordinator and its workers alike. Trino runs everything on that one
+#     port: client queries, worker registration with the coordinator's
+#     discovery service, and coordinator<->worker task and data exchange.
+#     default-deny-ingress (#1b) isolates these pods and no other policy lets
+#     anything in, so without this rule workers can't register and the
+#     coordinator can't reach them. Sources are limited to pods in this
+#     namespace (the agent, Spark, other warehouse pods), the same pattern as
+#     #10, polaris-allow-ingress and postgres-allow-ingress; other
+#     namespaces, ingress-nginx included, get nothing.
+#     Rendered inside networkPolicy.enabled because it only compensates for
+#     #1b. With the lockdown off, no policy in this chart selects warehouse
+#     pods, so nothing cuts them off and they need no allow. Rendering it
+#     anyway would newly isolate them for a tenant that manages its own
+#     policies, and cut off any caller outside the namespace that tenant
+#     relies on.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-trino-warehouse-intra-tenant-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: trino-warehouse
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+      ports:
+        - protocol: TCP
+          port: {{ $trinoPort }}
+---
+# 12. Admit same-namespace pods to Spark executors on every port.
+#     Selects executors by spark-role: executor, the label Spark on Kubernetes
+#     puts on every executor pod it starts; the agent's spark-defaults don't
+#     override it. Executors serve the driver's RPC, each other's shuffle
+#     fetches, and the driver's fetch of large results through the block
+#     manager, all on ports the JVM assigns at runtime. default-deny-ingress
+#     (#1b) isolates executors and no other policy lets anything in. The
+#     ports can't be listed, the same reason #10 leaves the driver's ports
+#     open, so every port is open here, to pods in this namespace only (the
+#     driver, other executors): the same pattern as #10,
+#     polaris-allow-ingress and postgres-allow-ingress. Other namespaces,
+#     ingress-nginx included, can't reach executors.
+#     Rendered inside networkPolicy.enabled for the same reason as #11. Unlike
+#     the driver's 15003 (#10), no executor port sits in front of an auth
+#     check, so a tenant without the lockdown loses nothing without it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-spark-executor-intra-tenant-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      spark-role: executor
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+{{- end }}
