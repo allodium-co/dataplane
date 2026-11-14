@@ -10,7 +10,8 @@ import (
 )
 
 // AccessToken is a verified access token: signed by the issuer, for this
-// data plane, currently valid, and bound to a browser key.
+// data plane, a DPoP access token, currently valid, and bound to a browser
+// key.
 type AccessToken struct {
 	// Subject is the token's sub, for access logs. It may be empty.
 	Subject string
@@ -29,10 +30,18 @@ type tokenClaims struct {
 	Audience  jwt.Audience     `json:"aud"`
 	Expiry    *jwt.NumericDate `json:"exp"`
 	NotBefore *jwt.NumericDate `json:"nbf"`
+	// Type is the issuer's typ claim, not the JWS header typ: Keycloak puts
+	// "JWT" in the header of every token it signs and tells its token kinds
+	// apart only by this claim.
+	Type string `json:"typ"`
 	// Confirmation is decoded loosely so a cnf without a usable jkt is
 	// reported as an unbound token rather than a malformed one.
 	Confirmation map[string]any `json:"cnf"`
 }
+
+// accessTokenType is the typ claim Keycloak gives an access token issued with
+// DPoP. Its ID tokens carry "ID" and its unbound access tokens "Bearer".
+const accessTokenType = "DPoP"
 
 // ErrUnknownKeyID marks a token whose kid matches no key in the set. It is
 // still denied as ReasonTokenSignature, so clients cannot tell it from a bad
@@ -85,7 +94,8 @@ func verifyWithKeySet(jws *jose.JSONWebSignature, keys jose.JSONWebKeySet) ([]by
 }
 
 // validate checks the claims in the order a misconfiguration is most likely
-// to show: wrong issuer, wrong audience, then lifetime, then binding.
+// to show: wrong issuer, wrong audience, wrong token type, then lifetime, then
+// binding.
 func (c tokenClaims) validate(cfg Config, now time.Time) error {
 	if c.Issuer != cfg.Issuer {
 		return NewError(ReasonTokenIssuer, "access token issuer is not the configured issuer")
@@ -95,6 +105,12 @@ func (c tokenClaims) validate(cfg Config, now time.Time) error {
 	// credential some other service can replay against it.
 	if len(c.Audience) != 1 || c.Audience[0] != cfg.Audience {
 		return NewError(ReasonTokenAudience, "access token audience is not exactly the data-plane audience")
+	}
+	// Only a DPoP access token: an ID token, or a plain Bearer access token,
+	// issued for the same audience must be refused for what it is, not
+	// passed or failed on whether it happens to carry a cnf.jkt.
+	if c.Type != accessTokenType {
+		return NewError(ReasonTokenType, "access token is not a DPoP access token")
 	}
 	if err := checkLifetime(c.Expiry, c.NotBefore, cfg.Leeway, now); err != nil {
 		return err

@@ -49,6 +49,7 @@ const (
 	ReasonTokenSignature         Reason = "token_signature"
 	ReasonTokenIssuer            Reason = "token_issuer"
 	ReasonTokenAudience          Reason = "token_audience"
+	ReasonTokenType              Reason = "token_type"
 	ReasonTokenExpired           Reason = "token_expired"
 	ReasonTokenNotYetValid       Reason = "token_not_yet_valid" //nolint:gosec // a reason code, not a credential value
 	ReasonTokenUnbound           Reason = "token_unbound"

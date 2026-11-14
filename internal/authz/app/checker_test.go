@@ -173,7 +173,7 @@ func (s scenario) build(t *testing.T) domain.Request {
 	k := loadKeys()
 	tc := map[string]any{
 		"iss": issuer, "sub": "user-42", "aud": audience,
-		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(),
+		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "typ": "DPoP",
 		"cnf": map[string]any{"jkt": jkt(t, k.browser)},
 	}
 	if s.token != nil {
@@ -262,6 +262,7 @@ func TestCheck(t *testing.T) {
 		{name: "bad issuer", s: scenario{token: setClaim("iss", "https://evil.example.com")}, reason: domain.ReasonTokenIssuer, status: 401},
 		{name: "wrong audience", s: scenario{token: setClaim("aud", "other-service")}, reason: domain.ReasonTokenAudience, status: 401},
 		{name: "extra second audience", s: scenario{token: setClaim("aud", []string{audience, "other-service"})}, reason: domain.ReasonTokenAudience, status: 401},
+		{name: "ID token", s: scenario{token: setClaim("typ", "ID")}, reason: domain.ReasonTokenType, status: 401},
 		{name: "expired token", s: scenario{token: setClaim("exp", now.Add(-time.Minute).Unix())}, reason: domain.ReasonTokenExpired, status: 401},
 		{name: "nbf in the future", s: scenario{token: setClaim("nbf", now.Add(time.Minute).Unix())}, reason: domain.ReasonTokenNotYetValid, status: 401},
 		{name: "token without cnf", s: scenario{token: func(c map[string]any) { delete(c, "cnf") }}, reason: domain.ReasonTokenUnbound, status: 401},

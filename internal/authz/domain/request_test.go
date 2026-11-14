@@ -61,6 +61,7 @@ func TestDeny(t *testing.T) {
 		{reason: ReasonMissingToken, status: 401, challenge: `DPoP algs="ES256"`},
 		{reason: ReasonBadAuthScheme, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
 		{reason: ReasonTokenExpired, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
+		{reason: ReasonTokenType, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
 		{reason: ReasonTokenUnbound, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
 		{reason: ReasonProofHTU, status: 401, challenge: `DPoP algs="ES256", error="invalid_dpop_proof"`},
 		{reason: ReasonProofReplayed, status: 401, challenge: `DPoP algs="ES256", error="invalid_dpop_proof"`},
