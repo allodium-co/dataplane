@@ -197,8 +197,8 @@ func TestDeriveTrinoJWTAuth_JWKSURI(t *testing.T) {
 }
 
 // TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS verifies that when both
-// a JWKS URI and embedded static keys are set, the URI wins for Trino's key-file —
-// so Trino fetches live keys while Spark Connect can still use the embedded keys.
+// a JWKS URI and embedded static keys are set, the URI wins for Trino's key-file.
+// Spark Connect applies the same precedence (TestDeriveSparkConnectAuth_KeySource).
 func TestDeriveTrinoJWTAuth_URITakesPrecedenceOverStaticJWKS(t *testing.T) {
 	const jwksURI = "https://kc/realms/t1/protocol/openid-connect/certs"
 	ti := TenantIdentity{
@@ -269,7 +269,7 @@ func TestDeriveTrinoJWTAuth_JWKSTrustStore(t *testing.T) {
 }
 
 func TestDeriveSparkConnectAuth_Unconfigured(t *testing.T) {
-	auth, err := DeriveSparkConnectAuth(identity("", ""), 15002, 15003, "/etc/envoy/envoy.json")
+	auth, err := DeriveSparkConnectAuth(identity("", ""), 15002, 15003, "/etc/envoy/envoy.json", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,13 +279,13 @@ func TestDeriveSparkConnectAuth_Unconfigured(t *testing.T) {
 }
 
 func TestDeriveSparkConnectAuth_PartialRejected(t *testing.T) {
-	if _, err := DeriveSparkConnectAuth(identity("https://kc/realms/t1", "", testJWK), 15002, 15003, "/x"); err == nil {
+	if _, err := DeriveSparkConnectAuth(identity("https://kc/realms/t1", "", testJWK), 15002, 15003, "/x", ""); err == nil {
 		t.Error("expected error for identity missing audience")
 	}
 }
 
 func TestDeriveSparkConnectAuth_Configured(t *testing.T) {
-	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/etc/envoy/envoy.json")
+	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/etc/envoy/envoy.json", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +303,7 @@ func TestDeriveSparkConnectAuth_Configured(t *testing.T) {
 	}
 
 	// Determinism: re-deriving yields byte-identical config (no churny ConfigMap).
-	auth2, _ := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/etc/envoy/envoy.json")
+	auth2, _ := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/etc/envoy/envoy.json", "")
 	if auth.EnvoyConfig != auth2.EnvoyConfig {
 		t.Error("Envoy config render is not deterministic")
 	}
@@ -330,7 +330,7 @@ func TestDeriveSparkConnectAuth_Configured(t *testing.T) {
 // structurally-valid JWT carrying a different iss/aud fails jwt_authn even if its
 // signature would verify — mirroring Trino's required-issuer/required-audience.
 func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
-	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x")
+	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +357,7 @@ func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
 // consulted by jwt_authn's own accept/reject "requires" rule — so a token
 // without the claim (e.g. any older token) still authenticates.
 func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
-	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x")
+	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,6 +395,155 @@ func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
 	requires := rules[0].(map[string]any)["requires"].(map[string]any)
 	if len(requires) != 1 || requires["provider_name"] != "tenant" {
 		t.Errorf("requires rule must only gate on provider_name (never idp_alias/amr): %v", requires)
+	}
+}
+
+// jwtProvider walks a rendered bootstrap to the jwt_authn "tenant" provider.
+func jwtProvider(t *testing.T, boot map[string]any) map[string]any {
+	t.Helper()
+	hcm := boot["static_resources"].(map[string]any)["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	return hcm["http_filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)["providers"].(map[string]any)["tenant"].(map[string]any)
+}
+
+// envoyCluster returns the bootstrap's static cluster called name, or nil.
+func envoyCluster(boot map[string]any, name string) map[string]any {
+	for _, c := range boot["static_resources"].(map[string]any)["clusters"].([]any) {
+		if m := c.(map[string]any); m["name"] == name {
+			return m
+		}
+	}
+	return nil
+}
+
+// TestDeriveSparkConnectAuth_KeySource covers how the sidecar gets signing
+// keys. A jwks_uri renders remote_jwks plus a TLS cluster to the URI's host
+// (port defaulting to 443, SNI and SAN pinned to the host) that trusts the
+// supplied CA bundle or else the system bundle, and wins over embedded keys
+// the same way DeriveTrinoJWTAuth does. Embedded keys alone render
+// local_jwks with no fetch cluster. Issuer/audience pinning and the
+// payload_in_metadata stash hold in every mode.
+func TestDeriveSparkConnectAuth_KeySource(t *testing.T) {
+	const (
+		issuer  = "https://kc/realms/tenant-a"
+		jwksURI = "https://kc.example.com/realms/tenant-a/protocol/openid-connect/certs"
+		caPath  = "/etc/envoy/control-plane-ca/ca.crt"
+	)
+	uriOnly := TenantIdentity{Issuer: issuer, Audience: "spark-a", JWKSURI: jwksURI}
+	both := identity(issuer, "spark-a", testJWK)
+	both.JWKSURI = jwksURI
+	tests := []struct {
+		name       string
+		ti         TenantIdentity
+		caPath     string
+		wantRemote bool
+		wantHost   string
+		wantPort   float64
+		wantSAN    string
+		wantTrust  string // CA file the fetch cluster trusts
+		wantCAPath string // SparkConnectAuth.JWKSCAPath: what the caller must mount
+	}{
+		{name: "uri only with CA", ti: uriOnly, caPath: caPath, wantRemote: true, wantHost: "kc.example.com", wantPort: 443, wantSAN: "DNS", wantTrust: caPath, wantCAPath: caPath},
+		{name: "uri only trims CA path", ti: uriOnly, caPath: "  " + caPath + " ", wantRemote: true, wantHost: "kc.example.com", wantPort: 443, wantSAN: "DNS", wantTrust: caPath, wantCAPath: caPath},
+		{name: "uri only without CA uses system bundle", ti: uriOnly, wantRemote: true, wantHost: "kc.example.com", wantPort: 443, wantSAN: "DNS", wantTrust: systemCABundlePath},
+		{name: "uri with explicit port", ti: TenantIdentity{Issuer: issuer, Audience: "spark-a", JWKSURI: "https://kc.example.com:8443/certs"}, wantRemote: true, wantHost: "kc.example.com", wantPort: 8443, wantSAN: "DNS", wantTrust: systemCABundlePath},
+		{name: "uri with IP host pins an IP SAN", ti: TenantIdentity{Issuer: issuer, Audience: "spark-a", JWKSURI: "https://10.0.0.5/certs"}, caPath: caPath, wantRemote: true, wantHost: "10.0.0.5", wantPort: 443, wantSAN: "IP_ADDRESS", wantTrust: caPath, wantCAPath: caPath},
+		{name: "uri wins over static keys", ti: both, caPath: caPath, wantRemote: true, wantHost: "kc.example.com", wantPort: 443, wantSAN: "DNS", wantTrust: caPath, wantCAPath: caPath},
+		{name: "static only ignores CA", ti: identity(issuer, "spark-a", testJWK), caPath: caPath},
+		{name: "static only without CA", ti: identity(issuer, "spark-a", testJWK)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			auth, err := DeriveSparkConnectAuth(tt.ti, 15002, 15003, "/etc/envoy/envoy.json", tt.caPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if auth.JWKSCAPath != tt.wantCAPath {
+				t.Errorf("JWKSCAPath = %q, want %q", auth.JWKSCAPath, tt.wantCAPath)
+			}
+			var boot map[string]any
+			if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
+				t.Fatalf("Envoy config is not valid JSON: %v", err)
+			}
+			provider := jwtProvider(t, boot)
+			if provider["issuer"] != issuer || fmt.Sprint(provider["audiences"]) != "[spark-a]" {
+				t.Errorf("issuer/audience not pinned: %v %v", provider["issuer"], provider["audiences"])
+			}
+			if provider["payload_in_metadata"] != "jwt_payload" {
+				t.Errorf("payload_in_metadata lost: %v", provider["payload_in_metadata"])
+			}
+			fetch := envoyCluster(boot, jwksClusterName)
+			if !tt.wantRemote {
+				if _, ok := provider["remote_jwks"]; ok {
+					t.Error("static mode must not render remote_jwks")
+				}
+				if provider["local_jwks"].(map[string]any)["inline_string"] == "" {
+					t.Error("static mode must inline the JWKS document")
+				}
+				if fetch != nil {
+					t.Error("static mode must not render a JWKS fetch cluster")
+				}
+				return
+			}
+			if _, ok := provider["local_jwks"]; ok {
+				t.Error("uri mode must not render local_jwks")
+			}
+			remote := provider["remote_jwks"].(map[string]any)
+			httpURI := remote["http_uri"].(map[string]any)
+			if httpURI["uri"] != strings.TrimSpace(tt.ti.JWKSURI) || httpURI["cluster"] != jwksClusterName || httpURI["timeout"] == nil {
+				t.Errorf("http_uri = %v", httpURI)
+			}
+			if remote["cache_duration"] == nil || remote["async_fetch"].(map[string]any)["fast_listener"] != true || remote["retry_policy"] == nil {
+				t.Errorf("remote_jwks must set cache_duration, async_fetch.fast_listener and retry_policy: %v", remote)
+			}
+			if fetch == nil {
+				t.Fatalf("missing %s cluster", jwksClusterName)
+			}
+			if typ := fetch["type"]; typ != "LOGICAL_DNS" && typ != "STRICT_DNS" {
+				t.Errorf("fetch cluster type = %v, want a DNS cluster", typ)
+			}
+			// c-ares maps *.localhost to loopback and skips /etc/hosts; the fetch
+			// must resolve like the system (and Trino) does.
+			if r, _ := fetch["typed_dns_resolver_config"].(map[string]any); r["name"] != "envoy.network.dns_resolver.getaddrinfo" {
+				t.Errorf("fetch cluster DNS resolver = %v, want getaddrinfo", fetch["typed_dns_resolver_config"])
+			}
+			addr := fetch["load_assignment"].(map[string]any)["endpoints"].([]any)[0].(map[string]any)["lb_endpoints"].([]any)[0].(map[string]any)["endpoint"].(map[string]any)["address"].(map[string]any)["socket_address"].(map[string]any)
+			if addr["address"] != tt.wantHost || addr["port_value"] != tt.wantPort {
+				t.Errorf("fetch endpoint = %v, want %s:%v", addr, tt.wantHost, tt.wantPort)
+			}
+			tls := fetch["transport_socket"].(map[string]any)["typed_config"].(map[string]any)
+			if tls["sni"] != tt.wantHost {
+				t.Errorf("sni = %v, want %s", tls["sni"], tt.wantHost)
+			}
+			vc := tls["common_tls_context"].(map[string]any)["validation_context"].(map[string]any)
+			if got := vc["trusted_ca"].(map[string]any)["filename"]; got != tt.wantTrust {
+				t.Errorf("trusted_ca = %v, want %s", got, tt.wantTrust)
+			}
+			san := vc["match_typed_subject_alt_names"].([]any)
+			if len(san) != 1 || san[0].(map[string]any)["san_type"] != tt.wantSAN || san[0].(map[string]any)["matcher"].(map[string]any)["exact"] != tt.wantHost {
+				t.Errorf("SAN matcher = %v, want %s exact %s", san, tt.wantSAN, tt.wantHost)
+			}
+		})
+	}
+}
+
+// TestDeriveSparkConnectAuth_BadJWKSURI verifies a jwks_uri the fetch cluster
+// cannot be built from fails the derivation rather than rendering a sidecar
+// that can never load keys.
+func TestDeriveSparkConnectAuth_BadJWKSURI(t *testing.T) {
+	for name, tc := range map[string]struct{ uri, wantErr string }{
+		"http scheme":       {"http://kc.example.com/certs", "must use the https://"},
+		"no host":           {"https:///certs", "has no host"},
+		"port out of range": {"https://kc.example.com:70000/certs", "invalid port"},
+		"port zero":         {"https://kc.example.com:0/certs", "invalid port"},
+		"unparseable":       {"https://kc.example.com:x/certs", "not a valid URL"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ti := TenantIdentity{Issuer: "https://kc/realms/tenant-a", Audience: "spark-a", JWKSURI: tc.uri}
+			_, err := DeriveSparkConnectAuth(ti, 15002, 15003, "/x", "/ca.crt")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
 	}
 }
 

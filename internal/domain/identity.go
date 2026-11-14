@@ -10,8 +10,11 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net"
+	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -32,16 +35,17 @@ type TenantIdentity struct {
 	Issuer string `json:"issuer"`
 	// Audience is the expected JWT `aud` claim.
 	Audience string `json:"audience"`
-	// JWKS is the embedded public key set used to verify token signatures.
-	// May coexist with JWKSURI: Spark Connect's Envoy sidecar requires inline
-	// keys (local_jwks) and cannot use a live URI, so JWKS handles Spark auth
-	// while JWKSURI handles Trino's live key fetch independently.
+	// JWKS is the embedded public key set used to verify token signatures when
+	// no JWKSURI is set: Trino reads it as per-kid PEM files and Spark Connect's
+	// Envoy sidecar as an inline document (local_jwks). When JWKSURI is also
+	// set, both engines ignore it in favour of the live endpoint.
 	JWKS JWKS `json:"jwks"`
-	// JWKSURI is a live HTTPS endpoint the engine fetches signing keys from.
-	// Trino's http-server.authentication.jwt.key-file accepts an HTTPS URL in
-	// addition to a local file path, enabling automatic key rotation without a
-	// pod restart. Spark Connect's Envoy sidecar uses inline keys only (local_jwks)
-	// and cannot use a live URI — set JWKS for Spark auth, JWKSURI for Trino-URI auth.
+	// JWKSURI is a live HTTPS endpoint the engines fetch signing keys from, so
+	// a key rotation reaches them without a pod restart. Trino passes it as
+	// http-server.authentication.jwt.key-file (which accepts an HTTPS URL);
+	// Spark Connect's Envoy sidecar fetches it with remote_jwks. It takes
+	// precedence over JWKS on both engines so they never disagree on the key
+	// source.
 	JWKSURI string `json:"jwks_uri,omitempty"`
 }
 
@@ -87,9 +91,8 @@ func (ti TenantIdentity) Validate() error {
 // the order of checks — and therefore the first error returned for any given
 // input — is unchanged.
 func (ti TenantIdentity) validateKeySources() error {
-	// At least one key source is required. Both may be set simultaneously (e.g.,
-	// JWKSURI for Trino live-fetch alongside embedded JWKS for Spark Connect's
-	// Envoy sidecar which only supports inline keys).
+	// At least one key source is required. Both may be set; JWKSURI then wins
+	// on every engine (see DeriveTrinoJWTAuth and DeriveSparkConnectAuth).
 	if len(ti.JWKS.Keys) == 0 && strings.TrimSpace(ti.JWKSURI) == "" {
 		return fmt.Errorf("tenant identity: at least one of jwks or jwks_uri must be configured when identity is configured")
 	}
@@ -201,7 +204,25 @@ type SparkConnectAuth struct {
 	// UpstreamPort is the loopback port the Spark Connect server binds to; only
 	// Envoy (same pod, via 127.0.0.1) reaches it.
 	UpstreamPort int
+	// JWKSCAPath is the PEM CA bundle file Envoy's live JWKS fetch trusts,
+	// which the caller must mount at exactly this path. Set only in URI mode
+	// and only when the caller supplied one; empty otherwise, meaning the fetch
+	// trusts the Envoy image's system bundle (or, in static mode, nothing is
+	// fetched) and nothing needs mounting.
+	JWKSCAPath string
 }
+
+// jwksClusterName is the Envoy cluster remote_jwks fetches the tenant's JWKS
+// through. Shared by the provider's http_uri and the cluster definition.
+const jwksClusterName = "tenant_jwks"
+
+// systemCABundlePath is the Debian/Ubuntu system trust bundle inside the
+// pinned Envoy image. The live JWKS fetch trusts it when no control-plane CA
+// bundle is mounted, i.e. when the JWKS endpoint has a publicly-trusted cert.
+const systemCABundlePath = "/etc/ssl/certs/ca-certificates.crt"
+
+// defaultHTTPSPort is the JWKS endpoint port when the URI names none.
+const defaultHTTPSPort = 443
 
 // jwtAuthnFilterName is the Envoy http_filters entry name for the jwt_authn
 // filter. Envoy also uses a filter's configured name as the dynamic-metadata
@@ -221,11 +242,19 @@ const payloadInMetadataKey = "jwt_payload"
 // the identity is not configured — the caller decides whether that is allowed
 // (dev) or a hard failure (production, fail-closed), mirroring
 // DeriveTrinoJWTAuth. The rendered filter pins the provider to THIS tenant's
-// issuer and audience and validates signatures against the embedded JWKS, so a
+// issuer and audience and validates signatures against the tenant's keys, so a
 // structurally-valid JWT minted for a different tenant/realm is rejected — the
 // same per-tenant isolation guarantee Trino's required-issuer/required-audience
 // provides. listenPort is the exposed gRPC port Envoy owns; upstreamPort is the
 // loopback port the Spark Connect server is rebound to.
+//
+// The key source follows DeriveTrinoJWTAuth's precedence so both engines agree:
+// a JWKSURI makes Envoy fetch keys live (remote_jwks) through a TLS cluster to
+// the URI's host; otherwise the embedded JWKS is inlined (local_jwks).
+// jwksCAPath, when non-empty, is the PEM CA bundle inside the sidecar that the
+// live fetch trusts — needed when the endpoint's certificate chains to a
+// private CA; without it the fetch trusts the image's system bundle. Static
+// mode fetches nothing, so it ignores the path.
 //
 // The rendered access log also surfaces (never enforces) the
 // idp_alias/amr login-provenance claims a control-plane-issued token may carry
@@ -235,18 +264,18 @@ const payloadInMetadataKey = "jwt_payload"
 // trust boundary. A token without the claim (issued before the mappers existed, or any token source
 // that never set it) still authenticates normally — the access log field is
 // simply empty; jwt_authn's accept/reject decision never looks at it.
-func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath string) (SparkConnectAuth, error) {
+func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath, jwksCAPath string) (SparkConnectAuth, error) {
 	if !ti.Configured() {
 		return SparkConnectAuth{}, nil
 	}
 	if err := ti.Validate(); err != nil {
 		return SparkConnectAuth{}, err
 	}
-	doc, err := ti.JWKSDocument()
+	keys, err := sparkJWKSSource(ti, jwksCAPath)
 	if err != nil {
 		return SparkConnectAuth{}, err
 	}
-	bootstrap := envoyBootstrap(strings.TrimSpace(ti.Issuer), strings.TrimSpace(ti.Audience), doc, listenPort, upstreamPort)
+	bootstrap := envoyBootstrap(strings.TrimSpace(ti.Issuer), strings.TrimSpace(ti.Audience), keys, listenPort, upstreamPort)
 	// json.MarshalIndent sorts map keys, so the rendered config is byte-stable
 	// across reconciles — a churny ConfigMap would trigger needless restarts.
 	cfg, err := json.MarshalIndent(bootstrap, "", "  ")
@@ -258,38 +287,177 @@ func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, con
 		ConfigPath:   configPath,
 		ListenPort:   listenPort,
 		UpstreamPort: upstreamPort,
+		JWKSCAPath:   keys.caPath,
 	}, nil
+}
+
+// envoyJWKSSource is where the jwt_authn provider gets its signing keys: the
+// provider field to set (local_jwks or remote_jwks) and its value, plus the
+// static cluster a live fetch goes through (nil for inline keys).
+type envoyJWKSSource struct {
+	field   string
+	config  map[string]any
+	cluster map[string]any
+	// caPath is the caller-supplied CA bundle the cluster trusts; empty when
+	// the caller must mount nothing (static mode, or the system bundle).
+	caPath string
+}
+
+// sparkJWKSSource picks the key source with DeriveTrinoJWTAuth's precedence:
+// a live JWKSURI wins over embedded keys.
+func sparkJWKSSource(ti TenantIdentity, jwksCAPath string) (envoyJWKSSource, error) {
+	if uri := strings.TrimSpace(ti.JWKSURI); uri != "" {
+		return remoteJWKSSource(uri, strings.TrimSpace(jwksCAPath))
+	}
+	doc, err := ti.JWKSDocument()
+	if err != nil {
+		return envoyJWKSSource{}, err
+	}
+	// Embedded public keys (RFC 7517): no JWKS fetch at all.
+	return envoyJWKSSource{field: "local_jwks", config: map[string]any{"inline_string": doc}}, nil
+}
+
+// remoteJWKSSource renders remote_jwks for uri and the TLS cluster that
+// reaches its host, trusting caPath or, when empty, the system bundle.
+func remoteJWKSSource(uri, caPath string) (envoyJWKSSource, error) {
+	host, port, err := jwksEndpoint(uri)
+	if err != nil {
+		return envoyJWKSSource{}, err
+	}
+	trust := caPath
+	if trust == "" {
+		trust = systemCABundlePath
+	}
+	remote := map[string]any{
+		"http_uri": map[string]any{"uri": uri, "cluster": jwksClusterName, "timeout": "5s"},
+		// Refetch every five minutes so a newly published key reaches the
+		// sidecar without a restart.
+		"cache_duration": "300s",
+		// fast_listener brings the listener up without waiting for the first
+		// fetch, so an unreachable endpoint cannot hold the pod in a
+		// half-started state; until keys arrive every request is rejected
+		// (fail-closed). async_fetch also refetches ahead of cache expiry, off
+		// the request path.
+		"async_fetch": map[string]any{"fast_listener": true},
+		// Ride out a brief blip at the endpoint rather than leaving the sidecar
+		// keyless until the next refetch.
+		"retry_policy": map[string]any{
+			"num_retries":    3,
+			"retry_back_off": map[string]any{"base_interval": "0.5s", "max_interval": "5s"},
+		},
+	}
+	return envoyJWKSSource{field: "remote_jwks", config: remote, cluster: jwksCluster(host, port, trust), caPath: caPath}, nil
+}
+
+// jwksEndpoint extracts the host and port (default 443) the JWKS cluster
+// dials. Validate has already required the https:// scheme.
+func jwksEndpoint(uri string) (string, int, error) {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return "", 0, fmt.Errorf("tenant identity: jwks_uri %q is not a valid URL: %w", uri, err)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", 0, fmt.Errorf("tenant identity: jwks_uri %q has no host", uri)
+	}
+	if u.Port() == "" {
+		return host, defaultHTTPSPort, nil
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return "", 0, fmt.Errorf("tenant identity: jwks_uri %q has an invalid port", uri)
+	}
+	return host, port, nil
+}
+
+// jwksCluster is the static cluster remote_jwks fetches through: TLS to
+// host:port with SNI, the chain verified against caFile, and the certificate
+// required to name host. Envoy's validation_context checks only the chain
+// unless a SAN matcher is set, and the system bundle trusts every public CA,
+// so without the matcher any publicly-valid certificate could serve forged
+// keys. Trino's JWKS client verifies the hostname too.
+func jwksCluster(host string, port int, caFile string) map[string]any {
+	sanType := "DNS"
+	if net.ParseIP(host) != nil {
+		sanType = "IP_ADDRESS"
+	}
+	return map[string]any{
+		"name": jwksClusterName,
+		// LOGICAL_DNS: one external endpoint (usually a load balancer), re-resolved
+		// on new connections so a moved LB IP is followed.
+		"type":            "LOGICAL_DNS",
+		"connect_timeout": "5s",
+		// Pod networks are commonly IPv4-only even where DNS also returns AAAA
+		// records; prefer A so the fetch doesn't dial an unreachable address.
+		"dns_lookup_family": "V4_PREFERRED",
+		// Resolve through the system resolver (getaddrinfo), as the Trino
+		// coordinator's JVM does, rather than Envoy's default c-ares resolver.
+		// c-ares answers every *.localhost name with loopback (RFC 6761) and
+		// ignores /etc/hosts and hostAliases, so an issuer host that pods resolve
+		// fine would fail here with connection refused while Trino works.
+		"typed_dns_resolver_config": map[string]any{
+			"name": "envoy.network.dns_resolver.getaddrinfo",
+			"typed_config": map[string]any{
+				"@type": "type.googleapis.com/envoy.extensions.network.dns_resolver.getaddrinfo.v3.GetAddrInfoDnsResolverConfig",
+			},
+		},
+		"load_assignment": map[string]any{
+			"cluster_name": jwksClusterName,
+			"endpoints": []map[string]any{{
+				"lb_endpoints": []map[string]any{{
+					"endpoint": map[string]any{
+						"address": map[string]any{
+							"socket_address": map[string]any{"address": host, "port_value": port},
+						},
+					},
+				}},
+			}},
+		},
+		"transport_socket": map[string]any{
+			"name": "envoy.transport_sockets.tls",
+			"typed_config": map[string]any{
+				"@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+				"sni":   host,
+				"common_tls_context": map[string]any{
+					"validation_context": map[string]any{
+						"trusted_ca": map[string]any{"filename": caFile},
+						"match_typed_subject_alt_names": []map[string]any{
+							{"san_type": sanType, "matcher": map[string]any{"exact": host}},
+						},
+					},
+				},
+			},
+		},
+	}
 }
 
 // envoyBootstrap builds an Envoy v3 bootstrap that terminates gRPC (HTTP/2) on
 // listenPort, requires a JWT validated by the jwt_authn filter (issuer +
-// audience pinned, signature checked against the inline JWKS), and proxies to
-// the Spark Connect server on 127.0.0.1:upstreamPort over HTTP/2. A request with
-// no token, an expired token, or a token whose iss/aud/signature does not match
+// audience pinned, signature checked against keys), and proxies to the Spark
+// Connect server on 127.0.0.1:upstreamPort over HTTP/2. A request with no
+// token, an expired token, or a token whose iss/aud/signature does not match
 // is rejected by Envoy before it can reach Spark Connect (fail-closed).
-func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort int) map[string]any {
-	jwtAuthn := map[string]any{
-		"@type": "type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication",
-		"providers": map[string]any{
-			"tenant": map[string]any{
-				"issuer":    issuer,
-				"audiences": []string{audience},
-				// Forward the token upstream so Spark Connect still sees the caller's
-				// bearer credential; Envoy has already validated it.
-				"forward": true,
-				"from_headers": []map[string]any{
-					{"name": "authorization", "value_prefix": "Bearer "},
-				},
-				// Embedded public keys (RFC 7517) — no live JWKS fetch on the hot path.
-				"local_jwks": map[string]any{"inline_string": jwksDoc},
-				// Stash the verified token's decoded claims (incl. idp_alias/amr, when
-				// present) as dynamic metadata so the access log below can surface them
-				// — detection/forensics only; never consulted by jwt_authn's
-				// own accept/reject decision, so a token without these claims still
-				// authenticates normally.
-				"payload_in_metadata": payloadInMetadataKey,
-			},
+func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, upstreamPort int) map[string]any {
+	provider := map[string]any{
+		"issuer":    issuer,
+		"audiences": []string{audience},
+		// Forward the token upstream so Spark Connect still sees the caller's
+		// bearer credential; Envoy has already validated it.
+		"forward": true,
+		"from_headers": []map[string]any{
+			{"name": "authorization", "value_prefix": "Bearer "},
 		},
+		// Stash the verified token's decoded claims (incl. idp_alias/amr, when
+		// present) as dynamic metadata so the access log below can surface them
+		// — detection/forensics only; never consulted by jwt_authn's
+		// own accept/reject decision, so a token without these claims still
+		// authenticates normally.
+		"payload_in_metadata": payloadInMetadataKey,
+	}
+	provider[keys.field] = keys.config
+	jwtAuthn := map[string]any{
+		"@type":     "type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication",
+		"providers": map[string]any{"tenant": provider},
 		"rules": []map[string]any{
 			{
 				"match":    map[string]any{"prefix": "/"},
@@ -352,6 +520,10 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 			},
 		},
 	}
+	clusters := []map[string]any{sparkConnectCluster(upstreamPort)}
+	if keys.cluster != nil {
+		clusters = append(clusters, keys.cluster)
+	}
 	return map[string]any{
 		// Admin bound to loopback only — never exposed on the pod network.
 		"admin": map[string]any{
@@ -372,28 +544,34 @@ func envoyBootstrap(issuer, audience, jwksDoc string, listenPort, upstreamPort i
 					}},
 				}},
 			}},
-			"clusters": []map[string]any{{
-				"name":            "spark_connect",
-				"type":            "STATIC",
-				"connect_timeout": "5s",
-				"typed_extension_protocol_options": map[string]any{
-					"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": map[string]any{
-						"@type":                "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
-						"explicit_http_config": map[string]any{"http2_protocol_options": map[string]any{}},
+			"clusters": clusters,
+		},
+	}
+}
+
+// sparkConnectCluster is the loopback HTTP/2 upstream to the Spark Connect
+// server on upstreamPort.
+func sparkConnectCluster(upstreamPort int) map[string]any {
+	return map[string]any{
+		"name":            "spark_connect",
+		"type":            "STATIC",
+		"connect_timeout": "5s",
+		"typed_extension_protocol_options": map[string]any{
+			"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": map[string]any{
+				"@type":                "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+				"explicit_http_config": map[string]any{"http2_protocol_options": map[string]any{}},
+			},
+		},
+		"load_assignment": map[string]any{
+			"cluster_name": "spark_connect",
+			"endpoints": []map[string]any{{
+				"lb_endpoints": []map[string]any{{
+					"endpoint": map[string]any{
+						"address": map[string]any{
+							"socket_address": map[string]any{"address": "127.0.0.1", "port_value": upstreamPort},
+						},
 					},
-				},
-				"load_assignment": map[string]any{
-					"cluster_name": "spark_connect",
-					"endpoints": []map[string]any{{
-						"lb_endpoints": []map[string]any{{
-							"endpoint": map[string]any{
-								"address": map[string]any{
-									"socket_address": map[string]any{"address": "127.0.0.1", "port_value": upstreamPort},
-								},
-							},
-						}},
-					}},
-				},
+				}},
 			}},
 		},
 	}

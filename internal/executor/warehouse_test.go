@@ -336,3 +336,34 @@ func TestDeleteWarehouseResources(t *testing.T) {
 		}
 	})
 }
+
+// The Service is discovery.uri and the client endpoint, so it must select the
+// coordinator only, and that selector must match the coordinator pod but no
+// worker pod.
+func TestBuildWhService_SelectsCoordinatorOnly(t *testing.T) {
+	e := &Executor{cfg: Config{Namespace: "ns"}}
+	w := domain.WarehouseSpec{ID: "wh-abc12345", WorkerMode: "static", WorkerMinReplicas: 2}
+	svc := e.buildWhService(w.ID, "trino-wh-abc12")
+	sel := svc["spec"].(map[string]any)["selector"].(map[string]string)
+
+	podLabels := func(dep map[string]any) map[string]string {
+		tmpl := dep["spec"].(map[string]any)["template"].(map[string]any)
+		return tmpl["metadata"].(map[string]any)["labels"].(map[string]string)
+	}
+	matches := func(labels map[string]string) bool {
+		for k, v := range sel {
+			if labels[k] != v {
+				return false
+			}
+		}
+		return true
+	}
+	coord := e.buildWhCoordDeployment(w, "trino-wh-abc12", "trino-wh-abc12-config", warehouseAuth{})
+	worker := e.buildWhWorkerDeployment(w, "trino-wh-abc12", "trino-wh-abc12-config", warehouseAuth{})
+	if !matches(podLabels(coord)) {
+		t.Errorf("Service selector %v does not match coordinator pod labels %v", sel, podLabels(coord))
+	}
+	if matches(podLabels(worker)) {
+		t.Errorf("Service selector %v also matches worker pod labels %v", sel, podLabels(worker))
+	}
+}
