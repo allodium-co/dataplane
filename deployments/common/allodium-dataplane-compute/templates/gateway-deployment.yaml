@@ -2,7 +2,6 @@
 {{- $gw := .Values.gateway }}
 {{- $envoy := $gw.envoy | default dict }}
 {{- $authz := $gw.authz | default dict }}
-{{- $authzImage := $authz.image | default dict }}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml }}
 {{- $ca := include "allodium-dataplane-compute.gateway.jwksCA" . | fromYaml }}
 {{- /* Where the verifier finds the projected CA bundle. */}}
@@ -127,7 +126,7 @@ spec:
               readOnly: true
         - name: authz
           image: {{ include "allodium-dataplane-compute.gateway.authzImage" . | quote }}
-          imagePullPolicy: {{ $authzImage.pullPolicy | default "IfNotPresent" }}
+          imagePullPolicy: {{ include "allodium-dataplane-compute.gateway.authzPullPolicy" . }}
           command: ["/app/authz"]
           env:
             - name: AUTHZ_ISSUER

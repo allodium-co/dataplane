@@ -121,7 +121,26 @@ The verifier image: the agent image, whose tag defaults to this chart's
 appVersion. The release stamps that to the release version, so a published
 umbrella runs the verifier built from the same tag.
 */ -}}
-{{- define "allodium-dataplane-compute.gateway.authzImage" -}}
+{{- /*
+  The verifier runs from the agent image, so each part of its reference
+  falls back to the agent's own image setting before the chart default. A
+  customer who mirrors the agent image into a private registry, or local kind
+  with its locally built image, then runs the verifier from the same place
+  without configuring it twice. An explicit gateway.authz.image value wins.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.authzImageSettings" -}}
 {{- $img := ((.Values.gateway | default dict).authz | default dict).image | default dict -}}
-{{- printf "%s:%s" ($img.repository | default "ghcr.io/allodium-co/dataplane/allodium-agent") ($img.tag | default .Chart.AppVersion) -}}
+{{- $agent := ((index .Values "allodium-agent") | default dict).image | default dict -}}
+repository: {{ $img.repository | default $agent.repository | default "ghcr.io/allodium-co/dataplane/allodium-agent" | quote }}
+tag: {{ $img.tag | default $agent.tag | default .Chart.AppVersion | quote }}
+pullPolicy: {{ $img.pullPolicy | default $agent.pullPolicy | default "IfNotPresent" | quote }}
+{{- end -}}
+
+{{- define "allodium-dataplane-compute.gateway.authzImage" -}}
+{{- $s := include "allodium-dataplane-compute.gateway.authzImageSettings" . | fromYaml -}}
+{{- printf "%s:%s" $s.repository $s.tag -}}
+{{- end -}}
+
+{{- define "allodium-dataplane-compute.gateway.authzPullPolicy" -}}
+{{- (include "allodium-dataplane-compute.gateway.authzImageSettings" . | fromYaml).pullPolicy -}}
 {{- end -}}
