@@ -65,6 +65,14 @@ gateway:
   workspaceOrigin: http://app.localhost
   tls:
     secretName: lakehouse-localhost-tls
+  # The verifier runs from the agent image, which local kind builds and loads
+  # as localhost/allodium-agent (make build-dataplane-images); the published
+  # GHCR image is never pulled here.
+  authz:
+    image:
+      repository: localhost/allodium-agent
+      tag: latest
+      pullPolicy: Never
 
 polaris:
   # Pin the ROOT catalog credential to the well-known dev value so out-of-band
