@@ -21,7 +21,6 @@ set -euo pipefail
 NS="catalog-cred-verify"
 REL="ccv"
 CHART="$(dirname "$0")/../deployments/common/allodium-dataplane-compute"
-LOCAL_VALUES="$(dirname "$0")/../deployments/data-plane/local/allodium-dataplane-compute-values.yaml"
 SECRET="polaris-catalog-credentials"
 
 # Lockdown mode (af9z.30). Off by default: NetworkPolicy is disabled and the
@@ -33,11 +32,21 @@ SECRET="polaris-catalog-credentials"
 # egress policies (af9z.26/af9z.28) into a hard failure here instead of only
 # surfacing on a real tenant deploy. Requires a policy-enforcing CNI (Calico,
 # installed by 'make cluster') for the egress to actually be enforced; the
-# apiserver CIDR comes from LOCAL_VALUES (networkPolicy.apiServer.cidrs).
+# apiserver CIDRs are the kubernetes Endpoints' addresses.
 LOCKDOWN="${LOCKDOWN:-0}"
+API_SERVER_SET=()
 if [ "$LOCKDOWN" = "1" ]; then
   NP_ENABLED=true
   MODE="NetworkPolicy ENFORCED (lockdown)"
+  i=0
+  for ip in $(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'); do
+    case "$ip" in
+      *:*) API_SERVER_SET+=(--set "networkPolicy.apiServer.cidrs[$i]=$ip/128") ;;
+      *)   API_SERVER_SET+=(--set "networkPolicy.apiServer.cidrs[$i]=$ip/32") ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$i" -gt 0 ] || { echo "no Kubernetes API server endpoints found" >&2; exit 1; }
 else
   NP_ENABLED=false
   MODE="NetworkPolicy disabled (parity/auth only)"
@@ -58,16 +67,20 @@ trap cleanup EXIT
 
 section "Deploy compute umbrella with RANDOM catalog credentials (no dev pin) — $MODE"
 kubectl create ns "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# Polaris reads the object store's keys from this Secret. In-memory persistence
+# never touches the object store, so placeholder keys are enough.
+kubectl create secret generic object-store-credentials -n "$NS" \
+  --from-literal=access-key=verify --from-literal=secret-key=verify \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 helm dependency build "$CHART" >/dev/null 2>&1 || true
-# NOTE: local values are loaded for images/endpoints, then catalogCredentials are
-# forced back to empty (random) with --set so we exercise the production path.
+# catalogCredentials are forced empty (random) so we exercise the production path.
 helm upgrade --install "$REL" "$CHART" -n "$NS" \
-  -f "$LOCAL_VALUES" \
   --set allodium-agent.enabled=false \
   --set polaris.persistence.type=in-memory \
   --set polaris.waitForPostgres.enabled=false \
   --set polaris.catalogCredentials.rootSecret= \
   --set networkPolicy.enabled=$NP_ENABLED \
+  ${API_SERVER_SET[@]+"${API_SERVER_SET[@]}"} \
   --timeout 5m --wait=false >/dev/null
 kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=polaris -n "$NS" --timeout=180s >/dev/null 2>&1 || true
 

@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,7 +18,7 @@ import (
 // no networkpolicies access, so any such call would fail with 403.
 func TestSparkCluster_NoNetworkPolicyCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor"}, fake)
+	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", S3CredentialsSecret: testS3Creds}, fake)
 
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"}); err != nil {
 		t.Fatalf("EnsureSparkClusterRunning: %v", err)
@@ -113,6 +114,8 @@ func isolationTestExecutor() *Executor {
 		SparkImage:                  "spark:test",
 		SparkServiceAccount:         "spark-sa",
 		SparkExecutorServiceAccount: "spark-executor",
+		S3CredentialsSecret:         testS3Creds,
+		CatalogName:                 "lakehouse",
 	})
 }
 
@@ -121,6 +124,16 @@ func scConfigMapData(t *testing.T, e *Executor) map[string]string {
 	c := domain.SparkClusterSpec{ID: "abc12345"}
 	cm := e.buildScConfigMap(c, scShortName(c.ID)+"-conf", sparkClusterAuth{})
 	return cm["data"].(map[string]string)
+}
+
+// TestBuildScConfigMap_RESTWarehouseIsCatalogName pins that Spark names the
+// Polaris catalog as its REST warehouse, as Trino does. Polaris resolves the
+// warehouse parameter to a catalog and refuses an S3 location.
+func TestBuildScConfigMap_RESTWarehouseIsCatalogName(t *testing.T) {
+	defaults := scConfigMapData(t, isolationTestExecutor())["spark-defaults.conf"]
+	if !strings.Contains(defaults, "spark.sql.catalog.lakehouse.warehouse=lakehouse\n") {
+		t.Errorf("spark-defaults.conf lacks spark.sql.catalog.lakehouse.warehouse=lakehouse:\n%s", defaults)
+	}
 }
 
 // TestBuildScConfigMap_ExecutorIsolation pins the spark-defaults that keep the
@@ -251,5 +264,126 @@ func TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired(t *testing.T) 
 				t.Errorf("rejected config must make no k8s calls: posts=%v deletes=%v patches=%v", fake.posts, fake.deletes, fake.patches)
 			}
 		})
+	}
+}
+
+// TestSparkCluster_S3CredentialsOnlyBySecretRef pins that the object-store
+// keys reach Spark only through the driver's secretKeyRef env, expanded into
+// --conf values by its shell. Neither the ConfigMap nor the executor pod
+// template may carry them or reference a Secret: the admission policy rejects
+// executors that do.
+func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", agentEnvAccessKey)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", agentEnvSecretKey)
+	for name, cfg := range map[string]Config{"auth off": isolationTestExecutor().cfg, "auth on": sparkAuthCfg()} {
+		t.Run(name, func(t *testing.T) {
+			cfg.CatalogName = "lakehouse"
+			f := &fakeK8s{postDefault: http.StatusCreated}
+			if err := newWithClient(cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+				t.Fatal(err)
+			}
+			var sawCM, sawDep bool
+			for i, body := range f.postBodies {
+				assertNoS3KeyLiteral(t, f.posts[i], body)
+				switch {
+				case strings.HasSuffix(f.posts[i], "/configmaps"):
+					sawCM = true
+					assertSparkConfigMapHasNoCredentials(t, body)
+				case strings.HasSuffix(f.posts[i], "/deployments"):
+					sawDep = true
+					assertS3SecretRefEnv(t, body, "spark-sc-12345")
+					assertSparkCredentialConf(t, body)
+				}
+			}
+			if !sawCM || !sawDep {
+				t.Errorf("posted configmap=%v deployment=%v, want both", sawCM, sawDep)
+			}
+		})
+	}
+}
+
+// TestSparkCluster_DriverPullsMissingImage pins that a driver can start from
+// a registry: with Never, any image not preloaded on the node fails with
+// ErrImageNeverPull.
+func TestSparkCluster_DriverPullsMissingImage(t *testing.T) {
+	f := &fakeK8s{postDefault: http.StatusCreated}
+	if err := newWithClient(isolationTestExecutor().cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, body := range f.postBodies {
+		if !strings.HasSuffix(f.posts[i], "/deployments") {
+			continue
+		}
+		var dep struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							Name            string `json:"name"`
+							ImagePullPolicy string `json:"imagePullPolicy"`
+						} `json:"containers"`
+					} `json:"spec"`
+				} `json:"template"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(body, &dep); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			if c.ImagePullPolicy != "IfNotPresent" {
+				t.Errorf("container %s imagePullPolicy = %q, want IfNotPresent", c.Name, c.ImagePullPolicy)
+			}
+		}
+		return
+	}
+	t.Fatal("no deployment posted")
+}
+
+func assertSparkConfigMapHasNoCredentials(t *testing.T, body []byte) {
+	t.Helper()
+	var cm struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(body, &cm); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"access-key", "secret-access-key", "access.key", "secret.key", "accessKeyId", "secretAccessKey", "AWS_", "spark.executorEnv."} {
+		if strings.Contains(cm.Data["spark-defaults.conf"], s) {
+			t.Errorf("spark-defaults.conf contains %q", s)
+		}
+	}
+	for _, s := range []string{"valueFrom", "secretKeyRef", "configMapKeyRef", "envFrom", `"env"`} {
+		if strings.Contains(cm.Data[sparkExecutorPodTemplateKey], s) {
+			t.Errorf("executor pod template contains %q", s)
+		}
+	}
+}
+
+func assertSparkCredentialConf(t *testing.T, body []byte) {
+	t.Helper()
+	var dep struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Args []string `json:"args"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		t.Fatal(err)
+	}
+	cmd := strings.Join(dep.Spec.Template.Spec.Containers[0].Args, " ")
+	for _, want := range []string{
+		`--conf "spark.sql.catalog.lakehouse.s3.access-key-id=${AWS_ACCESS_KEY_ID}"`,
+		`--conf "spark.sql.catalog.lakehouse.s3.secret-access-key=${AWS_SECRET_ACCESS_KEY}"`,
+		`--conf "spark.hadoop.fs.s3a.access.key=${AWS_ACCESS_KEY_ID}"`,
+		`--conf "spark.hadoop.fs.s3a.secret.key=${AWS_SECRET_ACCESS_KEY}"`,
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Errorf("driver command lacks %s; got %s", want, cmd)
+		}
 	}
 }

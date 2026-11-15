@@ -31,8 +31,8 @@ GitHub/GHCR UI, Registry publishing, secrets or tagging a release. List those
 now; they come back to me at the end as a checklist, never as "done".
 
 Then read enough of the repo **yourself** to write a real brief: the files, the
-layer a value flows through (subchart → umbrella → base/local values →
-Terraform `yamlencode`), and the neighbour to copy. Load the matching skill —
+layer a value flows through (subchart → umbrella → Terraform `yamlencode`),
+and the neighbour to copy. Load the matching skill —
 `helm-charts`, `terraform-module`, `release-pipeline`. You keep this context
 across issues; an implementer pays for it cold on every spawn.
 

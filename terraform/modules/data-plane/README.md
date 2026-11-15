@@ -7,7 +7,9 @@ control-plane credential.
 
 ## What it installs
 
-- Two namespaces: one for storage, one for compute.
+- Two namespaces: `storage_namespace` (default
+  `allodium-dataplane-storage`) and `compute_namespace` (default
+  `allodium-dataplane-compute`). They must differ.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
@@ -26,12 +28,17 @@ control-plane credential.
   coordinators admit traffic only from the gateway and from warehouse pods,
   Polaris only from the gateway and the engines, and Valkey only from the
   gateway. See "Network policies" below.
+- No object store. You bring an S3-compatible store and a bucket; the
+  catalog's warehouse location is `s3://<s3_bucket>`.
 - A ValidatingAdmissionPolicy and binding (cluster-scoped, named after the
   compute namespace) that let Spark drivers, which run your users' code,
   create only Spark executor pods: no API token, no Secrets, no host access,
   and nothing that could pass as the gateway.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
+- A Secret `object-store-credentials` in the compute namespace holding
+  `s3_access_key` and `s3_secret_key`; Trino, Spark and Polaris read them
+  from it.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle.
 
@@ -48,6 +55,9 @@ filesystem dependency on anything outside itself.
   to create namespaces and ValidatingAdmissionPolicies and their bindings, all
   cluster-scoped.
 - A CNI that enforces NetworkPolicy.
+- An S3-compatible object store reachable from the cluster at fixed
+  addresses (`object_store_cidrs`), an existing bucket in it, and an access
+  key that can read and write that bucket. Clients use path-style addressing.
 - No service-mesh sidecar injection into the compute namespace. Istio and
   Linkerd add labels and volumes to every pod, and the Spark admission policy
   admits only plain executor pods, so injected executors are denied and Spark
@@ -62,14 +72,17 @@ module "data_plane" {
 
   chart_version = "0.1.0"
 
-  s3_endpoint   = var.s3_endpoint
-  s3_access_key = var.s3_access_key
-  s3_secret_key = var.s3_secret_key
+  s3_endpoint        = "https://s3.eu-west-1.amazonaws.com"
+  s3_access_key      = var.s3_access_key
+  s3_secret_key      = var.s3_secret_key
+  s3_bucket          = "acme-lakehouse"
+  object_store_cidrs = ["198.51.100.0/24"]
 
   postgres_password = var.postgres_password
 
   control_plane_endpoint = var.control_plane_endpoint
   control_plane_cidrs    = ["203.0.113.10/32"]
+  api_server_cidrs       = ["10.0.0.12/32"]
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
 
@@ -106,12 +119,15 @@ provider "helm" {
 | Name | Description |
 |---|---|
 | `chart_version` | Pinned semver of the published `allodium-dataplane-compute`/`allodium-dataplane-storage` charts to install. Moves together with this module's own `version` — see below. |
-| `s3_endpoint` | S3-compatible object store endpoint (e.g. `https://s3.example.com`). |
-| `s3_access_key` | S3 access key. Sensitive. |
-| `s3_secret_key` | S3 secret key. Sensitive. |
+| `s3_endpoint` | URL of your S3-compatible object store, `scheme://host[:port]` with no path (e.g. `https://s3.eu-west-1.amazonaws.com`, `http://10.0.20.15:9000`). Use `http` only for a store reached over a private network: credentials and table data then cross it unencrypted. |
+| `s3_access_key` | Access key ID for the object store. Polaris, the Trino warehouses and the Spark Connect clusters use it to read and write table data. Sensitive; must not be empty. |
+| `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
+| `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
+| `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
 | `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name resolves to and, when `jwks_uri` is set, what its (Keycloak) host resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
+| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent and the Polaris bootstrap Job may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6), or the control-plane / API load-balancer CIDR on a managed cluster. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
@@ -126,12 +142,16 @@ provider "helm" {
 | Name | Default | Description |
 |---|---|---|
 | `chart_registry` | `ghcr.io/allodium-co/dataplane/charts` | OCI registry + path hosting the published charts, no `oci://` prefix. One value is right for every install; override only to pull from a private mirror. |
-| `s3_region` | `us-east-1` | S3 region. |
+| `s3_region` | `us-east-1` | Region the object store expects in signed requests. Most S3-compatible stores accept the default. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
+| `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
+| `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace`. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
 | `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
 | `spark_allowed_priority_classes` | `[]` | PriorityClass names Spark executor pods may use. Executors run your users' code, so by default they get no priority class and run at priority 0: they can't preempt any pod at priority 0 or above, but can preempt pods with a negative priority. List your cluster's `globalDefault` PriorityClass if it has one, or every executor is refused. Every class listed lets users' code preempt lower-priority pods anywhere on the cluster. |
+| `agent_image` | `{}` (published image) | Image for the agent, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/allodium-agent` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/allodium-agent`), without a tag or digest, and `tag` to pin a different version. |
+| `spark_image` | `{}` (published image) | Image for the Spark Connect clusters the agent spawns, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/spark-connect` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/spark-connect`), without a tag or digest, and `tag` to pin a different version. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 
 None of these defaults embed a secret — every credential-shaped input has no
@@ -166,10 +186,33 @@ authenticated query. Leaving `control_plane_cidrs` empty falls back to an
 in-cluster namespace selector, which only works when the control plane runs
 in the same cluster — never in a real cross-cluster install.
 
+The Polaris server, the Trino warehouse pods and the Spark Connect drivers
+and executors may reach the object store, and only at `object_store_cidrs`,
+on the port in `s3_endpoint` (443 for `https` and 80 for `http` when it has
+none). Nothing else in the data plane can reach it: not the agent, not the
+auth gateway. List every address the `s3_endpoint` host resolves to; a
+missing or stale CIDR fails every query that reads or writes a table.
+
 ## Network policies
 
 The compute chart locks its namespace down with NetworkPolicies: default-deny
-egress and ingress, with narrow allows. The ones around the auth gateway:
+egress and ingress, with narrow allows. The agent and the Polaris bootstrap
+Job may reach the Kubernetes API, and only at `api_server_cidrs`: the agent
+to run your workloads and report usage, the bootstrap Job to store the
+catalog's credentials in a Secret. NetworkPolicy sees the API server's
+endpoint address, not the `kubernetes` Service ClusterIP, so a CIDR that
+misses the endpoints blocks the agent.
+
+Only the pods that read and write table data may reach the object store
+(see "Egress" above).
+
+Storage and compute are separate namespaces by design: the compute namespace
+runs your users' code and an agent that can read Secrets there, so Postgres
+lives elsewhere. Postgres admits connections only from the Polaris server and
+its schema bootstrap Job in the compute namespace, on 5432, and those are the
+only compute pods allowed egress to it.
+
+The allows around the auth gateway:
 
 - Trino warehouse coordinators admit traffic on Trino's port only from the
   gateway and from warehouse pods (workers register with their coordinator).
@@ -193,8 +236,8 @@ Your browser reaches each data-plane service directly at
 certificate for `*.<dataplane_domain>`. TLS is mandatory: there is no
 plaintext option. Provide the certificate in one of two ways through `tls`:
 
-- `secret_name`: an existing `kubernetes.io/tls` Secret in the
-  `allodium-dataplane-compute` namespace that holds a certificate (and key)
+- `secret_name`: an existing `kubernetes.io/tls` Secret in the compute
+  namespace (`compute_namespace`) that holds a certificate (and key)
   for `*.<dataplane_domain>`. You create and rotate it.
 - `cert_manager`: the name and kind (`ClusterIssuer`, the default, or
   `Issuer`) of a cert-manager issuer in your cluster that issues the

@@ -39,8 +39,8 @@ builds, which run only in CI.
   diffed against `main` because the tree carries ~20 older findings; new code
   must be clean, the backlog is not your task.
 - **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
-  chart has `tests/`, and a render of both umbrellas with `deployments/data-plane/base`
-  values, then base + `local`.
+  chart has `tests/`, and a render of both umbrellas with their defaults, then
+  with `ci/render-values.yaml` where an umbrella has one.
 - **tf** — `terraform fmt -check`, then `init -backend=false` + `validate` on
   every root, in a temp copy so no lock files land in the repo.
   `examples/customer-root-module` is skipped until ALL-156/ALL-159 give it a
@@ -57,11 +57,10 @@ builds, which run only in CI.
   Never add an exclude, `//crap:ignore` or a baseline to get green.
 
 **The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
-and the `e2e-*` targets still `cd` into `platform/agent` / `platform/ui`, which
-no longer exist; `make arch-test` fails on those paths, not on the code; and
+still `cd`s into `platform/agent`, which no longer exists; `make arch-test` fails on those paths, not on the code; and
 `scripts/install-hooks.sh` calls a `make unit-test` that does not exist. This is
-known and parked. The cluster targets (`up-tenant`, `verify-*`, `smoke-test`,
-`arch-test-integration`, `e2e-*`) need the shared kind cluster from the
+known and parked. The cluster targets (`up-tenant`, `verify-*`,
+`arch-test-integration`) need the shared kind cluster from the
 controlplane repo — **never run them from a subagent**.
 
 **CI runs on pull requests** (`ci.yml`: go, helm, terraform, docker build

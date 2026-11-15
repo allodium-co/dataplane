@@ -28,23 +28,25 @@ polaris:
 allodium-agent:
   enabled: false
   fullnameOverride: agent
+  # Polaris is installed by this chart as Service polaris in the agent's namespace.
+  compute:
+    icebergRestUrl: "http://polaris:8181/api/catalog"
+    icebergScope: "PRINCIPAL_ROLE:ALL"
 
 # NetworkPolicy: enforce the cp/dp boundary (requires a CNI that supports it,
 # e.g. Calico — installed by 'make cluster').
 networkPolicy:
   enabled: true
-  minio:
-    # Renders the allow-minio-egress NetworkPolicy (see templates/
-    # networkpolicies.yaml #5). Defaults to true so this chart's own
-    # out-of-the-box behavior is unchanged for anyone using it standalone;
-    # deployments/data-plane/base sets this to false (the object store is an
-    # external customer dependency everywhere except local-kind) and
-    # deployments/data-plane/local re-enables it.
-    enabled: true
-  # CIDR of the default namespace where minio-dev runs (only relevant when
-  # networkPolicy.minio.enabled is true).
-  # Egress to this CIDR is allowed so data-plane services can reach MinIO.
-  minioNamespace: default
+  # The customer's S3-compatible object store. With cidrs set, the Polaris
+  # server, Trino warehouse pods, Spark Connect drivers and Spark executors may
+  # reach those CIDRs on these ports (templates/networkpolicies.yaml #5);
+  # nothing else may. NetworkPolicy is CIDR-only, so list what the S3
+  # endpoint's host resolves to. Empty renders no rule, so default-deny
+  # egress blocks the object store.
+  objectStore:
+    cidrs: []
+    ports:
+      - 443
   # The agent's reconciler (create/watch workloads, read the ClusterSpec CRD) and
   # its usage reporter (list pods for billing) need namespace-scoped Kubernetes
   # API access — this is by design (T4: namespace-scoped Role, no ClusterRole).
@@ -92,6 +94,11 @@ networkPolicy:
   # pods run, or every request through the Ingress is dropped.
   ingressController:
     namespace: ingress-nginx
+  # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
+  # lockdown on, only the Polaris server and schema bootstrap Job may reach
+  # Postgres there (templates/networkpolicies.yaml #2b). Storage and compute
+  # must be separate namespaces.
+  storageNamespace: allodium-dataplane-storage
 
 # Browser access to the data plane. The browser reaches each service directly
 # at https://<name>.<domain>, through an auth gateway that serves every name

@@ -96,9 +96,15 @@ spec:
             - name: AWS_REGION
               value: {{ .Values.s3.region | quote }}
             - name: AWS_ACCESS_KEY_ID
-              value: {{ .Values.s3.accessKey | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "s3.credentialsSecret.name must name the object-store credentials Secret" .Values.s3.credentialsSecret.name }}
+                  key: {{ .Values.s3.credentialsSecret.accessKeyKey }}
             - name: AWS_SECRET_ACCESS_KEY
-              value: {{ .Values.s3.secretKey | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.s3.credentialsSecret.name }}
+                  key: {{ .Values.s3.credentialsSecret.secretKeyKey }}
             - name: AWS_EC2_METADATA_DISABLED
               value: "true"
             {{- if eq .Values.persistence.type "relational-jdbc" }}

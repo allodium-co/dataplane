@@ -11,10 +11,11 @@ kube_context    = "CHANGE_ME"      # kubeconfig context name for the uat k8s clu
 
 chart_version = "CHANGE_ME"        # the release candidate being validated before it ships to prd — pinned exact semver, not a floating pre-release
 
-s3_endpoint   = "CHANGE_ME"        # uat-tier object store endpoint
+s3_endpoint   = "CHANGE_ME"        # uat-tier object store URL, e.g. https://s3.example.com
 s3_access_key = "CHANGE_ME"
 s3_secret_key = "CHANGE_ME"
 s3_region     = "us-east-1"
+s3_bucket     = "CHANGE_ME"        # existing bucket for uat's tables
 
 postgres_password     = "CHANGE_ME"
 postgres_storage_size = "50Gi"     # sized closer to prd so storage behavior under load is representative
@@ -25,6 +26,8 @@ workspace_origin = "CHANGE_ME"     # https origin of uat's workspace UI
 tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_name = "CHANGE_ME" } }
 
 control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block uat's control-plane endpoint resolves to
+api_server_cidrs    = ["CHANGE_ME/32"] # uat cluster's API server endpoint IP(s): kubectl get endpoints kubernetes -n default
+object_store_cidrs  = ["CHANGE_ME/32"] # what uat's s3_endpoint host resolves to
 
 # control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
 # (jwt_issuer, jwt_audience, jwks_uri / jwks_json) are NOT set here — they come

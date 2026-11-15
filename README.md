@@ -22,17 +22,16 @@ charts/
   polaris/                 ← Apache Polaris Iceberg REST catalog
   allodium-agent/          ← the reconciler agent (spawns Trino warehouses and Spark Connect clusters)
   allodium-dataplane-postgres/
-  keda/ minio/             ← dev/runtime infra (minio is dev-only; customers bring their own S3)
+  keda/                    ← cluster infra
 deployments/common/
   allodium-dataplane-compute/   ← umbrella: polaris + agent (published to OCI)
   allodium-dataplane-storage/   ← umbrella: dataplane-postgres (published to OCI)
-deployments/data-plane/         ← base (public defaults) + local (kind dev) values
 images/spark-connect/           ← Spark Connect image the agent spawns clusters from
 terraform/
   modules/data-plane/                    ← the customer install module (consumes published OCI charts)
   examples/customer-root-module/         ← copy-and-fill customer root module
   examples/allodium-reference-tiers/     ← Allodium's own dev/uat reference-tier tfvars
-  harness/e2e-local/                     ← repo-internal e2e harness (not customer/reference-facing)
+  harness/e2e-local/                     ← repo-internal root for local installs (make up-tenant, e2e)
 test/integration/               ← Trino/Iceberg integration + CRD schema tests
 ```
 
@@ -68,24 +67,38 @@ The root `Makefile` is the local-kind inner loop for hacking on the agent and ch
 (`up-tenant`, `down-tenant`, `build-dataplane-images`, `seed-*`, `verify-*`, `e2e-*`).
 This repo does **not** own the shared local-kind cluster — the
 [control plane repo](https://github.com/allodium-co/controlplane) creates and owns it
-(`make cluster`) along with the cluster-scoped shared infra (Calico, ingress-nginx, dev
-MinIO, KEDA, monitoring). Check both repos out side by side, bring the cluster up from
-the control-plane repo first, then run this repo's `make up-tenant TENANT=<name>` against
-it. Real deploys are Terraform against published artifacts, not `make`.
+(`make cluster`) along with the cluster-scoped shared infra (Calico, ingress-nginx, KEDA,
+monitoring). Check both repos out side by side and bring the cluster and control plane
+up from the control-plane repo first.
 
-`up-tenant` also runs `controlplane-ca-secret`, which copies **only** the
-public cert (never the private key) written by the controlplane repo's
-`agent-gateway-tls-setup` — read straight off the sibling checkout's
-gitignored `.tls/agent-gateway/tls.crt` — into this tenant namespace as the
-`controlplane-ingress-ca` Secret (`ca.crt` key). Kubernetes Secrets are namespace-scoped,
-so this is the only way the agent pod here can trust controlplane's local-kind ingress
-cert; it's local-kind-only and never a network transfer. This step is **required**, not
-best-effort — the local values overlay always sets
-`allodium-agent.controlPlaneTlsCaBundleSecretRef.name`, which the chart mounts
-unconditionally, so `up-tenant` fails fast with a clear error if the controlplane repo
-hasn't run its TLS setup yet (bring the cluster up from the controlplane repo first, per
-above). See `allodium-agent.controlPlaneTls*` in
-`deployments/data-plane/local/allodium-dataplane-compute-values.yaml`.
+A local tenant installs the way a customer's does: `terraform apply` of the data-plane
+module, through `terraform/harness/e2e-local`, with the tfvars file the control plane
+issues for the workspace. Create the workspace in the accounts UI, download its
+`allodium-<ws>.auto.tfvars`, build the images once, then:
+
+```bash
+make build-dataplane-images
+make up-tenant TENANT=<name> TFVARS=~/Downloads/allodium-<ws>.auto.tfvars
+make down-tenant TENANT=<name>
+```
+
+`up-tenant` pushes the charts from your working tree to a local OCI registry
+(`make push-local-charts`) and installs them with the locally built images into
+`tenant-<name>-storage` and `tenant-<name>-compute`. Each tenant has its own Terraform
+workspace. The control-plane CA bundle is built from the controlplane checkout's
+public `agent-gateway` certificate and mkcert's root CA, and the gateway's TLS
+certificate is issued with mkcert for the workspace's `dataplane_domain`.
+
+Object storage is an external S3-compatible store, never part of the data plane.
+Locally that can be any S3-compatible store you run, such as RustFS. Each tenant's settings live outside the repo in
+`~/.config/allodium/s3/<tenant>.env` (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`,
+`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`). `up-tenant` and
+`down-tenant` read it themselves. Other scripts that touch the store (`seed-data`,
+`verify-egress-lockdown`) read it from the environment:
+
+```bash
+set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
+```
 
 ## Contract dependency
 

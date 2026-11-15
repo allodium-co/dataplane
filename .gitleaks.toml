@@ -35,7 +35,6 @@ stopwords = [
   # defaults in chart values (overridden in every real deployment); they are
   # not vendor secrets. Tracked separately in af9z.15 as a "force-empty vs.
   # keep as dev default" decision.
-  "minioadmin",
   "pgadmin",
   "s3cr3t",
 ]

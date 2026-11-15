@@ -8,18 +8,15 @@
 # role manage rights, via the Polaris management API. Idempotent (skips if the
 # catalog already exists). Mirrors the upstream polaris-setup container.
 #
-# Helm post-install/post-upgrade hook.
+# A release resource, not a hook, so it runs alongside the install that waits
+# on its credentials. Named per revision: a Job's pod template is immutable.
 # ---------------------------------------------------------------------------
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "polaris.fullname" . }}-bootstrap
+  name: {{ printf "%s-bootstrap" (include "polaris.fullname" .) | trunc 52 | trimSuffix "-" }}-{{ .Release.Revision }}
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
-  annotations:
-    "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-weight": "5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
   ttlSecondsAfterFinished: 120
   template:
@@ -102,8 +99,16 @@ spec:
               trap 'rc=$?; [ "$rc" -ne 0 ] && echo "ERROR: bootstrap failed during [$STAGE] (curl/exit code $rc)" >&2' EXIT
 
               STAGE="waiting for Polaris readiness"
+              # Bounded, so a Polaris that never comes up fails the attempt and
+              # the Job's backoffLimit retries it, instead of hanging forever.
               echo "Waiting for Polaris to become ready..."
+              TRIES=0
               until curl -sf "http://{{ include "polaris.fullname" . }}:{{ .Values.service.mgmtPort }}/q/health/ready" -o /dev/null 2>/dev/null; do
+                TRIES=$((TRIES + 1))
+                if [ "$TRIES" -ge 100 ]; then
+                  echo "ERROR: Polaris not ready after 5 minutes" >&2
+                  exit 1
+                fi
                 echo "  not ready yet, retrying in 3s..."
                 sleep 3
               done

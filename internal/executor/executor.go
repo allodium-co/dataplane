@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -34,11 +35,12 @@ type Config struct {
 	SparkIcebergCredential string
 	IcebergScope           string
 	CatalogName            string
-	Warehouse              string
 	S3Endpoint             string
-	S3AccessKey            string
-	S3SecretKey            string
 	S3Region               string
+	// S3CredentialsSecret names the Secret in Namespace holding the object
+	// store's static credentials. The agent never reads it: Trino and Spark
+	// pods get the keys through secretKeyRef env.
+	S3CredentialsSecret S3CredentialsSecret
 
 	// Query-path JWT authentication for Trino warehouses. These mirror the
 	// TenantSpec CRD's identity.* fields (charts/allodium-agent/crds/tenantspec.yaml:
@@ -110,6 +112,21 @@ type Config struct {
 	GatewayWorkspaceOrigin string
 }
 
+// S3CredentialsSecret is a Secret name and the data keys of the access key
+// and secret key in it. Empty keys default to access-key and secret-key.
+type S3CredentialsSecret struct {
+	Name         string
+	AccessKeyKey string
+	SecretKeyKey string
+}
+
+// The env vars the object-store credentials reach Trino and Spark pods as.
+// Both are what the AWS SDK's default chain reads.
+const (
+	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
+	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY" //nolint:gosec // an env var name, not a credential value
+)
+
 // k8sAPI is the k8s surface used by the executor. The concrete implementation
 // is *k8sclient.Client; tests inject a recording fake via newWithClient.
 type k8sAPI interface {
@@ -177,6 +194,32 @@ func (e *Executor) RunningWarehouseIDs(ctx context.Context) []string {
 		ids = append(ids, wID)
 	}
 	return ids
+}
+
+// checkS3CredentialsSecret refuses to start compute that could not reach the
+// object store.
+func (e *Executor) checkS3CredentialsSecret() error {
+	if e.cfg.S3CredentialsSecret.Name == "" {
+		return errors.New("object-store credentials Secret not configured (S3_CREDENTIALS_SECRET)")
+	}
+	return nil
+}
+
+// s3CredentialEnv is the container env that reads the object-store
+// credentials from S3CredentialsSecret.
+func (e *Executor) s3CredentialEnv() []map[string]any {
+	ref := e.cfg.S3CredentialsSecret
+	return []map[string]any{
+		secretKeyEnv(awsAccessKeyIDEnv, ref.Name, orDef(ref.AccessKeyKey, "access-key")),
+		secretKeyEnv(awsSecretAccessKeyEnv, ref.Name, orDef(ref.SecretKeyKey, "secret-key")),
+	}
+}
+
+func secretKeyEnv(envVar, secret, key string) map[string]any {
+	return map[string]any{
+		"name":      envVar,
+		"valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": secret, "key": key}},
+	}
 }
 
 func (e *Executor) applyResource(ctx context.Context, collectionPath, name string, body any) error {

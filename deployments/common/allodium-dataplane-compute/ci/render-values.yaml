@@ -1,0 +1,32 @@
+# Render fixture for .claude/scripts/gate.sh and .github/workflows/ci.yml,
+# never for an install. It sets what the Terraform module always sets and the
+# chart can't render without: the agent, the auth gateway, and the tenant
+# identity the gateway and Polaris verify tokens against. Placeholder values.
+allodium-agent:
+  enabled: true
+  gatewayDomain: lakehouse.example.com
+  gatewayWorkspaceOrigin: https://acme.app.example.com
+  controlPlaneTlsCaBundleSecretRef:
+    name: control-plane-ca
+    key: ca.crt
+  compute:
+    jwt:
+      issuer: https://keycloak.example.com/realms/render-check
+      audience: dataplane-render-check
+      jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+
+polaris:
+  oidc:
+    enabled: true
+    issuer: https://keycloak.example.com/realms/render-check
+    audience: dataplane-render-check
+    jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+    caSecretRef:
+      name: control-plane-ca
+      key: ca.crt
+
+gateway:
+  domain: lakehouse.example.com
+  workspaceOrigin: https://acme.app.example.com
+  tls:
+    secretName: dataplane-tls

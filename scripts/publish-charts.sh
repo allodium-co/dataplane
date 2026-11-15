@@ -12,6 +12,9 @@
 #
 # Only data-plane charts are published — control-plane charts
 # (allodium-controlplane + its subcharts) are never pushed to the registry.
+#
+# Works on a temporary copy of charts/ and deployments/common/, so the working
+# tree is left untouched.
 set -euo pipefail
 
 VERSION="${VERSION:?VERSION env var required, e.g. VERSION=0.3.0}"
@@ -19,9 +22,24 @@ REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-
 PUSH_FLAGS=()
 [ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 
+if ! yq --version 2>/dev/null | grep -q 'mikefarah/yq.* v4\.'; then
+  echo "error: needs mikefarah yq v4 (https://github.com/mikefarah/yq), found: $(yq --version 2>&1 || echo none)" >&2
+  exit 1
+fi
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT_DIR="$(mktemp -d)"
-trap 'rm -rf "$OUT_DIR"' EXIT
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+OUT_DIR="$WORK_DIR/out"
+COPY_ROOT="$WORK_DIR/src"
+mkdir -p "$OUT_DIR" "$COPY_ROOT/deployments"
+
+# Same relative layout as the repo: the umbrellas depend on
+# file://../../../charts/<chart>. The umbrellas' vendored charts/ dirs are
+# dropped so `helm dependency update` rebuilds them from the copy.
+cp -R "$REPO_ROOT/charts" "$COPY_ROOT/"
+cp -R "$REPO_ROOT/deployments/common" "$COPY_ROOT/deployments/"
+rm -rf "${COPY_ROOT:?}"/deployments/common/*/charts
 
 # Standalone charts published independently, keyed by their dependency name in
 # the umbrella Chart.yaml files (so we know which dependency version to bump).
@@ -32,14 +50,14 @@ trap 'rm -rf "$OUT_DIR"' EXIT
 # Adding a chart here (or a new image to publish-*-image.yml) creates a new
 # package and a new manual step; it is not covered by any existing flip.
 STANDALONE_CHARTS=(
-  "$REPO_ROOT/charts/polaris"
-  "$REPO_ROOT/charts/allodium-agent"
-  "$REPO_ROOT/charts/allodium-dataplane-postgres"
+  "$COPY_ROOT/charts/polaris"
+  "$COPY_ROOT/charts/allodium-agent"
+  "$COPY_ROOT/charts/allodium-dataplane-postgres"
 )
 
 UMBRELLAS=(
-  "$REPO_ROOT/deployments/common/allodium-dataplane-compute"
-  "$REPO_ROOT/deployments/common/allodium-dataplane-storage"
+  "$COPY_ROOT/deployments/common/allodium-dataplane-compute"
+  "$COPY_ROOT/deployments/common/allodium-dataplane-storage"
 )
 
 echo "==> Bumping standalone chart versions to $VERSION"
@@ -55,14 +73,14 @@ done
 # AppVersion, so spawned Spark Connect clusters use the image
 # .github/workflows/publish-spark-connect-image.yml publishes on this tag.
 echo "==> Pinning allodium-agent appVersion to $VERSION"
-yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/charts/allodium-agent/Chart.yaml"
+yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/charts/allodium-agent/Chart.yaml"
 
 # The compute umbrella runs the browser gateway's verifier (/app/authz) from
 # the same agent image, with the tag defaulting to the umbrella's own
 # appVersion. Pin it the same way, so the published umbrella runs the verifier
 # built from this tag rather than whatever "latest" points at.
 echo "==> Pinning allodium-dataplane-compute appVersion to $VERSION"
-yq -i ".appVersion = \"$VERSION\"" "$REPO_ROOT/deployments/common/allodium-dataplane-compute/Chart.yaml"
+yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/deployments/common/allodium-dataplane-compute/Chart.yaml"
 
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
 for u in "${UMBRELLAS[@]}"; do
@@ -85,7 +103,8 @@ done
 
 echo "==> Pushing to oci://$REGISTRY"
 for pkg in "$OUT_DIR"/*.tgz; do
-  helm push "$pkg" "oci://$REGISTRY" "${PUSH_FLAGS[@]}"
+  # The +-guard keeps an empty array from tripping `set -u` in macOS bash 3.2.
+  helm push "$pkg" "oci://$REGISTRY" ${PUSH_FLAGS[@]+"${PUSH_FLAGS[@]}"}
 done
 
 echo "==> Published:"

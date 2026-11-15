@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/allodium-co/dataplane/internal/executor"
 )
 
 // validEnv is the smallest env that satisfies every required var. Each test
@@ -199,10 +201,10 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_ICEBERG_CREDENTIAL"] = "spark-cred"
 	env["ICEBERG_SCOPE"] = "scope"
 	env["CATALOG_NAME"] = "catalog"
-	env["WAREHOUSE"] = "wh-1"
 	env["S3_ENDPOINT"] = "https://s3.example"
-	env["S3_ACCESS_KEY"] = "ak"
-	env["S3_SECRET_KEY"] = "sk"
+	env["S3_CREDENTIALS_SECRET"] = "object-store-credentials"
+	env["S3_CREDENTIALS_ACCESS_KEY_KEY"] = "access-key"
+	env["S3_CREDENTIALS_SECRET_KEY_KEY"] = "secret-key"
 	env["S3_REGION"] = "eu-se-1"
 	env["TRINO_JWT_ISSUER"] = "issuer"
 	env["TRINO_JWT_AUDIENCE"] = "audience"
@@ -296,17 +298,16 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	if cfg.Executor.CatalogName != env["CATALOG_NAME"] {
 		t.Errorf("Executor.CatalogName = %q, want %q", cfg.Executor.CatalogName, env["CATALOG_NAME"])
 	}
-	if cfg.Executor.Warehouse != env["WAREHOUSE"] {
-		t.Errorf("Executor.Warehouse = %q, want %q", cfg.Executor.Warehouse, env["WAREHOUSE"])
-	}
 	if cfg.Executor.S3Endpoint != env["S3_ENDPOINT"] {
 		t.Errorf("Executor.S3Endpoint = %q, want %q", cfg.Executor.S3Endpoint, env["S3_ENDPOINT"])
 	}
-	if cfg.Executor.S3AccessKey != env["S3_ACCESS_KEY"] {
-		t.Errorf("Executor.S3AccessKey = %q, want %q", cfg.Executor.S3AccessKey, env["S3_ACCESS_KEY"])
+	wantCreds := executor.S3CredentialsSecret{
+		Name:         env["S3_CREDENTIALS_SECRET"],
+		AccessKeyKey: env["S3_CREDENTIALS_ACCESS_KEY_KEY"],
+		SecretKeyKey: env["S3_CREDENTIALS_SECRET_KEY_KEY"],
 	}
-	if cfg.Executor.S3SecretKey != env["S3_SECRET_KEY"] {
-		t.Errorf("Executor.S3SecretKey = %q, want %q", cfg.Executor.S3SecretKey, env["S3_SECRET_KEY"])
+	if cfg.Executor.S3CredentialsSecret != wantCreds {
+		t.Errorf("Executor.S3CredentialsSecret = %+v, want %+v", cfg.Executor.S3CredentialsSecret, wantCreds)
 	}
 	if cfg.Executor.S3Region != env["S3_REGION"] {
 		t.Errorf("Executor.S3Region = %q, want %q", cfg.Executor.S3Region, env["S3_REGION"])

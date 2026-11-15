@@ -2,17 +2,17 @@
 # scripts/integration-test.sh — Tier-1 integration test for the data plane.
 #
 # Brings up the full query stack in containers (test/integration/compose.yaml):
-#   MinIO → Polaris (Iceberg REST) → Trino
+#   object store → Polaris (Iceberg REST) → Trino
 # then runs the environment-agnostic gates:
 #   scripts/seed-data.sh  (load TPC-H as Iceberg tables via Polaris)
 # and tears the stack down.
 #
-# Object storage is bring-your-own. By default an ephemeral MinIO is started.
-# To validate against an existing S3-compatible store instead, set:
-#   EXTERNAL_S3=1
-#   S3_ENDPOINT=https://...           (host-reachable endpoint, used by seed)
-#   S3_ENDPOINT_INTERNAL=https://...  (container-reachable endpoint, if different)
-#   S3_ACCESS_KEY=... S3_SECRET_KEY=... S3_BUCKET=... S3_REGION=...
+# By default the object store is an ephemeral RustFS with random credentials.
+# To test against an existing S3-compatible store with an existing bucket:
+#   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
+#   EXTERNAL_S3=1 scripts/integration-test.sh
+# S3_ENDPOINT must be reachable from the host and the containers; set
+# S3_ENDPOINT_INTERNAL when the containers need a different URL.
 #
 # Flags (env):
 #   KEEP_UP=1     leave the stack running after the test (skip teardown)
@@ -28,30 +28,41 @@ COMPOSE_FILE="${COMPOSE_DIR}/compose.yaml"
 # ── pick free host ports (so this can run alongside a dev stack) ─────────────
 # Each can be pinned via env; otherwise we probe upward from the default until
 # a free port is found. This keeps the test isolated — no need to tear down a
-# running dev MinIO/UC/Trino first.
+# running dev stack first.
 port_free() { ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
 pick_port() {
   local p="$1"
   while ! port_free "$p"; do p=$((p + 1)); done
   echo "$p"
 }
-export MINIO_HOST_PORT="${MINIO_HOST_PORT:-$(pick_port 19000)}"
-export MINIO_CONSOLE_PORT="${MINIO_CONSOLE_PORT:-$(pick_port 19001)}"
+export RUSTFS_HOST_PORT="${RUSTFS_HOST_PORT:-$(pick_port 19000)}"
 export ICEBERG_HOST_PORT="${ICEBERG_HOST_PORT:-$(pick_port 18890)}"
 export POLARIS_HOST_PORT="${POLARIS_HOST_PORT:-$(pick_port 18181)}"
 export TRINO_HOST_PORT="${TRINO_HOST_PORT:-$(pick_port 18889)}"
 
-# ── object-store config (MinIO defaults; override for BYO S3) ────────────────
-export S3_ACCESS_KEY="${S3_ACCESS_KEY:-minioadmin}"
-export S3_SECRET_KEY="${S3_SECRET_KEY:-minioadmin}"
-export S3_BUCKET="${S3_BUCKET:-lakehouse}"
-export S3_REGION="${S3_REGION:-us-east-1}"
-# Endpoint reachable from the host (used by seed-data.py over the published port).
-export S3_ENDPOINT="${S3_ENDPOINT:-http://localhost:${MINIO_HOST_PORT}}"
-# Endpoint reachable from inside the compose network (used by the services).
-export S3_ENDPOINT_INTERNAL="${S3_ENDPOINT_INTERNAL:-http://minio:9000}"
-
+# ── object-store config ──────────────────────────────────────────────────────
 EXTERNAL_S3="${EXTERNAL_S3:-0}"
+if [[ "${EXTERNAL_S3}" == "1" ]]; then
+  for var in S3_ENDPOINT S3_REGION S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+    if [[ -z "${!var:-}" ]]; then
+      echo "ERROR: EXTERNAL_S3=1 needs ${var}. Load the object store settings first:" >&2
+      echo "  set -a; . ~/.config/allodium/s3/<tenant>.env; set +a" >&2
+      exit 1
+    fi
+  done
+  export S3_ENDPOINT_INTERNAL="${S3_ENDPOINT_INTERNAL:-${S3_ENDPOINT}}"
+else
+  # Ephemeral RustFS: ignore any S3_* already in the environment.
+  S3_ACCESS_KEY_ID="it-$(openssl rand -hex 8)"
+  S3_SECRET_ACCESS_KEY="$(openssl rand -hex 20)"
+  export S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY
+  export S3_BUCKET="lakehouse"
+  export S3_REGION="us-east-1"
+  # Reachable from the host (seed-data.py, over the published port).
+  export S3_ENDPOINT="http://localhost:${RUSTFS_HOST_PORT}"
+  # Reachable from inside the compose network (the services).
+  export S3_ENDPOINT_INTERNAL="http://rustfs:9000"
+fi
 
 # Host-published service URLs consumed by seed-data.sh.
 export POLARIS_URL="${POLARIS_URL:-http://localhost:${POLARIS_HOST_PORT}}"
@@ -76,10 +87,13 @@ fi
 
 compose() { "${COMPOSE_CMD[@]}" -f "${COMPOSE_FILE}" "$@"; }
 
-# Bring only the services we need up; skip minio for external S3.
+# Bring only the services we need up; skip RustFS for an external store.
 SERVICES=(polaris trino)
-if [[ "${EXTERNAL_S3}" != "1" ]]; then
-  SERVICES=(minio createbuckets "${SERVICES[@]}")
+UP_FLAGS=(-d)
+if [[ "${EXTERNAL_S3}" == "1" ]]; then
+  UP_FLAGS+=(--no-deps)
+else
+  SERVICES=(rustfs createbucket "${SERVICES[@]}")
 fi
 
 teardown() {
@@ -115,10 +129,10 @@ wait_for() {
 # ── run ──────────────────────────────────────────────────────────────────────
 echo "==> Using: ${COMPOSE_CMD[*]}"
 echo "==> Object store: ${S3_ENDPOINT} (internal ${S3_ENDPOINT_INTERNAL}), bucket ${S3_BUCKET}"
-echo "==> Host ports: Polaris ${POLARIS_HOST_PORT}, Trino ${TRINO_HOST_PORT}, MinIO ${MINIO_HOST_PORT}/${MINIO_CONSOLE_PORT}"
+echo "==> Host ports: Polaris ${POLARIS_HOST_PORT}, Trino ${TRINO_HOST_PORT}, RustFS ${RUSTFS_HOST_PORT}"
 echo ""
 echo "==> Starting stack: ${SERVICES[*]}"
-compose up -d "${SERVICES[@]}"
+compose up "${UP_FLAGS[@]}" "${SERVICES[@]}"
 
 echo ""
 echo "==> Waiting for services to become healthy"

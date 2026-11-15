@@ -1,6 +1,6 @@
 ---
 name: helm-charts
-description: How this repo's Helm charts are built, layered and tested — subcharts under charts/, the two published umbrellas under deployments/common/, base/local values overlays, helm-unittest, and the security checklist every chart change is reviewed against. Use before changing any chart, values file or chart test in the dataplane repo.
+description: How this repo's Helm charts are built, layered and tested — subcharts under charts/, the two published umbrellas under deployments/common/, their render fixtures, helm-unittest, and the security checklist every chart change is reviewed against. Use before changing any chart, values file or chart test in the dataplane repo.
 ---
 
 # Helm charts in dataplane
@@ -10,11 +10,10 @@ description: How this repo's Helm charts are built, layered and tested — subch
 | Path | What | Published? |
 |---|---|---|
 | `charts/polaris`, `allodium-agent`, `allodium-dataplane-postgres` | Subcharts. The agent spawns Trino warehouses and Spark Connect clusters at runtime; neither has a chart | Yes, to GHCR, standalone and inside an umbrella |
-| `charts/keda`, `charts/minio` | Dev/cluster infra (minio is dev-only; customers bring S3) | No |
+| `charts/keda` | Cluster infra | No |
 | `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + agent, plus NetworkPolicies | Yes — what customers install |
 | `deployments/common/allodium-dataplane-storage` | Umbrella: postgres | Yes |
-| `deployments/data-plane/base/*-values.yaml` | Public defaults layered on the umbrellas | Repo only |
-| `deployments/data-plane/local/*-values.yaml` | Local-kind overlay on top of base | Repo only |
+| `deployments/common/<umbrella>/ci/render-values.yaml` | Values the gate renders the umbrella with: what the module always sets and the chart requires | Ships in the chart, never installed |
 
 The umbrellas pull subcharts with `file://../../../charts/<name>`. The
 dependency pins in the umbrella `Chart.yaml` must match each subchart's
@@ -22,7 +21,10 @@ dependency pins in the umbrella `Chart.yaml` must match each subchart's
 the tag's version (see `release-pipeline`), so between releases the pins only
 need to agree with each other.
 
-## A value lives in up to four places
+Nothing installs the umbrellas with plain `helm`: customers and `make up-tenant`
+both go through `terraform/modules/data-plane`.
+
+## A value lives in up to three places
 
 When you add or rename a value, follow it through every layer that sets it:
 
@@ -30,8 +32,7 @@ When you add or rename a value, follow it through every layer that sets it:
 2. `deployments/common/<umbrella>/values.yaml` — under the subchart's key
    (`polaris:`, `allodium-agent:`…). `fullnameOverride` is set here so service
    names stay stable across release names; don't remove it.
-3. `deployments/data-plane/base/` and `local/` — environment defaults.
-4. `terraform/modules/data-plane/main.tf` — the `yamlencode({...})` values the
+3. `terraform/modules/data-plane/main.tf` — the `yamlencode({...})` values the
    customer module passes. If customers should be able to set it, it also needs
    a variable in `variables.tf` (see `terraform-module`).
 
@@ -99,10 +100,11 @@ Run the checks:
 .claude/scripts/gate.sh helm            # lint all, unittest, render both umbrellas
 helm unittest charts/allodium-agent     # one chart, fast
 helm template t deployments/common/allodium-dataplane-compute \
-  -f deployments/data-plane/base/allodium-dataplane-compute-values.yaml \
-  --set allodium-agent.enabled=true | less   # eyeball a render
+  -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml \
+  | less                                # eyeball a render
 ```
 
-The agent subchart is disabled by default in the umbrella. To render its
-templates in the composed install, pass `--set allodium-agent.enabled=true`,
+The agent subchart is disabled by default in the umbrella. The compute
+fixture enables it, together with the auth gateway and the identity the
+gateway requires. Without the fixture, pass `--set allodium-agent.enabled=true`,
 the same way the release smoke test does.

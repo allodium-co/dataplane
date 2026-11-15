@@ -4,8 +4,8 @@
 # Usage:  bash scripts/build-spark-connect.sh
 #
 # The resulting image (localhost/spark-connect:4.0.0) is what the agent spawns
-# Spark Connect clusters from in local kind (allodium-agent.compute.sparkImage
-# in deployments/data-plane/local).
+# Spark Connect clusters from in local kind (make up-tenant passes it as the
+# module's spark_image).
 
 set -euo pipefail
 

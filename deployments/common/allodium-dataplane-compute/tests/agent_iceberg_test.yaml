@@ -1,0 +1,35 @@
+suite: agent iceberg catalog
+templates:
+  - charts/allodium-agent/templates/deployment.yaml
+tests:
+  - it: points the agent at this chart's Polaris by default
+    set:
+      allodium-agent.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ICEBERG_REST_URL
+            value: http://polaris:8181/api/catalog
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ICEBERG_SCOPE
+            value: PRINCIPAL_ROLE:ALL
+
+  - it: lets an install override the catalog URL and scope
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.icebergRestUrl: https://catalog.acme.internal/api/catalog
+      allodium-agent.compute.icebergScope: PRINCIPAL_ROLE:engines
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ICEBERG_REST_URL
+            value: https://catalog.acme.internal/api/catalog
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ICEBERG_SCOPE
+            value: PRINCIPAL_ROLE:engines

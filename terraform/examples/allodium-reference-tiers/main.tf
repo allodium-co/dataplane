@@ -52,6 +52,9 @@ module "data_plane" {
   s3_access_key = var.s3_access_key
   s3_secret_key = var.s3_secret_key
   s3_region     = var.s3_region
+  s3_bucket     = var.s3_bucket
+
+  object_store_cidrs = var.object_store_cidrs
 
   postgres_password     = var.postgres_password
   postgres_storage_size = var.postgres_storage_size
@@ -59,6 +62,7 @@ module "data_plane" {
 
   control_plane_endpoint = var.control_plane_endpoint
   control_plane_cidrs    = var.control_plane_cidrs
+  api_server_cidrs       = var.api_server_cidrs
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
   agent_id               = var.agent_id

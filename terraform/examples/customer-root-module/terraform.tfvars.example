@@ -5,8 +5,21 @@ s3_endpoint   = "https://s3.example.com"
 s3_access_key = "CHANGE_ME"
 s3_secret_key = "CHANGE_ME"
 s3_region     = "us-east-1"
+s3_bucket     = "CHANGE_ME"
+
+# What the s3_endpoint host resolves to, each address as /32 (or /128 for
+# IPv6), or your provider's published ranges. Only Polaris, Trino and Spark
+# may reach the object store, and only at these CIDRs.
+object_store_cidrs = ["CHANGE_ME/32"]
 
 postgres_password = "CHANGE_ME"
+
+# Your cluster's Kubernetes API server endpoint IP(s), each as /32 (or /128 for
+# IPv6), from:
+#   kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'
+# Not the kubernetes Service ClusterIP. On a managed cluster, the control-plane
+# or API load-balancer CIDR.
+api_server_cidrs = ["CHANGE_ME/32"]
 
 # Services are served at <name>.lakehouse.acme.internal. Point DNS for
 # *.lakehouse.acme.internal at your cluster's ingress.

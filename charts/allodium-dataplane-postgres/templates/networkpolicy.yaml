@@ -1,3 +1,7 @@
+# Admit only Polaris to Postgres, on 5432: its server and its schema
+# bootstrap Job, from the compute namespace (networkPolicy.clientNamespace).
+# Nothing else gets in: not other pods in this namespace, not the agent or
+# users' Trino and Spark pods in the compute namespace, not the control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -10,17 +14,19 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Same namespace — allows Polaris bootstrap jobs and intra-tenant services
-    - from:
-        - podSelector: {}
-      ports:
-        - protocol: TCP
-          port: 5432
-    # allodium-controlplane — Keycloak and control-plane services
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: allodium-controlplane
+              kubernetes.io/metadata.name: {{ required "networkPolicy.clientNamespace is required" .Values.networkPolicy.clientNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ required "networkPolicy.clientName is required" .Values.networkPolicy.clientName }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values:
+                  - server
+                  - schema-bootstrap
       ports:
         - protocol: TCP
           port: 5432

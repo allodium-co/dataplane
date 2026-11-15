@@ -2,11 +2,16 @@
 """
 Seed lakehouse.tpch with TPC-H sample data as native Iceberg tables.
 
-Writes Iceberg tables to MinIO using pyiceberg's RestCatalog pointed at
-Apache Polaris. Polaris stores the table metadata and exposes it to Trino
-via the 'lakehouse' Iceberg REST catalog.
+Writes Iceberg tables to the object store using pyiceberg's RestCatalog
+pointed at Apache Polaris. Polaris stores the table metadata and exposes it to
+Trino via the 'lakehouse' Iceberg REST catalog.
+
+The object store comes from the environment: S3_ENDPOINT, S3_REGION,
+S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (S3_FORCE_PATH_STYLE
+optional, default true). S3_ENDPOINT must be reachable from where this runs.
 
 Usage:
+    set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
     python3 scripts/seed-data.py
 """
 import http.client
@@ -27,13 +32,24 @@ ICEBERG_REST_URL = os.environ.get("ICEBERG_REST_URL", f"{POLARIS_URL}/api/catalo
 # TRINO_URL must reach a Trino warehouse you created in the workspace: the data
 # plane runs no Trino of its own. TPC-H rows are read from its tpch catalog.
 TRINO_URL = os.environ.get("TRINO_URL", "http://localhost:8889")
-# Object store is bring-your-own: every setting is env-driven with a MinIO
-# default. S3_ENDPOINT must be reachable from wherever this script runs.
-MINIO_ENDPOINT = os.environ.get("S3_ENDPOINT", "http://localhost:9000")
-MINIO_KEY = os.environ.get("S3_ACCESS_KEY", "minioadmin")
-MINIO_SECRET = os.environ.get("S3_SECRET_KEY", "minioadmin")
-S3_REGION = os.environ.get("S3_REGION", "us-east-1")
-BUCKET = os.environ.get("S3_BUCKET", "lakehouse")
+
+
+def require_env(name):
+    value = os.environ.get(name, "")
+    if not value:
+        sys.exit(
+            f"seed-data.py: {name} is not set. Load the object store settings first:\n"
+            "  set -a; . ~/.config/allodium/s3/<tenant>.env; set +a"
+        )
+    return value
+
+
+S3_ENDPOINT = require_env("S3_ENDPOINT")
+S3_REGION = require_env("S3_REGION")
+S3_BUCKET = require_env("S3_BUCKET")
+S3_ACCESS_KEY_ID = require_env("S3_ACCESS_KEY_ID")
+S3_SECRET_ACCESS_KEY = require_env("S3_SECRET_ACCESS_KEY")
+S3_PATH_STYLE = os.environ.get("S3_FORCE_PATH_STYLE", "true").lower()
 POLARIS_CREDENTIAL = os.environ.get("POLARIS_CREDENTIAL", "root:s3cr3t")
 POLARIS_SCOPE = os.environ.get("POLARIS_SCOPE", "PRINCIPAL_ROLE:ALL")
 CATALOG_NAME = os.environ.get("CATALOG_NAME", "lakehouse")
@@ -164,19 +180,18 @@ def make_iceberg_catalog():
             "credential": POLARIS_CREDENTIAL,
             "scope": POLARIS_SCOPE,
             "warehouse": CATALOG_NAME,
-            "s3.endpoint": MINIO_ENDPOINT,
-            "s3.access-key-id": MINIO_KEY,
-            "s3.secret-access-key": MINIO_SECRET,
-            "s3.path-style-access": "true",
+            "s3.endpoint": S3_ENDPOINT,
+            "s3.access-key-id": S3_ACCESS_KEY_ID,
+            "s3.secret-access-key": S3_SECRET_ACCESS_KEY,
+            "s3.path-style-access": S3_PATH_STYLE,
             "s3.region": S3_REGION,
         }
     )
-    # Polaris's /v1/config response may return its internal cluster hostname
-    # (e.g. "http://minio:9000") in the overrides section, which pyiceberg
-    # applies on top of the client-supplied properties.  Force the locally
-    # reachable endpoint so pyarrow can actually write to MinIO.
-    catalog.properties["s3.endpoint"] = MINIO_ENDPOINT
-    catalog.properties["s3.path-style-access"] = "true"
+    # Polaris's /v1/config response may return its in-cluster endpoint in the
+    # overrides section, which pyiceberg applies on top of the client-supplied
+    # properties. Force the endpoint this script can reach.
+    catalog.properties["s3.endpoint"] = S3_ENDPOINT
+    catalog.properties["s3.path-style-access"] = S3_PATH_STYLE
     return catalog
 
 
@@ -284,7 +299,7 @@ TRINO_ARROW_COLUMNS = {
 
 
 # ---------------------------------------------------------------------------
-# Seed a single table: write Iceberg to MinIO via Polaris REST catalog
+# Seed a single table: write Iceberg to the object store via Polaris REST catalog
 # ---------------------------------------------------------------------------
 
 def seed_table(catalog, name, arrow_data):
@@ -298,18 +313,17 @@ def seed_table(catalog, name, arrow_data):
     except Exception:
         pass  # table didn't exist yet
 
-    print(f"  Writing {len(arrow_data)} rows as Iceberg to MinIO via Polaris...", flush=True)
+    print(f"  Writing {len(arrow_data)} rows as Iceberg to {S3_ENDPOINT} via Polaris...", flush=True)
     table = catalog.create_table(f"tpch.{name}", schema=schema)
-    # Polaris embeds its internal cluster hostname AND vended STS credentials
-    # (including a session-token MinIO rejects) in the table-metadata properties
-    # that seed the FileIO.  Build a clean FileIO from scratch using only the
-    # static local credentials so neither the wrong endpoint nor any session
-    # token leaks in from the catalog response.
+    # Polaris embeds its in-cluster endpoint AND vended STS credentials
+    # (including a session token the store may reject) in the table-metadata
+    # properties that seed the FileIO. Build a clean FileIO from the static
+    # credentials so neither leaks in from the catalog response.
     table.io = load_file_io({
-        "s3.endpoint": MINIO_ENDPOINT,
-        "s3.path-style-access": "true",
-        "s3.access-key-id": MINIO_KEY,
-        "s3.secret-access-key": MINIO_SECRET,
+        "s3.endpoint": S3_ENDPOINT,
+        "s3.path-style-access": S3_PATH_STYLE,
+        "s3.access-key-id": S3_ACCESS_KEY_ID,
+        "s3.secret-access-key": S3_SECRET_ACCESS_KEY,
         "s3.region": S3_REGION,
     })
     table.append(arrow_data)
@@ -331,7 +345,7 @@ def main():
     except Exception:
         print("  tpch namespace already exists.")
 
-    print("\n==> Writing Iceberg tables to MinIO via Polaris")
+    print(f"\n==> Writing Iceberg tables to {S3_ENDPOINT} (bucket {S3_BUCKET}) via Polaris")
 
     seed_table(catalog, "nation", gen_nation())
     seed_table(catalog, "region", gen_region())

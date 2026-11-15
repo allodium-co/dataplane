@@ -2,12 +2,17 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 // newTestExecutor builds an Executor with no live k8s client — shared by the
@@ -15,6 +20,8 @@ import (
 func newTestExecutor(cfg Config) *Executor {
 	return &Executor{cfg: cfg}
 }
+
+var testS3Creds = S3CredentialsSecret{Name: "object-store-credentials", AccessKeyKey: "access-key", SecretKeyKey: "secret-key"}
 
 // TestRunningWarehouseIDs covers every branch of the read path: a k8s-level
 // error, a non-200 status, an unparseable body, and a mixed items list where
@@ -252,6 +259,118 @@ func TestSparkClusterPhase(t *testing.T) {
 			}
 			if len(fake.gets) != 1 || fake.gets[0] != wantPath {
 				t.Errorf("gets = %v, want exactly [%s]", fake.gets, wantPath)
+			}
+		})
+	}
+}
+
+// Values the agent's own process environment carries in these tests. They must
+// never show up in anything the agent sends to the API server.
+const (
+	agentEnvAccessKey = "agent-env-access-key-leak-0001"
+	agentEnvSecretKey = "agent-env-secret-leak-0001"
+)
+
+// s3KeyLiteral matches an object-store key property set to anything other
+// than a ${...} reference, in Trino catalog, Spark conf or JVM option syntax.
+var s3KeyLiteral = regexp.MustCompile(`(aws-access-key|aws-secret-key|access-key-id|secret-access-key|s3a\.access\.key|s3a\.secret\.key|aws\.accessKeyId|aws\.secretAccessKey)=([^$]|\$[^{]|$)`)
+
+func assertNoS3KeyLiteral(t *testing.T, path string, body []byte) {
+	t.Helper()
+	for _, v := range []string{agentEnvAccessKey, agentEnvSecretKey} {
+		if strings.Contains(string(body), v) {
+			t.Errorf("POST %s carries the agent's own env value %q", path, v)
+		}
+	}
+	if m := s3KeyLiteral.Find(body); m != nil {
+		t.Errorf("POST %s sets an object-store key to a literal: %q", path, m)
+	}
+}
+
+// assertS3SecretRefEnv checks that the named container in a posted
+// Deployment reads both keys from testS3Creds.
+func assertS3SecretRefEnv(t *testing.T, body []byte, container string) {
+	t.Helper()
+	var dep struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Name string           `json:"name"`
+						Env  []map[string]any `json:"env"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		t.Fatal(err)
+	}
+	want := []map[string]any{
+		{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "object-store-credentials", "key": "access-key"}}},
+		{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "object-store-credentials", "key": "secret-key"}}},
+	}
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		if c.Name != container {
+			continue
+		}
+		for _, w := range want {
+			if !slices.ContainsFunc(c.Env, func(e map[string]any) bool { return reflect.DeepEqual(e, w) }) {
+				t.Errorf("container %s env lacks %v; got %v", container, w, c.Env)
+			}
+		}
+		return
+	}
+	t.Errorf("no container %q in deployment", container)
+}
+
+func TestS3CredentialEnv_DefaultKeys(t *testing.T) {
+	cases := []struct {
+		name    string
+		ref     S3CredentialsSecret
+		wantAK  string
+		wantSK  string
+		wantSec string
+	}{
+		{"explicit keys", S3CredentialsSecret{Name: "s3", AccessKeyKey: "ak", SecretKeyKey: "sk"}, "ak", "sk", "s3"},
+		{"default keys", S3CredentialsSecret{Name: "s3"}, "access-key", "secret-key", "s3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestExecutor(Config{S3CredentialsSecret: tc.ref}).s3CredentialEnv()
+			want := []map[string]any{
+				secretKeyEnv("AWS_ACCESS_KEY_ID", tc.wantSec, tc.wantAK),
+				secretKeyEnv("AWS_SECRET_ACCESS_KEY", tc.wantSec, tc.wantSK),
+			}
+			if !reflect.DeepEqual(env, want) {
+				t.Errorf("env = %v, want %v", env, want)
+			}
+		})
+	}
+}
+
+// TestEnsureRunning_S3CredentialsSecretRequired pins that neither engine
+// starts without the Secret name, and that nothing reaches the API server.
+func TestEnsureRunning_S3CredentialsSecretRequired(t *testing.T) {
+	cfg := testCfg()
+	cfg.S3CredentialsSecret = S3CredentialsSecret{}
+	cases := map[string]func(e *Executor) error{
+		"warehouse": func(e *Executor) error {
+			return e.EnsureWarehouseRunning(context.Background(), domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2})
+		},
+		"spark cluster": func(e *Executor) error {
+			return e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := &recordingK8s{}
+			err := run(newWithClient(cfg, fake))
+			if err == nil || !strings.Contains(err.Error(), "S3_CREDENTIALS_SECRET") {
+				t.Fatalf("want error naming S3_CREDENTIALS_SECRET, got %v", err)
+			}
+			if len(fake.posts)+len(fake.deletes)+len(fake.patches)+len(fake.gets) != 0 {
+				t.Errorf("rejected config made k8s calls: %+v", fake)
 			}
 		})
 	}

@@ -100,6 +100,9 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 	if err := e.checkSparkExecutorServiceAccount(); err != nil {
 		return err
 	}
+	if err := e.checkS3CredentialsSecret(); err != nil {
+		return err
+	}
 	return e.createSparkClusterResources(ctx, c, auth)
 }
 
@@ -237,27 +240,23 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 			"spark.sql.catalog.%s.s3.endpoint=%s\n"+
 			"spark.sql.catalog.%s.s3.path-style-access=true\n"+
 			"spark.sql.catalog.%s.s3.region=%s\n"+
-			"spark.sql.catalog.%s.s3.access-key-id=%s\n"+
-			"spark.sql.catalog.%s.s3.secret-access-key=%s\n"+
 			"spark.hadoop.fs.s3a.endpoint=%s\n"+
 			"spark.hadoop.fs.s3a.endpoint.region=%s\n"+
-			"spark.hadoop.fs.s3a.access.key=%s\n"+
-			"spark.hadoop.fs.s3a.secret.key=%s\n"+
 			"spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider\n"+
 			"spark.hadoop.fs.s3a.path.style.access=true\n"+
 			"spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem\n"+
 			"spark.jars=/opt/spark/jars/hadoop-aws-3.4.1.jar,/opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar,/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.2.jar,/opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar\n"+
 			"spark.driver.extraClassPath=/opt/spark/jars/hadoop-aws-3.4.1.jar:/opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar:/opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar\n"+
 			"spark.jars.ivy=/tmp/.ivy\n"+
-			"spark.driver.extraJavaOptions=-Divy.cache.dir=/tmp/.ivy -Divy.home=/tmp/.ivy -Daws.region=%s -Daws.accessKeyId=%s -Daws.secretAccessKey=%s\n",
+			"spark.driver.extraJavaOptions=-Divy.cache.dir=/tmp/.ivy -Divy.home=/tmp/.ivy -Daws.region=%s\n",
 		k8sMaster,
 		e.cfg.SparkImage, e.cfg.SparkServiceAccount, e.cfg.Namespace,
 		instances, memory, cores,
-		cat, cat, cat, e.cfg.IcebergRestURL, cat, e.cfg.Warehouse,
+		cat, cat, cat, e.cfg.IcebergRestURL, cat, cat,
 		cat, e.cfg.SparkIcebergCredential, cat, e.cfg.IcebergScope,
-		cat, cat, e.cfg.S3Endpoint, cat, cat, region, cat, e.cfg.S3AccessKey, cat, e.cfg.S3SecretKey,
-		e.cfg.S3Endpoint, region, e.cfg.S3AccessKey, e.cfg.S3SecretKey,
-		region, e.cfg.S3AccessKey, e.cfg.S3SecretKey,
+		cat, cat, e.cfg.S3Endpoint, cat, cat, region,
+		e.cfg.S3Endpoint, region,
+		region,
 	)
 
 	data := map[string]string{
@@ -300,6 +299,25 @@ func (e *Executor) sparkExecutorIsolationConf() string {
 		"spark.kubernetes.driver.ownPersistentVolumeClaim=false\n"
 }
 
+// sparkS3CredentialConf passes the object-store credentials to Spark as
+// --conf values the driver's shell expands from its secretKeyRef env. Spark
+// sends its conf to executors over its own RPC, so executors need neither the
+// Secret nor the keys in their pod spec, which the admission policy forbids,
+// and the keys are never written to the ConfigMap.
+func (e *Executor) sparkS3CredentialConf() string {
+	cat := e.cfg.CatalogName
+	conf := ""
+	for _, kv := range [][2]string{
+		{"spark.sql.catalog." + cat + ".s3.access-key-id", awsAccessKeyIDEnv},
+		{"spark.sql.catalog." + cat + ".s3.secret-access-key", awsSecretAccessKeyEnv},
+		{"spark.hadoop.fs.s3a.access.key", awsAccessKeyIDEnv},
+		{"spark.hadoop.fs.s3a.secret.key", awsSecretAccessKeyEnv},
+	} {
+		conf += ` --conf "` + kv[0] + `=${` + kv[1] + `}"`
+	}
+	return conf
+}
+
 func (e *Executor) buildScService(clusterID, pre string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1",
@@ -334,7 +352,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		"echo \"spark.driver.host=$(hostname -i | awk '{print $1}')\" >> /tmp/spark-conf/spark-defaults.conf && " +
 		"echo 'spark.driver.bindAddress=0.0.0.0' >> /tmp/spark-conf/spark-defaults.conf && " +
 		"export SPARK_CONF_DIR=/tmp/spark-conf && " +
-		"/opt/spark/sbin/start-connect-server.sh --wait"
+		"/opt/spark/sbin/start-connect-server.sh --wait" + e.sparkS3CredentialConf()
 	if len(c.Packages) > 0 {
 		startCmd += " --packages " + strings.Join(c.Packages, ",")
 	}
@@ -354,10 +372,10 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 	sparkContainer := map[string]any{
 		"name":            pre,
 		"image":           e.cfg.SparkImage,
-		"imagePullPolicy": "Never",
+		"imagePullPolicy": "IfNotPresent",
 		"command":         []string{"/bin/bash", "-c"},
 		"args":            []string{startCmd},
-		"env": []map[string]any{
+		"env": append([]map[string]any{
 			{"name": "SPARK_HOME", "value": "/opt/spark"},
 			{"name": "PYSPARK_PYTHON", "value": "/usr/bin/python3"},
 			{"name": "PYSPARK_DRIVER_PYTHON", "value": "/usr/bin/python3"},
@@ -367,7 +385,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 					"fieldRef": map[string]any{"fieldPath": "status.podIP"},
 				},
 			},
-		},
+		}, e.s3CredentialEnv()...),
 		"ports": []map[string]any{
 			{"name": sparkPortName, "containerPort": sparkPort, "protocol": "TCP"},
 		},

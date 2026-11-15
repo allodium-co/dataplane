@@ -13,14 +13,43 @@ locals {
     name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
     key  = "ca.crt"
   }
+
+  # Only non-empty overrides are passed, so an empty field keeps the chart's
+  # default instead of overriding it with "".
+  agent_image_values = merge(
+    var.agent_image.repository != "" ? { repository = var.agent_image.repository } : {},
+    var.agent_image.tag != "" ? { tag = var.agent_image.tag } : {},
+  )
+  spark_image_values = merge(
+    var.spark_image.repository != "" ? { sparkImageRepository = var.spark_image.repository } : {},
+    var.spark_image.tag != "" ? { sparkImageTag = var.spark_image.tag } : {},
+  )
+
+  postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
+
+  # The port the object-store egress rule opens: s3_endpoint's explicit port,
+  # else the scheme's default.
+  s3_endpoint_parts = regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", var.s3_endpoint)
+  object_store_port = tonumber(coalesce(local.s3_endpoint_parts[1], local.s3_endpoint_parts[0] == "https" ? "443" : "80"))
+
+  warehouse = "s3://${var.s3_bucket}"
 }
 
 resource "kubernetes_namespace" "pl_storage" {
-  metadata { name = "allodium-dataplane-storage" }
+  metadata { name = var.storage_namespace }
 }
 
 resource "kubernetes_namespace" "pl_compute" {
-  metadata { name = "allodium-dataplane-compute" }
+  metadata { name = var.compute_namespace }
+
+  lifecycle {
+    # Checked here because it spans two variables, which a variable's own
+    # validation can't do before Terraform 1.9.
+    precondition {
+      condition     = var.storage_namespace != var.compute_namespace
+      error_message = "storage_namespace and compute_namespace must differ. Postgres must not share a namespace with the agent and your users' Trino and Spark pods."
+    }
+  }
 }
 
 # Matches charts/allodium-agent's default controlPlaneTokenSecret (name:
@@ -33,6 +62,32 @@ resource "kubernetes_secret" "agent_token" {
 
   data = {
     token = var.enrollment_token
+  }
+}
+
+resource "kubernetes_secret" "polaris_db" {
+  metadata {
+    name      = "polaris-db-secret"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    password = var.postgres_password
+  }
+}
+
+# The only copy of the object-store keys in the cluster. Polaris, Trino and
+# the Spark drivers read them through secretKeyRef; the charts get only the
+# name.
+resource "kubernetes_secret" "object_store_credentials" {
+  metadata {
+    name      = "object-store-credentials"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    access-key = var.s3_access_key
+    secret-key = var.s3_secret_key
   }
 }
 
@@ -76,6 +131,9 @@ resource "helm_release" "pl_storage" {
           adminPassword = var.postgres_password
           createSecret  = true
         }
+        networkPolicy = {
+          clientNamespace = kubernetes_namespace.pl_compute.metadata[0].name
+        }
       }
     })
   ]
@@ -95,24 +153,28 @@ resource "helm_release" "pl_compute" {
     yamlencode({
       polaris = {
         s3 = {
-          endpoint  = var.s3_endpoint
-          accessKey = var.s3_access_key
-          secretKey = var.s3_secret_key
-          region    = var.s3_region
+          endpoint = var.s3_endpoint
+          region   = var.s3_region
+          credentialsSecret = {
+            name = kubernetes_secret.object_store_credentials.metadata[0].name
+          }
+        }
+        catalog = {
+          warehouse = local.warehouse
         }
         persistence = {
           type = "relational-jdbc"
           postgres = {
-            host           = "postgres.allodium-dataplane-storage.svc.cluster.local"
+            host           = local.postgres_host
             port           = 5432
             database       = "polaris_db"
             username       = "pgadmin"
-            passwordSecret = "polaris-db-secret"
+            passwordSecret = kubernetes_secret.polaris_db.metadata[0].name
           }
         }
         waitForPostgres = {
           enabled = true
-          host    = "postgres.allodium-dataplane-storage.svc.cluster.local"
+          host    = local.postgres_host
           port    = 5432
         }
         # Polaris verifies the user tokens the gateway forwards from
@@ -130,11 +192,13 @@ resource "helm_release" "pl_compute" {
           caSecretRef = local.control_plane_ca_ref
         }
       }
-      "allodium-agent" = {
+      "allodium-agent" = merge({
         enabled         = true
         controlPlaneUrl = var.control_plane_endpoint
+        controlPlaneTls = true
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
+        k8sNamespace    = kubernetes_namespace.pl_compute.metadata[0].name
         # The same Secret as polaris.oidc.caSecretRef above.
         controlPlaneTlsCaBundleSecretRef = local.control_plane_ca_ref
         # The agent writes the gateway's per-warehouse routes for this domain,
@@ -158,7 +222,16 @@ resource "helm_release" "pl_compute" {
         # identity (enforced by an Envoy jwt_authn sidecar, since Spark Connect
         # has no native JWKS validation), so one identity gets one auth switch
         # rather than a separate spark-specific toggle.
-        compute = {
+        #
+        # The agent writes the object-store endpoint into the Trino
+        # warehouses and Spark Connect clusters it starts, and references
+        # the credentials Secret from their pods.
+        compute = merge({
+          s3Endpoint = var.s3_endpoint
+          s3Region   = var.s3_region
+          s3CredentialsSecret = {
+            name = kubernetes_secret.object_store_credentials.metadata[0].name
+          }
           jwt = {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience
@@ -175,8 +248,8 @@ resource "helm_release" "pl_compute" {
           sparkAdmissionPolicy = {
             allowedPriorityClasses = var.spark_allowed_priority_classes
           }
-        }
-      }
+        }, local.spark_image_values)
+      }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {})
       # The data plane runs default-deny egress. The agent may dial the control
       # plane, and Trino warehouse coordinators, Spark Connect drivers and the
       # auth gateway may fetch the JWKS from its Keycloak (only when jwks_uri
@@ -187,10 +260,21 @@ resource "helm_release" "pl_compute" {
       # Empty falls back to an in-cluster namespace selector, valid ONLY for a
       # co-located same-cluster harness; off-cluster an empty list silently
       # blocks the agent from ever registering.
+      #
+      # objectStore opens the object store to the Polaris server, Trino
+      # warehouses and Spark Connect clusters only.
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
         }
+        apiServer = {
+          cidrs = var.api_server_cidrs
+        }
+        objectStore = {
+          cidrs = var.object_store_cidrs
+          ports = [local.object_store_port]
+        }
+        storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
       }
       # Browser access through the auth gateway at <name>.<dataplane_domain>:
       # the gateway (Envoy and the token verifier), its Valkey replay cache

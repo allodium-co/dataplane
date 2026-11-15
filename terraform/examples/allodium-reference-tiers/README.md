@@ -11,8 +11,8 @@ prd k8s     -> production
 ```
 
 This directory covers the **dev** and **uat** rungs. `local kind` is
-`terraform/harness/e2e-local` (driven by `scripts/e2e-published-tf.sh`, not meant to be
-run by hand). `prd` isn't included here — when a prd reference deploy is needed, add
+`terraform/harness/e2e-local` (driven by `scripts/tenant-tf.sh` through `make up-tenant`,
+not meant to be run by hand). `prd` isn't included here — when a prd reference deploy is needed, add
 `prd.tfvars.example` alongside `dev.tfvars.example` / `uat.tfvars.example`; the module
 wiring in `main.tf` does not need to change.
 
@@ -57,12 +57,14 @@ short version:
 | --- | --- | --- |
 | `kube_context` | yes | selects this tier's cluster |
 | `chart_version` | yes | dev floats on the newest pre-release build; uat pins the release candidate; prd pins the shipped release |
-| `s3_endpoint`, `s3_access_key`, `s3_secret_key` | yes | each tier has its own bucket/credentials so data never mixes across tiers |
+| `s3_endpoint`, `s3_access_key`, `s3_secret_key`, `s3_bucket` | yes | each tier has its own bucket/credentials so data never mixes across tiers |
+| `object_store_cidrs` | yes | follows each tier's `s3_endpoint` |
 | `postgres_password` | yes | per-tier credential |
 | `postgres_storage_size` | yes | dev runs smaller; uat sizes closer to prd |
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |
 | `jwt_issuer`, `jwt_audience`, `jwks_uri` / `jwks_json` | yes | each tier's workspace has its own tenant identity, issued in the same `*.auto.tfvars`; required, because the auth gateway verifies every browser request against it |
 | `control_plane_cidrs` | yes | each tier's control plane resolves to a different address |
+| `api_server_cidrs` | yes | each tier's cluster has its own API server endpoints |
 | `dataplane_domain`, `workspace_origin`, `tls` | yes | each tier has its own domain, wildcard certificate and workspace UI origin |
 | `kubeconfig_path` | structural | same path convention on every runner; `kube_context` is what actually changes cluster |
 | `chart_registry` | structural | same OCI registry for every tier |

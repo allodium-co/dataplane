@@ -1,0 +1,16 @@
+suite: schema bootstrap
+templates:
+  - templates/job-bootstrap-schema.yaml
+set:
+  persistence.type: relational-jdbc
+  persistence.postgres.host: postgres.example.svc.cluster.local
+  persistence.postgres.passwordSecret: polaris-db-secret
+tests:
+  - it: succeeds when the database already holds the schema
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'has already been bootstrapped.*exit 0'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'exit 1\s*$'

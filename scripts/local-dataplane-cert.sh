@@ -1,35 +1,26 @@
 #!/usr/bin/env bash
-# local-dataplane-cert.sh — issue a locally trusted certificate for the local
-# kind data plane's domain and load it into the cluster as the TLS Secret the
-# compute chart's gateway block points at
-# (deployments/data-plane/local/allodium-dataplane-compute-values.yaml).
+# local-dataplane-cert.sh — issue a locally trusted (mkcert) certificate for
+# *.DOMAIN and DOMAIN and store it in the compute namespace as the TLS Secret
+# the data plane's gateway Ingress references. Safe to re-run: the Secret is
+# updated in place, and the key never touches disk outside a temp dir.
 #
-# The certificate covers *.lakehouse.localhost and lakehouse.localhost. It is
-# signed by mkcert's local CA, which `mkcert -install` adds to this machine's
-# trust stores, so browsers accept it without a warning. TLS is mandatory for
-# the data-plane domain everywhere, including local kind.
+# Run it after the data plane is installed: it never creates the namespace.
+# scripts/tenant-tf.sh apply runs it for you.
 #
-# Safe to re-run: the Secret is created or updated in place. The key and
-# certificate are written to a temp dir that is removed on exit, so nothing is
-# left on disk outside the cluster and mkcert's own CA directory.
-#
-# Run it after the data plane is installed: the Secret must live in the
-# compute chart's namespace, and that namespace is owned by whatever installed
-# the chart (the Terraform module creates it and fails if it already exists),
-# so this script never creates it.
-#
-# Usage: scripts/local-dataplane-cert.sh
-#        NAMESPACE=tenant-acme scripts/local-dataplane-cert.sh   (make up-tenant TENANT=acme)
+# Usage: DOMAIN=<dataplane_domain> SECRET_NAME=<tls.secret_name> \
+#          NAMESPACE=tenant-<name>-compute scripts/local-dataplane-cert.sh
+# Required env:
+#   DOMAIN         the dataplane_domain from the workspace's tfvars
+#   SECRET_NAME    the Secret the install's tls.secret_name names
 # Optional env:
-#   KUBE_CONTEXT   kubeconfig context to target (default kind-allodium)
-#   NAMESPACE      compute namespace (default allodium-dataplane-compute, the
-#                  Terraform module's; make up-tenant installs into tenant-<name>)
+#   NAMESPACE      compute namespace (default allodium-dataplane-compute)
+#   KUBE_CONTEXT   kubeconfig context (default kind-allodium)
 set -euo pipefail
 
 KUBE_CONTEXT="${KUBE_CONTEXT:-kind-allodium}"
-DOMAIN="lakehouse.localhost"
+DOMAIN="${DOMAIN:?DOMAIN not set (the dataplane_domain from the workspace tfvars)}"
 NAMESPACE="${NAMESPACE:-allodium-dataplane-compute}"
-SECRET_NAME="lakehouse-localhost-tls"
+SECRET_NAME="${SECRET_NAME:?SECRET_NAME not set (the Secret tls.secret_name names)}"
 
 for tool in mkcert kubectl; do
   if ! command -v "$tool" >/dev/null 2>&1; then

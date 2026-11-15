@@ -1,0 +1,164 @@
+suite: object store egress
+templates:
+  - templates/networkpolicies.yaml
+tests:
+  - it: opens nothing to the object store when no CIDRs are set
+    asserts:
+      # Checked against every rendered policy.
+      - notMatchRegex:
+          path: metadata.name
+          pattern: ^allow-object-store-egress
+
+  - it: opens nothing to the object store when NetworkPolicy is disabled
+    set:
+      networkPolicy.enabled: false
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    asserts:
+      - notMatchRegex:
+          path: metadata.name
+          pattern: ^allow-object-store-egress
+
+  - it: opens the object store only through the four named policies
+    # Each named policy's selector is pinned by its own test below.
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    documentSelector:
+      path: spec.egress[0].to[0].ipBlock.cidr
+      value: 192.0.2.10/32
+      matchMany: true
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^allow-object-store-egress-(polaris|trino|spark-driver|spark-executor)$
+
+  - it: never selects the agent, the gateway or the bootstrap Jobs
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    documentSelector:
+      path: spec.egress[0].to[0].ipBlock.cidr
+      value: 192.0.2.10/32
+      matchMany: true
+    asserts:
+      - notEqual:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/name"]
+          value: allodium-agent
+      - notEqual:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
+          value: bootstrap
+      - notEqual:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
+          value: schema-bootstrap
+      - notEqual:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
+          value: gateway
+      - notEqual:
+          path: spec.podSelector
+          value: {}
+
+  - it: selects only the Polaris server of this release
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    release:
+      name: dp
+    documentSelector:
+      path: metadata.name
+      value: allow-object-store-egress-polaris
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/instance: dp
+              app.kubernetes.io/component: server
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+
+  - it: selects Trino warehouse pods
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-object-store-egress-trino
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: trino-warehouse
+
+  - it: selects Spark Connect drivers
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-object-store-egress-spark-driver
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: spark-cluster
+            matchExpressions:
+              - key: cluster-id
+                operator: Exists
+
+  - it: selects Spark executors
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-object-store-egress-spark-executor
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              spark-role: executor
+
+  - it: allows only the given CIDRs and ports
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+        - 198.51.100.0/24
+      networkPolicy.objectStore.ports:
+        - 9000
+    documentSelector:
+      path: spec.egress[0].to[0].ipBlock.cidr
+      value: 192.0.2.10/32
+      matchMany: true
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 192.0.2.10/32
+                - ipBlock:
+                    cidr: 198.51.100.0/24
+              ports:
+                - protocol: TCP
+                  port: 9000
+
+  - it: defaults to port 443
+    set:
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-object-store-egress-trino
+    asserts:
+      - equal:
+          path: spec.egress[0].ports
+          value:
+            - protocol: TCP
+              port: 443

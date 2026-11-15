@@ -34,8 +34,18 @@ variable "chart_version" {
 # Object store -------------------------------------------------------------------
 
 variable "s3_endpoint" {
-  description = "[tier-specific] S3-compatible object store endpoint for this tier. Each tier gets its own bucket/endpoint so dev/uat data never mixes with prd."
+  description = "[tier-specific] URL of this tier's S3-compatible object store, scheme://host[:port]. Each tier gets its own bucket/endpoint so dev/uat data never mixes with prd."
   type        = string
+}
+
+variable "s3_bucket" {
+  description = "[tier-specific] Existing bucket that holds this tier's tables."
+  type        = string
+}
+
+variable "object_store_cidrs" {
+  description = "[tier-specific] CIDR(s) this tier's s3_endpoint host resolves to. NetworkPolicy is CIDR-only (no FQDN), so Polaris, Trino and Spark may reach the object store only at these CIDRs."
+  type        = list(string)
 }
 
 variable "s3_access_key" {
@@ -85,6 +95,11 @@ variable "control_plane_endpoint" {
 
 variable "control_plane_cidrs" {
   description = "[tier-specific] CIDR(s) this tier's control_plane_endpoint DNS name resolves to — its ingress/load-balancer IP block. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home only to these CIDRs. Each tier's control plane typically lives at a different address, so this shape differs per tier even though its structure (a list of CIDRs) is fixed."
+  type        = list(string)
+}
+
+variable "api_server_cidrs" {
+  description = "[tier-specific] CIDR(s) of this tier's cluster's Kubernetes API server endpoints, which the agent and the Polaris bootstrap Job may reach. NetworkPolicy matches the endpoint addresses, not the kubernetes Service ClusterIP: list each IP from `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'` as /32 (or /128), or the control-plane / API load-balancer CIDR on a managed cluster. A wrong value blocks the agent from the API."
   type        = list(string)
 }
 

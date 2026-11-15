@@ -10,8 +10,18 @@ variable "chart_version" {
 }
 
 variable "s3_endpoint" {
-  description = "S3-compatible object store endpoint (e.g. https://s3.example.com)"
+  description = "URL of your S3-compatible object store, scheme://host[:port] (e.g. https://s3.example.com)"
   type        = string
+}
+
+variable "s3_bucket" {
+  description = "Existing bucket that holds this data plane's tables"
+  type        = string
+}
+
+variable "object_store_cidrs" {
+  description = "CIDR(s) the s3_endpoint host resolves to"
+  type        = list(string)
 }
 
 variable "s3_access_key" {
@@ -57,6 +67,11 @@ variable "control_plane_endpoint" {
 
 variable "control_plane_cidrs" {
   description = "CIDR(s) the control-plane gRPC endpoint resolves to — its ingress / load-balancer IP block. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home only to these CIDRs. Set this to the IP block your control_plane_endpoint DNS name resolves to, e.g. [\"203.0.113.10/32\"]."
+  type        = list(string)
+}
+
+variable "api_server_cidrs" {
+  description = "CIDR(s) of your cluster's Kubernetes API server endpoints, which the agent and the Polaris bootstrap Job may reach. NetworkPolicy matches the endpoint addresses, not the kubernetes Service ClusterIP: list each IP from `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'` as /32 (IPv4) or /128 (IPv6), or the control-plane / API load-balancer CIDR on a managed cluster, e.g. [\"10.0.0.12/32\"]. A wrong value blocks the agent from the API."
   type        = list(string)
 }
 

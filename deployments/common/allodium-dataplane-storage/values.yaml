@@ -6,3 +6,9 @@ allodium-dataplane-postgres:
   database:
     extraDatabases:
       - polaris_db
+  # Only the Polaris server and schema bootstrap Job in this namespace reach
+  # Postgres. Set it to the namespace allodium-dataplane-compute is installed
+  # in; storage and compute must be separate namespaces.
+  networkPolicy:
+    clientNamespace: allodium-dataplane-compute
+    clientName: polaris

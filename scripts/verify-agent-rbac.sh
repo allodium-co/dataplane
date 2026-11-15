@@ -8,6 +8,8 @@
 # Usage: scripts/verify-agent-rbac.sh <tenant-name>
 #        make verify-agent-rbac TENANT=acme
 #
+# The agent runs in the compute namespace, tenant-<name>-compute unless
+# COMPUTE_NS is set.
 # Requires: make up-tenant TENANT=<name> already done.
 
 set -euo pipefail
@@ -15,7 +17,7 @@ set -euo pipefail
 TENANT="${1:-}"
 [ -n "$TENANT" ] || { echo "usage: $0 <tenant-name>" >&2; exit 1; }
 
-NS="tenant-${TENANT}"
+NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
 SA="agent"   # fullnameOverride: agent in allodium-dataplane-compute values
 
 pass() { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
@@ -111,13 +113,17 @@ check_denied get secrets     allodium-controlplane
 check_denied get pods        allodium-controlplane
 
 # Cross-tenant: if a second tenant exists, check isolation
-OTHER_NS=$(kubectl get ns -o name 2>/dev/null | grep "^namespace/tenant-" | grep -v "$NS" | head -1 | cut -d/ -f2 || true)
+OTHER_NS=$(kubectl get ns -o name 2>/dev/null | grep "^namespace/tenant-.*-compute$" | grep -vx "namespace/$NS" | head -1 | cut -d/ -f2 || true)
 if [ -n "$OTHER_NS" ]; then
   check_denied get deployments "$OTHER_NS"
   check_denied get pods        "$OTHER_NS"
 else
-  echo "  (skip cross-tenant check — no other tenant-* namespace found)"
+  echo "  (skip cross-tenant check — no other tenant-*-compute namespace found)"
 fi
+
+# Its own tenant's storage namespace (Postgres) is out of reach too.
+check_denied get secrets "tenant-${TENANT}-storage"
+check_denied get pods    "tenant-${TENANT}-storage"
 
 # NetworkPolicies are the tenant's trust boundary: the agent may not create
 # (widen egress past default-deny), delete (remove default-deny), or edit them.

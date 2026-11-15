@@ -174,11 +174,13 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		SparkIcebergCredential: getenv("SPARK_ICEBERG_CREDENTIAL"),
 		IcebergScope:           getenv("ICEBERG_SCOPE"),
 		CatalogName:            getenv("CATALOG_NAME"),
-		Warehouse:              getenv("WAREHOUSE"),
 		S3Endpoint:             getenv("S3_ENDPOINT"),
-		S3AccessKey:            getenv("S3_ACCESS_KEY"),
-		S3SecretKey:            getenv("S3_SECRET_KEY"),
 		S3Region:               getenv("S3_REGION"),
+		S3CredentialsSecret: executor.S3CredentialsSecret{
+			Name:         getenv("S3_CREDENTIALS_SECRET"),
+			AccessKeyKey: getenv("S3_CREDENTIALS_ACCESS_KEY_KEY"),
+			SecretKeyKey: getenv("S3_CREDENTIALS_SECRET_KEY_KEY"),
+		},
 		// Query-path JWT auth for Trino warehouses. These carry the tenant's
 		// TenantSpec.identity.* values into the agent's namespaced config
 		// (the JWKS is public keys only). RequireWarehouseAuth=true makes

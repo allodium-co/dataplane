@@ -16,26 +16,77 @@ variable "chart_version" {
 }
 
 variable "s3_endpoint" {
-  description = "S3-compatible object store endpoint (e.g. https://s3.example.com)"
+  description = "URL of your S3-compatible object store, as scheme://host[:port] with no path, e.g. https://s3.eu-west-1.amazonaws.com or http://10.0.20.15:9000. Use http only for a store reached over a private network: credentials and table data then cross it unencrypted. Clients use path-style addressing (scheme://host/bucket)."
   type        = string
-}
+  nullable    = false
 
-variable "s3_access_key" {
-  description = "S3 access key"
-  type        = string
-  sensitive   = true
-}
+  validation {
+    condition     = can(regex("^https?://(\\[[0-9A-Fa-f:]+\\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?$", var.s3_endpoint))
+    error_message = "s3_endpoint must be an http:// or https:// URL with a host and optional port, and no path or trailing slash, e.g. https://s3.eu-west-1.amazonaws.com or http://10.0.20.15:9000."
+  }
 
-variable "s3_secret_key" {
-  description = "S3 secret key"
-  type        = string
-  sensitive   = true
+  validation {
+    condition     = try(tonumber(regex(":([0-9]+)$", var.s3_endpoint)[0]) >= 1 && tonumber(regex(":([0-9]+)$", var.s3_endpoint)[0]) <= 65535, true)
+    error_message = "The port in s3_endpoint must be between 1 and 65535."
+  }
 }
 
 variable "s3_region" {
-  description = "S3 region"
+  description = "Region the object store expects in signed requests. Most S3-compatible stores accept the default."
   type        = string
   default     = "us-east-1"
+  nullable    = false
+}
+
+variable "s3_access_key" {
+  description = "Access key ID for the object store. Polaris, the Trino warehouses and the Spark Connect clusters use it to read and write table data in s3_bucket."
+  type        = string
+  sensitive   = true
+  nullable    = false
+
+  validation {
+    condition     = var.s3_access_key != ""
+    error_message = "s3_access_key must be set."
+  }
+}
+
+variable "s3_secret_key" {
+  description = "Secret access key for s3_access_key."
+  type        = string
+  sensitive   = true
+  nullable    = false
+
+  validation {
+    condition     = var.s3_secret_key != ""
+    error_message = "s3_secret_key must be set."
+  }
+}
+
+variable "s3_bucket" {
+  description = "Existing bucket that holds this data plane's tables. The catalog's warehouse location is s3://<s3_bucket>. Use one bucket per data plane, e.g. acme-lakehouse."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.s3_bucket))
+    error_message = "s3_bucket must be a valid S3 bucket name: 3-63 characters of a-z, 0-9, '.' and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "object_store_cidrs" {
+  description = "CIDR(s) the s3_endpoint host resolves to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the Polaris server, Trino warehouses and Spark Connect clusters may reach the object store only at these CIDRs, on the port in s3_endpoint (443 for https, 80 for http when none is given). List each address as /32 (IPv4) or /128 (IPv6), e.g. [\"10.0.20.15/32\"], or the provider's published ranges for a hosted store."
+  type        = list(string)
+  nullable    = false
+
+  validation {
+    condition     = length(var.object_store_cidrs) > 0
+    error_message = "object_store_cidrs must list at least one CIDR: without it nothing in the data plane can reach the object store."
+  }
+
+  validation {
+    condition     = alltrue([for c in var.object_store_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each object_store_cidrs entry must be an IPv4 or IPv6 CIDR, e.g. 10.0.20.15/32 or fd00::15/128."
+  }
 }
 
 variable "postgres_password" {
@@ -56,14 +107,54 @@ variable "storage_class" {
   default     = ""
 }
 
+variable "storage_namespace" {
+  description = "Namespace the module creates for the allodium-dataplane-storage chart (Postgres). Must differ from compute_namespace: only Polaris, in the compute namespace, may reach Postgres. A DNS-1123 label, e.g. allodium-dataplane-storage."
+  type        = string
+  default     = "allodium-dataplane-storage"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.storage_namespace))
+    error_message = "storage_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "compute_namespace" {
+  description = "Namespace the module creates for the allodium-dataplane-compute chart (Polaris, the agent, the auth gateway, and the Trino warehouses and Spark Connect clusters your users create). Must differ from storage_namespace. A DNS-1123 label, e.g. allodium-dataplane-compute."
+  type        = string
+  default     = "allodium-dataplane-compute"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.compute_namespace))
+    error_message = "compute_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
 variable "control_plane_endpoint" {
-  description = "gRPC endpoint of the hosted control plane agent server"
+  description = "host:port of the control plane's agent gateway, as issued in the tfvars file. The agent always dials it over TLS, trusting the system roots or control_plane_ca_bundle."
   type        = string
 }
 
 variable "control_plane_cidrs" {
   description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and, when jwks_uri is set, the JWKS (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators and Spark Connect drivers may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
   type        = list(string)
+}
+
+variable "api_server_cidrs" {
+  description = "CIDR(s) of your cluster's Kubernetes API server endpoints. The data plane runs default-deny egress, and the agent (its reconciler and usage reporter) and the Polaris bootstrap Job need the Kubernetes API, so they may reach it only at these CIDRs, on ports 6443 and 443. NetworkPolicy matches the address after the kubernetes Service is translated to its endpoints, so list the endpoint addresses, NOT the kubernetes Service ClusterIP. Find them with `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'` and list each as /32 (IPv4) or /128 (IPv6), e.g. [\"10.0.0.12/32\"]. On a managed cluster whose control plane addresses can change, list the control-plane or API load-balancer CIDR instead. A wrong value blocks the agent from the API, so it cannot run any workload."
+  type        = list(string)
+  nullable    = false
+
+  validation {
+    condition     = length(var.api_server_cidrs) > 0
+    error_message = "api_server_cidrs must list at least one CIDR: the agent and the Polaris bootstrap Job cannot reach the Kubernetes API without it. Find the API server endpoint addresses with: kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'"
+  }
+
+  validation {
+    condition     = alltrue([for c in var.api_server_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each api_server_cidrs entry must be an IPv4 or IPv6 CIDR, e.g. 10.0.0.12/32 or fd00::12/128."
+  }
 }
 
 variable "control_plane_ca_bundle" {
@@ -161,6 +252,46 @@ variable "spark_allowed_priority_classes" {
   }
 }
 
+variable "agent_image" {
+  description = "Image for the Allodium agent. Leave both fields empty to use the image published with this chart version (ghcr.io/allodium-co/dataplane/allodium-agent at the chart's version). Set repository to pull from a mirror, without a tag or digest, and tag to pin a different version; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/allodium-agent\", tag = \"0.1.1\" }."
+  type = object({
+    repository = optional(string, "")
+    tag        = optional(string, "")
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = var.agent_image.repository == "" || can(regex("^[A-Za-z0-9._-]+(:[0-9]+/[a-z0-9]+([._-]+[a-z0-9]+)*)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$", var.agent_image.repository))
+    error_message = "agent_image.repository must be empty or an image repository without a tag or digest, e.g. registry.example.com/allodium/allodium-agent or registry.example.com:5000/allodium/allodium-agent."
+  }
+
+  validation {
+    condition     = var.agent_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.agent_image.tag))
+    error_message = "agent_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
+  }
+}
+
+variable "spark_image" {
+  description = "Image for the Spark Connect clusters the agent spawns. Leave both fields empty to use the image published with this chart version (ghcr.io/allodium-co/dataplane/spark-connect at the chart's version). Set repository to pull from a mirror, without a tag or digest, and tag to pin a different version; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/spark-connect\", tag = \"0.1.1\" }."
+  type = object({
+    repository = optional(string, "")
+    tag        = optional(string, "")
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = var.spark_image.repository == "" || can(regex("^[A-Za-z0-9._-]+(:[0-9]+/[a-z0-9]+([._-]+[a-z0-9]+)*)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$", var.spark_image.repository))
+    error_message = "spark_image.repository must be empty or an image repository without a tag or digest, e.g. registry.example.com/allodium/spark-connect or registry.example.com:5000/allodium/spark-connect."
+  }
+
+  validation {
+    condition     = var.spark_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.spark_image.tag))
+    error_message = "spark_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
+  }
+}
+
 # Browser access. The browser reaches each data-plane service directly at
 # https://<name>.<dataplane_domain>, through an auth gateway that serves every
 # name under one wildcard certificate for *.<dataplane_domain>. These three
@@ -204,7 +335,7 @@ variable "workspace_origin" {
 variable "tls" {
   description = <<-EOT
     Source of the certificate for *.<dataplane_domain>. TLS is mandatory; there is no plaintext option. Set exactly one of:
-      secret_name  - an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace that holds a certificate for *.<dataplane_domain>.
+      secret_name  - an existing kubernetes.io/tls Secret in the compute namespace (compute_namespace) that holds a certificate for *.<dataplane_domain>.
       cert_manager - a cert-manager issuer (issuer_kind Issuer or ClusterIssuer, default ClusterIssuer; issuer_name required) that will issue that certificate.
     Example: { secret_name = "lakehouse-tls" } or { cert_manager = { issuer_name = "acme-ca" } }.
   EOT

@@ -33,6 +33,39 @@ tests:
             name: SPARK_IMAGE
             value: "ghcr.io/example/custom-spark:1.2.3"
 
+  - it: compute.sparkImageTag replaces the appVersion tag on the default repository
+    set:
+      compute.sparkImageTag: "4.0.0"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/allodium-co/dataplane/spark-connect:4.0.0"
+
+  - it: compute.sparkImageRepository and compute.sparkImageTag combine
+    set:
+      compute.sparkImageRepository: "registry.local:5000/mirror/spark-connect"
+      compute.sparkImageTag: "4.0.0"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "registry.local:5000/mirror/spark-connect:4.0.0"
+
+  - it: compute.sparkImage wins over sparkImageRepository and sparkImageTag
+    set:
+      compute.sparkImage: "ghcr.io/example/custom-spark:1.2.3"
+      compute.sparkImageRepository: "registry.local:5000/mirror/spark-connect"
+      compute.sparkImageTag: "4.0.0"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/example/custom-spark:1.2.3"
+
   - it: SPARK_SERVICE_ACCOUNT carries compute.sparkServiceAccount
     # spark-rbac.yaml names the driver ServiceAccount from the same value.
     set:
@@ -126,3 +159,37 @@ tests:
           content:
             name: GATEWAY_WORKSPACE_ORIGIN
             value: ""
+
+  - it: passes the object-store credentials Secret by name, never the keys
+    # The agent puts secretKeyRefs to this Secret into the Trino and Spark
+    # driver pods it creates; the key values never reach its own env.
+    set:
+      compute.s3CredentialsSecret:
+        name: s3-creds
+        accessKeyKey: ak
+        secretKeyKey: sk
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_SECRET
+            value: "s3-creds"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_ACCESS_KEY_KEY
+            value: "ak"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_SECRET_KEY_KEY
+            value: "sk"
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name =~ /^(S3_(ACCESS|SECRET)_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)$/)]
+
+  - it: fails the render without an object-store credentials Secret name
+    set:
+      compute.s3CredentialsSecret.name: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.s3CredentialsSecret.name must name the object-store credentials Secret"
