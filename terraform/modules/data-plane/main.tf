@@ -58,6 +58,17 @@ resource "kubernetes_secret" "agent_token" {
   }
 }
 
+resource "kubernetes_secret" "polaris_db" {
+  metadata {
+    name      = "polaris-db-secret"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    password = var.postgres_password
+  }
+}
+
 # The control plane's CA bundle, when it uses certificates that are not
 # publicly trusted. Lives in the compute namespace because every consumer
 # does: the agent mounts it for its gRPC connection, and the Trino warehouse
@@ -132,7 +143,7 @@ resource "helm_release" "pl_compute" {
             port           = 5432
             database       = "polaris_db"
             username       = "pgadmin"
-            passwordSecret = "polaris-db-secret"
+            passwordSecret = kubernetes_secret.polaris_db.metadata[0].name
           }
         }
         waitForPostgres = {
