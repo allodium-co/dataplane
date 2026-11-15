@@ -34,6 +34,7 @@ override TFVARS := $(patsubst ~/%,$(HOME)/%,$(TFVARS))
 
 # The tenant's object store settings, kept outside the repo.
 S3_ENV_FILE = $(HOME)/.config/allodium/s3/$(TENANT).env
+override S3_ENV_FILE := $(patsubst ~/%,$(HOME)/%,$(S3_ENV_FILE))
 
 # Locally built images, loaded into kind by build-dataplane-images.
 AGENT_IMAGE := localhost/allodium-agent:latest

@@ -1,8 +1,7 @@
 # terraform/harness/e2e-local — installs one tenant's data plane into the local
 # kind cluster with the same module customers use, sourced from this checkout.
 # Not shipped to customers. Run it only through scripts/tenant-tf.sh (make
-# up-tenant, make down-tenant, make e2e-published), which keeps one Terraform
-# workspace per tenant.
+# up-tenant, make down-tenant), which keeps one Terraform workspace per tenant.
 
 terraform {
   required_version = ">= 1.5"

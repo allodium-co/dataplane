@@ -90,7 +90,7 @@ public `agent-gateway` certificate and mkcert's root CA, and the gateway's TLS
 certificate is issued with mkcert for the workspace's `dataplane_domain`.
 
 Object storage is an external S3-compatible store, never part of the data plane.
-Locally that is RustFS on a NAS. Each tenant's settings live outside the repo in
+Locally that can be any S3-compatible store you run, such as RustFS. Each tenant's settings live outside the repo in
 `~/.config/allodium/s3/<tenant>.env` (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`,
 `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`). `up-tenant` and
 `down-tenant` read it themselves. Other scripts that touch the store (`seed-data`,
