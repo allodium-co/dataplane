@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # local-chart-registry.sh — run a local OCI registry for the data-plane charts
-# at https://localhost:5001, serving a mkcert certificate this machine trusts,
+# at https://charts.localhost:5001, serving a mkcert certificate this machine trusts,
 # so helm and the Terraform helm provider pull from it with no extra flags.
 #
 # Safe to re-run: does nothing if the registry is running, starts it if it is
@@ -17,6 +17,9 @@ VOLUME="allodium-chart-registry-data"
 IMAGE="docker.io/library/registry:2"
 PORT=5001
 
+# Not plain "localhost": Helm's registry client, and so the Terraform helm
+# provider, pulls from a registry named localhost over plain HTTP.
+HOST="charts.localhost"
 TLS_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/allodium/chart-registry"
 
 for tool in podman mkcert curl; do
@@ -28,17 +31,17 @@ done
 
 mkcert -install
 
-if [ ! -f "$TLS_DIR/tls.crt" ] || [ ! -f "$TLS_DIR/tls.key" ]; then
+if [ ! -f "$TLS_DIR/tls.key" ] || ! openssl x509 -in "$TLS_DIR/tls.crt" -noout -text 2>/dev/null | grep -q "DNS:$HOST"; then
   mkdir -p "$TLS_DIR"
   mkcert -cert-file "$TLS_DIR/tls.crt" -key-file "$TLS_DIR/tls.key" \
-    localhost 127.0.0.1 ::1
+    "$HOST" localhost 127.0.0.1 ::1
   # A container created with an older certificate would keep serving it.
   podman rm -f "$NAME" >/dev/null 2>&1 || true
 fi
 
 case "$(podman container inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)" in
   true)
-    echo "Registry $NAME already running at https://localhost:$PORT"
+    echo "Registry $NAME already running at https://$HOST:$PORT"
     exit 0
     ;;
   false)
@@ -57,12 +60,12 @@ esac
 
 ca="$(mkcert -CAROOT)/rootCA.pem"
 for _ in $(seq 1 30); do
-  if curl -fsS --cacert "$ca" "https://localhost:$PORT/v2/" >/dev/null 2>&1; then
-    echo "Registry $NAME running at https://localhost:$PORT"
+  if curl -fsS --cacert "$ca" "https://$HOST:$PORT/v2/" >/dev/null 2>&1; then
+    echo "Registry $NAME running at https://$HOST:$PORT"
     exit 0
   fi
   sleep 0.5
 done
 
-echo "error: registry $NAME did not answer on https://localhost:$PORT/v2/. Check: podman logs $NAME" >&2
+echo "error: registry $NAME did not answer on https://$HOST:$PORT/v2/. Check: podman logs $NAME" >&2
 exit 1

@@ -44,7 +44,7 @@ CONTROLPLANE_DIR ?= ../controlplane
 
 # Local chart registry (make chart-registry) and the version
 # make push-local-charts last pushed.
-LOCAL_CHART_REGISTRY      := localhost:5001/allodium/charts
+LOCAL_CHART_REGISTRY      := charts.localhost:5001/allodium/charts
 LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
 # Published-artifacts inputs for e2e-published. No defaults: the registry must
@@ -219,7 +219,7 @@ dp-deps:
 	helm dependency update $(COMMON)/allodium-dataplane-compute
 
 # ---------------------------------------------------------------------------
-# chart-registry — start the local OCI chart registry at https://localhost:5001
+# chart-registry — start the local OCI chart registry at https://charts.localhost:5001
 #   (TLS with a mkcert certificate, so helm needs no extra flags). Safe to
 #   re-run. Stop it with: podman stop allodium-chart-registry
 # ---------------------------------------------------------------------------
