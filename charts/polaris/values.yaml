@@ -76,7 +76,7 @@ s3:
     name: object-store-credentials
     accessKeyKey: access-key
     secretKeyKey: secret-key
-  pathStyleAccess: true   # required for MinIO
+  pathStyleAccess: true   # most S3-compatible stores (e.g. RustFS) require path-style
 
 
 # -----------------------------------------------------------------------

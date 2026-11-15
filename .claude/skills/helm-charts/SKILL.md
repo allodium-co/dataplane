@@ -10,7 +10,7 @@ description: How this repo's Helm charts are built, layered and tested — subch
 | Path | What | Published? |
 |---|---|---|
 | `charts/polaris`, `allodium-agent`, `allodium-dataplane-postgres` | Subcharts. The agent spawns Trino warehouses and Spark Connect clusters at runtime; neither has a chart | Yes, to GHCR, standalone and inside an umbrella |
-| `charts/keda`, `charts/minio` | Dev/cluster infra (minio is dev-only; customers bring S3) | No |
+| `charts/keda` | Cluster infra | No |
 | `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + agent, plus NetworkPolicies | Yes — what customers install |
 | `deployments/common/allodium-dataplane-storage` | Umbrella: postgres | Yes |
 | `deployments/data-plane/base/*-values.yaml` | Public defaults layered on the umbrellas | Repo only |

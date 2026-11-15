@@ -5,7 +5,7 @@
 # e2e harness (`e2e-*`, `smoke-test`, `arch-test*`).
 #
 # This repo does NOT own the shared local-kind cluster or any
-# cluster-scoped infra (Calico, ingress-nginx, dev MinIO, KEDA, monitoring) —
+# cluster-scoped infra (Calico, ingress-nginx, KEDA, monitoring) —
 # that ownership moved to the control-plane repo. Bring the
 # cluster up from the control-plane repo (`make cluster && make up`) first;
 # every target below assumes it is already running. There is no `cluster` /
@@ -120,15 +120,17 @@ CONTROL_PLANE_CA_SECRET := controlplane-ingress-ca
 # E2E variables (formerly make/e2e.mk)
 # ---------------------------------------------------------------------------
 
-# Published-artifacts inputs for e2e-published (no defaults for registry/version:
-# they must point at a reachable OCI registry holding the published charts —
-# e.g. a local kind registry, ghcr, etc.).
-E2E_CHART_REGISTRY ?=
-E2E_CHART_VERSION  ?=
-E2E_S3_ENDPOINT    ?= http://minio.default.svc.cluster.local:9000
-E2E_S3_ACCESS_KEY  ?= minioadmin
-E2E_S3_SECRET_KEY  ?= minioadmin
-E2E_TF_ROOT        ?= terraform/harness/e2e-local
+# Published-artifacts inputs for e2e-published. No defaults: the registry must
+# hold the published charts, and the object store is an external S3-compatible
+# store (see scripts/e2e-published-tf.sh for what each one means).
+E2E_CHART_REGISTRY     ?=
+E2E_CHART_VERSION      ?=
+E2E_S3_ENDPOINT        ?=
+E2E_S3_ACCESS_KEY      ?=
+E2E_S3_SECRET_KEY      ?=
+E2E_S3_BUCKET          ?=
+E2E_OBJECT_STORE_CIDRS ?=
+E2E_TF_ROOT            ?= terraform/harness/e2e-local
 
 # ---------------------------------------------------------------------------
 # .PHONY declarations
@@ -329,10 +331,11 @@ build-dataplane-images:
 #   Port-forward it first, in another shell:
 #     kubectl port-forward svc/polaris 8181:8181 -n $(NS_TENANT)
 #   port-forward goes through the kubelet, so the NetworkPolicy doesn't block it.
+#   seed-data also writes to the object store, read from the environment:
+#     set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
 # ---------------------------------------------------------------------------
 seed-data:
 	POLARIS_URL=http://localhost:8181 \
-	S3_ENDPOINT=http://localhost:9000 \
 	python3 scripts/seed-data.py
 
 seed-polaris:
@@ -351,12 +354,16 @@ verify-agent-rbac:
 	@bash scripts/verify-agent-rbac.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
-# verify-egress-lockdown — live T5 NetworkPolicy probe (bsx.2).
-# Spins up a temporary busybox pod in the tenant namespace and checks:
-#   BLOCKED: external internet, allodium-controlplane postgres, allodium-controlplane gRPC (non-agent pod)
-#   ALLOWED: intra-namespace postgres, kube-dns, MinIO
-#   BLOCKED: other tenant-* namespaces (when a second tenant exists)
-# Requires: make up-tenant TENANT=<name> + the shared cluster already running.
+# verify-egress-lockdown — live T5 NetworkPolicy probe.
+# Runs temporary busybox pods in tenant-<TENANT>-compute and checks:
+#   BLOCKED: external internet, allodium-controlplane postgres and gRPC (non-agent pod)
+#   ALLOWED: kube-dns; Postgres in tenant-<TENANT>-storage from a Polaris pod;
+#            the object store from a pod the object-store policies select
+#   BLOCKED: Postgres and the object store from an agent pod
+#   BLOCKED: Postgres in other tenant-*-storage namespaces (when a second tenant exists)
+# The object store comes from S3_ENDPOINT in the environment:
+#   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
+# Requires: the tenant deployed + the shared cluster already running.
 # ---------------------------------------------------------------------------
 verify-egress-lockdown:
 	@test -n "$(TENANT)" || { echo "usage: make verify-egress-lockdown TENANT=<name>" >&2; exit 1; }
@@ -468,11 +475,15 @@ e2e-test:
 #   terraform/harness/e2e-local. Control plane still runs locally (its own
 #   `make up`); the cross-cluster topology gap is tracked separately in af9z.33.
 #
-#   Requires: the shared cluster + control plane already running, plus
-#   published charts reachable at E2E_CHART_REGISTRY. Example:
+#   Requires: the shared cluster + control plane already running, published
+#   charts reachable at E2E_CHART_REGISTRY, and an existing bucket on an
+#   S3-compatible store. Example:
 #     make e2e-published \
 #       E2E_CHART_REGISTRY=ghcr.io/allodium/dataplane/charts \
-#       E2E_CHART_VERSION=0.1.0
+#       E2E_CHART_VERSION=0.1.0 \
+#       E2E_S3_ENDPOINT=https://s3.example.internal:9000 \
+#       E2E_S3_ACCESS_KEY=… E2E_S3_SECRET_KEY=… \
+#       E2E_S3_BUCKET=acme-lakehouse E2E_OBJECT_STORE_CIDRS=192.0.2.10/32
 # ---------------------------------------------------------------------------
 e2e-published:
 	@test -n "$(E2E_CHART_REGISTRY)" || { echo "usage: make e2e-published E2E_CHART_REGISTRY=<oci-host/path> E2E_CHART_VERSION=<semver>" >&2; echo "  (registry must host the PUBLISHED allodium-dataplane-{compute,storage} charts)" >&2; exit 1; }
@@ -486,6 +497,8 @@ e2e-published:
 	E2E_S3_ENDPOINT='$(E2E_S3_ENDPOINT)' \
 	E2E_S3_ACCESS_KEY='$(E2E_S3_ACCESS_KEY)' \
 	E2E_S3_SECRET_KEY='$(E2E_S3_SECRET_KEY)' \
+	E2E_S3_BUCKET='$(E2E_S3_BUCKET)' \
+	E2E_OBJECT_STORE_CIDRS='$(E2E_OBJECT_STORE_CIDRS)' \
 	go test -tags e2e ./test/e2e -run TestProvisioningJourney -v -count=1 -timeout 30m
 
 # ---------------------------------------------------------------------------

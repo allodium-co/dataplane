@@ -22,7 +22,7 @@ charts/
   polaris/                 ← Apache Polaris Iceberg REST catalog
   allodium-agent/          ← the reconciler agent (spawns Trino warehouses and Spark Connect clusters)
   allodium-dataplane-postgres/
-  keda/ minio/             ← dev/runtime infra (minio is dev-only; customers bring their own S3)
+  keda/                    ← cluster infra
 deployments/common/
   allodium-dataplane-compute/   ← umbrella: polaris + agent (published to OCI)
   allodium-dataplane-storage/   ← umbrella: dataplane-postgres (published to OCI)
@@ -68,10 +68,20 @@ The root `Makefile` is the local-kind inner loop for hacking on the agent and ch
 (`up-tenant`, `down-tenant`, `build-dataplane-images`, `seed-*`, `verify-*`, `e2e-*`).
 This repo does **not** own the shared local-kind cluster — the
 [control plane repo](https://github.com/allodium-co/controlplane) creates and owns it
-(`make cluster`) along with the cluster-scoped shared infra (Calico, ingress-nginx, dev
-MinIO, KEDA, monitoring). Check both repos out side by side, bring the cluster up from
+(`make cluster`) along with the cluster-scoped shared infra (Calico, ingress-nginx, KEDA,
+monitoring). Check both repos out side by side, bring the cluster up from
 the control-plane repo first, then run this repo's `make up-tenant TENANT=<name>` against
 it. Real deploys are Terraform against published artifacts, not `make`.
+
+Object storage is an external S3-compatible store, never part of the data plane.
+Locally that is RustFS on a NAS. Each tenant's settings live outside the repo in
+`~/.config/allodium/s3/<tenant>.env` (`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`,
+`S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_FORCE_PATH_STYLE`). Scripts that touch
+the store (`seed-data`, `verify-egress-lockdown`) read them from the environment:
+
+```bash
+set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
+```
 
 `up-tenant` also runs `controlplane-ca-secret`, which copies **only** the
 public cert (never the private key) written by the controlplane repo's

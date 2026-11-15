@@ -4,7 +4,7 @@
 
 This repository is the **data plane** you run in your own environment: the
 Kubernetes agent, the Helm charts that deploy it and its managed compute
-(Apache Polaris, Trino, Spark, MinIO, KEDA, PostgreSQL), and the Terraform
+(Apache Polaris, Trino, Spark, KEDA, PostgreSQL), and the Terraform
 module that installs the whole thing.
 
 Because the data plane is **customer-owned and customer-audited**, its security
@@ -55,7 +55,7 @@ published version-compatibility policy. Always pin to a released tag — never r
 
 ## Third-party components
 
-The charts deploy upstream projects (Polaris, Trino, Spark, MinIO, KEDA,
+The charts deploy upstream projects (Polaris, Trino, Spark, KEDA,
 PostgreSQL). Vulnerabilities in those projects should be reported to their
 respective maintainers; if the issue is in **how our chart configures or
 exposes** them, report it here.
