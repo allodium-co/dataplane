@@ -20,3 +20,6 @@ platform/ui/tmp/
 /platform/ui/workspace
 .terraform/
 
+# The last chart version make push-local-charts pushed
+/.local-charts/
+

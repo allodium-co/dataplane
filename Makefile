@@ -139,7 +139,7 @@ E2E_TF_ROOT        ?= terraform/harness/e2e-local
         verify-agent-rbac verify-egress-lockdown \
         verify-catalog-credentials verify-catalog-credentials-lockdown \
         verify-controlplane-egress \
-        dp-deps dp-unit-test \
+        dp-deps dp-unit-test chart-registry push-local-charts \
         e2e-test e2e-published smoke-test arch-test arch-test-integration \
         crap
 
@@ -400,6 +400,31 @@ verify-controlplane-egress:
 dp-deps:
 	helm dependency update $(COMMON)/allodium-dataplane-storage
 	helm dependency update $(COMMON)/allodium-dataplane-compute
+
+# ---------------------------------------------------------------------------
+# chart-registry — start the local OCI chart registry at https://localhost:5001
+#   (TLS with a mkcert certificate, so helm needs no extra flags). Safe to
+#   re-run. Stop it with: podman stop allodium-chart-registry
+# ---------------------------------------------------------------------------
+chart-registry:
+	@bash scripts/local-chart-registry.sh
+
+# ---------------------------------------------------------------------------
+# push-local-charts — package the data-plane charts from the working tree and
+#   push them to the local registry as version 0.0.0-local.<unix seconds>.
+#   The version is written to $(LOCAL_CHARTS_VERSION_FILE).
+# Usage: make push-local-charts
+# ---------------------------------------------------------------------------
+LOCAL_CHART_REGISTRY      := localhost:5001/allodium/charts
+LOCAL_CHARTS_VERSION_FILE := .local-charts/version
+
+push-local-charts: chart-registry
+	@version="0.0.0-local.$$(date +%s)" && \
+	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" bash scripts/publish-charts.sh && \
+	mkdir -p "$(dir $(LOCAL_CHARTS_VERSION_FILE))" && \
+	echo "$$version" > "$(LOCAL_CHARTS_VERSION_FILE)" && \
+	echo "==> Registry: oci://$(LOCAL_CHART_REGISTRY)" && \
+	echo "==> Version:  $$version (in $(LOCAL_CHARTS_VERSION_FILE))"
 
 # ---------------------------------------------------------------------------
 # dp-unit-test — Go unit tests for the data plane (platform/agent).
