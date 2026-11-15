@@ -50,6 +50,8 @@ module "data_plane" {
   postgres_password = var.postgres_password
   storage_class     = var.storage_class
 
+  postgres_storage_size = "2Gi"
+
   storage_namespace = var.storage_namespace
   compute_namespace = var.compute_namespace
 
