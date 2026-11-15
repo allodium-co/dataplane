@@ -68,6 +68,11 @@ SPARK_IMAGE := localhost/spark-connect:4.0.0
 # JWKS_URI takes precedence over JWKS_JSON. Setting it also renders the
 # allow-warehouse-jwks-egress NetworkPolicy; the coordinators trust Keycloak's
 # mkcert-issued cert through the controlplane-ca-secret bundle below.
+# With JWT_ISSUER, JWKS_URI also turns on polaris.oidc with the same issuer,
+# audience, key set and CA bundle, so Polaris verifies the user tokens the
+# gateway forwards from catalog.<domain>; the chart refuses to render when the
+# two differ. Polaris can only fetch keys from a URL, so with JWKS_JSON alone
+# polaris.oidc stays off and catalog requests through the gateway get 401.
 # REQUIRE_AUTH drives BOTH compute.jwt.requireAuth (Trino) and
 # compute.spark.requireAuth (Spark Connect gRPC) — both paths reuse the same
 # tenant identity, so one switch fail-closes both.
@@ -204,7 +209,14 @@ up-tenant:
 	 if [ -n "$(JWT_AUDIENCE)" ]; then \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.audience=$(JWT_AUDIENCE)"; fi; \
 	 if [ -n "$(JWKS_URI)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.jwksUri=$(JWKS_URI)"; fi; \
+	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.jwksUri=$(JWKS_URI)"; \
+	   if [ -n "$(JWT_ISSUER)" ]; then \
+	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.enabled=true"; \
+	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.issuer=$(JWT_ISSUER)"; \
+	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.audience=$(JWT_AUDIENCE)"; \
+	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.jwksUri=$(JWKS_URI)"; \
+	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.caSecretRef.name=$(CONTROL_PLANE_CA_SECRET)"; \
+	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.caSecretRef.key=ca.crt"; fi; fi; \
 	 if [ -n "$(REQUIRE_AUTH)" ]; then \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.requireAuth=$(REQUIRE_AUTH)"; \
 	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.spark.requireAuth=$(REQUIRE_AUTH)"; fi; \
@@ -313,14 +325,18 @@ build-dataplane-images:
 
 # ---------------------------------------------------------------------------
 # seed-data / seed-polaris — dev data seeding against a running tenant.
+#   Polaris has no Ingress: only the auth gateway and the engines may reach it.
+#   Port-forward it first, in another shell:
+#     kubectl port-forward svc/polaris 8181:8181 -n $(NS_TENANT)
+#   port-forward goes through the kubelet, so the NetworkPolicy doesn't block it.
 # ---------------------------------------------------------------------------
 seed-data:
-	POLARIS_URL=http://polaris.localhost:8080 \
+	POLARIS_URL=http://localhost:8181 \
 	S3_ENDPOINT=http://localhost:9000 \
 	python3 scripts/seed-data.py
 
 seed-polaris:
-	POLARIS_URL=http://polaris.localhost:8080 \
+	POLARIS_URL=http://localhost:8181 \
 	python3 scripts/seed-polaris.py
 
 # ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -183,6 +184,47 @@ func TestVerifyAccessTokenDistinguishesUnknownKid(t *testing.T) {
 			wantReason(t, err, ReasonTokenSignature)
 			if got := errors.Is(err, ErrUnknownKeyID); got != tc.wantUnknown {
 				t.Fatalf("errors.Is(err, ErrUnknownKeyID) = %v, want %v (err: %v)", got, tc.wantUnknown, err)
+			}
+		})
+	}
+}
+
+// The groups claim takes the shapes IdPs emit; anything else is a malformed
+// token rather than "no groups", which would silently strip roles.
+func TestVerifyAccessTokenGroups(t *testing.T) {
+	cases := []struct {
+		name   string
+		absent bool
+		claim  any
+		want   []string
+		fails  bool
+	}{
+		{name: "absent", absent: true, want: nil},
+		{name: "array", claim: []string{"analysts", "engineers"}, want: []string{"analysts", "engineers"}},
+		{name: "empty array", claim: []string{}, want: []string{}},
+		{name: "single string is one group", claim: "analysts", want: []string{"analysts"}},
+		{name: "null", claim: nil, fails: true},
+		{name: "number", claim: 42, fails: true},
+		{name: "boolean", claim: true, fails: true},
+		{name: "object", claim: map[string]any{"analysts": true}, fails: true},
+		{name: "array with a non-string", claim: []any{"analysts", 7}, fails: true},
+		{name: "nested array", claim: []any{[]string{"analysts"}}, fails: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := newToken(t, func(c map[string]any) {
+				if !tc.absent {
+					c["groups"] = tc.claim
+				}
+			})
+			got, err := VerifyAccessToken(raw, testKeySet(), testConfig(), testNow)
+			if tc.fails {
+				wantReason(t, err, ReasonTokenMalformed)
+				return
+			}
+			wantReason(t, err, "")
+			if (got.Groups == nil) != (tc.want == nil) || !slices.Equal(got.Groups, tc.want) {
+				t.Fatalf("Groups = %#v, want %#v", got.Groups, tc.want)
 			}
 		})
 	}

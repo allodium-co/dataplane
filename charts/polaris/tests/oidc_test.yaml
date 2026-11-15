@@ -1,0 +1,278 @@
+suite: oidc
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: renders no external authentication by default
+    # Off by default, Polaris keeps internal-only authentication: no mixed
+    # mode, no OIDC tenant, nothing mounted.
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_AUTHENTICATION_TYPE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TENANT_ENABLED
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_JWKS_PATH
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_MAPPER_NAME_CLAIM_PATH
+          any: true
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+
+  - it: a CA Secret ref alone does not enable anything
+    set:
+      oidc.caSecretRef.name: idp-ca
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
+          any: true
+
+  - it: renders mixed authentication against the tenant issuer when enabled
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: https://idp.example.com/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_AUTHENTICATION_TYPE
+            value: "mixed"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TENANT_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_APPLICATION_TYPE
+            value: "service"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_AUTH_SERVER_URL
+            value: "https://idp.example.com/realms/acme"
+      # Keys from jwksUri only: discovery would trust whatever jwks_uri the
+      # issuer's metadata names.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_DISCOVERY_ENABLED
+            value: "false"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_JWKS_PATH
+            value: "https://idp.example.com/realms/acme/protocol/openid-connect/certs"
+      # Without discovery, iss is checked only because it is pinned.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TOKEN_ISSUER
+            value: "https://idp.example.com/realms/acme"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TOKEN_AUDIENCE
+            value: "dataplane"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
+            value: "groups"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_MAPPER_NAME_CLAIM_PATH
+            value: "sub"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REGEX
+            value: "^.*$"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
+            value: "PRINCIPAL_ROLE:$0"
+      # A group named ALL must never map to PRINCIPAL_ROLE:ALL, which would
+      # activate every role granted to the principal. Polaris keeps roles
+      # that fully match the filter.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER
+            value: "^(?!ALL$).*$"
+      # Principals are matched by name only.
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_MAPPER_ID_CLAIM_PATH
+          any: true
+      # Either would make Quarkus reject the DPoP-bound token the gateway
+      # forwards as Bearer.
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TOKEN_TOKEN_TYPE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TOKEN_AUTHORIZATION_SCHEME
+          any: true
+      # No CA Secret: default JVM trust, nothing mounted.
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TLS_TLS_CONFIGURATION_NAME
+          any: true
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+
+  - it: trusts the CA Secret for the jwksUri fetch, projecting only its key
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: https://idp.example.com/realms/acme/certs
+      oidc.caSecretRef.name: idp-ca
+      oidc.caSecretRef.key: bundle.pem
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - name: oidc-ca
+              secret:
+                secretName: idp-ca
+                items:
+                  - key: bundle.pem
+                    path: bundle.pem
+      # A directory mount, not subPath, so the file follows a rotated CA.
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - name: oidc-ca
+              mountPath: /etc/polaris/oidc-ca
+              readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_TLS_TLS_CONFIGURATION_NAME
+            value: "oidc"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
+            value: "/etc/polaris/oidc-ca/bundle.pem"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_TLS_OIDC_HOSTNAME_VERIFICATION_ALGORITHM
+            value: "HTTPS"
+
+  - it: the CA Secret key defaults to ca.crt
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: https://idp.example.com/realms/acme/certs
+      oidc.caSecretRef.name: idp-ca
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[0].secret.items
+          value:
+            - key: ca.crt
+              path: ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
+            value: "/etc/polaris/oidc-ca/ca.crt"
+
+  - it: fails the render when enabled without an issuer
+    set:
+      oidc.enabled: true
+      oidc.audience: dataplane
+      oidc.jwksUri: https://idp.example.com/realms/acme/certs
+    asserts:
+      - failedTemplate:
+          errorPattern: "oidc.issuer is empty"
+
+  - it: fails the render when the issuer is not an absolute URL
+    set:
+      oidc.enabled: true
+      oidc.issuer: acme
+      oidc.audience: dataplane
+      oidc.jwksUri: https://idp.example.com/realms/acme/certs
+    asserts:
+      - failedTemplate:
+          errorPattern: "oidc.issuer \"acme\" is not an absolute URL"
+
+  - it: fails the render when enabled without an audience
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.jwksUri: https://idp.example.com/realms/acme/certs
+    asserts:
+      - failedTemplate:
+          errorPattern: "oidc.audience is empty"
+
+  - it: fails the render when enabled without a jwksUri
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+    asserts:
+      - failedTemplate:
+          errorPattern: "oidc.jwksUri is empty"
+
+  - it: fails the render on a plaintext jwksUri
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: http://idp.example.com/realms/acme/certs
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be an https:// URL with a host"
+
+  - it: fails the render on an uppercase scheme, which Quarkus would treat as a relative path
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: HTTPS://idp.example.com/realms/acme/certs
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be an https:// URL with a host"
+
+  - it: fails the render on a jwksUri with no host
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: "https:///certs"
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be an https:// URL with a host"

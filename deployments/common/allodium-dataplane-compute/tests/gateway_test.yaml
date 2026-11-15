@@ -233,8 +233,11 @@ tests:
           content:
             name: AUTHZ_JWKS_CA_FILE
           any: true
-      - notExists:
+      - notContains:
           path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: control-plane-ca
+          any: true
       - notContains:
           path: spec.template.spec.volumes
           content:
@@ -253,6 +256,13 @@ tests:
       allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
       allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
       allodium-agent.controlPlaneTlsCaBundleSecretRef.key: bundle.pem
+      # A live JWKS requires Polaris to trust the same identity.
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      polaris.oidc.caSecretRef.name: controlplane-ca
+      polaris.oidc.caSecretRef.key: bundle.pem
       gateway.authz.proofMaxAge: 30s
       gateway.authz.proofMaxFuture: 10s
     template: templates/gateway-deployment.yaml
@@ -307,6 +317,11 @@ tests:
       <<: *base
       allodium-agent.compute.jwt.jwksJson: ""
       allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/certs
+      # A live JWKS requires Polaris to trust the same identity.
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/certs
     template: templates/gateway-deployment.yaml
     documentSelector:
       path: kind
@@ -317,8 +332,158 @@ tests:
           content:
             name: AUTHZ_JWKS_CA_FILE
           any: true
+      - notContains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: control-plane-ca
+          any: true
+
+  # --- Polaris identity sync ----------------------------------------------------
+
+  - it: gives the verifier the catalog host, Polaris URL and credential file
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOG_HOST
+            value: catalog.lakehouse.acme.internal
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_POLARIS_URL
+            value: http://polaris:8181
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_POLARIS_CREDENTIAL_FILE
+            value: /etc/authz/polaris/identity-sync-credential
+      # A directory mount, not subPath, so the bootstrap job's write reaches
+      # running pods.
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: polaris-identity-sync
+            mountPath: /etc/authz/polaris
+            readOnly: true
+      # Only the identity-sync key: the root and engine credentials in the
+      # same Secret must never reach the browser-facing pod. Optional, since
+      # the key is empty until the bootstrap job writes it.
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: polaris-identity-sync
+            secret:
+              secretName: polaris-catalog-credentials
+              optional: true
+              items:
+                - key: identity-sync-credential
+                  path: identity-sync-credential
+
+  - it: keeps the Polaris admin credential away from Envoy
+    # Envoy faces the browser; the service_admin credential is the
+    # verifier's alone.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: envoy
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: polaris-identity-sync
+          any: true
+      - notExists:
+          path: spec.template.spec.containers[0].env
+
+  - it: points the verifier at the Polaris API port from polaris values
+    set:
+      <<: *base
+      polaris.service.apiPort: 9181
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_POLARIS_URL
+            value: http://polaris:9181
+
+  - it: reads the credential from a renamed catalog-credentials Secret
+    set:
+      <<: *base
+      polaris.catalogCredentials.secretName: vault-polaris-creds
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[2].secret.secretName
+          value: vault-polaris-creds
+
+  - it: renders no identity sync when it is turned off
+    set:
+      <<: *base
+      gateway.identitySync.enabled: false
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts: &noIdentitySync
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOG_HOST
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_POLARIS_URL
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_POLARIS_CREDENTIAL_FILE
+          any: true
       - notExists:
           path: spec.template.spec.containers[1].volumeMounts
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: polaris-identity-sync
+          any: true
+
+  - it: renders no identity sync when Polaris will not provision the principal
+    # Nothing would ever write the credential the verifier waits for.
+    set:
+      <<: *base
+      polaris.identitySync.principal.enabled: false
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts: *noIdentitySync
+
+  - it: renders no identity sync when the Polaris bootstrap job is off
+    set:
+      <<: *base
+      polaris.catalog.enabled: false
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts: *noIdentitySync
 
   - it: tags the verifier image with the umbrella's appVersion by default
     # The release stamps the umbrella's appVersion, so the published chart
@@ -711,3 +876,20 @@ tests:
       - matchRegex:
           path: data["envoy.yaml"]
           pattern: "use_remote_address: false"
+
+  - it: normalizes the gateway listener's paths before routing
+    # Prefix routing, and the catalog's token-endpoint block in particular,
+    # must not be bypassable with "..", "//" or an encoded slash. Each
+    # setting must sit in the gateway listener, before the health listener.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)stat_prefix: gateway\\n.*\\n\\s+normalize_path: true\\n.*stat_prefix: health\\n"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)stat_prefix: gateway\\n.*\\n\\s+merge_slashes: true\\n.*stat_prefix: health\\n"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)stat_prefix: gateway\\n.*\\n\\s+path_with_escaped_slashes_action: REJECT_REQUEST\\n.*stat_prefix: health\\n"

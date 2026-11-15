@@ -13,8 +13,13 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
+	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
 )
+
+// The adapter cannot assert this itself without importing the use case, so
+// the composition root, which imports both, does.
+var _ app.IdentityStore = (*polaris.Client)(nil)
 
 const (
 	// replayPrefix namespaces the gateway's keys in Valkey.
@@ -48,7 +53,9 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // and returns nil. It returns an error when wiring fails, a port cannot be
 // bound, or a server stops on its own. Neither the issuer nor Valkey has to
 // be reachable to start: until both are, /readyz reports 503 and checks
-// deny with 503.
+// deny with 503. Polaris, when the identity sync is enabled, need not be
+// reachable either, and /readyz ignores it: its outage denies catalog
+// requests only, and must not take warehouse routes out of service.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -58,6 +65,9 @@ func Run(ctx context.Context, cfg Config) error {
 	defer func() { _ = store.Close() }()
 	checker, err := app.NewChecker(cfg.Policy, keys, store, nil)
 	if err != nil {
+		return err
+	}
+	if err := enableIdentitySync(checker, cfg.IdentitySync); err != nil {
 		return err
 	}
 	ls, err := listen(ctx, cfg)
@@ -94,6 +104,33 @@ func readCA(path string, readFile func(string) ([]byte, error)) ([]byte, error) 
 	}
 	b, err := readFile(path)
 	return b, wrap("AUTHZ_JWKS_CA_FILE", err)
+}
+
+// identitySyncTarget is satisfied by *app.Checker.
+type identitySyncTarget interface {
+	EnableIdentitySync(catalogHost string, sync *app.IdentitySync) error
+}
+
+// enableIdentitySync wires the Polaris identity store into target when cfg
+// is enabled, and does nothing otherwise. No call reaches Polaris here: the
+// credential file is read on the first catalog request.
+func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig) error {
+	if !cfg.Enabled() {
+		return nil
+	}
+	store, err := polaris.New(cfg.PolarisURL, cfg.CredentialFile, nil)
+	if err != nil {
+		return wrap("AUTHZ_POLARIS_URL", err)
+	}
+	sync, err := app.NewIdentitySync(store, cfg.TTL, nil)
+	if err != nil {
+		return wrap("AUTHZ_IDENTITY_SYNC_TTL", err)
+	}
+	if err := target.EnableIdentitySync(cfg.CatalogHost, sync); err != nil {
+		return wrap("AUTHZ_CATALOG_HOST", err)
+	}
+	slog.Info("authz: catalog identity sync enabled", "catalog_host", cfg.CatalogHost)
+	return nil
 }
 
 type listeners struct {

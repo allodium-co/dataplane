@@ -2,6 +2,9 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,7 +17,7 @@ import (
 // no networkpolicies access, so any such call would fail with 403.
 func TestSparkCluster_NoNetworkPolicyCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa"}, fake)
+	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor"}, fake)
 
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"}); err != nil {
 		t.Fatalf("EnsureSparkClusterRunning: %v", err)
@@ -101,5 +104,152 @@ func TestBuildScDeployment_DefaultResources(t *testing.T) {
 	}
 	if requests["cpu"] != "250m" {
 		t.Errorf("default driver cpu request: want 250m (1 vCPU * 250), got %v", requests["cpu"])
+	}
+}
+
+func isolationTestExecutor() *Executor {
+	return newTestExecutor(Config{
+		Namespace:                   "ns",
+		SparkImage:                  "spark:test",
+		SparkServiceAccount:         "spark-sa",
+		SparkExecutorServiceAccount: "spark-executor",
+	})
+}
+
+func scConfigMapData(t *testing.T, e *Executor) map[string]string {
+	t.Helper()
+	c := domain.SparkClusterSpec{ID: "abc12345"}
+	cm := e.buildScConfigMap(c, scShortName(c.ID)+"-conf", sparkClusterAuth{})
+	return cm["data"].(map[string]string)
+}
+
+// TestBuildScConfigMap_ExecutorIsolation pins the spark-defaults that keep the
+// driver's API use to pods: a separate executor account, executors built on
+// the shipped template, and no executor ConfigMap, Service or PVC handling.
+func TestBuildScConfigMap_ExecutorIsolation(t *testing.T) {
+	defaults := scConfigMapData(t, isolationTestExecutor())["spark-defaults.conf"]
+	for _, line := range []string{
+		"spark.kubernetes.authenticate.driver.serviceAccountName=spark-sa",
+		"spark.kubernetes.authenticate.executor.serviceAccountName=spark-executor",
+		"spark.kubernetes.executor.podTemplateFile=/etc/spark/conf/" + sparkExecutorPodTemplateKey,
+		"spark.kubernetes.executor.disableConfigMap=true",
+		"spark.kubernetes.driver.service.deleteOnTermination=false",
+		"spark.kubernetes.driver.ownPersistentVolumeClaim=false",
+	} {
+		t.Run(line, func(t *testing.T) {
+			if !strings.Contains("\n"+defaults, "\n"+line+"\n") {
+				t.Errorf("spark-defaults.conf lacks line %q:\n%s", line, defaults)
+			}
+		})
+	}
+}
+
+// TestBuildScDeployment_MountsExecutorPodTemplate ties podTemplateFile to the
+// driver's mount: the whole ConfigMap, template key included, must appear at
+// the directory the property names, or Spark fails every executor build.
+func TestBuildScDeployment_MountsExecutorPodTemplate(t *testing.T) {
+	e := isolationTestExecutor()
+	c := domain.SparkClusterSpec{ID: "abc12345"}
+	cmName := scShortName(c.ID) + "-conf"
+	podSpec := scPodSpec(t, e.buildScDeployment(c, scShortName(c.ID), cmName, sparkClusterAuth{}))
+
+	mounts := podSpec["containers"].([]map[string]any)[0]["volumeMounts"].([]map[string]any)
+	if mounts[0]["name"] != "spark-conf" || mounts[0]["mountPath"] != "/etc/spark/conf" {
+		t.Fatalf("spark container must mount spark-conf at /etc/spark/conf, got %v", mounts[0])
+	}
+	if _, sub := mounts[0]["subPath"]; sub {
+		t.Errorf("spark-conf mount must not narrow to a subPath: %v", mounts[0])
+	}
+	vol := podSpec["volumes"].([]map[string]any)[0]
+	want := map[string]any{"name": cmName}
+	if !reflect.DeepEqual(vol["configMap"], want) {
+		t.Errorf("spark-conf volume must project every key of %s, got %v", cmName, vol["configMap"])
+	}
+}
+
+// TestBuildScConfigMap_ExecutorPodTemplate parses the shipped template as a
+// Pod and allows only the fields the executor admission policy tolerates:
+// automount off and an unprivileged container. Labels, volumes, env sources,
+// a ServiceAccount or host settings in the template would break the policy
+// or bypass spark.kubernetes.authenticate.executor.serviceAccountName.
+func TestBuildScConfigMap_ExecutorPodTemplate(t *testing.T) {
+	raw, ok := scConfigMapData(t, isolationTestExecutor())[sparkExecutorPodTemplateKey]
+	if !ok {
+		t.Fatalf("ConfigMap lacks %s", sparkExecutorPodTemplateKey)
+	}
+
+	var pod map[string]any
+	if err := json.Unmarshal([]byte(raw), &pod); err != nil {
+		t.Fatalf("template is not valid JSON: %v", err)
+	}
+	if pod["apiVersion"] != "v1" || pod["kind"] != "Pod" {
+		t.Errorf("template must be a v1 Pod, got %v/%v", pod["apiVersion"], pod["kind"])
+	}
+	assertOnlyKeys(t, "template", pod, "apiVersion", "kind", "spec")
+
+	spec := pod["spec"].(map[string]any)
+	assertOnlyKeys(t, "spec", spec, "automountServiceAccountToken", "containers")
+	if v, ok := spec["automountServiceAccountToken"].(bool); !ok || v {
+		t.Errorf("spec.automountServiceAccountToken must be false, got %v", spec["automountServiceAccountToken"])
+	}
+
+	containers := spec["containers"].([]any)
+	if len(containers) != 1 {
+		t.Fatalf("template must carry exactly one container (Spark's), got %d", len(containers))
+	}
+	container := containers[0].(map[string]any)
+	assertOnlyKeys(t, "container", container, "name", "securityContext")
+	if container["name"] != "spark-kubernetes-executor" {
+		t.Errorf("container name = %v, want Spark's default spark-kubernetes-executor", container["name"])
+	}
+
+	sc := container["securityContext"].(map[string]any)
+	assertOnlyKeys(t, "securityContext", sc, "allowPrivilegeEscalation", "capabilities")
+	if v, ok := sc["allowPrivilegeEscalation"].(bool); !ok || v {
+		t.Errorf("allowPrivilegeEscalation must be false, got %v", sc["allowPrivilegeEscalation"])
+	}
+	want := map[string]any{"drop": []any{"ALL"}}
+	if !reflect.DeepEqual(sc["capabilities"], want) {
+		t.Errorf("capabilities = %v, want %v", sc["capabilities"], want)
+	}
+}
+
+func assertOnlyKeys(t *testing.T, what string, m map[string]any, allowed ...string) {
+	t.Helper()
+	for k := range m {
+		if !slices.Contains(allowed, k) {
+			t.Errorf("%s carries %q; only %v are allowed", what, k, allowed)
+		}
+	}
+}
+
+// TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired pins that a
+// missing or shared executor account stops creation before any k8s call,
+// rather than letting Spark fall back to the driver's account.
+func TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired(t *testing.T) {
+	cases := []struct {
+		name, driverSA, executorSA, wantErr string
+	}{
+		{"unset", "spark-sa", "", "SPARK_EXECUTOR_SERVICE_ACCOUNT"},
+		{"same as driver", "spark-sa", "spark-sa", "must differ"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &recordingK8s{}
+			e := newWithClient(Config{
+				Namespace:                   "ns",
+				SparkImage:                  "spark:test",
+				SparkServiceAccount:         tc.driverSA,
+				SparkExecutorServiceAccount: tc.executorSA,
+			}, fake)
+
+			err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+			if len(fake.posts) != 0 || len(fake.deletes) != 0 || len(fake.patches) != 0 {
+				t.Errorf("rejected config must make no k8s calls: posts=%v deletes=%v patches=%v", fake.posts, fake.deletes, fake.patches)
+			}
+		})
 	}
 }

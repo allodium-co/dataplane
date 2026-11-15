@@ -18,6 +18,10 @@ type AccessToken struct {
 	// JKT is the RFC 7638 SHA-256 thumbprint of the browser key the token is
 	// bound to (cnf.jkt, RFC 9449 §6.1).
 	JKT string
+	// Groups is the token's groups claim: nil when absent, a single string
+	// becomes one group. The catalog maps these to principal roles; nothing
+	// else in the gateway reads them.
+	Groups []string
 	// raw is the compact token, kept for the proof's ath check and for the
 	// Bearer header Trino receives. Unexported so it is not logged by
 	// accident when the struct is.
@@ -37,6 +41,29 @@ type tokenClaims struct {
 	// Confirmation is decoded loosely so a cnf without a usable jkt is
 	// reported as an unbound token rather than a malformed one.
 	Confirmation map[string]any `json:"cnf"`
+	// Groups accepts the shapes IdPs emit for a multi-valued claim.
+	Groups groupsClaim `json:"groups"`
+}
+
+// groupsClaim is the groups claim decoded strictly: a JSON array of strings,
+// or a single string, which some IdPs emit when a user has exactly one
+// group. Any other shape, null included, fails decoding and so the token is
+// malformed: a groups value the gateway cannot read must not be treated as
+// "no groups", or a broken claim would silently strip a user's roles.
+type groupsClaim []string
+
+func (g *groupsClaim) UnmarshalJSON(b []byte) error {
+	var one string
+	if err := json.Unmarshal(b, &one); err == nil && string(b) != "null" {
+		*g = groupsClaim{one}
+		return nil
+	}
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil || many == nil {
+		return errors.New("groups claim is neither a string nor an array of strings")
+	}
+	*g = many
+	return nil
 }
 
 // accessTokenType is the typ claim Keycloak gives an access token issued with
@@ -74,7 +101,7 @@ func VerifyAccessToken(raw string, keys jose.JSONWebKeySet, cfg Config, now time
 	if err := claims.validate(cfg, now); err != nil {
 		return AccessToken{}, err
 	}
-	return AccessToken{Subject: claims.Subject, JKT: claims.jkt(), raw: raw}, nil
+	return AccessToken{Subject: claims.Subject, JKT: claims.jkt(), Groups: claims.Groups, raw: raw}, nil
 }
 
 // verifyWithKeySet tries every key carrying the token's kid; RFC 7517 allows

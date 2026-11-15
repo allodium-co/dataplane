@@ -1,0 +1,36 @@
+suite: polaris subchart in the umbrella
+templates:
+  - charts/polaris/templates/*.yaml
+tests:
+  - it: turns the subchart's same-namespace policy off in the umbrella
+    # It would admit every pod in the namespace alongside #14, and policies
+    # are additive, so #14 could not take that back.
+    asserts:
+      - notEqual:
+          path: kind
+          value: NetworkPolicy
+
+  - it: renders the subchart's policy only when re-enabled
+    # Proves the case above renders the real template, not nothing.
+    set:
+      polaris.networkPolicy.enabled: true
+    template: charts/polaris/templates/networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: NetworkPolicy
+
+  - it: renders no Polaris Ingress, whatever ingress values are set
+    # Browsers reach the catalog only through the gateway, so no value may
+    # expose Polaris through the ingress controller.
+    set:
+      polaris.ingress.enabled: true
+      polaris.ingress.host: polaris.localhost
+    asserts:
+      - notEqual:
+          path: kind
+          value: Ingress
+      - hasDocuments:
+          count: 1
+        template: charts/polaris/templates/deployment.yaml

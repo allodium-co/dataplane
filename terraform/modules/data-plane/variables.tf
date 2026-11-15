@@ -67,7 +67,7 @@ variable "control_plane_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses and the auth gateway, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
+  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
   type        = string
   default     = ""
   nullable    = false
@@ -126,7 +126,7 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set."
+  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set. Limitation: Polaris can only fetch keys from a URL, so with jwks_json alone it does not verify user tokens and every catalog request through the auth gateway (catalog.<dataplane_domain>) gets 401. The Trino warehouses and Spark Connect clusters are unaffected. Use jwks_uri to serve the catalog to browsers."
   type        = string
   default     = ""
   nullable    = false
@@ -148,6 +148,17 @@ variable "require_auth" {
   description = "Fail closed: when true, both agent-spawned Trino warehouse creation AND agent-spawned Spark Connect cluster creation fail if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse or Spark Connect endpoint. Drives both compute.jwt.requireAuth (Trino) and compute.spark.requireAuth (Spark Connect gRPC, fronted by the Envoy jwt_authn sidecar) since both reuse the same tenant identity. This module requires the identity, so it is always passed; the switch is a fail-closed guard on the agent's side and defaults false."
   type        = bool
   default     = false
+}
+
+variable "spark_allowed_priority_classes" {
+  description = "PriorityClass names that Spark executor pods, which run your users' code, may use. Empty (the default) lets them use no priority class, so they run at priority 0 and can't preempt any pod at priority 0 or above, which includes the data plane's own pods. They can still preempt pods with a negative priority, such as autoscaler overprovisioning placeholders. If your cluster has a globalDefault PriorityClass, list it, or every Spark executor is refused. Any class listed lets users' code preempt every pod of lower priority on the cluster, in any namespace."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.spark_allowed_priority_classes : can(regex("^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$", c))])
+    error_message = "Each spark_allowed_priority_classes entry must be a PriorityClass name: lowercase letters, digits, '-' and '.', starting and ending with a letter or digit."
+  }
 }
 
 # Browser access. The browser reaches each data-plane service directly at

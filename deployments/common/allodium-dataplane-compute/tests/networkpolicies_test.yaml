@@ -28,13 +28,19 @@ tests:
       networkPolicy.enabled: false
       allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
     asserts:
-      # Only the Spark driver policy renders with the lockdown off; it is part
-      # of Spark Connect auth, not of the lockdown.
+      # Only the Spark driver and Polaris policies render with the lockdown
+      # off; they protect Spark Connect auth and the gateway's proof binding,
+      # not the lockdown.
       - hasDocuments:
-          count: 1
+          count: 2
       - equal:
           path: metadata.name
           value: spark-connect-internal-port
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: allow-polaris-ingress
+        documentIndex: 1
 
   - it: selects warehouse coordinators only
     # Workers carry role=worker and never validate JWTs; they must stay denied.
@@ -187,81 +193,16 @@ tests:
       networkPolicy.enabled: false
     asserts:
       - hasDocuments:
-          count: 1
+          count: 2
       - equal:
           path: metadata.name
           value: spark-connect-internal-port
+        documentIndex: 0
       - equal:
           path: spec.ingress[0].from
           value:
             - podSelector: {}
-
-  - it: selects only the Polaris server for ingress-nginx, not every pod
-    # Selecting every pod opened every port, the Spark driver's 15003
-    # included, to ingress-nginx. Only pods behind an Ingress belong here;
-    # the Polaris bootstrap Job is never routed to.
-    documentSelector:
-      path: metadata.name
-      value: allow-ingress-nginx
-    asserts:
-      - equal:
-          path: spec.podSelector
-          value:
-            matchLabels:
-              app.kubernetes.io/name: polaris
-              app.kubernetes.io/component: server
-      - equal:
-          path: spec.policyTypes
-          value:
-            - Ingress
-
-  - it: admits ingress-nginx only on the Polaris API port the Ingress routes to
-    # The mgmt port (8182: health, metrics) is not behind the Ingress.
-    documentSelector:
-      path: metadata.name
-      value: allow-ingress-nginx
-    asserts:
-      - equal:
-          path: spec.ingress
-          value:
-            - from:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
-              ports:
-                - protocol: TCP
-                  port: 8181
-
-  - it: admits the configured ingress controller namespace to Polaris
-    # Clusters that run their controller elsewhere than ingress-nginx would
-    # otherwise have every Polaris request through the Ingress dropped.
-    set:
-      networkPolicy.ingressController.namespace: kube-ingress
-    documentSelector:
-      path: metadata.name
-      value: allow-ingress-nginx
-    asserts:
-      - equal:
-          path: spec.ingress[0].from
-          value:
-            - namespaceSelector:
-                matchLabels:
-                  kubernetes.io/metadata.name: kube-ingress
-
-  - it: follows the Polaris API port when it is overridden
-    # The Ingress backend targets the container's apiPort, so the policy must
-    # move with it or ingress-nginx is silently cut off.
-    set:
-      polaris.service.apiPort: 9181
-    documentSelector:
-      path: metadata.name
-      value: allow-ingress-nginx
-    asserts:
-      - equal:
-          path: spec.ingress[0].ports
-          value:
-            - protocol: TCP
-              port: 9181
+        documentIndex: 0
 
   - it: admits only warehouse pods to coordinators on the HTTP port without the gateway
     # Workers announce themselves to the coordinator's discovery service on
@@ -352,8 +293,8 @@ tests:
                 - podSelector: {}
 
   - it: isolates every pod for ingress with no allow rules of its own
-    # The allows (#6, #6b, #10, #11, #11b, #12, #13, the Polaris and Postgres
-    # subcharts) are the whole ingress allowlist; nothing gets in on this
+    # The allows (#6b, #10, #11, #11b, #12, #13, #14 and the Postgres
+    # subchart's) are the whole ingress allowlist; nothing gets in on this
     # policy alone.
     documentSelector:
       path: metadata.name

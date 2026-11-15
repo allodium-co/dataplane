@@ -127,6 +127,12 @@ spec:
               value: {{ .Values.compute.sparkImage | default (printf "%s:%s" .Values.compute.sparkImageRepository .Chart.AppVersion) | quote }}
             - name: SPARK_SERVICE_ACCOUNT
               value: {{ .Values.compute.sparkServiceAccount | quote }}
+            # Executors run as their own ServiceAccount, with no RBAC, so tenant
+            # code on them has no Kubernetes API access. spark-rbac.yaml creates
+            # it, and spark-admission.yaml admits driver-created pods only under
+            # it, from the same value.
+            - name: SPARK_EXECUTOR_SERVICE_ACCOUNT
+              value: {{ .Values.compute.sparkExecutorServiceAccount | quote }}
             - name: ICEBERG_REST_URL
               value: {{ .Values.compute.icebergRestUrl | quote }}
             {{- if .Values.compute.catalogCredentialSecret.name }}

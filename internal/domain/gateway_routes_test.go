@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -33,7 +34,12 @@ type decoded struct {
 
 func render(t *testing.T, ups []WarehouseUpstream) (decoded, []string) {
 	t.Helper()
-	rds, cds, skipped, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups)
+	return renderWithCatalog(t, ups, nil)
+}
+
+func renderWithCatalog(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (decoded, []string) {
+	t.Helper()
+	rds, cds, skipped, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -196,7 +202,7 @@ func TestRenderGatewayRoutes_WarehouseSets(t *testing.T) {
 
 func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
 	// Envoy needs [] here, not null, to accept the file as an empty set.
-	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil)
+	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -209,42 +215,71 @@ func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
 }
 
 func TestRenderGatewayRoutes_NoCatchAllVirtualHost(t *testing.T) {
-	d, _ := render(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB)})
+	d, _ := renderWithCatalog(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB)}, testCatalog())
 	for _, vh := range d.virtualHosts(t) {
 		for _, dom := range vh.(map[string]any)["domains"].([]any) {
 			if s := dom.(string); strings.Contains(s, "*") || !strings.HasSuffix(s, "."+testGatewayDomain) {
-				t.Errorf("virtual host domain %q is not an exact warehouse hostname", s)
+				t.Errorf("virtual host domain %q is not an exact hostname under the gateway domain", s)
 			}
 		}
 	}
 }
 
 func TestRenderGatewayRoutes_Deterministic(t *testing.T) {
-	forward := []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)}
-	reversed := []WarehouseUpstream{upstream(testWarehouseC), upstream(testWarehouseB), upstream(testWarehouseA)}
+	cases := []struct {
+		name    string
+		catalog func() *CatalogUpstream
+	}{
+		{name: "without the catalog", catalog: func() *CatalogUpstream { return nil }},
+		{name: "with the catalog", catalog: testCatalog},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			forward := []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)}
+			reversed := []WarehouseUpstream{upstream(testWarehouseC), upstream(testWarehouseB), upstream(testWarehouseA)}
 
-	rds1, cds1, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, forward)
-	if err != nil {
-		t.Fatalf("RenderGatewayRoutes: %v", err)
-	}
-	rds2, cds2, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, reversed)
-	if err != nil {
-		t.Fatalf("RenderGatewayRoutes: %v", err)
-	}
-	if !bytes.Equal(rds1, rds2) || !bytes.Equal(cds1, cds2) {
-		t.Error("the same warehouse set in a different order rendered different bytes")
-	}
-	if forward[0].ID != testWarehouseA {
-		t.Error("RenderGatewayRoutes reordered the caller's slice")
-	}
+			rds1, cds1 := mustRender(t, forward, tc.catalog())
+			rds2, cds2 := mustRender(t, reversed, tc.catalog())
+			if !bytes.Equal(rds1, rds2) || !bytes.Equal(cds1, cds2) {
+				t.Error("the same input in a different order rendered different bytes")
+			}
+			if forward[0].ID != testWarehouseA {
+				t.Error("RenderGatewayRoutes reordered the caller's slice")
+			}
 
-	rds3, cds3, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, forward[:2])
+			rds3, cds3 := mustRender(t, forward[:2], tc.catalog())
+			if versionOf(t, rds1) == versionOf(t, rds3) || versionOf(t, cds1) == versionOf(t, cds3) {
+				t.Error("a different warehouse set kept the same version_info")
+			}
+		})
+	}
+}
+
+func TestRenderGatewayRoutes_CatalogChangesTheVersion(t *testing.T) {
+	ups := []WarehouseUpstream{upstream(testWarehouseA)}
+	rdsOff, cdsOff := mustRender(t, ups, nil)
+	rdsOn, cdsOn := mustRender(t, ups, testCatalog())
+	moved := &CatalogUpstream{Host: "polaris.other.svc.cluster.local", Port: 8181}
+	rdsMoved, cdsMoved := mustRender(t, ups, moved)
+
+	if versionOf(t, rdsOff) == versionOf(t, rdsOn) || versionOf(t, cdsOff) == versionOf(t, cdsOn) {
+		t.Error("adding the catalog kept the same version_info")
+	}
+	if versionOf(t, rdsOn) != versionOf(t, rdsMoved) {
+		t.Error("moving only the catalog's endpoint changed the route version, which does not name it")
+	}
+	if versionOf(t, cdsOn) == versionOf(t, cdsMoved) {
+		t.Error("moving the catalog's endpoint kept the same cluster version_info")
+	}
+}
+
+func mustRender(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte) {
+	t.Helper()
+	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	if versionOf(t, rds1) == versionOf(t, rds3) || versionOf(t, cds1) == versionOf(t, cds3) {
-		t.Error("a different warehouse set kept the same version_info")
-	}
+	return rds, cds
 }
 
 func versionOf(t *testing.T, doc []byte) string {
@@ -270,7 +305,7 @@ func TestRenderGatewayRoutes_RejectsUnusableDomain(t *testing.T) {
 		strings.Repeat("a.", 95) + "com",
 	} {
 		t.Run(dom, func(t *testing.T) {
-			if _, _, _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}); err == nil {
+			if _, _, _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog()); err == nil {
 				t.Errorf("RenderGatewayRoutes(%q) returned no error", dom)
 			}
 		})
@@ -345,7 +380,7 @@ func TestRenderGatewayRoutes_CORSNeverAdvertisesIdentityHeaders(t *testing.T) {
 func TestRenderGatewayRoutes_RequiresAValidWorkspaceOrigin(t *testing.T) {
 	for _, origin := range []string{"", "http://evil.example.com", "https://Acme.example.com/"} {
 		t.Run(origin, func(t *testing.T) {
-			_, _, _, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)})
+			_, _, _, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog())
 			if err == nil || !strings.Contains(err.Error(), "workspace origin") {
 				t.Errorf("RenderGatewayRoutes with origin %q: err = %v, want a workspace origin error", origin, err)
 			}
@@ -390,5 +425,311 @@ func TestValidGatewayWorkspaceOrigin(t *testing.T) {
 		if got := ValidGatewayWorkspaceOrigin(tc.origin); got != tc.want {
 			t.Errorf("ValidGatewayWorkspaceOrigin(%q) = %v, want %v", tc.origin, got, tc.want)
 		}
+	}
+}
+
+// The blocked credential paths, written out so a change to either regex
+// shows up here.
+const (
+	testStorageAccessRegex   = `^/api/catalog/v1/[^/]+/namespaces/[^/]+/tables/[^/]+/(credentials|sign|plan(/[^/]+)?|tasks)/?$`
+	testPrincipalRotateRegex = `^/api/management/v1/principals/[^/]+/(rotate|reset)/?$`
+)
+
+func testCatalog() *CatalogUpstream {
+	return &CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181}
+}
+
+// wantCatalogVirtualHost is the catalog virtual host written out in full, so
+// a change to a route, its order or the CORS policy shows up here.
+func wantCatalogVirtualHost() map[string]any {
+	forward := func(prefix string) map[string]any {
+		return map[string]any{
+			"match":                     map[string]any{"prefix": prefix},
+			"route":                     map[string]any{"cluster": "catalog", "timeout": "60s"},
+			"request_headers_to_remove": []any{"x-iceberg-access-delegation"},
+		}
+	}
+	return map[string]any{
+		"name":    "catalog",
+		"domains": []any{"catalog." + testGatewayDomain},
+		"routes": []any{
+			map[string]any{
+				"match":           map[string]any{"prefix": "/api/catalog/v1/oauth/"},
+				"direct_response": map[string]any{"status": float64(404)},
+			},
+			map[string]any{
+				"match":           map[string]any{"safe_regex": map[string]any{"regex": ".*;.*"}},
+				"direct_response": map[string]any{"status": float64(404)},
+			},
+			map[string]any{
+				"match":           map[string]any{"safe_regex": map[string]any{"regex": testStorageAccessRegex}},
+				"direct_response": map[string]any{"status": float64(404)},
+			},
+			map[string]any{
+				"match":           map[string]any{"safe_regex": map[string]any{"regex": testPrincipalRotateRegex}},
+				"direct_response": map[string]any{"status": float64(404)},
+			},
+			forward("/api/catalog/"),
+			forward("/api/management/v1/"),
+		},
+		"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": map[string]any{
+			"@type":                     "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+			"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
+			"allow_methods":             "GET, HEAD, POST, PUT, DELETE, OPTIONS",
+			"allow_headers":             "authorization, dpop, content-type, if-none-match",
+			"expose_headers":            "www-authenticate, etag",
+			"allow_credentials":         false,
+			"max_age":                   "600",
+		}},
+	}
+}
+
+func TestRenderGatewayRoutes_CatalogExactShape(t *testing.T) {
+	d, _ := renderWithCatalog(t, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog())
+
+	vhs := d.virtualHosts(t)
+	if got, want := names(vhs), []string{"wh-" + testWarehouseA, "catalog"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("virtual hosts = %v, want %v", got, want)
+	}
+	if got := vhs[1]; !reflect.DeepEqual(got, wantCatalogVirtualHost()) {
+		t.Errorf("catalog virtual host =\n%#v\nwant\n%#v", got, wantCatalogVirtualHost())
+	}
+
+	clusters := d.clusters(t)
+	if got, want := names(clusters), []string{"wh-" + testWarehouseA, "catalog"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("clusters = %v, want %v", got, want)
+	}
+	wantCluster := map[string]any{
+		"@type":             "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+		"name":              "catalog",
+		"type":              "STRICT_DNS",
+		"connect_timeout":   "5s",
+		"dns_lookup_family": "V4_ONLY",
+		"load_assignment": map[string]any{
+			"cluster_name": "catalog",
+			"endpoints": []any{map[string]any{
+				"lb_endpoints": []any{map[string]any{
+					"endpoint": map[string]any{"address": map[string]any{"socket_address": map[string]any{
+						"address":    "polaris.dataplane.svc.cluster.local",
+						"port_value": float64(8181),
+					}}},
+				}},
+			}},
+		},
+	}
+	if got := clusters[1]; !reflect.DeepEqual(got, wantCluster) {
+		t.Errorf("catalog cluster =\n%#v\nwant\n%#v", got, wantCluster)
+	}
+}
+
+func TestRenderGatewayRoutes_CatalogPresence(t *testing.T) {
+	cases := []struct {
+		name      string
+		ups       []WarehouseUpstream
+		catalog   *CatalogUpstream
+		wantNames []string
+	}{
+		{
+			name:      "no catalog renders warehouses only",
+			ups:       []WarehouseUpstream{upstream(testWarehouseB), upstream(testWarehouseA)},
+			wantNames: []string{"wh-" + testWarehouseA, "wh-" + testWarehouseB},
+		},
+		{
+			name:      "the catalog alone, with no warehouses yet",
+			catalog:   testCatalog(),
+			wantNames: []string{"catalog"},
+		},
+		{
+			name:      "the catalog follows the sorted warehouses",
+			ups:       []WarehouseUpstream{upstream(testWarehouseC), upstream(testWarehouseA)},
+			catalog:   testCatalog(),
+			wantNames: []string{"wh-" + testWarehouseA, "wh-" + testWarehouseC, "catalog"},
+		},
+		{
+			name:      "a skipped warehouse does not drop the catalog",
+			ups:       []WarehouseUpstream{upstream("Not_A_Label"), upstream(testWarehouseA)},
+			catalog:   &CatalogUpstream{Host: "10.0.0.7", Port: 443},
+			wantNames: []string{"wh-" + testWarehouseA, "catalog"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, _ := renderWithCatalog(t, tc.ups, tc.catalog)
+			if got := names(d.virtualHosts(t)); !reflect.DeepEqual(got, tc.wantNames) {
+				t.Errorf("virtual hosts = %v, want %v", got, tc.wantNames)
+			}
+			if got := names(d.clusters(t)); !reflect.DeepEqual(got, tc.wantNames) {
+				t.Errorf("clusters = %v, want %v", got, tc.wantNames)
+			}
+		})
+	}
+}
+
+func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
+	d, _ := renderWithCatalog(t, nil, testCatalog())
+	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
+	if len(routes) != 6 {
+		t.Fatalf("catalog routes = %d, want 6", len(routes))
+	}
+	cases := []struct {
+		name        string
+		match       map[string]any
+		wantForward bool
+	}{
+		// The token endpoint, matrix-parameter paths and credential endpoints
+		// are answered before the forwarding prefixes they would otherwise
+		// fall under.
+		{name: "token endpoint is a 404", match: map[string]any{"prefix": "/api/catalog/v1/oauth/"}},
+		{name: "matrix parameters are a 404", match: map[string]any{"safe_regex": map[string]any{"regex": ".*;.*"}}},
+		{name: "table storage access is a 404", match: map[string]any{"safe_regex": map[string]any{"regex": testStorageAccessRegex}}},
+		{name: "principal secret rotate and reset are a 404", match: map[string]any{"safe_regex": map[string]any{"regex": testPrincipalRotateRegex}}},
+		{name: "catalog API is forwarded", match: map[string]any{"prefix": "/api/catalog/"}, wantForward: true},
+		{name: "management API is forwarded", match: map[string]any{"prefix": "/api/management/v1/"}, wantForward: true},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := routes[i].(map[string]any)
+			if !reflect.DeepEqual(r["match"], tc.match) {
+				t.Errorf("route %d match = %v, want %v", i, r["match"], tc.match)
+			}
+			_, forwards := r["route"]
+			_, answers := r["direct_response"]
+			if forwards != tc.wantForward || answers == tc.wantForward {
+				t.Errorf("route %d forwards=%v answers=%v, want forwards=%v", i, forwards, answers, tc.wantForward)
+			}
+			if tc.wantForward && !reflect.DeepEqual(r["request_headers_to_remove"], []any{"x-iceberg-access-delegation"}) {
+				t.Errorf("route %d request_headers_to_remove = %v, want the access delegation header", i, r["request_headers_to_remove"])
+			}
+			if !tc.wantForward && !reflect.DeepEqual(r["direct_response"], map[string]any{"status": float64(404)}) {
+				t.Errorf("route %d direct_response = %v, want a 404", i, r["direct_response"])
+			}
+		})
+	}
+}
+
+// The first catalog route a path matches, in Envoy's order, decides whether
+// it is answered with a 404 or forwarded. Go's regexp is RE2, the engine
+// behind Envoy's safe_regex, and like Envoy the paths here have no query
+// string and are already normalised.
+func TestRenderGatewayRoutes_CatalogBlockedPaths(t *testing.T) {
+	d, _ := renderWithCatalog(t, nil, testCatalog())
+	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
+	cases := []struct {
+		path        string
+		wantForward bool
+	}{
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/credentials"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/credentials/"},
+		{path: "/api/catalog/v1/acme/namespaces/sales%1Feu/tables/orders/credentials"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/sign"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123/"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/tasks"},
+		{path: "/api/management/v1/principals/engine_trino/rotate"},
+		{path: "/api/management/v1/principals/gateway-identity-sync/reset"},
+		{path: "/api/management/v1/principals/user-42/rotate/"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/credentials", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/credentialsx", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/metrics", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/plan", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123/x", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/views/report", wantForward: true},
+		{path: "/api/management/v1/principals/user-42", wantForward: true},
+		{path: "/api/management/v1/principals/rotate", wantForward: true},
+		{path: "/api/management/v1/principals/user-42/principal-roles", wantForward: true},
+		{path: "/api/management/v1/principal-roles/analysts/reset", wantForward: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			r := firstMatchingRoute(t, routes, tc.path)
+			if _, forwards := r["route"]; forwards != tc.wantForward {
+				t.Errorf("%s: first matching route %v, want forwarded=%v", tc.path, r["match"], tc.wantForward)
+			}
+		})
+	}
+}
+
+func firstMatchingRoute(t *testing.T, routes []any, path string) map[string]any {
+	t.Helper()
+	for _, r := range routes {
+		m := r.(map[string]any)["match"].(map[string]any)
+		if prefix, ok := m["prefix"].(string); ok && strings.HasPrefix(path, prefix) {
+			return r.(map[string]any)
+		}
+		if re, ok := m["safe_regex"].(map[string]any); ok && regexp.MustCompile(re["regex"].(string)).MatchString(path) {
+			return r.(map[string]any)
+		}
+	}
+	t.Fatalf("%s matches no catalog route", path)
+	return nil
+}
+
+func TestRenderGatewayRoutes_CatalogCORSIsItsOwn(t *testing.T) {
+	d, _ := renderWithCatalog(t, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog())
+	vhs := d.virtualHosts(t)
+	warehouse := vhs[0].(map[string]any)["typed_per_filter_config"].(map[string]any)["envoy.filters.http.cors"]
+	catalog := vhs[1].(map[string]any)["typed_per_filter_config"].(map[string]any)["envoy.filters.http.cors"].(map[string]any)
+
+	if !reflect.DeepEqual(warehouse, wantCORSPolicy()) {
+		t.Errorf("adding the catalog changed the warehouse CORS policy:\n%#v", warehouse)
+	}
+	if reflect.DeepEqual(catalog, wantCORSPolicy()) {
+		t.Error("the catalog virtual host carries the warehouse CORS policy")
+	}
+	if !reflect.DeepEqual(catalog["allow_origin_string_match"], wantCORSPolicy()["allow_origin_string_match"]) {
+		t.Errorf("catalog CORS origins = %v, want the one workspace origin", catalog["allow_origin_string_match"])
+	}
+	for _, field := range strings.Split(catalog["allow_headers"].(string), ", ") {
+		if field == "x-iceberg-access-delegation" || strings.HasPrefix(field, "x-trino-") {
+			t.Errorf("catalog allow_headers advertises %s", field)
+		}
+	}
+}
+
+func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
+	cases := map[string]CatalogUpstream{
+		"empty host": {Host: "", Port: 8181},
+		"zero port":  {Host: "polaris.ns.svc.cluster.local", Port: 0},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, &c)
+			if err == nil || !strings.Contains(err.Error(), "catalog upstream") {
+				t.Errorf("RenderGatewayRoutes with catalog %+v: err = %v, want a catalog upstream error", c, err)
+			}
+		})
+	}
+}
+
+func TestCatalogUpstream_Valid(t *testing.T) {
+	cases := []struct {
+		name string
+		up   CatalogUpstream
+		want bool
+	}{
+		{"service FQDN", CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181}, true},
+		{"external FQDN", CatalogUpstream{Host: "catalog.acme.internal", Port: 443}, true},
+		{"single label", CatalogUpstream{Host: "polaris", Port: 80}, true},
+		{"IPv4 address", CatalogUpstream{Host: "10.0.0.7", Port: 8181}, true},
+		{"highest port", CatalogUpstream{Host: "polaris", Port: 65535}, true},
+		{"empty host", CatalogUpstream{Host: "", Port: 8181}, false},
+		{"upper case", CatalogUpstream{Host: "Polaris.ns", Port: 8181}, false},
+		{"trailing dot", CatalogUpstream{Host: "polaris.ns.", Port: 8181}, false},
+		{"empty label", CatalogUpstream{Host: "polaris..ns", Port: 8181}, false},
+		{"IPv6 literal", CatalogUpstream{Host: "::1", Port: 8181}, false},
+		{"host with port", CatalogUpstream{Host: "polaris:8181", Port: 8181}, false},
+		{"whitespace", CatalogUpstream{Host: "polaris ns", Port: 8181}, false},
+		{"too long", CatalogUpstream{Host: strings.Repeat("a.", 127) + "a", Port: 8181}, false},
+		{"zero port", CatalogUpstream{Host: "polaris", Port: 0}, false},
+		{"port out of range", CatalogUpstream{Host: "polaris", Port: 65536}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.up.Valid(); got != tc.want {
+				t.Errorf("%+v.Valid() = %v, want %v", tc.up, got, tc.want)
+			}
+		})
 	}
 }

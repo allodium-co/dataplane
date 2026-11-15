@@ -1,9 +1,10 @@
-{{- if and .Values.catalog.enabled (or .Values.trino.principal.enabled .Values.spark.principal.enabled) }}
+{{- if and .Values.catalog.enabled (or .Values.trino.principal.enabled .Values.spark.principal.enabled .Values.identitySync.principal.enabled) }}
 {{- /*
-RBAC for the bootstrap-catalog job: it captures the Polaris-generated Trino/Spark
-principal credentials and writes them back into the catalog-credentials Secret, so
-it needs get/patch on exactly that Secret (nothing else). Normal resources are
-applied before post-install hooks, so this exists when the job runs.
+RBAC for the bootstrap-catalog job: it captures the Polaris-generated Trino, Spark
+and identity-sync principal credentials and writes them back into the
+catalog-credentials Secret, so it needs get/patch on exactly that Secret
+(nothing else). Normal resources are applied before post-install hooks, so this
+exists when the job runs.
 */}}
 apiVersion: v1
 kind: ServiceAccount

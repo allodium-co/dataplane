@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
+	"github.com/allodium-co/dataplane/internal/authz/polaris"
 )
 
 const (
@@ -40,6 +42,35 @@ type Config struct {
 
 	GRPCAddr   string
 	HealthAddr string
+
+	// IdentitySync is the catalog identity sync; its zero value disables it.
+	IdentitySync IdentitySyncConfig
+}
+
+// identitySyncVars must be set together to enable the catalog identity sync.
+var identitySyncVars = []string{"AUTHZ_CATALOG_HOST", "AUTHZ_POLARIS_URL", "AUTHZ_POLARIS_CREDENTIAL_FILE"}
+
+// IdentitySyncConfig enables syncing each catalog request's principal into
+// Polaris. Set all of CatalogHost, PolarisURL and CredentialFile, or none.
+type IdentitySyncConfig struct {
+	// CatalogHost is the catalog's bare host, lower case and without a
+	// port; requests to it are synced.
+	CatalogHost string
+	// PolarisURL is Polaris's base URL, inside the cluster.
+	PolarisURL string
+	// CredentialFile holds the sync principal's clientId:clientSecret. It
+	// is read on every token fetch, so it may be missing or empty at
+	// start-up; catalog requests are denied until it is usable.
+	CredentialFile string
+	// TTL is how long the sync trusts that a principal exists and its list of
+	// IdP-managed roles; 0 means the app default. Assignments are read from
+	// Polaris on every catalog request, never cached.
+	TTL time.Duration
+}
+
+// Enabled reports whether the sync is configured.
+func (c IdentitySyncConfig) Enabled() bool {
+	return c.CatalogHost != "" && c.PolarisURL != "" && c.CredentialFile != ""
 }
 
 // LoadConfig reads the gateway's configuration through getenv. Problems are
@@ -64,6 +95,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ValkeyPassword: l.secret("AUTHZ_VALKEY_PASSWORD"),
 		GRPCAddr:       l.hostPort("AUTHZ_GRPC_ADDR", defaultGRPCAddr),
 		HealthAddr:     l.hostPort("AUTHZ_HEALTH_ADDR", defaultHealthAddr),
+		IdentitySync:   l.identitySync(),
 	}
 	l.check(validateKeySource(cfg))
 	if len(l.errs) == 0 {
@@ -92,6 +124,51 @@ func validateKeySource(cfg Config) error {
 	default:
 		return nil
 	}
+}
+
+// identitySync reads the catalog identity sync settings: all of
+// identitySyncVars, or none of them and no TTL.
+func (l *loader) identitySync() IdentitySyncConfig {
+	c := IdentitySyncConfig{
+		CatalogHost:    l.get("AUTHZ_CATALOG_HOST"),
+		PolarisURL:     l.get("AUTHZ_POLARIS_URL"),
+		CredentialFile: l.get("AUTHZ_POLARIS_CREDENTIAL_FILE"),
+		TTL:            l.duration("AUTHZ_IDENTITY_SYNC_TTL"),
+	}
+	missing := l.missing(identitySyncVars)
+	switch {
+	case len(missing) == len(identitySyncVars):
+		if l.get("AUTHZ_IDENTITY_SYNC_TTL") != "" {
+			l.check(errors.New("AUTHZ_IDENTITY_SYNC_TTL is only used with the catalog identity sync (AUTHZ_CATALOG_HOST)"))
+		}
+	case len(missing) > 0:
+		l.check(fmt.Errorf("the catalog identity sync needs %s together; missing %s",
+			strings.Join(identitySyncVars, ", "), strings.Join(missing, ", ")))
+	default:
+		l.check(wrap("AUTHZ_CATALOG_HOST", validateCatalogHost(c.CatalogHost)))
+		l.check(wrap("AUTHZ_POLARIS_URL", polaris.ValidateURL(c.PolarisURL)))
+	}
+	return c
+}
+
+// missing returns the names among names that are unset.
+func (l *loader) missing(names []string) []string {
+	var out []string
+	for _, n := range names {
+		if l.get(n) == "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// validateCatalogHost applies the checker's own host rule, so a bad host is
+// reported with every other problem at load time instead of on its own
+// once wiring starts. A zero Checker suffices: EnableIdentitySync validates
+// its arguments before it uses the checker.
+func validateCatalogHost(host string) error {
+	var probe app.Checker
+	return probe.EnableIdentitySync(host, new(app.IdentitySync))
 }
 
 // loader reads variables and collects every problem rather than stopping at

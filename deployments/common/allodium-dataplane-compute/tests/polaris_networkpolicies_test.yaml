@@ -1,0 +1,296 @@
+suite: polaris network policies
+templates:
+  - templates/networkpolicies.yaml
+tests:
+  # --- Ingress to the Polaris server ---------------------------------------
+
+  - it: selects only the Polaris server, for ingress
+    # The bootstrap Jobs carry the same name and instance labels; only the
+    # long-running server takes traffic.
+    release:
+      name: dp
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/instance: dp
+              app.kubernetes.io/component: server
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+
+  - it: admits only the engines, the agent and the bootstrap Job without the gateway
+    # No namespaceSelector anywhere: the control plane, ingress-nginx and
+    # other namespaces never reach Polaris. Only the bootstrap Job gets the
+    # management port, for its readiness poll.
+    release:
+      name: dp
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
+                - podSelector:
+                    matchLabels:
+                      app: spark-cluster
+                    matchExpressions:
+                      - key: cluster-id
+                        operator: Exists
+                - podSelector:
+                    matchLabels:
+                      spark-role: executor
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-agent
+              ports:
+                - protocol: TCP
+                  port: 8181
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: polaris
+                      app.kubernetes.io/instance: dp
+                      app.kubernetes.io/component: bootstrap
+              ports:
+                - protocol: TCP
+                  port: 8181
+                - protocol: TCP
+                  port: 8182
+
+  - it: adds the gateway as the only other source when the gateway renders
+    # Envoy routes catalog.<domain> here and the verifier syncs principals
+    # through the API, both on the API port. The set below is a complete,
+    # valid gateway configuration with a static JWKS; later tests reuse it.
+    set: &gateway
+      allodium-agent.enabled: true
+      allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+      allodium-agent.compute.jwt.audience: dataplane-acme
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: allodium-gateway
+                  app.kubernetes.io/component: gateway
+            - podSelector:
+                matchLabels:
+                  app: trino-warehouse
+            - podSelector:
+                matchLabels:
+                  app: spark-cluster
+                matchExpressions:
+                  - key: cluster-id
+                    operator: Exists
+            - podSelector:
+                matchLabels:
+                  spark-role: executor
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: allodium-agent
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 8181
+      - lengthEqual:
+          path: spec.ingress
+          count: 2
+
+  - it: follows the Polaris API and management ports when they are overridden
+    # NetworkPolicy matches the pod port, which the subchart takes from the
+    # same values; a stale port would silently cut every client off.
+    set:
+      polaris.service.apiPort: 9181
+      polaris.service.mgmtPort: 9182
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 9181
+      - equal:
+          path: spec.ingress[1].ports
+          value:
+            - protocol: TCP
+              port: 9181
+            - protocol: TCP
+              port: 9182
+
+  - it: follows a Polaris nameOverride in its selectors
+    # The subchart labels its pods with its name, so a renamed chart must
+    # not leave the server unselected and open.
+    release:
+      name: dp
+    set:
+      polaris.nameOverride: catalog
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app.kubernetes.io/name: catalog
+            app.kubernetes.io/instance: dp
+            app.kubernetes.io/component: server
+      - equal:
+          path: spec.ingress[1].from[0].podSelector.matchLabels
+          value:
+            app.kubernetes.io/name: catalog
+            app.kubernetes.io/instance: dp
+            app.kubernetes.io/component: bootstrap
+
+  - it: keeps Polaris behind the gateway with the lockdown off
+    # The binding is part of the gateway, not of the optional lockdown: a
+    # tenant that manages its own policies must still not reach Polaris
+    # around the gateway.
+    set:
+      <<: *gateway
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.ingress[0].from[0]
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: allodium-gateway
+                app.kubernetes.io/component: gateway
+
+  - it: renders the Polaris policy with neither the gateway nor the lockdown
+    # It replaces the subchart's policy, which rendered unconditionally;
+    # without it nothing would select Polaris at all.
+    set:
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+
+  - it: never admits ingress-nginx to anything but the gateway
+    # Polaris has no Ingress. The ingress controller's only allow is the
+    # gateway's (#6b).
+    set: *gateway
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-ingress-nginx
+
+  # --- JWKS egress -------------------------------------------------------------
+
+  - it: does not open Polaris JWKS egress with a static JWKS
+    set:
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-polaris-jwks-egress
+
+  - it: does not open Polaris JWKS egress with the lockdown off
+    # Without default-deny-egress there is nothing to open.
+    set:
+      networkPolicy.enabled: false
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-polaris-jwks-egress
+
+  - it: does not open Polaris JWKS egress while Polaris validates no user tokens
+    # With polaris.oidc off Polaris fetches no keys, so the agent's live URI
+    # alone opens nothing for it.
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-polaris-jwks-egress
+
+  - it: lets the Polaris server fetch a live JWKS from the control plane's endpoints
+    release:
+      name: dp
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.10/32
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-jwks-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/instance: dp
+              app.kubernetes.io/component: server
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 203.0.113.10/32
+              ports:
+                - protocol: TCP
+                  port: 443
+
+  - it: falls back to the control-plane namespace for the Polaris JWKS fetch when no CIDRs are set
+    set:
+      allodium-agent.compute.jwt.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-jwks-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 443

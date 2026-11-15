@@ -19,13 +19,14 @@ import (
 
 func sparkAuthCfg() Config {
 	return Config{
-		Namespace:           "allodium-dataplane-compute",
-		TenantID:            "tenant-a",
-		SparkImage:          "spark:test",
-		SparkServiceAccount: "spark-sa",
-		TrinoJWTIssuer:      "https://kc/realms/tenant-a",
-		TrinoJWTAudience:    "spark-tenant-a",
-		TrinoJWTJWKS:        `{"keys":[` + authTestJWK + `]}`,
+		Namespace:                   "allodium-dataplane-compute",
+		TenantID:                    "tenant-a",
+		SparkImage:                  "spark:test",
+		SparkServiceAccount:         "spark-sa",
+		SparkExecutorServiceAccount: "spark-executor",
+		TrinoJWTIssuer:              "https://kc/realms/tenant-a",
+		TrinoJWTAudience:            "spark-tenant-a",
+		TrinoJWTJWKS:                `{"keys":[` + authTestJWK + `]}`,
 	}
 }
 

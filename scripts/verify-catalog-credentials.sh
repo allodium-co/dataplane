@@ -48,7 +48,9 @@ fail() { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1
 section() { echo "" && echo "── $* ──"; }
 FAILURES=0
 
+PF_PID=""
 cleanup() {
+  [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null
   helm uninstall "$REL" -n "$NS" >/dev/null 2>&1 || true
   kubectl delete ns "$NS" --wait=false >/dev/null 2>&1 || true
 }
@@ -66,7 +68,6 @@ helm upgrade --install "$REL" "$CHART" -n "$NS" \
   --set polaris.waitForPostgres.enabled=false \
   --set polaris.catalogCredentials.rootSecret= \
   --set networkPolicy.enabled=$NP_ENABLED \
-  --set polaris.ingress.enabled=false \
   --timeout 5m --wait=false >/dev/null
 kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=polaris -n "$NS" --timeout=180s >/dev/null 2>&1 || true
 
@@ -119,23 +120,34 @@ else
   pass "Spark uses a dedicated principal, not root (af9z.23)"
 fi
 
-section "Auth + authorization chain (from inside the cluster)"
+section "Auth + authorization chain (through a port-forward)"
 RID="${ROOT%%:*}"; RS="${ROOT#*:}"
 TID="${TRINO%%:*}"; TS="${TRINO#*:}"
 SID="${SPARK%%:*}"; SS="${SPARK#*:}"
-RESULT=$(kubectl run ccv-probe -n "$NS" --rm -i --restart=Never --image=alpine/curl:8.20.0 --command -- sh -c "
-  A=http://polaris:8181; M=\$A/api/management/v1
-  RC=\$(curl -s -o /dev/null -w '%{http_code}' -X POST \$A/api/catalog/v1/oauth/tokens --data-urlencode grant_type=client_credentials --data-urlencode client_id=$RID --data-urlencode client_secret=$RS --data-urlencode scope=PRINCIPAL_ROLE:ALL)
-  echo \"root_auth=\$RC\"
-  TT=\$(curl -s -X POST \$A/api/catalog/v1/oauth/tokens --data-urlencode grant_type=client_credentials --data-urlencode client_id=$TID --data-urlencode client_secret=$TS --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '\"access_token\":\"[^\"]*\"' | cut -d'\"' -f4)
-  [ -n \"\$TT\" ] && echo 'trino_auth=200' || echo 'trino_auth=fail'
-  LC=\$(curl -s -o /dev/null -w '%{http_code}' -m 10 -H \"Authorization: Bearer \$TT\" \$A/api/catalog/v1/lakehouse/namespaces)
-  echo \"trino_list_namespaces=\$LC\"
-  ST=\$(curl -s -X POST \$A/api/catalog/v1/oauth/tokens --data-urlencode grant_type=client_credentials --data-urlencode client_id=$SID --data-urlencode client_secret=$SS --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '\"access_token\":\"[^\"]*\"' | cut -d'\"' -f4)
-  [ -n \"\$ST\" ] && echo 'spark_auth=200' || echo 'spark_auth=fail'
-  echo \"spark_write=\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer \$ST\" -H 'Content-Type: application/json' -X POST \$A/api/catalog/v1/lakehouse/namespaces -d '{\"namespace\":[\"ccv_write_probe\"]}')\"
-  echo \"spark_admin_denied=\$(curl -s -o /dev/null -w '%{http_code}' -H \"Authorization: Bearer \$ST\" -H 'Content-Type: application/json' -X POST \$M/principals -d '{\"principal\":{\"name\":\"ccv-evil\"}}')\"
-" 2>/dev/null | grep -E '^(root_auth|trino_auth|trino_list_namespaces|spark_auth|spark_write|spark_admin_denied)=')
+# Probe from this machine through a port-forward: Polaris admits only its
+# engines and the auth gateway (NetworkPolicy), and a port-forward reaches the
+# pod through the kubelet rather than the pod network.
+PF_PORT="${PF_PORT:-18181}"
+kubectl port-forward -n "$NS" svc/polaris "$PF_PORT:8181" >/dev/null 2>&1 &
+PF_PID=$!
+for _ in $(seq 1 20); do
+  curl -s -o /dev/null "http://127.0.0.1:$PF_PORT/" && break
+  sleep 0.5
+done
+probe() {
+  A="http://127.0.0.1:$PF_PORT"; M="$A/api/management/v1"
+  RC=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$RID" --data-urlencode "client_secret=$RS" --data-urlencode scope=PRINCIPAL_ROLE:ALL)
+  echo "root_auth=$RC"
+  TT=$(curl -s -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$TID" --data-urlencode "client_secret=$TS" --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+  [ -n "$TT" ] && echo 'trino_auth=200' || echo 'trino_auth=fail'
+  LC=$(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Authorization: Bearer $TT" "$A/api/catalog/v1/lakehouse/namespaces")
+  echo "trino_list_namespaces=$LC"
+  ST=$(curl -s -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$SID" --data-urlencode "client_secret=$SS" --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+  [ -n "$ST" ] && echo 'spark_auth=200' || echo 'spark_auth=fail'
+  echo "spark_write=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ST" -H 'Content-Type: application/json' -X POST "$A/api/catalog/v1/lakehouse/namespaces" -d '{"namespace":["ccv_write_probe"]}')"
+  echo "spark_admin_denied=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ST" -H 'Content-Type: application/json' -X POST "$M/principals" -d '{"principal":{"name":"ccv-evil"}}')"
+}
+RESULT=$(probe 2>/dev/null | grep -E '^(root_auth|trino_auth|trino_list_namespaces|spark_auth|spark_write|spark_admin_denied)=')
 
 echo "$RESULT" | grep -q '^root_auth=200$'            && pass "root principal authenticates (200)"            || fail "root principal auth failed ($(echo "$RESULT" | grep root_auth))"
 echo "$RESULT" | grep -q '^trino_auth=200$'           && pass "Trino principal authenticates (200)"           || fail "Trino principal auth failed — af9z.24 regression"

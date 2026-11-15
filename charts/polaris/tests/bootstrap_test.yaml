@@ -1,0 +1,98 @@
+suite: bootstrap
+templates:
+  - templates/job-bootstrap-catalog.yaml
+  - templates/bootstrap-rbac.yaml
+  - templates/catalog-credentials-secret.yaml
+tests:
+  # --- Gateway identity-sync principal ------------------------------------------
+
+  - it: provisions the identity-sync principal with service_admin by default
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_SYNC_CLIENT_ID
+            value: gateway-identity-sync
+      # Optional: an existing Secret that predates this principal lacks the
+      # key, and the job must still start to add it.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_SYNC_CURRENT_CREDENTIAL
+            valueFrom:
+              secretKeyRef:
+                name: polaris-catalog-credentials
+                key: identity-sync-credential
+                optional: true
+      # Without the role the credential authenticates but can manage no
+      # principal, so the assignment must fail the job rather than be ignored.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)curl -sf --fail-with-body -o /dev/null \\\s+-H "Authorization: Bearer \$TOKEN" \\\s+-H "Content-Type: application/json" \\\s+-X PUT "\$API/api/management/v1/principals/\$IDENTITY_SYNC_CLIENT_ID/principal-roles" \\\s+-d ''\{"principalRole":\{"name":"service_admin"\}\}''$'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '\\"identity-sync-credential\\":\\"\$IGEN_ID:\$IGEN_SEC\\"'
+
+  - it: needs the bootstrap ServiceAccount for the identity-sync principal alone
+    # The job writes the captured credential back into the Secret, so it
+    # needs the RBAC even when neither engine principal is enabled.
+    set:
+      trino.principal.enabled: false
+      spark.principal.enabled: false
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: RELEASE-NAME-polaris-bootstrap
+        template: templates/job-bootstrap-catalog.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CREDENTIAL_SECRET_NAME
+            value: polaris-catalog-credentials
+        template: templates/job-bootstrap-catalog.yaml
+      - hasDocuments:
+          count: 3
+        template: templates/bootstrap-rbac.yaml
+
+  - it: skips the identity-sync principal when it is disabled
+    set:
+      identitySync.principal.enabled: false
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_SYNC_CLIENT_ID
+          any: true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: service_admin
+
+  - it: renders no bootstrap RBAC when no principal needs capturing
+    set:
+      trino.principal.enabled: false
+      spark.principal.enabled: false
+      identitySync.principal.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/bootstrap-rbac.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: templates/job-bootstrap-catalog.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CREDENTIAL_SECRET_NAME
+          any: true
+        template: templates/job-bootstrap-catalog.yaml
+
+  - it: keeps an identity-sync-credential key in the catalog-credentials Secret
+    # Empty on first install; the bootstrap job writes it. Upgrades keep what
+    # the job last wrote (read back via lookup, which unittest cannot fake).
+    template: templates/catalog-credentials-secret.yaml
+    asserts:
+      - equal:
+          path: stringData["identity-sync-credential"]
+          value: ""

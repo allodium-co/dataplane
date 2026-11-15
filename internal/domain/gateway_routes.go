@@ -31,8 +31,67 @@ const (
 	// limit of a single DNS label.
 	maxGatewayWarehouseIDLen = 63 - len(gatewayHostPrefix)
 	// maxGatewayDomainLen leaves room for the "wh-<id>." label in front of the
-	// domain within the 253-octet limit of a whole DNS name.
+	// domain within the 253-octet limit of a whole DNS name. The shorter
+	// "catalog." label fits whenever that one does.
 	maxGatewayDomainLen = 253 - 64
+	// maxGatewayUpstreamHostLen is the 253-octet limit of a whole DNS name.
+	maxGatewayUpstreamHostLen = 253
+)
+
+// The catalog virtual host routes catalog.<domain> to Polaris, so the
+// workspace UI reads the catalog with the user's own token through the same
+// verified entry point as the warehouses. Its name is both the virtual host's
+// and the cluster's, and cannot collide with a warehouse's, which always
+// starts with gatewayHostPrefix.
+//
+// The blocked paths below are matched against the path as Envoy routes it:
+// the listener has already resolved dot segments and decoded percent-encoded
+// unreserved characters (normalize_path), merged repeated slashes
+// (merge_slashes) and rejected any request with an encoded slash
+// (path_with_escaped_slashes_action), and a safe_regex must match the whole
+// path without its query string. The credential regexes allow a trailing
+// slash because JAX-RS, which Polaris routes with, matches a resource path
+// with or without one. They block every method: JAX-RS answers HEAD from a
+// GET resource, and a browser needs no method on these paths.
+const (
+	gatewayCatalogName = "catalog"
+	// gatewayCatalogOAuthPrefix is Polaris's internal token endpoint (client
+	// credentials and token exchange). The browser already holds its tenant
+	// token, and exchanging it there could mint a Polaris-internal token that
+	// is not bound to the browser's DPoP key, so the gateway never forwards
+	// to it.
+	gatewayCatalogOAuthPrefix = "/api/catalog/v1/oauth/"
+	// gatewayCatalogMatrixParamRegex matches any path holding a ';'. Polaris's
+	// JAX-RS stack strips ;matrix parameters from a path segment before
+	// matching it, so /api/catalog/v1;x/oauth/tokens would reach the token
+	// endpoint past the prefix block above. No Iceberg REST or management
+	// client sends a raw ';' (names are percent-encoded), so nothing
+	// legitimate is lost.
+	gatewayCatalogMatrixParamRegex = ".*;.*"
+	// gatewayCatalogStorageAccessRegex matches the table endpoints under
+	// /v1/{prefix}/namespaces/{namespace}/tables/{table}/ that can hand the
+	// caller object-storage access: credentials (loadCredentials), sign
+	// (request signing), and plan, plan/{plan-id} and tasks (server-side scan
+	// planning, whose results may carry storage credentials). A browser must
+	// never hold storage access, the same reason the access delegation header
+	// is stripped, and no browser catalog client plans scans. Iceberg's REST
+	// spec has none of these for views, which have no data files of their own.
+	gatewayCatalogStorageAccessRegex = `^/api/catalog/v1/[^/]+/namespaces/[^/]+/tables/[^/]+/(credentials|sign|plan(/[^/]+)?|tasks)/?$`
+	// gatewayCatalogPrincipalRotateRegex matches the management API's rotate
+	// and reset of a principal's credentials. Both answer with a new client
+	// secret, a credential not bound to the browser's DPoP key, and would let
+	// a browser admin take over the engines' principals or the identity
+	// sync's own.
+	gatewayCatalogPrincipalRotateRegex = `^/api/management/v1/principals/[^/]+/(rotate|reset)/?$`
+	// gatewayCatalogAPIPrefix is the Iceberg REST catalog API.
+	gatewayCatalogAPIPrefix = "/api/catalog/"
+	// gatewayCatalogManagementPrefix is Polaris's management API (catalogs,
+	// principals, roles, grants).
+	gatewayCatalogManagementPrefix = "/api/management/v1/"
+	// gatewayCatalogAccessDelegationHeader asks Polaris to vend short-lived
+	// object-storage credentials with a table load. A browser must never
+	// receive storage credentials, so every forwarded request loses it.
+	gatewayCatalogAccessDelegationHeader = "x-iceberg-access-delegation"
 )
 
 // The gateway's CORS policy. Envoy's CORS filter reads the policy from the
@@ -71,6 +130,24 @@ const (
 	gatewayCORSMaxAge = "600"
 )
 
+// The catalog virtual host's CORS policy: the same single workspace origin,
+// with the methods and headers of Polaris's REST APIs instead of Trino's.
+const (
+	// gatewayCatalogCORSAllowMethods covers the Iceberg REST and management
+	// APIs: reads, creates and commits, updates, drops, and the preflight.
+	gatewayCatalogCORSAllowMethods = "GET, HEAD, POST, PUT, DELETE, OPTIONS"
+	// gatewayCatalogCORSAllowHeaders are the bearer token, its DPoP proof,
+	// the JSON content type, and if-none-match, which carries the etag back
+	// on a conditional table load. x-iceberg-access-delegation is
+	// deliberately absent: the gateway strips it, and advertising it would
+	// invite a browser to ask for storage credentials.
+	gatewayCatalogCORSAllowHeaders = "authorization, dpop, content-type, if-none-match"
+	// gatewayCatalogCORSExposeHeaders: www-authenticate carries the DPoP
+	// error the client needs to refresh and retry, and etag lets the UI make
+	// conditional table loads.
+	gatewayCatalogCORSExposeHeaders = "www-authenticate, etag"
+)
+
 // gatewayWarehouseIDPattern is an RFC 1123 label: an ID that matches it can sit
 // in a hostname without escaping, so no ID can smuggle a dot, a wildcard or a
 // second domain into a virtual host.
@@ -83,6 +160,10 @@ var gatewayWarehouseIDPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9]
 // compute chart applies to gateway.domain, because the wildcard certificate
 // for *.<domain> cannot cover a single-label domain.
 var gatewayDomainPattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// gatewayUpstreamHostPattern is one or more dot-separated RFC 1123 labels,
+// which also admits a dotted IPv4 address.
+var gatewayUpstreamHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
 // The workspace origin is the one origin the gateway accepts cross-origin
 // requests from, matched exactly. https is required; plain http only for
@@ -101,6 +182,21 @@ type WarehouseUpstream struct {
 	ID   string
 	Host string
 	Port int
+}
+
+// CatalogUpstream is the in-cluster address of the Polaris catalog the
+// gateway routes catalog.<domain> to.
+type CatalogUpstream struct {
+	Host string
+	Port int
+}
+
+// Valid reports whether u can be a cluster endpoint: a lowercase DNS name or
+// IPv4 address and a TCP port. Envoy rejects a whole cluster file over one
+// bad endpoint, so an invalid one must never reach it.
+func (u CatalogUpstream) Valid() bool {
+	return u.Port > 0 && u.Port <= 65535 &&
+		len(u.Host) <= maxGatewayUpstreamHostLen && gatewayUpstreamHostPattern.MatchString(u.Host)
 }
 
 // discoveryResponse is the envelope Envoy expects in a filesystem-xDS file.
@@ -142,13 +238,26 @@ type stringMatch struct {
 	Exact string `json:"exact"`
 }
 
+// route carries either a route action or a direct response, never both.
 type route struct {
-	Match  routeMatch  `json:"match"`
-	Action routeAction `json:"route"`
+	Match                  routeMatch      `json:"match"`
+	Action                 *routeAction    `json:"route,omitempty"`
+	DirectResponse         *directResponse `json:"direct_response,omitempty"`
+	RequestHeadersToRemove []string        `json:"request_headers_to_remove,omitempty"`
 }
 
+// routeMatch carries either a prefix or a regex, never both.
 type routeMatch struct {
-	Prefix string `json:"prefix"`
+	Prefix    string        `json:"prefix,omitempty"`
+	SafeRegex *regexMatcher `json:"safe_regex,omitempty"`
+}
+
+type regexMatcher struct {
+	Regex string `json:"regex"`
+}
+
+type directResponse struct {
+	Status int `json:"status"`
 }
 
 type routeAction struct {
@@ -205,21 +314,23 @@ func ValidGatewayWarehouseID(id string) bool {
 }
 
 // RenderGatewayRoutes renders the gateway's route (rds) and cluster (cds)
-// files for ups, one virtual host and one cluster per warehouse. Both are
-// Envoy DiscoveryResponses as JSON, which Envoy also accepts in a .yaml file.
+// files for ups, one virtual host and one cluster per warehouse, plus one of
+// each for the catalog when catalog is non-nil. Both are Envoy
+// DiscoveryResponses as JSON, which Envoy also accepts in a .yaml file.
 //
 // There is deliberately no default virtual host: a Host that names no known
 // warehouse gets Envoy's 404 rather than some warehouse's coordinator. Every
-// virtual host carries the same CORS policy, which admits workspaceOrigin and
-// no other origin.
+// virtual host carries a CORS policy that admits workspaceOrigin and no other
+// origin.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
-// skipped, so one bad ID never takes down every other warehouse's route. The
-// output is sorted by ID and its version is a hash of its content, so the same
-// set of warehouses always renders byte-identical files and an unchanged set
+// skipped, so one bad ID never takes down every other warehouse's route. A
+// catalog that is not Valid is an error. The warehouses are sorted by ID and
+// the catalog comes after them, and the version is a hash of the content, so
+// the same input always renders byte-identical files and an unchanged one
 // never makes Envoy reload.
-func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream) (rds, cds []byte, skipped []string, err error) {
-	if err := validateGatewayInputs(domain, workspaceOrigin); err != nil {
+func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte, skipped []string, err error) {
+	if err := validateGatewayInputs(domain, workspaceOrigin, catalog); err != nil {
 		return nil, nil, nil, err
 	}
 	valid, skipped := selectGatewayUpstreams(ups)
@@ -228,12 +339,16 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 	routes := routeConfiguration{
 		Type:         gatewayRouteTypeURL,
 		Name:         gatewayRouteConfigName,
-		VirtualHosts: make([]virtualHost, 0, len(valid)),
+		VirtualHosts: make([]virtualHost, 0, len(valid)+1),
 	}
-	clusters := make([]cluster, 0, len(valid))
+	clusters := make([]cluster, 0, len(valid)+1)
 	for _, u := range valid {
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayVirtualHost(domain, u.ID, cors))
-		clusters = append(clusters, gatewayCluster(u))
+		clusters = append(clusters, gatewayCluster(gatewayHostPrefix+u.ID, u.Host, u.Port))
+	}
+	if catalog != nil {
+		routes.VirtualHosts = append(routes.VirtualHosts, gatewayCatalogVirtualHost(domain, workspaceOrigin))
+		clusters = append(clusters, gatewayCluster(gatewayCatalogName, catalog.Host, catalog.Port))
 	}
 
 	if rds, err = encodeDiscoveryResponse([]routeConfiguration{routes}); err != nil {
@@ -245,14 +360,18 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 	return rds, cds, skipped, nil
 }
 
-// validateGatewayInputs rejects a domain or origin that would put an
-// unservable hostname or an unintended CORS origin into Envoy's config.
-func validateGatewayInputs(domain, workspaceOrigin string) error {
+// validateGatewayInputs rejects a domain, origin or catalog that would put an
+// unservable hostname, an unintended CORS origin or an endpoint Envoy refuses
+// into Envoy's config.
+func validateGatewayInputs(domain, workspaceOrigin string, catalog *CatalogUpstream) error {
 	if len(domain) > maxGatewayDomainLen || !gatewayDomainPattern.MatchString(domain) {
 		return fmt.Errorf("gateway domain %q is not a lowercase DNS name of at most %d characters", domain, maxGatewayDomainLen)
 	}
 	if !ValidGatewayWorkspaceOrigin(workspaceOrigin) {
 		return fmt.Errorf("gateway workspace origin %q is not https://host[:port] (http:// only for localhost)", workspaceOrigin)
+	}
+	if catalog != nil && !catalog.Valid() {
+		return fmt.Errorf("gateway catalog upstream %q port %d is not a lowercase host and a TCP port", catalog.Host, catalog.Port)
 	}
 	return nil
 }
@@ -285,9 +404,40 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 		Domains: []string{name + "." + domain},
 		Routes: []route{{
 			Match:  routeMatch{Prefix: "/"},
-			Action: routeAction{Cluster: name, Timeout: gatewayRouteTimeout},
+			Action: &routeAction{Cluster: name, Timeout: gatewayRouteTimeout},
 		}},
 		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
+	}
+}
+
+// gatewayCatalogVirtualHost routes Polaris's catalog and management APIs and
+// nothing else. The token endpoint, any path with a matrix parameter, and the
+// endpoints that hand out storage or principal credentials get a 404 from
+// Envoy before the forwarding routes are tried, and every other path gets
+// Envoy's 404 for matching no route, so Polaris's health and metrics
+// endpoints are never reachable from a browser.
+func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
+	notFound := &directResponse{Status: 404}
+	return virtualHost{
+		Name:    gatewayCatalogName,
+		Domains: []string{gatewayCatalogName + "." + domain},
+		Routes: []route{
+			{Match: routeMatch{Prefix: gatewayCatalogOAuthPrefix}, DirectResponse: notFound},
+			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogMatrixParamRegex}}, DirectResponse: notFound},
+			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogStorageAccessRegex}}, DirectResponse: notFound},
+			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogPrincipalRotateRegex}}, DirectResponse: notFound},
+			gatewayCatalogForward(gatewayCatalogAPIPrefix),
+			gatewayCatalogForward(gatewayCatalogManagementPrefix),
+		},
+		TypedPerFilterConfig: typedPerFilterConfigs{CORS: gatewayCatalogCORSPolicy(workspaceOrigin)},
+	}
+}
+
+func gatewayCatalogForward(prefix string) route {
+	return route{
+		Match:                  routeMatch{Prefix: prefix},
+		Action:                 &routeAction{Cluster: gatewayCatalogName, Timeout: gatewayRouteTimeout},
+		RequestHeadersToRemove: []string{gatewayCatalogAccessDelegationHeader},
 	}
 }
 
@@ -306,12 +456,25 @@ func gatewayCORSPolicy(workspaceOrigin string) corsPolicy {
 	}
 }
 
-// gatewayCluster resolves the coordinator Service by DNS. STRICT_DNS follows
-// the ClusterIP if the Service is recreated. V4_ONLY because Envoy's default
+// gatewayCatalogCORSPolicy admits the workspace origin only, with credentials
+// off for the same reason as gatewayCORSPolicy.
+func gatewayCatalogCORSPolicy(workspaceOrigin string) corsPolicy {
+	return corsPolicy{
+		Type:                   gatewayCORSTypeURL,
+		AllowOriginStringMatch: []stringMatch{{Exact: workspaceOrigin}},
+		AllowMethods:           gatewayCatalogCORSAllowMethods,
+		AllowHeaders:           gatewayCatalogCORSAllowHeaders,
+		ExposeHeaders:          gatewayCatalogCORSExposeHeaders,
+		AllowCredentials:       false,
+		MaxAge:                 gatewayCORSMaxAge,
+	}
+}
+
+// gatewayCluster resolves an upstream Service by DNS. STRICT_DNS follows the
+// ClusterIP if the Service is recreated. V4_ONLY because Envoy's default
 // tries an AAAA lookup first, which on an IPv4 cluster only adds a failed
 // query to every resolution.
-func gatewayCluster(u WarehouseUpstream) cluster {
-	name := gatewayHostPrefix + u.ID
+func gatewayCluster(name, host string, port int) cluster {
 	return cluster{
 		Type:            gatewayClusterTypeURL,
 		Name:            name,
@@ -322,7 +485,7 @@ func gatewayCluster(u WarehouseUpstream) cluster {
 			ClusterName: name,
 			Endpoints: []localityEndpoint{{
 				LBEndpoints: []lbEndpoint{{
-					Endpoint: endpoint{Address: address{SocketAddress: socketAddress{Address: u.Host, PortValue: u.Port}}},
+					Endpoint: endpoint{Address: address{SocketAddress: socketAddress{Address: host, PortValue: port}}},
 				}},
 			}},
 		},

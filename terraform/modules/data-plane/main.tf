@@ -3,6 +3,16 @@ locals {
   # diverge from workspace_id when running multiple agent instances against
   # one workspace.
   agent_id = var.agent_id != "" ? var.agent_id : var.workspace_id
+
+  # The control-plane CA, as the charts' {name, key} Secret reference. The
+  # agent and Polaris must name the same Secret and key (the chart refuses to
+  # render otherwise), so both take it from here. Empty name keeps the
+  # charts' default: system root CAs, nothing mounted. The key matches the
+  # data key of control_plane_ca below.
+  control_plane_ca_ref = {
+    name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
+    key  = "ca.crt"
+  }
 }
 
 resource "kubernetes_namespace" "pl_storage" {
@@ -29,8 +39,8 @@ resource "kubernetes_secret" "agent_token" {
 # The control plane's CA bundle, when it uses certificates that are not
 # publicly trusted. Lives in the compute namespace because every consumer
 # does: the agent mounts it for its gRPC connection, and the Trino warehouse
-# coordinators the agent spawns and the auth gateway's verifier mount it to
-# trust Keycloak for the live JWKS fetch. Only public certificates go in
+# coordinators the agent spawns, the auth gateway's verifier and Polaris mount
+# it to trust Keycloak for the live JWKS fetch. Only public certificates go in
 # here, never a private key.
 resource "kubernetes_secret" "control_plane_ca" {
   count = var.control_plane_ca_bundle != "" ? 1 : 0
@@ -105,18 +115,28 @@ resource "helm_release" "pl_compute" {
           host    = "postgres.allodium-dataplane-storage.svc.cluster.local"
           port    = 5432
         }
+        # Polaris verifies the user tokens the gateway forwards from
+        # catalog.<dataplane_domain> against the same tenant identity and CA
+        # as the agent's compute.jwt below; the chart refuses to render when
+        # they differ. Polaris can only fetch keys from a URL, so it is on
+        # exactly when jwks_uri is set. With only jwks_json, catalog requests
+        # through the gateway get 401 from Polaris. Trimmed because Polaris
+        # uses these verbatim while the chart compares the agent's trimmed.
+        oidc = {
+          enabled     = trimspace(var.jwks_uri) != ""
+          issuer      = trimspace(var.jwt_issuer)
+          audience    = trimspace(var.jwt_audience)
+          jwksUri     = trimspace(var.jwks_uri)
+          caSecretRef = local.control_plane_ca_ref
+        }
       }
       "allodium-agent" = {
         enabled         = true
         controlPlaneUrl = var.control_plane_endpoint
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
-        # Empty name keeps the chart's default: system root CAs, nothing
-        # mounted. The key matches the data key of control_plane_ca above.
-        controlPlaneTlsCaBundleSecretRef = {
-          name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
-          key  = "ca.crt"
-        }
+        # The same Secret as polaris.oidc.caSecretRef above.
+        controlPlaneTlsCaBundleSecretRef = local.control_plane_ca_ref
         # The agent writes the gateway's per-warehouse routes for this domain,
         # with this origin as their CORS origin. Helm can't hand them down
         # from the gateway block, so they repeat its values; the chart refuses
@@ -148,6 +168,12 @@ resource "helm_release" "pl_compute" {
           }
           spark = {
             requireAuth = var.require_auth
+          }
+          # The priority classes Spark drivers may give the executor pods
+          # they start. A cluster's globalDefault class must be listed, or
+          # every executor is denied.
+          sparkAdmissionPolicy = {
+            allowedPriorityClasses = var.spark_allowed_priority_classes
           }
         }
       }

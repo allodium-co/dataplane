@@ -19,11 +19,17 @@ control-plane credential.
   wildcard Ingress for `*.<dataplane_domain>`. It is the single entry point
   for browser traffic: it checks each request's access token and DPoP proof
   against your tenant identity (`jwt_issuer`, `jwt_audience`, `jwks_uri` or
-  `jwks_json`) and routes it to the warehouse its hostname names. It is
-  always installed, so the identity inputs are required.
+  `jwks_json`) and routes it by hostname: `wh-<id>.<dataplane_domain>` to
+  that warehouse, `catalog.<dataplane_domain>` to Polaris. It is always
+  installed, so the identity inputs are required.
 - NetworkPolicies that keep the engines behind the gateway: Trino warehouse
   coordinators admit traffic only from the gateway and from warehouse pods,
-  and Valkey only from the gateway. See "Network policies" below.
+  Polaris only from the gateway and the engines, and Valkey only from the
+  gateway. See "Network policies" below.
+- A ValidatingAdmissionPolicy and binding (cluster-scoped, named after the
+  compute namespace) that let Spark drivers, which run your users' code,
+  create only Spark executor pods: no API token, no Secrets, no host access,
+  and nothing that could pass as the gateway.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
@@ -32,6 +38,20 @@ control-plane credential.
 Both charts are pulled from an OCI registry (`chart_registry`) at a pinned
 version (`chart_version`) — never a local chart tree, so this module has no
 filesystem dependency on anything outside itself.
+
+## Requirements
+
+- Kubernetes 1.30 or later, for `admissionregistration.k8s.io/v1`
+  ValidatingAdmissionPolicy. On an older cluster the install fails rather than
+  running Spark without the policy.
+- The credentials Terraform's Helm and Kubernetes providers use must be able
+  to create namespaces and ValidatingAdmissionPolicies and their bindings, all
+  cluster-scoped.
+- A CNI that enforces NetworkPolicy.
+- No service-mesh sidecar injection into the compute namespace. Istio and
+  Linkerd add labels and volumes to every pod, and the Spark admission policy
+  admits only plain executor pods, so injected executors are denied and Spark
+  clusters never get any.
 
 ## Usage
 
@@ -96,7 +116,7 @@ provider "helm" {
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
-| `jwks_uri` or `jwks_json` | The keys the access tokens are signed with; set at least one. `jwks_uri` is the HTTPS JWKS endpoint, fetched live so key rotation needs no redeploy (see "Egress"). `jwks_json` is a static JWKS document as a raw JSON string (RFC 7517), PUBLIC keys only. `jwks_uri` takes precedence when both are set. The plan fails when neither is set. |
+| `jwks_uri` or `jwks_json` | The keys the access tokens are signed with; set at least one. `jwks_uri` is the HTTPS JWKS endpoint, fetched live so key rotation needs no redeploy (see "Egress"). `jwks_json` is a static JWKS document as a raw JSON string (RFC 7517), PUBLIC keys only. `jwks_uri` takes precedence when both are set. The plan fails when neither is set. Polaris validates users' tokens on the catalog route (`catalog.<dataplane_domain>`) only with a live `jwks_uri`: with `jwks_json` alone, warehouses work but every catalog request is refused with 401. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
 | `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
@@ -110,7 +130,8 @@ provider "helm" {
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
-| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses and the auth gateway, and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
+| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
+| `spark_allowed_priority_classes` | `[]` | PriorityClass names Spark executor pods may use. Executors run your users' code, so by default they get no priority class and run at priority 0: they can't preempt any pod at priority 0 or above, but can preempt pods with a negative priority. List your cluster's `globalDefault` PriorityClass if it has one, or every executor is refused. Every class listed lets users' code preempt lower-priority pods anywhere on the cluster. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 
 None of these defaults embed a secret — every credential-shaped input has no

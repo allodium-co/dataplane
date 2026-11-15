@@ -1,3 +1,34 @@
+{{- $oidc := .Values.oidc | default dict }}
+{{- $oidcCA := $oidc.caSecretRef | default dict }}
+{{- /* Where the jwksUri CA bundle is mounted; a directory, see the volume. */}}
+{{- $oidcCADir := "/etc/polaris/oidc-ca" }}
+{{- if $oidc.enabled }}
+{{- /*
+  Fail the render, not the pod: with any of these missing Polaris either
+  refuses to start or accepts tokens it should not.
+*/}}
+{{- if not $oidc.issuer }}
+{{- fail "polaris: oidc.enabled is true but oidc.issuer is empty. Set it to the exact iss claim of the tenant's access tokens." }}
+{{- end }}
+{{- $issuerURL := urlParse $oidc.issuer }}
+{{- if or (not $issuerURL.scheme) (not $issuerURL.host) }}
+{{- fail (printf "polaris: oidc.issuer %q is not an absolute URL. Polaris uses the issuer as its OIDC server URL, so it must look like https://idp.example.com/realms/acme." $oidc.issuer) }}
+{{- end }}
+{{- if not $oidc.audience }}
+{{- fail "polaris: oidc.enabled is true but oidc.audience is empty. Set it to the data-plane audience the tenant's access tokens carry; without it Polaris would accept tokens minted for any service." }}
+{{- end }}
+{{- if not $oidc.jwksUri }}
+{{- fail "polaris: oidc.enabled is true but oidc.jwksUri is empty. Set it to the https URL of the issuer's key set." }}
+{{- end }}
+{{- /*
+  Literal lowercase https:// prefix: Quarkus treats a jwks-path that does not
+  start with "http" as relative to the issuer, so HTTPS:// would silently
+  point somewhere else.
+*/}}
+{{- if or (not (hasPrefix "https://" $oidc.jwksUri)) (not (urlParse $oidc.jwksUri).host) }}
+{{- fail (printf "polaris: oidc.jwksUri %q must be an https:// URL with a host. The key set decides which tokens Polaris trusts, so it is never fetched over plaintext." $oidc.jwksUri) }}
+{{- end }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -90,15 +121,77 @@ spec:
               value: {{ .Values.persistence.postgres.password | quote }}
             {{- end }}
             {{- end }}
-            {{- if .Values.oidc.enabled }}
-            # Quarkus OIDC: trust Keycloak-issued JWTs for data-path authorization.
-            # Quarkus caches JWKS and refreshes out-of-band — no live IdP call on queries.
+            {{- if $oidc.enabled }}
+            # Mixed authentication: a Polaris-issued token (Trino, Spark, the
+            # bootstrap jobs) is verified first; a bearer token Polaris did not
+            # issue falls through to Quarkus OIDC below. Set as the global
+            # default rather than per realm because this chart serves a single
+            # realm (.Values.realm).
+            - name: POLARIS_AUTHENTICATION_TYPE
+              value: "mixed"
+            # The default OIDC tenant ships disabled in Polaris; a resource
+            # server that only validates bearer tokens.
+            - name: QUARKUS_OIDC_TENANT_ENABLED
+              value: "true"
+            - name: QUARKUS_OIDC_APPLICATION_TYPE
+              value: "service"
+            # Discovery is off and the keys come from jwksUri alone, so Polaris
+            # trusts exactly the key set the gateway verifies against and never
+            # follows a jwks_uri published in the issuer's metadata. Quarkus
+            # still requires a base URL; nothing is fetched from it.
             - name: QUARKUS_OIDC_AUTH_SERVER_URL
-              value: {{ .Values.oidc.authServerUrl | quote }}
-            - name: QUARKUS_OIDC_CLIENT_ID
-              value: {{ .Values.oidc.clientId | quote }}
-            - name: QUARKUS_OIDC_TOKEN_CACHE_MAX_SIZE
-              value: {{ .Values.oidc.jwksCacheMaxSize | quote }}
+              value: {{ $oidc.issuer | quote }}
+            - name: QUARKUS_OIDC_DISCOVERY_ENABLED
+              value: "false"
+            - name: QUARKUS_OIDC_JWKS_PATH
+              value: {{ $oidc.jwksUri | quote }}
+            # Without discovery there is no metadata issuer, so iss is only
+            # checked because it is pinned here.
+            - name: QUARKUS_OIDC_TOKEN_ISSUER
+              value: {{ $oidc.issuer | quote }}
+            - name: QUARKUS_OIDC_TOKEN_AUDIENCE
+              value: {{ $oidc.audience | quote }}
+            # The gateway has already checked the DPoP proof and forwards the
+            # token as Bearer, so the authorization scheme stays at its Bearer
+            # default and token.token-type stays unset: either would reject
+            # the DPoP-bound token (typ "DPoP", cnf.jkt) Polaris receives.
+            #
+            # Roles come from `groups` only. Pinning the path also stops
+            # Quarkus from falling back to Keycloak's realm_access/roles when
+            # groups is empty.
+            - name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
+              value: "groups"
+            # The principal is matched by name, from sub. The id claim stays
+            # unset: Polaris principal ids are its own, not the IdP's.
+            - name: POLARIS_OIDC_PRINCIPAL_MAPPER_NAME_CLAIM_PATH
+              value: "sub"
+            # A group named exactly ALL is dropped before mapping. Mapped, it
+            # would become PRINCIPAL_ROLE:ALL, which Polaris treats as "activate
+            # every role granted to the principal", breaking the rule that only
+            # roles present in the current token are active. Polaris keeps the
+            # roles this regex matches, as a full match (String.matches).
+            # This does not cover an empty result: Polaris 1.5 then activates
+            # every granted role anyway (see oidc in values.yaml).
+            - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER
+              value: "^(?!ALL$).*$"
+            # Every other group becomes PRINCIPAL_ROLE:<group>, the form
+            # Polaris activates. Polaris then drops any role that is not
+            # granted to the principal.
+            - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REGEX
+              value: "^.*$"
+            - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
+              value: "PRINCIPAL_ROLE:$0"
+            {{- if $oidcCA.name }}
+            # A named Quarkus TLS configuration used only by the OIDC client,
+            # so the private CA is trusted for the jwksUri fetch and nothing
+            # else. Hostname verification is pinned on.
+            - name: QUARKUS_OIDC_TLS_TLS_CONFIGURATION_NAME
+              value: "oidc"
+            - name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
+              value: {{ printf "%s/%s" $oidcCADir ($oidcCA.key | default "ca.crt") | quote }}
+            - name: QUARKUS_TLS_OIDC_HOSTNAME_VERIFICATION_ALGORITHM
+              value: "HTTPS"
+            {{- end }}
             {{- end }}
             {{- range $k, $v := .Values.extraEnv }}
             - name: {{ $k }}
@@ -124,3 +217,22 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- if and $oidc.enabled $oidcCA.name }}
+          volumeMounts:
+            - name: oidc-ca
+              mountPath: {{ $oidcCADir }}
+              readOnly: true
+          {{- end }}
+      {{- if and $oidc.enabled $oidcCA.name }}
+      volumes:
+        # Only the configured key is projected, so nothing else in that
+        # Secret reaches the pod. A directory mount with items rather than
+        # subPath, so the file on disk follows a rotated CA (Polaris reads
+        # it at start-up; the next restart picks it up).
+        - name: oidc-ca
+          secret:
+            secretName: {{ $oidcCA.name }}
+            items:
+              - key: {{ $oidcCA.key | default "ca.crt" }}
+                path: {{ $oidcCA.key | default "ca.crt" }}
+      {{- end }}

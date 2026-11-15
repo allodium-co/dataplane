@@ -6,6 +6,10 @@
 {{- $ca := include "allodium-dataplane-compute.gateway.jwksCA" . | fromYaml }}
 {{- /* Where the verifier finds the projected CA bundle. */}}
 {{- $caDir := "/etc/authz/control-plane-ca" }}
+{{- $sync := include "allodium-dataplane-compute.gateway.identitySync" . | fromYaml }}
+{{- /* Where the verifier finds its Polaris identity-sync credential. */}}
+{{- $syncDir := "/etc/authz/polaris" }}
+{{- $syncKey := "identity-sync-credential" }}
 {{- /*
   Both containers sleep in preStop so that, after the pod leaves the Service
   endpoints, the ingress stops sending to it before Envoy gets SIGTERM; Envoy
@@ -173,6 +177,17 @@ spec:
               value: "127.0.0.1:9191"
             - name: AUTHZ_HEALTH_ADDR
               value: ":9192"
+            {{- if $sync.catalogHost }}
+            # Polaris identity sync for catalog.<domain>. All three or none:
+            # the verifier syncs only when it has the host, the API and the
+            # credential.
+            - name: AUTHZ_CATALOG_HOST
+              value: {{ $sync.catalogHost | quote }}
+            - name: AUTHZ_POLARIS_URL
+              value: {{ $sync.polarisUrl | quote }}
+            - name: AUTHZ_POLARIS_CREDENTIAL_FILE
+              value: {{ printf "%s/%s" $syncDir $syncKey | quote }}
+            {{- end }}
           ports:
             - name: authz-health
               containerPort: 9192
@@ -204,11 +219,20 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml ($authz.resources | default dict) | nindent 12 }}
-          {{- if $ca.name }}
+          {{- if or $ca.name $sync.catalogHost }}
           volumeMounts:
+            {{- if $ca.name }}
             - name: control-plane-ca
               mountPath: {{ $caDir }}
               readOnly: true
+            {{- end }}
+            {{- if $sync.catalogHost }}
+            # The verifier only. Envoy faces the browser and never gets this
+            # Polaris admin credential.
+            - name: polaris-identity-sync
+              mountPath: {{ $syncDir }}
+              readOnly: true
+            {{- end }}
           {{- end }}
       volumes:
         - name: envoy-config
@@ -230,6 +254,24 @@ spec:
             items:
               - key: {{ $ca.key }}
                 path: {{ $ca.key }}
+        {{- end }}
+        {{- if $sync.catalogHost }}
+        # The gateway-identity-sync principal's credential, clientId:clientSecret.
+        # It holds service_admin, full Polaris administration, because Polaris
+        # has no narrower grant for managing principals; see the polaris
+        # chart's identitySync values. Only that key is projected, so the root
+        # and engine credentials in the same Secret never reach this pod.
+        # Optional, because the key is empty, or absent from an existing
+        # Secret, until the Polaris bootstrap job writes it. A directory mount
+        # rather than subPath, so that write, and any later re-provisioning,
+        # reaches running pods.
+        - name: polaris-identity-sync
+          secret:
+            secretName: {{ $sync.secretName }}
+            optional: true
+            items:
+              - key: {{ $syncKey }}
+                path: {{ $syncKey }}
         {{- end }}
 ---
 # At most one gateway pod down at a time for voluntary disruptions (node

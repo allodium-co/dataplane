@@ -1,0 +1,58 @@
+suite: network policy
+templates:
+  - templates/networkpolicy.yaml
+tests:
+  - it: protects a standalone install by default
+    # Without a parent chart's policy this is the only thing selecting
+    # Polaris for Ingress; with nothing selecting it, every pod in every
+    # namespace could reach it.
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/instance: RELEASE-NAME
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+
+  - it: admits only same-namespace pods, on the API and management ports
+    # No namespaceSelector: the control plane and the ingress controller
+    # never reach Polaris.
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector: {}
+              ports:
+                - protocol: TCP
+                  port: 8181
+                - protocol: TCP
+                  port: 8182
+
+  - it: follows the Service ports when they are overridden
+    set:
+      service.apiPort: 9181
+      service.mgmtPort: 9182
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 9181
+            - protocol: TCP
+              port: 9182
+
+  - it: renders nothing when a parent chart owns the policy
+    set:
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

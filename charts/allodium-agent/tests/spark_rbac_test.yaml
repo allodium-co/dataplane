@@ -1,25 +1,31 @@
 suite: spark driver rbac
 templates:
   - templates/spark-rbac.yaml
+  - templates/deployment.yaml
 tests:
-  - it: renders a ServiceAccount, Role and RoleBinding and nothing cluster-scoped
+  - it: renders the driver and executor ServiceAccounts, a Role and a RoleBinding, nothing cluster-scoped
+    template: templates/spark-rbac.yaml
     asserts:
       - hasDocuments:
-          count: 3
+          count: 4
       - isKind:
           of: ServiceAccount
         documentIndex: 0
       - isKind:
-          of: Role
+          of: ServiceAccount
         documentIndex: 1
       - isKind:
-          of: RoleBinding
+          of: Role
         documentIndex: 2
+      - isKind:
+          of: RoleBinding
+        documentIndex: 3
 
-  - it: names every object after compute.sparkServiceAccount
+  - it: names every driver object after compute.sparkServiceAccount
     # The agent passes the same value to spawned drivers as SPARK_SERVICE_ACCOUNT;
     # a ServiceAccount under any other name leaves the drivers unable to start
     # executors.
+    template: templates/spark-rbac.yaml
     set:
       compute.sparkServiceAccount: custom-spark
     release:
@@ -28,41 +34,76 @@ tests:
       - equal:
           path: metadata.name
           value: custom-spark
+        documentIndex: 0
       - equal:
           path: metadata.namespace
           value: tenant-acme
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: custom-spark
+        documentIndex: 2
       - equal:
           path: roleRef
           value:
             apiGroup: rbac.authorization.k8s.io
             kind: Role
             name: custom-spark
-        documentIndex: 2
+        documentIndex: 3
       - equal:
           path: subjects
           value:
             - kind: ServiceAccount
               name: custom-spark
               namespace: tenant-acme
-        documentIndex: 2
+        documentIndex: 3
 
-  - it: grants the driver only executor pod, service and configmap access
+  - it: grants the driver executor pod access only, with no ConfigMaps, Services, patch or subresources
+    # ConfigMap and Service rights would let tenant code in a driver rewrite or
+    # replace other workloads' config and endpoints, the gateway's routes among
+    # them. Spark needs neither with disableConfigMap in client mode.
+    template: templates/spark-rbac.yaml
+    documentIndex: 2
     asserts:
       - equal:
           path: rules
           value:
             - apiGroups: [""]
-              resources: ["pods", "pods/log"]
-              verbs: ["get", "list", "watch", "create", "delete", "deletecollection", "patch"]
-            - apiGroups: [""]
-              resources: ["services"]
-              verbs: ["get", "list", "watch", "create", "delete"]
-            - apiGroups: [""]
-              resources: ["configmaps"]
-              verbs: ["get", "list", "watch", "create", "delete"]
-        documentIndex: 1
+              resources: ["pods"]
+              verbs: ["get", "list", "watch", "create", "delete", "deletecollection"]
+
+  - it: gives executors their own ServiceAccount with no API token
+    # Executors run tenant code. No Role or RoleBinding names this account.
+    template: templates/spark-rbac.yaml
+    documentIndex: 1
+    set:
+      compute.sparkExecutorServiceAccount: custom-executor
+    release:
+      namespace: tenant-acme
+    asserts:
+      - equal:
+          path: metadata.name
+          value: custom-executor
+      - equal:
+          path: metadata.namespace
+          value: tenant-acme
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+
+  - it: passes the executor ServiceAccount to the agent from the same value
+    template: templates/deployment.yaml
+    set:
+      compute.sparkExecutorServiceAccount: custom-executor
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_SERVICE_ACCOUNT
+            value: "custom-executor"
 
   - it: renders nothing when RBAC is managed externally
+    template: templates/spark-rbac.yaml
     set:
       rbac.create: false
     asserts:
@@ -70,8 +111,26 @@ tests:
           count: 0
 
   - it: fails the render when compute.sparkServiceAccount is empty
+    template: templates/spark-rbac.yaml
     set:
       compute.sparkServiceAccount: ""
     asserts:
       - failedTemplate:
           errorMessage: "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount"
+
+  - it: fails the render when compute.sparkExecutorServiceAccount is empty
+    template: templates/spark-rbac.yaml
+    set:
+      compute.sparkExecutorServiceAccount: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount"
+
+  - it: fails the render when executors would share the driver's ServiceAccount
+    template: templates/spark-rbac.yaml
+    set:
+      compute.sparkServiceAccount: spark
+      compute.sparkExecutorServiceAccount: spark
+    asserts:
+      - failedTemplate:
+          errorMessage: "compute.sparkExecutorServiceAccount must differ from compute.sparkServiceAccount: executors run tenant code and must not hold the driver's pod rights"

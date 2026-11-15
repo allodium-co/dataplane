@@ -18,8 +18,14 @@ type Config struct {
 	TenantID            string
 	SparkImage          string
 	SparkServiceAccount string
-	TrinoImage          string
-	IcebergRestURL      string
+	// SparkExecutorServiceAccount is the ServiceAccount Spark executor pods
+	// run as. It must differ from SparkServiceAccount and hold no RBAC: user
+	// code (UDFs) runs on the executors, while the driver's account may
+	// create and delete pods. Spark cluster creation refuses to start without
+	// it rather than let executors inherit the driver's account.
+	SparkExecutorServiceAccount string
+	TrinoImage                  string
+	IcebergRestURL              string
 	// Catalog credentials are per-engine least-privilege service principals
 	// (never root): agent-spawned Trino authenticates with the Trino principal,
 	// Spark with the Spark principal. A single shared credential cannot be
@@ -88,11 +94,12 @@ type Config struct {
 	// model across both engines.
 	RequireSparkClusterAuth bool
 
-	// GatewayDomain is the data-plane domain the browser gateway serves
-	// warehouses under, as wh-<warehouse-id>.<GatewayDomain>. When set, the
-	// agent keeps the gateway's route ConfigMap in step with the warehouse
-	// Services in Namespace. Empty means no gateway: the agent creates and
-	// touches nothing for it.
+	// GatewayDomain is the data-plane domain the browser gateway serves under:
+	// warehouses as wh-<warehouse-id>.<GatewayDomain>, and the catalog at
+	// IcebergRestURL as catalog.<GatewayDomain>. When set, the agent keeps the
+	// gateway's route ConfigMap in step with the warehouse Services in
+	// Namespace. Empty means no gateway: the agent creates and touches nothing
+	// for it.
 	// Corresponds to the GATEWAY_DOMAIN environment variable.
 	GatewayDomain string
 	// GatewayWorkspaceOrigin is the exact origin of the workspace UI, the only

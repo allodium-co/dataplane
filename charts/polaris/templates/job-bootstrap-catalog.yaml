@@ -1,5 +1,8 @@
 {{- if .Values.catalog.enabled }}
 {{- $ext := .Values.s3.endpointExternal | default .Values.s3.endpoint }}
+{{- /* Any principal whose generated credential the job writes back into the
+       Secret; those need the bootstrap ServiceAccount (bootstrap-rbac.yaml). */}}
+{{- $capture := or .Values.trino.principal.enabled .Values.spark.principal.enabled .Values.identitySync.principal.enabled }}
 # ---------------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog and grants the catalog_admin
 # role manage rights, via the Polaris management API. Idempotent (skips if the
@@ -26,7 +29,7 @@ spec:
         app.kubernetes.io/component: bootstrap
     spec:
       restartPolicy: OnFailure
-      {{- if or .Values.trino.principal.enabled .Values.spark.principal.enabled }}
+      {{- if $capture }}
       serviceAccountName: {{ include "polaris.fullname" . }}-bootstrap
       {{- end }}
       containers:
@@ -55,8 +58,6 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.catalogCredentials.secretName }}
                   key: trino-credential
-            - name: CREDENTIAL_SECRET_NAME
-              value: {{ .Values.catalogCredentials.secretName | quote }}
             {{- end }}
             {{- if .Values.spark.principal.enabled }}
             - name: SPARK_CLIENT_ID
@@ -66,10 +67,24 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.catalogCredentials.secretName }}
                   key: spark-credential
-            {{- if not .Values.trino.principal.enabled }}
+            {{- end }}
+            {{- if .Values.identitySync.principal.enabled }}
+            - name: IDENTITY_SYNC_CLIENT_ID
+              value: {{ .Values.identitySync.principal.clientId | quote }}
+            # Optional, unlike the Trino and Spark keys: an existing Secret
+            # (catalogCredentials.create=false) that predates this principal
+            # lacks the key, and the job adds it below rather than failing
+            # to start.
+            - name: IDENTITY_SYNC_CURRENT_CREDENTIAL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.catalogCredentials.secretName }}
+                  key: identity-sync-credential
+                  optional: true
+            {{- end }}
+            {{- if $capture }}
             - name: CREDENTIAL_SECRET_NAME
               value: {{ .Values.catalogCredentials.secretName | quote }}
-            {{- end }}
             {{- end }}
           command:
             - sh
@@ -322,6 +337,82 @@ spec:
                   exit 1
                 fi
                 echo "Spark principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
+              fi
+              {{- end }}
+
+              {{- if .Values.identitySync.principal.enabled }}
+              # ---------------------------------------------------------------
+              # Identity-sync principal for the browser gateway's verifier, which
+              # creates each signed-in user's Polaris principal and sets its
+              # principal-role assignments. It holds service_admin, full Polaris
+              # administration: Polaris 1.5 offers no narrower grant for managing
+              # principals (its grants API covers catalog roles only). This is a
+              # bridge, to be removed once Polaris authorizes principals from the
+              # user's own token. It is still not root: Polaris generates its
+              # credential and audits its calls under its own name.
+              # Same capture-generated-credential + idempotent-skip flow as Trino.
+              # ---------------------------------------------------------------
+              STAGE="verifying stored identity-sync credential"
+              IDSYNC_NEED_PROVISION=1
+              if [ -n "${IDENTITY_SYNC_CURRENT_CREDENTIAL:-}" ]; then
+                ICUR_ID="${IDENTITY_SYNC_CURRENT_CREDENTIAL%%:*}"
+                ICUR_SEC="${IDENTITY_SYNC_CURRENT_CREDENTIAL#*:}"
+                ICUR_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                  -X POST "$API/api/catalog/v1/oauth/tokens" \
+                  --data-urlencode "grant_type=client_credentials" \
+                  --data-urlencode "client_id=$ICUR_ID" \
+                  --data-urlencode "client_secret=$ICUR_SEC" \
+                  --data-urlencode "scope=PRINCIPAL_ROLE:ALL")
+                if [ "$ICUR_CODE" = "200" ]; then
+                  IDSYNC_NEED_PROVISION=0
+                  echo "Stored identity-sync credential still valid, skipping provisioning."
+                fi
+              fi
+
+              if [ "$IDSYNC_NEED_PROVISION" = "1" ]; then
+                STAGE="provisioning identity-sync principal $IDENTITY_SYNC_CLIENT_ID"
+                echo "Provisioning identity-sync principal $IDENTITY_SYNC_CLIENT_ID..."
+                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
+                  -X DELETE "$API/api/management/v1/principals/$IDENTITY_SYNC_CLIENT_ID" || true
+                IRESP=$(curl -sf --fail-with-body \
+                  -H "Authorization: Bearer $TOKEN" \
+                  -H "Content-Type: application/json" \
+                  -X POST "$API/api/management/v1/principals" \
+                  -d "{\"principal\":{\"name\":\"$IDENTITY_SYNC_CLIENT_ID\"}}")
+                IGEN_ID=$(echo "$IRESP" | grep -o '"clientId":"[^"]*"' | head -1 | cut -d'"' -f4)
+                IGEN_SEC=$(echo "$IRESP" | grep -o '"clientSecret":"[^"]*"' | cut -d'"' -f4)
+                if [ -z "$IGEN_ID" ] || [ -z "$IGEN_SEC" ]; then
+                  echo "ERROR: no credential in identity-sync principal create response" >&2
+                  exit 1
+                fi
+
+                # service_admin is built in, so there is no role to create. Unlike
+                # the Trino and Spark grant chains this call must succeed: without
+                # the role the credential authenticates (and so would be skipped on
+                # the next run) but every principal call the verifier makes is
+                # refused. Failing here leaves the old key in the Secret, so the
+                # retry recreates the principal.
+                STAGE="assigning service_admin to $IDENTITY_SYNC_CLIENT_ID"
+                curl -sf --fail-with-body -o /dev/null \
+                  -H "Authorization: Bearer $TOKEN" \
+                  -H "Content-Type: application/json" \
+                  -X PUT "$API/api/management/v1/principals/$IDENTITY_SYNC_CLIENT_ID/principal-roles" \
+                  -d '{"principalRole":{"name":"service_admin"}}'
+
+                STAGE="writing identity-sync credential to Secret $CREDENTIAL_SECRET_NAME via apiserver (needs egress to kubernetes.default.svc)"
+                KTOK=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                KNS=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+                IPCODE=$(curl -s -o /dev/null -w "%{http_code}" \
+                  -X PATCH "https://kubernetes.default.svc/api/v1/namespaces/$KNS/secrets/$CREDENTIAL_SECRET_NAME" \
+                  -H "Authorization: Bearer $KTOK" \
+                  -H "Content-Type: application/strategic-merge-patch+json" \
+                  --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                  -d "{\"stringData\":{\"identity-sync-credential\":\"$IGEN_ID:$IGEN_SEC\"}}")
+                if [ "$IPCODE" != "200" ]; then
+                  echo "ERROR: failed to write identity-sync credential to Secret $CREDENTIAL_SECRET_NAME (HTTP $IPCODE)" >&2
+                  exit 1
+                fi
+                echo "Identity-sync principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
               fi
               {{- end }}
 

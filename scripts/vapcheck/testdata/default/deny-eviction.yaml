@@ -1,0 +1,14 @@
+# An eviction deletes a pod without a DELETE admission check. object is the
+# Eviction, not a Pod.
+operation: CREATE
+subResource: eviction
+username: system:serviceaccount:tenant-a:spark
+object:
+  apiVersion: policy/v1
+  kind: Eviction
+  metadata:
+    name: polaris-0
+    namespace: tenant-a
+expect:
+  denied:
+    - "may not evict or bind pods"

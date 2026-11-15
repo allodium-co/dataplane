@@ -51,14 +51,21 @@ func servicesJSON(ids ...string) []byte {
 	return b
 }
 
-// renderedData is what the ConfigMap should hold for ids.
+// renderedData is what the ConfigMap should hold for ids, with no catalog.
 func renderedData(t *testing.T, ids ...string) map[string]string {
+	t.Helper()
+	return renderedDataWithCatalog(t, nil, ids...)
+}
+
+// renderedDataWithCatalog is what the ConfigMap should hold for ids and
+// catalog.
+func renderedDataWithCatalog(t *testing.T, catalog *domain.CatalogUpstream, ids ...string) map[string]string {
 	t.Helper()
 	ups := make([]domain.WarehouseUpstream, 0, len(ids))
 	for _, id := range ids {
 		ups = append(ups, domain.WarehouseUpstream{ID: id, Host: whShortName(id) + "." + gwNamespace + ".svc.cluster.local", Port: trinoPort})
 	}
-	rds, cds, _, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups)
+	rds, cds, _, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, catalog)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -254,6 +261,126 @@ func TestSyncWarehouseRoutes_Errors(t *testing.T) {
 			}
 			if len(f.deletes) != 0 {
 				t.Errorf("the route ConfigMap must never be deleted, got deletes=%v", f.deletes)
+			}
+		})
+	}
+}
+
+func TestSyncWarehouseRoutes_CatalogRoute(t *testing.T) {
+	cases := []struct {
+		name        string
+		restURL     string
+		wantCatalog *domain.CatalogUpstream
+	}{
+		{
+			name:        "a Polaris URL adds the catalog route",
+			restURL:     "http://polaris:8181/api/catalog",
+			wantCatalog: &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},
+		},
+		// Without a usable URL the warehouses are still routed: the catalog
+		// route is dropped, not the sync.
+		{name: "no URL routes the warehouses only", restURL: ""},
+		{name: "an unusable URL routes the warehouses only", restURL: "polaris:8181"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeK8s{
+				getByPath: map[string]fakeGetResp{
+					gwServicesPath:  {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+					gwConfigMapPath: {status: http.StatusNotFound},
+				},
+				postDefault: http.StatusCreated,
+			}
+			e := newWithClient(Config{
+				Namespace:              gwNamespace,
+				IcebergRestURL:         tc.restURL,
+				GatewayDomain:          gwDomain,
+				GatewayWorkspaceOrigin: gwOrigin,
+			}, f)
+
+			if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
+				t.Fatalf("SyncWarehouseRoutes: %v", err)
+			}
+			if len(f.postBodies) != 1 {
+				t.Fatalf("posts = %v, want one ConfigMap create", f.posts)
+			}
+			var cm struct {
+				Data map[string]string `json:"data"`
+			}
+			if err := json.Unmarshal(f.postBodies[0], &cm); err != nil {
+				t.Fatalf("POST body: %v", err)
+			}
+			if want := renderedDataWithCatalog(t, tc.wantCatalog, gwWarehouseA); !reflect.DeepEqual(cm.Data, want) {
+				t.Errorf("data does not match the rendered routes:\n%v", cm.Data)
+			}
+			if got := strings.Contains(cm.Data["rds.yaml"], `"catalog.`+gwDomain+`"`); got != (tc.wantCatalog != nil) {
+				t.Errorf("rds.yaml carries the catalog virtual host = %v, want %v:\n%s", got, tc.wantCatalog != nil, cm.Data["rds.yaml"])
+			}
+		})
+	}
+}
+
+func TestParseCatalogUpstream(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		want    *domain.CatalogUpstream
+		wantErr string
+	}{
+		{
+			name: "short Service name is qualified into the namespace",
+			raw:  "http://polaris:8181/api/catalog",
+			want: &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},
+		},
+		{
+			name: "an FQDN is kept as it is",
+			raw:  "http://polaris.dataplane.svc.cluster.local:8181/api/catalog",
+			want: &domain.CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181},
+		},
+		{
+			name: "upper case is folded to the lowercase name DNS matches",
+			raw:  "http://Polaris.Dataplane.svc.cluster.local:8181",
+			want: &domain.CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181},
+		},
+		{
+			name: "http without a port defaults to 80",
+			raw:  "http://polaris/api/catalog",
+			want: &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 80},
+		},
+		{
+			name: "https without a port defaults to 443",
+			raw:  "https://catalog.acme.internal/api/catalog",
+			want: &domain.CatalogUpstream{Host: "catalog.acme.internal", Port: 443},
+		},
+		{
+			name: "an IPv4 address is not qualified",
+			raw:  "http://10.0.0.7:8181",
+			want: &domain.CatalogUpstream{Host: "10.0.0.7", Port: 8181},
+		},
+		{name: "empty", raw: "", wantErr: "not set"},
+		{name: "unparseable", raw: "http://polaris:port/api", wantErr: "parse"},
+		{name: "control character", raw: "http://polaris\x7f:8181", wantErr: "parse"},
+		{name: "no scheme", raw: "polaris:8181", wantErr: "no default port"},
+		{name: "unknown scheme without port", raw: "grpc://polaris", wantErr: "no default port"},
+		{name: "no host", raw: "http:///api/catalog", wantErr: "no usable host"},
+		{name: "port out of range", raw: "http://polaris:99999", wantErr: "no usable host"},
+		{name: "port too large to parse", raw: "http://polaris:99999999999999999999", wantErr: "out of range"},
+		{name: "IPv6 literal", raw: "http://[::1]:8181", wantErr: "no usable host"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseCatalogUpstream(tc.raw, gwNamespace)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseCatalogUpstream(%q) = %+v, %v; want an error containing %q", tc.raw, got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseCatalogUpstream(%q): %v", tc.raw, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("parseCatalogUpstream(%q) = %+v, want %+v", tc.raw, got, tc.want)
 			}
 		})
 	}
