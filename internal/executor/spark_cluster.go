@@ -252,7 +252,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 		k8sMaster,
 		e.cfg.SparkImage, e.cfg.SparkServiceAccount, e.cfg.Namespace,
 		instances, memory, cores,
-		cat, cat, cat, e.cfg.IcebergRestURL, cat, e.cfg.Warehouse,
+		cat, cat, cat, e.cfg.IcebergRestURL, cat, cat,
 		cat, e.cfg.SparkIcebergCredential, cat, e.cfg.IcebergScope,
 		cat, cat, e.cfg.S3Endpoint, cat, cat, region,
 		e.cfg.S3Endpoint, region,

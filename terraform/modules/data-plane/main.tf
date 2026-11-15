@@ -227,7 +227,6 @@ resource "helm_release" "pl_compute" {
         # warehouses and Spark Connect clusters it starts, and references
         # the credentials Secret from their pods.
         compute = merge({
-          warehouse  = local.warehouse
           s3Endpoint = var.s3_endpoint
           s3Region   = var.s3_region
           s3CredentialsSecret = {

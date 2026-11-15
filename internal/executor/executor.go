@@ -35,7 +35,6 @@ type Config struct {
 	SparkIcebergCredential string
 	IcebergScope           string
 	CatalogName            string
-	Warehouse              string
 	S3Endpoint             string
 	S3Region               string
 	// S3CredentialsSecret names the Secret in Namespace holding the object

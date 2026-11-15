@@ -174,7 +174,6 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		SparkIcebergCredential: getenv("SPARK_ICEBERG_CREDENTIAL"),
 		IcebergScope:           getenv("ICEBERG_SCOPE"),
 		CatalogName:            getenv("CATALOG_NAME"),
-		Warehouse:              getenv("WAREHOUSE"),
 		S3Endpoint:             getenv("S3_ENDPOINT"),
 		S3Region:               getenv("S3_REGION"),
 		S3CredentialsSecret: executor.S3CredentialsSecret{

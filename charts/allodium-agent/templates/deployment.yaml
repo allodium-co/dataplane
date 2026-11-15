@@ -154,8 +154,6 @@ spec:
               value: {{ .Values.compute.icebergScope | quote }}
             - name: CATALOG_NAME
               value: {{ .Values.compute.catalogName | quote }}
-            - name: WAREHOUSE
-              value: {{ .Values.compute.warehouse | quote }}
             - name: S3_ENDPOINT
               value: {{ .Values.compute.s3Endpoint | quote }}
             - name: S3_CREDENTIALS_SECRET

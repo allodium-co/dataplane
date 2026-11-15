@@ -150,7 +150,6 @@ compute:
     retries: 60
     intervalSeconds: 5
   catalogName: "lakehouse"
-  warehouse: "s3://lakehouse"
   s3Endpoint: ""
   # The Secret in k8sNamespace holding the object store's static credentials.
   # The agent gets only these names and puts secretKeyRefs to them into the

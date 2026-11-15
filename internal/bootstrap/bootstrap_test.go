@@ -201,7 +201,6 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_ICEBERG_CREDENTIAL"] = "spark-cred"
 	env["ICEBERG_SCOPE"] = "scope"
 	env["CATALOG_NAME"] = "catalog"
-	env["WAREHOUSE"] = "wh-1"
 	env["S3_ENDPOINT"] = "https://s3.example"
 	env["S3_CREDENTIALS_SECRET"] = "object-store-credentials"
 	env["S3_CREDENTIALS_ACCESS_KEY_KEY"] = "access-key"
@@ -298,9 +297,6 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.CatalogName != env["CATALOG_NAME"] {
 		t.Errorf("Executor.CatalogName = %q, want %q", cfg.Executor.CatalogName, env["CATALOG_NAME"])
-	}
-	if cfg.Executor.Warehouse != env["WAREHOUSE"] {
-		t.Errorf("Executor.Warehouse = %q, want %q", cfg.Executor.Warehouse, env["WAREHOUSE"])
 	}
 	if cfg.Executor.S3Endpoint != env["S3_ENDPOINT"] {
 		t.Errorf("Executor.S3Endpoint = %q, want %q", cfg.Executor.S3Endpoint, env["S3_ENDPOINT"])

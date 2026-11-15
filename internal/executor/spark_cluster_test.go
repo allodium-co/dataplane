@@ -126,6 +126,16 @@ func scConfigMapData(t *testing.T, e *Executor) map[string]string {
 	return cm["data"].(map[string]string)
 }
 
+// TestBuildScConfigMap_RESTWarehouseIsCatalogName pins that Spark names the
+// Polaris catalog as its REST warehouse, as Trino does. Polaris resolves the
+// warehouse parameter to a catalog and refuses an S3 location.
+func TestBuildScConfigMap_RESTWarehouseIsCatalogName(t *testing.T) {
+	defaults := scConfigMapData(t, isolationTestExecutor())["spark-defaults.conf"]
+	if !strings.Contains(defaults, "spark.sql.catalog.lakehouse.warehouse=lakehouse\n") {
+		t.Errorf("spark-defaults.conf lacks spark.sql.catalog.lakehouse.warehouse=lakehouse:\n%s", defaults)
+	}
+}
+
 // TestBuildScConfigMap_ExecutorIsolation pins the spark-defaults that keep the
 // driver's API use to pods: a separate executor account, executors built on
 // the shipped template, and no executor ConfigMap, Service or PVC handling.
