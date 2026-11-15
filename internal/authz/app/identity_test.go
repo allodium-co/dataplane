@@ -217,7 +217,8 @@ func TestIdentitySyncNoGroupsRevokesManagedRoles(t *testing.T) {
 }
 
 // Polaris unavailable fails closed: an error from any store method is
-// returned, and nothing is cached, so the next call tries again.
+// returned, and the caches are emptied, so the next call asks the store for
+// everything again.
 func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
 	for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
 		t.Run(method, func(t *testing.T) {
@@ -234,15 +235,15 @@ func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
 			if strings.Contains(err.Error(), "user-42") || strings.Contains(err.Error(), "analysts") {
 				t.Fatalf("error names the subject or groups: %v", err)
 			}
-			if len(s.synced) != 0 {
-				t.Fatalf("a failed sync was cached: %v", s.synced)
+			if len(s.principals) != 0 || s.managedOK {
+				t.Fatalf("a failed sync left the caches: principals %v, managed roles cached %v", s.principals, s.managedOK)
 			}
 
 			delete(store.errs, method)
 			store.takeCalls()
 			mustSync(t, s, "user-42", "analysts")
-			if len(store.takeCalls()) == 0 {
-				t.Fatal("retry after a failure made no store calls")
+			if calls := store.takeCalls(); len(calls) < 2 || calls[0] != "EnsurePrincipal user-42" || calls[1] != "ManagedRoles" {
+				t.Fatalf("retry after a failure calls = %q, want it to start from the store", calls)
 			}
 			wantCalls(t, store.rolesOf("user-42"), "analysts")
 		})
@@ -258,21 +259,60 @@ func TestIdentitySyncEmptySubject(t *testing.T) {
 	wantCalls(t, store.takeCalls())
 }
 
-// --- the cache ---
+// --- every sync reads the assignments ---
 
-func TestIdentitySyncCacheHitMakesNoStoreCalls(t *testing.T) {
+// Another gateway replica can change a principal's assignments at any time,
+// so no sync trusts an earlier one, even with the same groups within the TTL.
+func TestIdentitySyncEveryCallReadsAssignments(t *testing.T) {
 	store := newFakeStore("analysts", "engineers")
-	s := newTestSync(t, store, &fakeClock{t: now})
+	clock := &fakeClock{t: now}
+	s := newTestSync(t, store, clock)
 	mustSync(t, s, "user-42", "analysts", "engineers")
 	store.takeCalls()
 
-	// Order and repeats in the claim do not change the key.
+	// Order and repeats in the claim do not change what is synced.
 	mustSync(t, s, "user-42", "engineers", "analysts", "engineers")
+	wantCalls(t, store.takeCalls(), "AssignedRoles user-42")
 
-	wantCalls(t, store.takeCalls())
+	clock.advance(DefaultIdentitySyncTTL - time.Second)
+	mustSync(t, s, "user-42", "analysts", "engineers")
+	wantCalls(t, store.takeCalls(), "AssignedRoles user-42")
 }
 
-func TestIdentitySyncChangedGroupsBypassCache(t *testing.T) {
+// The two-replica case: between two syncs with the same groups, the
+// assignments change behind this replica's back, and the second sync puts
+// them right at once.
+func TestIdentitySyncCorrectsOutOfBandChange(t *testing.T) {
+	cases := []struct {
+		name       string
+		groups     []string
+		outOfBand  []string
+		wantWrites []string
+	}{
+		{name: "a role another replica assigned is revoked",
+			outOfBand: []string{"probe-analysts"}, wantWrites: []string{"RevokeRole user-42 probe-analysts"}},
+		{name: "a role revoked in Polaris is restored", groups: []string{"probe-analysts"},
+			outOfBand: nil, wantWrites: []string{"AssignRole user-42 probe-analysts"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore("probe-analysts")
+			s := newTestSync(t, store, &fakeClock{t: now})
+			mustSync(t, s, "user-42", tc.groups...)
+			store.mu.Lock()
+			store.assigned["user-42"] = tc.outOfBand
+			store.mu.Unlock()
+			store.takeCalls()
+
+			mustSync(t, s, "user-42", tc.groups...)
+
+			wantCalls(t, writes(store.takeCalls()), tc.wantWrites...)
+			wantCalls(t, store.rolesOf("user-42"), tc.groups...)
+		})
+	}
+}
+
+func TestIdentitySyncChangedGroups(t *testing.T) {
 	store := newFakeStore("analysts", "engineers")
 	s := newTestSync(t, store, &fakeClock{t: now})
 	mustSync(t, s, "user-42", "analysts")
@@ -283,7 +323,7 @@ func TestIdentitySyncChangedGroupsBypassCache(t *testing.T) {
 	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 engineers")
 }
 
-func TestIdentitySyncCacheIsPerSubject(t *testing.T) {
+func TestIdentitySyncSubjectsAreIndependent(t *testing.T) {
 	store := newFakeStore("analysts")
 	s := newTestSync(t, store, &fakeClock{t: now})
 	mustSync(t, s, "user-42", "analysts")
@@ -291,27 +331,128 @@ func TestIdentitySyncCacheIsPerSubject(t *testing.T) {
 
 	mustSync(t, s, "user-43", "analysts")
 
-	wantCalls(t, writes(store.takeCalls()), "AssignRole user-43 analysts")
+	// The managed-role list is shared; the principal is not.
+	wantCalls(t, store.takeCalls(), "EnsurePrincipal user-43", "AssignedRoles user-43", "AssignRole user-43 analysts")
 	wantCalls(t, store.rolesOf("user-43"), "analysts")
 }
 
-// An assignment revoked in Polaris out of band is restored once the cached
-// success expires, and not before.
-func TestIdentitySyncTTLExpiryResyncs(t *testing.T) {
-	store := newFakeStore("analysts")
-	clock := &fakeClock{t: now}
-	s := newTestSync(t, store, clock)
-	mustSync(t, s, "user-42", "analysts")
-	store.assigned["user-42"] = nil
+// Polaris activates every assigned role when a token activates none, so
+// [] then [finance] then [] must revoke finance on the second [].
+func TestIdentitySyncEmptyGroupsAfterGrantRevokes(t *testing.T) {
+	store := newFakeStore("finance")
+	s := newTestSync(t, store, &fakeClock{t: now})
+
+	mustSync(t, s, "user-42")
+	mustSync(t, s, "user-42", "finance")
+	wantCalls(t, store.rolesOf("user-42"), "finance")
 	store.takeCalls()
 
+	mustSync(t, s, "user-42")
+
+	wantCalls(t, writes(store.takeCalls()), "RevokeRole user-42 finance")
+	wantCalls(t, store.rolesOf("user-42"))
+}
+
+func TestIdentitySyncAlternatingGroupSetsAlwaysResync(t *testing.T) {
+	store := newFakeStore("analysts", "engineers")
+	s := newTestSync(t, store, &fakeClock{t: now})
+	sets := [][]string{{"analysts"}, {"engineers"}}
+
+	for i := range 6 {
+		groups := sets[i%2]
+		mustSync(t, s, "user-42", groups...)
+		if len(writes(store.takeCalls())) == 0 {
+			t.Fatalf("sync %d with %v wrote nothing", i, groups)
+		}
+		wantCalls(t, store.rolesOf("user-42"), groups...)
+	}
+}
+
+// --- the caches of facts that are safe when stale ---
+
+func countCalls(calls []string, call string) int {
+	n := 0
+	for _, c := range calls {
+		if c == call {
+			n++
+		}
+	}
+	return n
+}
+
+// EnsurePrincipal runs once per subject within the TTL, again after it, and
+// again after a failed sync, so a principal deleted out of band comes back.
+func TestIdentitySyncEnsurePrincipalCachedForTTL(t *testing.T) {
+	store := newFakeStore("analysts", "engineers")
+	clock := &fakeClock{t: now}
+	s := newTestSync(t, store, clock)
+	const ensure = "EnsurePrincipal user-42"
+
+	mustSync(t, s, "user-42", "analysts")
 	clock.advance(DefaultIdentitySyncTTL - time.Second)
 	mustSync(t, s, "user-42", "analysts")
-	wantCalls(t, store.takeCalls())
+	if n := countCalls(store.takeCalls(), ensure); n != 1 {
+		t.Fatalf("EnsurePrincipal ran %d times within the TTL, want 1", n)
+	}
 
 	clock.advance(time.Second)
 	mustSync(t, s, "user-42", "analysts")
-	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 analysts")
+	if n := countCalls(store.takeCalls(), ensure); n != 1 {
+		t.Fatalf("EnsurePrincipal ran %d times after the TTL, want 1", n)
+	}
+
+	store.errs["AssignedRoles"] = errors.New("polaris: 404 principal not found")
+	if err := s.Sync(context.Background(), "user-42", []string{"analysts"}); err == nil {
+		t.Fatal("Sync succeeded despite the store error")
+	}
+	delete(store.errs, "AssignedRoles")
+	if n := countCalls(store.takeCalls(), ensure); n != 0 {
+		t.Fatalf("EnsurePrincipal ran %d times for a known principal, want 0", n)
+	}
+	mustSync(t, s, "user-42", "analysts")
+	if n := countCalls(store.takeCalls(), ensure); n != 1 {
+		t.Fatalf("EnsurePrincipal ran %d times after a failed sync, want 1", n)
+	}
+}
+
+// ManagedRoles runs once within the TTL, for every subject, again after it,
+// and again after a store error. A stale list only delays honouring a newly
+// managed role until the TTL ends.
+func TestIdentitySyncManagedRolesCachedForTTL(t *testing.T) {
+	store := newFakeStore("analysts")
+	clock := &fakeClock{t: now}
+	s := newTestSync(t, store, clock)
+
+	mustSync(t, s, "user-42", "analysts", "finance")
+	store.managed = append(store.managed, "finance") // marked managed now
+	clock.advance(DefaultIdentitySyncTTL - time.Second)
+	mustSync(t, s, "user-43", "analysts", "finance")
+	calls := store.takeCalls()
+	if n := countCalls(calls, "ManagedRoles"); n != 1 {
+		t.Fatalf("ManagedRoles ran %d times within the TTL, want 1", n)
+	}
+	wantCalls(t, writes(calls), "AssignRole user-42 analysts", "AssignRole user-43 analysts")
+
+	clock.advance(time.Second)
+	mustSync(t, s, "user-42", "analysts", "finance")
+	calls = store.takeCalls()
+	if n := countCalls(calls, "ManagedRoles"); n != 1 {
+		t.Fatalf("ManagedRoles ran %d times after the TTL, want 1", n)
+	}
+	wantCalls(t, writes(calls), "AssignRole user-42 finance")
+
+	store.errs["RevokeRole"] = errors.New("polaris: 503 Service Unavailable")
+	if err := s.Sync(context.Background(), "user-42", []string{"analysts"}); err == nil {
+		t.Fatal("Sync succeeded despite the store error")
+	}
+	delete(store.errs, "RevokeRole")
+	if n := countCalls(store.takeCalls(), "ManagedRoles"); n != 0 {
+		t.Fatalf("ManagedRoles ran %d times with the list cached, want 0", n)
+	}
+	mustSync(t, s, "user-42", "analysts")
+	if n := countCalls(store.takeCalls(), "ManagedRoles"); n != 1 {
+		t.Fatalf("ManagedRoles ran %d times after a store error, want 1", n)
+	}
 }
 
 func TestIdentitySyncEvictsExpiredFirst(t *testing.T) {
@@ -329,9 +470,13 @@ func TestIdentitySyncEvictsExpiredFirst(t *testing.T) {
 
 	mustSync(t, s, "live")
 	mustSync(t, s, "new")
-	wantCalls(t, store.takeCalls())
-	if len(s.synced) != 2 {
-		t.Fatalf("cache holds %d entries, want 2", len(s.synced))
+	for _, c := range store.takeCalls() {
+		if strings.HasPrefix(c, "EnsurePrincipal ") {
+			t.Fatalf("a live principal was evicted: %s", c)
+		}
+	}
+	if len(s.principals) != 2 {
+		t.Fatalf("cache holds %d principals, want 2", len(s.principals))
 	}
 }
 
@@ -342,16 +487,19 @@ func TestIdentitySyncStaysBoundedWhenNothingExpired(t *testing.T) {
 
 	for _, subject := range []string{"a", "b", "c", "d", "e"} {
 		mustSync(t, s, subject)
-		if len(s.synced) > s.maxEntries {
-			t.Fatalf("cache holds %d entries, bound is %d", len(s.synced), s.maxEntries)
+		if len(s.principals) > s.maxEntries {
+			t.Fatalf("cache holds %d principals, bound is %d", len(s.principals), s.maxEntries)
 		}
 	}
-	if _, ok := s.synced["e"]; !ok {
-		t.Fatal("the newest success was not cached")
+	if _, ok := s.principals["e"]; !ok {
+		t.Fatal("the newest principal was not cached")
 	}
 }
 
-// Concurrent misses for one key run one sync; the others wait for it.
+// --- concurrency ---
+
+// Concurrent calls for one subject and group set run one sync; the others
+// wait for it.
 func TestIdentitySyncConcurrentMissesSyncOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newFakeStore("analysts")
@@ -380,7 +528,7 @@ func TestIdentitySyncConcurrentMissesSyncOnce(t *testing.T) {
 	})
 }
 
-// Waiters share the leader's failure, and the failure is not cached.
+// Waiters share the leader's failure, and the failure empties the caches.
 func TestIdentitySyncConcurrentMissesShareFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newFakeStore("analysts")
@@ -405,14 +553,14 @@ func TestIdentitySyncConcurrentMissesShareFailure(t *testing.T) {
 		if n := len(writes(store.takeCalls())); n != 1 {
 			t.Fatalf("%d writes, want 1 shared attempt", n)
 		}
-		if len(s.synced) != 0 || len(s.inflight) != 0 {
-			t.Fatalf("state after failure: synced %v, inflight %v", s.synced, s.inflight)
+		if len(s.principals) != 0 || s.managedOK || len(s.inflight) != 0 {
+			t.Fatalf("state after failure: principals %v, managed cached %v, inflight %v", s.principals, s.managedOK, s.inflight)
 		}
 	})
 }
 
 // A waiter whose own request is cancelled stops waiting; the leader's sync
-// still completes and is cached.
+// still completes.
 func TestIdentitySyncWaiterCancelled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newFakeStore("analysts")
@@ -435,80 +583,11 @@ func TestIdentitySyncWaiterCancelled(t *testing.T) {
 		if err := <-leader; err != nil {
 			t.Fatalf("leader: %v", err)
 		}
-		if len(s.synced) != 1 {
-			t.Fatalf("leader's success not cached: %v", s.synced)
+		if _, ok := s.principals["user-42"]; !ok {
+			t.Fatalf("leader's principal not cached: %v", s.principals)
 		}
+		wantCalls(t, store.rolesOf("user-42"), "analysts")
 	})
-}
-
-// --- one cache entry per subject ---
-
-// Polaris activates every assigned role when a token activates none, so a
-// group set synced earlier is no cache hit once another set has synced since:
-// [] then [finance] then [] must revoke finance on the second [].
-func TestIdentitySyncEmptyGroupsAfterGrantRevokes(t *testing.T) {
-	store := newFakeStore("finance")
-	s := newTestSync(t, store, &fakeClock{t: now})
-
-	mustSync(t, s, "user-42")
-	mustSync(t, s, "user-42", "finance")
-	wantCalls(t, store.rolesOf("user-42"), "finance")
-	store.takeCalls()
-
-	mustSync(t, s, "user-42")
-
-	wantCalls(t, writes(store.takeCalls()), "RevokeRole user-42 finance")
-	wantCalls(t, store.rolesOf("user-42"))
-}
-
-func TestIdentitySyncAlternatingGroupSetsAlwaysResync(t *testing.T) {
-	store := newFakeStore("analysts", "engineers")
-	s := newTestSync(t, store, &fakeClock{t: now})
-	sets := [][]string{{"analysts"}, {"engineers"}}
-
-	for i := range 6 {
-		groups := sets[i%2]
-		mustSync(t, s, "user-42", groups...)
-		if len(store.takeCalls()) == 0 {
-			t.Fatalf("sync %d with %v was a cache hit", i, groups)
-		}
-		wantCalls(t, store.rolesOf("user-42"), groups...)
-	}
-}
-
-func TestIdentitySyncSameGroupsWithinTTLIsAHit(t *testing.T) {
-	store := newFakeStore("analysts", "engineers")
-	clock := &fakeClock{t: now}
-	s := newTestSync(t, store, clock)
-	mustSync(t, s, "user-42", "analysts")
-	mustSync(t, s, "user-42", "engineers")
-	store.takeCalls()
-
-	clock.advance(DefaultIdentitySyncTTL - time.Second)
-	mustSync(t, s, "user-42", "engineers")
-
-	wantCalls(t, store.takeCalls())
-	if len(s.synced) != 1 {
-		t.Fatalf("cache holds %d entries for one subject, want 1", len(s.synced))
-	}
-}
-
-// A sync that fails part-way leaves Polaris matching neither group set, so it
-// also forgets the success before it.
-func TestIdentitySyncFailureForgetsLastSuccess(t *testing.T) {
-	store := newFakeStore("analysts", "engineers")
-	s := newTestSync(t, store, &fakeClock{t: now})
-	mustSync(t, s, "user-42", "analysts")
-	store.errs["AssignRole"] = errors.New("polaris: 503 Service Unavailable")
-	if err := s.Sync(context.Background(), "user-42", []string{"engineers"}); err == nil {
-		t.Fatal("Sync succeeded despite the outage")
-	}
-	delete(store.errs, "AssignRole")
-	store.takeCalls()
-
-	mustSync(t, s, "user-42", "analysts")
-
-	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 analysts")
 }
 
 // A call with another group set waits for the subject's running sync instead
@@ -534,12 +613,9 @@ func TestIdentitySyncConcurrentGroupSetsSerialize(t *testing.T) {
 		}
 		wantCalls(t, store.takeCalls(),
 			"ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 finance",
-			"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "RevokeRole user-42 finance",
+			"AssignedRoles user-42", "RevokeRole user-42 finance",
 		)
 		wantCalls(t, store.rolesOf("user-42"))
-		if got := s.synced["user-42"].groups; got != groupsHash(nil) {
-			t.Fatalf("cached group set %q, want the empty set's", got)
-		}
 	})
 }
 
@@ -571,10 +647,30 @@ func TestIdentitySyncWaiterForOtherGroupsCancelled(t *testing.T) {
 	})
 }
 
-// Under concurrent syncs of shifting group sets, each subject's cache entry
-// always names the group set its principal holds. Run with -race.
-func TestIdentitySyncConcurrentCacheMatchesStore(t *testing.T) {
-	store := newFakeStore("analysts", "engineers", "finance")
+// groupsKey carries a sync's groups to the store in its context, so the
+// store can tell which sync is calling.
+type groupsKey struct{}
+
+// lastReader records, per principal, the groups of the sync that last read
+// its assignments. Syncs of one principal never overlap, so that is the last
+// sync to finish, and its groups are what the principal must end up holding.
+type lastReader struct {
+	*fakeStore
+	mu   sync.Mutex
+	last map[string][]string
+}
+
+func (r *lastReader) AssignedRoles(ctx context.Context, principal string) ([]string, error) {
+	r.mu.Lock()
+	r.last[principal], _ = ctx.Value(groupsKey{}).([]string)
+	r.mu.Unlock()
+	return r.fakeStore.AssignedRoles(ctx, principal)
+}
+
+// Under concurrent syncs of shifting group sets, each principal ends up with
+// exactly the groups of the last sync to finish. Run with -race.
+func TestIdentitySyncConcurrentLastSyncWins(t *testing.T) {
+	store := &lastReader{fakeStore: newFakeStore("analysts", "engineers", "finance"), last: map[string][]string{}}
 	s := newTestSync(t, store, &fakeClock{t: now})
 	sets := [][]string{nil, {"finance"}, {"analysts", "engineers"}, {"engineers"}}
 	subjects := []string{"user-42", "user-43"}
@@ -582,7 +678,9 @@ func TestIdentitySyncConcurrentCacheMatchesStore(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 64 {
 		wg.Go(func() {
-			if err := s.Sync(context.Background(), subjects[i%2], sets[(i/2)%len(sets)]); err != nil {
+			groups := sets[(i/2)%len(sets)]
+			ctx := context.WithValue(context.Background(), groupsKey{}, groups)
+			if err := s.Sync(ctx, subjects[i%2], groups); err != nil {
 				t.Errorf("Sync: %v", err)
 			}
 		})
@@ -593,8 +691,8 @@ func TestIdentitySyncConcurrentCacheMatchesStore(t *testing.T) {
 		t.Fatalf("syncs left in flight: %v", s.inflight)
 	}
 	for _, subject := range subjects {
-		if got, want := s.synced[subject].groups, groupsHash(store.rolesOf(subject)); got != want {
-			t.Errorf("%s: cached group set does not match the assigned roles %v", subject, store.rolesOf(subject))
+		if got, want := store.rolesOf(subject), store.last[subject]; !slices.Equal(got, want) {
+			t.Errorf("%s holds %v, want the last sync's groups %v", subject, got, want)
 		}
 	}
 }

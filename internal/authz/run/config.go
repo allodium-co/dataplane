@@ -62,7 +62,9 @@ type IdentitySyncConfig struct {
 	// is read on every token fetch, so it may be missing or empty at
 	// start-up; catalog requests are denied until it is usable.
 	CredentialFile string
-	// TTL is how long a successful sync is trusted; 0 means the app default.
+	// TTL is how long the sync trusts that a principal exists and its list of
+	// IdP-managed roles; 0 means the app default. Assignments are read from
+	// Polaris on every catalog request, never cached.
 	TTL time.Duration
 }
 

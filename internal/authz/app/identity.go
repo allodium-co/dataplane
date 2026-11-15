@@ -43,29 +43,41 @@ type IdentityStore interface {
 	RevokeRole(ctx context.Context, principal, role string) error
 }
 
-// DefaultIdentitySyncTTL is how long a successful sync is trusted when no
-// TTL is configured. It bounds how long a change made in Polaris out of band,
-// such as a revoked assignment, goes uncorrected for a user whose groups have
-// not changed.
+// DefaultIdentitySyncTTL is how long a principal is trusted to exist, and the
+// managed-role list to be current, when no TTL is configured. A sync's result
+// is never cached, so the TTL does not delay correcting any assignment.
 const DefaultIdentitySyncTTL = 5 * time.Minute
 
-// maxIdentitySyncEntries bounds the cache so a flood of distinct subjects
-// cannot grow it without limit. Each entry is a subject, a hash and a time,
-// so the bound costs about a megabyte.
+// maxIdentitySyncEntries bounds the set of principals known to exist, so a
+// flood of distinct subjects cannot grow it without limit. Each entry is a
+// subject and a time, so the bound costs well under a megabyte.
 const maxIdentitySyncEntries = 10_000
 
 // IdentitySync makes the catalog principal named by a token's subject exist
-// and hold exactly the managed principal roles named by its groups. It
-// writes only on change: each subject's last successful sync is remembered
-// for the TTL, and syncs for one subject never overlap.
+// and hold exactly the managed principal roles named by its groups.
 //
-// The cache holds one entry per subject, for the group set synced last, and
-// never a history of group sets. Polaris activates every role assigned to a
-// principal when a token activates none, so the assignments must always match
-// the current token: a token whose group set differs from the one synced last
-// syncs again, even if that same set synced moments before. Otherwise
-// [] then [finance] then [] would hit the cache for the second [] and leave
-// finance assigned, and active, for the rest of the TTL.
+// Every sync reads the principal's assignments from the store and applies
+// the diff; whether a subject is in sync is never cached. Polaris activates
+// every role assigned to a principal when a token activates none, so the
+// assignments must match the current token, and the gateway runs several
+// replicas, each with its own IdentitySync: any of them can change a
+// principal's assignments behind another's back, so no replica's memory of
+// "this subject is in sync" can be trusted. The cost is one read of the
+// assignments per catalog request.
+//
+// Only facts that are safe when stale are cached per replica, for the TTL:
+//   - principals known to exist, so EnsurePrincipal is skipped for them. Any
+//     failed sync forgets its subject, so a principal deleted out of band is
+//     recreated on the subject's next request.
+//   - the managed-role list. Any failed sync drops it. A stale list only
+//     delays honouring a role newly marked as managed, or keeps honouring one
+//     just unmarked, for up to the TTL.
+//
+// Syncs of one subject on one replica never interleave. Across replicas they
+// can: the same user sending two tokens with different groups at the same
+// moment to two replicas can briefly leave Polaris matching the other token,
+// until that user's next request. That needs the user to have legitimately
+// held both group sets moments apart.
 type IdentitySync struct {
 	store      IdentityStore
 	ttl        time.Duration
@@ -73,20 +85,19 @@ type IdentitySync struct {
 	maxEntries int
 
 	mu sync.Mutex
-	// synced maps a subject to its last successful sync.
-	synced map[string]syncEntry
+	// principals maps a subject whose principal is known to exist to when
+	// that stops being trusted.
+	principals map[string]time.Time
+	// managed is the cached managed-role list, valid while managedOK is set
+	// and until managedExpiry. Never modified once stored.
+	managed       []string
+	managedOK     bool
+	managedExpiry time.Time
 	// inflight holds the sync running for a subject. It is keyed by subject
 	// alone, not by subject and group set, so two syncs of one principal never
-	// interleave: one's reads racing the other's writes could leave Polaris
-	// matching neither group set while the cache vouches for one of them.
+	// interleave: one's read racing the other's writes could leave Polaris
+	// matching neither group set.
 	inflight map[string]*syncCall
-}
-
-// syncEntry is a subject's last successful sync: the hash of the group set it
-// applied, and when that stops being trusted.
-type syncEntry struct {
-	groups string
-	expiry time.Time
 }
 
 // syncCall is one sync in progress, for the group set hashed in groups. err
@@ -117,16 +128,13 @@ func NewIdentitySync(store IdentityStore, ttl time.Duration, now func() time.Tim
 		ttl:        ttl,
 		now:        now,
 		maxEntries: maxIdentitySyncEntries,
-		synced:     map[string]syncEntry{},
+		principals: map[string]time.Time{},
 		inflight:   map[string]*syncCall{},
 	}, nil
 }
 
-// Sync brings subject's principal in line with groups, unless subject's last
-// successful sync was for the same group set and is within the TTL. Only
-// successes are remembered, and a failure also forgets the subject's earlier
-// success, because a sync that stopped part-way leaves Polaris matching
-// neither group set. So after any error the next call tries again.
+// Sync brings subject's principal in line with groups. After any error the
+// next call tries again from the store.
 //
 // A call that finds a sync of the same subject running waits for it. It
 // shares that sync's result when the group sets are the same; otherwise it
@@ -141,12 +149,10 @@ func (s *IdentitySync) Sync(ctx context.Context, subject string, groups []string
 	hash := groupsHash(groups)
 	for {
 		call, lead := s.claim(subject, hash)
-		switch {
-		case call == nil:
-			return nil
-		case lead:
+		if lead {
 			return s.lead(ctx, subject, call, groups)
-		case call.groups == hash:
+		}
+		if call.groups == hash {
 			return call.wait(ctx)
 		}
 		if err := call.settled(ctx); err != nil {
@@ -155,19 +161,14 @@ func (s *IdentitySync) Sync(ctx context.Context, subject string, groups []string
 	}
 }
 
-// claim decides what a call for subject and the group set hashed in hash
-// does: wait for the sync already running for subject (lead false), lead a
-// sync it has just registered (lead true), or nothing (a nil call) when the
-// subject's last sync is for hash and fresh. A running sync is checked first
-// because it is about to replace the cached entry.
+// claim returns the sync already running for subject (lead false), or
+// registers a new one for the group set hashed in hash for the caller to
+// lead (lead true).
 func (s *IdentitySync) claim(subject, hash string) (call *syncCall, lead bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if running, ok := s.inflight[subject]; ok {
 		return running, false
-	}
-	if s.fresh(subject, hash) {
-		return nil, false
 	}
 	call = &syncCall{groups: hash, done: make(chan struct{})}
 	s.inflight[subject] = call
@@ -183,13 +184,14 @@ func (s *IdentitySync) lead(ctx context.Context, subject string, call *syncCall,
 	return call.err
 }
 
+// finish ends subject's sync. A failure forgets what the caches say about
+// the store, since the failure may be the first sign they are wrong.
 func (s *IdentitySync) finish(subject string, call *syncCall) {
 	s.mu.Lock()
 	delete(s.inflight, subject)
-	if call.err == nil {
-		s.remember(subject, call.groups)
-	} else {
-		delete(s.synced, subject)
+	if call.err != nil {
+		delete(s.principals, subject)
+		s.managed, s.managedOK = nil, false
 	}
 	s.mu.Unlock()
 	close(call.done)
@@ -215,56 +217,14 @@ func (c *syncCall) settled(ctx context.Context) error {
 	}
 }
 
-// fresh reports whether subject's last sync was for the group set hashed in
-// hash and is within the TTL. An expired entry is dropped; one for another
-// group set stays until the sync that replaces it finishes. The caller holds
-// s.mu.
-func (s *IdentitySync) fresh(subject, hash string) bool {
-	entry, ok := s.synced[subject]
-	if !ok {
-		return false
-	}
-	if !s.now().Before(entry.expiry) {
-		delete(s.synced, subject)
-		return false
-	}
-	return entry.groups == hash
-}
-
-// remember records a success for subject, replacing its earlier entry. A new
-// subject makes room first when the cache is full: expired entries go, then
-// arbitrary ones. Dropping a live entry costs only a redundant, idempotent
-// sync. The caller holds s.mu.
-func (s *IdentitySync) remember(subject, hash string) {
-	now := s.now()
-	if _, ok := s.synced[subject]; !ok && len(s.synced) >= s.maxEntries {
-		s.evict(now)
-	}
-	s.synced[subject] = syncEntry{groups: hash, expiry: now.Add(s.ttl)}
-}
-
-func (s *IdentitySync) evict(now time.Time) {
-	for k, entry := range s.synced {
-		if !now.Before(entry.expiry) {
-			delete(s.synced, k)
-		}
-	}
-	for k := range s.synced {
-		if len(s.synced) < s.maxEntries {
-			return
-		}
-		delete(s.synced, k)
-	}
-}
-
-// reconcile reads the principal's state from the store and applies the diff.
-// It reads the assignments fresh every time: a cached sync result is the
-// only thing ever trusted, never a cached assignment list.
+// reconcile reads the principal's assignments from the store and applies the
+// diff. The assignments are read fresh every time; only the principal's
+// existence and the managed-role list may come from the caches.
 func (s *IdentitySync) reconcile(ctx context.Context, subject string, groups []string) error {
-	if err := s.store.EnsurePrincipal(ctx, subject); err != nil {
+	if err := s.ensurePrincipal(ctx, subject); err != nil {
 		return fmt.Errorf("identity sync: ensure principal: %w", err)
 	}
-	managed, err := s.store.ManagedRoles(ctx)
+	managed, err := s.managedRoles(ctx)
 	if err != nil {
 		return fmt.Errorf("identity sync: list managed roles: %w", err)
 	}
@@ -274,6 +234,82 @@ func (s *IdentitySync) reconcile(ctx context.Context, subject string, groups []s
 	}
 	assign, revoke := roleChanges(groups, managed, assigned)
 	return s.apply(ctx, subject, assign, revoke)
+}
+
+// ensurePrincipal creates subject's principal unless it is known to exist.
+func (s *IdentitySync) ensurePrincipal(ctx context.Context, subject string) error {
+	if s.principalKnown(subject) {
+		return nil
+	}
+	if err := s.store.EnsurePrincipal(ctx, subject); err != nil {
+		return err
+	}
+	s.rememberPrincipal(subject)
+	return nil
+}
+
+func (s *IdentitySync) principalKnown(subject string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expiry, ok := s.principals[subject]
+	if ok && s.now().Before(expiry) {
+		return true
+	}
+	delete(s.principals, subject)
+	return false
+}
+
+// rememberPrincipal records that subject's principal exists, making room
+// first when the set is full: expired entries go, then arbitrary ones.
+// Dropping a live entry costs only a redundant, idempotent EnsurePrincipal.
+func (s *IdentitySync) rememberPrincipal(subject string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if len(s.principals) >= s.maxEntries {
+		s.evict(now)
+	}
+	s.principals[subject] = now.Add(s.ttl)
+}
+
+// evict makes room in s.principals. The caller holds s.mu.
+func (s *IdentitySync) evict(now time.Time) {
+	for k, expiry := range s.principals {
+		if !now.Before(expiry) {
+			delete(s.principals, k)
+		}
+	}
+	for k := range s.principals {
+		if len(s.principals) < s.maxEntries {
+			return
+		}
+		delete(s.principals, k)
+	}
+}
+
+// managedRoles returns the managed-role list, from the cache while it is
+// within the TTL, else from the store.
+func (s *IdentitySync) managedRoles(ctx context.Context) ([]string, error) {
+	if managed, ok := s.cachedManaged(); ok {
+		return managed, nil
+	}
+	managed, err := s.store.ManagedRoles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.managed, s.managedOK, s.managedExpiry = managed, true, s.now().Add(s.ttl)
+	s.mu.Unlock()
+	return managed, nil
+}
+
+func (s *IdentitySync) cachedManaged() ([]string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.managedOK && s.now().Before(s.managedExpiry) {
+		return s.managed, true
+	}
+	return nil, false
 }
 
 // apply makes the writes. Revocations go before assignments, so a sync that
