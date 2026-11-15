@@ -68,10 +68,10 @@ proof. This is a known gap, not a guarantee.
 
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
-principal and sets that principal's role assignments. The first of those
-roles, the catalog admin group, is chosen in your own Terraform
-configuration and applied by the data plane's Polaris bootstrap job; the
-control plane neither stores nor issues it. The gateway also answers the
+principal and sets that principal's role assignments. The catalog admin
+group, the one group with a role from the first install, is chosen in your
+own Terraform configuration and its role created by the data plane's Polaris
+bootstrap job; the control plane neither stores nor issues it. The gateway also answers the
 workspace UI's catalog list: Polaris 1.5 lets only `service_admin` list
 catalogs, so the verifier lists them and returns only those the user's own
 token may browse, asking Polaris once per catalog with that token. If any
