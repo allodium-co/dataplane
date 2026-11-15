@@ -1,4 +1,5 @@
 locals {
+  namespace_labels = { "allodium.io/data-plane" = "true" }
   # Single-agent-per-workspace is the common case; agent_id only needs to
   # diverge from workspace_id when running multiple agent instances against
   # one workspace.
@@ -36,11 +37,17 @@ locals {
 }
 
 resource "kubernetes_namespace" "pl_storage" {
-  metadata { name = var.storage_namespace }
+  metadata {
+    name   = var.storage_namespace
+    labels = local.namespace_labels
+  }
 }
 
 resource "kubernetes_namespace" "pl_compute" {
-  metadata { name = var.compute_namespace }
+  metadata {
+    name   = var.compute_namespace
+    labels = local.namespace_labels
+  }
 
   lifecycle {
     # Checked here because it spans two variables, which a variable's own

@@ -9,7 +9,8 @@ control-plane credential.
 
 - Two namespaces: `storage_namespace` (default
   `allodium-dataplane-storage`) and `compute_namespace` (default
-  `allodium-dataplane-compute`). They must differ.
+  `allodium-dataplane-compute`). They must differ. Both are labelled
+  `allodium.io/data-plane: "true"`.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
