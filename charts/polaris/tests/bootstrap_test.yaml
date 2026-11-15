@@ -139,3 +139,142 @@ tests:
       - equal:
           path: stringData["identity-sync-credential"]
           value: ""
+
+  # --- Catalog admin group --------------------------------------------------------
+
+  - it: gives the catalog admin group catalog_admin through a marked principal role
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_ADMIN_GROUP
+            value: data-admins
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_ADMIN_ROLE_JSON
+            value: '{"principalRole":{"name":"data-admins","properties":{"allodium.idp-group":"true"}}}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '-X POST "\$API/api/management/v1/principal-roles" \\\s+-d "\$CATALOG_ADMIN_ROLE_JSON"'
+      # An existing role is used only if already marked, never rewritten.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'exists but is not marked allodium.idp-group=true'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '-X PUT "\$ADMIN_ROLE_URL" '
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '-X PUT "\$ADMIN_ROLE_URL/catalog-roles/\$CATALOG" \\\s+-d ''\{"catalogRole":\{"name":"catalog_admin"\}\}'''
+
+  - it: never gives the catalog admin group service_admin
+    # Principal management stays the identity sync's.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+      identitySync.principal.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: service_admin
+
+  - it: never revokes or deletes anything for the catalog admin group
+    # A group named on an earlier run keeps its role until removed by hand.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '-X DELETE "\$(ADMIN_ROLE_URL|API/api/management/v1/principal-roles)'
+
+  - it: passes the group to the shell only through the environment, JSON-encoded
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: Data.Admins_01
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_ADMIN_ROLE_JSON
+            value: '{"principalRole":{"name":"Data.Admins_01","properties":{"allodium.idp-group":"true"}}}'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'Data\.Admins_01'
+
+  - it: skips the catalog admin group when it is unset
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_ADMIN_GROUP
+          any: true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'CATALOG_ADMIN|ADMIN_ROLE_URL|role_props'
+
+  - it: refuses a group that does not start with a letter or digit
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: -admins
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup "-admins" must be 1-64 characters'
+
+  - it: refuses a group with a space
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data admins
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup "data admins" must be 1-64 characters'
+
+  - it: refuses a group with a slash or a quote
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: 'a/b"c'
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup .* must be 1-64 characters'
+
+  - it: refuses a group longer than 64 characters
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - failedTemplate:
+          errorPattern: 'must be 1-64 characters'
+
+  - it: accepts a group of exactly 64 characters
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_ADMIN_GROUP
+            value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+  - it: refuses service_admin as the catalog admin group
+    # Marking it idp-group would hand full Polaris administration to the group.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: service_admin
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup must not be "service_admin"'
+
+  - it: refuses an engine principal's role as the catalog admin group
+    # catalog_admin would reach the engine principal holding it.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: spark-catalog-writer
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup must not be "spark-catalog-writer"'

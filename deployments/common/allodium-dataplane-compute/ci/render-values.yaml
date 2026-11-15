@@ -1,7 +1,9 @@
 # Render fixture for .claude/scripts/gate.sh and .github/workflows/ci.yml,
 # never for an install. It sets what the Terraform module always sets and the
 # chart can't render without: the agent, the auth gateway, and the tenant
-# identity the gateway and Polaris verify tokens against. Placeholder values.
+# identity the gateway and Polaris verify tokens against. It also sets the
+# catalog admin group, which the module always passes, so the render covers
+# the bootstrap Job's admin-group block. Placeholder values.
 allodium-agent:
   enabled: true
   gatewayDomain: lakehouse.example.com
@@ -16,6 +18,8 @@ allodium-agent:
       jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
 
 polaris:
+  catalog:
+    adminGroup: lakehouse-admins
   oidc:
     enabled: true
     issuer: https://keycloak.example.com/realms/render-check

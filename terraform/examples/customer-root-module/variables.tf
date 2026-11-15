@@ -120,6 +120,11 @@ variable "jwks_uri" {
   default     = ""
 }
 
+variable "catalog_admin_group" {
+  description = "IdP group that administers the catalog from day one, like a Databricks metastore admin: its members get the catalog's catalog_admin role (from your downloaded allodium-<workspace>.auto.tfvars)"
+  type        = string
+}
+
 variable "dataplane_domain" {
   description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain>; point DNS for *.<dataplane_domain> at your cluster's ingress."
   type        = string

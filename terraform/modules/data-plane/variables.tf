@@ -368,3 +368,23 @@ variable "tls" {
     error_message = "tls.cert_manager.issuer_name must name the cert-manager issuer that issues the certificate for *.<dataplane_domain>."
   }
 }
+
+# The control plane's tfvars generator emits this name, so do NOT rename it
+# without updating it.
+variable "catalog_admin_group" {
+  description = "Name of the IdP group that administers the data plane's catalog from day one, like a Databricks metastore admin. Members, matched exactly against the groups claim of their access tokens, get the catalog's catalog_admin role: they can create and drop namespaces and tables, read and write them, and grant other principal roles access to the catalog. It manages the catalog, not Polaris itself: members cannot create principals or principal roles. 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit, e.g. lakehouse-admins. Changing it gives the new group the role but does not take it from the old one (see README.md). From the allodium-<workspace>.auto.tfvars file the control plane issues."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", var.catalog_admin_group))
+    error_message = "catalog_admin_group must be the name of an IdP group: 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit, e.g. lakehouse-admins. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
+  }
+
+  validation {
+    # The group's principal role is marked for the gateway's identity sync,
+    # which would then hand these roles to the group's members.
+    condition     = !contains(["service_admin", "ALL", "trino-catalog-reader", "spark-catalog-writer"], var.catalog_admin_group)
+    error_message = "catalog_admin_group must not be service_admin, ALL, trino-catalog-reader or spark-catalog-writer: those names are Polaris or data-plane principal roles, and the group's members would get them."
+  }
+}

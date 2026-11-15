@@ -144,6 +144,11 @@ variable "jwks_uri" {
   default     = ""
 }
 
+variable "catalog_admin_group" {
+  description = "[tier-specific] IdP group that administers this tier's catalog from day one, like a Databricks metastore admin. From the downloaded allodium-<workspace>.auto.tfvars file."
+  type        = string
+}
+
 # Browser access -------------------------------------------------------------------
 
 variable "dataplane_domain" {

@@ -33,8 +33,9 @@ tls = { secret_name = "lakehouse-tls" }
 # or a cert-manager issuer that issues it:
 # tls = { cert_manager = { issuer_kind = "ClusterIssuer", issuer_name = "letsencrypt" } }
 
-# control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
-# (jwt_issuer, jwt_audience, jwks_uri / jwks_json) are NOT set here —
-# they come from the allodium-<workspace>.auto.tfvars file you download from
-# the accounts portal. Drop that file in this directory unchanged; Terraform
-# auto-loads every *.auto.tfvars file alongside this one. See README.md.
+# control_plane_endpoint, workspace_id, enrollment_token, the tenant identity
+# (jwt_issuer, jwt_audience, jwks_uri / jwks_json) and catalog_admin_group are
+# NOT set here — they come from the allodium-<workspace>.auto.tfvars file you
+# download from the accounts portal. Drop that file in this directory
+# unchanged; Terraform auto-loads every *.auto.tfvars file alongside this one.
+# See README.md.

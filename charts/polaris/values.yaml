@@ -230,14 +230,27 @@ networkPolicy:
   enabled: true
 
 # -----------------------------------------------------------------------
-# Bootstrap Job — creates the default catalog and grants the catalog_admin
-# role manage rights, via the management API. Idempotent (skips if present).
-# Runs as a fresh Job on every install and upgrade.
+# Bootstrap Job — creates the default catalog, grants the catalog_admin
+# role manage rights and gives that role to adminGroup, via the management
+# API. Idempotent (skips what is present). Runs as a fresh Job on every
+# install and upgrade.
 # -----------------------------------------------------------------------
 catalog:
   enabled: true
   name: lakehouse
   warehouse: "s3://lakehouse"     # default-base-location for the catalog
+  # IdP group that administers this catalog, like a Databricks metastore
+  # admin. When set, every run ensures a principal role of this exact name,
+  # marked allodium.idp-group=true so the gateway's identity sync assigns it
+  # to the group's members, and holding the catalog's catalog_admin role:
+  # create and drop namespaces and tables, read and write their data, and
+  # grant access on the catalog. It does not hold service_admin, so it cannot
+  # create principals or principal roles. 1-64 characters of letters, digits,
+  # '.', '_' and '-', starting with a letter or digit. service_admin, ALL and
+  # the engine principals' roles (trino-catalog-reader, spark-catalog-writer)
+  # are refused. Changing it never removes the role the previous value
+  # created: delete that by hand. Empty: no admin group.
+  adminGroup: ""
   image:
     repository: alpine/curl
     tag: "8.20.0"

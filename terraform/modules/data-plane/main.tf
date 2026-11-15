@@ -160,7 +160,8 @@ resource "helm_release" "pl_compute" {
           }
         }
         catalog = {
-          warehouse = local.warehouse
+          warehouse  = local.warehouse
+          adminGroup = var.catalog_admin_group
         }
         persistence = {
           type = "relational-jdbc"

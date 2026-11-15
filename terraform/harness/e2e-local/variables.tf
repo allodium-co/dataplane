@@ -175,6 +175,11 @@ variable "require_auth" {
   default     = false
 }
 
+variable "catalog_admin_group" {
+  description = "IdP group that administers the catalog; from the downloaded tfvars"
+  type        = string
+}
+
 # Browser access ---------------------------------------------------------------
 
 variable "dataplane_domain" {

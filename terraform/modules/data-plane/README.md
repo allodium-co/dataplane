@@ -90,6 +90,8 @@ module "data_plane" {
   jwt_audience = var.jwt_audience
   jwks_uri     = var.jwks_uri
 
+  catalog_admin_group = var.catalog_admin_group
+
   dataplane_domain = "lakehouse.acme.internal"
   workspace_origin = "https://acme.app.allodium.io"
   tls              = { secret_name = "lakehouse-tls" }
@@ -133,6 +135,7 @@ provider "helm" {
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
 | `jwks_uri` or `jwks_json` | The keys the access tokens are signed with; set at least one. `jwks_uri` is the HTTPS JWKS endpoint, fetched live so key rotation needs no redeploy (see "Egress"). `jwks_json` is a static JWKS document as a raw JSON string (RFC 7517), PUBLIC keys only. `jwks_uri` takes precedence when both are set. The plan fails when neither is set. Polaris validates users' tokens on the catalog route (`catalog.<dataplane_domain>`) only with a live `jwks_uri`: with `jwks_json` alone, warehouses work but every catalog request is refused with 401. |
+| `catalog_admin_group` | The IdP group that administers the catalog from day one, like a Databricks metastore admin (e.g. `lakehouse-admins`). 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
 | `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
@@ -253,6 +256,37 @@ Point DNS for `*.<dataplane_domain>` at your cluster's ingress. The
 gateway's wildcard Ingress serves every name under the domain with this
 certificate. `workspace_origin` is the only origin it accepts cross-origin
 browser requests from.
+
+## Catalog administrator
+
+What each user can see and do in the catalog is decided by Polaris RBAC.
+Polaris starts with no role for your users, so `catalog_admin_group` names
+the one IdP group that administers the catalog from the first install, like
+a Databricks metastore admin. On every install and upgrade the Polaris
+bootstrap Job makes sure that:
+
+- a Polaris principal role named exactly `catalog_admin_group` exists, with
+  the property `allodium.idp-group=true`. The auth gateway gives a signed-in
+  user every principal role with that property whose name is in the
+  `groups` claim of the user's access token, so members of the group get
+  this role. If a principal role of that name already exists without the
+  property, the Job fails rather than hand that role's grants to the group:
+  mark it yourself, or choose another group.
+- that principal role holds the catalog's `catalog_admin` catalog role.
+  `catalog_admin` can create and drop namespaces and tables, read and write
+  them, and grant privileges on the catalog to catalog roles and catalog
+  roles to existing principal roles.
+
+The group administers the catalog, not Polaris: its members cannot create
+principals or principal roles. The gateway creates each user's principal
+when the user signs in.
+
+The Job never revokes or deletes anything. When you change
+`catalog_admin_group`, the new group gets the role and the old group keeps
+its own until you delete its principal role through the Polaris management
+API (`DELETE /api/management/v1/principal-roles/<old group>`) as Polaris's
+root principal: port-forward the `polaris` Service in the compute namespace
+and use the root credential in the `polaris-catalog-credentials` Secret.
 
 ## Versioning
 
