@@ -1,0 +1,63 @@
+suite: object store credentials
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: reads the object-store keys from the default Secret
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AWS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef:
+                name: object-store-credentials
+                key: access-key
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AWS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef:
+                name: object-store-credentials
+                key: secret-key
+
+  - it: reads the object-store keys from the configured Secret and keys
+    set:
+      s3.credentialsSecret:
+        name: s3-creds
+        accessKeyKey: ak
+        secretKeyKey: sk
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AWS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef:
+                name: s3-creds
+                key: ak
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AWS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef:
+                name: s3-creds
+                key: sk
+
+  - it: never renders the keys as literal values
+    set:
+      s3.accessKey: leaked-access-key
+      s3.secretKey: leaked-secret-key
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "AWS_ACCESS_KEY_ID")].value
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "AWS_SECRET_ACCESS_KEY")].value
+
+  - it: fails the render without a Secret name
+    set:
+      s3.credentialsSecret.name: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "s3.credentialsSecret.name must name the object-store credentials Secret"

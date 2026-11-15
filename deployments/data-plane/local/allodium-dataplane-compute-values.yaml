@@ -73,12 +73,11 @@ polaris:
     requests:
       memory: "512Mi"
       cpu: "250m"
-  # No local object store is wired into this overlay; set the endpoint and
-  # credentials of an external S3-compatible store to use it.
+  # No local object store is wired into this overlay; set the endpoint of an
+  # external S3-compatible store, and put its credentials in the
+  # object-store-credentials Secret, to use it.
   s3:
     endpoint: ""
-    accessKey: ""
-    secretKey: ""
   persistence:
     postgres:
       # allodium-dataplane-storage and allodium-dataplane-compute land in the same tenant-* namespace, so
@@ -137,7 +136,5 @@ allodium-agent:
     sparkImage: "localhost/spark-connect:4.0.0"
     # Same external store as polaris.s3 above.
     s3Endpoint: ""
-    s3AccessKey: ""
-    s3SecretKey: ""
   reconciler:
     clusterSpecName: "default"

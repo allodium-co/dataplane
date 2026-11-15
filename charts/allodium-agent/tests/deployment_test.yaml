@@ -159,3 +159,37 @@ tests:
           content:
             name: GATEWAY_WORKSPACE_ORIGIN
             value: ""
+
+  - it: passes the object-store credentials Secret by name, never the keys
+    # The agent puts secretKeyRefs to this Secret into the Trino and Spark
+    # driver pods it creates; the key values never reach its own env.
+    set:
+      compute.s3CredentialsSecret:
+        name: s3-creds
+        accessKeyKey: ak
+        secretKeyKey: sk
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_SECRET
+            value: "s3-creds"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_ACCESS_KEY_KEY
+            value: "ak"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_SECRET_KEY_KEY
+            value: "sk"
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name =~ /^(S3_(ACCESS|SECRET)_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)$/)]
+
+  - it: fails the render without an object-store credentials Secret name
+    set:
+      compute.s3CredentialsSecret.name: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.s3CredentialsSecret.name must name the object-store credentials Secret"

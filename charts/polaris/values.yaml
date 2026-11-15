@@ -65,17 +65,17 @@ catalogCredentials:
 # that live outside the cluster (e.g. a laptop pyiceberg via port-forward).
 # In-cluster engines (Trino, Spark Connect) use the internal endpoint.
 # -----------------------------------------------------------------------
-# Object store credentials
-# If deploying in local development, override these with MinIO credentials.
-# In production, these values should be injected via secrets or environment variables.
 s3:
   endpoint: ""            # Endpoint for the Object Store
   endpointExternal: ""    # Endpoint for external clients
   region: us-east-1
-  # Credentials should NOT be hardcoded. Use Kubernetes Secrets or vault injection.
-  # For local testing:
-  accessKey: minioadmin
-  secretKey: minioadmin
+  # The Secret in the release namespace holding the object store's static
+  # credentials, read through secretKeyRef. The chart does not create it; it
+  # must exist before Polaris starts.
+  credentialsSecret:
+    name: object-store-credentials
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
   pathStyleAccess: true   # required for MinIO
 
 

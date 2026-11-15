@@ -76,6 +76,21 @@ resource "kubernetes_secret" "polaris_db" {
   }
 }
 
+# The only copy of the object-store keys in the cluster. Polaris, Trino and
+# the Spark drivers read them through secretKeyRef; the charts get only the
+# name.
+resource "kubernetes_secret" "object_store_credentials" {
+  metadata {
+    name      = "object-store-credentials"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    access-key = var.s3_access_key
+    secret-key = var.s3_secret_key
+  }
+}
+
 # The control plane's CA bundle, when it uses certificates that are not
 # publicly trusted. Lives in the compute namespace because every consumer
 # does: the agent mounts it for its gRPC connection, and the Trino warehouse
@@ -138,10 +153,11 @@ resource "helm_release" "pl_compute" {
     yamlencode({
       polaris = {
         s3 = {
-          endpoint  = var.s3_endpoint
-          accessKey = var.s3_access_key
-          secretKey = var.s3_secret_key
-          region    = var.s3_region
+          endpoint = var.s3_endpoint
+          region   = var.s3_region
+          credentialsSecret = {
+            name = kubernetes_secret.object_store_credentials.metadata[0].name
+          }
         }
         catalog = {
           warehouse = local.warehouse
@@ -206,14 +222,16 @@ resource "helm_release" "pl_compute" {
         # has no native JWKS validation), so one identity gets one auth switch
         # rather than a separate spark-specific toggle.
         #
-        # The agent writes the object-store settings into the configuration
-        # of the Trino warehouses and Spark Connect clusters it starts.
+        # The agent writes the object-store endpoint into the Trino
+        # warehouses and Spark Connect clusters it starts, and references
+        # the credentials Secret from their pods.
         compute = merge({
-          warehouse   = local.warehouse
-          s3Endpoint  = var.s3_endpoint
-          s3AccessKey = var.s3_access_key
-          s3SecretKey = var.s3_secret_key
-          s3Region    = var.s3_region
+          warehouse  = local.warehouse
+          s3Endpoint = var.s3_endpoint
+          s3Region   = var.s3_region
+          s3CredentialsSecret = {
+            name = kubernetes_secret.object_store_credentials.metadata[0].name
+          }
           jwt = {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience

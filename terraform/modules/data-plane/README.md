@@ -36,6 +36,9 @@ control-plane credential.
   and nothing that could pass as the gateway.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
+- A Secret `object-store-credentials` in the compute namespace holding
+  `s3_access_key` and `s3_secret_key`; Trino, Spark and Polaris read them
+  from it.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle.
 

@@ -32,6 +32,8 @@ func authCfg() Config {
 		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
 		TrinoJWTAudience: "trino-tenant-a",
 		TrinoJWTJWKS:     `{"keys":[` + authTestJWK + `]}`,
+
+		S3CredentialsSecret: testS3Creds,
 	}
 }
 
@@ -46,6 +48,8 @@ func authURICfg() Config {
 		TrinoJWTIssuer:   "https://kc/realms/tenant-a",
 		TrinoJWTAudience: "trino-tenant-a",
 		TrinoJWTJWKSURI:  authTestJWKSURI,
+
+		S3CredentialsSecret: testS3Creds,
 	}
 }
 

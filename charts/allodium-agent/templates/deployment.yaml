@@ -158,10 +158,12 @@ spec:
               value: {{ .Values.compute.warehouse | quote }}
             - name: S3_ENDPOINT
               value: {{ .Values.compute.s3Endpoint | quote }}
-            - name: S3_ACCESS_KEY
-              value: {{ .Values.compute.s3AccessKey | quote }}
-            - name: S3_SECRET_KEY
-              value: {{ .Values.compute.s3SecretKey | quote }}
+            - name: S3_CREDENTIALS_SECRET
+              value: {{ required "compute.s3CredentialsSecret.name must name the object-store credentials Secret" .Values.compute.s3CredentialsSecret.name | quote }}
+            - name: S3_CREDENTIALS_ACCESS_KEY_KEY
+              value: {{ .Values.compute.s3CredentialsSecret.accessKeyKey | quote }}
+            - name: S3_CREDENTIALS_SECRET_KEY_KEY
+              value: {{ .Values.compute.s3CredentialsSecret.secretKeyKey | quote }}
             - name: S3_REGION
               value: {{ .Values.compute.s3Region | quote }}
             # Query-path JWT auth for agent-spawned Trino warehouses (TenantSpec

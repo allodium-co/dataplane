@@ -152,8 +152,14 @@ compute:
   catalogName: "lakehouse"
   warehouse: "s3://lakehouse"
   s3Endpoint: ""
-  s3AccessKey: ""
-  s3SecretKey: ""
+  # The Secret in k8sNamespace holding the object store's static credentials.
+  # The agent gets only these names and puts secretKeyRefs to them into the
+  # Trino and Spark driver pods it creates; it never reads the Secret. Must
+  # exist before a warehouse or Spark cluster starts.
+  s3CredentialsSecret:
+    name: object-store-credentials
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
   s3Region: "us-east-1"
   # Query-path JWT authentication for agent-spawned Trino warehouses. These carry
   # the tenant's TenantSpec.identity.* values (issuer/audience/jwks) into the

@@ -59,6 +59,9 @@ func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.Warehous
 	if err != nil {
 		return err
 	}
+	if err := e.checkS3CredentialsSecret(); err != nil {
+		return err
+	}
 	return e.createWarehouseResources(ctx, w, auth)
 }
 
@@ -216,9 +219,9 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
 		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=%s\niceberg.rest-catalog.oauth2.scope=%s\n"+
 		"fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n"+
-		"s3.aws-access-key=%s\ns3.aws-secret-key=%s\ns3.region=%s\n",
+		"s3.aws-access-key=${ENV:%s}\ns3.aws-secret-key=${ENV:%s}\ns3.region=%s\n",
 		e.cfg.IcebergRestURL, e.cfg.CatalogName, e.cfg.TrinoIcebergCredential, e.cfg.IcebergScope,
-		e.cfg.S3Endpoint, e.cfg.S3AccessKey, e.cfg.S3SecretKey, region)
+		e.cfg.S3Endpoint, awsAccessKeyIDEnv, awsSecretAccessKeyEnv, region)
 
 	data := map[string]string{
 		"node.properties":      fmt.Sprintf("node.environment=production\nnode.id=%s\n", pre),
@@ -289,7 +292,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	var env []map[string]any
+	env := e.s3CredentialEnv()
 	if auth.enabled {
 		// Static JWKS mode: mount every `<kid>.pem` into KeyDir, where key-file's
 		// ${KID} placeholder resolves it (ALL-170). KeyFiles is sorted, so the
@@ -302,7 +305,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		}
 		// Inject the internal shared secret referenced by config.properties.
 		// Required on every auth-enabled node (both URI and static JWKS modes).
-		env = internalSecretEnv(pre)
+		env = append(env, internalSecretEnv(pre)...)
 	}
 	mount, volume, ok := jwksCAMount(auth)
 	var volumes []map[string]any
@@ -369,9 +372,9 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	var env []map[string]any
+	env := e.s3CredentialEnv()
 	if auth.enabled {
-		env = internalSecretEnv(pre)
+		env = append(env, internalSecretEnv(pre)...)
 	}
 	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, nil, env)
 }
@@ -397,9 +400,7 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, repl
 			"limits":   map[string]any{"memory": fmt.Sprintf("%dMi", memLimMi)},
 		},
 		"volumeMounts": mounts,
-	}
-	if len(env) > 0 {
-		container["env"] = env
+		"env":          env,
 	}
 	return map[string]any{
 		"apiVersion": "apps/v1", "kind": "Deployment",

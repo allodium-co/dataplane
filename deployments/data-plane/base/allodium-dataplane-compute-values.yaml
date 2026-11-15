@@ -18,15 +18,13 @@
 #   - A value belongs here only if it is IDENTICAL across local, dev, uat, and
 #     prd today. A value that is also identical for Terraform module installs
 #     belongs in the umbrella chart's own values.yaml instead.
-#   - s3.* endpoint/accessKey/secretKey are left "" here on purpose: the object
-#     store is an external, customer-provided dependency in every
-#     environment. Overriding accessKey/secretKey to "" also shadows the
-#     subchart's dev-only credential default so it can never reach a deploy.
+#   - s3.endpoint is left "" here on purpose: the object store is an
+#     external, customer-provided dependency in every environment. Its
+#     credentials live in the object-store-credentials Secret, which this
+#     install does not create.
 polaris:
   s3:
     endpoint: ""          # customer S3-compatible endpoint
-    accessKey: ""         # supply via secret/external-secrets/vault in production
-    secretKey: ""
   persistence:
     type: relational-jdbc
     postgres:
