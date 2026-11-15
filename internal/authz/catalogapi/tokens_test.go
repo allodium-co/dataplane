@@ -1,0 +1,163 @@
+package catalogapi
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+)
+
+const (
+	testIssuer   = "https://idp.example.com/realms/acme"
+	testAudience = "allodium-data-plane"
+	testKID      = "issuer-1"
+)
+
+var testNow = time.Unix(1_800_000_000, 0)
+
+type staticKeys struct {
+	set jose.JSONWebKeySet
+	err error
+}
+
+func (s staticKeys) KeySet(context.Context) (jose.JSONWebKeySet, error) { return s.set, s.err }
+
+func testPolicy() domain.Config {
+	return domain.Config{Issuer: testIssuer, Audience: testAudience, AllowedOrigin: "https://acme.app.allodium.io"}
+}
+
+func newIssuerKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func keySetOf(k *ecdsa.PrivateKey) jose.JSONWebKeySet {
+	return jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &k.PublicKey, KeyID: testKID, Algorithm: "ES256", Use: "sig"}}}
+}
+
+// accessToken signs a DPoP access token for the test audience, with edit
+// applied to its claims.
+func accessToken(t *testing.T, k *ecdsa.PrivateKey, edit func(map[string]any)) string {
+	t.Helper()
+	claims := map[string]any{
+		"iss": testIssuer,
+		"sub": "alice",
+		"aud": testAudience,
+		"exp": testNow.Add(time.Minute).Unix(),
+		"typ": "DPoP",
+		"cnf": map[string]any{"jkt": "browser-key-thumbprint"},
+	}
+	edit(claims)
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := (&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), testKID)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: k}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := signer.Sign(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := jws.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func newTestVerifier(t *testing.T, keys staticKeys) *Verifier {
+	t.Helper()
+	v, err := NewVerifier(keys, testPolicy(), func() time.Time { return testNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestVerifierReadsGroups(t *testing.T) {
+	k := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	tests := []struct {
+		name   string
+		groups any
+		want   string
+	}{
+		{name: "array", groups: []string{"analysts", "lakehouse-admins"}, want: "analysts,lakehouse-admins"},
+		{name: "single string", groups: "lakehouse-admins", want: "lakehouse-admins"},
+		{name: "absent", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			token := accessToken(t, k, func(c map[string]any) {
+				if tc.groups != nil {
+					c["groups"] = tc.groups
+				}
+			})
+			got, err := v.Groups(t.Context(), token)
+			if err != nil || strings.Join(got, ",") != tc.want {
+				t.Fatalf("Groups = %v, %v; want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifierRefusesWhatExtAuthzWould(t *testing.T) {
+	k := newIssuerKey(t)
+	other := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	withGroups := func(c map[string]any) { c["groups"] = []string{"lakehouse-admins"} }
+	tests := map[string]string{
+		"other signer":       accessToken(t, other, withGroups),
+		"other issuer":       accessToken(t, k, func(c map[string]any) { withGroups(c); c["iss"] = "https://evil.example.com" }),
+		"other audience":     accessToken(t, k, func(c map[string]any) { withGroups(c); c["aud"] = "trino" }),
+		"expired":            accessToken(t, k, func(c map[string]any) { withGroups(c); c["exp"] = testNow.Add(-time.Hour).Unix() }),
+		"not a DPoP token":   accessToken(t, k, func(c map[string]any) { withGroups(c); c["typ"] = "Bearer" }),
+		"unbound":            accessToken(t, k, func(c map[string]any) { withGroups(c); delete(c, "cnf") }),
+		"malformed groups":   accessToken(t, k, func(c map[string]any) { c["groups"] = map[string]any{"x": 1} }),
+		"unsigned claims":    "eyJhbGciOiJub25lIn0.eyJncm91cHMiOlsibGFrZWhvdXNlLWFkbWlucyJdfQ.",
+		"not a token at all": "admin-token",
+	}
+	for name, token := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := v.Groups(t.Context(), token)
+			if !errors.Is(err, ErrInvalidToken) || got != nil {
+				t.Fatalf("Groups = %v, %v; want ErrInvalidToken", got, err)
+			}
+		})
+	}
+}
+
+func TestVerifierKeySetUnavailable(t *testing.T) {
+	k := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{err: errors.New("jwks: fetch: HTTP 503")})
+	_, err := v.Groups(t.Context(), accessToken(t, k, func(map[string]any) {}))
+	if err == nil || errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("err = %v, want the key set failure", err)
+	}
+}
+
+func TestNewVerifier(t *testing.T) {
+	if _, err := NewVerifier(nil, testPolicy(), nil); err == nil {
+		t.Fatal("NewVerifier accepted no key source")
+	}
+	v, err := NewVerifier(staticKeys{}, testPolicy(), nil)
+	if err != nil || v.now == nil {
+		t.Fatalf("NewVerifier = %+v, %v", v, err)
+	}
+}

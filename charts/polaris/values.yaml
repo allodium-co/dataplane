@@ -245,7 +245,9 @@ catalog:
   # to the group's members, and holding the catalog's catalog_admin role:
   # create and drop namespaces and tables, read and write their data, and
   # grant access on the catalog. It does not hold service_admin, so it cannot
-  # create principals or principal roles. 1-64 characters of letters, digits,
+  # create principals; the only principal roles it can create are IdP-group
+  # roles (marked, with no grants) through the gateway's
+  # /api/allodium/v1/groups. 1-64 characters of letters, digits,
   # '.', '_' and '-', starting with a letter or digit. service_admin, ALL and
   # the engine principals' roles (trino-catalog-reader, spark-catalog-writer)
   # are refused. Changing it never removes the role the previous value

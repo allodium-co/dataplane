@@ -3,7 +3,8 @@
 // assigns and revokes their principal roles through the management API. As
 // the catalog directory (app.CatalogDirectory, through a conversion in the
 // composition root) it lists catalogs and asks whether a user's own token
-// may browse one.
+// may browse one. For the gateway's groups endpoint it lists and creates
+// the principal roles that stand for IdP groups.
 //
 // Every error names the operation and an HTTP status or a transport failure,
 // never a principal or role name, a credential, a token or a response body:
@@ -160,6 +161,59 @@ func (c *Client) ManagedRoles(ctx context.Context) ([]string, error) {
 		}
 	}
 	return managed, nil
+}
+
+// ErrRoleNotManaged is CreateManagedRole's answer for a principal role that
+// exists without ManagedRoleProperty set to "true".
+var ErrRoleNotManaged = errors.New("polaris: create managed role: the role exists and is not managed")
+
+// CreateManagedRole creates principal role name, marked with
+// ManagedRoleProperty and with no grants, and reports whether it did. A role
+// that already exists is read back: false if it is marked, ErrRoleNotManaged
+// if not. An unmarked role is never marked here, since that would hand
+// whatever it already holds to the IdP group of that name.
+func (c *Client) CreateManagedRole(ctx context.Context, name string) (bool, error) {
+	const op = "create managed role"
+	seg, err := segment(name)
+	if err != nil {
+		return false, fmt.Errorf("polaris: %s: %w", op, err)
+	}
+	body, err := json.Marshal(createRoleRequest{PrincipalRole: role{Name: name, Properties: map[string]string{ManagedRoleProperty: "true"}}})
+	if err != nil {
+		return false, fmt.Errorf("polaris: %s: encode request", op)
+	}
+	status, _, err := c.call(ctx, request{op: op, method: http.MethodPost, path: "/principal-roles", body: body})
+	if err != nil {
+		return false, err
+	}
+	if status == http.StatusConflict {
+		return false, c.checkManaged(ctx, seg)
+	}
+	if err := expect(op, status, http.StatusCreated); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// checkManaged reads the principal role at path segment seg and errors
+// unless it is marked managed.
+func (c *Client) checkManaged(ctx context.Context, seg string) error {
+	const op = "read principal role"
+	status, data, err := c.call(ctx, request{op: op, method: http.MethodGet, path: "/principal-roles/" + seg, keep: http.StatusOK})
+	if err != nil {
+		return err
+	}
+	if err := expect(op, status, http.StatusOK); err != nil {
+		return err
+	}
+	var r role
+	if json.Unmarshal(data, &r) != nil || r.Name == "" {
+		return fmt.Errorf("polaris: %s: malformed response", op)
+	}
+	if r.Properties[ManagedRoleProperty] != "true" {
+		return ErrRoleNotManaged
+	}
+	return nil
 }
 
 // AssignedRoles lists the principal roles assigned to principal, managed or
@@ -356,6 +410,10 @@ type createPrincipalRequest struct {
 
 type grantRoleRequest struct {
 	PrincipalRole named `json:"principalRole"`
+}
+
+type createRoleRequest struct {
+	PrincipalRole role `json:"principalRole"`
 }
 
 type role struct {

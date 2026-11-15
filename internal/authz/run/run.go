@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -21,8 +22,10 @@ import (
 // The adapter cannot assert these itself without importing the use case, so
 // the composition root, which imports both, does.
 var (
-	_ app.IdentityStore    = (*polaris.Client)(nil)
-	_ app.CatalogDirectory = catalogDirectory{}
+	_ app.IdentityStore         = (*polaris.Client)(nil)
+	_ app.CatalogDirectory      = catalogDirectory{}
+	_ catalogapi.GroupDirectory = groupDirectory{}
+	_ catalogapi.TokenGroups    = (*catalogapi.Verifier)(nil)
 )
 
 // catalogDirectory is the Polaris client as an app.CatalogDirectory: the
@@ -41,6 +44,20 @@ func (d catalogDirectory) ListCatalogs(ctx context.Context) ([]app.Catalog, erro
 		out[i] = app.Catalog(c)
 	}
 	return out, nil
+}
+
+// groupDirectory is the Polaris client as a catalogapi.GroupDirectory, on
+// the identity sync's client too.
+type groupDirectory struct {
+	*polaris.Client
+}
+
+func (d groupDirectory) CreateManagedRole(ctx context.Context, name string) (bool, error) {
+	created, err := d.Client.CreateManagedRole(ctx, name)
+	if errors.Is(err, polaris.ErrRoleNotManaged) {
+		return false, catalogapi.ErrRoleNotManaged
+	}
+	return created, err
 }
 
 const (
@@ -77,8 +94,8 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // be reachable to start: until both are, /readyz reports 503 and checks
 // deny with 503. Polaris, when the identity sync is enabled, need not be
 // reachable either, and /readyz ignores it: its outage denies catalog
-// requests and fails the catalog list only, and must not take warehouse
-// routes out of service.
+// requests and fails the catalog list and groups only, and must not take
+// warehouse routes out of service.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -90,7 +107,11 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	catalogs, err := enableIdentitySync(checker, cfg.IdentitySync)
+	tokens, err := catalogapi.NewVerifier(keys, cfg.Policy, nil)
+	if err != nil {
+		return err
+	}
+	catalogs, err := enableIdentitySync(checker, cfg.IdentitySync, tokens)
 	if err != nil {
 		return err
 	}
@@ -136,11 +157,12 @@ type identitySyncTarget interface {
 }
 
 // enableIdentitySync wires the Polaris identity store into target when cfg
-// is enabled, and returns the catalog list handler, which uses the same
-// client. When cfg is not enabled it does nothing and returns no handler.
-// No call reaches Polaris here: the credential file is read on the first
-// catalog request.
-func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig) (http.Handler, error) {
+// is enabled, and returns the handler for the catalog list and the groups
+// endpoint, which use the same client; tokens reads the groups endpoint's
+// caller's groups. When cfg is not enabled it does nothing and returns no
+// handler. No call reaches Polaris here: the credential file is read on the
+// first catalog request.
+func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, tokens catalogapi.TokenGroups) (http.Handler, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
@@ -160,7 +182,17 @@ func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig) (http
 		return nil, err
 	}
 	slog.Info("authz: catalog identity sync enabled", "catalog_host", cfg.CatalogHost)
-	return catalogapi.NewHandler(lister, slog.Default()), nil
+	groups := catalogapi.NewGroupsHandler(groupDirectory{client}, tokens, cfg.CatalogAdminGroup, slog.Default())
+	return gatewayAPI(catalogapi.NewHandler(lister, slog.Default()), groups), nil
+}
+
+// gatewayAPI serves the catalog list and the groups endpoint, each on its
+// own path, and 404 on any other.
+func gatewayAPI(catalogs, groups http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(catalogapi.Path, catalogs)
+	mux.Handle(catalogapi.GroupsPath, groups)
+	return mux
 }
 
 // listeners holds the bound ports. catalogs is nil when the catalog list is
