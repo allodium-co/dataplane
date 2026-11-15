@@ -193,3 +193,19 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "compute.s3CredentialsSecret.name must name the object-store credentials Secret"
+
+  - it: mounts only the Trino and Spark keys of the catalog-credentials Secret
+    # The Secret also holds the Polaris root credential.
+    set:
+      compute.catalogCredentialSecret.trinoKey: t-cred
+      compute.catalogCredentialSecret.sparkKey: s-cred
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "catalog-cred")].secret
+          value:
+            secretName: polaris-catalog-credentials
+            items:
+              - key: t-cred
+                path: t-cred
+              - key: s-cred
+                path: s-cred

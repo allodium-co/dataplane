@@ -252,6 +252,11 @@ spec:
         - name: catalog-cred
           secret:
             secretName: {{ .Values.compute.catalogCredentialSecret.name }}
+            items:
+              - key: {{ .Values.compute.catalogCredentialSecret.trinoKey }}
+                path: {{ .Values.compute.catalogCredentialSecret.trinoKey }}
+              - key: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
+                path: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
         {{- end }}
         {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
         - name: control-plane-tls-ca
