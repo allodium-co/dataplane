@@ -23,3 +23,9 @@ platform/ui/tmp/
 # The last chart version make push-local-charts pushed
 /.local-charts/
 
+# Local tenant installs (scripts/tenant-tf.sh): per-tenant Terraform state and
+# the copy of each tenant's issued tfvars
+/terraform/harness/e2e-local/terraform.tfstate.d/
+/terraform/harness/e2e-local/terraform.tfstate*
+/terraform/harness/e2e-local/.terraform*
+/.local-tenants/

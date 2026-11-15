@@ -12,15 +12,15 @@ variable "kube_context" {
   default     = "kind-allodium"
 }
 
-# Published artifacts ----------------------------------------------------------
+# Charts -----------------------------------------------------------------------
 
 variable "chart_registry" {
-  description = "OCI registry + path hosting the PUBLISHED data-plane charts, no oci:// prefix (e.g. ghcr.io/allodium-co/dataplane/charts)"
+  description = "OCI registry + path hosting the data-plane charts, no oci:// prefix: ghcr.io/allodium-co/dataplane/charts for published charts, localhost:5001/allodium/charts for make push-local-charts"
   type        = string
 }
 
 variable "chart_version" {
-  description = "Pinned semver of the published allodium-dataplane-{compute,storage} charts to install"
+  description = "Version of the allodium-dataplane-{compute,storage} charts to install"
   type        = string
 }
 
@@ -29,6 +29,12 @@ variable "chart_version" {
 variable "s3_endpoint" {
   description = "Object store URL, scheme://host[:port], e.g. http://192.168.1.50:9000 for a store on the LAN"
   type        = string
+}
+
+variable "s3_region" {
+  description = "Region the object store expects in signed requests"
+  type        = string
+  default     = "us-east-1"
 }
 
 variable "s3_access_key" {
@@ -67,15 +73,13 @@ variable "storage_class" {
 }
 
 variable "storage_namespace" {
-  description = "Namespace for the storage chart (Postgres); must differ from compute_namespace"
+  description = "Namespace for the storage chart (Postgres), e.g. tenant-acme-storage; must differ from compute_namespace"
   type        = string
-  default     = "allodium-dataplane-storage"
 }
 
 variable "compute_namespace" {
-  description = "Namespace for the compute chart (Polaris, the agent); must differ from storage_namespace"
+  description = "Namespace for the compute chart (Polaris, the agent), e.g. tenant-acme-compute; must differ from storage_namespace"
   type        = string
-  default     = "allodium-dataplane-compute"
 }
 
 # Images (empty = the images published with chart_version) -------------------
@@ -100,7 +104,7 @@ variable "spark_image" {
   nullable = false
 }
 
-# Wire contract — supplied by the harness tfvars the control plane issues --------
+# Wire contract — from the tfvars the control plane issues ----------------------
 
 variable "control_plane_endpoint" {
   description = "gRPC endpoint of the (local) control-plane agent server; from the downloaded tfvars"
@@ -125,27 +129,23 @@ variable "agent_id" {
 }
 
 variable "control_plane_cidrs" {
-  description = "CP gateway egress CIDR(s). Empty for the co-located harness (in-cluster namespace selector); a real cross-cluster run would set the CP ingress/LB CIDR."
+  description = "Control-plane egress CIDR(s). Empty for the co-located kind cluster (in-cluster namespace selector)."
   type        = list(string)
   default     = []
 }
 
 variable "api_server_cidrs" {
-  description = "Kubernetes API server endpoint CIDR(s) of the kind cluster, each endpoint IP as /32 or /128. scripts/e2e-published-tf.sh derives them from the kubernetes Endpoints when E2E_API_SERVER_CIDRS is unset."
+  description = "Kubernetes API server endpoint CIDR(s) of the kind cluster, each endpoint IP as /32 or /128. scripts/tenant-tf.sh derives them from the kubernetes Endpoints."
   type        = list(string)
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM CA bundle the data plane trusts for the control plane's endpoints (agent gRPC, Keycloak JWKS). Empty = system root CAs; a local run with a mkcert-issued Keycloak cert sets it to the agent-gateway cert plus mkcert's rootCA.pem."
+  description = "PEM CA bundle the data plane trusts for the control plane's endpoints (agent gRPC, Keycloak JWKS). Empty = system root CAs. scripts/tenant-tf.sh sets it to the controlplane's agent-gateway cert plus mkcert's rootCA.pem."
   type        = string
   default     = ""
 }
 
-# Tenant identity — from the harness tfvars the control plane issues ------------
-# The module always runs the browser auth gateway, which can't start without an
-# identity to verify tokens against. The control plane's tfvars carries all four
-# for the workspace's own realm, so issuer and audience have no default here: a
-# guessed realm would install a gateway that rejects every real token.
+# Tenant identity — from the tfvars the control plane issues --------------------
 
 variable "jwt_issuer" {
   description = "Token issuer of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>; from the downloaded tfvars"
@@ -169,22 +169,26 @@ variable "jwks_uri" {
   default     = ""
 }
 
-# Browser access (defaults match deployments/data-plane/local) -----------------
+variable "require_auth" {
+  description = "Refuse to start Trino warehouses and Spark Connect clusters without the identity; from the downloaded tfvars"
+  type        = bool
+  default     = false
+}
+
+# Browser access ---------------------------------------------------------------
 
 variable "dataplane_domain" {
-  description = "Parent domain the data-plane services are served under. lakehouse.localhost resolves to loopback in browsers with no DNS setup."
+  description = "Parent domain the data-plane services are served under; from the downloaded tfvars"
   type        = string
-  default     = "lakehouse.localhost"
 }
 
 variable "workspace_origin" {
-  description = "Origin of the local workspace UI. Plain http is accepted only because the host is under .localhost."
+  description = "Origin of the workspace UI; from the downloaded tfvars"
   type        = string
-  default     = "http://app.localhost"
 }
 
 variable "tls" {
-  description = "Certificate source for *.<dataplane_domain>. The default Secret is created by scripts/local-dataplane-cert.sh (run after apply) with a locally trusted mkcert certificate."
+  description = "Certificate source for *.<dataplane_domain>. scripts/tenant-tf.sh names a Secret and fills it with scripts/local-dataplane-cert.sh after apply."
   type = object({
     secret_name = optional(string, "")
     cert_manager = optional(object({
@@ -192,5 +196,4 @@ variable "tls" {
       issuer_name = string
     }), null)
   })
-  default = { secret_name = "lakehouse-localhost-tls" }
 }

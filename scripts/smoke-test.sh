@@ -12,6 +12,8 @@ set -euo pipefail
 
 TIMEOUT=${SMOKE_TIMEOUT:-60}
 TENANT_NAME="smoke-$$"
+STORAGE_NS="tenant-${TENANT_NAME}-storage"
+COMPUTE_NS="tenant-${TENANT_NAME}-compute"
 DB_DSN="postgres://pgadmin:pgadmin@localhost:5433/lakehouse_db?sslmode=disable"
 
 pass() { echo "  PASS: $*"; }
@@ -23,8 +25,8 @@ POLL_PF_PID=""
 
 cleanup() {
   [ -n "$POLL_PF_PID" ] && kill "$POLL_PF_PID" 2>/dev/null || true
-  if kubectl get namespace "tenant-${TENANT_NAME}" >/dev/null 2>&1; then
-    echo "  cleanup: removing tenant-${TENANT_NAME}..."
+  if kubectl get namespace "$COMPUTE_NS" "$STORAGE_NS" --ignore-not-found -o name 2>/dev/null | grep -q .; then
+    echo "  cleanup: removing tenant ${TENANT_NAME}..."
     make -s down-tenant TENANT="$TENANT_NAME" 2>/dev/null || true
   fi
 }
@@ -76,21 +78,23 @@ echo ""
 kill "$POLL_PF_PID" 2>/dev/null || true
 POLL_PF_PID=""
 
-$CONNECTED || fail "Agent did not connect within ${TIMEOUT}s. Check 'kubectl logs -l app.kubernetes.io/name=agent -n tenant-${TENANT_NAME}' and 'kubectl logs -l app.kubernetes.io/name=allodium-workspace -n allodium-controlplane'."
+$CONNECTED || fail "Agent did not connect within ${TIMEOUT}s. Check 'kubectl logs -l app.kubernetes.io/name=agent -n ${COMPUTE_NS}' and 'kubectl logs -l app.kubernetes.io/name=allodium-workspace -n allodium-controlplane'."
 pass "Agent connected (agent_connections row confirmed for TENANT_ID=$TENANT_ID)."
 
 # ── Step 5: tear down tenant ─────────────────────────────────────────────────
 step "Tearing down tenant $TENANT_NAME..."
 make -s down-tenant TENANT="$TENANT_NAME"
 
-# Wait for namespace to disappear (kubectl delete --ignore-not-found is async on GC).
-for _ in $(seq 1 30); do
-  kubectl get namespace "tenant-${TENANT_NAME}" >/dev/null 2>&1 || break
-  sleep 1
+# Wait for the namespaces to disappear (namespace deletion finishes asynchronously).
+for ns in "$COMPUTE_NS" "$STORAGE_NS"; do
+  for _ in $(seq 1 30); do
+    kubectl get namespace "$ns" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  kubectl get namespace "$ns" >/dev/null 2>&1 \
+    && fail "Namespace $ns still present after down-tenant." || true
 done
-kubectl get namespace "tenant-${TENANT_NAME}" >/dev/null 2>&1 \
-  && fail "Namespace tenant-${TENANT_NAME} still present after down-tenant." || true
-pass "Namespace tenant-${TENANT_NAME} is gone."
+pass "Namespaces $COMPUTE_NS and $STORAGE_NS are gone."
 
 # ── Step 6: assert allodium-controlplane survived ──────────────────────────────────────────
 step "Asserting allodium-controlplane survived teardown..."

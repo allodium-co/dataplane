@@ -1,128 +1,54 @@
-# Makefile — the ONLY make entrypoint for the data-plane repo.
+# Makefile — the only make entrypoint for the data-plane repo: the per-tenant
+# local inner loop (`up-tenant`, `down-tenant`, `build-dataplane-images`,
+# `seed-*`, `verify-*`, `dp-*`) and the cross-plane e2e harness (`e2e-*`,
+# `smoke-test`, `arch-test*`).
 #
-# Owns the tenant-scoped data-plane inner loop (`up-tenant`, `down-tenant`,
-# `build-dataplane-images`, `seed-*`, `verify-*`, `dp-*`) and the cross-plane
-# e2e harness (`e2e-*`, `smoke-test`, `arch-test*`).
+# The local kind cluster and its shared infra belong to the controlplane repo:
+# run `make cluster && make up` there first. Every target here assumes both.
 #
-# This repo does NOT own the shared local-kind cluster or any
-# cluster-scoped infra (Calico, ingress-nginx, KEDA, monitoring) —
-# that ownership moved to the control-plane repo. Bring the
-# cluster up from the control-plane repo (`make cluster && make up`) first;
-# every target below assumes it is already running. There is no `cluster` /
-# `cluster-down` / `ingress` target here anymore, and make/harness.mk (the old
-# shared-cluster fragment) is dropped outright, not merged.
-#
-# This file used to be a thin wrapper that required
-# `make -f make/common.mk -f make/dataplane.mk -f make/e2e.mk <target>` for
-# everything. All of make/*.mk has been flattened in here; every target below
-# now runs as plain `make <target>`.
-#
-# References no control-plane chart or source path: the only control-plane
-# coupling is the wire contract (WORKSPACE_ID, ENROLLMENT_TOKEN,
-# CONTROL_PLANE_ENDPOINT), supplied as values/env, exactly as a real customer
-# receives them.
+# Local tenants install the way customers do: `terraform apply` of the
+# data-plane module (scripts/tenant-tf.sh, terraform/harness/e2e-local) with
+# the tfvars the control plane issues, against charts pushed from this working
+# tree to a local registry and locally built images.
 
 # ---------------------------------------------------------------------------
-# Shared variables (formerly make/common.mk)
+# Shared variables
 # ---------------------------------------------------------------------------
 
-# Local-kind cluster name. The cluster itself is created and owned by the
-# control-plane repo's `make cluster` — referenced here only BY NAME so
-# `kind load image-archive --name` can push built images into an
-# already-running cluster. This repo never creates, configures, or deletes it.
+# Name of the controlplane repo's kind cluster, for `kind load`.
 CLUSTER_NAME := allodium
+KUBE_CONTEXT ?= kind-$(CLUSTER_NAME)
 
 # Umbrella-chart parent dir — both data-plane umbrellas live under here.
 COMMON := deployments/common
 
-# Per-tenant data-plane selector — set with TENANT=<name>; namespace tenant-<name>.
-TENANT   ?=
-NS_TENANT = tenant-$(TENANT)
+# Tenant name and its namespaces.
+TENANT     ?=
+NS_STORAGE  = tenant-$(TENANT)-storage
+NS_COMPUTE  = tenant-$(TENANT)-compute
 
-# Workspace UUID issued by the control plane at enrollment; passed to the agent
-# so the agentserver can match the gRPC connection to the workspaces row.
-WORKSPACE_ID ?=
+# The workspace's allodium-<ws>.auto.tfvars, downloaded from the accounts UI.
+TFVARS ?=
 
-# ---------------------------------------------------------------------------
-# Data-plane inner-loop variables (formerly make/dataplane.mk)
-# ---------------------------------------------------------------------------
+# The tenant's object store settings, kept outside the repo.
+S3_ENV_FILE = $(HOME)/.config/allodium/s3/$(TENANT).env
 
+# Locally built images, loaded into kind by build-dataplane-images.
 AGENT_IMAGE := localhost/allodium-agent:latest
 SPARK_IMAGE := localhost/spark-connect:4.0.0
 
-# Optional query-path JWT identity for local end-to-end auth testing. Names mirror
-# the terraform/modules/data-plane variables (jwt_issuer, jwt_audience, jwks_json,
-# jwks_uri, require_auth) so the local inner loop exercises the same values
-# production sets.
-# ALL unset by default => a no-auth tenant. Without JWT_ISSUER the browser auth
-# gateway is skipped (gateway.domain is cleared): it verifies every request's
-# token, so it can't run without an identity. Set any of:
-#   make up-tenant TENANT=acme JWT_ISSUER=https://kc/realms/acme JWT_AUDIENCE=trino \
-#     JWKS_JSON="$$(cat jwks.json)" REQUIRE_AUTH=true
-# or, to have the warehouses fetch keys live from the control plane's Keycloak:
-#   make up-tenant TENANT=acme JWT_ISSUER=https://keycloak.localhost/realms/<realm> \
-#     JWT_AUDIENCE=trino \
-#     JWKS_URI=https://keycloak.localhost/realms/<realm>/protocol/openid-connect/certs
-# JWKS_JSON is a raw JSON string (RFC 7517); it is injected via a temp file +
-# helm --set-file so its commas/braces are never mangled by --set comma-splitting.
-# JWKS_URI takes precedence over JWKS_JSON. Setting it also renders the
-# allow-warehouse-jwks-egress NetworkPolicy; the coordinators trust Keycloak's
-# mkcert-issued cert through the controlplane-ca-secret bundle below.
-# With JWT_ISSUER, JWKS_URI also turns on polaris.oidc with the same issuer,
-# audience, key set and CA bundle, so Polaris verifies the user tokens the
-# gateway forwards from catalog.<domain>; the chart refuses to render when the
-# two differ. Polaris can only fetch keys from a URL, so with JWKS_JSON alone
-# polaris.oidc stays off and catalog requests through the gateway get 401.
-# REQUIRE_AUTH drives BOTH compute.jwt.requireAuth (Trino) and
-# compute.spark.requireAuth (Spark Connect gRPC) — both paths reuse the same
-# tenant identity, so one switch fail-closes both.
-JWT_ISSUER   ?=
-JWT_AUDIENCE ?=
-JWKS_JSON    ?=
-JWKS_URI     ?=
-REQUIRE_AUTH ?=
+# Sibling controlplane checkout; scripts/tenant-tf.sh reads its agent-gateway
+# public certificate for the control-plane CA bundle.
+CONTROLPLANE_DIR ?= ../controlplane
 
-# Origin of the workspace UI the browser auth gateway accepts requests from.
-# The local control plane serves each workspace on its own ws-XXXX.localhost
-# origin and the gateway accepts exactly one, so pass the workspace's:
-#   make up-tenant TENANT=acme JWT_ISSUER=… JWT_AUDIENCE=… JWKS_URI=… \
-#     WORKSPACE_ORIGIN=http://ws-XXXX.localhost
-# It sets gateway.workspaceOrigin and allodium-agent.gatewayWorkspaceOrigin
-# together, since the chart refuses to render when they differ. Unset keeps
-# the local overlay's default (http://app.localhost).
-WORKSPACE_ORIGIN ?=
-
-DP_BASE  := deployments/data-plane/base
-DP_LOCAL := deployments/data-plane/local
-
-# Local-kind-only cross-repo CA bundle bootstrap. Kubernetes
-# Secrets are namespace- (and cluster-) scoped, so the tenant namespace's
-# agent pod can never reference controlplane's "agent-gateway-tls" Secret
-# (allodium-controlplane namespace) directly. controlplane's
-# `agent-gateway-tls-setup` already writes the PUBLIC cert (never
-# the private key) to a gitignored local path in that sibling checkout; this
-# repo reads that file straight off disk — no network transfer, no shared
-# volume, just the two repos checked out side by side (this repo's README
-# already assumes that layout). CONTROLPLANE_DIR is overridable for anyone
-# whose sibling checkout isn't named exactly "controlplane".
-#
-# NOTE: this is the one place this repo's inner loop reads a path out of the
-# sibling controlplane checkout rather than treating CONTROL_PLANE_ENDPOINT/
-# WORKSPACE_ID/ENROLLMENT_TOKEN as the sole control-plane coupling (see the
-# file header above) — it's a local-kind dev-convenience shortcut for a
-# secret bootstrap step, not a chart/source dependency; a real customer
-# deploy never runs this and sources its own CA bundle independently.
-CONTROLPLANE_DIR       ?= ../controlplane
-AGENT_GATEWAY_TLS_CERT := $(CONTROLPLANE_DIR)/.tls/agent-gateway/tls.crt
-CONTROL_PLANE_CA_SECRET := controlplane-ingress-ca
-
-# ---------------------------------------------------------------------------
-# E2E variables (formerly make/e2e.mk)
-# ---------------------------------------------------------------------------
+# Local chart registry (make chart-registry) and the version
+# make push-local-charts last pushed.
+LOCAL_CHART_REGISTRY      := localhost:5001/allodium/charts
+LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
 # Published-artifacts inputs for e2e-published. No defaults: the registry must
 # hold the published charts, and the object store is an external S3-compatible
-# store (see scripts/e2e-published-tf.sh for what each one means).
+# store (see scripts/tenant-tf.sh).
 E2E_CHART_REGISTRY     ?=
 E2E_CHART_VERSION      ?=
 E2E_S3_ENDPOINT        ?=
@@ -130,13 +56,12 @@ E2E_S3_ACCESS_KEY      ?=
 E2E_S3_SECRET_KEY      ?=
 E2E_S3_BUCKET          ?=
 E2E_OBJECT_STORE_CIDRS ?=
-E2E_TF_ROOT            ?= terraform/harness/e2e-local
 
 # ---------------------------------------------------------------------------
 # .PHONY declarations
 # ---------------------------------------------------------------------------
 
-.PHONY: up-tenant down-tenant controlplane-ca-secret build-dataplane-images \
+.PHONY: up-tenant down-tenant build-dataplane-images \
         seed-data seed-polaris \
         verify-agent-rbac verify-egress-lockdown \
         verify-catalog-credentials verify-catalog-credentials-lockdown \
@@ -146,172 +71,56 @@ E2E_TF_ROOT            ?= terraform/harness/e2e-local
         crap
 
 # ===========================================================================
-# Data-plane inner loop (formerly make/dataplane.mk)
+# Data-plane inner loop
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
-# up-tenant — deploy the data-plane stack into namespace tenant-<TENANT>.
-# Both allodium-dataplane-storage (Postgres) and allodium-dataplane-compute
-# (Polaris, Agent) land in the same tenant namespace so intra-tenant
-# service DNS is simple.
-#
-# Usage:
-#   eval $(make -s enroll-tenant TENANT=acme)   # control-plane issues the token
-#   make up-tenant TENANT=acme                  # no auth, no browser gateway
-#   make up-tenant TENANT=acme JWT_ISSUER=… JWT_AUDIENCE=… JWKS_URI=… \
-#     WORKSPACE_ORIGIN=http://ws-XXXX.localhost # with the browser gateway
-#
-# enroll-tenant exports WORKSPACE_ID, ENROLLMENT_TOKEN, and
-# CONTROL_PLANE_ENDPOINT. Make inherits them from the shell environment.
-# WORKSPACE_ID is passed to the agent so the agentserver can match the
-# gRPC connection against the workspaces table.
+# up-tenant — push the charts from this working tree to the local registry and
+#   install the tenant with Terraform into tenant-<TENANT>-storage and
+#   tenant-<TENANT>-compute. Re-run it to apply chart or module changes.
+# Usage: make up-tenant TENANT=<name> TFVARS=<path>/allodium-<ws>.auto.tfvars
+# Needs: the workspace's tfvars (create the workspace in the accounts UI and
+#   download it), ~/.config/allodium/s3/<TENANT>.env, and the images from
+#   make build-dataplane-images.
 # ---------------------------------------------------------------------------
 up-tenant:
-	@test -n "$(TENANT)" || { echo "usage: make up-tenant TENANT=<name>" >&2; exit 1; }
-	@test -n "$(ENROLLMENT_TOKEN)" || { \
-	  echo "ENROLLMENT_TOKEN not set. Run first:" >&2; \
-	  echo "  eval \$$(make -s enroll-tenant TENANT=$(TENANT))" >&2; \
+	@test -n "$(TENANT)" -a -n "$(TFVARS)" || { \
+	  echo "usage: make up-tenant TENANT=<name> TFVARS=<path>/allodium-<ws>.auto.tfvars" >&2; \
+	  echo "  TFVARS: create the workspace in the accounts UI and download its tfvars." >&2; \
 	  exit 1; }
-	@test -n "$(WORKSPACE_ID)" || { \
-	  echo "WORKSPACE_ID not set. Run first:" >&2; \
-	  echo "  eval \$$(make -s enroll-tenant TENANT=$(TENANT))" >&2; \
+	@test -f "$(TFVARS)" || { echo "$(TFVARS) not found" >&2; exit 1; }
+	@test -f "$(S3_ENV_FILE)" || { \
+	  echo "$(S3_ENV_FILE) not found: it holds the tenant's object store settings" >&2; \
+	  echo "  (S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)." >&2; \
 	  exit 1; }
-	# Interim: label the tenant namespace so controlplane's
-	# allodium-workspace NetworkPolicy can namespaceSelector-match it precisely
-	# for the direct co-located gRPC dial path (deployments/data-plane/local/
-	# allodium-dataplane-compute-values.yaml's allodium-agent.controlPlaneUrl:
-	# allodium-workspace.allodium-controlplane.svc.cluster.local:50051),
-	# instead of falling back to something looser. TEMPORARY: the agent already
-	# dials through the grpcIngress; remove this once the controlplane-side
-	# interim rule (grpcIngress.allowDirectTenantAgent) is retired.
-	kubectl create namespace $(NS_TENANT) --dry-run=client -o yaml \
-		| kubectl label --local -f - allodium.io/tenant=true -o yaml \
-		| kubectl apply -f -
-	kubectl create secret generic agent-token \
-		--from-literal=token="$(ENROLLMENT_TOKEN)" \
-		-n $(NS_TENANT) --dry-run=client -o yaml | kubectl apply -f -
-	$(MAKE) controlplane-ca-secret TENANT=$(TENANT)
-	helm dependency update $(COMMON)/allodium-dataplane-storage
-	helm upgrade --install allodium-dataplane-storage $(COMMON)/allodium-dataplane-storage \
-		-n $(NS_TENANT) \
-		-f $(DP_BASE)/allodium-dataplane-storage-values.yaml \
-		-f $(DP_LOCAL)/allodium-dataplane-storage-values.yaml \
-		--timeout 5m
-	helm dependency update $(COMMON)/allodium-dataplane-compute
-	@AUTH_ARGS=""; JWKS_TMP=""; \
-	 trap '[ -n "$$JWKS_TMP" ] && rm -f "$$JWKS_TMP"' EXIT; \
-	 if [ -n "$(JWT_ISSUER)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.issuer=$(JWT_ISSUER)"; \
-	 else \
-	   echo "==> No JWT_ISSUER: skipping the browser auth gateway, which needs an identity to verify tokens."; \
-	   AUTH_ARGS="$$AUTH_ARGS --set gateway.domain="; fi; \
-	 if [ -n "$(WORKSPACE_ORIGIN)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set gateway.workspaceOrigin=$(WORKSPACE_ORIGIN)"; \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.gatewayWorkspaceOrigin=$(WORKSPACE_ORIGIN)"; fi; \
-	 if [ -n "$(JWT_AUDIENCE)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.audience=$(JWT_AUDIENCE)"; fi; \
-	 if [ -n "$(JWKS_URI)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.jwksUri=$(JWKS_URI)"; \
-	   if [ -n "$(JWT_ISSUER)" ]; then \
-	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.enabled=true"; \
-	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.issuer=$(JWT_ISSUER)"; \
-	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.audience=$(JWT_AUDIENCE)"; \
-	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.jwksUri=$(JWKS_URI)"; \
-	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.caSecretRef.name=$(CONTROL_PLANE_CA_SECRET)"; \
-	     AUTH_ARGS="$$AUTH_ARGS --set polaris.oidc.caSecretRef.key=ca.crt"; fi; fi; \
-	 if [ -n "$(REQUIRE_AUTH)" ]; then \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.jwt.requireAuth=$(REQUIRE_AUTH)"; \
-	   AUTH_ARGS="$$AUTH_ARGS --set allodium-agent.compute.spark.requireAuth=$(REQUIRE_AUTH)"; fi; \
-	 if [ -n '$(JWKS_JSON)' ]; then \
-	   JWKS_TMP="$$(mktemp)"; printf '%s' '$(JWKS_JSON)' > "$$JWKS_TMP"; \
-	   AUTH_ARGS="$$AUTH_ARGS --set-file allodium-agent.compute.jwt.jwksJson=$$JWKS_TMP"; fi; \
-	 helm upgrade --install allodium-dataplane-compute $(COMMON)/allodium-dataplane-compute \
-		-n $(NS_TENANT) \
-		-f $(DP_BASE)/allodium-dataplane-compute-values.yaml \
-		-f $(DP_LOCAL)/allodium-dataplane-compute-values.yaml \
-		--set allodium-agent.workspaceId="$(WORKSPACE_ID)" \
-		--set allodium-agent.k8sNamespace="$(NS_TENANT)" \
-		$$AUTH_ARGS \
-		--timeout 5m
-	kubectl rollout status statefulset/postgres -n $(NS_TENANT) --timeout=5m
-	kubectl rollout status deployment/agent     -n $(NS_TENANT) --timeout=5m
-	@echo ""
-	@echo "==> Tenant $(TENANT) data plane is up.  Namespace: $(NS_TENANT)"
-	@echo ""
+	@$(MAKE) --no-print-directory push-local-charts
+	set -a && . "$(S3_ENV_FILE)" && set +a && \
+	TENANT='$(TENANT)' TFVARS_FILE='$(abspath $(TFVARS))' \
+	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
+	KUBE_CONTEXT='$(KUBE_CONTEXT)' CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
+	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' \
+	bash scripts/tenant-tf.sh apply
 
 # ---------------------------------------------------------------------------
-# controlplane-ca-secret — build the local control-plane CA bundle into a
-#   Secret this tenant namespace's pods can mount
-#   (allodium-agent.controlPlaneTlsCaBundleSecretRef in
-#   deployments/data-plane/local/allodium-dataplane-compute-values.yaml).
-#   One bundle covers every control-plane endpoint the data plane dials, so
-#   ca.crt is the concatenation of:
-#     - the agent-gateway PUBLIC cert that controlplane's
-#       `agent-gateway-tls-setup` wrote to its own local .tls/ working dir:
-#       the agent trusts it for its gRPC connection (CONTROL_PLANE_TLS_CA_FILE);
-#     - mkcert's local root CA ($$(mkcert -CAROOT)/rootCA.pem), which issues
-#       the control plane's local Keycloak cert (https://keycloak.localhost):
-#       warehouse coordinators trust it for the live JWKS fetch.
-#   The bundle replaces the system roots for those connections, so both must
-#   be in it. Only public certificates are read: never tls.key, never
-#   mkcert's rootCA-key.pem. The bundle is piped straight into kubectl, so
-#   nothing is written to disk.
-#
-#   NOT best-effort: charts/allodium-agent's deployment template mounts this
-#   Secret whenever controlPlaneTlsCaBundleSecretRef.name is non-empty,
-#   regardless of controlPlaneTls's value — the local values overlay sets
-#   that name unconditionally, so a missing Secret here would
-#   leave the agent Deployment referencing a Secret that doesn't exist and
-#   the pod stuck in ContainerCreating/FailedMount. Fail fast instead, same
-#   as the ENROLLMENT_TOKEN/WORKSPACE_ID guards above: the documented bring-
-#   up order (controlplane `make cluster` -> `make up` -> this repo's
-#   `make up-tenant`) always runs agent-gateway-tls-setup and the Keycloak
-#   cert setup (`scripts/cluster.sh keycloak-tls`, part of `make infra`)
-#   first, so both certs should already exist by the time this runs.
-# ---------------------------------------------------------------------------
-controlplane-ca-secret:
-	@test -n "$(TENANT)" || { echo "usage: make controlplane-ca-secret TENANT=<name>" >&2; exit 1; }
-	@test -f "$(AGENT_GATEWAY_TLS_CERT)" || { \
-		echo "$(AGENT_GATEWAY_TLS_CERT) not found in the sibling controlplane checkout." >&2; \
-		echo "Run 'make agent-gateway-tls-setup' (or 'make up') in the controlplane repo first" >&2; \
-		echo "(CONTROLPLANE_DIR=$(CONTROLPLANE_DIR) if your sibling checkout has a different name)," >&2; \
-		echo "then re-run 'make controlplane-ca-secret TENANT=$(TENANT)'." >&2; \
-		exit 1; }
-	@command -v mkcert >/dev/null 2>&1 || { \
-		echo "mkcert not found. The control plane's local Keycloak (https://keycloak.localhost)" >&2; \
-		echo "uses a mkcert-issued cert, so mkcert's root CA must be in the bundle." >&2; \
-		echo "Install mkcert (macOS: brew install mkcert; others: https://github.com/FiloSottile/mkcert#installation)," >&2; \
-		echo "run 'scripts/cluster.sh keycloak-tls' (or 'make infra') in the controlplane repo," >&2; \
-		echo "then re-run 'make controlplane-ca-secret TENANT=$(TENANT)'." >&2; \
-		exit 1; }
-	@test -f "$$(mkcert -CAROOT)/rootCA.pem" || { \
-		echo "$$(mkcert -CAROOT)/rootCA.pem not found: mkcert has no local CA, so the" >&2; \
-		echo "control plane's local Keycloak cert cannot have been issued by it." >&2; \
-		echo "Run 'scripts/cluster.sh keycloak-tls' (or 'make infra') in the controlplane repo first," >&2; \
-		echo "then re-run 'make controlplane-ca-secret TENANT=$(TENANT)'." >&2; \
-		exit 1; }
-	@echo "==> Writing control-plane CA bundle into $(NS_TENANT)/$(CONTROL_PLANE_CA_SECRET): $(AGENT_GATEWAY_TLS_CERT) (tls.crt only, never tls.key) + $$(mkcert -CAROOT)/rootCA.pem (never rootCA-key.pem)"
-	cat "$(AGENT_GATEWAY_TLS_CERT)" "$$(mkcert -CAROOT)/rootCA.pem" \
-		| kubectl create secret generic $(CONTROL_PLANE_CA_SECRET) \
-			--from-file=ca.crt=/dev/stdin \
-			-n $(NS_TENANT) --dry-run=client -o yaml \
-		| kubectl apply -f -
-
-# ---------------------------------------------------------------------------
-# down-tenant — tear down one tenant's data plane without touching allodium-
-#               controlplane or other tenants. Safe to run during smoke tests.
-# Usage: make down-tenant TENANT=<name>
+# down-tenant — destroy the tenant's install and its Terraform workspace.
+#   Touches no other tenant and not the control plane.
+# Usage: make down-tenant TENANT=<name> [TFVARS=<path>]
+#   TFVARS defaults to the copy make up-tenant saved.
 # ---------------------------------------------------------------------------
 down-tenant:
 	@test -n "$(TENANT)" || { echo "usage: make down-tenant TENANT=<name>" >&2; exit 1; }
-	helm uninstall allodium-dataplane-compute -n $(NS_TENANT) --ignore-not-found
-	helm uninstall allodium-dataplane-storage -n $(NS_TENANT) --ignore-not-found
-	kubectl delete namespace $(NS_TENANT) --ignore-not-found
+	@test -f "$(S3_ENV_FILE)" || { echo "$(S3_ENV_FILE) not found" >&2; exit 1; }
+	@test -f "$(LOCAL_CHARTS_VERSION_FILE)" || { echo "$(LOCAL_CHARTS_VERSION_FILE) not found: run make push-local-charts" >&2; exit 1; }
+	set -a && . "$(S3_ENV_FILE)" && set +a && \
+	TENANT='$(TENANT)' TFVARS_FILE='$(if $(TFVARS),$(abspath $(TFVARS)))' \
+	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
+	KUBE_CONTEXT='$(KUBE_CONTEXT)' \
+	bash scripts/tenant-tf.sh destroy
 
 # ---------------------------------------------------------------------------
 # build-dataplane-images — build & load the data-plane images (spark, agent)
 #   into the kind cluster. Pass TENANT=<name> to also restart the agent
-#   deployment in that tenant namespace. Spark Connect clusters the agent has
+#   deployment in tenant-<name>-compute. Spark Connect clusters the agent has
 #   already spawned keep their image until they are recreated.
 # ---------------------------------------------------------------------------
 build-dataplane-images:
@@ -322,14 +131,14 @@ build-dataplane-images:
 	podman build -f Dockerfile -t $(AGENT_IMAGE) .
 	podman save $(AGENT_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
 	@if [ -n "$(TENANT)" ]; then \
-	  kubectl rollout restart deployment/agent -n $(NS_TENANT) 2>/dev/null || true; \
+	  kubectl --context $(KUBE_CONTEXT) rollout restart deployment/agent -n $(NS_COMPUTE) 2>/dev/null || true; \
 	fi
 
 # ---------------------------------------------------------------------------
 # seed-data / seed-polaris — dev data seeding against a running tenant.
 #   Polaris has no Ingress: only the auth gateway and the engines may reach it.
 #   Port-forward it first, in another shell:
-#     kubectl port-forward svc/polaris 8181:8181 -n $(NS_TENANT)
+#     kubectl port-forward svc/polaris 8181:8181 -n tenant-<name>-compute
 #   port-forward goes through the kubelet, so the NetworkPolicy doesn't block it.
 #   seed-data also writes to the object store, read from the environment:
 #     set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
@@ -351,7 +160,7 @@ seed-polaris:
 # ---------------------------------------------------------------------------
 verify-agent-rbac:
 	@test -n "$(TENANT)" || { echo "usage: make verify-agent-rbac TENANT=<name>" >&2; exit 1; }
-	@bash scripts/verify-agent-rbac.sh "$(TENANT)"
+	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-agent-rbac.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-egress-lockdown — live T5 NetworkPolicy probe.
@@ -367,7 +176,7 @@ verify-agent-rbac:
 # ---------------------------------------------------------------------------
 verify-egress-lockdown:
 	@test -n "$(TENANT)" || { echo "usage: make verify-egress-lockdown TENANT=<name>" >&2; exit 1; }
-	@bash scripts/verify-egress-lockdown.sh "$(TENANT)"
+	@STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-egress-lockdown.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-catalog-credentials — dev/prod-parity guard (af9z.22 + af9z.24).
@@ -422,9 +231,6 @@ chart-registry:
 #   The version is written to $(LOCAL_CHARTS_VERSION_FILE).
 # Usage: make push-local-charts
 # ---------------------------------------------------------------------------
-LOCAL_CHART_REGISTRY      := localhost:5001/allodium/charts
-LOCAL_CHARTS_VERSION_FILE := .local-charts/version
-
 push-local-charts: chart-registry
 	@version="0.0.0-local.$$(date +%s)" && \
 	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" bash scripts/publish-charts.sh && \
@@ -441,7 +247,7 @@ dp-unit-test:
 	@cd platform/agent && go test ./... -count=1 -timeout 120s
 
 # ===========================================================================
-# Cross-plane e2e harness (formerly make/e2e.mk)
+# Cross-plane e2e harness
 # ===========================================================================
 
 # ---------------------------------------------------------------------------
@@ -468,37 +274,37 @@ e2e-test:
 	@cd platform/ui && go test -tags e2e ./test/e2e -run TestProvisioningJourney -v -count=1 -timeout 30m
 
 # ---------------------------------------------------------------------------
-# e2e-published — same journey, but phase 2 provisions the data plane the way a
-#   real customer does: `terraform apply` of the data-plane module against
-#   PUBLISHED OCI charts (E2E_CHART_REGISTRY/@E2E_CHART_VERSION) + the pinned
-#   agent image. Wires the E2E_DEPLOY_CMD / E2E_DESTROY_CMD harness seams to
-#   terraform/harness/e2e-local. Control plane still runs locally (its own
-#   `make up`); the cross-cluster topology gap is tracked separately in af9z.33.
+# e2e-published — same journey, but phase 2 installs the data plane with
+#   scripts/tenant-tf.sh (the E2E_DEPLOY_CMD / E2E_DESTROY_CMD harness hooks)
+#   from PUBLISHED charts (E2E_CHART_REGISTRY, E2E_CHART_VERSION) and the images
+#   published with them. The harness supplies TENANT and TFVARS_FILE.
 #
 #   Requires: the shared cluster + control plane already running, published
 #   charts reachable at E2E_CHART_REGISTRY, and an existing bucket on an
-#   S3-compatible store. Example:
+#   S3-compatible store. E2E_OBJECT_STORE_CIDRS is optional (default: the
+#   endpoint's host, resolved on this machine). Example:
 #     make e2e-published \
-#       E2E_CHART_REGISTRY=ghcr.io/allodium/dataplane/charts \
+#       E2E_CHART_REGISTRY=ghcr.io/allodium-co/dataplane/charts \
 #       E2E_CHART_VERSION=0.1.0 \
 #       E2E_S3_ENDPOINT=https://s3.example.internal:9000 \
 #       E2E_S3_ACCESS_KEY=… E2E_S3_SECRET_KEY=… \
-#       E2E_S3_BUCKET=acme-lakehouse E2E_OBJECT_STORE_CIDRS=192.0.2.10/32
+#       E2E_S3_BUCKET=acme-lakehouse
 # ---------------------------------------------------------------------------
 e2e-published:
 	@test -n "$(E2E_CHART_REGISTRY)" || { echo "usage: make e2e-published E2E_CHART_REGISTRY=<oci-host/path> E2E_CHART_VERSION=<semver>" >&2; echo "  (registry must host the PUBLISHED allodium-dataplane-{compute,storage} charts)" >&2; exit 1; }
 	@test -n "$(E2E_CHART_VERSION)"  || { echo "usage: make e2e-published E2E_CHART_REGISTRY=<oci-host/path> E2E_CHART_VERSION=<semver>" >&2; exit 1; }
-	cd platform/ui && \
-	E2E_DEPLOY_CMD='bash $(CURDIR)/scripts/e2e-published-tf.sh apply' \
-	E2E_DESTROY_CMD='bash $(CURDIR)/scripts/e2e-published-tf.sh destroy' \
-	E2E_TF_ROOT='$(CURDIR)/$(E2E_TF_ROOT)' \
-	E2E_CHART_REGISTRY='$(E2E_CHART_REGISTRY)' \
-	E2E_CHART_VERSION='$(E2E_CHART_VERSION)' \
-	E2E_S3_ENDPOINT='$(E2E_S3_ENDPOINT)' \
-	E2E_S3_ACCESS_KEY='$(E2E_S3_ACCESS_KEY)' \
-	E2E_S3_SECRET_KEY='$(E2E_S3_SECRET_KEY)' \
-	E2E_S3_BUCKET='$(E2E_S3_BUCKET)' \
-	E2E_OBJECT_STORE_CIDRS='$(E2E_OBJECT_STORE_CIDRS)' \
+	@cd platform/ui && \
+	E2E_DEPLOY_CMD='bash $(CURDIR)/scripts/tenant-tf.sh apply' \
+	E2E_DESTROY_CMD='bash $(CURDIR)/scripts/tenant-tf.sh destroy' \
+	CHART_REGISTRY='$(E2E_CHART_REGISTRY)' \
+	CHART_VERSION='$(E2E_CHART_VERSION)' \
+	KUBE_CONTEXT='$(KUBE_CONTEXT)' \
+	CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
+	S3_ENDPOINT='$(E2E_S3_ENDPOINT)' \
+	S3_ACCESS_KEY_ID='$(E2E_S3_ACCESS_KEY)' \
+	S3_SECRET_ACCESS_KEY='$(E2E_S3_SECRET_KEY)' \
+	S3_BUCKET='$(E2E_S3_BUCKET)' \
+	OBJECT_STORE_CIDRS='$(E2E_OBJECT_STORE_CIDRS)' \
 	go test -tags e2e ./test/e2e -run TestProvisioningJourney -v -count=1 -timeout 30m
 
 # ---------------------------------------------------------------------------

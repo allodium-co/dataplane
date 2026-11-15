@@ -11,8 +11,8 @@ prd k8s     -> production
 ```
 
 This directory covers the **dev** and **uat** rungs. `local kind` is
-`terraform/harness/e2e-local` (driven by `scripts/e2e-published-tf.sh`, not meant to be
-run by hand). `prd` isn't included here — when a prd reference deploy is needed, add
+`terraform/harness/e2e-local` (driven by `scripts/tenant-tf.sh` through `make up-tenant`,
+not meant to be run by hand). `prd` isn't included here — when a prd reference deploy is needed, add
 `prd.tfvars.example` alongside `dev.tfvars.example` / `uat.tfvars.example`; the module
 wiring in `main.tf` does not need to change.
 

@@ -98,9 +98,10 @@ run_helm() {
   rm -rf "$vap"
 
   # The umbrellas are what customers install (published to OCI, consumed by
-  # terraform/modules/data-plane). Render each with the public base values —
-  # and the local-kind overlay — so a subchart change that breaks the
-  # composed install fails here, not at `terraform apply`.
+  # terraform/modules/data-plane). Render each with its defaults, and with
+  # ci/render-values.yaml when it has one (the values the module always sets
+  # that the chart requires), so a subchart change that breaks the composed
+  # install fails here, not at `terraform apply`.
   local u name
   for u in deployments/common/*/; do
     name="$(basename "$u")"
@@ -115,12 +116,11 @@ run_helm() {
       helm unittest "$u" || fail "helm unittest $name"
     fi
     step "helm template $name"
-    helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" >/dev/null \
-      || fail "helm template $name (base)"
-    helm template gate "$u" -f "deployments/data-plane/base/$name-values.yaml" \
-      -f "deployments/data-plane/local/$name-values.yaml" \
-      -f deployments/data-plane/local/render-identity-values.yaml >/dev/null \
-      || fail "helm template $name (base+local)"
+    helm template gate "$u" >/dev/null || fail "helm template $name (defaults)"
+    if [ -f "$u/ci/render-values.yaml" ]; then
+      helm template gate "$u" -f "$u/ci/render-values.yaml" >/dev/null \
+        || fail "helm template $name (ci/render-values.yaml)"
+    fi
   done
 }
 
@@ -140,7 +140,9 @@ run_tf() {
   local tmp dir rel skip s
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
-  cp -R terraform "$tmp/"
+  # Without local init dirs and state: make up-tenant leaves both in the
+  # harness, and the state holds tenant secrets.
+  tar -cf - --exclude=.terraform --exclude='terraform.tfstate*' terraform | tar -xf - -C "$tmp"
   export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$HOME/.terraform.d/plugin-cache}"
   mkdir -p "$TF_PLUGIN_CACHE_DIR"
 
