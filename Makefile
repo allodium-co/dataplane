@@ -29,6 +29,7 @@ NS_COMPUTE  = tenant-$(TENANT)-compute
 
 # The workspace's allodium-<ws>.auto.tfvars, downloaded from the accounts UI.
 TFVARS ?=
+override TFVARS := $(patsubst ~/%,$(HOME)/%,$(TFVARS))
 
 # The tenant's object store settings, kept outside the repo.
 S3_ENV_FILE = $(HOME)/.config/allodium/s3/$(TENANT).env
