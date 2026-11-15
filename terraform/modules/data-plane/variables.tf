@@ -151,7 +151,7 @@ variable "require_auth" {
 }
 
 variable "spark_allowed_priority_classes" {
-  description = "PriorityClass names that Spark executor pods, which run your users' code, may use. Empty (the default) lets them use no priority class, so they run at priority 0 and can never preempt other workloads. If your cluster has a globalDefault PriorityClass, list it, or every Spark executor is refused. Any class listed lets users' code preempt every pod of lower priority on the cluster, in any namespace."
+  description = "PriorityClass names that Spark executor pods, which run your users' code, may use. Empty (the default) lets them use no priority class, so they run at priority 0 and can't preempt any pod at priority 0 or above, which includes the data plane's own pods. They can still preempt pods with a negative priority, such as autoscaler overprovisioning placeholders. If your cluster has a globalDefault PriorityClass, list it, or every Spark executor is refused. Any class listed lets users' code preempt every pod of lower priority on the cluster, in any namespace."
   type        = list(string)
   default     = []
 
