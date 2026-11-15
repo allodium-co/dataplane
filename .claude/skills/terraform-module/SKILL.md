@@ -12,7 +12,7 @@ description: The customer-facing Terraform module (terraform/modules/data-plane)
 | `terraform/modules/data-plane` | The module itself | — |
 | `terraform/examples/customer-root-module` | Customers copy and fill it | The Registry address `allodium-co/allodium-dataplane/kubernetes`, which won't resolve until the module is listed (ALL-159) |
 | `terraform/examples/allodium-reference-tiers` | Allodium's dev/uat, from a checkout | `../../modules/data-plane` |
-| `terraform/harness/e2e-local` | `scripts/tenant-tf.sh` only (`make up-tenant`, `down-tenant`, `e2e-published`), one Terraform workspace per tenant | `../../modules/data-plane` |
+| `terraform/harness/e2e-local` | `scripts/tenant-tf.sh` only (`make up-tenant`, `down-tenant`), one Terraform workspace per tenant | `../../modules/data-plane` |
 
 The module installs OCI charts (`chart_registry` + `chart_version`), not the
 local `charts/` tree. `make up-tenant` first pushes the working tree's charts

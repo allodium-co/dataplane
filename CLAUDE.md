@@ -57,11 +57,10 @@ builds, which run only in CI.
   Never add an exclude, `//crap:ignore` or a baseline to get green.
 
 **The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
-and the `e2e-*` targets still `cd` into `platform/agent` / `platform/ui`, which
-no longer exist; `make arch-test` fails on those paths, not on the code; and
+still `cd`s into `platform/agent`, which no longer exists; `make arch-test` fails on those paths, not on the code; and
 `scripts/install-hooks.sh` calls a `make unit-test` that does not exist. This is
-known and parked. The cluster targets (`up-tenant`, `verify-*`, `smoke-test`,
-`arch-test-integration`, `e2e-*`) need the shared kind cluster from the
+known and parked. The cluster targets (`up-tenant`, `verify-*`,
+`arch-test-integration`) need the shared kind cluster from the
 controlplane repo — **never run them from a subagent**.
 
 **CI runs on pull requests** (`ci.yml`: go, helm, terraform, docker build

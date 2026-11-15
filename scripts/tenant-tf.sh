@@ -5,7 +5,7 @@
 # namespaces tenant-<TENANT>-storage and tenant-<TENANT>-compute.
 #
 # Usage: scripts/tenant-tf.sh apply|destroy
-#   Called by make up-tenant, make down-tenant and make e2e-published.
+#   Called by make up-tenant and make down-tenant.
 #
 # Required env:
 #   TENANT          tenant name: a-z, 0-9 and '-', at most 48 characters

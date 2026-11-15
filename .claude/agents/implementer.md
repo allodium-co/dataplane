@@ -60,7 +60,7 @@ Stop and report rather than grinding:
   `.claude/scripts/gate.sh`.
 - The CRAP gate runs in the `go` section; when it fails, load the `crap`
   skill. Never add an exclude, `//crap:ignore` or baseline entry to pass it.
-- Never run cluster targets (`make up-tenant`, `verify-*`, `smoke-test`,
+- Never run cluster targets (`make up-tenant`, `verify-*`,
   `e2e-*`, `arch-test-integration`), `terraform apply`, `helm install/upgrade`,
   `helm push`, or `kubectl` against anything.
 - Never `git tag`, commit, push, open a PR, or touch Linear. The orchestrator

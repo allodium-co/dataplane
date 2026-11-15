@@ -1,7 +1,8 @@
 # Makefile — the only make entrypoint for the data-plane repo: the per-tenant
 # local inner loop (`up-tenant`, `down-tenant`, `build-dataplane-images`,
-# `seed-*`, `verify-*`, `dp-*`) and the cross-plane e2e harness (`e2e-*`,
-# `smoke-test`, `arch-test*`).
+# `seed-*`, `verify-*`, `dp-*`) and the architecture tests (`arch-test*`).
+# The cross-plane e2e journeys live in the controlplane repo and install
+# tenants here with `make up-tenant`.
 #
 # The local kind cluster and its shared infra belong to the controlplane repo:
 # run `make cluster && make up` there first. Every target here assumes both.
@@ -47,17 +48,6 @@ CONTROLPLANE_DIR ?= ../controlplane
 LOCAL_CHART_REGISTRY      := charts.localhost:5001/allodium/charts
 LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
-# Published-artifacts inputs for e2e-published. No defaults: the registry must
-# hold the published charts, and the object store is an external S3-compatible
-# store (see scripts/tenant-tf.sh).
-E2E_CHART_REGISTRY     ?=
-E2E_CHART_VERSION      ?=
-E2E_S3_ENDPOINT        ?=
-E2E_S3_ACCESS_KEY      ?=
-E2E_S3_SECRET_KEY      ?=
-E2E_S3_BUCKET          ?=
-E2E_OBJECT_STORE_CIDRS ?=
-
 # ---------------------------------------------------------------------------
 # .PHONY declarations
 # ---------------------------------------------------------------------------
@@ -68,7 +58,7 @@ E2E_OBJECT_STORE_CIDRS ?=
         verify-catalog-credentials verify-catalog-credentials-lockdown \
         verify-controlplane-egress \
         dp-deps dp-unit-test chart-registry push-local-charts \
-        e2e-test e2e-published smoke-test arch-test arch-test-integration \
+        arch-test arch-test-integration \
         crap
 
 # ===========================================================================
@@ -246,74 +236,6 @@ push-local-charts: chart-registry
 dp-unit-test:
 	@echo "==> Running Go unit tests (platform/agent)"
 	@cd platform/agent && go test ./... -count=1 -timeout 120s
-
-# ===========================================================================
-# Cross-plane e2e harness
-# ===========================================================================
-
-# ---------------------------------------------------------------------------
-# e2e-test — parametrized end-to-end provisioning journey (marketing → admin →
-#   accounts → workspace + data-plane agent). Runs unchanged against local-kind
-#   and production; the environment comes entirely from the profile. Data plane
-#   deploys from LOCAL charts (make up-tenant).
-#
-#   Local-kind (default profile): the control-plane repo's shared cluster
-#   (`make cluster`) and control plane (`make up`) must already be running.
-#     make e2e-test
-#   Production: point it at the live environment via env / a profile file, e.g.
-#     E2E_PROFILE=production \
-#     E2E_KUBE_CONTEXT=prod BASE_DOMAIN=allodium.se \
-#     MARKETING_URL=https://allodium.se ADMIN_URL=https://admin.allodium.se \
-#     ACCOUNTS_URL=https://accounts.allodium.se \
-#     WORKSPACE_URL_TEMPLATE='https://{ws}.allodium.se' \
-#     CONTROL_PLANE_ENDPOINT=agent-gateway.allodium.se:443 \
-#     make e2e-test
-#
-#   See platform/ui/test/e2e/README.md for the full profile reference.
-# ---------------------------------------------------------------------------
-e2e-test:
-	@cd platform/ui && go test -tags e2e ./test/e2e -run TestProvisioningJourney -v -count=1 -timeout 30m
-
-# ---------------------------------------------------------------------------
-# e2e-published — same journey, but phase 2 installs the data plane with
-#   scripts/tenant-tf.sh (the E2E_DEPLOY_CMD / E2E_DESTROY_CMD harness hooks)
-#   from PUBLISHED charts (E2E_CHART_REGISTRY, E2E_CHART_VERSION) and the images
-#   published with them. The harness supplies TENANT and TFVARS_FILE.
-#
-#   Requires: the shared cluster + control plane already running, published
-#   charts reachable at E2E_CHART_REGISTRY, and an existing bucket on an
-#   S3-compatible store. E2E_OBJECT_STORE_CIDRS is optional (default: the
-#   endpoint's host, resolved on this machine). Example:
-#     make e2e-published \
-#       E2E_CHART_REGISTRY=ghcr.io/allodium-co/dataplane/charts \
-#       E2E_CHART_VERSION=0.1.0 \
-#       E2E_S3_ENDPOINT=https://s3.example.internal:9000 \
-#       E2E_S3_ACCESS_KEY=… E2E_S3_SECRET_KEY=… \
-#       E2E_S3_BUCKET=acme-lakehouse
-# ---------------------------------------------------------------------------
-e2e-published:
-	@test -n "$(E2E_CHART_REGISTRY)" || { echo "usage: make e2e-published E2E_CHART_REGISTRY=<oci-host/path> E2E_CHART_VERSION=<semver>" >&2; echo "  (registry must host the PUBLISHED allodium-dataplane-{compute,storage} charts)" >&2; exit 1; }
-	@test -n "$(E2E_CHART_VERSION)"  || { echo "usage: make e2e-published E2E_CHART_REGISTRY=<oci-host/path> E2E_CHART_VERSION=<semver>" >&2; exit 1; }
-	@cd platform/ui && \
-	E2E_DEPLOY_CMD='bash $(CURDIR)/scripts/tenant-tf.sh apply' \
-	E2E_DESTROY_CMD='bash $(CURDIR)/scripts/tenant-tf.sh destroy' \
-	CHART_REGISTRY='$(E2E_CHART_REGISTRY)' \
-	CHART_VERSION='$(E2E_CHART_VERSION)' \
-	KUBE_CONTEXT='$(KUBE_CONTEXT)' \
-	CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
-	S3_ENDPOINT='$(E2E_S3_ENDPOINT)' \
-	S3_ACCESS_KEY_ID='$(E2E_S3_ACCESS_KEY)' \
-	S3_SECRET_ACCESS_KEY='$(E2E_S3_SECRET_KEY)' \
-	S3_BUCKET='$(E2E_S3_BUCKET)' \
-	OBJECT_STORE_CIDRS='$(E2E_OBJECT_STORE_CIDRS)' \
-	go test -tags e2e ./test/e2e -run TestProvisioningJourney -v -count=1 -timeout 30m
-
-# ---------------------------------------------------------------------------
-# smoke-test — end-to-end enrollment flow test.
-# Requires: the shared cluster + control plane (`make up`) already running.
-# ---------------------------------------------------------------------------
-smoke-test:
-	@bash scripts/smoke-test.sh
 
 # ---------------------------------------------------------------------------
 # arch-test — run P0 architecture tests in unit mode (no k8s required).
