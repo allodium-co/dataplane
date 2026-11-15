@@ -16,10 +16,8 @@
 #     at any Vault — data-plane has zero coupling to control-plane's Vault
 #     in any environment, including local kind (see local/'s comment).
 #   - A value belongs here only if it is IDENTICAL across local, dev, uat, and
-#     prd today — e.g. the in-tenant-namespace Service DNS names this compute
-#     umbrella chart's own subcharts share (polaris/agent always land in the
-#     same tenant-* namespace, in every environment, per this chart's own
-#     dependency topology).
+#     prd today. A value that is also identical for Terraform module installs
+#     belongs in the umbrella chart's own values.yaml instead.
 #   - s3.* endpoint/accessKey/secretKey are left "" here on purpose: the object
 #     store is an external, customer-provided dependency in every environment
 #     except local/ (which is the ONLY overlay allowed to reference MinIO).
@@ -53,22 +51,6 @@ allodium-agent:
   controlPlaneUrl: ""     # your hosted control plane gRPC endpoint — wire parameter (CONTROL_PLANE_ENDPOINT), deploy-time input
   agentId: ""             # assigned when customer is provisioned — deploy-time input
   tenantId: ""
-  compute:
-    # polaris and the agent always land in the same tenant-* namespace in
-    # every environment (this compute chart's own file:// dependency
-    # topology, see Chart.yaml), so the unqualified in-namespace Service name
-    # is universal, not local-only.
-    icebergRestUrl: "http://polaris:8181/api/catalog"
-    # Polaris principal-role OAuth scope convention — fixed by the catalog's
-    # own security model, not environment-specific.
-    icebergScope: "PRINCIPAL_ROLE:ALL"
-    # No sparkImage override here: the allodium-agent chart's own default
-    # (compute.sparkImage: "") derives the published image from
-    # compute.sparkImageRepository + .Chart.AppVersion, which
-    # scripts/publish-charts.sh stamps to the release version. Pinning a
-    # version here would point at a tag that never exists once the release
-    # moves past it. local/ overrides sparkImage to the localhost/*-built
-    # image.
 
 networkPolicy:
   # CROSS-CLUSTER egress: the control plane runs in a SEPARATE cluster, so the

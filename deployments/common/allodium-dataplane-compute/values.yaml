@@ -28,6 +28,10 @@ polaris:
 allodium-agent:
   enabled: false
   fullnameOverride: agent
+  # Polaris is installed by this chart as Service polaris in the agent's namespace.
+  compute:
+    icebergRestUrl: "http://polaris:8181/api/catalog"
+    icebergScope: "PRINCIPAL_ROLE:ALL"
 
 # NetworkPolicy: enforce the cp/dp boundary (requires a CNI that supports it,
 # e.g. Calico — installed by 'make cluster').
