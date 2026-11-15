@@ -135,7 +135,7 @@ provider "helm" {
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
 | `jwks_uri` or `jwks_json` | The keys the access tokens are signed with; set at least one. `jwks_uri` is the HTTPS JWKS endpoint, fetched live so key rotation needs no redeploy (see "Egress"). `jwks_json` is a static JWKS document as a raw JSON string (RFC 7517), PUBLIC keys only. `jwks_uri` takes precedence when both are set. The plan fails when neither is set. Polaris validates users' tokens on the catalog route (`catalog.<dataplane_domain>`) only with a live `jwks_uri`: with `jwks_json` alone, warehouses work but every catalog request is refused with 401. |
-| `catalog_admin_group` | The IdP group that administers the catalog from day one, like a Databricks metastore admin (e.g. `lakehouse-admins`). 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
+| `catalog_admin_group` | The IdP group that administers the catalog from day one, like a Databricks metastore admin (e.g. `lakehouse-admins`). Your own choice, set in your `terraform.tfvars`: the control plane neither stores nor issues it. 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
 | `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
@@ -262,7 +262,10 @@ browser requests from.
 What each user can see and do in the catalog is decided by Polaris RBAC.
 Polaris starts with no role for your users, so `catalog_admin_group` names
 the one IdP group that administers the catalog from the first install, like
-a Databricks metastore admin. On every install and upgrade the Polaris
+a Databricks metastore admin. You set it in your own Terraform configuration
+(`terraform.tfvars`, next to the issued `allodium-<workspace>.auto.tfvars`):
+who administers your catalog is yours to decide, so the control plane
+neither stores nor issues it. On every install and upgrade the Polaris
 bootstrap Job makes sure that:
 
 - a Polaris principal role named exactly `catalog_admin_group` exists, with
@@ -276,6 +279,10 @@ bootstrap Job makes sure that:
   `catalog_admin` can create and drop namespaces and tables, read and write
   them, and grant privileges on the catalog to catalog roles and catalog
   roles to existing principal roles.
+
+Each gateway replica caches the list of marked principal roles for its
+identity-sync TTL (5 minutes by default), so after the Job first marks the
+role, the group's members may wait up to that long before they get it.
 
 The group administers the catalog, not Polaris: its members cannot create
 principals or principal roles. The gateway creates each user's principal

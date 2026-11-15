@@ -145,7 +145,7 @@ variable "jwks_uri" {
 }
 
 variable "catalog_admin_group" {
-  description = "[tier-specific] IdP group that administers this tier's catalog from day one, like a Databricks metastore admin. From the downloaded allodium-<workspace>.auto.tfvars file."
+  description = "[tier-specific] IdP group that administers this tier's catalog from day one, like a Databricks metastore admin. Set in this tier's tfvars; the control plane does not issue it."
   type        = string
 }
 

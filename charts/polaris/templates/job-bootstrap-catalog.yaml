@@ -187,64 +187,6 @@ spec:
                 "$API/api/management/v1/catalogs/$CATALOG/catalog-roles/catalog_admin/grants" \
                 -d '{"type":"catalog","privilege":"CATALOG_MANAGE_CONTENT"}' || true
 
-              {{- if .Values.catalog.adminGroup }}
-              # ---------------------------------------------------------------
-              # The customer's catalog admin group. The gateway's identity sync
-              # gives a user every principal role marked allodium.idp-group=true
-              # that is named in the user's groups claim, so this role carries
-              # catalog_admin to the group: CATALOG_MANAGE_ACCESS and
-              # CATALOG_MANAGE_METADATA, granted by Polaris when it creates the
-              # catalog, and CATALOG_MANAGE_CONTENT, granted above. Nothing is
-              # revoked: a group named on an earlier run keeps its role.
-              # ---------------------------------------------------------------
-
-              ADMIN_ROLE_URL="$API/api/management/v1/principal-roles/$CATALOG_ADMIN_GROUP"
-              STAGE="reading principal role $CATALOG_ADMIN_GROUP"
-              RESP=$(curl -s -w '\n%{http_code}' \
-                -H "Authorization: Bearer $TOKEN" "$ADMIN_ROLE_URL")
-              CODE=$(printf '%s\n' "$RESP" | tail -n 1)
-              BODY=$(printf '%s\n' "$RESP" | sed '$d')
-              if [ "$CODE" = "404" ]; then
-                STAGE="creating principal role $CATALOG_ADMIN_GROUP"
-                curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principal-roles" \
-                  -d "$CATALOG_ADMIN_ROLE_JSON"
-                echo "Principal role $CATALOG_ADMIN_GROUP created."
-              elif [ "$CODE" = "200" ]; then
-                # A role of that name made outside this job may carry grants
-                # nobody meant to give the IdP group, so it is not adopted.
-                if printf '%s' "$BODY" | grep -Eq '"allodium\.idp-group"[[:space:]]*:[[:space:]]*"true"'; then
-                  echo "Principal role $CATALOG_ADMIN_GROUP already marked allodium.idp-group=true."
-                else
-                  echo "ERROR: principal role $CATALOG_ADMIN_GROUP exists but is not marked allodium.idp-group=true." >&2
-                  echo "Mark it yourself if its grants should go to the IdP group, or choose another catalog_admin_group." >&2
-                  exit 1
-                fi
-              else
-                echo "ERROR: reading principal role $CATALOG_ADMIN_GROUP returned HTTP $CODE: $BODY" >&2
-                exit 1
-              fi
-
-              # Polaris's JDBC store fails a repeated grant on its primary key,
-              # so assign only when the role is not already there.
-              STAGE="assigning catalog_admin on $CATALOG to principal role $CATALOG_ADMIN_GROUP"
-              ASSIGNED=$(curl -sf --fail-with-body \
-                -H "Authorization: Bearer $TOKEN" \
-                "$ADMIN_ROLE_URL/catalog-roles/$CATALOG")
-              if printf '%s' "$ASSIGNED" | grep -q '"name":"catalog_admin"'; then
-                echo "catalog_admin on $CATALOG already assigned to $CATALOG_ADMIN_GROUP."
-              else
-                curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$ADMIN_ROLE_URL/catalog-roles/$CATALOG" \
-                  -d '{"catalogRole":{"name":"catalog_admin"}}'
-                echo "catalog_admin on $CATALOG assigned to $CATALOG_ADMIN_GROUP."
-              fi
-              {{- end }}
-
               {{- if .Values.trino.principal.enabled }}
               # ---------------------------------------------------------------
               # Dedicated Trino service principal (non-root, least privilege).
@@ -495,6 +437,66 @@ spec:
                   exit 1
                 fi
                 echo "Identity-sync principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
+              fi
+              {{- end }}
+
+              {{- if .Values.catalog.adminGroup }}
+              # ---------------------------------------------------------------
+              # The customer's catalog admin group. The gateway's identity sync
+              # gives a user every principal role marked allodium.idp-group=true
+              # that is named in the user's groups claim, so this role carries
+              # catalog_admin to the group: CATALOG_MANAGE_ACCESS and
+              # CATALOG_MANAGE_METADATA, granted by Polaris when it creates the
+              # catalog, and CATALOG_MANAGE_CONTENT, granted above. Nothing is
+              # revoked: a group named on an earlier run keeps its role. Last,
+              # so a refusal here never stops the credentials above being
+              # written on a fresh install.
+              # ---------------------------------------------------------------
+
+              ADMIN_ROLE_URL="$API/api/management/v1/principal-roles/$CATALOG_ADMIN_GROUP"
+              STAGE="reading principal role $CATALOG_ADMIN_GROUP"
+              RESP=$(curl -s -w '\n%{http_code}' \
+                -H "Authorization: Bearer $TOKEN" "$ADMIN_ROLE_URL")
+              CODE=$(printf '%s\n' "$RESP" | tail -n 1)
+              BODY=$(printf '%s\n' "$RESP" | sed '$d')
+              if [ "$CODE" = "404" ]; then
+                STAGE="creating principal role $CATALOG_ADMIN_GROUP"
+                curl -sf --fail-with-body \
+                  -H "Authorization: Bearer $TOKEN" \
+                  -H "Content-Type: application/json" \
+                  -X POST "$API/api/management/v1/principal-roles" \
+                  -d "$CATALOG_ADMIN_ROLE_JSON"
+                echo "Principal role $CATALOG_ADMIN_GROUP created."
+              elif [ "$CODE" = "200" ]; then
+                # A role of that name made outside this job may carry grants
+                # nobody meant to give the IdP group, so it is not adopted.
+                if printf '%s' "$BODY" | grep -Eq '"allodium\.idp-group"[[:space:]]*:[[:space:]]*"true"'; then
+                  echo "Principal role $CATALOG_ADMIN_GROUP already marked allodium.idp-group=true."
+                else
+                  echo "ERROR: principal role $CATALOG_ADMIN_GROUP exists but is not marked allodium.idp-group=true." >&2
+                  echo "Mark it yourself if its grants should go to the IdP group, or choose another catalog_admin_group." >&2
+                  exit 1
+                fi
+              else
+                echo "ERROR: reading principal role $CATALOG_ADMIN_GROUP returned HTTP $CODE: $BODY" >&2
+                exit 1
+              fi
+
+              # Polaris's JDBC store fails a repeated grant on its primary key,
+              # so assign only when the role is not already there.
+              STAGE="assigning catalog_admin on $CATALOG to principal role $CATALOG_ADMIN_GROUP"
+              ASSIGNED=$(curl -sf --fail-with-body \
+                -H "Authorization: Bearer $TOKEN" \
+                "$ADMIN_ROLE_URL/catalog-roles/$CATALOG")
+              if printf '%s' "$ASSIGNED" | grep -q '"name":"catalog_admin"'; then
+                echo "catalog_admin on $CATALOG already assigned to $CATALOG_ADMIN_GROUP."
+              else
+                curl -sf --fail-with-body \
+                  -H "Authorization: Bearer $TOKEN" \
+                  -H "Content-Type: application/json" \
+                  -X PUT "$ADMIN_ROLE_URL/catalog-roles/$CATALOG" \
+                  -d '{"catalogRole":{"name":"catalog_admin"}}'
+                echo "catalog_admin on $CATALOG assigned to $CATALOG_ADMIN_GROUP."
               fi
               {{- end }}
 

@@ -121,7 +121,7 @@ variable "jwks_uri" {
 }
 
 variable "catalog_admin_group" {
-  description = "IdP group that administers the catalog from day one, like a Databricks metastore admin: its members get the catalog's catalog_admin role (from your downloaded allodium-<workspace>.auto.tfvars)"
+  description = "IdP group that administers the catalog from day one, like a Databricks metastore admin: its members get the catalog's catalog_admin role. Set it in your terraform.tfvars; the control plane does not issue it."
   type        = string
 }
 

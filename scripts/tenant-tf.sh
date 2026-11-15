@@ -17,6 +17,9 @@
 #   S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY   the object store
 # Optional env:
 #   S3_REGION            object store region (default: the module's)
+#   CATALOG_ADMIN_GROUP  IdP group that administers the catalog (default
+#                        lakehouse-admins). The customer's own input: the
+#                        issued tfvars never carries it.
 #   KUBE_CONTEXT         kubeconfig context (default kind-allodium)
 #   AGENT_IMAGE          agent image as repository:tag (default: published)
 #   SPARK_IMAGE          Spark Connect image as repository:tag (default: published)
@@ -44,6 +47,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TF_ROOT="${TF_ROOT:-$REPO_ROOT/terraform/harness/e2e-local}"
 KUBE_CONTEXT="${KUBE_CONTEXT:-kind-allodium}"
 CONTROLPLANE_DIR="${CONTROLPLANE_DIR:-$REPO_ROOT/../controlplane}"
+CATALOG_ADMIN_GROUP="${CATALOG_ADMIN_GROUP:-lakehouse-admins}"
 TLS_SECRET_NAME="dataplane-tls"
 
 : "${TENANT:?TENANT not set}"
@@ -177,6 +181,7 @@ args=(
   -var "api_server_cidrs=$(hcl_list "$api_server_cidrs")"
   -var "object_store_cidrs=$(hcl_list "$object_store_cidrs")"
   -var "tls={secret_name=\"$TLS_SECRET_NAME\"}"
+  -var "catalog_admin_group=$CATALOG_ADMIN_GROUP"
 )
 if [ -n "${AGENT_IMAGE:-}" ]; then
   args+=(-var "$(image_var agent_image "$AGENT_IMAGE")")

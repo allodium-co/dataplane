@@ -171,6 +171,17 @@ tests:
           path: spec.template.spec.containers[0].command[2]
           pattern: '-X PUT "\$ADMIN_ROLE_URL/catalog-roles/\$CATALOG" \\\s+-d ''\{"catalogRole":\{"name":"catalog_admin"\}\}'''
 
+  - it: handles the catalog admin group after every credential is written
+    # A refusal in the admin-group block must not stop a fresh install's
+    # credentials reaching the Secret.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)trino-credential.*spark-credential.*identity-sync-credential.*ADMIN_ROLE_URL='
+
   - it: never gives the catalog admin group service_admin
     # Principal management stays the identity sync's.
     template: templates/job-bootstrap-catalog.yaml
@@ -216,7 +227,7 @@ tests:
           any: true
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: 'CATALOG_ADMIN|ADMIN_ROLE_URL|role_props'
+          pattern: 'CATALOG_ADMIN|ADMIN_ROLE_URL'
 
   - it: refuses a group that does not start with a letter or digit
     template: templates/job-bootstrap-catalog.yaml
@@ -278,3 +289,20 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: 'catalog\.adminGroup must not be "spark-catalog-writer"'
+
+  - it: refuses ALL as the catalog admin group
+    # Polaris reads PRINCIPAL_ROLE:ALL as every role a principal holds.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: ALL
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup must not be "ALL"'
+
+  - it: refuses the Trino principal's role as the catalog admin group
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: trino-catalog-reader
+    asserts:
+      - failedTemplate:
+          errorPattern: 'catalog\.adminGroup must not be "trino-catalog-reader"'

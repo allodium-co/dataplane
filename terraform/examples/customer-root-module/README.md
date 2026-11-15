@@ -16,7 +16,7 @@ terraform apply
 ```
 
 Two tfvars files are auto-loaded together: `terraform.tfvars` (infra
-settings you supply — S3, Postgres, chart version) and
+settings you supply — S3, Postgres, chart version, the catalog admin group) and
 `allodium-<workspace>.auto.tfvars` (workspace and tenant identity, including
 the `jwt_issuer` / `jwt_audience` / `jwks_uri` the auth gateway verifies
 tokens against — issued and
