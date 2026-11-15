@@ -72,19 +72,21 @@ trap cleanup EXIT
 # <labels> (comma-separated, may be empty) and append its KEY=EXIT lines to RAW.
 # nc -w3: 3-second connect timeout; exit 0 on success, non-zero on failure.
 probe() {
-  local name="$1" labels="egress-probe=$$${2:+,$2}" script="$3" out
-  out=$(kubectl run "${PROBE_PREFIX}-${name}" \
+  local name="$1" labels="egress-probe=$$${2:+,$2}" script="$3" pod out
+  pod="${PROBE_PREFIX}-${name}"
+  kubectl run "$pod" \
     --image=busybox:stable \
     --restart=Never \
     --labels="$labels" \
-    --attach --rm --quiet \
-    --pod-running-timeout=2m \
     -n "$COMPUTE_NS" \
-    --command -- sh -c "$script" 2>/dev/null) || true
+    --command -- sh -c "$script" >/dev/null 2>&1 || true
+  kubectl wait pod "$pod" -n "$COMPUTE_NS" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
+  out=$(kubectl logs "$pod" -n "$COMPUTE_NS" 2>/dev/null) || true
+  kubectl delete pod "$pod" -n "$COMPUTE_NS" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
   RAW+="$out"$'\n'
 }
 
-parse() { echo "$RAW" | grep "^${1}=" | cut -d= -f2 | tr -d '[:space:]'; }
+parse() { { echo "$RAW" | grep "^${1}=" || true; } | cut -d= -f2 | tr -d '[:space:]'; }
 
 check_blocked() {
   local key="$1" desc="$2"
