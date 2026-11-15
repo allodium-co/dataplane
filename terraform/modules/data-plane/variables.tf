@@ -56,6 +56,30 @@ variable "storage_class" {
   default     = ""
 }
 
+variable "storage_namespace" {
+  description = "Namespace the module creates for the allodium-dataplane-storage chart (Postgres). Must differ from compute_namespace: only Polaris, in the compute namespace, may reach Postgres. A DNS-1123 label, e.g. allodium-dataplane-storage."
+  type        = string
+  default     = "allodium-dataplane-storage"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.storage_namespace))
+    error_message = "storage_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "compute_namespace" {
+  description = "Namespace the module creates for the allodium-dataplane-compute chart (Polaris, the agent, the auth gateway, and the Trino warehouses and Spark Connect clusters your users create). Must differ from storage_namespace. A DNS-1123 label, e.g. allodium-dataplane-compute."
+  type        = string
+  default     = "allodium-dataplane-compute"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.compute_namespace))
+    error_message = "compute_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
 variable "control_plane_endpoint" {
   description = "gRPC endpoint of the hosted control plane agent server"
   type        = string
@@ -260,7 +284,7 @@ variable "workspace_origin" {
 variable "tls" {
   description = <<-EOT
     Source of the certificate for *.<dataplane_domain>. TLS is mandatory; there is no plaintext option. Set exactly one of:
-      secret_name  - an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace that holds a certificate for *.<dataplane_domain>.
+      secret_name  - an existing kubernetes.io/tls Secret in the compute namespace (compute_namespace) that holds a certificate for *.<dataplane_domain>.
       cert_manager - a cert-manager issuer (issuer_kind Issuer or ClusterIssuer, default ClusterIssuer; issuer_name required) that will issue that certificate.
     Example: { secret_name = "lakehouse-tls" } or { cert_manager = { issuer_name = "acme-ca" } }.
   EOT

@@ -7,7 +7,9 @@ control-plane credential.
 
 ## What it installs
 
-- Two namespaces: one for storage, one for compute.
+- Two namespaces: `storage_namespace` (default
+  `allodium-dataplane-storage`) and `compute_namespace` (default
+  `allodium-dataplane-compute`). They must differ.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
@@ -131,6 +133,8 @@ provider "helm" {
 | `s3_region` | `us-east-1` | S3 region. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
+| `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
+| `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace`. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
 | `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
 | `spark_allowed_priority_classes` | `[]` | PriorityClass names Spark executor pods may use. Executors run your users' code, so by default they get no priority class and run at priority 0: they can't preempt any pod at priority 0 or above, but can preempt pods with a negative priority. List your cluster's `globalDefault` PriorityClass if it has one, or every executor is refused. Every class listed lets users' code preempt lower-priority pods anywhere on the cluster. |
@@ -180,6 +184,12 @@ catalog's credentials in a Secret. NetworkPolicy sees the API server's
 endpoint address, not the `kubernetes` Service ClusterIP, so a CIDR that
 misses the endpoints blocks the agent.
 
+Storage and compute are separate namespaces by design: the compute namespace
+runs your users' code and an agent that can read Secrets there, so Postgres
+lives elsewhere. Postgres admits connections only from the Polaris server and
+its schema bootstrap Job in the compute namespace, on 5432, and those are the
+only compute pods allowed egress to it.
+
 The allows around the auth gateway:
 
 - Trino warehouse coordinators admit traffic on Trino's port only from the
@@ -204,8 +214,8 @@ Your browser reaches each data-plane service directly at
 certificate for `*.<dataplane_domain>`. TLS is mandatory: there is no
 plaintext option. Provide the certificate in one of two ways through `tls`:
 
-- `secret_name`: an existing `kubernetes.io/tls` Secret in the
-  `allodium-dataplane-compute` namespace that holds a certificate (and key)
+- `secret_name`: an existing `kubernetes.io/tls` Secret in the compute
+  namespace (`compute_namespace`) that holds a certificate (and key)
   for `*.<dataplane_domain>`. You create and rotate it.
 - `cert_manager`: the name and kind (`ClusterIssuer`, the default, or
   `Issuer`) of a cert-manager issuer in your cluster that issues the

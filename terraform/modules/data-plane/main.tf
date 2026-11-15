@@ -24,14 +24,25 @@ locals {
     var.spark_image.repository != "" ? { sparkImageRepository = var.spark_image.repository } : {},
     var.spark_image.tag != "" ? { sparkImageTag = var.spark_image.tag } : {},
   )
+
+  postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
 }
 
 resource "kubernetes_namespace" "pl_storage" {
-  metadata { name = "allodium-dataplane-storage" }
+  metadata { name = var.storage_namespace }
 }
 
 resource "kubernetes_namespace" "pl_compute" {
-  metadata { name = "allodium-dataplane-compute" }
+  metadata { name = var.compute_namespace }
+
+  lifecycle {
+    # Checked here because it spans two variables, which a variable's own
+    # validation can't do before Terraform 1.9.
+    precondition {
+      condition     = var.storage_namespace != var.compute_namespace
+      error_message = "storage_namespace and compute_namespace must differ. Postgres must not share a namespace with the agent and your users' Trino and Spark pods."
+    }
+  }
 }
 
 # Matches charts/allodium-agent's default controlPlaneTokenSecret (name:
@@ -87,6 +98,9 @@ resource "helm_release" "pl_storage" {
           adminPassword = var.postgres_password
           createSecret  = true
         }
+        networkPolicy = {
+          clientNamespace = kubernetes_namespace.pl_compute.metadata[0].name
+        }
       }
     })
   ]
@@ -114,7 +128,7 @@ resource "helm_release" "pl_compute" {
         persistence = {
           type = "relational-jdbc"
           postgres = {
-            host           = "postgres.allodium-dataplane-storage.svc.cluster.local"
+            host           = local.postgres_host
             port           = 5432
             database       = "polaris_db"
             username       = "pgadmin"
@@ -123,7 +137,7 @@ resource "helm_release" "pl_compute" {
         }
         waitForPostgres = {
           enabled = true
-          host    = "postgres.allodium-dataplane-storage.svc.cluster.local"
+          host    = local.postgres_host
           port    = 5432
         }
         # Polaris verifies the user tokens the gateway forwards from
@@ -146,6 +160,7 @@ resource "helm_release" "pl_compute" {
         controlPlaneUrl = var.control_plane_endpoint
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
+        k8sNamespace    = kubernetes_namespace.pl_compute.metadata[0].name
         # The same Secret as polaris.oidc.caSecretRef above.
         controlPlaneTlsCaBundleSecretRef = local.control_plane_ca_ref
         # The agent writes the gateway's per-warehouse routes for this domain,
@@ -205,6 +220,7 @@ resource "helm_release" "pl_compute" {
         apiServer = {
           cidrs = var.api_server_cidrs
         }
+        storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
       }
       # Browser access through the auth gateway at <name>.<dataplane_domain>:
       # the gateway (Envoy and the token verifier), its Valkey replay cache

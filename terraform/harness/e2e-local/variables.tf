@@ -59,6 +59,18 @@ variable "storage_class" {
   default     = ""
 }
 
+variable "storage_namespace" {
+  description = "Namespace for the storage chart (Postgres); must differ from compute_namespace"
+  type        = string
+  default     = "allodium-dataplane-storage"
+}
+
+variable "compute_namespace" {
+  description = "Namespace for the compute chart (Polaris, the agent); must differ from storage_namespace"
+  type        = string
+  default     = "allodium-dataplane-compute"
+}
+
 # Images (empty = the images published with chart_version) -------------------
 
 variable "agent_image" {

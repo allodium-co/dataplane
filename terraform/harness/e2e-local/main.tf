@@ -52,6 +52,9 @@ module "data_plane" {
   postgres_password = var.postgres_password
   storage_class     = var.storage_class
 
+  storage_namespace = var.storage_namespace
+  compute_namespace = var.compute_namespace
+
   control_plane_endpoint = var.control_plane_endpoint
   # Co-located harness: the control plane runs in the SAME kind cluster, so the
   # agent dials in-cluster service DNS and the empty list makes the chart fall back

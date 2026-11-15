@@ -23,6 +23,16 @@ service:
   type: ClusterIP
   port: 5432
 
+# --- Network Policy ---
+# Postgres admits only the Polaris server and schema bootstrap Job
+# (templates/networkpolicy.yaml).
+networkPolicy:
+  # Namespace Polaris runs in: the allodium-dataplane-compute install.
+  clientNamespace: allodium-dataplane-compute
+  # app.kubernetes.io/name of the Polaris pods. Set it to polaris.nameOverride
+  # when the compute install sets one.
+  clientName: polaris
+
 # --- Database Specifics ---
 database:
   initialDatabaseName: "lakehouse_db"

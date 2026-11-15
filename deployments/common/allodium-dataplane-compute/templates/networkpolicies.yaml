@@ -30,7 +30,8 @@ is.
 {{- /*
   The Polaris subchart's values, coalesced with its defaults. Its pods carry
   polaris.selectorLabels (name, instance) plus a component label: server for
-  the Deployment, bootstrap for the catalog bootstrap Job. The fallbacks
+  the Deployment, bootstrap for the catalog bootstrap Job, schema-bootstrap
+  for the schema bootstrap Job. The fallbacks
   mirror the subchart's defaults, as the gateway's polarisUrl does
   (_gateway.tpl), so the policy and the gateway agree on the port.
 */}}
@@ -58,10 +59,9 @@ spec:
 #     admits only what an allow policy names. The full ingress allowlist is
 #     the gateway's ingress-controller allow (#6b), spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
-#     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
-#     Polaris server allow (#14), plus the Postgres subchart's own
-#     allow-ingress policy. The Polaris subchart's own policy is off in this
-#     umbrella (polaris.networkPolicy.enabled); #14 replaces it. #6b and #13
+#     executor same-namespace allow (#12), the gateway Valkey allow (#13) and
+#     the Polaris server allow (#14). The Polaris subchart's own policy is off
+#     in this umbrella (polaris.networkPolicy.enabled); #14 replaces it. #6b and #13
 #     render only with the gateway. Any new pod that takes traffic from
 #     another pod needs its own allow, or this policy silently drops it.
 #     Kubelet probes and kubectl port-forward are not affected under Calico.
@@ -76,7 +76,7 @@ spec:
     - Ingress
 ---
 # 2. Allow intra-namespace egress so services in the same tenant can talk
-#    (Polaris↔Postgres, Trino↔Polaris, Agent→Spark, etc.). This also covers
+#    (Trino→Polaris, Agent→Spark, etc.). This also covers
 #    the auth gateway's calls to the warehouse coordinators and to its Valkey:
 #    both are in this namespace, so the gateway needs no egress rule of its
 #    own for them. What those pods admit is decided on the ingress side (#11,
@@ -93,6 +93,39 @@ spec:
   egress:
     - to:
         - podSelector: {}
+---
+# 2b. Allow the Polaris server and schema bootstrap Job to reach Postgres in
+#     the storage namespace (networkPolicy.storageNamespace), on 5432. No
+#     other pod here may leave the namespace for Postgres.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-polaris-postgres-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $polarisName }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: In
+        values:
+          - server
+          - schema-bootstrap
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
 ---
 # 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. Since
 #    the agent always dials THROUGH the CP's gRPC ingress
@@ -427,8 +460,7 @@ spec:
 #     Every port but 15003 is open, not only the Envoy port, because the
 #     driver also serves driver<->executor RPC and the block manager on ports
 #     the JVM assigns at runtime, which can't be listed here.
-#     Sources are limited to pods in this namespace (executors, engines),
-#     the same pattern as postgres-allow-ingress.
+#     Sources are limited to pods in this namespace (executors, engines).
 #     Rendered outside networkPolicy.enabled on purpose: closing 15003 is part
 #     of Spark Connect auth, not of the optional namespace lockdown, so a
 #     tenant that manages its own policies keeps it. With the lockdown off,
@@ -563,8 +595,8 @@ spec:
 #     (#1b) isolates executors and no other policy lets anything in. The
 #     ports can't be listed, the same reason #10 leaves the driver's ports
 #     open, so every port is open here, to pods in this namespace only (the
-#     driver, other executors): the same pattern as #10 and
-#     postgres-allow-ingress. Other namespaces, ingress-nginx included, can't
+#     driver, other executors): the same pattern as #10. Other namespaces,
+#     ingress-nginx included, can't
 #     reach executors.
 #     Rendered inside networkPolicy.enabled for the same reason as #11b. Unlike
 #     the driver's 15003 (#10), no executor port sits in front of an auth

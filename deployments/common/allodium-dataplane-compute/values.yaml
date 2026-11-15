@@ -96,6 +96,11 @@ networkPolicy:
   # pods run, or every request through the Ingress is dropped.
   ingressController:
     namespace: ingress-nginx
+  # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
+  # lockdown on, only the Polaris server and schema bootstrap Job may reach
+  # Postgres there (templates/networkpolicies.yaml #2b). Storage and compute
+  # must be separate namespaces.
+  storageNamespace: allodium-dataplane-storage
 
 # Browser access to the data plane. The browser reaches each service directly
 # at https://<name>.<domain>, through an auth gateway that serves every name

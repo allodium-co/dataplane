@@ -1,0 +1,80 @@
+suite: network policy
+templates:
+  - templates/networkpolicy.yaml
+tests:
+  - it: admits only the Polaris server and schema bootstrap Job from the compute namespace
+    # Storage and compute are separate namespaces so that the agent and users'
+    # code can't reach Postgres; one combined peer keeps both conditions ANDed.
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: allodium-dataplane-compute
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: polaris
+                    matchExpressions:
+                      - key: app.kubernetes.io/component
+                        operator: In
+                        values:
+                          - server
+                          - schema-bootstrap
+              ports:
+                - protocol: TCP
+                  port: 5432
+
+  - it: admits neither every pod in its own namespace nor the control plane
+    asserts:
+      - notContains:
+          path: spec.ingress
+          content:
+            from:
+              - podSelector: {}
+          any: true
+      - notContains:
+          path: spec.ingress
+          content:
+            from:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: allodium-controlplane
+          any: true
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 1
+
+  - it: honours a custom client namespace and Polaris name
+    set:
+      networkPolicy.clientNamespace: tenant-a-compute
+      networkPolicy.clientName: catalog
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[0].namespaceSelector.matchLabels
+          value:
+            kubernetes.io/metadata.name: tenant-a-compute
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels
+          value:
+            app.kubernetes.io/name: catalog
+
+  - it: fails to render without a client namespace
+    set:
+      networkPolicy.clientNamespace: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: networkPolicy.clientNamespace is required
