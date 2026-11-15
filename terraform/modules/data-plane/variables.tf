@@ -132,7 +132,7 @@ variable "compute_namespace" {
 }
 
 variable "control_plane_endpoint" {
-  description = "gRPC endpoint of the hosted control plane agent server"
+  description = "host:port of the control plane's agent gateway, as issued in the tfvars file. The agent always dials it over TLS, trusting the system roots or control_plane_ca_bundle."
   type        = string
 }
 

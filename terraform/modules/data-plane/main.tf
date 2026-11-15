@@ -195,6 +195,7 @@ resource "helm_release" "pl_compute" {
       "allodium-agent" = merge({
         enabled         = true
         controlPlaneUrl = var.control_plane_endpoint
+        controlPlaneTls = true
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
         k8sNamespace    = kubernetes_namespace.pl_compute.metadata[0].name
