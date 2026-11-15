@@ -38,7 +38,13 @@ spec:
           command:
             - sh
             - -c
-            - exec java -jar /deployments/polaris-admin-tool.jar bootstrap -r "$BOOTSTRAP_REALM" -c "$BOOTSTRAP_CREDENTIALS"
+            # A database that already holds the schema, e.g. on a reinstall over
+            # existing storage, is the state this Job exists to reach.
+            - |
+              out="$(java -jar /deployments/polaris-admin-tool.jar bootstrap -r "$BOOTSTRAP_REALM" -c "$BOOTSTRAP_CREDENTIALS" 2>&1)" && { echo "$out"; exit 0; }
+              echo "$out"
+              case "$out" in *"has already been bootstrapped"*) echo "schema already bootstrapped"; exit 0 ;; esac
+              exit 1
           env:
             - name: BOOTSTRAP_REALM
               value: {{ .Values.realm | quote }}
