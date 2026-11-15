@@ -175,6 +175,11 @@ variable "require_auth" {
   default     = false
 }
 
+variable "catalog_admin_group" {
+  description = "IdP group that administers the catalog. Not in the downloaded tfvars: it is the customer's own input, and scripts/tenant-tf.sh passes CATALOG_ADMIN_GROUP (default lakehouse-admins)."
+  type        = string
+}
+
 # Browser access ---------------------------------------------------------------
 
 variable "dataplane_domain" {

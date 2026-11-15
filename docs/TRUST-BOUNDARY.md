@@ -68,11 +68,19 @@ proof. This is a known gap, not a guarantee.
 
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
-principal and sets that principal's role assignments. For this the verifier
-holds a Polaris credential with `service_admin`, which is full catalog
-administration. This is a **documented bridge**, not the intended end state:
-Polaris 1.5 authorizes only principals it has stored, and has no narrower
-privilege for managing principals. Polaris generates the credential inside
+principal and sets that principal's role assignments. The catalog admin
+group, the one group with a role from the first install, is chosen in your
+own Terraform configuration and its role created by the data plane's Polaris
+bootstrap job; the control plane neither stores nor issues it. The gateway also answers the
+workspace UI's catalog list: Polaris 1.5 lets only `service_admin` list
+catalogs, so the verifier lists them and returns only those the user's own
+token may browse, asking Polaris once per catalog with that token. If any
+of those checks fails, the list fails; it never returns an unfiltered one.
+For both jobs the verifier holds a Polaris credential with `service_admin`,
+which is full catalog administration. This is a **documented bridge**, not
+the intended end state: Polaris 1.5 authorizes only principals it has
+stored, and has no narrower privilege for managing principals or listing
+catalogs. Polaris generates the credential inside
 your data plane, it never leaves it, and of the gateway's containers it is
 mounted only into the verifier, not into Envoy.
 

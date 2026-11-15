@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/authz/polaris"
 )
 
 type fakeReady bool
@@ -87,11 +89,12 @@ func httpGet(t *testing.T, url string) int {
 }
 
 func TestServeAnswersAndShutsDown(t *testing.T) {
-	ls := listeners{grpc: localListener(t), health: localListener(t)}
+	ls := listeners{grpc: localListener(t), health: localListener(t), catalogs: localListener(t)}
 	ping := &fakePinger{}
+	catalogs := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping) }()
+	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs) }()
 
 	conn, err := grpc.NewClient(ls.grpc.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -117,6 +120,9 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 	if got := httpGet(t, base+"/readyz"); got != http.StatusOK {
 		t.Fatalf("/readyz = %d", got)
 	}
+	if got := httpGet(t, "http://"+ls.catalogs.Addr().String()+"/"); got != http.StatusTeapot {
+		t.Fatalf("catalog list server = %d, want the catalogs handler's answer", got)
+	}
 
 	cancel()
 	select {
@@ -133,9 +139,18 @@ func TestServeReturnsServerFailure(t *testing.T) {
 	health := localListener(t)
 	_ = health.Close() // Serve fails at once on a closed listener
 	ls := listeners{grpc: localListener(t), health: health}
-	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{})
+	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil)
 	if err == nil {
 		t.Fatal("serve must return the failed server's error")
+	}
+}
+
+func TestServeWithoutTheCatalogList(t *testing.T) {
+	ls := listeners{grpc: localListener(t), health: localListener(t)}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil); err != nil {
+		t.Fatalf("serve = %v, want nil", err)
 	}
 }
 
@@ -195,6 +210,17 @@ func TestRunWiringErrors(t *testing.T) {
 			name: "health port cannot be bound",
 			edit: func(cfg *Config) { cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "256.0.0.1:1" },
 			want: "AUTHZ_HEALTH_ADDR",
+		},
+		{
+			name: "catalog list port cannot be bound",
+			edit: func(cfg *Config) {
+				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
+				cfg.IdentitySync = IdentitySyncConfig{
+					CatalogHost: "catalog.acme.internal", PolarisURL: "http://polaris:8181", CredentialFile: "/c",
+					CatalogsAddr: "256.0.0.1:1",
+				}
+			},
+			want: "AUTHZ_CATALOGS_ADDR",
 		},
 	}
 	for _, tc := range tests {
@@ -286,20 +312,25 @@ func TestEnableIdentitySync(t *testing.T) {
 
 	t.Run("disabled when not configured", func(t *testing.T) {
 		target := &recordingTarget{}
-		if err := enableIdentitySync(target, IdentitySyncConfig{}); err != nil {
+		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if len(target.calls) != 0 {
-			t.Fatalf("EnableIdentitySync called %v", target.calls)
+		if len(target.calls) != 0 || catalogs != nil {
+			t.Fatalf("EnableIdentitySync called %v, catalogs handler %v", target.calls, catalogs)
 		}
 	})
 	t.Run("enabled when configured, before the credential exists", func(t *testing.T) {
 		target := &recordingTarget{}
-		if err := enableIdentitySync(target, enabled); err != nil {
+		catalogs, err := enableIdentitySync(target, enabled)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if len(target.calls) != 1 || target.calls[0] != enabled.CatalogHost || target.sync == nil {
 			t.Fatalf("calls = %v, sync = %v", target.calls, target.sync)
+		}
+		if catalogs == nil {
+			t.Fatal("no catalog list handler")
 		}
 	})
 	t.Run("accepted by the real checker", func(t *testing.T) {
@@ -315,7 +346,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := enableIdentitySync(checker, enabled); err != nil {
+		if _, err := enableIdentitySync(checker, enabled); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -334,7 +365,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := enabled
 			tc.edit(&cfg)
-			if err := enableIdentitySync(tc.target, cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := enableIdentitySync(tc.target, cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want containing %q", err, tc.want)
 			}
 		})
@@ -352,7 +383,50 @@ func TestMainStartsWithIdentitySyncBeforeTheCredentialExists(t *testing.T) {
 	env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
 	env["AUTHZ_POLARIS_URL"] = "http://127.0.0.1:1"
 	env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = filepath.Join(t.TempDir(), "missing")
+	env["AUTHZ_CATALOGS_ADDR"] = "127.0.0.1:0"
 	if code := Main(cancelled, getenvFrom(env)); code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
+}
+
+// fakePolarisCatalogs issues a service token and answers the catalog listing
+// with code and body.
+func fakePolarisCatalogs(t *testing.T, code int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/catalog/v1/oauth/tokens" {
+			_, _ = w.Write([]byte(`{"access_token":"svc","expires_in":3600}`))
+			return
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestCatalogDirectory(t *testing.T) {
+	cred := writeFile(t, "id:secret")
+	t.Run("converts the listing", func(t *testing.T) {
+		srv := fakePolarisCatalogs(t, http.StatusOK, `{"catalogs":[{"name":"sales","type":"INTERNAL","properties":{"k":"v"},"storageConfigInfo":{}}]}`)
+		client, err := polaris.New(srv.URL, cred, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := catalogDirectory{client}.ListCatalogs(t.Context())
+		want := []app.Catalog{{Name: "sales", Type: "INTERNAL", Properties: map[string]string{"k": "v"}}}
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ListCatalogs = %#v, %v; want %#v", got, err, want)
+		}
+	})
+	t.Run("passes the error on", func(t *testing.T) {
+		srv := fakePolarisCatalogs(t, http.StatusInternalServerError, "")
+		client, err := polaris.New(srv.URL, cred, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := (catalogDirectory{client}).ListCatalogs(t.Context()); err == nil || got != nil {
+			t.Fatalf("ListCatalogs = %v, %v; want an error", got, err)
+		}
+	})
 }

@@ -11,15 +11,37 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
+	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
 )
 
-// The adapter cannot assert this itself without importing the use case, so
+// The adapter cannot assert these itself without importing the use case, so
 // the composition root, which imports both, does.
-var _ app.IdentityStore = (*polaris.Client)(nil)
+var (
+	_ app.IdentityStore    = (*polaris.Client)(nil)
+	_ app.CatalogDirectory = catalogDirectory{}
+)
+
+// catalogDirectory is the Polaris client as an app.CatalogDirectory: the
+// same client, and so the same cached service token, as the identity sync.
+type catalogDirectory struct {
+	*polaris.Client
+}
+
+func (d catalogDirectory) ListCatalogs(ctx context.Context) ([]app.Catalog, error) {
+	catalogs, err := d.Client.ListCatalogs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]app.Catalog, len(catalogs))
+	for i, c := range catalogs {
+		out[i] = app.Catalog(c)
+	}
+	return out, nil
+}
 
 const (
 	// replayPrefix namespaces the gateway's keys in Valkey.
@@ -55,7 +77,8 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // be reachable to start: until both are, /readyz reports 503 and checks
 // deny with 503. Polaris, when the identity sync is enabled, need not be
 // reachable either, and /readyz ignores it: its outage denies catalog
-// requests only, and must not take warehouse routes out of service.
+// requests and fails the catalog list only, and must not take warehouse
+// routes out of service.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -67,7 +90,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if err := enableIdentitySync(checker, cfg.IdentitySync); err != nil {
+	catalogs, err := enableIdentitySync(checker, cfg.IdentitySync)
+	if err != nil {
 		return err
 	}
 	ls, err := listen(ctx, cfg)
@@ -75,7 +99,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	keys.Start(ctx)
-	return serve(ctx, ls, checker, keys, store)
+	return serve(ctx, ls, checker, keys, store, catalogs)
 }
 
 // newKeySource builds the static or live key source cfg names.
@@ -112,32 +136,40 @@ type identitySyncTarget interface {
 }
 
 // enableIdentitySync wires the Polaris identity store into target when cfg
-// is enabled, and does nothing otherwise. No call reaches Polaris here: the
-// credential file is read on the first catalog request.
-func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig) error {
+// is enabled, and returns the catalog list handler, which uses the same
+// client. When cfg is not enabled it does nothing and returns no handler.
+// No call reaches Polaris here: the credential file is read on the first
+// catalog request.
+func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig) (http.Handler, error) {
 	if !cfg.Enabled() {
-		return nil
+		return nil, nil
 	}
-	store, err := polaris.New(cfg.PolarisURL, cfg.CredentialFile, nil)
+	client, err := polaris.New(cfg.PolarisURL, cfg.CredentialFile, nil)
 	if err != nil {
-		return wrap("AUTHZ_POLARIS_URL", err)
+		return nil, wrap("AUTHZ_POLARIS_URL", err)
 	}
-	sync, err := app.NewIdentitySync(store, cfg.TTL, nil)
+	sync, err := app.NewIdentitySync(client, cfg.TTL, nil)
 	if err != nil {
-		return wrap("AUTHZ_IDENTITY_SYNC_TTL", err)
+		return nil, wrap("AUTHZ_IDENTITY_SYNC_TTL", err)
 	}
 	if err := target.EnableIdentitySync(cfg.CatalogHost, sync); err != nil {
-		return wrap("AUTHZ_CATALOG_HOST", err)
+		return nil, wrap("AUTHZ_CATALOG_HOST", err)
+	}
+	lister, err := app.NewCatalogLister(catalogDirectory{client}, 0)
+	if err != nil {
+		return nil, err
 	}
 	slog.Info("authz: catalog identity sync enabled", "catalog_host", cfg.CatalogHost)
-	return nil
+	return catalogapi.NewHandler(lister, slog.Default()), nil
 }
 
+// listeners holds the bound ports. catalogs is nil when the catalog list is
+// not served.
 type listeners struct {
-	grpc, health net.Listener
+	grpc, health, catalogs net.Listener
 }
 
-// listen binds both ports before anything is served, so a port conflict is
+// listen binds every port before anything is served, so a port conflict is
 // a start-up error rather than a half-running gateway.
 func listen(ctx context.Context, cfg Config) (listeners, error) {
 	var lc net.ListenConfig
@@ -150,7 +182,23 @@ func listen(ctx context.Context, cfg Config) (listeners, error) {
 		_ = g.Close()
 		return listeners{}, wrap("AUTHZ_HEALTH_ADDR", err)
 	}
-	return listeners{grpc: g, health: h}, nil
+	c, err := listenCatalogs(ctx, lc, cfg.IdentitySync)
+	if err != nil {
+		_ = g.Close()
+		_ = h.Close()
+		return listeners{}, err
+	}
+	return listeners{grpc: g, health: h, catalogs: c}, nil
+}
+
+// listenCatalogs binds the catalog list's port when the sync is enabled,
+// and returns nil otherwise.
+func listenCatalogs(ctx context.Context, lc net.ListenConfig, cfg IdentitySyncConfig) (net.Listener, error) {
+	if !cfg.Enabled() {
+		return nil, nil
+	}
+	c, err := lc.Listen(ctx, "tcp", cfg.CatalogsAddr)
+	return c, wrap("AUTHZ_CATALOGS_ADDR", err)
 }
 
 // readiness is satisfied by *jwks.Source.
@@ -163,17 +211,20 @@ type pinger interface {
 	Ping(ctx context.Context) error
 }
 
-// serve runs the ext_authz gRPC server and the health server on ls until
-// ctx is done or either server fails, then shuts both down. It returns the
-// server failure, or nil after a requested shutdown.
-func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger) error {
+// serve runs the ext_authz gRPC server, the health server and, when ls has
+// its listener, the catalog list server until ctx is done or any server
+// fails, then shuts them all down. It returns the server failure, or nil
+// after a requested shutdown.
+func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs http.Handler) error {
 	g := grpc.NewServer()
 	hs := extauthz.Register(g, extauthz.New(checker, slog.Default()))
-	h := &http.Server{Handler: newHealthMux(keys, store), ReadHeaderTimeout: readHeaderTimeout}
+	servers := httpServers(ls, newHealthMux(keys, store), catalogs)
 
-	errc := make(chan error, 2)
+	errc := make(chan error, 1+len(servers))
 	go func() { errc <- g.Serve(ls.grpc) }()
-	go func() { errc <- h.Serve(ls.health) }()
+	for _, s := range servers {
+		go func() { errc <- s.srv.Serve(s.ln) }()
+	}
 	slog.Info("authz: serving", "grpc_addr", ls.grpc.Addr().String(), "health_addr", ls.health.Addr().String())
 
 	var err error
@@ -182,13 +233,34 @@ func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys rea
 	case err = <-errc:
 	}
 	hs.Shutdown()
-	shutdown(g, h)
+	shutdown(g, servers)
 	return err
 }
 
-// shutdown drains in-flight checks and probes, stopping the gRPC server
-// hard if the drain outlasts shutdownTimeout.
-func shutdown(g *grpc.Server, h *http.Server) {
+// httpServer is an HTTP server and the listener it serves on.
+type httpServer struct {
+	srv *http.Server
+	ln  net.Listener
+}
+
+// httpServers pairs the health handler, and the catalog list handler when
+// ls has its listener, with their listeners.
+func httpServers(ls listeners, health, catalogs http.Handler) []httpServer {
+	out := []httpServer{{srv: newHTTPServer(health), ln: ls.health}}
+	if ls.catalogs != nil {
+		out = append(out, httpServer{srv: newHTTPServer(catalogs), ln: ls.catalogs})
+		slog.Info("authz: serving the catalog list", "addr", ls.catalogs.Addr().String())
+	}
+	return out
+}
+
+func newHTTPServer(h http.Handler) *http.Server {
+	return &http.Server{Handler: h, ReadHeaderTimeout: readHeaderTimeout}
+}
+
+// shutdown drains in-flight checks, probes and catalog lists, stopping the
+// gRPC server hard if the drain outlasts shutdownTimeout.
+func shutdown(g *grpc.Server, servers []httpServer) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	stopped := make(chan struct{})
@@ -196,7 +268,9 @@ func shutdown(g *grpc.Server, h *http.Server) {
 		g.GracefulStop()
 		close(stopped)
 	}()
-	_ = h.Shutdown(ctx)
+	for _, s := range servers {
+		_ = s.srv.Shutdown(ctx)
+	}
 	select {
 	case <-stopped:
 	case <-ctx.Done():

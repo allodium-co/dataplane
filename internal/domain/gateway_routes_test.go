@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -469,6 +470,7 @@ func wantCatalogVirtualHost() map[string]any {
 				"match":           map[string]any{"safe_regex": map[string]any{"regex": testPrincipalRotateRegex}},
 				"direct_response": map[string]any{"status": float64(404)},
 			},
+			wantCatalogListRoute(),
 			forward("/api/catalog/"),
 			forward("/api/management/v1/"),
 		},
@@ -481,6 +483,19 @@ func wantCatalogVirtualHost() map[string]any {
 			"allow_credentials":         false,
 			"max_age":                   "600",
 		}},
+	}
+}
+
+func wantCatalogListRoute() map[string]any {
+	return map[string]any{
+		"match": map[string]any{
+			"path": "/api/allodium/v1/catalogs",
+			"headers": []any{map[string]any{
+				"name":         ":method",
+				"string_match": map[string]any{"safe_regex": map[string]any{"regex": "^(GET|OPTIONS)$"}},
+			}},
+		},
+		"route": map[string]any{"cluster": "authz-catalogs", "timeout": "60s"},
 	}
 }
 
@@ -568,8 +583,8 @@ func TestRenderGatewayRoutes_CatalogPresence(t *testing.T) {
 func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
-	if len(routes) != 6 {
-		t.Fatalf("catalog routes = %d, want 6", len(routes))
+	if len(routes) != 7 {
+		t.Fatalf("catalog routes = %d, want 7", len(routes))
 	}
 	cases := []struct {
 		name        string
@@ -583,6 +598,9 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 		{name: "matrix parameters are a 404", match: map[string]any{"safe_regex": map[string]any{"regex": ".*;.*"}}},
 		{name: "table storage access is a 404", match: map[string]any{"safe_regex": map[string]any{"regex": testStorageAccessRegex}}},
 		{name: "principal secret rotate and reset are a 404", match: map[string]any{"safe_regex": map[string]any{"regex": testPrincipalRotateRegex}}},
+		// Before the forwards, though neither prefix covers it: nothing
+		// added to them later may take the path from the verifier.
+		{name: "catalog list goes to the verifier", match: wantCatalogListRoute()["match"].(map[string]any), wantForward: true},
 		{name: "catalog API is forwarded", match: map[string]any{"prefix": "/api/catalog/"}, wantForward: true},
 		{name: "management API is forwarded", match: map[string]any{"prefix": "/api/management/v1/"}, wantForward: true},
 	}
@@ -597,7 +615,8 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 			if forwards != tc.wantForward || answers == tc.wantForward {
 				t.Errorf("route %d forwards=%v answers=%v, want forwards=%v", i, forwards, answers, tc.wantForward)
 			}
-			if tc.wantForward && !reflect.DeepEqual(r["request_headers_to_remove"], []any{"x-iceberg-access-delegation"}) {
+			toPolaris := tc.wantForward && r["route"].(map[string]any)["cluster"] == "catalog"
+			if toPolaris && !reflect.DeepEqual(r["request_headers_to_remove"], []any{"x-iceberg-access-delegation"}) {
 				t.Errorf("route %d request_headers_to_remove = %v, want the access delegation header", i, r["request_headers_to_remove"])
 			}
 			if !tc.wantForward && !reflect.DeepEqual(r["direct_response"], map[string]any{"status": float64(404)}) {
@@ -653,17 +672,115 @@ func TestRenderGatewayRoutes_CatalogBlockedPaths(t *testing.T) {
 
 func firstMatchingRoute(t *testing.T, routes []any, path string) map[string]any {
 	t.Helper()
+	r := routeFor(routes, "GET", path)
+	if r == nil {
+		t.Fatalf("%s matches no catalog route", path)
+	}
+	return r
+}
+
+// routeFor is the first route matching method and path, or nil, for the
+// match fields the agent renders. Envoy's safe_regex must match the whole
+// value, so each regex is anchored here.
+func routeFor(routes []any, method, path string) map[string]any {
 	for _, r := range routes {
-		m := r.(map[string]any)["match"].(map[string]any)
-		if prefix, ok := m["prefix"].(string); ok && strings.HasPrefix(path, prefix) {
-			return r.(map[string]any)
-		}
-		if re, ok := m["safe_regex"].(map[string]any); ok && regexp.MustCompile(re["regex"].(string)).MatchString(path) {
-			return r.(map[string]any)
+		route := r.(map[string]any)
+		m := route["match"].(map[string]any)
+		if pathMatches(m, path) && methodMatches(m, method) {
+			return route
 		}
 	}
-	t.Fatalf("%s matches no catalog route", path)
 	return nil
+}
+
+func pathMatches(m map[string]any, path string) bool {
+	if prefix, ok := m["prefix"].(string); ok {
+		return strings.HasPrefix(path, prefix)
+	}
+	if exact, ok := m["path"].(string); ok {
+		return path == exact
+	}
+	re := m["safe_regex"].(map[string]any)["regex"].(string)
+	return regexp.MustCompile("^(?:" + re + ")$").MatchString(path)
+}
+
+func methodMatches(m map[string]any, method string) bool {
+	headers, _ := m["headers"].([]any)
+	for _, h := range headers {
+		h := h.(map[string]any)
+		if h["name"] != ":method" {
+			continue
+		}
+		re := h["string_match"].(map[string]any)["safe_regex"].(map[string]any)["regex"].(string)
+		if !regexp.MustCompile("^(?:" + re + ")$").MatchString(method) {
+			return false
+		}
+	}
+	return true
+}
+
+// The catalog list is the verifier's for GET and the preflight on exactly
+// its path. Any other method or path under /api/allodium/ matches no route,
+// so Envoy answers 404 and neither the verifier nor Polaris sees it.
+func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
+	d, _ := renderWithCatalog(t, nil, testCatalog())
+	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
+	cases := []struct {
+		method, path string
+		wantCluster  string
+	}{
+		{method: "GET", path: "/api/allodium/v1/catalogs", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/catalogs", wantCluster: "authz-catalogs"},
+		{method: "HEAD", path: "/api/allodium/v1/catalogs"},
+		{method: "POST", path: "/api/allodium/v1/catalogs"},
+		{method: "PUT", path: "/api/allodium/v1/catalogs"},
+		{method: "DELETE", path: "/api/allodium/v1/catalogs"},
+		{method: "get", path: "/api/allodium/v1/catalogs"},
+		{method: "GET", path: "/api/allodium/v1/catalogs/"},
+		{method: "GET", path: "/api/allodium/v1/catalogs/sales"},
+		{method: "GET", path: "/api/allodium/v1/catalogsx"},
+		{method: "GET", path: "/api/allodium/v1/"},
+		{method: "GET", path: "/api/allodium/"},
+		{method: "GET", path: "/api/management/v1/catalogs", wantCluster: "catalog"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			r := routeFor(routes, tc.method, tc.path)
+			var got string
+			if r != nil {
+				action, ok := r["route"].(map[string]any)
+				if !ok {
+					t.Fatalf("matched %v, which forwards nowhere", r["match"])
+				}
+				got = action["cluster"].(string)
+			}
+			if got != tc.wantCluster {
+				t.Fatalf("cluster = %q, want %q", got, tc.wantCluster)
+			}
+		})
+	}
+}
+
+// The workspace UI calls the catalog list cross-origin with its token and
+// proof, so the catalog CORS policy must admit GET, the preflight and both
+// headers from the workspace origin.
+func TestRenderGatewayRoutes_CatalogCORSAdmitsTheCatalogList(t *testing.T) {
+	d, _ := renderWithCatalog(t, nil, testCatalog())
+	cors := d.virtualHosts(t)[0].(map[string]any)["typed_per_filter_config"].(map[string]any)["envoy.filters.http.cors"].(map[string]any)
+	if !reflect.DeepEqual(cors["allow_origin_string_match"], []any{map[string]any{"exact": testWorkspaceOrigin}}) {
+		t.Errorf("origins = %v", cors["allow_origin_string_match"])
+	}
+	for field, want := range map[string][]string{
+		"allow_methods": {"GET", "OPTIONS"},
+		"allow_headers": {"authorization", "dpop"},
+	} {
+		have := strings.Split(cors[field].(string), ", ")
+		for _, w := range want {
+			if !slices.Contains(have, w) {
+				t.Errorf("%s = %v, missing %s", field, have, w)
+			}
+		}
+	}
 }
 
 func TestRenderGatewayRoutes_CatalogCORSIsItsOwn(t *testing.T) {

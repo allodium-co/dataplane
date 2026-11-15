@@ -70,6 +70,8 @@ module "data_plane" {
   jwks_uri     = var.jwks_uri
   require_auth = var.require_auth
 
+  catalog_admin_group = var.catalog_admin_group
+
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls

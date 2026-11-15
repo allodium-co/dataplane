@@ -40,6 +40,10 @@ override S3_ENV_FILE := $(patsubst ~/%,$(HOME)/%,$(S3_ENV_FILE))
 AGENT_IMAGE := localhost/allodium-agent:latest
 SPARK_IMAGE := localhost/spark-connect:4.0.0
 
+# IdP group that administers the tenant's catalog. Set by the customer in their
+# own Terraform, never issued by the control plane, so it is not in TFVARS.
+CATALOG_ADMIN_GROUP ?= lakehouse-admins
+
 # Sibling controlplane checkout; scripts/tenant-tf.sh reads its agent-gateway
 # public certificate for the control-plane CA bundle.
 CONTROLPLANE_DIR ?= ../controlplane
@@ -71,9 +75,13 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 #   install the tenant with Terraform into tenant-<TENANT>-storage and
 #   tenant-<TENANT>-compute. Re-run it to apply chart or module changes.
 # Usage: make up-tenant TENANT=<name> TFVARS=<path>/allodium-<ws>.auto.tfvars
+#          [CATALOG_ADMIN_GROUP=<IdP group>]
 # Needs: the workspace's tfvars (create the workspace in the accounts UI and
 #   download it), ~/.config/allodium/s3/<TENANT>.env, and the images from
 #   make build-dataplane-images.
+# CATALOG_ADMIN_GROUP (default lakehouse-admins) names the IdP group whose
+#   members administer the catalog. It is the customer's own input, so the
+#   issued tfvars does not carry it.
 # ---------------------------------------------------------------------------
 up-tenant:
 	@test -n "$(TENANT)" -a -n "$(TFVARS)" || { \
@@ -91,6 +99,7 @@ up-tenant:
 	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
 	KUBE_CONTEXT='$(KUBE_CONTEXT)' CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' \
+	CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh apply
 
 # ---------------------------------------------------------------------------
@@ -106,7 +115,7 @@ down-tenant:
 	set -a && . "$(S3_ENV_FILE)" && set +a && \
 	TENANT='$(TENANT)' TFVARS_FILE='$(if $(TFVARS),$(abspath $(TFVARS)))' \
 	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
-	KUBE_CONTEXT='$(KUBE_CONTEXT)' \
+	KUBE_CONTEXT='$(KUBE_CONTEXT)' CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh destroy
 
 # ---------------------------------------------------------------------------

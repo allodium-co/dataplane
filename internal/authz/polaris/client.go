@@ -1,6 +1,9 @@
-// Package polaris is the auth gateway's identity store on Apache Polaris
-// 1.5: it creates catalog principals and assigns and revokes their principal
-// roles through the Polaris management API. It implements app.IdentityStore.
+// Package polaris is the auth gateway's client for Apache Polaris 1.5. As
+// the identity store (app.IdentityStore) it creates catalog principals and
+// assigns and revokes their principal roles through the management API. As
+// the catalog directory (app.CatalogDirectory, through a conversion in the
+// composition root) it lists catalogs and asks whether a user's own token
+// may browse one.
 //
 // Every error names the operation and an HTTP status or a transport failure,
 // never a principal or role name, a credential, a token or a response body:
@@ -49,6 +52,8 @@ const (
 	oauthScope = "PRINCIPAL_ROLE:ALL"
 	// managementPath is the management API root, relative to the base URL.
 	managementPath = "/api/management/v1"
+	// catalogAPIPath is the Iceberg REST API root, relative to the base URL.
+	catalogAPIPath = "/api/catalog/v1"
 )
 
 // Client is an app.IdentityStore on one Polaris. It authenticates with the
@@ -214,6 +219,75 @@ func (c *Client) RevokeRole(ctx context.Context, principal, role string) error {
 		return nil
 	}
 	return expect(op, status, http.StatusNoContent, http.StatusNotFound)
+}
+
+// Catalog is the part of a Polaris catalog entity a catalog list shows.
+// Everything else, such as its storage configuration, is never decoded.
+type Catalog struct {
+	Name       string            `json:"name"`
+	Type       string            `json:"type"`
+	Properties map[string]string `json:"properties"`
+}
+
+// ListCatalogs lists every catalog. Polaris 1.5 allows this to
+// service_admin only. The endpoint does not paginate: one response holds
+// every catalog.
+func (c *Client) ListCatalogs(ctx context.Context) ([]Catalog, error) {
+	const op = "list catalogs"
+	status, data, err := c.call(ctx, request{op: op, method: http.MethodGet, path: "/catalogs", keep: http.StatusOK})
+	if err != nil {
+		return nil, err
+	}
+	if err := expect(op, status, http.StatusOK); err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Catalogs *[]Catalog `json:"catalogs"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil || doc.Catalogs == nil {
+		return nil, fmt.Errorf("polaris: %s: malformed response", op)
+	}
+	return *doc.Catalogs, nil
+}
+
+// CanBrowse lists the namespaces at catalog's root with bearer, the user's
+// own access token, and reports whether Polaris allowed it: true on 200,
+// false on 403 (the token's principal lacks the privilege) or 404 (no such
+// catalog). Any other status is an error. The service token is never used
+// here, and a 401 is not retried: the token is the user's, not ours to
+// replace.
+//
+// A name that cannot be a path segment is reported as not browsable without
+// a call: no request through the gateway, whose paths are normalised, could
+// open it either.
+func (c *Client) CanBrowse(ctx context.Context, catalog, bearer string) (bool, error) {
+	const op = "probe catalog"
+	if bearer == "" {
+		return false, fmt.Errorf("polaris: %s: no bearer token", op)
+	}
+	seg, err := segment(catalog)
+	if err != nil {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+catalogAPIPath+"/"+seg+"/namespaces", http.NoBody)
+	if err != nil {
+		return false, fmt.Errorf("polaris: %s: cannot build request", op)
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Accept", "application/json")
+	status, _, err := c.exchange(req, 0)
+	if err != nil {
+		return false, fmt.Errorf("polaris: %s: %w", op, err)
+	}
+	if status == http.StatusForbidden || status == http.StatusNotFound {
+		return false, nil
+	}
+	if err := expect(op, status, http.StatusOK); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // errorType returns the type of a Polaris error response, or "" when data

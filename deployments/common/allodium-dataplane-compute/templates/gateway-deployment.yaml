@@ -187,6 +187,11 @@ spec:
               value: {{ $sync.polarisUrl | quote }}
             - name: AUTHZ_POLARIS_CREDENTIAL_FILE
               value: {{ printf "%s/%s" $syncDir $syncKey | quote }}
+            # The catalog list, on loopback only: it trusts that Envoy in
+            # this pod verified the request. Must equal the authz-catalogs
+            # cluster in gateway-envoy-config.yaml.
+            - name: AUTHZ_CATALOGS_ADDR
+              value: "127.0.0.1:9193"
             {{- end }}
           ports:
             - name: authz-health

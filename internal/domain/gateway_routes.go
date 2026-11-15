@@ -83,6 +83,19 @@ const (
 	// a browser admin take over the engines' principals or the identity
 	// sync's own.
 	gatewayCatalogPrincipalRotateRegex = `^/api/management/v1/principals/[^/]+/(rotate|reset)/?$`
+	// gatewayCatalogListPath is the gateway's own catalog list, answered by
+	// the verifier rather than Polaris, which lets only service_admin list
+	// catalogs. Matched exactly, and for GET and the CORS preflight only, so
+	// every other method or path under /api/allodium/ gets Envoy's 404.
+	gatewayCatalogListPath = "/api/allodium/v1/catalogs"
+	// gatewayCatalogListMethods must match the whole :method value. OPTIONS
+	// is there for the CORS filter, which answers a preflight only on a
+	// request that matches a route.
+	gatewayCatalogListMethods = "^(GET|OPTIONS)$"
+	// gatewayCatalogListCluster is the verifier's catalog list listener, a
+	// static cluster in the gateway chart's Envoy bootstrap, not one the
+	// agent renders.
+	gatewayCatalogListCluster = "authz-catalogs"
 	// gatewayCatalogAPIPrefix is the Iceberg REST catalog API.
 	gatewayCatalogAPIPrefix = "/api/catalog/"
 	// gatewayCatalogManagementPrefix is Polaris's management API (catalogs,
@@ -246,14 +259,25 @@ type route struct {
 	RequestHeadersToRemove []string        `json:"request_headers_to_remove,omitempty"`
 }
 
-// routeMatch carries either a prefix or a regex, never both.
+// routeMatch carries exactly one of a prefix, an exact path or a regex.
 type routeMatch struct {
-	Prefix    string        `json:"prefix,omitempty"`
-	SafeRegex *regexMatcher `json:"safe_regex,omitempty"`
+	Prefix    string          `json:"prefix,omitempty"`
+	Path      string          `json:"path,omitempty"`
+	SafeRegex *regexMatcher   `json:"safe_regex,omitempty"`
+	Headers   []headerMatcher `json:"headers,omitempty"`
 }
 
 type regexMatcher struct {
 	Regex string `json:"regex"`
+}
+
+type headerMatcher struct {
+	Name        string           `json:"name"`
+	StringMatch regexStringMatch `json:"string_match"`
+}
+
+type regexStringMatch struct {
+	SafeRegex regexMatcher `json:"safe_regex"`
 }
 
 type directResponse struct {
@@ -410,12 +434,13 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 	}
 }
 
-// gatewayCatalogVirtualHost routes Polaris's catalog and management APIs and
-// nothing else. The token endpoint, any path with a matrix parameter, and the
-// endpoints that hand out storage or principal credentials get a 404 from
-// Envoy before the forwarding routes are tried, and every other path gets
-// Envoy's 404 for matching no route, so Polaris's health and metrics
-// endpoints are never reachable from a browser.
+// gatewayCatalogVirtualHost routes Polaris's catalog and management APIs,
+// and the catalog list to the verifier, and nothing else. The token
+// endpoint, any path with a matrix parameter, and the endpoints that hand
+// out storage or principal credentials get a 404 from Envoy before the
+// forwarding routes are tried, and every other path gets Envoy's 404 for
+// matching no route, so Polaris's health and metrics endpoints are never
+// reachable from a browser.
 func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 	notFound := &directResponse{Status: 404}
 	return virtualHost{
@@ -426,10 +451,21 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogMatrixParamRegex}}, DirectResponse: notFound},
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogStorageAccessRegex}}, DirectResponse: notFound},
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogPrincipalRotateRegex}}, DirectResponse: notFound},
+			gatewayCatalogListRoute(),
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},
 		TypedPerFilterConfig: typedPerFilterConfigs{CORS: gatewayCatalogCORSPolicy(workspaceOrigin)},
+	}
+}
+
+func gatewayCatalogListRoute() route {
+	return route{
+		Match: routeMatch{
+			Path:    gatewayCatalogListPath,
+			Headers: []headerMatcher{{Name: ":method", StringMatch: regexStringMatch{SafeRegex: regexMatcher{Regex: gatewayCatalogListMethods}}}},
+		},
+		Action: &routeAction{Cluster: gatewayCatalogListCluster, Timeout: gatewayRouteTimeout},
 	}
 }
 

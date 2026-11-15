@@ -197,6 +197,7 @@ func TestLoadConfigIdentitySync(t *testing.T) {
 			CatalogHost:    "catalog.lakehouse.acme.internal",
 			PolarisURL:     "http://polaris:8181",
 			CredentialFile: "/etc/authz/polaris/identity-sync-credential",
+			CatalogsAddr:   "127.0.0.1:9193",
 		}
 		if cfg.IdentitySync != want || !cfg.IdentitySync.Enabled() {
 			t.Fatalf("identity sync = %+v, want %+v", cfg.IdentitySync, want)
@@ -211,6 +212,19 @@ func TestLoadConfigIdentitySync(t *testing.T) {
 		}
 		if cfg.IdentitySync.TTL != 90*time.Second {
 			t.Fatalf("ttl = %s", cfg.IdentitySync.TTL)
+		}
+	})
+	t.Run("catalog list on another loopback address", func(t *testing.T) {
+		for _, addr := range []string{"127.0.0.2:8000", "[::1]:9193"} {
+			env := identitySyncEnv()
+			env["AUTHZ_CATALOGS_ADDR"] = addr
+			cfg, err := LoadConfig(getenvFrom(env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.IdentitySync.CatalogsAddr != addr {
+				t.Fatalf("catalogs addr = %q, want %q", cfg.IdentitySync.CatalogsAddr, addr)
+			}
 		}
 	})
 }
@@ -248,6 +262,36 @@ func TestLoadConfigIdentitySyncErrors(t *testing.T) {
 				env["AUTHZ_IDENTITY_SYNC_TTL"] = "1m"
 			},
 			want: []string{"AUTHZ_IDENTITY_SYNC_TTL is only used with"},
+		},
+		{
+			name: "catalogs addr without the sync",
+			edit: func(env map[string]string) {
+				for _, n := range identitySyncVars {
+					delete(env, n)
+				}
+				env["AUTHZ_CATALOGS_ADDR"] = "127.0.0.1:9193"
+			},
+			want: []string{"AUTHZ_CATALOGS_ADDR is only used with"},
+		},
+		{
+			name: "catalogs addr on every interface",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOGS_ADDR"] = ":9193" },
+			want: []string{"AUTHZ_CATALOGS_ADDR:", "loopback"},
+		},
+		{
+			name: "catalogs addr on a pod address",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOGS_ADDR"] = "0.0.0.0:9193" },
+			want: []string{"AUTHZ_CATALOGS_ADDR:", "loopback"},
+		},
+		{
+			name: "catalogs addr by host name",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOGS_ADDR"] = "localhost:9193" },
+			want: []string{"AUTHZ_CATALOGS_ADDR:", "loopback"},
+		},
+		{
+			name: "catalogs addr not host:port",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOGS_ADDR"] = "127.0.0.1" },
+			want: []string{"AUTHZ_CATALOGS_ADDR:", "not host:port"},
 		},
 		{
 			name: "bad ttl",
