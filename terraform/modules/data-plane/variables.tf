@@ -66,6 +66,22 @@ variable "control_plane_cidrs" {
   type        = list(string)
 }
 
+variable "api_server_cidrs" {
+  description = "CIDR(s) of your cluster's Kubernetes API server endpoints. The data plane runs default-deny egress, and the agent (its reconciler and usage reporter) and the Polaris bootstrap Job need the Kubernetes API, so they may reach it only at these CIDRs, on ports 6443 and 443. NetworkPolicy matches the address after the kubernetes Service is translated to its endpoints, so list the endpoint addresses, NOT the kubernetes Service ClusterIP. Find them with `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'` and list each as /32 (IPv4) or /128 (IPv6), e.g. [\"10.0.0.12/32\"]. On a managed cluster whose control plane addresses can change, list the control-plane or API load-balancer CIDR instead. A wrong value blocks the agent from the API, so it cannot run any workload."
+  type        = list(string)
+  nullable    = false
+
+  validation {
+    condition     = length(var.api_server_cidrs) > 0
+    error_message = "api_server_cidrs must list at least one CIDR: the agent and the Polaris bootstrap Job cannot reach the Kubernetes API without it. Find the API server endpoint addresses with: kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'"
+  }
+
+  validation {
+    condition     = alltrue([for c in var.api_server_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each api_server_cidrs entry must be an IPv4 or IPv6 CIDR, e.g. 10.0.0.12/32 or fd00::12/128."
+  }
+}
+
 variable "control_plane_ca_bundle" {
   description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
   type        = string

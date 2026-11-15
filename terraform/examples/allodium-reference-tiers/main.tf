@@ -59,6 +59,7 @@ module "data_plane" {
 
   control_plane_endpoint = var.control_plane_endpoint
   control_plane_cidrs    = var.control_plane_cidrs
+  api_server_cidrs       = var.api_server_cidrs
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
   agent_id               = var.agent_id

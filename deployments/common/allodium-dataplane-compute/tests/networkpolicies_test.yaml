@@ -333,3 +333,70 @@ tests:
       - notEqual:
           path: metadata.name
           value: allow-spark-executor-intra-tenant-ingress
+
+  - it: renders no Kubernetes API egress when no API server CIDRs are set
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-agent-apiserver-egress
+      - notEqual:
+          path: metadata.name
+          value: allow-polaris-bootstrap-apiserver-egress
+
+  - it: lets only the agent reach the API server CIDRs on the default ports
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+        - fd00::2/128
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-apiserver-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-agent
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 172.18.0.2/32
+                - ipBlock:
+                    cidr: fd00::2/128
+              ports:
+                - protocol: TCP
+                  port: 6443
+                - protocol: TCP
+                  port: 443
+
+  - it: lets only the Polaris bootstrap Job, not the server, reach the API server CIDRs
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-bootstrap-apiserver-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/component: bootstrap
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 172.18.0.2/32
+              ports:
+                - protocol: TCP
+                  port: 6443
+                - protocol: TCP
+                  port: 443

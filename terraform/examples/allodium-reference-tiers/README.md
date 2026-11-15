@@ -63,6 +63,7 @@ short version:
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |
 | `jwt_issuer`, `jwt_audience`, `jwks_uri` / `jwks_json` | yes | each tier's workspace has its own tenant identity, issued in the same `*.auto.tfvars`; required, because the auth gateway verifies every browser request against it |
 | `control_plane_cidrs` | yes | each tier's control plane resolves to a different address |
+| `api_server_cidrs` | yes | each tier's cluster has its own API server endpoints |
 | `dataplane_domain`, `workspace_origin`, `tls` | yes | each tier has its own domain, wildcard certificate and workspace UI origin |
 | `kubeconfig_path` | structural | same path convention on every runner; `kube_context` is what actually changes cluster |
 | `chart_registry` | structural | same OCI registry for every tier |

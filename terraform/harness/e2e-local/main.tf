@@ -59,6 +59,7 @@ module "data_plane" {
   # the CP ingress/LB CIDR instead (af9z.33).
   control_plane_cidrs     = var.control_plane_cidrs
   control_plane_ca_bundle = var.control_plane_ca_bundle
+  api_server_cidrs        = var.api_server_cidrs
   workspace_id            = var.workspace_id
   enrollment_token        = var.enrollment_token
   agent_id                = var.agent_id

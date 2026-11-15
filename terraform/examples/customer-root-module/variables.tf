@@ -60,6 +60,11 @@ variable "control_plane_cidrs" {
   type        = list(string)
 }
 
+variable "api_server_cidrs" {
+  description = "CIDR(s) of your cluster's Kubernetes API server endpoints, which the agent and the Polaris bootstrap Job may reach. NetworkPolicy matches the endpoint addresses, not the kubernetes Service ClusterIP: list each IP from `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'` as /32 (IPv4) or /128 (IPv6), or the control-plane / API load-balancer CIDR on a managed cluster, e.g. [\"10.0.0.12/32\"]. A wrong value blocks the agent from the API."
+  type        = list(string)
+}
+
 variable "control_plane_ca_bundle" {
   description = "PEM CA certificate(s) to trust for the control plane's endpoints (the warehouses' JWKS fetch from Keycloak and the agent's gRPC connection); a heredoc in tfvars, or TF_VAR_control_plane_ca_bundle=\"$(cat ca.pem)\". Replaces the default root CAs for those connections, so include every CA in their chains. Leave empty when the control plane uses publicly trusted certificates."
   type        = string

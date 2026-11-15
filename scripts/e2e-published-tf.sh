@@ -17,6 +17,7 @@
 # Optional env:
 #   E2E_S3_ENDPOINT / E2E_S3_ACCESS_KEY / E2E_S3_SECRET_KEY   (module defaults otherwise)
 #   E2E_KUBE_CONTEXT     kubeconfig context (default kind-allodium)
+#   E2E_API_SERVER_CIDRS space- or comma-separated API server endpoint CIDRs (derived from the cluster otherwise)
 set -euo pipefail
 
 action="${1:?usage: e2e-published-tf.sh apply|destroy}"
@@ -36,6 +37,27 @@ args=(
 [ -n "${E2E_S3_ENDPOINT:-}" ]   && args+=(-var "s3_endpoint=$E2E_S3_ENDPOINT")
 [ -n "${E2E_S3_ACCESS_KEY:-}" ] && args+=(-var "s3_access_key=$E2E_S3_ACCESS_KEY")
 [ -n "${E2E_S3_SECRET_KEY:-}" ] && args+=(-var "s3_secret_key=$E2E_S3_SECRET_KEY")
+
+api_server_cidrs="${E2E_API_SERVER_CIDRS:-}"
+if [ -z "$api_server_cidrs" ]; then
+  # NetworkPolicy matches the API server's endpoint IPs, not the kubernetes Service ClusterIP.
+  endpoint_ips="$(kubectl --context "${E2E_KUBE_CONTEXT:-kind-allodium}" get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}')"
+  for ip in $endpoint_ips; do
+    case "$ip" in
+      *:*) api_server_cidrs+=" $ip/128" ;;
+      *)   api_server_cidrs+=" $ip/32" ;;
+    esac
+  done
+fi
+api_server_cidrs_hcl=""
+for cidr in ${api_server_cidrs//,/ }; do
+  api_server_cidrs_hcl+="${api_server_cidrs_hcl:+,}\"$cidr\""
+done
+if [ -z "$api_server_cidrs_hcl" ]; then
+  echo "e2e-published-tf.sh: no Kubernetes API server endpoints found for context '${E2E_KUBE_CONTEXT:-kind-allodium}'; set E2E_API_SERVER_CIDRS (e.g. 172.18.0.2/32)" >&2
+  exit 1
+fi
+args+=(-var "api_server_cidrs=[$api_server_cidrs_hcl]")
 
 terraform -chdir="$E2E_TF_ROOT" init -input=false >/dev/null
 

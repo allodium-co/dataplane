@@ -70,6 +70,7 @@ module "data_plane" {
 
   control_plane_endpoint = var.control_plane_endpoint
   control_plane_cidrs    = ["203.0.113.10/32"]
+  api_server_cidrs       = ["10.0.0.12/32"]
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
 
@@ -112,6 +113,7 @@ provider "helm" {
 | `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name resolves to and, when `jwks_uri` is set, what its (Keycloak) host resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
+| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent and the Polaris bootstrap Job may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6), or the control-plane / API load-balancer CIDR on a managed cluster. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
@@ -171,7 +173,14 @@ in the same cluster — never in a real cross-cluster install.
 ## Network policies
 
 The compute chart locks its namespace down with NetworkPolicies: default-deny
-egress and ingress, with narrow allows. The ones around the auth gateway:
+egress and ingress, with narrow allows. The agent and the Polaris bootstrap
+Job may reach the Kubernetes API, and only at `api_server_cidrs`: the agent
+to run your workloads and report usage, the bootstrap Job to store the
+catalog's credentials in a Secret. NetworkPolicy sees the API server's
+endpoint address, not the `kubernetes` Service ClusterIP, so a CIDR that
+misses the endpoints blocks the agent.
+
+The allows around the auth gateway:
 
 - Trino warehouse coordinators admit traffic on Trino's port only from the
   gateway and from warehouse pods (workers register with their coordinator).

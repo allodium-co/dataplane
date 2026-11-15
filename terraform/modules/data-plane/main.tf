@@ -202,6 +202,9 @@ resource "helm_release" "pl_compute" {
         controlPlane = {
           cidrs = var.control_plane_cidrs
         }
+        apiServer = {
+          cidrs = var.api_server_cidrs
+        }
       }
       # Browser access through the auth gateway at <name>.<dataplane_domain>:
       # the gateway (Envoy and the token verifier), its Valkey replay cache

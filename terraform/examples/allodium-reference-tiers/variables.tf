@@ -88,6 +88,11 @@ variable "control_plane_cidrs" {
   type        = list(string)
 }
 
+variable "api_server_cidrs" {
+  description = "[tier-specific] CIDR(s) of this tier's cluster's Kubernetes API server endpoints, which the agent and the Polaris bootstrap Job may reach. NetworkPolicy matches the endpoint addresses, not the kubernetes Service ClusterIP: list each IP from `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'` as /32 (or /128), or the control-plane / API load-balancer CIDR on a managed cluster. A wrong value blocks the agent from the API."
+  type        = list(string)
+}
+
 variable "workspace_id" {
   description = "[tier-specific] Workspace ID issued for this tier's reference deployment. From the downloaded allodium-<workspace>.auto.tfvars file."
   type        = string
