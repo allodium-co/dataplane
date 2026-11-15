@@ -232,7 +232,7 @@ networkPolicy:
 # -----------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog and grants the catalog_admin
 # role manage rights, via the management API. Idempotent (skips if present).
-# Helm post-install/upgrade hook that bootstraps the Polaris catalog.
+# Runs as a fresh Job on every install and upgrade.
 # -----------------------------------------------------------------------
 catalog:
   enabled: true

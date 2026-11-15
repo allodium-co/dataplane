@@ -3,8 +3,8 @@
 RBAC for the bootstrap-catalog job: it captures the Polaris-generated Trino, Spark
 and identity-sync principal credentials and writes them back into the
 catalog-credentials Secret, so it needs get/patch on exactly that Secret
-(nothing else). Normal resources are applied before post-install hooks, so this
-exists when the job runs.
+(nothing else). Helm creates ServiceAccounts and RBAC before Jobs, so this
+exists when the job's pod is admitted.
 */}}
 apiVersion: v1
 kind: ServiceAccount
