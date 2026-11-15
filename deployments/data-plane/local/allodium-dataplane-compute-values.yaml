@@ -1,21 +1,20 @@
 # Data plane compute — local Kind overlay.
 # Stacking order: helm -f base/... -f local/... — this file is the
 # LAST layer (base -> local). It is the ONLY overlay allowed to reference
-# MinIO, the in-cluster local-kind Vault address, localhost/* image refs, or
-# any other kind-only address. dev/, uat/, and prd/ must never carry any of
+# the in-cluster local-kind Vault address, localhost/* image refs, or any
+# other kind-only address. dev/, uat/, and prd/ must never carry any of
 # those.
-# Local-specific delta only: images, MinIO endpoints, trimmed resources, local agent config.
+# Local-specific delta only: images, trimmed resources, local agent config.
 
 # NOTE: data-plane has zero path to control-plane's Vault instance, in local
 # kind or any other environment — same hard trust-boundary rule this repo
-# already applies to control-plane's MinIO/object-store (a customer/tenant-
-# owned dependency the other plane never reaches into, symmetrically here).
+# already applies to the object store (a customer/tenant-owned dependency
+# the other plane never reaches into, symmetrically here).
 # In every real environment, data-plane sources its own secrets entirely
 # independently of control-plane, whatever mechanism that ends up being. This
 # local-only file simply hardcodes local-dev-only plaintext values directly
-# below (polaris.catalogCredentials.rootSecret, postgres.password,
-# allodium-agent.compute.s3AccessKey/s3SecretKey, etc.) rather than sourcing
-# them from anywhere.
+# below (polaris.catalogCredentials.rootSecret, postgres.password, etc.)
+# rather than sourcing them from anywhere.
 
 # Allow the agent egress to the kube-apiserver. In this kind-on-podman cluster
 # the control-plane node (and thus the apiserver endpoint :6443) lives on the
@@ -37,11 +36,6 @@ networkPolicy:
   controlPlane:
     namespace: ingress-nginx
     port: 443
-  # Re-enable the allow-minio-egress NetworkPolicy that base/ disables — local
-  # Kind is the ONLY environment whose object store is a same-cluster MinIO
-  # Service reachable via a namespace-scoped egress rule.
-  minio:
-    enabled: true
 
 # Browser access for local kind. Services resolve at <name>.lakehouse.localhost,
 # which browsers send to loopback without any DNS setup. The certificate for
@@ -79,18 +73,12 @@ polaris:
     requests:
       memory: "512Mi"
       cpu: "250m"
+  # No local object store is wired into this overlay; set the endpoint and
+  # credentials of an external S3-compatible store to use it.
   s3:
-    endpoint: "http://minio.default.svc.cluster.local:9000"
-    # base/ blanks accessKey/secretKey (to shadow the chart's own
-    # minioadmin default outside local/). Polaris's own AWS_ACCESS_KEY_ID/
-    # AWS_SECRET_ACCESS_KEY env vars (charts/polaris/templates/deployment.yaml)
-    # are used for its own object-store credential vending, so local/ must
-    # repopulate them with MinIO's real local-kind root credentials, same as
-    # allodium-agent.compute.s3AccessKey/s3SecretKey below
-    # — must match the literal rootUser/rootPassword controlplane's
-    # minio-dev-deploy Makefile target actually starts MinIO with.
-    accessKey: "root"
-    secretKey: "s3cr3t123"
+    endpoint: ""
+    accessKey: ""
+    secretKey: ""
   persistence:
     postgres:
       # allodium-dataplane-storage and allodium-dataplane-compute land in the same tenant-* namespace, so
@@ -147,12 +135,9 @@ allodium-agent:
     # (least-privilege trino/spark principals), not a plaintext root value.
     # See allodium-agent chart compute.catalogCredentialSecret defaults.
     sparkImage: "localhost/spark-connect:4.0.0"
-    s3Endpoint: "http://minio.default.svc.cluster.local:9000"
-    # MUST match the literal rootUser/rootPassword controlplane's
-    # minio-dev-deploy Makefile target actually starts this MinIO instance
-    # with (see ../controlplane/Makefile) — this is the real S3 credential a
-    # client presents to authenticate, not an arbitrary placeholder.
-    s3AccessKey: "root"
-    s3SecretKey: "s3cr3t123"
+    # Same external store as polaris.s3 above.
+    s3Endpoint: ""
+    s3AccessKey: ""
+    s3SecretKey: ""
   reconciler:
     clusterSpecName: "default"

@@ -16,26 +16,77 @@ variable "chart_version" {
 }
 
 variable "s3_endpoint" {
-  description = "S3-compatible object store endpoint (e.g. https://s3.example.com)"
+  description = "URL of your S3-compatible object store, as scheme://host[:port] with no path, e.g. https://s3.eu-west-1.amazonaws.com or http://10.0.20.15:9000. Use http only for a store reached over a private network: credentials and table data then cross it unencrypted. Clients use path-style addressing (scheme://host/bucket)."
   type        = string
-}
+  nullable    = false
 
-variable "s3_access_key" {
-  description = "S3 access key"
-  type        = string
-  sensitive   = true
-}
+  validation {
+    condition     = can(regex("^https?://(\\[[0-9A-Fa-f:]+\\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?$", var.s3_endpoint))
+    error_message = "s3_endpoint must be an http:// or https:// URL with a host and optional port, and no path or trailing slash, e.g. https://s3.eu-west-1.amazonaws.com or http://10.0.20.15:9000."
+  }
 
-variable "s3_secret_key" {
-  description = "S3 secret key"
-  type        = string
-  sensitive   = true
+  validation {
+    condition     = try(tonumber(regex(":([0-9]+)$", var.s3_endpoint)[0]) >= 1 && tonumber(regex(":([0-9]+)$", var.s3_endpoint)[0]) <= 65535, true)
+    error_message = "The port in s3_endpoint must be between 1 and 65535."
+  }
 }
 
 variable "s3_region" {
-  description = "S3 region"
+  description = "Region the object store expects in signed requests. Most S3-compatible stores accept the default."
   type        = string
   default     = "us-east-1"
+  nullable    = false
+}
+
+variable "s3_access_key" {
+  description = "Access key ID for the object store. Polaris, the Trino warehouses and the Spark Connect clusters use it to read and write table data in s3_bucket."
+  type        = string
+  sensitive   = true
+  nullable    = false
+
+  validation {
+    condition     = var.s3_access_key != ""
+    error_message = "s3_access_key must be set."
+  }
+}
+
+variable "s3_secret_key" {
+  description = "Secret access key for s3_access_key."
+  type        = string
+  sensitive   = true
+  nullable    = false
+
+  validation {
+    condition     = var.s3_secret_key != ""
+    error_message = "s3_secret_key must be set."
+  }
+}
+
+variable "s3_bucket" {
+  description = "Existing bucket that holds this data plane's tables. The catalog's warehouse location is s3://<s3_bucket>. Use one bucket per data plane, e.g. acme-lakehouse."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$", var.s3_bucket))
+    error_message = "s3_bucket must be a valid S3 bucket name: 3-63 characters of a-z, 0-9, '.' and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "object_store_cidrs" {
+  description = "CIDR(s) the s3_endpoint host resolves to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the Polaris server, Trino warehouses and Spark Connect clusters may reach the object store only at these CIDRs, on the port in s3_endpoint (443 for https, 80 for http when none is given). List each address as /32 (IPv4) or /128 (IPv6), e.g. [\"10.0.20.15/32\"], or the provider's published ranges for a hosted store."
+  type        = list(string)
+  nullable    = false
+
+  validation {
+    condition     = length(var.object_store_cidrs) > 0
+    error_message = "object_store_cidrs must list at least one CIDR: without it nothing in the data plane can reach the object store."
+  }
+
+  validation {
+    condition     = alltrue([for c in var.object_store_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each object_store_cidrs entry must be an IPv4 or IPv6 CIDR, e.g. 10.0.20.15/32 or fd00::15/128."
+  }
 }
 
 variable "postgres_password" {

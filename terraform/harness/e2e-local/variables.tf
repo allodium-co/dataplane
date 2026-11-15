@@ -24,26 +24,33 @@ variable "chart_version" {
   type        = string
 }
 
-# Object store (defaults target the local dev MinIO the harness installs) -------
+# Object store: an external S3-compatible store, as in a customer install ------
 
 variable "s3_endpoint" {
-  description = "S3-compatible object store endpoint reachable from in-cluster pods"
+  description = "Object store URL, scheme://host[:port], e.g. http://192.168.1.50:9000 for a store on the LAN"
   type        = string
-  default     = "http://minio.default.svc.cluster.local:9000"
 }
 
 variable "s3_access_key" {
-  description = "S3 access key"
+  description = "Object store access key"
   type        = string
-  default     = "minioadmin"
   sensitive   = true
 }
 
 variable "s3_secret_key" {
-  description = "S3 secret key"
+  description = "Object store secret key"
   type        = string
-  default     = "minioadmin"
   sensitive   = true
+}
+
+variable "s3_bucket" {
+  description = "Existing bucket for this tenant's tables"
+  type        = string
+}
+
+variable "object_store_cidrs" {
+  description = "CIDR(s) the s3_endpoint host resolves to, e.g. [\"192.168.1.50/32\"]"
+  type        = list(string)
 }
 
 variable "postgres_password" {

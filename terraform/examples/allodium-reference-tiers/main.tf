@@ -52,6 +52,9 @@ module "data_plane" {
   s3_access_key = var.s3_access_key
   s3_secret_key = var.s3_secret_key
   s3_region     = var.s3_region
+  s3_bucket     = var.s3_bucket
+
+  object_store_cidrs = var.object_store_cidrs
 
   postgres_password     = var.postgres_password
   postgres_storage_size = var.postgres_storage_size

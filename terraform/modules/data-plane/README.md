@@ -28,6 +28,8 @@ control-plane credential.
   coordinators admit traffic only from the gateway and from warehouse pods,
   Polaris only from the gateway and the engines, and Valkey only from the
   gateway. See "Network policies" below.
+- No object store. You bring an S3-compatible store and a bucket; the
+  catalog's warehouse location is `s3://<s3_bucket>`.
 - A ValidatingAdmissionPolicy and binding (cluster-scoped, named after the
   compute namespace) that let Spark drivers, which run your users' code,
   create only Spark executor pods: no API token, no Secrets, no host access,
@@ -50,6 +52,9 @@ filesystem dependency on anything outside itself.
   to create namespaces and ValidatingAdmissionPolicies and their bindings, all
   cluster-scoped.
 - A CNI that enforces NetworkPolicy.
+- An S3-compatible object store reachable from the cluster at fixed
+  addresses (`object_store_cidrs`), an existing bucket in it, and an access
+  key that can read and write that bucket. Clients use path-style addressing.
 - No service-mesh sidecar injection into the compute namespace. Istio and
   Linkerd add labels and volumes to every pod, and the Spark admission policy
   admits only plain executor pods, so injected executors are denied and Spark
@@ -64,9 +69,11 @@ module "data_plane" {
 
   chart_version = "0.1.0"
 
-  s3_endpoint   = var.s3_endpoint
-  s3_access_key = var.s3_access_key
-  s3_secret_key = var.s3_secret_key
+  s3_endpoint        = "https://s3.eu-west-1.amazonaws.com"
+  s3_access_key      = var.s3_access_key
+  s3_secret_key      = var.s3_secret_key
+  s3_bucket          = "acme-lakehouse"
+  object_store_cidrs = ["198.51.100.0/24"]
 
   postgres_password = var.postgres_password
 
@@ -109,9 +116,11 @@ provider "helm" {
 | Name | Description |
 |---|---|
 | `chart_version` | Pinned semver of the published `allodium-dataplane-compute`/`allodium-dataplane-storage` charts to install. Moves together with this module's own `version` — see below. |
-| `s3_endpoint` | S3-compatible object store endpoint (e.g. `https://s3.example.com`). |
-| `s3_access_key` | S3 access key. Sensitive. |
-| `s3_secret_key` | S3 secret key. Sensitive. |
+| `s3_endpoint` | URL of your S3-compatible object store, `scheme://host[:port]` with no path (e.g. `https://s3.eu-west-1.amazonaws.com`, `http://10.0.20.15:9000`). Use `http` only for a store reached over a private network: credentials and table data then cross it unencrypted. |
+| `s3_access_key` | Access key ID for the object store. Polaris, the Trino warehouses and the Spark Connect clusters use it to read and write table data. Sensitive; must not be empty. |
+| `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
+| `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
+| `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
 | `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name resolves to and, when `jwks_uri` is set, what its (Keycloak) host resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
@@ -130,7 +139,7 @@ provider "helm" {
 | Name | Default | Description |
 |---|---|---|
 | `chart_registry` | `ghcr.io/allodium-co/dataplane/charts` | OCI registry + path hosting the published charts, no `oci://` prefix. One value is right for every install; override only to pull from a private mirror. |
-| `s3_region` | `us-east-1` | S3 region. |
+| `s3_region` | `us-east-1` | Region the object store expects in signed requests. Most S3-compatible stores accept the default. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
 | `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
@@ -174,6 +183,13 @@ authenticated query. Leaving `control_plane_cidrs` empty falls back to an
 in-cluster namespace selector, which only works when the control plane runs
 in the same cluster — never in a real cross-cluster install.
 
+The Polaris server, the Trino warehouse pods and the Spark Connect drivers
+and executors may reach the object store, and only at `object_store_cidrs`,
+on the port in `s3_endpoint` (443 for `https` and 80 for `http` when it has
+none). Nothing else in the data plane can reach it: not the agent, not the
+auth gateway. List every address the `s3_endpoint` host resolves to; a
+missing or stale CIDR fails every query that reads or writes a table.
+
 ## Network policies
 
 The compute chart locks its namespace down with NetworkPolicies: default-deny
@@ -183,6 +199,9 @@ to run your workloads and report usage, the bootstrap Job to store the
 catalog's credentials in a Secret. NetworkPolicy sees the API server's
 endpoint address, not the `kubernetes` Service ClusterIP, so a CIDR that
 misses the endpoints blocks the agent.
+
+Only the pods that read and write table data may reach the object store
+(see "Egress" above).
 
 Storage and compute are separate namespaces by design: the compute namespace
 runs your users' code and an agent that can read Secrets there, so Postgres

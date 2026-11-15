@@ -10,8 +10,18 @@ variable "chart_version" {
 }
 
 variable "s3_endpoint" {
-  description = "S3-compatible object store endpoint (e.g. https://s3.example.com)"
+  description = "URL of your S3-compatible object store, scheme://host[:port] (e.g. https://s3.example.com)"
   type        = string
+}
+
+variable "s3_bucket" {
+  description = "Existing bucket that holds this data plane's tables"
+  type        = string
+}
+
+variable "object_store_cidrs" {
+  description = "CIDR(s) the s3_endpoint host resolves to"
+  type        = list(string)
 }
 
 variable "s3_access_key" {

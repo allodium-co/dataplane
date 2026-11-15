@@ -9,10 +9,11 @@ kube_context    = "CHANGE_ME"      # kubeconfig context name for the dev k8s clu
 
 chart_version = "CHANGE_ME"        # newest pre-release chart build under test in dev
 
-s3_endpoint   = "CHANGE_ME"        # dev-tier object store endpoint
+s3_endpoint   = "CHANGE_ME"        # dev-tier object store URL, e.g. https://s3.example.com
 s3_access_key = "CHANGE_ME"
 s3_secret_key = "CHANGE_ME"
 s3_region     = "us-east-1"
+s3_bucket     = "CHANGE_ME"        # existing bucket for dev's tables
 
 postgres_password     = "CHANGE_ME"
 postgres_storage_size = "20Gi"     # smaller than uat/prd — dev doesn't need production-scale storage
@@ -24,6 +25,7 @@ tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_
 
 control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block dev's control-plane endpoint resolves to
 api_server_cidrs    = ["CHANGE_ME/32"] # dev cluster's API server endpoint IP(s): kubectl get endpoints kubernetes -n default
+object_store_cidrs  = ["CHANGE_ME/32"] # what dev's s3_endpoint host resolves to
 
 # control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
 # (jwt_issuer, jwt_audience, jwks_uri / jwks_json) are NOT set here — they come

@@ -57,7 +57,8 @@ short version:
 | --- | --- | --- |
 | `kube_context` | yes | selects this tier's cluster |
 | `chart_version` | yes | dev floats on the newest pre-release build; uat pins the release candidate; prd pins the shipped release |
-| `s3_endpoint`, `s3_access_key`, `s3_secret_key` | yes | each tier has its own bucket/credentials so data never mixes across tiers |
+| `s3_endpoint`, `s3_access_key`, `s3_secret_key`, `s3_bucket` | yes | each tier has its own bucket/credentials so data never mixes across tiers |
+| `object_store_cidrs` | yes | follows each tier's `s3_endpoint` |
 | `postgres_password` | yes | per-tier credential |
 | `postgres_storage_size` | yes | dev runs smaller; uat sizes closer to prd |
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |

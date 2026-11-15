@@ -26,6 +26,13 @@ locals {
   )
 
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
+
+  # The port the object-store egress rule opens: s3_endpoint's explicit port,
+  # else the scheme's default.
+  s3_endpoint_parts = regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", var.s3_endpoint)
+  object_store_port = tonumber(coalesce(local.s3_endpoint_parts[1], local.s3_endpoint_parts[0] == "https" ? "443" : "80"))
+
+  warehouse = "s3://${var.s3_bucket}"
 }
 
 resource "kubernetes_namespace" "pl_storage" {
@@ -136,6 +143,9 @@ resource "helm_release" "pl_compute" {
           secretKey = var.s3_secret_key
           region    = var.s3_region
         }
+        catalog = {
+          warehouse = local.warehouse
+        }
         persistence = {
           type = "relational-jdbc"
           postgres = {
@@ -195,7 +205,15 @@ resource "helm_release" "pl_compute" {
         # identity (enforced by an Envoy jwt_authn sidecar, since Spark Connect
         # has no native JWKS validation), so one identity gets one auth switch
         # rather than a separate spark-specific toggle.
+        #
+        # The agent writes the object-store settings into the configuration
+        # of the Trino warehouses and Spark Connect clusters it starts.
         compute = merge({
+          warehouse   = local.warehouse
+          s3Endpoint  = var.s3_endpoint
+          s3AccessKey = var.s3_access_key
+          s3SecretKey = var.s3_secret_key
+          s3Region    = var.s3_region
           jwt = {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience
@@ -224,12 +242,19 @@ resource "helm_release" "pl_compute" {
       # Empty falls back to an in-cluster namespace selector, valid ONLY for a
       # co-located same-cluster harness; off-cluster an empty list silently
       # blocks the agent from ever registering.
+      #
+      # objectStore opens the object store to the Polaris server, Trino
+      # warehouses and Spark Connect clusters only.
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
         }
         apiServer = {
           cidrs = var.api_server_cidrs
+        }
+        objectStore = {
+          cidrs = var.object_store_cidrs
+          ports = [local.object_store_port]
         }
         storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
       }

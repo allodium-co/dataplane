@@ -14,8 +14,11 @@
 #   E2E_CHART_REGISTRY   OCI host/path of the published charts
 #   E2E_CHART_VERSION    pinned chart semver
 #   TFVARS_FILE          the control-plane-issued allodium-<ws>.auto.tfvars
+#   E2E_S3_ENDPOINT      object store URL, scheme://host[:port]
+#   E2E_S3_ACCESS_KEY / E2E_S3_SECRET_KEY   object store credentials
+#   E2E_S3_BUCKET        existing bucket for this tenant
+#   E2E_OBJECT_STORE_CIDRS space- or comma-separated CIDRs the endpoint host resolves to
 # Optional env:
-#   E2E_S3_ENDPOINT / E2E_S3_ACCESS_KEY / E2E_S3_SECRET_KEY   (module defaults otherwise)
 #   E2E_KUBE_CONTEXT     kubeconfig context (default kind-allodium)
 #   E2E_API_SERVER_CIDRS space- or comma-separated API server endpoint CIDRs (derived from the cluster otherwise)
 set -euo pipefail
@@ -25,6 +28,24 @@ action="${1:?usage: e2e-published-tf.sh apply|destroy}"
 : "${E2E_CHART_REGISTRY:?E2E_CHART_REGISTRY not set}"
 : "${E2E_CHART_VERSION:?E2E_CHART_VERSION not set}"
 : "${TFVARS_FILE:?TFVARS_FILE not set (issued by the control plane in phase 2)}"
+: "${E2E_S3_ENDPOINT:?E2E_S3_ENDPOINT not set}"
+: "${E2E_S3_ACCESS_KEY:?E2E_S3_ACCESS_KEY not set}"
+: "${E2E_S3_SECRET_KEY:?E2E_S3_SECRET_KEY not set}"
+: "${E2E_S3_BUCKET:?E2E_S3_BUCKET not set}"
+: "${E2E_OBJECT_STORE_CIDRS:?E2E_OBJECT_STORE_CIDRS not set}"
+
+# Space- or comma-separated CIDRs as an HCL list.
+hcl_list() {
+  local out="" cidr
+  for cidr in ${1//,/ }; do
+    out+="${out:+,}\"$cidr\""
+  done
+  printf '[%s]' "$out"
+}
+
+# Through the environment rather than -var, so they stay out of the process list.
+export TF_VAR_s3_access_key="$E2E_S3_ACCESS_KEY"
+export TF_VAR_s3_secret_key="$E2E_S3_SECRET_KEY"
 
 args=(
   -input=false
@@ -33,10 +54,10 @@ args=(
   -var "chart_registry=$E2E_CHART_REGISTRY"
   -var "chart_version=$E2E_CHART_VERSION"
   -var "kube_context=${E2E_KUBE_CONTEXT:-kind-allodium}"
+  -var "s3_endpoint=$E2E_S3_ENDPOINT"
+  -var "s3_bucket=$E2E_S3_BUCKET"
+  -var "object_store_cidrs=$(hcl_list "$E2E_OBJECT_STORE_CIDRS")"
 )
-[ -n "${E2E_S3_ENDPOINT:-}" ]   && args+=(-var "s3_endpoint=$E2E_S3_ENDPOINT")
-[ -n "${E2E_S3_ACCESS_KEY:-}" ] && args+=(-var "s3_access_key=$E2E_S3_ACCESS_KEY")
-[ -n "${E2E_S3_SECRET_KEY:-}" ] && args+=(-var "s3_secret_key=$E2E_S3_SECRET_KEY")
 
 api_server_cidrs="${E2E_API_SERVER_CIDRS:-}"
 if [ -z "$api_server_cidrs" ]; then
@@ -49,15 +70,11 @@ if [ -z "$api_server_cidrs" ]; then
     esac
   done
 fi
-api_server_cidrs_hcl=""
-for cidr in ${api_server_cidrs//,/ }; do
-  api_server_cidrs_hcl+="${api_server_cidrs_hcl:+,}\"$cidr\""
-done
-if [ -z "$api_server_cidrs_hcl" ]; then
+if [ -z "${api_server_cidrs//[ ,]/}" ]; then
   echo "e2e-published-tf.sh: no Kubernetes API server endpoints found for context '${E2E_KUBE_CONTEXT:-kind-allodium}'; set E2E_API_SERVER_CIDRS (e.g. 172.18.0.2/32)" >&2
   exit 1
 fi
-args+=(-var "api_server_cidrs=[$api_server_cidrs_hcl]")
+args+=(-var "api_server_cidrs=$(hcl_list "$api_server_cidrs")")
 
 terraform -chdir="$E2E_TF_ROOT" init -input=false >/dev/null
 

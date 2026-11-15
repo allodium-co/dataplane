@@ -22,6 +22,20 @@ is.
     - protocol: TCP
       port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
 {{- end }}
+{{- /* Egress to the object store at networkPolicy.objectStore, shared by the
+       #5 policies. */ -}}
+{{- define "allodium-dataplane-compute.objectStoreEgress" -}}
+- to:
+    {{- range .Values.networkPolicy.objectStore.cidrs }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+  ports:
+    {{- range .Values.networkPolicy.objectStore.ports }}
+    - protocol: TCP
+      port: {{ . }}
+    {{- end }}
+{{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #6b,
        #9c, #11, #13 and #14 depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
@@ -182,34 +196,74 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-{{- if .Values.networkPolicy.minio.enabled }}
+{{- with .Values.networkPolicy.objectStore.cidrs }}
 ---
-# 5. LOCAL-KIND ONLY: allow egress to the same-cluster namespace running the
-#    dev object store (port 9000). Polaris, Trino, and Spark need S3 access,
-#    but only local-kind's object store is a same-cluster Service — every
-#    other environment's object store is an external, customer-provided
-#    dependency reached over the internet/VPC endpoint (already permitted by
-#    the default-deny-egress baseline having no in-cluster restriction on
-#    off-cluster egress), so this namespace-scoped rule does not apply there.
-#    networkPolicy.minio.enabled is false in deployments/data-plane/base — the
-#    ONLY overlay that re-enables it is deployments/data-plane/local.
+# 5. Allow the pods that read and write table data to reach the object store
+#    at networkPolicy.objectStore: the Polaris server, Trino warehouse pods,
+#    Spark Connect drivers and Spark executors, one policy each because a
+#    podSelector can't match all four. The agent, the gateway and the
+#    bootstrap Jobs get nothing. NetworkPolicy is CIDR-only, so cidrs must
+#    cover what the S3 endpoint's host resolves to.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: allow-minio-egress
-  namespace: {{ .Release.Namespace }}
+  name: allow-object-store-egress-polaris
+  namespace: {{ $.Release.Namespace }}
 spec:
-  podSelector: {}
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $polarisName }}
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: server
   policyTypes:
     - Egress
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.minioNamespace }}
-      ports:
-        - protocol: TCP
-          port: 9000
+    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-object-store-egress-trino
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: trino-warehouse
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-object-store-egress-spark-driver
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: spark-cluster
+    matchExpressions:
+      - key: cluster-id
+        operator: Exists
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-object-store-egress-spark-executor
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      spark-role: executor
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
 {{- end }}
 {{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
 {{- if $gateway }}

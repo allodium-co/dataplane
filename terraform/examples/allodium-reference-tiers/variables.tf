@@ -34,8 +34,18 @@ variable "chart_version" {
 # Object store -------------------------------------------------------------------
 
 variable "s3_endpoint" {
-  description = "[tier-specific] S3-compatible object store endpoint for this tier. Each tier gets its own bucket/endpoint so dev/uat data never mixes with prd."
+  description = "[tier-specific] URL of this tier's S3-compatible object store, scheme://host[:port]. Each tier gets its own bucket/endpoint so dev/uat data never mixes with prd."
   type        = string
+}
+
+variable "s3_bucket" {
+  description = "[tier-specific] Existing bucket that holds this tier's tables."
+  type        = string
+}
+
+variable "object_store_cidrs" {
+  description = "[tier-specific] CIDR(s) this tier's s3_endpoint host resolves to. NetworkPolicy is CIDR-only (no FQDN), so Polaris, Trino and Spark may reach the object store only at these CIDRs."
+  type        = list(string)
 }
 
 variable "s3_access_key" {

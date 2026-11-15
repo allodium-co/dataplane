@@ -11,7 +11,7 @@
 # Rules for this file:
 #   - No env-specific addresses (no in-cluster-only or environment-only
 #     hostnames/endpoints) and no local-only tooling (no image pull-from-
-#     localhost, no MinIO, no auto-generated dev secrets). local/ hardcodes
+#     localhost, no auto-generated dev secrets). local/ hardcodes
 #     its own local-dev-only plaintext values directly rather than pointing
 #     at any Vault — data-plane has zero coupling to control-plane's Vault
 #     in any environment, including local kind (see local/'s comment).
@@ -19,12 +19,9 @@
 #     prd today. A value that is also identical for Terraform module installs
 #     belongs in the umbrella chart's own values.yaml instead.
 #   - s3.* endpoint/accessKey/secretKey are left "" here on purpose: the object
-#     store is an external, customer-provided dependency in every environment
-#     except local/ (which is the ONLY overlay allowed to reference MinIO).
-#     Explicitly overriding accessKey/secretKey to "" here also shadows the
-#     subchart's own MinIO-shaped chart default (accessKey/secretKey:
-#     minioadmin) so that default can never silently leak into a non-local
-#     deploy.
+#     store is an external, customer-provided dependency in every
+#     environment. Overriding accessKey/secretKey to "" also shadows the
+#     subchart's dev-only credential default so it can never reach a deploy.
 polaris:
   s3:
     endpoint: ""          # customer S3-compatible endpoint
@@ -65,9 +62,3 @@ networkPolicy:
   # harness — off-cluster it silently blocks the agent from registering (af9z.33).
   controlPlane:
     cidrs: []             # e.g. ["203.0.113.10/32"] — your CP gateway ingress/LB CIDR
-  # The chart's own default renders an allow-minio-egress NetworkPolicy
-  # unconditionally (templates/networkpolicies.yaml #5) — disable it here so
-  # NO non-local environment ever ships a MinIO-shaped NetworkPolicy or its
-  # comment. local/ is the ONLY overlay that re-enables this.
-  minio:
-    enabled: false
