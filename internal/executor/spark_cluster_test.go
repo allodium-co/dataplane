@@ -302,6 +302,43 @@ func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
 	}
 }
 
+// TestSparkCluster_DriverPullsMissingImage pins that a driver can start from
+// a registry: with Never, any image not preloaded on the node fails with
+// ErrImageNeverPull.
+func TestSparkCluster_DriverPullsMissingImage(t *testing.T) {
+	f := &fakeK8s{postDefault: http.StatusCreated}
+	if err := newWithClient(isolationTestExecutor().cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, body := range f.postBodies {
+		if !strings.HasSuffix(f.posts[i], "/deployments") {
+			continue
+		}
+		var dep struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						Containers []struct {
+							Name            string `json:"name"`
+							ImagePullPolicy string `json:"imagePullPolicy"`
+						} `json:"containers"`
+					} `json:"spec"`
+				} `json:"template"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal(body, &dep); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range dep.Spec.Template.Spec.Containers {
+			if c.ImagePullPolicy != "IfNotPresent" {
+				t.Errorf("container %s imagePullPolicy = %q, want IfNotPresent", c.Name, c.ImagePullPolicy)
+			}
+		}
+		return
+	}
+	t.Fatal("no deployment posted")
+}
+
 func assertSparkConfigMapHasNoCredentials(t *testing.T, body []byte) {
 	t.Helper()
 	var cm struct {

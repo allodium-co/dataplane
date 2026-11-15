@@ -67,6 +67,11 @@ trap cleanup EXIT
 
 section "Deploy compute umbrella with RANDOM catalog credentials (no dev pin) — $MODE"
 kubectl create ns "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# Polaris reads the object store's keys from this Secret. In-memory persistence
+# never touches the object store, so placeholder keys are enough.
+kubectl create secret generic object-store-credentials -n "$NS" \
+  --from-literal=access-key=verify --from-literal=secret-key=verify \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 helm dependency build "$CHART" >/dev/null 2>&1 || true
 # catalogCredentials are forced empty (random) so we exercise the production path.
 helm upgrade --install "$REL" "$CHART" -n "$NS" \

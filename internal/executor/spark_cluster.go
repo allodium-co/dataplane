@@ -372,7 +372,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 	sparkContainer := map[string]any{
 		"name":            pre,
 		"image":           e.cfg.SparkImage,
-		"imagePullPolicy": "Never",
+		"imagePullPolicy": "IfNotPresent",
 		"command":         []string{"/bin/bash", "-c"},
 		"args":            []string{startCmd},
 		"env": append([]map[string]any{
