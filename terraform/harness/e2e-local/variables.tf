@@ -59,6 +59,28 @@ variable "storage_class" {
   default     = ""
 }
 
+# Images (empty = the images published with chart_version) -------------------
+
+variable "agent_image" {
+  description = "Agent image override, e.g. { repository = \"localhost/allodium-agent\", tag = \"latest\" } for a kind-loaded build. Empty fields keep the published image."
+  type = object({
+    repository = optional(string, "")
+    tag        = optional(string, "")
+  })
+  default  = {}
+  nullable = false
+}
+
+variable "spark_image" {
+  description = "Spark Connect image override, e.g. { repository = \"localhost/spark-connect\", tag = \"4.0.0\" } for a kind-loaded build. Empty fields keep the published image."
+  type = object({
+    repository = optional(string, "")
+    tag        = optional(string, "")
+  })
+  default  = {}
+  nullable = false
+}
+
 # Wire contract — supplied by the harness tfvars the control plane issues --------
 
 variable "control_plane_endpoint" {

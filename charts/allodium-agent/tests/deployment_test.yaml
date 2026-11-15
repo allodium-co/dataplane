@@ -33,6 +33,39 @@ tests:
             name: SPARK_IMAGE
             value: "ghcr.io/example/custom-spark:1.2.3"
 
+  - it: compute.sparkImageTag replaces the appVersion tag on the default repository
+    set:
+      compute.sparkImageTag: "4.0.0"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/allodium-co/dataplane/spark-connect:4.0.0"
+
+  - it: compute.sparkImageRepository and compute.sparkImageTag combine
+    set:
+      compute.sparkImageRepository: "registry.local:5000/mirror/spark-connect"
+      compute.sparkImageTag: "4.0.0"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "registry.local:5000/mirror/spark-connect:4.0.0"
+
+  - it: compute.sparkImage wins over sparkImageRepository and sparkImageTag
+    set:
+      compute.sparkImage: "ghcr.io/example/custom-spark:1.2.3"
+      compute.sparkImageRepository: "registry.local:5000/mirror/spark-connect"
+      compute.sparkImageTag: "4.0.0"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/example/custom-spark:1.2.3"
+
   - it: SPARK_SERVICE_ACCOUNT carries compute.sparkServiceAccount
     # spark-rbac.yaml names the driver ServiceAccount from the same value.
     set:

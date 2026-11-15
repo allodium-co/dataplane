@@ -13,6 +13,17 @@ locals {
     name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
     key  = "ca.crt"
   }
+
+  # Only non-empty overrides are passed, so an empty field keeps the chart's
+  # default instead of overriding it with "".
+  agent_image_values = merge(
+    var.agent_image.repository != "" ? { repository = var.agent_image.repository } : {},
+    var.agent_image.tag != "" ? { tag = var.agent_image.tag } : {},
+  )
+  spark_image_values = merge(
+    var.spark_image.repository != "" ? { sparkImageRepository = var.spark_image.repository } : {},
+    var.spark_image.tag != "" ? { sparkImageTag = var.spark_image.tag } : {},
+  )
 }
 
 resource "kubernetes_namespace" "pl_storage" {
@@ -130,7 +141,7 @@ resource "helm_release" "pl_compute" {
           caSecretRef = local.control_plane_ca_ref
         }
       }
-      "allodium-agent" = {
+      "allodium-agent" = merge({
         enabled         = true
         controlPlaneUrl = var.control_plane_endpoint
         agentId         = local.agent_id
@@ -158,7 +169,7 @@ resource "helm_release" "pl_compute" {
         # identity (enforced by an Envoy jwt_authn sidecar, since Spark Connect
         # has no native JWKS validation), so one identity gets one auth switch
         # rather than a separate spark-specific toggle.
-        compute = {
+        compute = merge({
           jwt = {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience
@@ -175,8 +186,8 @@ resource "helm_release" "pl_compute" {
           sparkAdmissionPolicy = {
             allowedPriorityClasses = var.spark_allowed_priority_classes
           }
-        }
-      }
+        }, local.spark_image_values)
+      }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {})
       # The data plane runs default-deny egress. The agent may dial the control
       # plane, and Trino warehouse coordinators, Spark Connect drivers and the
       # auth gateway may fetch the JWKS from its Keycloak (only when jwks_uri

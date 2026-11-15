@@ -161,6 +161,46 @@ variable "spark_allowed_priority_classes" {
   }
 }
 
+variable "agent_image" {
+  description = "Image for the Allodium agent. Leave both fields empty to use the image published with this chart version (ghcr.io/allodium-co/dataplane/allodium-agent at the chart's version). Set repository to pull from a mirror, without a tag or digest, and tag to pin a different version; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/allodium-agent\", tag = \"0.1.1\" }."
+  type = object({
+    repository = optional(string, "")
+    tag        = optional(string, "")
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = var.agent_image.repository == "" || can(regex("^[A-Za-z0-9._-]+(:[0-9]+/[a-z0-9]+([._-]+[a-z0-9]+)*)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$", var.agent_image.repository))
+    error_message = "agent_image.repository must be empty or an image repository without a tag or digest, e.g. registry.example.com/allodium/allodium-agent or registry.example.com:5000/allodium/allodium-agent."
+  }
+
+  validation {
+    condition     = var.agent_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.agent_image.tag))
+    error_message = "agent_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
+  }
+}
+
+variable "spark_image" {
+  description = "Image for the Spark Connect clusters the agent spawns. Leave both fields empty to use the image published with this chart version (ghcr.io/allodium-co/dataplane/spark-connect at the chart's version). Set repository to pull from a mirror, without a tag or digest, and tag to pin a different version; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/spark-connect\", tag = \"0.1.1\" }."
+  type = object({
+    repository = optional(string, "")
+    tag        = optional(string, "")
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = var.spark_image.repository == "" || can(regex("^[A-Za-z0-9._-]+(:[0-9]+/[a-z0-9]+([._-]+[a-z0-9]+)*)?(/[a-z0-9]+([._-]+[a-z0-9]+)*)*$", var.spark_image.repository))
+    error_message = "spark_image.repository must be empty or an image repository without a tag or digest, e.g. registry.example.com/allodium/spark-connect or registry.example.com:5000/allodium/spark-connect."
+  }
+
+  validation {
+    condition     = var.spark_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.spark_image.tag))
+    error_message = "spark_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
+  }
+}
+
 # Browser access. The browser reaches each data-plane service directly at
 # https://<name>.<dataplane_domain>, through an auth gateway that serves every
 # name under one wildcard certificate for *.<dataplane_domain>. These three

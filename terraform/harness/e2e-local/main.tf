@@ -42,6 +42,9 @@ module "data_plane" {
   chart_registry = var.chart_registry
   chart_version  = var.chart_version
 
+  agent_image = var.agent_image
+  spark_image = var.spark_image
+
   s3_endpoint   = var.s3_endpoint
   s3_access_key = var.s3_access_key
   s3_secret_key = var.s3_secret_key
