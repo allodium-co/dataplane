@@ -1,0 +1,22 @@
+#
+operation: CREATE
+username: system:serviceaccount:tenant-a:spark
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: spark-connect-7f3a-exec-2
+    labels:
+      spark-role: executor
+  spec:
+    serviceAccountName: spark-executor
+    serviceAccount: spark-executor
+    automountServiceAccountToken: false
+    priority: 0
+    containers:
+      - name: spark-kubernetes-executor
+        image: ghcr.io/allodium-co/dataplane/spark-connect:0.1.2
+expect:
+  denied:
+    - "must set securityContext.allowPrivilegeEscalation to false"
+    - "must drop ALL capabilities"

@@ -104,9 +104,11 @@ compute:
   # (templates/spark-admission.yaml) that let the driver's ServiceAccount
   # create only executor-shaped pods (sparkExecutorServiceAccount, no API
   # token, spark-* labels, emptyDir volumes, no Secret or ConfigMap reads,
-  # nothing on the host) and delete only executor pods. RBAC can't express
-  # that, and without it tenant code in a driver could start pods that pass as
-  # the auth gateway or mount the namespace's Secrets. Rendered whether or
+  # nothing on the host, no privilege, ALL capabilities dropped, no priority
+  # class outside allowedPriorityClasses) and update or delete only executor
+  # pods. RBAC can't express that, and without it tenant code in a driver
+  # could start pods that pass as the auth gateway, mount the namespace's
+  # Secrets, or preempt the gateway, Polaris or Trino. Rendered whether or
   # not rbac.create is set: an externally managed driver Role needs the same
   # limit. Both objects are cluster-scoped, named after the release
   # namespace, so installing needs rights to create them. Needs Kubernetes
@@ -114,6 +116,18 @@ compute:
   # Disable only where an equivalent admission control is in place.
   sparkAdmissionPolicy:
     enabled: true
+    # allowedPriorityClasses: the PriorityClass names Spark executors may
+    # carry. A pod with a higher priority than another can have the scheduler
+    # preempt (delete) it, and the gateway, Polaris and Trino run at the
+    # default priority, so by default executors may carry no class and no
+    # priority above 0. Kubernetes applies a cluster's globalDefault
+    # PriorityClass to every pod that names none, before this policy sees
+    # it: on a cluster with one, executors are denied until that class is
+    # listed here. Preemption is not limited to a namespace: listing a class
+    # lets tenant code preempt any pod on the cluster with a lower priority,
+    # so list only classes no higher than the lowest of the pods it must not
+    # displace.
+    allowedPriorityClasses: []
   icebergRestUrl: ""
   icebergScope: ""
   # Catalog credentials for agent-spawned compute are read from the Polaris

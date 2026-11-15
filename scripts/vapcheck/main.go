@@ -1,0 +1,75 @@
+// Command vapcheck evaluates the CEL in a rendered ValidatingAdmissionPolicy
+// against fixed admission requests, so a rule that admits or denies the wrong
+// pod fails the gate instead of a cluster.
+//
+//	helm template t charts/allodium-agent -n tenant-a \
+//	  --show-only templates/spark-admission.yaml > policy.yaml
+//	go run ./scripts/vapcheck -policy policy.yaml -cases scripts/vapcheck/testdata/default
+//
+// For each case file it checks the request against the policy's
+// resourceRules (pods and their subresources), evaluates matchConditions (a
+// request that matches none is not covered, so admitted), then the variables
+// in order, then every validation. It prints one line per case and exits 1 if
+// any case's result differs from the one the case expects.
+//
+// What it mirrors from Kubernetes: object, oldObject and request are dynamic
+// maps, so a field the case leaves out is absent rather than empty and has()
+// answers as it does in the API server; request.subResource is absent on a
+// request for the pod itself; object is null on DELETE and oldObject on
+// CREATE; an expression that errors denies the request, as failurePolicy Fail
+// does; and the environment uses the CEL options the API server's base
+// environment sets.
+//
+// What it doesn't: Kubernetes compiles against the OpenAPI schema, so it
+// rejects a misspelled field at install time, where this sees only a missing
+// key; and the Kubernetes CEL libraries (strings, lists, regex, quantity,
+// authorizer and so on) are not loaded, so a policy that starts using one
+// fails to compile here. The Spark policy uses only standard CEL. The
+// binding's namespaceSelector and a request's namespace aren't modelled
+// either; helm unittest pins the binding.
+package main
+
+import (
+	"flag"
+	"fmt"
+	"io"
+	"os"
+)
+
+func main() {
+	policyPath := flag.String("policy", "", "rendered multi-document YAML holding one ValidatingAdmissionPolicy")
+	casesDir := flag.String("cases", "", "directory of *.yaml case files")
+	flag.Parse()
+	os.Exit(run(*policyPath, *casesDir, os.Stdout))
+}
+
+// run returns the process exit code: 0 when every case gets the expected
+// result, 1 when one doesn't, 2 when the policy or a case can't be loaded.
+func run(policyPath, casesDir string, out io.Writer) int {
+	policy, err := loadPolicy(policyPath)
+	if err != nil {
+		fmt.Fprintf(out, "vapcheck: %v\n", err)
+		return 2
+	}
+	cases, err := loadCases(casesDir)
+	if err != nil {
+		fmt.Fprintf(out, "vapcheck: %v\n", err)
+		return 2
+	}
+	failed := 0
+	for _, c := range cases {
+		got := policy.evaluate(c)
+		if mismatch := c.Expect.check(got); mismatch != "" {
+			failed++
+			fmt.Fprintf(out, "FAIL  %s: %s\n", c.file, mismatch)
+			continue
+		}
+		fmt.Fprintf(out, "PASS  %s: %s\n", c.file, got)
+	}
+	fmt.Fprintf(out, "vapcheck %s: %d cases, %d passed, %d failed\n",
+		policy.name, len(cases), len(cases)-failed, failed)
+	if failed > 0 {
+		return 1
+	}
+	return 0
+}

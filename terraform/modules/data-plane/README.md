@@ -48,6 +48,10 @@ filesystem dependency on anything outside itself.
   to create namespaces and ValidatingAdmissionPolicies and their bindings, all
   cluster-scoped.
 - A CNI that enforces NetworkPolicy.
+- No service-mesh sidecar injection into the compute namespace. Istio and
+  Linkerd add labels and volumes to every pod, and the Spark admission policy
+  admits only plain executor pods, so injected executors are denied and Spark
+  clusters never get any.
 
 ## Usage
 
@@ -127,6 +131,7 @@ provider "helm" {
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
 | `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It **replaces** the default root CAs for those connections, so include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. |
+| `spark_allowed_priority_classes` | `[]` | PriorityClass names Spark executor pods may use. Executors run your users' code, so by default they get no priority class and can't preempt anything. List your cluster's `globalDefault` PriorityClass if it has one, or every executor is refused. Every class listed lets users' code preempt lower-priority pods anywhere on the cluster. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 
 None of these defaults embed a secret — every credential-shaped input has no

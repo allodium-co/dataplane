@@ -346,7 +346,7 @@ func TestIdentitySyncStaysBoundedWhenNothingExpired(t *testing.T) {
 			t.Fatalf("cache holds %d entries, bound is %d", len(s.synced), s.maxEntries)
 		}
 	}
-	if _, ok := s.synced[syncKey("e", nil)]; !ok {
+	if _, ok := s.synced["e"]; !ok {
 		t.Fatal("the newest success was not cached")
 	}
 }
@@ -441,6 +441,164 @@ func TestIdentitySyncWaiterCancelled(t *testing.T) {
 	})
 }
 
+// --- one cache entry per subject ---
+
+// Polaris activates every assigned role when a token activates none, so a
+// group set synced earlier is no cache hit once another set has synced since:
+// [] then [finance] then [] must revoke finance on the second [].
+func TestIdentitySyncEmptyGroupsAfterGrantRevokes(t *testing.T) {
+	store := newFakeStore("finance")
+	s := newTestSync(t, store, &fakeClock{t: now})
+
+	mustSync(t, s, "user-42")
+	mustSync(t, s, "user-42", "finance")
+	wantCalls(t, store.rolesOf("user-42"), "finance")
+	store.takeCalls()
+
+	mustSync(t, s, "user-42")
+
+	wantCalls(t, writes(store.takeCalls()), "RevokeRole user-42 finance")
+	wantCalls(t, store.rolesOf("user-42"))
+}
+
+func TestIdentitySyncAlternatingGroupSetsAlwaysResync(t *testing.T) {
+	store := newFakeStore("analysts", "engineers")
+	s := newTestSync(t, store, &fakeClock{t: now})
+	sets := [][]string{{"analysts"}, {"engineers"}}
+
+	for i := range 6 {
+		groups := sets[i%2]
+		mustSync(t, s, "user-42", groups...)
+		if len(store.takeCalls()) == 0 {
+			t.Fatalf("sync %d with %v was a cache hit", i, groups)
+		}
+		wantCalls(t, store.rolesOf("user-42"), groups...)
+	}
+}
+
+func TestIdentitySyncSameGroupsWithinTTLIsAHit(t *testing.T) {
+	store := newFakeStore("analysts", "engineers")
+	clock := &fakeClock{t: now}
+	s := newTestSync(t, store, clock)
+	mustSync(t, s, "user-42", "analysts")
+	mustSync(t, s, "user-42", "engineers")
+	store.takeCalls()
+
+	clock.advance(DefaultIdentitySyncTTL - time.Second)
+	mustSync(t, s, "user-42", "engineers")
+
+	wantCalls(t, store.takeCalls())
+	if len(s.synced) != 1 {
+		t.Fatalf("cache holds %d entries for one subject, want 1", len(s.synced))
+	}
+}
+
+// A sync that fails part-way leaves Polaris matching neither group set, so it
+// also forgets the success before it.
+func TestIdentitySyncFailureForgetsLastSuccess(t *testing.T) {
+	store := newFakeStore("analysts", "engineers")
+	s := newTestSync(t, store, &fakeClock{t: now})
+	mustSync(t, s, "user-42", "analysts")
+	store.errs["AssignRole"] = errors.New("polaris: 503 Service Unavailable")
+	if err := s.Sync(context.Background(), "user-42", []string{"engineers"}); err == nil {
+		t.Fatal("Sync succeeded despite the outage")
+	}
+	delete(store.errs, "AssignRole")
+	store.takeCalls()
+
+	mustSync(t, s, "user-42", "analysts")
+
+	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 analysts")
+}
+
+// A call with another group set waits for the subject's running sync instead
+// of interleaving with it, then syncs its own set.
+func TestIdentitySyncConcurrentGroupSetsSerialize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newFakeStore("finance")
+		store.block = make(chan struct{})
+		s := newTestSync(t, store, &fakeClock{t: now})
+		errs := make(chan error, 2)
+
+		go func() { errs <- s.Sync(t.Context(), "user-42", []string{"finance"}) }()
+		synctest.Wait() // the leader is inside EnsurePrincipal
+		go func() { errs <- s.Sync(t.Context(), "user-42", nil) }()
+		synctest.Wait()
+		wantCalls(t, store.takeCalls(), "EnsurePrincipal user-42")
+		close(store.block)
+
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+		}
+		wantCalls(t, store.takeCalls(),
+			"ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 finance",
+			"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "RevokeRole user-42 finance",
+		)
+		wantCalls(t, store.rolesOf("user-42"))
+		if got := s.synced["user-42"].groups; got != groupsHash(nil) {
+			t.Fatalf("cached group set %q, want the empty set's", got)
+		}
+	})
+}
+
+// A call with another group set whose own request is cancelled while it waits
+// gives up without touching the store.
+func TestIdentitySyncWaiterForOtherGroupsCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newFakeStore("analysts")
+		store.block = make(chan struct{})
+		s := newTestSync(t, store, &fakeClock{t: now})
+		leader := make(chan error, 1)
+		go func() { leader <- s.Sync(t.Context(), "user-42", []string{"analysts"}) }()
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		waiter := make(chan error, 1)
+		go func() { waiter <- s.Sync(ctx, "user-42", nil) }()
+		synctest.Wait()
+		cancel()
+		if err := <-waiter; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter error = %v, want context.Canceled", err)
+		}
+
+		close(store.block)
+		if err := <-leader; err != nil {
+			t.Fatalf("leader: %v", err)
+		}
+		wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 analysts")
+	})
+}
+
+// Under concurrent syncs of shifting group sets, each subject's cache entry
+// always names the group set its principal holds. Run with -race.
+func TestIdentitySyncConcurrentCacheMatchesStore(t *testing.T) {
+	store := newFakeStore("analysts", "engineers", "finance")
+	s := newTestSync(t, store, &fakeClock{t: now})
+	sets := [][]string{nil, {"finance"}, {"analysts", "engineers"}, {"engineers"}}
+	subjects := []string{"user-42", "user-43"}
+
+	var wg sync.WaitGroup
+	for i := range 64 {
+		wg.Go(func() {
+			if err := s.Sync(context.Background(), subjects[i%2], sets[(i/2)%len(sets)]); err != nil {
+				t.Errorf("Sync: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+
+	if len(s.inflight) != 0 {
+		t.Fatalf("syncs left in flight: %v", s.inflight)
+	}
+	for _, subject := range subjects {
+		if got, want := s.synced[subject].groups, groupsHash(store.rolesOf(subject)); got != want {
+			t.Errorf("%s: cached group set does not match the assigned roles %v", subject, store.rolesOf(subject))
+		}
+	}
+}
+
 func TestNewIdentitySync(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -467,44 +625,32 @@ func TestNewIdentitySync(t *testing.T) {
 	}
 }
 
-func TestSyncKey(t *testing.T) {
+func TestGroupsHash(t *testing.T) {
 	cases := []struct {
 		name  string
-		a, b  func() string
+		a, b  []string
 		equal bool
 	}{
-		{name: "order does not matter", equal: true,
-			a: func() string { return syncKey("u", []string{"x", "y"}) },
-			b: func() string { return syncKey("u", []string{"y", "x"}) }},
-		{name: "repeats do not matter", equal: true,
-			a: func() string { return syncKey("u", []string{"x", "x", "y"}) },
-			b: func() string { return syncKey("u", []string{"y", "x"}) }},
-		{name: "nil and empty are the same", equal: true,
-			a: func() string { return syncKey("u", nil) },
-			b: func() string { return syncKey("u", []string{}) }},
-		{name: "a group containing the separator is not two groups",
-			a: func() string { return syncKey("u", []string{"x\x00y"}) },
-			b: func() string { return syncKey("u", []string{"x", "y"}) }},
-		{name: "subjects differ",
-			a: func() string { return syncKey("u", []string{"x"}) },
-			b: func() string { return syncKey("v", []string{"x"}) }},
-		{name: "empty group is a group",
-			a: func() string { return syncKey("u", []string{""}) },
-			b: func() string { return syncKey("u", nil) }},
+		{name: "order does not matter", equal: true, a: []string{"x", "y"}, b: []string{"y", "x"}},
+		{name: "repeats do not matter", equal: true, a: []string{"x", "x", "y"}, b: []string{"y", "x"}},
+		{name: "nil and empty are the same", equal: true, a: nil, b: []string{}},
+		{name: "a group containing the separator is not two groups", a: []string{"x\x00y"}, b: []string{"x", "y"}},
+		{name: "different groups differ", a: []string{"x"}, b: []string{"y"}},
+		{name: "empty group is a group", a: []string{""}, b: nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.a() == tc.b(); got != tc.equal {
-				t.Fatalf("keys equal = %v, want %v", got, tc.equal)
+			if got := groupsHash(tc.a) == groupsHash(tc.b); got != tc.equal {
+				t.Fatalf("hashes equal = %v, want %v", got, tc.equal)
 			}
 		})
 	}
 }
 
-// The caller's groups slice is never reordered by the key computation.
-func TestSyncKeyLeavesGroupsAlone(t *testing.T) {
+// The caller's groups slice is never reordered by the hash computation.
+func TestGroupsHashLeavesGroupsAlone(t *testing.T) {
 	groups := []string{"y", "x", "y"}
-	syncKey("u", groups)
+	groupsHash(groups)
 	if !slices.Equal(groups, []string{"y", "x", "y"}) {
 		t.Fatalf("groups modified: %v", groups)
 	}

@@ -172,6 +172,70 @@ tests:
       - failedTemplate:
           errorPattern: "polaris.oidc.enabled is true but the tenant's keys are a static"
 
+  # --- Identity sync off -------------------------------------------------------
+  # Polaris activates every assigned role when a token activates none, so it
+  # may trust browser tokens only while the sync keeps assignments current.
+
+  - it: fails when the gateway's identity sync is off and Polaris OIDC is on
+    set:
+      <<: *live
+      gateway.identitySync.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: &syncOffFails
+      - failedTemplate:
+          errorPattern: "polaris.oidc.enabled is true but the gateway's Polaris identity sync is off"
+
+  - it: fails when the Polaris bootstrap job is off and Polaris OIDC is on
+    set:
+      <<: *live
+      polaris.catalog.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: *syncOffFails
+
+  - it: fails when the sync principal is off and Polaris OIDC is on
+    set:
+      <<: *live
+      polaris.identitySync.principal.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: *syncOffFails
+
+  - it: renders with the gateway's identity sync off when Polaris OIDC is off
+    # The catalog route then answers 401; warehouses are unaffected.
+    set:
+      <<: *live
+      gateway.identitySync.enabled: false
+      polaris.oidc.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: &renders
+      - hasDocuments:
+          count: 3
+
+  - it: renders with the Polaris bootstrap job off when Polaris OIDC is off
+    set:
+      <<: *live
+      polaris.catalog.enabled: false
+      polaris.oidc.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: *renders
+
+  - it: renders with the sync principal off when Polaris OIDC is off
+    set:
+      <<: *live
+      polaris.identitySync.principal.enabled: false
+      polaris.oidc.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: *renders
+
+  - it: renders with a static JWKS and the identity sync off when Polaris OIDC is off
+    set:
+      <<: *live
+      allodium-agent.compute.jwt.jwksUri: ""
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+      gateway.identitySync.enabled: false
+      polaris.oidc.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: *renders
+
   # --- Gateway off -------------------------------------------------------------
 
   - it: does not constrain Polaris when the gateway does not render

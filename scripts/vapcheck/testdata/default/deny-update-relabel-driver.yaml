@@ -1,0 +1,44 @@
+# Relabelling a non-executor (here the driver) so it can then be deleted.
+operation: UPDATE
+username: system:serviceaccount:tenant-a:spark
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: spark-connect-7f3a-exec-2
+    labels:
+      spark-role: executor
+  spec:
+    serviceAccountName: spark-executor
+    serviceAccount: spark-executor
+    automountServiceAccountToken: false
+    priority: 0
+    containers:
+      - name: spark-kubernetes-executor
+        image: ghcr.io/allodium-co/dataplane/spark-connect:0.1.2
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+oldObject:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: spark-connect-7f3a-exec-2
+    labels:
+      spark-role: driver
+  spec:
+    serviceAccountName: spark-executor
+    serviceAccount: spark-executor
+    automountServiceAccountToken: false
+    priority: 0
+    containers:
+      - name: spark-kubernetes-executor
+        image: ghcr.io/allodium-co/dataplane/spark-connect:0.1.2
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+expect:
+  denied:
+    - "may modify only Spark executor pods"

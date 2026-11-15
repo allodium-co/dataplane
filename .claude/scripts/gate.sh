@@ -71,6 +71,32 @@ run_helm() {
     fi
   done
 
+  # helm unittest only sees the Spark admission policy's YAML. This evaluates
+  # its CEL against fixed admission requests, once with the defaults and once
+  # with a priority class allowed. The cases name namespace tenant-a and the
+  # spark / spark-executor ServiceAccounts, so the render pins them.
+  # Same commands as the helm job in ci.yml.
+  local vap
+  vap="$(mktemp -d)"
+  step "vapcheck spark-admission (default)"
+  { helm template vapcheck charts/allodium-agent --namespace tenant-a \
+      --show-only templates/spark-admission.yaml \
+      --set compute.sparkServiceAccount=spark,compute.sparkExecutorServiceAccount=spark-executor \
+      >"$vap/default.yaml" \
+    && go run ./scripts/vapcheck -policy "$vap/default.yaml" \
+      -cases scripts/vapcheck/testdata/default; } \
+    || fail "vapcheck spark-admission (default)"
+  step "vapcheck spark-admission (allowed priority class)"
+  { helm template vapcheck charts/allodium-agent --namespace tenant-a \
+      --show-only templates/spark-admission.yaml \
+      --set compute.sparkServiceAccount=spark,compute.sparkExecutorServiceAccount=spark-executor \
+      --set 'compute.sparkAdmissionPolicy.allowedPriorityClasses={spark-batch}' \
+      >"$vap/allowed.yaml" \
+    && go run ./scripts/vapcheck -policy "$vap/allowed.yaml" \
+      -cases scripts/vapcheck/testdata/allowed-priority-class; } \
+    || fail "vapcheck spark-admission (allowed priority class)"
+  rm -rf "$vap"
+
   # The umbrellas are what customers install (published to OCI, consumed by
   # terraform/modules/data-plane). Render each with the public base values —
   # and the local-kind overlay — so a subchart change that breaks the

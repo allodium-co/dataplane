@@ -26,7 +26,8 @@ fails quietly at runtime: the Ingress serves *.<gateway.domain> while the
 agent writes routes only for its own domain, or Envoy's CORS answers the
 agent's origin while the verifier admits only gateway.workspaceOrigin.
 For the same reason polaris.oidc must match the agent's identity; see
-checkPolarisOIDC below.
+checkPolarisOIDC below. And Polaris may trust browser tokens only while the
+identity sync keeps its principals current; see checkCatalogIdentitySync.
 
 The agent's values are read defensively: a disabled subchart contributes no
 defaults, so any level of compute.jwt may be absent or null.
@@ -55,6 +56,7 @@ defaults, so any level of compute.jwt may be absent or null.
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayWorkspaceOrigin %q must equal gateway.workspaceOrigin %q. The agent's value becomes the CORS origin on every route while the verifier admits only gateway.workspaceOrigin, so a mismatch makes the browser's requests fail. Set both to the same origin." $agentOrigin $gwOrigin) -}}
 {{- end -}}
 {{- include "allodium-dataplane-compute.gateway.checkPolarisOIDC" . -}}
+{{- include "allodium-dataplane-compute.gateway.checkCatalogIdentitySync" . -}}
 true
 {{- end -}}
 {{- end -}}
@@ -75,7 +77,9 @@ or trusts tokens the gateway would not.
   name the same Secret and key as allodium-agent.controlPlaneTlsCaBundleSecretRef,
   the CA the gateway's verifier trusts for that same fetch. The agent's values
   are compared trimmed, as the gateway uses them; Polaris's verbatim, as
-  Polaris uses them.
+  Polaris uses them. The one exception is an identity sync that is off:
+  polaris.oidc must then be disabled instead (checkCatalogIdentitySync), and
+  the catalog route answers 401 for every user, as with a static JWKS.
 - Static JWKS only (jwksJson): Polaris can only fetch keys from a URL, so
   polaris.oidc must stay disabled. The catalog route then answers 401 for
   every user; warehouses are unaffected.
@@ -85,10 +89,11 @@ The Polaris values are read defensively, like the agent's.
 {{- define "allodium-dataplane-compute.gateway.checkPolarisOIDC" -}}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
 {{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
-{{- if $jwt.jwksUri -}}
-{{- if not $oidc.enabled -}}
-{{- fail "allodium-dataplane-compute: allodium-agent.compute.jwt.jwksUri is set but polaris.oidc.enabled is false. The gateway forwards each catalog request's access token to Polaris, which must verify it itself, so without OIDC Polaris answers every user with 401. Set polaris.oidc.enabled to true, with polaris.oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's." -}}
+{{- if and $jwt.jwksUri (not $oidc.enabled) -}}
+{{- if include "allodium-dataplane-compute.gateway.identitySync" . -}}
+{{- fail "allodium-dataplane-compute: allodium-agent.compute.jwt.jwksUri is set but polaris.oidc.enabled is false. The gateway forwards each catalog request's access token to Polaris, which must verify it itself, so without OIDC Polaris answers every user with 401. Set polaris.oidc.enabled to true, with polaris.oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's, or, to keep the catalog away from browsers on purpose, also set gateway.identitySync.enabled to false." -}}
 {{- end -}}
+{{- else if $jwt.jwksUri -}}
 {{- $issuer := $oidc.issuer | default "" | toString -}}
 {{- if ne $issuer $jwt.issuer -}}
 {{- fail (printf "allodium-dataplane-compute: polaris.oidc.issuer %q must equal allodium-agent.compute.jwt.issuer %q. The gateway admits tokens from the agent's issuer, so a different one makes Polaris either reject every user with 401 or trust an issuer the gateway does not. Set both to the same issuer." $issuer $jwt.issuer) -}}
@@ -115,6 +120,25 @@ The Polaris values are read defensively, like the agent's.
 {{- end -}}
 {{- else if $oidc.enabled -}}
 {{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the tenant's keys are a static allodium-agent.compute.jwt.jwksJson, with no jwksUri. Polaris can only fetch keys from a URL, so it would not trust the keys the gateway verifies against. Set polaris.oidc.enabled to false (catalog requests through the gateway then get 401 from Polaris), or set allodium-agent.compute.jwt.jwksUri and point polaris.oidc at the same identity." -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Fails the render when Polaris trusts browser tokens (polaris.oidc.enabled)
+while the verifier's identity sync is off; renders nothing otherwise. Called
+only when the gateway renders, next to checkPolarisOIDC.
+
+Polaris 1.5 authorizes a user only through the principal-role assignments
+the sync writes, and when a token activates none of its roles, Polaris
+activates every role assigned to the principal. With the sync off, those
+assignments stay as the last sync left them, so a group the IdP has since
+taken away keeps its access for as long as the principal exists. Either the
+sync keeps them current, or Polaris must not serve the catalog to browsers.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.checkCatalogIdentitySync" -}}
+{{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
+{{- if and $oidc.enabled (not (include "allodium-dataplane-compute.gateway.identitySync" .)) -}}
+{{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false). Polaris would accept browser tokens while their users' principal-role assignments stay as an earlier sync left them, and a token that activates none of its roles activates every assigned one, so a group the IdP has taken away would keep its access. Set all three to true so the sync keeps the assignments current, or set polaris.oidc.enabled to false so the catalog is not served to browsers (catalog requests through the gateway then get 401 from Polaris)." -}}
 {{- end -}}
 {{- end -}}
 
@@ -157,7 +181,8 @@ Polaris bootstrap job writes into the catalog-credentials Secret.
 Off when gateway.identitySync.enabled is false, and also when the Polaris side
 will never write that credential: the bootstrap job is off
 (polaris.catalog.enabled) or the principal is (polaris.identitySync.principal.enabled).
-Polaris itself has no enable switch in this umbrella; it always renders.
+Polaris itself has no enable switch in this umbrella; it always renders. Off
+is allowed only with polaris.oidc disabled; see checkCatalogIdentitySync.
 
 The Polaris values are read defensively, defaulting to the subchart's own
 defaults. The Service name follows polaris.fullname: fullnameOverride (this

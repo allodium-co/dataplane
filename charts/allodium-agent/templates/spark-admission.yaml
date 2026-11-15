@@ -7,10 +7,26 @@ delete pods anywhere in this namespace. RBAC can't say which pods. Without
 this policy, tenant code could start a pod labelled as the auth gateway, which
 the NetworkPolicies then admit to Trino, Valkey and Polaris; start a pod that
 mounts any Secret here, Polaris's root and service_admin credentials included;
-or delete the gateway, Polaris or Trino pods. This policy admits only pods
-that look like Spark executors: the executor ServiceAccount, no API token,
-spark-* labels only, emptyDir volumes only, no Secret or ConfigMap reads, and
-nothing on the host. The driver may delete only executor pods.
+delete the gateway, Polaris or Trino pods; or have the scheduler delete them
+for it, by starting a high-priority pod that preempts them.
+
+This policy admits only pods that look like Spark executors: the executor
+ServiceAccount, no API token, spark-* labels only, emptyDir volumes only, no
+Secret or ConfigMap reads through env, no host network, PID, IPC or ports, no
+nodeName, and containers that are unprivileged, add no capabilities, drop ALL
+and can't escalate privilege. They carry no priority class beyond
+compute.sparkAdmissionPolicy.allowedPriorityClasses and no priority above 0
+without one. Unless an allowed class outranks them, they therefore can't
+preempt the gateway, Polaris or Trino, which carry no class. The driver may
+update and delete only executor pods, and may not evict or bind any pod.
+
+Node placement other than nodeName (nodeSelector, affinity, tolerations) is
+not restricted; the priority rules below say why that doesn't let an
+executor displace other pods.
+
+scripts/vapcheck evaluates these expressions against fixed admission requests
+(scripts/vapcheck/testdata) in the gate and CI. A rule change needs a case
+there: helm unittest only sees the YAML.
 
 Cluster-scoped, so the names carry the release namespace: each tenant
 namespace on a cluster gets its own policy and binding, scoped to its own
@@ -81,6 +97,11 @@ spec:
     - name: podWrite
       expression: >-
         request.operation in ['CREATE', 'UPDATE'] && !variables.evictOrBind
+    # For fields the API server never lets an UPDATE change, so only a create
+    # can set them.
+    - name: podCreate
+      expression: >-
+        request.operation == 'CREATE' && !variables.evictOrBind
     - name: containers
       expression: >-
         object.spec.containers +
@@ -93,6 +114,16 @@ spec:
         has(oldObject.metadata.labels) &&
         'spark-role' in oldObject.metadata.labels &&
         oldObject.metadata.labels['spark-role'] == 'executor'
+    # A JSON list is also a CEL list literal, so the names can't break out of
+    # the expression.
+    - name: allowedPriorityClasses
+      expression: >-
+        {{ toJson (.Values.compute.sparkAdmissionPolicy.allowedPriorityClasses | default list) }}
+    - name: priorityClassAllowed
+      expression: >-
+        !has(object.spec.priorityClassName) ||
+        object.spec.priorityClassName == '' ||
+        object.spec.priorityClassName in variables.allowedPriorityClasses
   validations:
     - expression: "!variables.evictOrBind"
       message: The Spark driver may not evict or bind pods.
@@ -172,12 +203,49 @@ spec:
         !variables.podWrite ||
         !has(object.spec.hostIPC) || object.spec.hostIPC == false
       message: Pods created by the Spark driver may not use hostIPC.
-    # CREATE only: the scheduler sets nodeName once the pod is placed, and the
+    # Create only: the scheduler sets nodeName once the pod is placed, and the
     # API server never lets an UPDATE change it.
     - expression: >-
-        request.operation != 'CREATE' ||
+        !variables.podCreate ||
         !has(object.spec.nodeName) || object.spec.nodeName == ''
       message: Pods created by the Spark driver may not set nodeName.
+    # Preemption deletes pods: the scheduler evicts lower-priority pods to
+    # make room for a pending one, and only pods of strictly lower priority.
+    # The gateway, Polaris and Trino carry no priority class, so they run at 0
+    # (or at a cluster globalDefault class's value, which these executors then
+    # carry too). An executor capped at that can only pend, never preempt
+    # them, whatever its nodeSelector, affinity, tolerations or requests. That
+    # is why placement is left open: Spark users set executor node selectors
+    # and tolerations, and the DefaultTolerationSeconds admission plugin adds
+    # tolerations to every pod before this policy runs, so limiting them
+    # would deny real executors. preemptionPolicy needs no rule either: the
+    # Priority admission plugin sets it from the class and rejects a pod that
+    # asks for another, and it matters only to a pod that outranks others.
+    #
+    # The Priority admission plugin runs before validating admission. It
+    # resolves priorityClassName into priority, and rejects a pod whose
+    # priority disagrees with its class. A pod with no class gets the
+    # cluster's globalDefault PriorityClass, if one exists, so on such a
+    # cluster executors are denied here until that class is listed in
+    # compute.sparkAdmissionPolicy.allowedPriorityClasses.
+    # Create only: neither field can change after a pod is created.
+    - expression: >-
+        !variables.podCreate || variables.priorityClassAllowed
+      message: >-
+        Pods created by the Spark driver may use only a priorityClassName listed in
+        compute.sparkAdmissionPolicy.allowedPriorityClasses (empty by default). On a cluster
+        with a globalDefault PriorityClass every pod gets that class before this check, so
+        list it there to admit executors.
+    # The plugin above already rejects a priority that doesn't match the
+    # class; this holds even if it is disabled.
+    - expression: >-
+        !variables.podCreate ||
+        !has(object.spec.priority) || object.spec.priority <= 0 ||
+        (has(object.spec.priorityClassName) &&
+         object.spec.priorityClassName in variables.allowedPriorityClasses)
+      message: >-
+        Pods created by the Spark driver may not have a priority above 0 unless their
+        priorityClassName is listed in compute.sparkAdmissionPolicy.allowedPriorityClasses.
     - expression: >-
         !variables.podWrite ||
         (variables.containers.all(c, !has(c.ports) ||
@@ -203,6 +271,28 @@ spec:
            !has(c.securityContext.capabilities.add) ||
            size(c.securityContext.capabilities.add) == 0))
       message: Containers in pods created by the Spark driver may not add capabilities.
+    # The agent's executor pod template sets both of these on Spark's
+    # executor container, so a pod without them didn't come from it.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, has(c.securityContext) &&
+           has(c.securityContext.allowPrivilegeEscalation) &&
+           c.securityContext.allowPrivilegeEscalation == false) &&
+         variables.ephemeralContainers.all(c, has(c.securityContext) &&
+           has(c.securityContext.allowPrivilegeEscalation) &&
+           c.securityContext.allowPrivilegeEscalation == false))
+      message: Containers in pods created by the Spark driver must set securityContext.allowPrivilegeEscalation to false.
+    - expression: >-
+        !variables.podWrite ||
+        (variables.containers.all(c, has(c.securityContext) &&
+           has(c.securityContext.capabilities) &&
+           has(c.securityContext.capabilities.drop) &&
+           'ALL' in c.securityContext.capabilities.drop) &&
+         variables.ephemeralContainers.all(c, has(c.securityContext) &&
+           has(c.securityContext.capabilities) &&
+           has(c.securityContext.capabilities.drop) &&
+           'ALL' in c.securityContext.capabilities.drop))
+      message: Containers in pods created by the Spark driver must drop ALL capabilities (securityContext.capabilities.drop).
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

@@ -1,0 +1,6 @@
+# Scope: log, exec, attach and the like are not matched; RBAC is their lock.
+operation: CREATE
+subResource: exec
+username: system:serviceaccount:tenant-a:spark
+expect:
+  admitted: true

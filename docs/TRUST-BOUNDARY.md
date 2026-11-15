@@ -59,8 +59,12 @@ plane. NetworkPolicies admit traffic to the Trino coordinators only from the
 gateway and the warehouses' own pods, and to Polaris only from the gateway,
 the warehouses, Spark, the agent's catalog-credential check and Polaris's own
 bootstrap job. Polaris has no Ingress, and nothing outside the namespace
-reaches it, the control plane included. A stolen token without its key can't
-be replayed against an engine or the catalog directly.
+reaches it, the control plane included. From outside the namespace, a stolen
+token without its key can't be replayed against an engine or the catalog
+directly. Inside it, that holds only partly today: Spark drivers and executors
+run your users' code and may reach Polaris, so code running there that gets
+hold of another user's access token could present it to Polaris without the
+proof. This is a known gap, not a guarantee.
 
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
@@ -82,12 +86,23 @@ each tenant namespace (needs Kubernetes 1.30+). It admits a pod from the
 driver only if the pod looks like a Spark executor: it runs as the executor
 ServiceAccount without a token, carries only `spark-` labels including
 `spark-role: executor`, uses only `emptyDir` volumes, reads no Secret or
-ConfigMap through its environment, and takes nothing from the host (host
-network, PID or IPC, host ports, a chosen node, privileged mode, added
-capabilities). The driver may delete only executor pods. So code running in
-Spark can't start a pod that passes for the gateway and slips past the
-NetworkPolicies above, can't mount the namespace's Secrets (Polaris's
-credentials among them), and can't delete the gateway, Polaris or Trino.
+ConfigMap through its environment, takes nothing from the host (host
+network, PID or IPC, host ports, `nodeName`), runs no container privileged
+or with added capabilities, sets `allowPrivilegeEscalation: false` and drops
+`ALL` capabilities on every container, and carries no priority class unless
+you allow it (`compute.sparkAdmissionPolicy.allowedPriorityClasses`, empty by
+default) and no priority above 0 without one. The driver may update and
+delete only executor pods, and may not evict or bind any pod. So code
+running in Spark can't start a pod that passes for the gateway and slips
+past the NetworkPolicies above, and can't mount the namespace's Secrets
+(Polaris's credentials among them). It can't delete the gateway, Polaris or
+Trino either: not directly, and not through preemption, because the
+scheduler preempts only pods of lower priority, and by default executors get
+no higher priority than those pods. That holds as long as any class you allow
+ranks no higher than theirs. Node selectors, affinity and tolerations are not
+restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
+assigns it to executors before the policy checks them, so list it in
+`allowedPriorityClasses`, or Spark can't start executors.
 
 ## Honest framing (we will not overstate this)
 

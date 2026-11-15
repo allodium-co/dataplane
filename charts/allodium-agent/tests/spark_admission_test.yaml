@@ -117,7 +117,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.validations
-          count: 17
+          count: 21
       - contains:
           path: spec.validations
           content:
@@ -198,6 +198,54 @@ tests:
           content:
             message: Containers in pods created by the Spark driver may not add capabilities.
           any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Containers in pods created by the Spark driver must set securityContext.allowPrivilegeEscalation to false.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: Containers in pods created by the Spark driver must drop ALL capabilities (securityContext.capabilities.drop).
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: >-
+              Pods created by the Spark driver may use only a priorityClassName listed in
+              compute.sparkAdmissionPolicy.allowedPriorityClasses (empty by default). On a cluster
+              with a globalDefault PriorityClass every pod gets that class before this check, so
+              list it there to admit executors.
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: >-
+              Pods created by the Spark driver may not have a priority above 0 unless their
+              priorityClassName is listed in compute.sparkAdmissionPolicy.allowedPriorityClasses.
+          any: true
+
+  # What these rules admit and deny is checked by evaluating the rendered CEL
+  # against fixed pods (scripts/vapcheck); these tests pin only the rendering.
+  - it: allows no priority class by default
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.variables
+          content:
+            name: allowedPriorityClasses
+            expression: "[]"
+
+  - it: renders the allowed priority classes as a CEL list literal
+    set:
+      compute.sparkAdmissionPolicy.allowedPriorityClasses: [spark-batch, "quote'd"]
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.variables
+          content:
+            name: allowedPriorityClasses
+            expression: '["spark-batch","quote''d"]'
 
   - it: renders nothing when the policy is disabled
     set:

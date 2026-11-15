@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -427,6 +428,13 @@ func TestValidGatewayWorkspaceOrigin(t *testing.T) {
 	}
 }
 
+// The blocked credential paths, written out so a change to either regex
+// shows up here.
+const (
+	testStorageAccessRegex   = `^/api/catalog/v1/[^/]+/namespaces/[^/]+/tables/[^/]+/(credentials|sign|plan(/[^/]+)?|tasks)/?$`
+	testPrincipalRotateRegex = `^/api/management/v1/principals/[^/]+/(rotate|reset)/?$`
+)
+
 func testCatalog() *CatalogUpstream {
 	return &CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181}
 }
@@ -453,6 +461,14 @@ func wantCatalogVirtualHost() map[string]any {
 				"match":           map[string]any{"safe_regex": map[string]any{"regex": ".*;.*"}},
 				"direct_response": map[string]any{"status": float64(404)},
 			},
+			map[string]any{
+				"match":           map[string]any{"safe_regex": map[string]any{"regex": testStorageAccessRegex}},
+				"direct_response": map[string]any{"status": float64(404)},
+			},
+			map[string]any{
+				"match":           map[string]any{"safe_regex": map[string]any{"regex": testPrincipalRotateRegex}},
+				"direct_response": map[string]any{"status": float64(404)},
+			},
 			forward("/api/catalog/"),
 			forward("/api/management/v1/"),
 		},
@@ -460,7 +476,7 @@ func wantCatalogVirtualHost() map[string]any {
 			"@type":                     "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
 			"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
 			"allow_methods":             "GET, HEAD, POST, PUT, DELETE, OPTIONS",
-			"allow_headers":             "authorization, dpop, content-type",
+			"allow_headers":             "authorization, dpop, content-type, if-none-match",
 			"expose_headers":            "www-authenticate, etag",
 			"allow_credentials":         false,
 			"max_age":                   "600",
@@ -552,18 +568,21 @@ func TestRenderGatewayRoutes_CatalogPresence(t *testing.T) {
 func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
-	if len(routes) != 4 {
-		t.Fatalf("catalog routes = %d, want 4", len(routes))
+	if len(routes) != 6 {
+		t.Fatalf("catalog routes = %d, want 6", len(routes))
 	}
 	cases := []struct {
 		name        string
 		match       map[string]any
 		wantForward bool
 	}{
-		// The token endpoint and matrix-parameter paths are answered before
-		// the forwarding prefixes they would otherwise fall under.
+		// The token endpoint, matrix-parameter paths and credential endpoints
+		// are answered before the forwarding prefixes they would otherwise
+		// fall under.
 		{name: "token endpoint is a 404", match: map[string]any{"prefix": "/api/catalog/v1/oauth/"}},
 		{name: "matrix parameters are a 404", match: map[string]any{"safe_regex": map[string]any{"regex": ".*;.*"}}},
+		{name: "table storage access is a 404", match: map[string]any{"safe_regex": map[string]any{"regex": testStorageAccessRegex}}},
+		{name: "principal secret rotate and reset are a 404", match: map[string]any{"safe_regex": map[string]any{"regex": testPrincipalRotateRegex}}},
 		{name: "catalog API is forwarded", match: map[string]any{"prefix": "/api/catalog/"}, wantForward: true},
 		{name: "management API is forwarded", match: map[string]any{"prefix": "/api/management/v1/"}, wantForward: true},
 	}
@@ -586,6 +605,65 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The first catalog route a path matches, in Envoy's order, decides whether
+// it is answered with a 404 or forwarded. Go's regexp is RE2, the engine
+// behind Envoy's safe_regex, and like Envoy the paths here have no query
+// string and are already normalised.
+func TestRenderGatewayRoutes_CatalogBlockedPaths(t *testing.T) {
+	d, _ := renderWithCatalog(t, nil, testCatalog())
+	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
+	cases := []struct {
+		path        string
+		wantForward bool
+	}{
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/credentials"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/credentials/"},
+		{path: "/api/catalog/v1/acme/namespaces/sales%1Feu/tables/orders/credentials"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/sign"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123/"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/tasks"},
+		{path: "/api/management/v1/principals/engine_trino/rotate"},
+		{path: "/api/management/v1/principals/gateway-identity-sync/reset"},
+		{path: "/api/management/v1/principals/user-42/rotate/"},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/credentials", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/credentialsx", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/metrics", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/plan", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123/x", wantForward: true},
+		{path: "/api/catalog/v1/acme/namespaces/sales/views/report", wantForward: true},
+		{path: "/api/management/v1/principals/user-42", wantForward: true},
+		{path: "/api/management/v1/principals/rotate", wantForward: true},
+		{path: "/api/management/v1/principals/user-42/principal-roles", wantForward: true},
+		{path: "/api/management/v1/principal-roles/analysts/reset", wantForward: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			r := firstMatchingRoute(t, routes, tc.path)
+			if _, forwards := r["route"]; forwards != tc.wantForward {
+				t.Errorf("%s: first matching route %v, want forwarded=%v", tc.path, r["match"], tc.wantForward)
+			}
+		})
+	}
+}
+
+func firstMatchingRoute(t *testing.T, routes []any, path string) map[string]any {
+	t.Helper()
+	for _, r := range routes {
+		m := r.(map[string]any)["match"].(map[string]any)
+		if prefix, ok := m["prefix"].(string); ok && strings.HasPrefix(path, prefix) {
+			return r.(map[string]any)
+		}
+		if re, ok := m["safe_regex"].(map[string]any); ok && regexp.MustCompile(re["regex"].(string)).MatchString(path) {
+			return r.(map[string]any)
+		}
+	}
+	t.Fatalf("%s matches no catalog route", path)
+	return nil
 }
 
 func TestRenderGatewayRoutes_CatalogCORSIsItsOwn(t *testing.T) {

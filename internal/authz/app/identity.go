@@ -49,15 +49,23 @@ type IdentityStore interface {
 // not changed.
 const DefaultIdentitySyncTTL = 5 * time.Minute
 
-// maxIdentitySyncEntries bounds the cache so a flood of distinct subjects or
-// group sets cannot grow it without limit. Each entry is a short string and
-// a time, so the bound costs about a megabyte.
+// maxIdentitySyncEntries bounds the cache so a flood of distinct subjects
+// cannot grow it without limit. Each entry is a subject, a hash and a time,
+// so the bound costs about a megabyte.
 const maxIdentitySyncEntries = 10_000
 
 // IdentitySync makes the catalog principal named by a token's subject exist
 // and hold exactly the managed principal roles named by its groups. It
-// writes only on change: a success is remembered per (subject, groups) for
-// the TTL, and concurrent misses for the same key share one sync.
+// writes only on change: each subject's last successful sync is remembered
+// for the TTL, and syncs for one subject never overlap.
+//
+// The cache holds one entry per subject, for the group set synced last, and
+// never a history of group sets. Polaris activates every role assigned to a
+// principal when a token activates none, so the assignments must always match
+// the current token: a token whose group set differs from the one synced last
+// syncs again, even if that same set synced moments before. Otherwise
+// [] then [finance] then [] would hit the cache for the second [] and leave
+// finance assigned, and active, for the rest of the TTL.
 type IdentitySync struct {
 	store      IdentityStore
 	ttl        time.Duration
@@ -65,18 +73,28 @@ type IdentitySync struct {
 	maxEntries int
 
 	mu sync.Mutex
-	// synced maps a cache key to when its success stops being trusted.
-	synced map[string]time.Time
-	// inflight holds the sync running for a key, for callers that miss
-	// while it runs.
+	// synced maps a subject to its last successful sync.
+	synced map[string]syncEntry
+	// inflight holds the sync running for a subject. It is keyed by subject
+	// alone, not by subject and group set, so two syncs of one principal never
+	// interleave: one's reads racing the other's writes could leave Polaris
+	// matching neither group set while the cache vouches for one of them.
 	inflight map[string]*syncCall
 }
 
-// syncCall is one sync in progress. err is written before done is closed and
-// read only after.
+// syncEntry is a subject's last successful sync: the hash of the group set it
+// applied, and when that stops being trusted.
+type syncEntry struct {
+	groups string
+	expiry time.Time
+}
+
+// syncCall is one sync in progress, for the group set hashed in groups. err
+// is written before done is closed and read only after.
 type syncCall struct {
-	done chan struct{}
-	err  error
+	groups string
+	done   chan struct{}
+	err    error
 }
 
 // NewIdentitySync returns an IdentitySync over store. A ttl of 0 means
@@ -99,51 +117,79 @@ func NewIdentitySync(store IdentityStore, ttl time.Duration, now func() time.Tim
 		ttl:        ttl,
 		now:        now,
 		maxEntries: maxIdentitySyncEntries,
-		synced:     map[string]time.Time{},
+		synced:     map[string]syncEntry{},
 		inflight:   map[string]*syncCall{},
 	}, nil
 }
 
-// Sync brings subject's principal in line with groups, unless the same
-// subject and group set synced successfully within the TTL. Only successes
-// are remembered, so after any error the next call tries again. A changed
-// group set is a different key and syncs at once.
+// Sync brings subject's principal in line with groups, unless subject's last
+// successful sync was for the same group set and is within the TTL. Only
+// successes are remembered, and a failure also forgets the subject's earlier
+// success, because a sync that stopped part-way leaves Polaris matching
+// neither group set. So after any error the next call tries again.
+//
+// A call that finds a sync of the same subject running waits for it. It
+// shares that sync's result when the group sets are the same; otherwise it
+// syncs its own group set once that sync is done, so the call that arrived
+// last decides the assignments.
 //
 // Errors wrap the store's error but never name the subject or the groups.
 func (s *IdentitySync) Sync(ctx context.Context, subject string, groups []string) error {
 	if subject == "" {
 		return errors.New("identity sync: subject is empty")
 	}
-	key := syncKey(subject, groups)
-	s.mu.Lock()
-	if s.fresh(key) {
-		s.mu.Unlock()
-		return nil
+	hash := groupsHash(groups)
+	for {
+		call, lead := s.claim(subject, hash)
+		switch {
+		case call == nil:
+			return nil
+		case lead:
+			return s.lead(ctx, subject, call, groups)
+		case call.groups == hash:
+			return call.wait(ctx)
+		}
+		if err := call.settled(ctx); err != nil {
+			return err
+		}
 	}
-	if call, ok := s.inflight[key]; ok {
-		s.mu.Unlock()
-		return call.wait(ctx)
-	}
-	call := &syncCall{done: make(chan struct{})}
-	s.inflight[key] = call
-	s.mu.Unlock()
-	return s.lead(ctx, key, call, subject, groups)
 }
 
-// lead runs the sync for key and publishes its result. The deferred finish
-// runs even if the store panics, so waiters are never left blocked.
-func (s *IdentitySync) lead(ctx context.Context, key string, call *syncCall, subject string, groups []string) error {
+// claim decides what a call for subject and the group set hashed in hash
+// does: wait for the sync already running for subject (lead false), lead a
+// sync it has just registered (lead true), or nothing (a nil call) when the
+// subject's last sync is for hash and fresh. A running sync is checked first
+// because it is about to replace the cached entry.
+func (s *IdentitySync) claim(subject, hash string) (call *syncCall, lead bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if running, ok := s.inflight[subject]; ok {
+		return running, false
+	}
+	if s.fresh(subject, hash) {
+		return nil, false
+	}
+	call = &syncCall{groups: hash, done: make(chan struct{})}
+	s.inflight[subject] = call
+	return call, true
+}
+
+// lead runs the sync for subject and publishes its result. The deferred
+// finish runs even if the store panics, so waiters are never left blocked.
+func (s *IdentitySync) lead(ctx context.Context, subject string, call *syncCall, groups []string) error {
 	call.err = errors.New("identity sync: aborted")
-	defer s.finish(key, call)
+	defer s.finish(subject, call)
 	call.err = s.reconcile(ctx, subject, groups)
 	return call.err
 }
 
-func (s *IdentitySync) finish(key string, call *syncCall) {
+func (s *IdentitySync) finish(subject string, call *syncCall) {
 	s.mu.Lock()
-	delete(s.inflight, key)
+	delete(s.inflight, subject)
 	if call.err == nil {
-		s.remember(key)
+		s.remember(subject, call.groups)
+	} else {
+		delete(s.synced, subject)
 	}
 	s.mu.Unlock()
 	close(call.done)
@@ -153,39 +199,53 @@ func (s *IdentitySync) finish(key string, call *syncCall) {
 // runs under the leader's context, so a leader cancelled mid-sync fails its
 // waiters too; they deny and their clients retry.
 func (c *syncCall) wait(ctx context.Context) error {
+	if err := c.settled(ctx); err != nil {
+		return err
+	}
+	return c.err
+}
+
+// settled waits until the sync is done, whatever its result, or ctx ends.
+func (c *syncCall) settled(ctx context.Context) error {
 	select {
 	case <-c.done:
-		return c.err
+		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("identity sync: waiting for a sync in progress: %w", ctx.Err())
 	}
 }
 
-// fresh reports whether key synced within the TTL, dropping it if it has
-// expired. The caller holds s.mu.
-func (s *IdentitySync) fresh(key string) bool {
-	expiry, ok := s.synced[key]
-	if ok && s.now().Before(expiry) {
-		return true
+// fresh reports whether subject's last sync was for the group set hashed in
+// hash and is within the TTL. An expired entry is dropped; one for another
+// group set stays until the sync that replaces it finishes. The caller holds
+// s.mu.
+func (s *IdentitySync) fresh(subject, hash string) bool {
+	entry, ok := s.synced[subject]
+	if !ok {
+		return false
 	}
-	delete(s.synced, key)
-	return false
+	if !s.now().Before(entry.expiry) {
+		delete(s.synced, subject)
+		return false
+	}
+	return entry.groups == hash
 }
 
-// remember records a success for key, making room first when the cache is
-// full: expired entries go, then arbitrary ones. Dropping a live entry costs
-// only a redundant, idempotent sync. The caller holds s.mu.
-func (s *IdentitySync) remember(key string) {
+// remember records a success for subject, replacing its earlier entry. A new
+// subject makes room first when the cache is full: expired entries go, then
+// arbitrary ones. Dropping a live entry costs only a redundant, idempotent
+// sync. The caller holds s.mu.
+func (s *IdentitySync) remember(subject, hash string) {
 	now := s.now()
-	if len(s.synced) >= s.maxEntries {
+	if _, ok := s.synced[subject]; !ok && len(s.synced) >= s.maxEntries {
 		s.evict(now)
 	}
-	s.synced[key] = now.Add(s.ttl)
+	s.synced[subject] = syncEntry{groups: hash, expiry: now.Add(s.ttl)}
 }
 
 func (s *IdentitySync) evict(now time.Time) {
-	for k, expiry := range s.synced {
-		if !now.Before(expiry) {
+	for k, entry := range s.synced {
+		if !now.Before(entry.expiry) {
 			delete(s.synced, k)
 		}
 	}
@@ -274,11 +334,10 @@ func difference(a, b map[string]bool) []string {
 	return out
 }
 
-// syncKey is the cache key: the subject and a SHA-256 of the sorted,
-// de-duplicated groups, so order and repeats in the claim do not matter.
-// Each group is length-prefixed so no two group sets hash the same input,
-// and the hash has a fixed length so the subject cannot run into it.
-func syncKey(subject string, groups []string) string {
+// groupsHash identifies a group set: a SHA-256 of the sorted, de-duplicated
+// groups, so order and repeats in the claim do not matter. Each group is
+// length-prefixed so no two group sets hash the same input.
+func groupsHash(groups []string) string {
 	sorted := slices.Clone(groups)
 	slices.Sort(sorted)
 	sorted = slices.Compact(sorted)
@@ -287,5 +346,5 @@ func syncKey(subject string, groups []string) string {
 		h.Write(binary.BigEndian.AppendUint64(nil, uint64(len(g))))
 		h.Write([]byte(g))
 	}
-	return subject + "\x00" + hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil))
 }

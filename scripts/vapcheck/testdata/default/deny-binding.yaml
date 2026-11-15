@@ -1,0 +1,16 @@
+# A Binding picks the pod's node, as nodeName does.
+operation: CREATE
+subResource: binding
+username: system:serviceaccount:tenant-a:spark
+object:
+  apiVersion: v1
+  kind: Binding
+  metadata:
+    name: spark-connect-7f3a-exec-2
+  target:
+    apiVersion: v1
+    kind: Node
+    name: polaris-node
+expect:
+  denied:
+    - "may not evict or bind pods"

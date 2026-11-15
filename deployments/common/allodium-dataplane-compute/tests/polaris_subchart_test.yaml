@@ -21,9 +21,9 @@ tests:
       - isKind:
           of: NetworkPolicy
 
-  - it: renders no Polaris Ingress, even with the old ingress values set
-    # Browsers reach the catalog only through the gateway; the subchart has
-    # no Ingress template left for a stale value to switch on.
+  - it: renders no Polaris Ingress, whatever ingress values are set
+    # Browsers reach the catalog only through the gateway, so no value may
+    # expose Polaris through the ingress controller.
     set:
       polaris.ingress.enabled: true
       polaris.ingress.host: polaris.localhost

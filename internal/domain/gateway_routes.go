@@ -43,6 +43,16 @@ const (
 // verified entry point as the warehouses. Its name is both the virtual host's
 // and the cluster's, and cannot collide with a warehouse's, which always
 // starts with gatewayHostPrefix.
+//
+// The blocked paths below are matched against the path as Envoy routes it:
+// the listener has already resolved dot segments and decoded percent-encoded
+// unreserved characters (normalize_path), merged repeated slashes
+// (merge_slashes) and rejected any request with an encoded slash
+// (path_with_escaped_slashes_action), and a safe_regex must match the whole
+// path without its query string. The credential regexes allow a trailing
+// slash because JAX-RS, which Polaris routes with, matches a resource path
+// with or without one. They block every method: JAX-RS answers HEAD from a
+// GET resource, and a browser needs no method on these paths.
 const (
 	gatewayCatalogName = "catalog"
 	// gatewayCatalogOAuthPrefix is Polaris's internal token endpoint (client
@@ -58,6 +68,21 @@ const (
 	// client sends a raw ';' (names are percent-encoded), so nothing
 	// legitimate is lost.
 	gatewayCatalogMatrixParamRegex = ".*;.*"
+	// gatewayCatalogStorageAccessRegex matches the table endpoints under
+	// /v1/{prefix}/namespaces/{namespace}/tables/{table}/ that can hand the
+	// caller object-storage access: credentials (loadCredentials), sign
+	// (request signing), and plan, plan/{plan-id} and tasks (server-side scan
+	// planning, whose results may carry storage credentials). A browser must
+	// never hold storage access, the same reason the access delegation header
+	// is stripped, and no browser catalog client plans scans. Iceberg's REST
+	// spec has none of these for views, which have no data files of their own.
+	gatewayCatalogStorageAccessRegex = `^/api/catalog/v1/[^/]+/namespaces/[^/]+/tables/[^/]+/(credentials|sign|plan(/[^/]+)?|tasks)/?$`
+	// gatewayCatalogPrincipalRotateRegex matches the management API's rotate
+	// and reset of a principal's credentials. Both answer with a new client
+	// secret, a credential not bound to the browser's DPoP key, and would let
+	// a browser admin take over the engines' principals or the identity
+	// sync's own.
+	gatewayCatalogPrincipalRotateRegex = `^/api/management/v1/principals/[^/]+/(rotate|reset)/?$`
 	// gatewayCatalogAPIPrefix is the Iceberg REST catalog API.
 	gatewayCatalogAPIPrefix = "/api/catalog/"
 	// gatewayCatalogManagementPrefix is Polaris's management API (catalogs,
@@ -111,11 +136,12 @@ const (
 	// gatewayCatalogCORSAllowMethods covers the Iceberg REST and management
 	// APIs: reads, creates and commits, updates, drops, and the preflight.
 	gatewayCatalogCORSAllowMethods = "GET, HEAD, POST, PUT, DELETE, OPTIONS"
-	// gatewayCatalogCORSAllowHeaders are the bearer token, its DPoP proof and
-	// the JSON content type. x-iceberg-access-delegation is deliberately
-	// absent: the gateway strips it, and advertising it would invite a
-	// browser to ask for storage credentials.
-	gatewayCatalogCORSAllowHeaders = "authorization, dpop, content-type"
+	// gatewayCatalogCORSAllowHeaders are the bearer token, its DPoP proof,
+	// the JSON content type, and if-none-match, which carries the etag back
+	// on a conditional table load. x-iceberg-access-delegation is
+	// deliberately absent: the gateway strips it, and advertising it would
+	// invite a browser to ask for storage credentials.
+	gatewayCatalogCORSAllowHeaders = "authorization, dpop, content-type, if-none-match"
 	// gatewayCatalogCORSExposeHeaders: www-authenticate carries the DPoP
 	// error the client needs to refresh and retry, and etag lets the UI make
 	// conditional table loads.
@@ -385,9 +411,10 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 }
 
 // gatewayCatalogVirtualHost routes Polaris's catalog and management APIs and
-// nothing else. The token endpoint and any path with a matrix parameter get a
-// 404 from Envoy before the forwarding routes are tried, and every other path
-// gets Envoy's 404 for matching no route, so Polaris's health and metrics
+// nothing else. The token endpoint, any path with a matrix parameter, and the
+// endpoints that hand out storage or principal credentials get a 404 from
+// Envoy before the forwarding routes are tried, and every other path gets
+// Envoy's 404 for matching no route, so Polaris's health and metrics
 // endpoints are never reachable from a browser.
 func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 	notFound := &directResponse{Status: 404}
@@ -397,6 +424,8 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 		Routes: []route{
 			{Match: routeMatch{Prefix: gatewayCatalogOAuthPrefix}, DirectResponse: notFound},
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogMatrixParamRegex}}, DirectResponse: notFound},
+			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogStorageAccessRegex}}, DirectResponse: notFound},
+			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogPrincipalRotateRegex}}, DirectResponse: notFound},
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},

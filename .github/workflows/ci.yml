@@ -1,7 +1,8 @@
 name: CI
 
 # Pull-request and push-to-main checks for this repo: go build/vet/test/lint
-# and the CRAP gate, helm lint/unittest/template, terraform fmt/validate, a
+# and the CRAP gate, helm lint/unittest/template plus an evaluation of the
+# Spark admission policy's CEL, terraform fmt/validate, a
 # push-less docker build of both images, actionlint on this directory, and
 # shellcheck on scripts/. One job per area, so a failure points at the right place.
 #
@@ -21,7 +22,12 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
-      - "scripts/crap.json"
+      - "scripts/**"
+      - "charts/**"
+      - "deployments/**"
+      - "terraform/**"
+      - ".github/workflows/**"
+      - ".claude/scripts/**"
   push:
     branches: [main]
     paths:
@@ -29,7 +35,12 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
-      - "scripts/crap.json"
+      - "scripts/**"
+      - "charts/**"
+      - "deployments/**"
+      - "terraform/**"
+      - ".github/workflows/**"
+      - ".claude/scripts/**"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -107,6 +118,12 @@ jobs:
       - name: Install helm-unittest plugin
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.1.1
 
+      # For scripts/vapcheck, which evaluates the Spark admission policy's CEL.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Lint + unittest standalone charts
         run: |
           set -euo pipefail
@@ -121,6 +138,33 @@ jobs:
               echo "::endgroup::"
             fi
           done
+
+      # helm unittest only sees the Spark admission policy's YAML. This
+      # evaluates its CEL against fixed admission requests, once with the
+      # defaults and once with a priority class allowed. The cases name
+      # namespace tenant-a and the spark / spark-executor ServiceAccounts, so
+      # the render pins them. Same commands as the helm section of gate.sh.
+      - name: Evaluate the Spark admission policy's CEL
+        run: |
+          set -euo pipefail
+          vap="$(mktemp -d)"
+          echo "::group::vapcheck spark-admission (default)"
+          helm template vapcheck charts/allodium-agent --namespace tenant-a \
+            --show-only templates/spark-admission.yaml \
+            --set compute.sparkServiceAccount=spark,compute.sparkExecutorServiceAccount=spark-executor \
+            >"$vap/default.yaml"
+          go run ./scripts/vapcheck -policy "$vap/default.yaml" \
+            -cases scripts/vapcheck/testdata/default
+          echo "::endgroup::"
+          echo "::group::vapcheck spark-admission (allowed priority class)"
+          helm template vapcheck charts/allodium-agent --namespace tenant-a \
+            --show-only templates/spark-admission.yaml \
+            --set compute.sparkServiceAccount=spark,compute.sparkExecutorServiceAccount=spark-executor \
+            --set 'compute.sparkAdmissionPolicy.allowedPriorityClasses={spark-batch}' \
+            >"$vap/allowed.yaml"
+          go run ./scripts/vapcheck -policy "$vap/allowed.yaml" \
+            -cases scripts/vapcheck/testdata/allowed-priority-class
+          echo "::endgroup::"
 
       - name: Lint + unittest + template umbrellas
         run: |

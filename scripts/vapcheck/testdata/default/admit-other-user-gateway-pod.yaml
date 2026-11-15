@@ -1,0 +1,19 @@
+# Scope: the policy judges only the driver ServiceAccount. The same
+# gateway-labelled pod from anyone else is not matched.
+operation: CREATE
+username: system:serviceaccount:tenant-a:allodium-agent
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: allodium-gateway-6d9c7b5f4-x2k8p
+    labels:
+      app.kubernetes.io/name: allodium-gateway
+      app.kubernetes.io/component: gateway
+  spec:
+    serviceAccountName: allodium-gateway
+    containers:
+      - name: envoy
+        image: envoyproxy/envoy:v1.36.0
+expect:
+  admitted: true

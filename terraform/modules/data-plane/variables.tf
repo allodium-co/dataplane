@@ -150,6 +150,17 @@ variable "require_auth" {
   default     = false
 }
 
+variable "spark_allowed_priority_classes" {
+  description = "PriorityClass names that Spark executor pods, which run your users' code, may use. Empty (the default) lets them use no priority class, so they run at priority 0 and can never preempt other workloads. If your cluster has a globalDefault PriorityClass, list it, or every Spark executor is refused. Any class listed lets users' code preempt every pod of lower priority on the cluster, in any namespace."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.spark_allowed_priority_classes : can(regex("^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$", c))])
+    error_message = "Each spark_allowed_priority_classes entry must be a PriorityClass name: lowercase letters, digits, '-' and '.', starting and ending with a letter or digit."
+  }
+}
+
 # Browser access. The browser reaches each data-plane service directly at
 # https://<name>.<dataplane_domain>, through an auth gateway that serves every
 # name under one wildcard certificate for *.<dataplane_domain>. These three

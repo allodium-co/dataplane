@@ -169,6 +169,12 @@ resource "helm_release" "pl_compute" {
           spark = {
             requireAuth = var.require_auth
           }
+          # The priority classes Spark drivers may give the executor pods
+          # they start. A cluster's globalDefault class must be listed, or
+          # every executor is denied.
+          sparkAdmissionPolicy = {
+            allowedPriorityClasses = var.spark_allowed_priority_classes
+          }
         }
       }
       # The data plane runs default-deny egress. The agent may dial the control
