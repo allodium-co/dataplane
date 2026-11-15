@@ -189,4 +189,18 @@ data:
                   - endpoint:
                       address:
                         socket_address: { address: 127.0.0.1, port_value: 9191 }
+        # The verifier's catalog list, over loopback and plain HTTP/1.1. The
+        # agent's catalog route names this cluster, and its address must
+        # equal AUTHZ_CATALOGS_ADDR in gateway-deployment.yaml. With the
+        # identity sync off nothing listens there, and the route answers 503.
+        - name: authz-catalogs
+          type: STATIC
+          connect_timeout: 1s
+          load_assignment:
+            cluster_name: authz-catalogs
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address: { address: 127.0.0.1, port_value: 9193 }
 {{- end }}

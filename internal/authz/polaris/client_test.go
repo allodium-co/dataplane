@@ -734,3 +734,199 @@ func TestRedirectsAreNotFollowed(t *testing.T) {
 		t.Fatalf("the redirect was followed %d times", hits)
 	}
 }
+
+const catalogsJSON = `{"catalogs":[
+	{"type":"INTERNAL","name":"sales","properties":{"default-base-location":"s3://lake/sales"},
+	 "storageConfigInfo":{"storageType":"S3","roleArn":"arn:aws:iam::123:role/lake"},"entityVersion":3},
+	{"type":"EXTERNAL","name":"legacy","properties":{"default-base-location":"s3://old"}}
+]}`
+
+func TestListCatalogs(t *testing.T) {
+	f := newFake(t, status(http.StatusOK, catalogsJSON))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	got, err := c.ListCatalogs(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Catalog{
+		{Name: "sales", Type: "INTERNAL", Properties: map[string]string{"default-base-location": "s3://lake/sales"}},
+		{Name: "legacy", Type: "EXTERNAL", Properties: map[string]string{"default-base-location": "s3://old"}},
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("catalogs = %+v, want %+v", got, want)
+	}
+	if calls := f.callLog(); len(calls) != 1 || calls[0] != "GET /api/management/v1/catalogs" {
+		t.Fatalf("calls = %v", calls)
+	}
+}
+
+func TestListCatalogsStatusMapping(t *testing.T) {
+	cases := []statusCase{
+		{code: 200, body: `{"catalogs":[]}`, ok: true},
+		{code: 200, body: catalogsJSON, ok: true},
+		{code: 200, body: `not json`},
+		{code: 200, body: `{}`},
+		{code: 200, body: `{"catalogs":null}`},
+		{code: 200, body: `{"catalogs":[{"name":"x","properties":{"n":1}}]}`},
+		{code: 403}, {code: 404}, {code: 500}, {code: 302},
+	}
+	for _, sc := range cases {
+		t.Run(fmt.Sprintf("%d/%.12s", sc.code, sc.body), func(t *testing.T) {
+			f := newFake(t, status(sc.code, sc.body))
+			c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+			_, err := c.ListCatalogs(t.Context())
+			if sc.ok != (err == nil) {
+				t.Fatalf("err = %v, want ok=%v", err, sc.ok)
+			}
+		})
+	}
+}
+
+// probeServer answers every request with code and records the escaped path
+// and Authorization header of each. It issues no tokens: a probe must carry
+// the caller's.
+type probeServer struct {
+	srv   *httptest.Server
+	mu    sync.Mutex
+	paths []string
+	auths []string
+}
+
+func newProbeServer(t *testing.T, handler http.HandlerFunc) *probeServer {
+	t.Helper()
+	p := &probeServer{}
+	p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.mu.Lock()
+		p.paths = append(p.paths, r.Method+" "+r.URL.EscapedPath())
+		p.auths = append(p.auths, r.Header.Get("Authorization"))
+		p.mu.Unlock()
+		handler(w, r)
+	}))
+	t.Cleanup(p.srv.Close)
+	return p
+}
+
+func probeClient(t *testing.T, p *probeServer) *Client {
+	t.Helper()
+	c, err := New(p.srv.URL, filepath.Join(t.TempDir(), "never-read"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestCanBrowseStatusMapping(t *testing.T) {
+	tests := []struct {
+		code    int
+		want    bool
+		wantErr bool
+	}{
+		{code: 200, want: true},
+		{code: 403, want: false},
+		{code: 404, want: false},
+		{code: 401, wantErr: true},
+		{code: 400, wantErr: true},
+		{code: 302, wantErr: true},
+		{code: 500, wantErr: true},
+		{code: 503, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			p := newProbeServer(t, status(tc.code, `{"namespaces":[]}`))
+			got, err := probeClient(t, p).CanBrowse(t.Context(), "sales", "user-token")
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("CanBrowse = %v, %v; want %v, err=%v", got, err, tc.want, tc.wantErr)
+			}
+			if len(p.paths) != 1 {
+				t.Fatalf("requests = %v, want exactly one (no retry)", p.paths)
+			}
+		})
+	}
+}
+
+func TestCanBrowseUsesTheCallersToken(t *testing.T) {
+	p := newProbeServer(t, status(http.StatusOK, `{"namespaces":[]}`))
+	c := probeClient(t, p)
+	if _, err := c.CanBrowse(t.Context(), "sales", "user-token"); err != nil {
+		t.Fatal(err)
+	}
+	if p.paths[0] != "GET /api/catalog/v1/sales/namespaces" {
+		t.Fatalf("path = %s", p.paths[0])
+	}
+	if p.auths[0] != "Bearer user-token" {
+		t.Fatalf("Authorization = %q, want the caller's token", p.auths[0])
+	}
+	if c.token != "" {
+		t.Fatal("a probe fetched or cached a service token")
+	}
+}
+
+func TestCanBrowseEscapesTheCatalogName(t *testing.T) {
+	tests := []struct{ name, escaped string }{
+		{name: "sales eu", escaped: "sales%20eu"},
+		{name: "a/../../management", escaped: "a%2F..%2F..%2Fmanagement"},
+		{name: "q?x#y", escaped: "q%3Fx%23y"},
+		{name: "ålands", escaped: "%C3%A5lands"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProbeServer(t, status(http.StatusOK, ""))
+			if _, err := probeClient(t, p).CanBrowse(t.Context(), tc.name, "user-token"); err != nil {
+				t.Fatal(err)
+			}
+			if want := "GET /api/catalog/v1/" + tc.escaped + "/namespaces"; p.paths[0] != want {
+				t.Fatalf("path = %s, want %s", p.paths[0], want)
+			}
+		})
+	}
+}
+
+func TestCanBrowseUnusableNameIsNotBrowsable(t *testing.T) {
+	p := newProbeServer(t, status(http.StatusOK, ""))
+	c := probeClient(t, p)
+	for _, name := range []string{"", ".", ".."} {
+		if ok, err := c.CanBrowse(t.Context(), name, "user-token"); ok || err != nil {
+			t.Errorf("CanBrowse(%q) = %v, %v; want false, nil", name, ok, err)
+		}
+	}
+	if len(p.paths) != 0 {
+		t.Fatalf("requests = %v, want none", p.paths)
+	}
+}
+
+func TestCanBrowseRefusesNoToken(t *testing.T) {
+	p := newProbeServer(t, status(http.StatusOK, ""))
+	if _, err := probeClient(t, p).CanBrowse(t.Context(), "sales", ""); err == nil {
+		t.Fatal("CanBrowse without a token must fail")
+	}
+	if len(p.paths) != 0 {
+		t.Fatalf("requests = %v, want none", p.paths)
+	}
+}
+
+func TestCanBrowseErrorsCarryNoNameOrToken(t *testing.T) {
+	const name, token = "secret-catalog-name", "secret-user-token"
+	body := status(http.StatusInternalServerError, name+" "+token)
+	served := newProbeServer(t, body)
+	closed := newProbeServer(t, body)
+	closed.srv.Close()
+	block := make(chan struct{})
+	hung := newProbeServer(t, func(http.ResponseWriter, *http.Request) { <-block })
+	t.Cleanup(func() { close(block) }) // before hung's Close, which waits for the handler
+
+	for label, p := range map[string]*probeServer{"server error": served, "transport error": closed, "timeout": hung} {
+		t.Run(label, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			ok, err := probeClient(t, p).CanBrowse(ctx, name, token)
+			if ok || err == nil {
+				t.Fatalf("CanBrowse = %v, %v; want an error", ok, err)
+			}
+			for _, s := range []string{name, token, "/api/"} {
+				if strings.Contains(err.Error(), s) {
+					t.Errorf("error %q contains %q", err, s)
+				}
+			}
+		})
+	}
+}

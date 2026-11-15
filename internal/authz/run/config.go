@@ -1,7 +1,8 @@
 // Package run is the auth gateway's composition root: it reads the
 // environment, wires the key source, the replay store and the checker
-// behind the ext_authz gRPC server, and serves health probes. It is the
-// testable body of cmd/authz, which go test never executes.
+// behind the ext_authz gRPC server, serves health probes and, with the
+// catalog identity sync, the catalog list. It is the testable body of
+// cmd/authz, which go test never executes.
 package run
 
 import (
@@ -23,6 +24,9 @@ const (
 	defaultGRPCAddr = "127.0.0.1:9191"
 	// defaultHealthAddr listens on every interface so the kubelet can probe it.
 	defaultHealthAddr = ":9192"
+	// defaultCatalogsAddr is loopback-only, and must stay so: the catalog
+	// list trusts that Envoy in this pod already verified the request.
+	defaultCatalogsAddr = "127.0.0.1:9193"
 )
 
 // Config is everything the gateway reads from its environment.
@@ -66,6 +70,10 @@ type IdentitySyncConfig struct {
 	// IdP-managed roles; 0 means the app default. Assignments are read from
 	// Polaris on every catalog request, never cached.
 	TTL time.Duration
+	// CatalogsAddr is the loopback address the catalog list is served on.
+	// It shares the sync's Polaris URL and credential, so it runs only with
+	// the sync.
+	CatalogsAddr string
 }
 
 // Enabled reports whether the sync is configured.
@@ -127,7 +135,7 @@ func validateKeySource(cfg Config) error {
 }
 
 // identitySync reads the catalog identity sync settings: all of
-// identitySyncVars, or none of them and no TTL.
+// identitySyncVars, or none of them and nothing that only the sync uses.
 func (l *loader) identitySync() IdentitySyncConfig {
 	c := IdentitySyncConfig{
 		CatalogHost:    l.get("AUTHZ_CATALOG_HOST"),
@@ -138,17 +146,40 @@ func (l *loader) identitySync() IdentitySyncConfig {
 	missing := l.missing(identitySyncVars)
 	switch {
 	case len(missing) == len(identitySyncVars):
-		if l.get("AUTHZ_IDENTITY_SYNC_TTL") != "" {
-			l.check(errors.New("AUTHZ_IDENTITY_SYNC_TTL is only used with the catalog identity sync (AUTHZ_CATALOG_HOST)"))
-		}
+		l.onlyWithSync("AUTHZ_IDENTITY_SYNC_TTL", "AUTHZ_CATALOGS_ADDR")
 	case len(missing) > 0:
 		l.check(fmt.Errorf("the catalog identity sync needs %s together; missing %s",
 			strings.Join(identitySyncVars, ", "), strings.Join(missing, ", ")))
 	default:
 		l.check(wrap("AUTHZ_CATALOG_HOST", validateCatalogHost(c.CatalogHost)))
 		l.check(wrap("AUTHZ_POLARIS_URL", polaris.ValidateURL(c.PolarisURL)))
+		c.CatalogsAddr = l.loopbackAddr("AUTHZ_CATALOGS_ADDR", defaultCatalogsAddr)
 	}
 	return c
+}
+
+// onlyWithSync reports each of names that is set although the sync is off.
+func (l *loader) onlyWithSync(names ...string) {
+	for _, n := range names {
+		if l.get(n) != "" {
+			l.check(fmt.Errorf("%s is only used with the catalog identity sync (AUTHZ_CATALOG_HOST)", n))
+		}
+	}
+}
+
+// loopbackAddr reads a host:port listen address whose host must be a
+// loopback IP. A host name is refused even if it is localhost, since what it
+// resolves to is not this check's to know.
+func (l *loader) loopbackAddr(name, def string) string {
+	v := l.hostPort(name, def)
+	host, _, err := net.SplitHostPort(v)
+	if err != nil {
+		return v // hostPort reported it
+	}
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		l.check(fmt.Errorf("%s: %q must be on a loopback IP such as 127.0.0.1, so only this pod can reach it", name, v))
+	}
+	return v
 }
 
 // missing returns the names among names that are unset.

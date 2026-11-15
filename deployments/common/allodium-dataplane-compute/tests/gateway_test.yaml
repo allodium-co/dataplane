@@ -362,6 +362,18 @@ tests:
           content:
             name: AUTHZ_POLARIS_CREDENTIAL_FILE
             value: /etc/authz/polaris/identity-sync-credential
+      # The catalog list rides on the sync's credential and listens on
+      # loopback only, so it needs no containerPort.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOGS_ADDR
+            value: "127.0.0.1:9193"
+      - notContains:
+          path: spec.template.spec.containers[1].ports
+          content:
+            containerPort: 9193
+          any: true
       # A directory mount, not subPath, so the bootstrap job's write reaches
       # running pods.
       - contains:
@@ -455,6 +467,11 @@ tests:
           path: spec.template.spec.containers[1].env
           content:
             name: AUTHZ_POLARIS_CREDENTIAL_FILE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOGS_ADDR
           any: true
       - notExists:
           path: spec.template.spec.containers[1].volumeMounts
@@ -859,6 +876,19 @@ tests:
       - matchRegex:
           path: data["envoy.yaml"]
           pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\n"
+
+  - it: defines the catalog list cluster the agent's catalog route names
+    # A static cluster: the agent's route points at it by name, and the
+    # verifier serves it on loopback as plain HTTP/1.1.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)clusters:\\n.*- name: authz-catalogs\\n\\s+type: STATIC\\n.*cluster_name: authz-catalogs\\n.*socket_address: \\{ address: 127\\.0\\.0\\.1, port_value: 9193 \\}"
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)- name: authz-catalogs\\n.*http2_protocol_options"
 
   - it: reads routes from the agent's files and keeps admin on loopback
     set: *base
