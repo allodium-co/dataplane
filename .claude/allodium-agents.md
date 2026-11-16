@@ -10,7 +10,7 @@ edit a repo's copy: edit `~/.claude/allodium/agents.md`, run
 
 ## Repos
 
-controlplane, dataplane, contract, docs.allodium and dbt-e2e are sibling
+controlplane, dataplane, contract, docs.allodium, dbt-e2e and e2e are sibling
 checkouts. From any checkout or worktree, a sibling's main checkout is:
 
 ```bash
@@ -105,6 +105,7 @@ lock that is not reported stale.
 **Proof is owned by scope, not by where the code lives.** A change is proven
 by the narrowest check that sees its symptom: a tenant's install, upgrade or
 isolation by dataplane's `verify-*` targets; anything a user or the control
-plane observes by controlplane's e2e journeys, run against the stack with your
-branch deployed into it. Running a sibling's make target from your worktree is
+plane observes by the e2e journeys, run against the stack with your branch
+deployed into it. The journeys live in the e2e repo; controlplane's `e2e-*`
+targets run them. Running a sibling's make target from your worktree is
 expected — deploy yours, then `make -C "$ALLODIUM_ROOT/controlplane" <target>`.
