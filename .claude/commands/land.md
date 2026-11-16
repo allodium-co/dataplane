@@ -1,11 +1,17 @@
 ---
-description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, run one reviewer pass over the integrated diff, and close out Linear.
+description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, run one reviewer pass over the integrated diff, and close out Linear — recording any proof only another repo can give.
 argument-hint: "[issue ids, e.g. ALL-156 ALL-157] — defaults to whatever this branch's commits reference"
 ---
 
 Take the work accumulated on this branch by one or more `/work` runs, put it up
-as a pull request, and get it reviewed **once, as an integrated whole**. Only
-run this when I have asked you to push.
+as a pull request, prove it, and get it reviewed **once, as an integrated
+whole**. `/work` ends by running all of this; otherwise run it when I have
+asked you to push.
+
+The outcome is a PR that is tested, reviewed and ready for me to merge. Where
+only another repo can prove the whole change, it is still landed here on this
+repo's proof, with what the other repo owes listed as an open action (step
+3f) — never left implicit, never claimed as proven.
 
 ## 1. Check the branch
 
@@ -58,8 +64,17 @@ issue text: who observes the problem, and where.
 | The symptom is seen… | Proof |
 |---|---|
 | inside the tenant's namespaces — install, upgrade, RBAC, NetworkPolicy, a credential rendered where it shouldn't be | `make up-tenant` from this branch, then the matching `verify-*` target |
-| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then controlplane's journey: `make -C "$ALLODIUM_ROOT/controlplane" e2e-dataplane` (it reads that checkout's `test/e2e/.env.local-kind`) |
+| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then the controlplane journey that exercises it, `make -C "$ALLODIUM_ROOT/controlplane" <target>` (it reads that checkout's `test/e2e/.env.local-kind`): `e2e-dataplane` (agent, warehouses, Spark, SQL), `e2e-metering` (usage samples), `e2e-browser` (UI paths), `e2e-provisioning` (tenant creation). Never `e2e-test`: it runs `down up` and destroys the shared stack |
 | nowhere at runtime — a module input's validation, CI config, docs | no live proof applies: show the issue's "Done when" with `helm template` / `terraform validate` output, and say why |
+
+This repo's own proof — the tenant install and its `verify-*` target, or the
+render and validate evidence — must pass here; it is what makes the PR
+landable. For a control-plane symptom with no `verify-*` target, it is the
+broken/fixed/control check below, run in the tenant's namespaces (agent and
+gateway logs, `kubectl` state). An `up-tenant` that succeeds is not a proof on
+its own. The control plane's journey is a second proof, of what a user or the
+control plane sees. Run it when it exists and covers the symptom; when it
+can't prove this change from this branch, see **f**.
 
 Write the check down before deploying: what "broken" and "fixed" each look
 like, plus one **control** that must keep working (the agent still connects,
@@ -71,7 +86,12 @@ if the check fails:
 ```bash
 ~/.claude/allodium/stack-lock acquire "dataplane $(git branch --show-current) <ids>" 600
 kubectl --context kind-allodium get ns allodium-controlplane   # the stack is up
+kubectl config current-context    # must print kind-allodium
 ```
+
+Some `verify-*` scripts act on the current kube context rather than naming
+one, so switch to `kind-allodium` (`kubectl config use-context kind-allodium`)
+before running anything in **c** and **d**, or don't run them.
 
 If the namespace is missing, the stack is down. Release the lock and tell me;
 the cluster is controlplane's to create (`scripts/cluster.sh`), not yours.
@@ -98,6 +118,38 @@ issue, and name what a human must verify. Never imply a live verification that
 didn't happen. If the check fails, the PR is not ready: treat it as a **BLOCK**
 in step 5.
 
+**f. Proof another repo owes.** When the symptom is seen by a user or the
+control plane and controlplane's journey can't prove this change yet — no
+journey covers the symptom, the journey needs controlplane code, or it can
+only run against a released data plane — land the PR on this repo's proof
+anyway, and record what is owed:
+
+- a **Cross-repo proof owed** checklist in the PR body: the repo, the journey
+  or check, and what it must show for the change to count as proven;
+- the same checklist on the Linear issue;
+- when the proof needs code in that repo (a journey to write or extend), a
+  follow-up issue there, with that repo's label, blocked by this one:
+
+  ```bash
+  linear i create "Prove <symptom> from the control plane" --team ALL \
+    --labels controlplane --project "<this issue's project>" --blocked-by <id> -d -
+  ```
+
+  Add `--parent <id>` with this issue's parent when it has one.
+
+  The follow-up is workable once this PR merges; its blocker sitting in In
+  Review, waiting on that proof, does not hold it.
+
+Before recording proof as owed, list in the PR body each controlplane journey
+you checked — every `Test*Journey` and `TestBrowser*` in controlplane's
+`test/e2e/` (`grep -n '^func Test' test/e2e/*_test.go`) — with one line
+on why it does not exercise the symptom. If one does, run it. A journey that
+covers the symptom only in part is run, and the uncovered part recorded as
+owed — not skipped.
+
+A journey that runs and **fails** is not owed proof; it is a failed check, and
+a **BLOCK** in step 5.
+
 ## 4. Review
 
 Spawn **one** `reviewer`. Give it:
@@ -111,8 +163,11 @@ Spawn **one** `reviewer`. Give it:
 
 ## 5. Act on the verdict
 
-- **PASS** / **PASS WITH NOTES**, and step 3 green → tell me it is ready to
-  merge, with the notes and the step 3 evidence. I merge.
+- **PASS** / **PASS WITH NOTES**, this repo's step 3 proof green, and every
+  controlplane journey that ran green → go to step 6. I merge.
+- **A step 3 check failed** — any proof that ran, a controlplane journey
+  included — → a BLOCK whatever the reviewer said: local fix or rework, as
+  the cause dictates. Never step 6.
 - **BLOCK, local fix** → apply it yourself, re-run the gate, push, update the
   PR's Gate line. A fix that changes behaviour re-runs step 3 on the new build.
 - **BLOCK, rework** → re-brief an `implementer` on that finding alone, then
@@ -128,6 +183,11 @@ For each issue:
 linear i comment <id> -b -
 ```
 
-Link the PR and the step 3 evidence, say what a human should verify, and repeat any human steps still
-owed. Leave the state at **In Review** — Done is set when it merges and the
-human steps are done, which is my call.
+Link the PR and the step 3 evidence, say what a human should verify, and
+repeat what is still owed: human steps, and any cross-repo proof with its
+follow-up issue. Move it to **In Review** if it is not there yet, and leave it
+there — Done is set when it merges, the human steps are done and the owed
+proof has passed, which is my call.
+
+Then tell me it is ready to merge: the PR link, the gate SHA, the CI result,
+the step 3 evidence, the review verdict and its notes, and what is still owed.

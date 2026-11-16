@@ -82,7 +82,10 @@ pushed commit and records both in the PR body.
 - **Push a tag.** A `v*.*.*` tag publishes the image and every chart to GHCR,
   and after ALL-158 pushes the module to the public mirror. That cannot be
   unpublished.
-- `terraform apply`, `helm install/upgrade`, `kubectl apply` — against anything.
+- `terraform apply`, `helm install/upgrade`, `kubectl apply` — against anything
+  other than the shared local `kind-allodium` stack, through
+  the `/land` step 3 targets (`make up-tenant`, `make verify-*`, and
+  controlplane's `e2e-*` journeys other than `e2e-test`), under the stack lock.
 - Change GitHub settings, secrets, deploy keys, package visibility, or the
   Terraform Registry. Most of these are UI-only anyway.
 
@@ -143,7 +146,8 @@ linear i get ALL-156 --output json | jq '{state:.state.name, delegate}'
 
 ## Orchestration
 
-Same loop as controlplane. The **top-level session is the orchestrator** (Opus);
+Same roles as controlplane; unlike controlplane, `/work` here ends by running
+`/land`. The **top-level session is the orchestrator** (Opus);
 subagents cannot spawn subagents.
 
 | Role | Model | Job |
@@ -152,9 +156,12 @@ subagents cannot spawn subagents.
 | `implementer` | Sonnet | One issue or slice: change + tests, gate green |
 | `reviewer` | Sonnet | One read-only pass over the integrated PR |
 
-`.claude/commands/work.md` (`/work ALL-156`, once per issue, ends in a local
-commit) and `.claude/commands/land.md` (`/land`, once per PR, where review
-happens).
+`.claude/commands/work.md` (`/work ALL-156`, once per issue) ends by running
+all of `.claude/commands/land.md` (`/land`, once per PR): the outcome of
+`/work` is a PR that passed the gate, PR CI, this repo's own proof (the stack,
+or render/validate where nothing runs) and one review — ready to merge. Proof
+only controlplane can give (its e2e journeys)
+is recorded on the PR and the issue as an open action, never assumed.
 
 - **Briefs are specs.** Subagents start cold. Give the issue intent, an explicit
   file list (a boundary — the implementer stops rather than explores), the
@@ -168,5 +175,8 @@ happens).
 - **Claim before you delegate** — In Progress + `--assignee me` + a claim
   comment naming host and branch. The state is the lock; release to Todo if
   abandoned. Full check-then-set in step 2 of `/work`.
-- Commit or push only when the user asks; nothing in this loop pushes on its own
-  before `/land`.
+- Commit or push only when the user asks. Asking for `/work` or `/land` is
+  asking to push that branch, open its PR, and deploy and test it on the
+  shared local kind stack through
+  the `/land` step 3 targets (`make up-tenant`, `make verify-*`, and
+  controlplane's `e2e-*` journeys other than `e2e-test`), under the stack lock — never to push a tag, merge, or touch any other cluster.
