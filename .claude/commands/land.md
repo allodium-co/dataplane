@@ -86,7 +86,12 @@ if the check fails:
 ```bash
 ~/.claude/allodium/stack-lock acquire "dataplane $(git branch --show-current) <ids>" 600
 kubectl --context kind-allodium get ns allodium-controlplane   # the stack is up
+kubectl config current-context    # must print kind-allodium
 ```
+
+Some `verify-*` scripts act on the current kube context rather than naming
+one, so switch to `kind-allodium` (`kubectl config use-context kind-allodium`)
+before running anything in **c** and **d**, or don't run them.
 
 If the namespace is missing, the stack is down. Release the lock and tell me;
 the cluster is controlplane's to create (`scripts/cluster.sh`), not yours.
@@ -123,20 +128,21 @@ anyway, and record what is owed:
   or check, and what it must show for the change to count as proven;
 - the same checklist on the Linear issue;
 - when the proof needs code in that repo (a journey to write or extend), a
-  follow-up issue there, with that repo's label, blocked by this one, and
-  under this issue's parent when it has one:
+  follow-up issue there, with that repo's label, blocked by this one:
 
   ```bash
   linear i create "Prove <symptom> from the control plane" --team ALL \
-    --labels controlplane --project "<this issue's project>" --blocked-by <id> \
-    [--parent <this issue's parent>] -d -
+    --labels controlplane --project "<this issue's project>" --blocked-by <id> -d -
   ```
+
+  Add `--parent <id>` with this issue's parent when it has one.
 
   The follow-up is workable once this PR merges; its blocker sitting in In
   Review, waiting on that proof, does not hold it.
 
 Before recording proof as owed, list in the PR body each controlplane journey
-you checked (`test/e2e/*_journey_test.go`, `browser_*_test.go`) with one line
+you checked — every `Test*Journey` and `TestBrowser*` in controlplane's
+`test/e2e/` (`grep -n '^func Test' test/e2e/*_test.go`) — with one line
 on why it does not exercise the symptom. If one does, run it. A journey that
 covers the symptom only in part is run, and the uncovered part recorded as
 owed — not skipped.

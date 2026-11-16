@@ -83,8 +83,9 @@ pushed commit and records both in the PR body.
   and after ALL-158 pushes the module to the public mirror. That cannot be
   unpublished.
 - `terraform apply`, `helm install/upgrade`, `kubectl apply` — against anything
-  other than the shared local `kind-allodium` stack, through `make up-tenant`
-  in `/land` step 3, under the stack lock.
+  other than the shared local `kind-allodium` stack, through
+  the `/land` step 3 targets (`make up-tenant`, `make verify-*`, and
+  controlplane's `e2e-*` journeys other than `e2e-test`), under the stack lock.
 - Change GitHub settings, secrets, deploy keys, package visibility, or the
   Terraform Registry. Most of these are UI-only anyway.
 
@@ -175,6 +176,7 @@ is recorded on the PR and the issue as an open action, never assumed.
   comment naming host and branch. The state is the lock; release to Todo if
   abandoned. Full check-then-set in step 2 of `/work`.
 - Commit or push only when the user asks. Asking for `/work` or `/land` is
-  asking to push that branch, open its PR, and deploy it to the shared local
-  kind stack via `make up-tenant` under the stack lock (`/land` step 3) —
-  never to push a tag, merge, or touch any other cluster.
+  asking to push that branch, open its PR, and deploy and test it on the
+  shared local kind stack through
+  the `/land` step 3 targets (`make up-tenant`, `make verify-*`, and
+  controlplane's `e2e-*` journeys other than `e2e-test`), under the stack lock — never to push a tag, merge, or touch any other cluster.
