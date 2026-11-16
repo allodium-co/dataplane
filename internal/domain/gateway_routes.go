@@ -9,12 +9,12 @@ import (
 	"sort"
 )
 
-// The browser gateway is an Envoy that reads its routes and clusters from two
-// filesystem-xDS files the agent keeps in a ConfigMap. The gateway chart
-// mounts those files and depends on every name below, so they are a contract
-// with it, not tuning knobs.
+// The browser gateway is an Envoy that gets its routes and clusters from the
+// agent over xDS. The gateway chart depends on every name below, so they are
+// a contract with it, not tuning knobs.
 const (
 	gatewayRouteConfigName = "warehouses"
+	gatewayDefaultName     = "default"
 	gatewayRouteTypeURL    = "type.googleapis.com/envoy.config.route.v3.RouteConfiguration"
 	gatewayClusterTypeURL  = "type.googleapis.com/envoy.config.cluster.v3.Cluster"
 	// gatewayRouteTimeout bounds one browser request to a coordinator. Trino's
@@ -212,14 +212,14 @@ type CatalogUpstream struct {
 }
 
 // Valid reports whether u can be a cluster endpoint: a lowercase DNS name or
-// IPv4 address and a TCP port. Envoy rejects a whole cluster file over one
+// IPv4 address and a TCP port. Envoy rejects a whole cluster update over one
 // bad endpoint, so an invalid one must never reach it.
 func (u CatalogUpstream) Valid() bool {
 	return u.Port > 0 && u.Port <= 65535 &&
 		len(u.Host) <= maxGatewayUpstreamHostLen && gatewayUpstreamHostPattern.MatchString(u.Host)
 }
 
-// discoveryResponse is the envelope Envoy expects in a filesystem-xDS file.
+// discoveryResponse is an Envoy DiscoveryResponse as JSON.
 type discoveryResponse[T any] struct {
 	VersionInfo string `json:"version_info"`
 	Resources   []T    `json:"resources"`
@@ -344,21 +344,21 @@ func ValidGatewayWarehouseID(id string) bool {
 	return len(id) <= maxGatewayWarehouseIDLen && gatewayWarehouseIDPattern.MatchString(id)
 }
 
-// RenderGatewayRoutes renders the gateway's route (rds) and cluster (cds)
-// files for ups, one virtual host and one cluster per warehouse, plus one of
-// each for the catalog when catalog is non-nil. Both are Envoy
-// DiscoveryResponses as JSON, which Envoy also accepts in a .yaml file.
+// RenderGatewayRoutes renders the gateway's routes (rds) and clusters (cds)
+// for ups, one virtual host and one cluster per warehouse, plus one of each
+// for the catalog when catalog is non-nil. Both are Envoy DiscoveryResponses
+// as JSON.
 //
-// There is deliberately no default virtual host: a Host that names no known
-// warehouse gets Envoy's 404 rather than some warehouse's coordinator. Every
-// virtual host carries a CORS policy that admits workspaceOrigin and no other
-// origin.
+// The last virtual host is a default that never forwards: a Host that names
+// no known warehouse gets a 404 from Envoy rather than reaching any upstream.
+// Every virtual host carries a CORS policy that admits workspaceOrigin and no
+// other origin, so a browser can read that 404 too.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
 // skipped, so one bad ID never takes down every other warehouse's route. A
 // catalog that is not Valid is an error. The warehouses are sorted by ID and
 // the catalog comes after them, and the version is a hash of the content, so
-// the same input always renders byte-identical files and an unchanged one
+// the same input always renders byte-identical output and an unchanged one
 // never makes Envoy reload.
 func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte, skipped []string, err error) {
 	if err := validateGatewayInputs(domain, workspaceOrigin, catalog); err != nil {
@@ -370,7 +370,7 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 	routes := routeConfiguration{
 		Type:         gatewayRouteTypeURL,
 		Name:         gatewayRouteConfigName,
-		VirtualHosts: make([]virtualHost, 0, len(valid)+1),
+		VirtualHosts: make([]virtualHost, 0, len(valid)+2),
 	}
 	clusters := make([]cluster, 0, len(valid)+1)
 	for _, u := range valid {
@@ -381,6 +381,7 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayCatalogVirtualHost(domain, workspaceOrigin))
 		clusters = append(clusters, gatewayCluster(gatewayCatalogName, catalog.Host, catalog.Port))
 	}
+	routes.VirtualHosts = append(routes.VirtualHosts, gatewayDefaultVirtualHost(cors))
 
 	if rds, err = encodeDiscoveryResponse([]routeConfiguration{routes}); err != nil {
 		return nil, nil, nil, err
@@ -437,6 +438,15 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 			Match:  routeMatch{Prefix: "/"},
 			Action: &routeAction{Cluster: name, Timeout: gatewayRouteTimeout},
 		}},
+		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
+	}
+}
+
+func gatewayDefaultVirtualHost(cors corsPolicy) virtualHost {
+	return virtualHost{
+		Name:                 gatewayDefaultName,
+		Domains:              []string{"*"},
+		Routes:               []route{{Match: routeMatch{Prefix: "/"}, DirectResponse: &directResponse{Status: 404}}},
 		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
 	}
 }

@@ -2,8 +2,10 @@ package bootstrap
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +15,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/app"
 	"github.com/allodium-co/dataplane/internal/connector"
 	"github.com/allodium-co/dataplane/internal/executor"
+	"github.com/allodium-co/dataplane/internal/gatewayxds"
 	"github.com/allodium-co/dataplane/internal/reconciler"
 	"github.com/allodium-co/dataplane/internal/usagebuffer"
 	"github.com/allodium-co/dataplane/internal/usagereporter"
@@ -48,16 +51,17 @@ func Main() int {
 }
 
 // Run wires the agent's dependencies from cfg and blocks on the control-plane
-// stream until ctx is cancelled. The only fatal step is executor.New: every
-// other wiring failure (usage buffer, health server) is logged and degrades
-// rather than stopping the agent, matching cmd/agent's behaviour before this
-// package existed. The desired-state and usage wiring are split into their
-// own functions below (each handling its own disabled-when-unconfigured
-// case) so Run itself carries only the one decision point go test can never
-// exercise without a real cluster (executor.New) — keeping Run's CRAP score
-// low can't come from coverage here, so it has to come from a minimal CC.
+// stream until ctx is cancelled. The only fatal step is building the executor
+// (newExecutor, which includes the gateway's xDS listener): every other
+// wiring failure (usage buffer, health server) is logged and degrades rather
+// than stopping the agent, matching cmd/agent's behaviour before this package
+// existed. The desired-state and usage wiring are split into their own
+// functions below (each handling its own disabled-when-unconfigured case) so
+// Run itself carries only the one decision point go test can never exercise
+// without a real cluster (executor.New) — keeping Run's CRAP score low can't
+// come from coverage here, so it has to come from a minimal CC.
 func Run(ctx context.Context, cfg Config) error {
-	exec, err := executor.New(cfg.Executor)
+	exec, err := newExecutor(ctx, cfg)
 	if err != nil {
 		slog.Error("failed to init executor", "err", err)
 		return err
@@ -78,6 +82,28 @@ func Run(ctx context.Context, cfg Config) error {
 		"control_plane", cfg.ControlPlaneURL, "health_port", cfg.HealthPort)
 	conn.Run(ctx)
 	return nil
+}
+
+// newExecutor builds the executor and, when the gateway is on, starts the
+// xDS server it publishes the gateway's routes to, serving until ctx is done.
+func newExecutor(ctx context.Context, cfg Config) (*executor.Executor, error) {
+	if cfg.Executor.GatewayDomain == "" {
+		return executor.New(cfg.Executor, nil)
+	}
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", ":"+cfg.XDSPort)
+	if err != nil {
+		return nil, fmt.Errorf("listen for the gateway's xDS on :%s: %w", cfg.XDSPort, err)
+	}
+	xds := gatewayxds.New(slog.Default())
+	go serveGatewayXDS(ctx, xds, lis)
+	return executor.New(cfg.Executor, xds)
+}
+
+func serveGatewayXDS(ctx context.Context, xds *gatewayxds.Server, lis net.Listener) {
+	if err := xds.Serve(ctx, lis); err != nil {
+		slog.Error("gateway xds server error", "err", err)
+	}
 }
 
 // wireUsage opens the on-disk usage buffer at cfg.UsageBufferPath (billing

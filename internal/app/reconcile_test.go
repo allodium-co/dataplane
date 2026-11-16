@@ -581,6 +581,13 @@ type mockRouteTable struct {
 	store    *mockSpecStore
 	workload *mockWorkload
 	atSync   []syncPoint
+
+	routed    map[string]bool
+	routedErr error
+}
+
+func (m *mockRouteTable) WarehouseRouted(_ context.Context, warehouseID string) (bool, error) {
+	return m.routed[warehouseID], m.routedErr
 }
 
 type syncPoint struct {
@@ -637,7 +644,7 @@ func TestReconcile_RouteSyncErrorDoesNotStopConvergence(t *testing.T) {
 		Warehouses: []domain.WarehouseSpec{{ID: "abc123", Profile: "s"}},
 	}}
 	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
-	routes := &mockRouteTable{err: errors.New("configmap patch failed")}
+	routes := &mockRouteTable{err: errors.New("publish gateway routes failed")}
 	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, routes)
 
 	r.reconcile(context.Background())
@@ -661,5 +668,39 @@ func TestReconcile_NilRouteTableIsSafe(t *testing.T) {
 
 	if store.patchedStatus.AgentVersion != "test" {
 		t.Error("expected a normal reconcile with no route table")
+	}
+}
+
+func TestReconcileWarehouse_RunningWaitsForTheGateway(t *testing.T) {
+	w := domain.WarehouseSpec{ID: "abc123", Name: "wh", Profile: "s"}
+	cases := []struct {
+		name        string
+		phase       clusterspec.Phase
+		routes      RouteTable
+		wantPhase   clusterspec.Phase
+		wantMessage string
+	}{
+		{name: "routed by every replica is running", phase: clusterspec.PhaseRunning,
+			routes: &mockRouteTable{routed: map[string]bool{"abc123": true}}, wantPhase: clusterspec.PhaseRunning},
+		{name: "not yet routed is starting", phase: clusterspec.PhaseRunning,
+			routes: &mockRouteTable{}, wantPhase: clusterspec.PhaseStarting, wantMessage: "waiting for the gateway to route the warehouse"},
+		{name: "a failed check is starting with the error", phase: clusterspec.PhaseRunning,
+			routes: &mockRouteTable{routedErr: errors.New("list gateway pods: HTTP 403")}, wantPhase: clusterspec.PhaseStarting, wantMessage: "list gateway pods: HTTP 403"},
+		{name: "no route table is running", phase: clusterspec.PhaseRunning,
+			routes: nil, wantPhase: clusterspec.PhaseRunning},
+		{name: "a starting warehouse is not checked", phase: clusterspec.PhaseStarting,
+			routes: &mockRouteTable{routed: map[string]bool{"abc123": true}}, wantPhase: clusterspec.PhaseStarting},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": tc.phase}}
+			r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, &mockSpecStore{}, wl, tc.routes)
+
+			got := r.reconcileWarehouse(context.Background(), w)
+			want := domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: tc.wantPhase, Message: tc.wantMessage}
+			if got != want {
+				t.Errorf("status = %+v, want %+v", got, want)
+			}
+		})
 	}
 }

@@ -12,6 +12,8 @@ import (
 const (
 	resyncInterval  = 30 * time.Second
 	watchRetryDelay = 5 * time.Second
+
+	waitingForGatewayMessage = "waiting for the gateway to route the warehouse"
 )
 
 type ReconcilerConfig struct {
@@ -227,7 +229,23 @@ func (r *Reconciler) reconcileWarehouse(ctx context.Context, w domain.WarehouseS
 		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
 	}
 	if phase == clusterspec.PhaseRunning {
-		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}
+		return r.runningWarehouseStatus(ctx, w)
 	}
 	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
+}
+
+// runningWarehouseStatus reports a ready warehouse as running only once the
+// gateway routes it, so a browser never gets a 404 for a running warehouse.
+func (r *Reconciler) runningWarehouseStatus(ctx context.Context, w domain.WarehouseSpec) domain.WarehouseStatus {
+	if r.routes == nil {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}
+	}
+	routed, err := r.routes.WarehouseRouted(ctx, w.ID)
+	if err != nil {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: err.Error()}
+	}
+	if !routed {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: waitingForGatewayMessage}
+	}
+	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}
 }

@@ -4,11 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+
+	"github.com/allodium-co/dataplane/internal/executor"
+	"github.com/allodium-co/dataplane/internal/gatewayxds"
 )
 
 func TestMain_ConfigInvalid(t *testing.T) {
@@ -124,5 +131,66 @@ func TestLogHealthServerError(t *testing.T) {
 				t.Errorf("logged = %v (output %q), want %v", gotLogged, buf.String(), tt.wantLogged)
 			}
 		})
+	}
+}
+
+// Outside a cluster executor.New fails for want of a service-account token,
+// so these tests accept that error and assert on the xDS wiring around it.
+func acceptOutsideCluster(t *testing.T, err error) {
+	t.Helper()
+	if err != nil && !strings.Contains(err.Error(), "k8s client") {
+		t.Errorf("newExecutor err = %v, want nil or the k8s client error", err)
+	}
+}
+
+func TestNewExecutor_GatewayOff(t *testing.T) {
+	_, err := newExecutor(context.Background(), Config{})
+	acceptOutsideCluster(t, err)
+}
+
+func TestNewExecutor_GatewayListenError(t *testing.T) {
+	cfg := Config{XDSPort: "not-a-port", Executor: executor.Config{GatewayDomain: "dp.example.com"}}
+	_, err := newExecutor(context.Background(), cfg)
+	if err == nil || !strings.Contains(err.Error(), "xDS") {
+		t.Errorf("newExecutor err = %v, want an xDS listen error", err)
+	}
+}
+
+func TestNewExecutor_ServesXDSWhenGatewayOn(t *testing.T) {
+	free, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("find a free port: %v", err)
+	}
+	port := strconv.Itoa(free.Addr().(*net.TCPAddr).Port)
+	_ = free.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := Config{XDSPort: port, Executor: executor.Config{GatewayDomain: "dp.example.com"}}
+	_, err = newExecutor(ctx, cfg)
+	acceptOutsideCluster(t, err)
+
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:"+port)
+	if err != nil {
+		t.Fatalf("the xDS port is not listening: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestServeGatewayXDS_LogsServeError(t *testing.T) {
+	var buf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prevLogger)
+
+	lis, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	_ = lis.Close()
+	serveGatewayXDS(context.Background(), gatewayxds.New(slog.New(slog.NewTextHandler(io.Discard, nil))), lis)
+
+	if !strings.Contains(buf.String(), "gateway xds server error") {
+		t.Errorf("log = %q, want the xDS server error", buf.String())
 	}
 }

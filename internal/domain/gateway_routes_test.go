@@ -54,7 +54,21 @@ func renderWithCatalog(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUp
 	return d, skipped
 }
 
+// virtualHosts returns every virtual host but the default, after checking
+// that the default is the last one and has its exact shape.
 func (d decoded) virtualHosts(t *testing.T) []any {
+	t.Helper()
+	vhs := d.allVirtualHosts(t)
+	if len(vhs) == 0 {
+		t.Fatal("virtual_hosts is empty, want at least the default virtual host")
+	}
+	if last := vhs[len(vhs)-1]; !reflect.DeepEqual(last, wantDefaultVirtualHost()) {
+		t.Fatalf("last virtual host =\n%#v\nwant the default\n%#v", last, wantDefaultVirtualHost())
+	}
+	return vhs[:len(vhs)-1]
+}
+
+func (d decoded) allVirtualHosts(t *testing.T) []any {
 	t.Helper()
 	resources := d.rds["resources"].([]any)
 	if len(resources) != 1 {
@@ -65,6 +79,18 @@ func (d decoded) virtualHosts(t *testing.T) []any {
 		t.Fatalf("virtual_hosts is not a JSON array: %#v", resources[0])
 	}
 	return vhs
+}
+
+func wantDefaultVirtualHost() map[string]any {
+	return map[string]any{
+		"name":    "default",
+		"domains": []any{"*"},
+		"routes": []any{map[string]any{
+			"match":           map[string]any{"prefix": "/"},
+			"direct_response": map[string]any{"status": float64(404)},
+		}},
+		"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
+	}
 }
 
 func (d decoded) clusters(t *testing.T) []any {
@@ -101,7 +127,7 @@ func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 				"route": map[string]any{"cluster": "wh-" + testWarehouseA, "timeout": "60s"},
 			}},
 			"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
-		}},
+		}, wantDefaultVirtualHost()},
 	}
 	if got := d.rds["resources"]; !reflect.DeepEqual(got, []any{wantRoute}) {
 		t.Errorf("rds resources =\n%#v\nwant\n%#v", got, []any{wantRoute})
@@ -202,26 +228,32 @@ func TestRenderGatewayRoutes_WarehouseSets(t *testing.T) {
 }
 
 func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
-	// Envoy needs [] here, not null, to accept the file as an empty set.
 	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	if !bytes.Contains(rds, []byte(`"virtual_hosts": []`)) {
-		t.Errorf("rds does not carry an empty virtual_hosts array:\n%s", rds)
-	}
 	if !bytes.Contains(cds, []byte(`"resources": []`)) {
 		t.Errorf("cds does not carry an empty resources array:\n%s", cds)
 	}
+	d, _ := render(t, nil)
+	if got := d.allVirtualHosts(t); len(got) != 1 {
+		t.Errorf("virtual hosts = %v, want only the default:\n%s", names(got), rds)
+	}
 }
 
-func TestRenderGatewayRoutes_NoCatchAllVirtualHost(t *testing.T) {
+func TestRenderGatewayRoutes_OnlyTheDefaultVirtualHostIsCatchAll(t *testing.T) {
 	d, _ := renderWithCatalog(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB)}, testCatalog())
 	for _, vh := range d.virtualHosts(t) {
 		for _, dom := range vh.(map[string]any)["domains"].([]any) {
 			if s := dom.(string); strings.Contains(s, "*") || !strings.HasSuffix(s, "."+testGatewayDomain) {
 				t.Errorf("virtual host domain %q is not an exact hostname under the gateway domain", s)
 			}
+		}
+	}
+	all := d.allVirtualHosts(t)
+	for _, r := range all[len(all)-1].(map[string]any)["routes"].([]any) {
+		if _, forwards := r.(map[string]any)["route"]; forwards {
+			t.Errorf("the default virtual host forwards: %v", r)
 		}
 	}
 }
@@ -358,7 +390,7 @@ func wantCORSPolicy() map[string]any {
 
 func TestRenderGatewayRoutes_EveryVirtualHostCarriesTheCORSPolicy(t *testing.T) {
 	d, _ := render(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)})
-	for _, vh := range d.virtualHosts(t) {
+	for _, vh := range d.allVirtualHosts(t) {
 		got := vh.(map[string]any)["typed_per_filter_config"]
 		want := map[string]any{"envoy.filters.http.cors": wantCORSPolicy()}
 		if !reflect.DeepEqual(got, want) {

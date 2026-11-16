@@ -39,4 +39,7 @@ type SpecStore interface {
 // ClusterSpec, so it can heal even when the spec cannot be read.
 type RouteTable interface {
 	SyncWarehouseRoutes(ctx context.Context) error
+	// WarehouseRouted reports whether every gateway replica serving traffic
+	// routes the warehouse.
+	WarehouseRouted(ctx context.Context, warehouseID string) (bool, error)
 }

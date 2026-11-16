@@ -14,29 +14,32 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// The gateway chart mounts this ConfigMap and points Envoy's filesystem xDS at
-// its two keys, so the name, labels and keys are a contract with that chart.
-const (
-	gatewayRoutesConfigMap = "gateway-routes"
-	gatewayRoutesComponent = "gateway-routes"
-	gatewayRoutesRDSKey    = "rds.yaml"
-	gatewayRoutesCDSKey    = "cds.yaml"
-)
+// GatewayRoutes is the xDS server the gateway's Envoys get their routes and
+// clusters from. *gatewayxds.Server satisfies it.
+type GatewayRoutes interface {
+	Publish(ctx context.Context, rds, cds []byte, warehouseIDs []string) error
+	Routed(nodeIDs []string, warehouseID string) bool
+}
+
+var errNoGatewayXDS = errors.New("the gateway is on but no xDS server is configured")
 
 // SyncWarehouseRoutes renders the gateway's routes from the warehouse Services
-// that exist, plus the catalog route to Polaris, and writes them to the
-// gateway-routes ConfigMap. Every created warehouse gets a route whether or
-// not its coordinator is ready yet: Envoy answers 503 for an unready one,
-// which tells a browser more than a 404.
+// that exist, plus the catalog route to Polaris, and publishes them to the
+// gateway's xDS server. Every created warehouse gets a route whether or not
+// its coordinator is ready yet: Envoy answers 503 for an unready one, which
+// tells a browser more than a 404.
 //
 // It is a no-op when no gateway domain is configured. With a domain but no
-// valid workspace origin it writes nothing and returns the render error, so
-// the routes Envoy already has stay in place until the config is fixed. An
+// valid workspace origin it publishes nothing and returns the render error,
+// so the routes Envoy already has stay in place until the config is fixed. An
 // unusable catalog URL only drops the catalog route, with a warning: the
 // warehouse routes do not depend on it.
 func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if e.cfg.GatewayDomain == "" {
 		return nil
+	}
+	if e.gateway == nil {
+		return errNoGatewayXDS
 	}
 	ups, err := e.warehouseUpstreams(ctx)
 	if err != nil {
@@ -49,10 +52,88 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	for _, id := range skipped {
 		slog.Warn("gateway routes: skipping warehouse whose ID cannot be a hostname label", "warehouse_id", id)
 	}
-	return e.writeGatewayRoutes(ctx, map[string]string{
-		gatewayRoutesRDSKey: string(rds),
-		gatewayRoutesCDSKey: string(cds),
-	})
+	if err := e.gateway.Publish(ctx, rds, cds, routedWarehouseIDs(ups)); err != nil {
+		return fmt.Errorf("publish gateway routes: %w", err)
+	}
+	return nil
+}
+
+func routedWarehouseIDs(ups []domain.WarehouseUpstream) []string {
+	ids := make([]string, 0, len(ups))
+	for _, u := range ups {
+		if domain.ValidGatewayWarehouseID(u.ID) {
+			ids = append(ids, u.ID)
+		}
+	}
+	return ids
+}
+
+// WarehouseRouted reports whether every Ready gateway pod has applied routes
+// and clusters that contain the warehouse. With no gateway domain there is
+// nothing to wait for, so it is always true.
+func (e *Executor) WarehouseRouted(ctx context.Context, warehouseID string) (bool, error) {
+	if e.cfg.GatewayDomain == "" {
+		return true, nil
+	}
+	if e.gateway == nil {
+		return false, errNoGatewayXDS
+	}
+	pods, err := e.readyGatewayPods(ctx)
+	if err != nil {
+		return false, err
+	}
+	return e.gateway.Routed(pods, warehouseID), nil
+}
+
+// readyGatewayPods lists the names of the gateway pods that are Ready and not
+// terminating, which are the Envoys' xDS node IDs.
+func (e *Executor) readyGatewayPods(ctx context.Context) ([]string, error) {
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?%s",
+		e.cfg.Namespace, url.Values{"labelSelector": {e.cfg.GatewayPodSelector}}.Encode())
+	body, status, err := e.k8s.Get(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("list gateway pods: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("list gateway pods: HTTP %d", status)
+	}
+	var list podList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode gateway pods: %w", err)
+	}
+	names := make([]string, 0, len(list.Items))
+	for _, p := range list.Items {
+		if p.Metadata.DeletionTimestamp == nil && p.ready() {
+			names = append(names, p.Metadata.Name)
+		}
+	}
+	return names, nil
+}
+
+type podList struct {
+	Items []pod `json:"items"`
+}
+
+type pod struct {
+	Metadata struct {
+		Name              string  `json:"name"`
+		DeletionTimestamp *string `json:"deletionTimestamp"`
+	} `json:"metadata"`
+	Status struct {
+		Conditions []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+	} `json:"status"`
+}
+
+func (p pod) ready() bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == "Ready" {
+			return c.Status == "True"
+		}
+	}
+	return false
 }
 
 // warehouseUpstreams lists the warehouse coordinator Services and maps each to
@@ -149,91 +230,4 @@ func catalogPort(u *url.URL) (int, error) {
 		return 443, nil
 	}
 	return 0, fmt.Errorf("the Iceberg REST URL scheme %q has no default port", u.Scheme)
-}
-
-// writeGatewayRoutes creates the ConfigMap, or merge-patches its data when it
-// differs, and writes nothing when it already matches so Envoy never reloads
-// for an unchanged set. It never deletes the ConfigMap: Envoy is watching the
-// mounted files, and even a brief gap would drop every route.
-func (e *Executor) writeGatewayRoutes(ctx context.Context, data map[string]string) error {
-	path := fmt.Sprintf("/api/v1/namespaces/%s/configmaps/%s", e.cfg.Namespace, gatewayRoutesConfigMap)
-	body, status, err := e.k8s.Get(ctx, path)
-	if err != nil {
-		return fmt.Errorf("get configmap %s: %w", gatewayRoutesConfigMap, err)
-	}
-	if status == http.StatusNotFound {
-		return e.createGatewayRoutes(ctx, data)
-	}
-	if status != http.StatusOK {
-		return fmt.Errorf("get configmap %s: HTTP %d", gatewayRoutesConfigMap, status)
-	}
-	var current struct {
-		Data map[string]string `json:"data"`
-	}
-	if err := json.Unmarshal(body, &current); err != nil {
-		return fmt.Errorf("decode configmap %s: %w", gatewayRoutesConfigMap, err)
-	}
-	if !gatewayRoutesDiffer(current.Data, data) {
-		return nil
-	}
-	return e.patchGatewayRoutes(ctx, path, data)
-}
-
-// patchGatewayRoutes merge-patches the agent's keys and labels in place, so
-// Envoy sees one atomic update of the mounted files.
-func (e *Executor) patchGatewayRoutes(ctx context.Context, path string, data map[string]string) error {
-	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"labels": gatewayRoutesLabels()},
-		"data":     data,
-	})
-	if err != nil {
-		return err
-	}
-	if err := e.k8s.Patch(ctx, path, patch); err != nil {
-		return fmt.Errorf("patch configmap %s: %w", gatewayRoutesConfigMap, err)
-	}
-	return nil
-}
-
-func (e *Executor) createGatewayRoutes(ctx context.Context, data map[string]string) error {
-	collection := fmt.Sprintf("/api/v1/namespaces/%s/configmaps", e.cfg.Namespace)
-	body, err := json.Marshal(map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]any{
-			"name":      gatewayRoutesConfigMap,
-			"namespace": e.cfg.Namespace,
-			"labels":    gatewayRoutesLabels(),
-		},
-		"data": data,
-	})
-	if err != nil {
-		return err
-	}
-	status, err := e.k8s.Post(ctx, collection, body)
-	if err != nil {
-		return fmt.Errorf("create configmap %s: %w", gatewayRoutesConfigMap, err)
-	}
-	if status >= 400 {
-		return fmt.Errorf("create configmap %s: HTTP %d", gatewayRoutesConfigMap, status)
-	}
-	return nil
-}
-
-// gatewayRoutesDiffer compares only the keys the agent owns, so a key someone
-// else added to the ConfigMap does not trigger a patch on every reconcile.
-func gatewayRoutesDiffer(current, desired map[string]string) bool {
-	for k, v := range desired {
-		if current[k] != v {
-			return true
-		}
-	}
-	return false
-}
-
-func gatewayRoutesLabels() map[string]string {
-	return map[string]string{
-		"managed-by":                  managedBy,
-		"app.kubernetes.io/component": gatewayRoutesComponent,
-	}
 }
