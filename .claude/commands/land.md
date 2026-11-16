@@ -1,11 +1,16 @@
 ---
-description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, run one reviewer pass over the integrated diff, and close out Linear.
-argument-hint: "[issue ids, e.g. ALL-156 ALL-157] — defaults to whatever this branch's commits reference"
+description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, and close out Linear. A reviewer pass runs only when asked.
+argument-hint: "[issue ids, e.g. ALL-156 ALL-157] [review] — defaults to whatever this branch's commits reference"
 ---
 
-Take the work accumulated on this branch by one or more `/work` runs, put it up
-as a pull request, and get it reviewed **once, as an integrated whole**. Only
-run this when I have asked you to push.
+Take the work accumulated on this branch by one or more `/work` runs and put it
+up as a pull request that is **tested and ready to merge**. `/work` ends by
+running this; otherwise run it when I have asked you to push.
+
+Steps 4–5 (review) run only when I ask for one — `review` among the arguments,
+or in words. Without that, go from step 3 to step 6; I review the PR myself or
+ask for a review later, and then steps 4–5 run on their own against the open
+PR.
 
 ## 1. Check the branch
 
@@ -98,7 +103,7 @@ issue, and name what a human must verify. Never imply a live verification that
 didn't happen. If the check fails, the PR is not ready: treat it as a **BLOCK**
 in step 5.
 
-## 4. Review
+## 4. Review (only when asked)
 
 Spawn **one** `reviewer`. Give it:
 
@@ -109,7 +114,7 @@ Spawn **one** `reviewer`. Give it:
   layers, versions that must move together;
 - the step 3 result, so it can judge whether the check covered the issue.
 
-## 5. Act on the verdict
+## 5. Act on the verdict (only when asked)
 
 - **PASS** / **PASS WITH NOTES**, and step 3 green → tell me it is ready to
   merge, with the notes and the step 3 evidence. I merge.
@@ -129,5 +134,8 @@ linear i comment <id> -b -
 ```
 
 Link the PR and the step 3 evidence, say what a human should verify, and repeat any human steps still
-owed. Leave the state at **In Review** — Done is set when it merges and the
-human steps are done, which is my call.
+owed. Move it to **In Review** if it is not there yet, and leave it there —
+Done is set when it merges and the human steps are done, which is my call.
+
+Then tell me it is ready to merge: the PR link, the gate SHA, the CI result,
+the step 3 evidence, and the review verdict if one ran.

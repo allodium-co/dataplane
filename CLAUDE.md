@@ -150,11 +150,12 @@ subagents cannot spawn subagents.
 |---|---|---|
 | Orchestrator (this session) | Opus | Plan, read/write Linear, brief, verify, commit, integrate |
 | `implementer` | Sonnet | One issue or slice: change + tests, gate green |
-| `reviewer` | Sonnet | One read-only pass over the integrated PR |
+| `reviewer` | Sonnet | One read-only pass over the integrated PR, when asked |
 
-`.claude/commands/work.md` (`/work ALL-156`, once per issue, ends in a local
-commit) and `.claude/commands/land.md` (`/land`, once per PR, where review
-happens).
+`.claude/commands/work.md` (`/work ALL-156`, once per issue) ends by running
+`.claude/commands/land.md` (`/land`, once per PR): the outcome of `/work` is a
+PR that passed the gate, PR CI and the stack proof, ready to merge. Review is
+separate and on request — a human, or `/land review` on the open PR.
 
 - **Briefs are specs.** Subagents start cold. Give the issue intent, an explicit
   file list (a boundary — the implementer stops rather than explores), the
@@ -168,5 +169,5 @@ happens).
 - **Claim before you delegate** — In Progress + `--assignee me` + a claim
   comment naming host and branch. The state is the lock; release to Todo if
   abandoned. Full check-then-set in step 2 of `/work`.
-- Commit or push only when the user asks; nothing in this loop pushes on its own
-  before `/land`.
+- Commit or push only when the user asks. Asking for `/work` or `/land` is
+  asking to push that branch and open its PR — never to push a tag or merge.
