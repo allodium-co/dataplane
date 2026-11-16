@@ -180,7 +180,7 @@ func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkCl
 		if err := r.workload.EnsureSparkClusterRunning(ctx, c); err != nil {
 			return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
 		}
-		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
 	}
 	if phase == clusterspec.PhaseRunning {
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
@@ -224,7 +224,7 @@ func (r *Reconciler) reconcileWarehouse(ctx context.Context, w domain.WarehouseS
 		if err := r.workload.EnsureWarehouseRunning(ctx, w); err != nil {
 			return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
 		}
-		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
 	}
 	if phase == clusterspec.PhaseRunning {
 		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}

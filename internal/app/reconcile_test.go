@@ -331,8 +331,8 @@ func TestReconcileWarehouse_StartsWhenStopped(t *testing.T) {
 	if len(store.patchedStatus.Warehouses) != 1 {
 		t.Fatalf("expected 1 warehouse status, got %d", len(store.patchedStatus.Warehouses))
 	}
-	if store.patchedStatus.Warehouses[0].Phase != clusterspec.PhaseRunning {
-		t.Errorf("warehouse phase: want Running, got %q", store.patchedStatus.Warehouses[0].Phase)
+	if store.patchedStatus.Warehouses[0].Phase != clusterspec.PhaseStarting {
+		t.Errorf("warehouse phase right after start: want Starting, got %q", store.patchedStatus.Warehouses[0].Phase)
 	}
 }
 
@@ -449,8 +449,8 @@ func TestReconcileSparkCluster_StartsWhenStopped(t *testing.T) {
 	if len(store.patchedStatus.SparkClusters) != 1 {
 		t.Fatalf("expected 1 spark cluster status, got %d", len(store.patchedStatus.SparkClusters))
 	}
-	if store.patchedStatus.SparkClusters[0].Phase != clusterspec.PhaseRunning {
-		t.Errorf("spark cluster phase: want Running, got %q", store.patchedStatus.SparkClusters[0].Phase)
+	if store.patchedStatus.SparkClusters[0].Phase != clusterspec.PhaseStarting {
+		t.Errorf("spark cluster phase right after start: want Starting, got %q", store.patchedStatus.SparkClusters[0].Phase)
 	}
 }
 
