@@ -104,7 +104,7 @@ helm template t deployments/common/allodium-dataplane-compute \
   | less                                # eyeball a render
 ```
 
-The agent subchart is disabled by default in the umbrella. The compute
-fixture enables it, together with the auth gateway and the identity the
-gateway requires. Without the fixture, pass `--set allodium-agent.enabled=true`,
-the same way the release smoke test does.
+The agent subchart is disabled by default in the umbrella. `render-values.yaml`
+enables it, together with the auth gateway and the identity the gateway
+requires. For the agent alone, render with `ci/agent-only-values.yaml`, the
+file the release smoke test renders.
