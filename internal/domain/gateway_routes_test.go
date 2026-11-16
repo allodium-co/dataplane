@@ -86,20 +86,38 @@ func wantDefaultVirtualHost() map[string]any {
 		"name":    "default",
 		"domains": []any{"*"},
 		"routes": []any{map[string]any{
-			"match":           map[string]any{"prefix": "/"},
-			"direct_response": map[string]any{"status": float64(404)},
+			"match": map[string]any{"prefix": "/"},
+			"route": map[string]any{"cluster": "unrouted", "timeout": "60s"},
 		}},
 		"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
 	}
 }
 
+// clusters returns every cluster but the unrouted one, after checking that
+// it is the last one and has its exact shape.
 func (d decoded) clusters(t *testing.T) []any {
 	t.Helper()
 	clusters, ok := d.cds["resources"].([]any)
 	if !ok {
 		t.Fatalf("cds resources is not a JSON array: %#v", d.cds["resources"])
 	}
-	return clusters
+	if len(clusters) == 0 {
+		t.Fatal("cds resources is empty, want at least the unrouted cluster")
+	}
+	if last := clusters[len(clusters)-1]; !reflect.DeepEqual(last, wantUnroutedCluster()) {
+		t.Fatalf("last cluster =\n%#v\nwant the unrouted cluster\n%#v", last, wantUnroutedCluster())
+	}
+	return clusters[:len(clusters)-1]
+}
+
+func wantUnroutedCluster() map[string]any {
+	return map[string]any{
+		"@type":           "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+		"name":            "unrouted",
+		"type":            "STATIC",
+		"connect_timeout": "5s",
+		"load_assignment": map[string]any{"cluster_name": "unrouted", "endpoints": []any{}},
+	}
 }
 
 func names(items []any) []string {
@@ -151,8 +169,8 @@ func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 			}},
 		},
 	}
-	if got := d.cds["resources"]; !reflect.DeepEqual(got, []any{wantCluster}) {
-		t.Errorf("cds resources =\n%#v\nwant\n%#v", got, []any{wantCluster})
+	if got := d.cds["resources"]; !reflect.DeepEqual(got, []any{wantCluster, wantUnroutedCluster()}) {
+		t.Errorf("cds resources =\n%#v\nwant\n%#v", got, []any{wantCluster, wantUnroutedCluster()})
 	}
 
 	for name, doc := range map[string]map[string]any{"rds": d.rds, "cds": d.cds} {
@@ -227,17 +245,13 @@ func TestRenderGatewayRoutes_WarehouseSets(t *testing.T) {
 	}
 }
 
-func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
-	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, nil)
-	if err != nil {
-		t.Fatalf("RenderGatewayRoutes: %v", err)
-	}
-	if !bytes.Contains(cds, []byte(`"resources": []`)) {
-		t.Errorf("cds does not carry an empty resources array:\n%s", cds)
-	}
+func TestRenderGatewayRoutes_ZeroWarehousesRenderOnlyTheDefaults(t *testing.T) {
 	d, _ := render(t, nil)
-	if got := d.allVirtualHosts(t); len(got) != 1 {
-		t.Errorf("virtual hosts = %v, want only the default:\n%s", names(got), rds)
+	if got := d.virtualHosts(t); len(got) != 0 {
+		t.Errorf("virtual hosts = %v, want only the default", names(got))
+	}
+	if got := d.clusters(t); len(got) != 0 {
+		t.Errorf("clusters = %v, want only the unrouted cluster", names(got))
 	}
 }
 
@@ -250,10 +264,9 @@ func TestRenderGatewayRoutes_OnlyTheDefaultVirtualHostIsCatchAll(t *testing.T) {
 			}
 		}
 	}
-	all := d.allVirtualHosts(t)
-	for _, r := range all[len(all)-1].(map[string]any)["routes"].([]any) {
-		if _, forwards := r.(map[string]any)["route"]; forwards {
-			t.Errorf("the default virtual host forwards: %v", r)
+	for _, c := range d.clusters(t) {
+		if names([]any{c})[0] == "unrouted" {
+			t.Errorf("a cluster other than the last is named unrouted: %v", c)
 		}
 	}
 }

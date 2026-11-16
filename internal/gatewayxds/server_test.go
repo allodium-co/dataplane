@@ -79,7 +79,7 @@ func TestDecode_RealRender(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode cds: %v", err)
 	}
-	if want := []string{"wh-" + whA, "wh-" + whB, "catalog"}; !slices.Equal(resourceNames(clusters), want) {
+	if want := []string{"wh-" + whA, "wh-" + whB, "catalog", "unrouted"}; !slices.Equal(resourceNames(clusters), want) {
 		t.Errorf("clusters = %v, want %v", resourceNames(clusters), want)
 	}
 	if len(rdsVersion) != 64 || len(cdsVersion) != 64 {
@@ -230,8 +230,8 @@ func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
 	}
 
 	clusters := envoy.recv(cds)
-	if len(clusters.GetResources()) != 2 {
-		t.Errorf("CDS resources = %d, want the warehouse and the catalog", len(clusters.GetResources()))
+	if len(clusters.GetResources()) != 3 {
+		t.Errorf("CDS resources = %d, want the warehouse, the catalog and unrouted", len(clusters.GetResources()))
 	}
 	envoy.ack(clusters)
 	envoy.send(&discoveryv3.DiscoveryRequest{TypeUrl: rds, ResourceNames: []string{"warehouses"}})

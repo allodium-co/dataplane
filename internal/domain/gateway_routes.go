@@ -15,6 +15,7 @@ import (
 const (
 	gatewayRouteConfigName = "warehouses"
 	gatewayDefaultName     = "default"
+	gatewayUnroutedName    = "unrouted"
 	gatewayRouteTypeURL    = "type.googleapis.com/envoy.config.route.v3.RouteConfiguration"
 	gatewayClusterTypeURL  = "type.googleapis.com/envoy.config.cluster.v3.Cluster"
 	// gatewayRouteTimeout bounds one browser request to a coordinator. Trino's
@@ -301,7 +302,7 @@ type cluster struct {
 	Name            string         `json:"name"`
 	DiscoveryType   string         `json:"type"`
 	ConnectTimeout  string         `json:"connect_timeout"`
-	DNSLookupFamily string         `json:"dns_lookup_family"`
+	DNSLookupFamily string         `json:"dns_lookup_family,omitempty"`
 	LoadAssignment  loadAssignment `json:"load_assignment"`
 }
 
@@ -349,10 +350,12 @@ func ValidGatewayWarehouseID(id string) bool {
 // for the catalog when catalog is non-nil. Both are Envoy DiscoveryResponses
 // as JSON.
 //
-// The last virtual host is a default that never forwards: a Host that names
-// no known warehouse gets a 404 from Envoy rather than reaching any upstream.
-// Every virtual host carries a CORS policy that admits workspaceOrigin and no
-// other origin, so a browser can read that 404 too.
+// The last virtual host is a default that never reaches an upstream: it
+// routes to a cluster with no endpoints, so a Host that names no known
+// warehouse gets Envoy's 503. It routes rather than answering directly
+// because Envoy's CORS filter skips direct-response routes. Every virtual
+// host carries a CORS policy that admits workspaceOrigin and no other origin,
+// so a browser can read that 503 too.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
 // skipped, so one bad ID never takes down every other warehouse's route. A
@@ -372,7 +375,7 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 		Name:         gatewayRouteConfigName,
 		VirtualHosts: make([]virtualHost, 0, len(valid)+2),
 	}
-	clusters := make([]cluster, 0, len(valid)+1)
+	clusters := make([]cluster, 0, len(valid)+2)
 	for _, u := range valid {
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayVirtualHost(domain, u.ID, cors))
 		clusters = append(clusters, gatewayCluster(gatewayHostPrefix+u.ID, u.Host, u.Port))
@@ -382,6 +385,7 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 		clusters = append(clusters, gatewayCluster(gatewayCatalogName, catalog.Host, catalog.Port))
 	}
 	routes.VirtualHosts = append(routes.VirtualHosts, gatewayDefaultVirtualHost(cors))
+	clusters = append(clusters, gatewayUnroutedCluster())
 
 	if rds, err = encodeDiscoveryResponse([]routeConfiguration{routes}); err != nil {
 		return nil, nil, nil, err
@@ -446,8 +450,18 @@ func gatewayDefaultVirtualHost(cors corsPolicy) virtualHost {
 	return virtualHost{
 		Name:                 gatewayDefaultName,
 		Domains:              []string{"*"},
-		Routes:               []route{{Match: routeMatch{Prefix: "/"}, DirectResponse: &directResponse{Status: 404}}},
+		Routes:               []route{{Match: routeMatch{Prefix: "/"}, Action: &routeAction{Cluster: gatewayUnroutedName, Timeout: gatewayRouteTimeout}}},
 		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
+	}
+}
+
+func gatewayUnroutedCluster() cluster {
+	return cluster{
+		Type:           gatewayClusterTypeURL,
+		Name:           gatewayUnroutedName,
+		DiscoveryType:  "STATIC",
+		ConnectTimeout: gatewayConnectTimeout,
+		LoadAssignment: loadAssignment{ClusterName: gatewayUnroutedName, Endpoints: []localityEndpoint{}},
 	}
 }
 
