@@ -63,6 +63,15 @@ known and parked. The cluster targets (`up-tenant`, `verify-*`,
 `arch-test-integration`) need the shared kind cluster from the
 controlplane repo — **never run them from a subagent**.
 
+Two Claude Code hooks in `.claude/settings.json` hold an agent session to the
+gate. On **SessionStart** it runs `~/.claude/allodium/worktree-setup`, which
+copies the vendored subcharts a fresh worktree lacks; it is a no-op in the main
+checkout and on a machine without the script. On **Stop**,
+`.claude/hooks/stop-gate.sh` runs the `gate.sh` sections whose files are
+uncommitted (Go without its tests, Helm, Terraform, lint) and refuses the stop
+while one is red. A second stop in the same turn goes through, so stopping on
+purpose to ask a question still works — say that you are.
+
 **CI runs on pull requests** (`ci.yml`: go, helm, terraform, docker build
 without push, actionlint, shellcheck). The `publish-*.yml` workflows run only on
 a `v*.*.*` tag. `/land` runs the gate before pushing, then waits for CI on the
