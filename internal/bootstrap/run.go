@@ -51,15 +51,8 @@ func Main() int {
 }
 
 // Run wires the agent's dependencies from cfg and blocks on the control-plane
-// stream until ctx is cancelled. The only fatal step is building the executor
-// (newExecutor, which includes the gateway's xDS listener): every other
-// wiring failure (usage buffer, health server) is logged and degrades rather
-// than stopping the agent, matching cmd/agent's behaviour before this package
-// existed. The desired-state and usage wiring are split into their own
-// functions below (each handling its own disabled-when-unconfigured case) so
-// Run itself carries only the one decision point go test can never exercise
-// without a real cluster (executor.New) — keeping Run's CRAP score low can't
-// come from coverage here, so it has to come from a minimal CC.
+// stream until ctx is cancelled. Only building the executor and the gateway's
+// xDS listener is fatal; every other wiring failure is logged and degrades.
 func Run(ctx context.Context, cfg Config) error {
 	exec, xds, err := newExecutor(ctx, cfg)
 	if err != nil {
