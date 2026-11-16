@@ -36,7 +36,10 @@ and the neighbour to copy. Load the matching skill —
 `helm-charts`, `terraform-module`, `release-pipeline`. You keep this context
 across issues; an implementer pays for it cold on every spawn.
 
-If the issue is ambiguous in a way that changes the implementation, ask me.
+If the issue is ambiguous in a way that changes the implementation, ask, using
+the **Asking** protocol in the shared rules — question posted on the issue,
+state **Needs input**, then ask in this thread and stop. Ask before delegating,
+never after an implementer has built on the guess.
 
 ## 2. Claim
 
@@ -47,8 +50,9 @@ linear i get $1 --output json | jq -r '"\(.state.name)\t\(.delegate.name // "unc
 ```
 
 - **Backlog** / **Todo** → free, claim it.
-- **In Progress** → someone holds it. Stop and tell me, unless the claim
-  comment is this machine and this branch (you are resuming).
+- **In Progress** / **Needs input** → someone holds it. Stop and tell me,
+  unless the claim comment is this machine and this branch (you are resuming;
+  after Needs input, read the `Decision:` comment first).
 - **In Review** / **Done** → already exists. Stop and tell me.
 
 ```bash

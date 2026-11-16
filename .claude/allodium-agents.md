@@ -1,0 +1,110 @@
+# Allodium — rules shared by every repo's agents
+
+These are the agreements that make a hand-off between agents work. Each repo's
+own `CLAUDE.md`, `/work` and `/land` decide *how* the work is done there; this
+file decides how agents claim, ask, record and share.
+
+It is byte-identical in every repo, as `.claude/allodium-agents.md`, so never
+edit a repo's copy: edit `~/.claude/allodium/agents.md`, run
+`~/.claude/allodium/sync-rules`, and land the copies as one PR per repo.
+
+## Repos
+
+controlplane, dataplane, contract, docs.allodium and dbt-e2e are sibling
+checkouts. From any checkout or worktree, a sibling's main checkout is:
+
+```bash
+ALLODIUM_ROOT="$(dirname "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")")"
+"$ALLODIUM_ROOT/controlplane"   # read-only unless your issue says otherwise
+```
+
+## Linear
+
+Team `ALL`. Projects are outcomes that span repos; the repo an issue's code
+lands in is its **`repo` label** — exactly one per leaf issue. Filter with
+`--labels <repo>`, never `--project <repo>`.
+
+- One leaf issue = one repo = one branch = one PR. Work touching two repos is a
+  parent issue with one sub-issue per repo, ordered by `blocks` — contract
+  first, since both planes consume its released module.
+- No `repo` label = a `[Design]` decision, a parent, or not yet split. Never
+  implement one; say what it needs.
+- Auth is OAuth in agent mode: `--assignee me` sets `delegate` to the shared
+  app, and every agent looks the same. **The state is the lock; the claim
+  comment says who holds it.**
+
+| State | Means | Who moves it there |
+|---|---|---|
+| Backlog | Not ready | planning |
+| Todo | Ready for an agent | planning |
+| In Progress | Claimed and being worked | the agent, before spending anything |
+| Needs input | Blocked on a posted question | the agent |
+| In Review | PR open, or committed and waiting for `/land` | the agent |
+| Done | Merged and any human steps done | a human |
+
+**Claim** (check, then set — so do it first, before reading the codebase):
+Backlog/Todo is free; In Progress or Needs input is held — stop unless the
+claim comment is your own host and branch; In Review/Done already exists.
+
+```bash
+linear i update <id> --state "In Progress" --assignee me
+linear i comment <id> -b "Claimed on $(hostname -s): <repo> branch $(git branch --show-current)."
+```
+
+**Release** what you will not finish: back to Todo with a comment saying why
+and what the next agent needs. There is no unassign; the stale delegate stays.
+
+Decisions live in Linear — a comment on the issue, plus follow-up issues — never
+a markdown decision record in a repo. Never put issue IDs or change history in
+code, tests or config; commit messages, PR titles and branch names
+(`<type>/all-<n>-<slug>`) carry them.
+
+## Asking
+
+Work it out yourself first: the code, the issue's parent and links, and earlier
+decisions in Linear answer most questions. Ask only at a fork where a wrong
+guess costs a rewrite or is hard to undo — an architectural seam, the wire
+contract, the security model, a data shape that persists, anything that crosses
+into another repo. Collect every open question before asking; one round, not a
+drip.
+
+1. **Post it on the issue**, so it outlives your thread:
+
+   ```bash
+   linear i comment <id> --body "$(cat question.md)"
+   ```
+
+   Headed `Question:`. For each: the context in two or three lines, the options
+   with their trade-offs, **your recommendation**, and what you will do on each
+   answer.
+2. `linear i update <id> --state "Needs input"`
+3. Ask the same thing in your thread (the question tool when you have one) and
+   stop. You may be answered by a human or by another agent.
+4. When answered: post the answer on the issue headed `Decision:` if it is not
+   already there, move back to In Progress, and carry on.
+
+Questions about *how to do the work in this repo* — which helper, which test
+pattern — are not this protocol. Read the neighbouring code.
+
+## The shared kind stack
+
+Every repo deploys into one local kind cluster, `allodium`, owned by
+controlplane's `scripts/cluster.sh`. Only a top-level agent touches it — never
+a subagent. Hold the lock from your first deploy to your last cleanup, and
+release it even when the proof fails:
+
+```bash
+~/.claude/allodium/stack-lock status
+~/.claude/allodium/stack-lock acquire "<repo> <branch> <issue>" 600   # waits up to 600s
+~/.claude/allodium/stack-lock release "<repo> <branch> <issue>"
+```
+
+If it stays held, tell the human who holds it and for how long; do not steal a
+lock that is not reported stale.
+
+**Proof is owned by scope, not by where the code lives.** A change is proven
+by the narrowest check that sees its symptom: a tenant's install, upgrade or
+isolation by dataplane's `verify-*` targets; anything a user or the control
+plane observes by controlplane's e2e journeys, run against the stack with your
+branch deployed into it. Running a sibling's make target from your worktree is
+expected — deploy yours, then `make -C "$ALLODIUM_ROOT/controlplane" <target>`.

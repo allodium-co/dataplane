@@ -104,43 +104,33 @@ Load on demand; don't duplicate them here.
   `golang-grpc` (the agent is a gRPC client) are the common ones.
 - `linear`, `triage`, `deps`, `link-deps`, `prd`, `cycle-plan`, `retro`.
 
-## Linear
+## Linear and the other repos
 
-Team **Allodium**, key `ALL` (default in `.linear.yaml`). One team holds the
-work for every platform repo: controlplane, dataplane, contract, docs.allodium
-and dbt-e2e.
+The rules every Allodium repo shares — the `repo` label, the Linear states,
+claiming, the question protocol, the stack lock and who owns a proof — live in
+`.claude/allodium-agents.md`, a byte-identical copy in every repo. Never edit
+it here; its header says where the canonical copy is:
 
-**Projects are outcomes, not repos.** A project is a deliverable with an end —
-"First dataplane release", "Warehouse and Spark lifecycle" — and its issues
-span whichever repos the outcome needs. Which repo an issue's code lands in is
-the **`repo` label group**, which allows one label per issue. This repo's label
-is `dataplane`, so **filter with `--labels dataplane`** and set it on every
-issue you create here.
+@.claude/allodium-agents.md
 
-- One leaf issue = one repo = one branch = one PR. Work that touches two repos
-  is a parent issue with one sub-issue per repo, ordered by `blocks` relations
-  — contract changes first, since both planes consume the released module.
-- No `repo` label means a `[Design]` decision, a parent, or an issue still
-  waiting to be split. None of those is ready to hand to an agent.
+What is specific to this repo:
+
+- Its `repo` label is `dataplane`: filter with `--labels dataplane` and set it
+  on every issue you create here.
+- It owns the narrow proofs — a tenant's install, upgrade and isolation, via
+  `make up-tenant` and the `verify-*` targets. Anything a user or the control
+  plane observes is proven by controlplane's e2e journeys, run from here
+  against your deploy. Step 3 of `/land` is the procedure.
+
+A correctly claimed issue reads "Unassigned", because agent-mode OAuth puts the
+claim in `delegate`. The bundled `linear` skill's examples use placeholder keys
+(`CEN`, `ENG`) — use `ALL`.
 
 ```bash
 linear i list --team ALL --labels dataplane
 linear i create "Title" --team ALL --labels dataplane --project "<outcome>" -d -
-linear i get ALL-156 --format full
+linear i get ALL-156 --output json | jq '{state:.state.name, delegate}'
 ```
-
-Auth is **OAuth in agent mode** (`linear auth login`, token at
-`~/.config/linear/token`, shared by every shell and subagent). `--assignee me`
-therefore sets the issue's `delegate` to the OAuth app and leaves `assignee`
-null — a claimed issue still reads "Unassigned". That is not a failed claim:
-
-```bash
-linear auth status   # → Mode: Agent
-linear i get ALL-156 --output json | jq '{state:.state.name, assignee, delegate}'
-```
-
-The bundled `linear` skill's examples use placeholder keys (`CEN`, `ENG`) —
-use `ALL`. States: Backlog, Todo, In Progress, In Review, Done.
 
 ## Orchestration
 
