@@ -64,12 +64,15 @@ issue text: who observes the problem, and where.
 | The symptom is seen… | Proof |
 |---|---|
 | inside the tenant's namespaces — install, upgrade, RBAC, NetworkPolicy, a credential rendered where it shouldn't be | `make up-tenant` from this branch, then the matching `verify-*` target |
-| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then controlplane's journey: `make -C "$ALLODIUM_ROOT/controlplane" e2e-dataplane` (it reads that checkout's `test/e2e/.env.local-kind`) |
+| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then the controlplane journey that exercises it, `make -C "$ALLODIUM_ROOT/controlplane" <target>` (it reads that checkout's `test/e2e/.env.local-kind`): `e2e-dataplane` (agent, warehouses, Spark, SQL), `e2e-metering` (usage samples), `e2e-browser` (UI paths), `e2e-provisioning` (tenant creation). Never `e2e-test`: it runs `down up` and destroys the shared stack |
 | nowhere at runtime — a module input's validation, CI config, docs | no live proof applies: show the issue's "Done when" with `helm template` / `terraform validate` output, and say why |
 
 This repo's own proof — the tenant install and its `verify-*` target, or the
 render and validate evidence — must pass here; it is what makes the PR
-landable. The control plane's journey is a second proof, of what a user or the
+landable. For a control-plane symptom with no `verify-*` target, it is the
+broken/fixed/control check below, run in the tenant's namespaces (agent and
+gateway logs, `kubectl` state). An `up-tenant` that succeeds is not a proof on
+its own. The control plane's journey is a second proof, of what a user or the
 control plane sees. Run it when it exists and covers the symptom; when it
 can't prove this change from this branch, see **f**.
 
@@ -120,12 +123,23 @@ anyway, and record what is owed:
   or check, and what it must show for the change to count as proven;
 - the same checklist on the Linear issue;
 - when the proof needs code in that repo (a journey to write or extend), a
-  follow-up issue there, with that repo's label, blocked by this one:
+  follow-up issue there, with that repo's label, blocked by this one, and
+  under this issue's parent when it has one:
 
   ```bash
   linear i create "Prove <symptom> from the control plane" --team ALL \
-    --labels controlplane --project "<this issue's project>" --blocked-by <id> -d -
+    --labels controlplane --project "<this issue's project>" --blocked-by <id> \
+    [--parent <this issue's parent>] -d -
   ```
+
+  The follow-up is workable once this PR merges; its blocker sitting in In
+  Review, waiting on that proof, does not hold it.
+
+Before recording proof as owed, list in the PR body each controlplane journey
+you checked (`test/e2e/*_journey_test.go`, `browser_*_test.go`) with one line
+on why it does not exercise the symptom. If one does, run it. A journey that
+covers the symptom only in part is run, and the uncovered part recorded as
+owed — not skipped.
 
 A journey that runs and **fails** is not owed proof; it is a failed check, and
 a **BLOCK** in step 5.
@@ -143,8 +157,11 @@ Spawn **one** `reviewer`. Give it:
 
 ## 5. Act on the verdict
 
-- **PASS** / **PASS WITH NOTES**, and this repo's step 3 proof green → go to
-  step 6. I merge.
+- **PASS** / **PASS WITH NOTES**, this repo's step 3 proof green, and every
+  controlplane journey that ran green → go to step 6. I merge.
+- **A step 3 check failed** — any proof that ran, a controlplane journey
+  included — → a BLOCK whatever the reviewer said: local fix or rework, as
+  the cause dictates. Never step 6.
 - **BLOCK, local fix** → apply it yourself, re-run the gate, push, update the
   PR's Gate line. A fix that changes behaviour re-runs step 3 on the new build.
 - **BLOCK, rework** → re-brief an `implementer` on that finding alone, then

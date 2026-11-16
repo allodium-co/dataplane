@@ -82,7 +82,9 @@ pushed commit and records both in the PR body.
 - **Push a tag.** A `v*.*.*` tag publishes the image and every chart to GHCR,
   and after ALL-158 pushes the module to the public mirror. That cannot be
   unpublished.
-- `terraform apply`, `helm install/upgrade`, `kubectl apply` — against anything.
+- `terraform apply`, `helm install/upgrade`, `kubectl apply` — against anything
+  other than the shared local `kind-allodium` stack, through `make up-tenant`
+  in `/land` step 3, under the stack lock.
 - Change GitHub settings, secrets, deploy keys, package visibility, or the
   Terraform Registry. Most of these are UI-only anyway.
 
@@ -143,7 +145,8 @@ linear i get ALL-156 --output json | jq '{state:.state.name, delegate}'
 
 ## Orchestration
 
-Same loop as controlplane. The **top-level session is the orchestrator** (Opus);
+Same roles as controlplane; unlike controlplane, `/work` here ends by running
+`/land`. The **top-level session is the orchestrator** (Opus);
 subagents cannot spawn subagents.
 
 | Role | Model | Job |
@@ -154,8 +157,9 @@ subagents cannot spawn subagents.
 
 `.claude/commands/work.md` (`/work ALL-156`, once per issue) ends by running
 all of `.claude/commands/land.md` (`/land`, once per PR): the outcome of
-`/work` is a PR that passed the gate, PR CI, this repo's stack proof and one
-review — ready to merge. Proof only controlplane can give (its e2e journeys)
+`/work` is a PR that passed the gate, PR CI, this repo's own proof (the stack,
+or render/validate where nothing runs) and one review — ready to merge. Proof
+only controlplane can give (its e2e journeys)
 is recorded on the PR and the issue as an open action, never assumed.
 
 - **Briefs are specs.** Subagents start cold. Give the issue intent, an explicit
@@ -171,4 +175,6 @@ is recorded on the PR and the issue as an open action, never assumed.
   comment naming host and branch. The state is the lock; release to Todo if
   abandoned. Full check-then-set in step 2 of `/work`.
 - Commit or push only when the user asks. Asking for `/work` or `/land` is
-  asking to push that branch and open its PR — never to push a tag or merge.
+  asking to push that branch, open its PR, and deploy it to the shared local
+  kind stack via `make up-tenant` under the stack lock (`/land` step 3) —
+  never to push a tag, merge, or touch any other cluster.

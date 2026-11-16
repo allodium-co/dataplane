@@ -136,10 +136,10 @@ follow them there, including stopping on a red gate, a red CI job, a failed
 proof or a review BLOCK it can't resolve — a red PR is not a finished
 `/work`.
 
-If the human steps are the bulk of the issue, leave it **In Progress** with
-the checklist and tell me, rather than In Review.
+The issue state follows `/land` step 6: In Review once the PR is open, with
+any human steps and owed proof as a checklist on it, even when those are most
+of the issue.
 
-Report to me: the PR link, the gate SHA and CI result, the proof, the review
-verdict, what the implementer flagged, assumptions, and what is still owed
-(human steps, cross-repo proof). Then stop — do not start the
+Send one report, not two: fold `/land`'s ready-to-merge report into this one
+and add what the implementer flagged and the assumptions you made. Then stop — do not start the
 next issue unless I ask.
