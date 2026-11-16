@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
+	_ "github.com/allodium-co/contract/agentpb"
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
@@ -206,7 +207,8 @@ func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
 
 	conn, err := grpc.NewClient("passthrough:///gateway-xds",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.ForceCodec(protoCodec{})))
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -259,5 +261,18 @@ func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not stop after its context was cancelled")
+	}
+}
+
+func TestProtoCodec_RejectsNonProtoValues(t *testing.T) {
+	c := protoCodec{}
+	if _, err := c.Marshal("not a message"); err == nil {
+		t.Error("Marshal of a non-proto value: want an error")
+	}
+	if err := c.Unmarshal(nil, new(string)); err == nil {
+		t.Error("Unmarshal into a non-proto value: want an error")
+	}
+	if got := c.Name(); got != "proto" {
+		t.Errorf("Name() = %q, want proto", got)
 	}
 }

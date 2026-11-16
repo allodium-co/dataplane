@@ -88,12 +88,34 @@ func (s *Server) Routed(nodeIDs []string, warehouseID string) bool {
 
 // Serve answers ADS streams on lis until ctx is done, then stops gracefully.
 func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
-	g := grpc.NewServer()
+	g := grpc.NewServer(grpc.ForceServerCodec(protoCodec{}))
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(g, serverv3.NewServer(ctx, s.cache, s.tracker.callbacks()))
 	stop := context.AfterFunc(ctx, g.GracefulStop)
 	defer stop()
 	return g.Serve(lis)
 }
+
+// protoCodec is binary protobuf, what Envoy speaks. The agent binary replaces
+// gRPC's registered "proto" codec with JSON for its control-plane stream.
+type protoCodec struct{}
+
+func (protoCodec) Marshal(v any) ([]byte, error) {
+	m, ok := v.(proto.Message)
+	if !ok {
+		return nil, fmt.Errorf("gateway xds: cannot marshal %T", v)
+	}
+	return proto.Marshal(m)
+}
+
+func (protoCodec) Unmarshal(data []byte, v any) error {
+	m, ok := v.(proto.Message)
+	if !ok {
+		return fmt.Errorf("gateway xds: cannot unmarshal into %T", v)
+	}
+	return proto.Unmarshal(data, m)
+}
+
+func (protoCodec) Name() string { return "proto" }
 
 type validatedMessage interface {
 	proto.Message
