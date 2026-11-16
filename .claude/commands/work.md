@@ -21,10 +21,10 @@ Read the issue, its parent, its blockers, and any issue it links to for a
 decision (the platform issues often point at a decision comment on another
 issue — read that comment).
 
-**Does it belong in this repo?** The `platform` project spans controlplane and
-dataplane. If the change is in controlplane, or in a repo that does not exist
-yet, stop and tell me. If it is split across repos, do only the dataplane part
-and say what is left elsewhere.
+**Does it belong in this repo?** Check its `repo` label. Anything other than
+`dataplane` means stop and tell me: another repo's label means the work belongs
+in that checkout, and no label means a design decision or an issue that still
+needs splitting into one sub-issue per repo.
 
 **Separate the code from the human steps.** Some platform issues are partly
 GitHub/GHCR UI, Registry publishing, secrets or tagging a release. List those

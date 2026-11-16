@@ -106,18 +106,26 @@ Load on demand; don't duplicate them here.
 
 ## Linear
 
-Team **Allodium**, key `ALL` (default in `.linear.yaml`). Project
-**platform** — pass `--project platform` on every list and create.
+Team **Allodium**, key `ALL` (default in `.linear.yaml`). One team holds the
+work for every platform repo: controlplane, dataplane, contract, docs.allodium
+and dbt-e2e.
 
-`platform` is **cross-repo**: deployment and e2e for controlplane *and*
-dataplane. Many of its issues (CI deploys of the control plane, gRPC ingress)
-belong in the controlplane checkout, not here. Before claiming, check the issue
-actually changes files in this repo; if it lives in controlplane, say so and
-stop. Team ALL also holds the `controlplane` and `agent-worker` projects, so an
-unfiltered list is mostly not this repo's work.
+**Projects are outcomes, not repos.** A project is a deliverable with an end —
+"First dataplane release", "Warehouse and Spark lifecycle" — and its issues
+span whichever repos the outcome needs. Which repo an issue's code lands in is
+the **`repo` label group**, which allows one label per issue. This repo's label
+is `dataplane`, so **filter with `--labels dataplane`** and set it on every
+issue you create here.
+
+- One leaf issue = one repo = one branch = one PR. Work that touches two repos
+  is a parent issue with one sub-issue per repo, ordered by `blocks` relations
+  — contract changes first, since both planes consume the released module.
+- No `repo` label means a `[Design]` decision, a parent, or an issue still
+  waiting to be split. None of those is ready to hand to an agent.
 
 ```bash
-linear i list --team ALL --project platform
+linear i list --team ALL --labels dataplane
+linear i create "Title" --team ALL --labels dataplane --project "<outcome>" -d -
 linear i get ALL-156 --format full
 ```
 
