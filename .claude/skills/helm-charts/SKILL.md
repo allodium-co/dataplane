@@ -13,7 +13,7 @@ description: How this repo's Helm charts are built, layered and tested — subch
 | `charts/keda` | Cluster infra | No |
 | `deployments/common/allodium-dataplane-compute` | Umbrella: polaris + agent, plus NetworkPolicies | Yes — what customers install |
 | `deployments/common/allodium-dataplane-storage` | Umbrella: postgres | Yes |
-| `deployments/common/<umbrella>/ci/render-values.yaml` | Values the gate renders the umbrella with: what the module always sets and the chart requires | Ships in the chart, never installed |
+| `deployments/common/<umbrella>/ci/*-values.yaml` | Fixtures the gate and CI render the umbrella with, one render each. `render-values.yaml`: what the module always sets and the chart requires. `agent-only-values.yaml`: what the release smoke test renders | No — `.helmignore`d, never installed |
 
 The umbrellas pull subcharts with `file://../../../charts/<name>`. The
 dependency pins in the umbrella `Chart.yaml` must match each subchart's
@@ -104,7 +104,7 @@ helm template t deployments/common/allodium-dataplane-compute \
   | less                                # eyeball a render
 ```
 
-The agent subchart is disabled by default in the umbrella. The compute
-fixture enables it, together with the auth gateway and the identity the
-gateway requires. Without the fixture, pass `--set allodium-agent.enabled=true`,
-the same way the release smoke test does.
+The agent subchart is disabled by default in the umbrella. `render-values.yaml`
+enables it, together with the auth gateway and the identity the gateway
+requires. For the agent alone, render with `ci/agent-only-values.yaml`, the
+file the release smoke test renders.

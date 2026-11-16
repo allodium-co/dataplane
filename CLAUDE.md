@@ -40,7 +40,8 @@ builds, which run only in CI.
   must be clean, the backlog is not your task.
 - **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
   chart has `tests/`, and a render of both umbrellas with their defaults, then
-  with `ci/render-values.yaml` where an umbrella has one.
+  with each `ci/*-values.yaml` an umbrella has (`render-values` is what the
+  module sets, `agent-only` is what the release smoke test renders).
 - **tf** — `terraform fmt -check`, then `init -backend=false` + `validate` on
   every root, in a temp copy so no lock files land in the repo.
   `examples/customer-root-module` is skipped until ALL-156/ALL-159 give it a

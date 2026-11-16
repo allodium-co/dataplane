@@ -46,7 +46,11 @@ jobs:
         run: |
           mkdir /tmp/pull-smoke-test && cd /tmp/pull-smoke-test
           helm pull "oci://${REGISTRY}/allodium-dataplane-compute" --version "$VERSION" --untar
-          helm template smoke-test allodium-dataplane-compute --set allodium-agent.enabled=true > rendered.yaml
+          # The same values file CI renders on every PR (ci/ is helmignored,
+          # so it comes from the checkout, not the pulled chart).
+          helm template smoke-test allodium-dataplane-compute \
+            -f "${GITHUB_WORKSPACE}/deployments/common/allodium-dataplane-compute/ci/agent-only-values.yaml" \
+            > rendered.yaml
 
           # A published chart must never default to the localhost/*
           # kind-only Spark Connect image or Never pull policy: no customer

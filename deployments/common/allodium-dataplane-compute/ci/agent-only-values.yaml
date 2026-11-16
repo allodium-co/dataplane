@@ -1,0 +1,7 @@
+# Render fixture for .claude/scripts/gate.sh, .github/workflows/ci.yml and the
+# smoke test in .github/workflows/publish-charts.yml, never for an install.
+# The smoke test renders the pulled chart with exactly this file before a
+# release is announced, and a pushed chart can't be withdrawn, so CI renders
+# the same shape on every PR: the agent on, everything else at its default.
+allodium-agent:
+  enabled: true
