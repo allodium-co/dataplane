@@ -1,8 +1,7 @@
 {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
 # Bootstrap of the browser gateway's Envoy. Only the shape of the proxy lives
-# here; the per-warehouse and catalog routes and clusters come from the
-# gateway-routes ConfigMap the agent writes, read through filesystem xDS, so
-# adding or removing a warehouse never restarts the gateway.
+# here; the agent serves the per-warehouse and catalog routes and clusters
+# over xDS, so adding or removing a warehouse never restarts the gateway.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -30,20 +29,20 @@ data:
         - name: static
           static_layer:
             envoy.reloadable_features.explicit_internal_address_config: true
-    node:
-      id: allodium-gateway
-      cluster: allodium-gateway
-    # Warehouse and catalog clusters. The agent rewrites cds.yaml in the
-    # gateway-routes ConfigMap; the kubelet swaps a ConfigMap volume's files
-    # by renaming its ..data symlink, which is the move watched_directory
-    # reacts to.
+    # initial_fetch_timeout 0s waits for the agent indefinitely: Envoy opens
+    # no listener, the health listener included, until it has the clusters
+    # and the routes, so a ready pod has them.
     dynamic_resources:
+      ads_config:
+        api_type: GRPC
+        transport_api_version: V3
+        grpc_services:
+          - envoy_grpc:
+              cluster_name: xds
       cds_config:
         resource_api_version: V3
-        path_config_source:
-          path: /etc/envoy/routes/cds.yaml
-          watched_directory:
-            path: /etc/envoy/routes
+        initial_fetch_timeout: 0s
+        ads: {}
     static_resources:
       listeners:
         - name: gateway
@@ -81,10 +80,8 @@ data:
                       route_config_name: warehouses
                       config_source:
                         resource_api_version: V3
-                        path_config_source:
-                          path: /etc/envoy/routes/rds.yaml
-                          watched_directory:
-                            path: /etc/envoy/routes
+                        initial_fetch_timeout: 0s
+                        ads: {}
                     http_filters:
                       # CORS runs first. It answers a preflight itself,
                       # before authz, because a browser never sends
@@ -189,6 +186,25 @@ data:
                   - endpoint:
                       address:
                         socket_address: { address: 127.0.0.1, port_value: 9191 }
+        # The agent's xDS server. Its address must equal the
+        # allodium-agent-xds Service in the agent chart.
+        - name: xds
+          type: STRICT_DNS
+          connect_timeout: 1s
+          typed_extension_protocol_options:
+            envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+              "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+              explicit_http_config:
+                http2_protocol_options: {}
+          load_assignment:
+            cluster_name: xds
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: allodium-agent-xds.{{ .Release.Namespace }}.svc.cluster.local
+                          port_value: 18000
         # The verifier's catalog list and groups, over loopback and plain
         # HTTP/1.1. The agent's routes for them name this cluster, and its
         # address must equal AUTHZ_CATALOGS_ADDR in gateway-deployment.yaml.

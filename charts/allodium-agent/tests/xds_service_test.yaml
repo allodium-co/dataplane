@@ -1,0 +1,51 @@
+suite: xds service
+templates:
+  - templates/xds-service.yaml
+tests:
+  - it: renders nothing without gatewayDomain
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: exposes the agent's xDS port under the name the gateway's Envoy dials
+    set:
+      gatewayDomain: dp.example.com
+    release:
+      name: compute
+      namespace: tenant-a
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.name
+          value: allodium-agent-xds
+      - equal:
+          path: metadata.namespace
+          value: tenant-a
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: allodium-agent
+            app.kubernetes.io/instance: compute
+      - equal:
+          path: spec.ports
+          value:
+            - name: grpc-xds
+              port: 18000
+              targetPort: xds
+              protocol: TCP
+              appProtocol: grpc
+
+  - it: keeps the Service port fixed when xdsPort changes
+    # The gateway's bootstrap dials port 18000; xdsPort moves only the
+    # container port the Service targets by name.
+    set:
+      gatewayDomain: dp.example.com
+      xdsPort: 19000
+    asserts:
+      - equal:
+          path: spec.ports[0].port
+          value: 18000
+      - equal:
+          path: spec.ports[0].targetPort
+          value: xds

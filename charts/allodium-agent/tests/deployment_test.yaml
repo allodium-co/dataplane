@@ -160,6 +160,64 @@ tests:
             name: GATEWAY_WORKSPACE_ORIGIN
             value: ""
 
+  - it: serves the gateway's xDS only when gatewayDomain is set
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: xds
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: XDS_PORT
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_POD_SELECTOR
+          any: true
+
+  - it: exposes the xDS port and names the gateway pods with gatewayDomain
+    # allodium-agent-xds targets the port by name; the selector matches the
+    # labels the compute umbrella gives the gateway pods.
+    set:
+      gatewayDomain: dp.example.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: xds
+            containerPort: 18000
+            protocol: TCP
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: XDS_PORT
+            value: "18000"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_POD_SELECTOR
+            value: app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway
+
+  - it: XDS_PORT and the container port follow xdsPort
+    set:
+      gatewayDomain: dp.example.com
+      xdsPort: 19000
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: xds
+            containerPort: 19000
+            protocol: TCP
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: XDS_PORT
+            value: "19000"
+
   - it: passes the object-store credentials Secret by name, never the keys
     # The agent puts secretKeyRefs to this Secret into the Trino and Spark
     # driver pods it creates; the key values never reach its own env.

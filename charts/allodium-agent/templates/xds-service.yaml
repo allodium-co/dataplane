@@ -1,0 +1,21 @@
+{{- if .Values.gatewayDomain }}
+# The gateway's Envoys reach the agent's xDS server here. The name and port
+# are fixed: the compute umbrella's Envoy bootstrap dials them.
+apiVersion: v1
+kind: Service
+metadata:
+  name: allodium-agent-xds
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "agent.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc-xds
+      port: 18000
+      targetPort: xds
+      protocol: TCP
+      appProtocol: grpc
+{{- end }}
