@@ -25,6 +25,7 @@ tests:
     set:
       <<: *base
       gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
     asserts:
       - hasDocuments:
           count: 0
