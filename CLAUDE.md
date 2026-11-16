@@ -150,12 +150,13 @@ subagents cannot spawn subagents.
 |---|---|---|
 | Orchestrator (this session) | Opus | Plan, read/write Linear, brief, verify, commit, integrate |
 | `implementer` | Sonnet | One issue or slice: change + tests, gate green |
-| `reviewer` | Sonnet | One read-only pass over the integrated PR, when asked |
+| `reviewer` | Sonnet | One read-only pass over the integrated PR |
 
 `.claude/commands/work.md` (`/work ALL-156`, once per issue) ends by running
-`.claude/commands/land.md` (`/land`, once per PR): the outcome of `/work` is a
-PR that passed the gate, PR CI and the stack proof, ready to merge. Review is
-separate and on request — a human, or `/land review` on the open PR.
+all of `.claude/commands/land.md` (`/land`, once per PR): the outcome of
+`/work` is a PR that passed the gate, PR CI, this repo's stack proof and one
+review — ready to merge. Proof only controlplane can give (its e2e journeys)
+is recorded on the PR and the issue as an open action, never assumed.
 
 - **Briefs are specs.** Subagents start cold. Give the issue intent, an explicit
   file list (a boundary — the implementer stops rather than explores), the

@@ -1,16 +1,17 @@
 ---
-description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, and close out Linear. A reviewer pass runs only when asked.
-argument-hint: "[issue ids, e.g. ALL-156 ALL-157] [review] — defaults to whatever this branch's commits reference"
+description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, run one reviewer pass over the integrated diff, and close out Linear — recording any proof only another repo can give.
+argument-hint: "[issue ids, e.g. ALL-156 ALL-157] — defaults to whatever this branch's commits reference"
 ---
 
-Take the work accumulated on this branch by one or more `/work` runs and put it
-up as a pull request that is **tested and ready to merge**. `/work` ends by
-running this; otherwise run it when I have asked you to push.
+Take the work accumulated on this branch by one or more `/work` runs, put it up
+as a pull request, prove it, and get it reviewed **once, as an integrated
+whole**. `/work` ends by running all of this; otherwise run it when I have
+asked you to push.
 
-Steps 4–5 (review) run only when I ask for one — `review` among the arguments,
-or in words. Without that, go from step 3 to step 6; I review the PR myself or
-ask for a review later, and then steps 4–5 run on their own against the open
-PR.
+The outcome is a PR that is tested, reviewed and ready for me to merge. Where
+only another repo can prove the whole change, it is still landed here on this
+repo's proof, with what the other repo owes listed as an open action (step
+3f) — never left implicit, never claimed as proven.
 
 ## 1. Check the branch
 
@@ -66,6 +67,12 @@ issue text: who observes the problem, and where.
 | by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then controlplane's journey: `make -C "$ALLODIUM_ROOT/controlplane" e2e-dataplane` (it reads that checkout's `test/e2e/.env.local-kind`) |
 | nowhere at runtime — a module input's validation, CI config, docs | no live proof applies: show the issue's "Done when" with `helm template` / `terraform validate` output, and say why |
 
+This repo's own proof — the tenant install and its `verify-*` target, or the
+render and validate evidence — must pass here; it is what makes the PR
+landable. The control plane's journey is a second proof, of what a user or the
+control plane sees. Run it when it exists and covers the symptom; when it
+can't prove this change from this branch, see **f**.
+
 Write the check down before deploying: what "broken" and "fixed" each look
 like, plus one **control** that must keep working (the agent still connects,
 an existing warehouse still answers).
@@ -103,7 +110,27 @@ issue, and name what a human must verify. Never imply a live verification that
 didn't happen. If the check fails, the PR is not ready: treat it as a **BLOCK**
 in step 5.
 
-## 4. Review (only when asked)
+**f. Proof another repo owes.** When the symptom is seen by a user or the
+control plane and controlplane's journey can't prove this change yet — no
+journey covers the symptom, the journey needs controlplane code, or it can
+only run against a released data plane — land the PR on this repo's proof
+anyway, and record what is owed:
+
+- a **Cross-repo proof owed** checklist in the PR body: the repo, the journey
+  or check, and what it must show for the change to count as proven;
+- the same checklist on the Linear issue;
+- when the proof needs code in that repo (a journey to write or extend), a
+  follow-up issue there, with that repo's label, blocked by this one:
+
+  ```bash
+  linear i create "Prove <symptom> from the control plane" --team ALL \
+    --labels controlplane --project "<this issue's project>" --blocked-by <id> -d -
+  ```
+
+A journey that runs and **fails** is not owed proof; it is a failed check, and
+a **BLOCK** in step 5.
+
+## 4. Review
 
 Spawn **one** `reviewer`. Give it:
 
@@ -114,10 +141,10 @@ Spawn **one** `reviewer`. Give it:
   layers, versions that must move together;
 - the step 3 result, so it can judge whether the check covered the issue.
 
-## 5. Act on the verdict (only when asked)
+## 5. Act on the verdict
 
-- **PASS** / **PASS WITH NOTES**, and step 3 green → tell me it is ready to
-  merge, with the notes and the step 3 evidence. I merge.
+- **PASS** / **PASS WITH NOTES**, and this repo's step 3 proof green → go to
+  step 6. I merge.
 - **BLOCK, local fix** → apply it yourself, re-run the gate, push, update the
   PR's Gate line. A fix that changes behaviour re-runs step 3 on the new build.
 - **BLOCK, rework** → re-brief an `implementer` on that finding alone, then
@@ -133,9 +160,11 @@ For each issue:
 linear i comment <id> -b -
 ```
 
-Link the PR and the step 3 evidence, say what a human should verify, and repeat any human steps still
-owed. Move it to **In Review** if it is not there yet, and leave it there —
-Done is set when it merges and the human steps are done, which is my call.
+Link the PR and the step 3 evidence, say what a human should verify, and
+repeat what is still owed: human steps, and any cross-repo proof with its
+follow-up issue. Move it to **In Review** if it is not there yet, and leave it
+there — Done is set when it merges, the human steps are done and the owed
+proof has passed, which is my call.
 
 Then tell me it is ready to merge: the PR link, the gate SHA, the CI result,
-the step 3 evidence, and the review verdict if one ran.
+the step 3 evidence, the review verdict and its notes, and what is still owed.

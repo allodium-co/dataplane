@@ -1,5 +1,5 @@
 ---
-description: Run the orchestration loop for one Linear issue in the platform project — check it belongs in this repo, claim, delegate to an implementer, verify, commit, then /land it into a tested pull request.
+description: Run the orchestration loop for one Linear issue in the platform project — check it belongs in this repo, claim, delegate to an implementer, verify, commit, then /land it into a tested, reviewed pull request.
 argument-hint: <issue-id, e.g. ALL-156>
 ---
 
@@ -7,12 +7,12 @@ Orchestrate Linear issue **$1** end to end. You are the orchestrator: you plan,
 delegate and decide. You do not write the change yourself unless it is a few
 lines.
 
-This ends with **a pull request that is tested and ready to merge**: gate
-green, PR CI green on the pushed commit, the step 3 proof of `/land` recorded,
-Linear at In Review. Asking for `/work` is asking for that PR, so it pushes the
-branch and opens the PR without asking again. It never pushes a tag and never
-merges. Review is not part of it: I review the PR myself, or ask for a review
-pass, afterwards.
+This ends with **a pull request that has been through all of `/land`**: gate
+green, PR CI green on the pushed commit, proved on the shared stack as far as
+this repo can prove it, reviewed once, Linear at In Review. Proof that only
+another repo can give is listed on the PR and the issue as an open action.
+Asking for `/work` is asking for that PR, so it pushes the branch and opens the
+PR without asking again. It never pushes a tag and never merges.
 
 Stop at the local commit (step 6) only when I say so — "local only", "don't
 push", or that this branch is collecting several issues into one PR.
@@ -130,15 +130,16 @@ and stop.
 
 ## 7. Land
 
-Run `/land` for this branch: steps 1–3 (gate, push and PR, CI, proof on the
-shared stack) and step 6 (Linear). Skip its review steps unless I asked for a
-review. `/land` owns the rules for each step; follow them there, including
-stopping on a red gate, a red CI job or a failed proof — a red PR is not a
-finished `/work`.
+Run `/land` for this branch, all of it: gate, push and PR, CI, proof on the
+shared stack, one reviewer pass, Linear. `/land` owns the rules for each step;
+follow them there, including stopping on a red gate, a red CI job, a failed
+proof or a review BLOCK it can't resolve — a red PR is not a finished
+`/work`.
 
 If the human steps are the bulk of the issue, leave it **In Progress** with
 the checklist and tell me, rather than In Review.
 
-Report to me: the PR link, the gate SHA and CI result, the proof, what the
-implementer flagged, assumptions, human steps. Then stop — do not start the
+Report to me: the PR link, the gate SHA and CI result, the proof, the review
+verdict, what the implementer flagged, assumptions, and what is still owed
+(human steps, cross-repo proof). Then stop — do not start the
 next issue unless I ask.
