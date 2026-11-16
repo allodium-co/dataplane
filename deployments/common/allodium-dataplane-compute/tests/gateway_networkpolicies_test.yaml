@@ -76,7 +76,8 @@ tests:
     # Workers stay unselected without the lockdown: nothing isolates them, so
     # coordinators reach them, and they serve no client queries. The gateway
     # itself needs no allow and no egress rule without default-deny. Polaris
-    # stays behind the gateway, like the coordinators.
+    # stays behind the gateway, like the coordinators, and only the gateway
+    # may reach the agent's xDS port.
     set:
       <<: *base
       networkPolicy.enabled: false
@@ -89,7 +90,7 @@ tests:
       polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
     asserts:
       - hasDocuments:
-          count: 4
+          count: 5
       - equal:
           path: metadata.name
           value: spark-connect-internal-port
@@ -106,6 +107,10 @@ tests:
           path: metadata.name
           value: allow-polaris-ingress
         documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: allow-agent-xds-ingress
+        documentIndex: 4
 
   - it: still admits only warehouse pods to workers with the gateway on
     # Workers are not a client entry point, so the gateway is not a source.
@@ -198,6 +203,50 @@ tests:
                 - protocol: TCP
                   port: 6379
 
+  # --- Agent xDS ---------------------------------------------------------------
+
+  - it: admits only gateway pods to the agent, on the xDS port only
+    # The agent's xDS server is plaintext and unauthenticated.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-xds-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-agent
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+              ports:
+                - protocol: TCP
+                  port: 18000
+
+  - it: follows the agent's xdsPort
+    set:
+      <<: *base
+      allodium-agent.xdsPort: 19000
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-xds-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 19000
+
   # --- JWKS egress --------------------------------------------------------------
 
   - it: does not open gateway JWKS egress with a static JWKS
@@ -263,6 +312,9 @@ tests:
       - notEqual:
           path: metadata.name
           value: gateway-valkey-ingress
+      - notEqual:
+          path: metadata.name
+          value: allow-agent-xds-ingress
 
   - it: drops the gateway as a coordinator source without the gateway
     set:

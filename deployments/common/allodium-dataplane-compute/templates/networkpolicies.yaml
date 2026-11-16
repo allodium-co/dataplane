@@ -37,7 +37,7 @@ is.
     {{- end }}
 {{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #6b,
-       #9c, #11, #13 and #14 depend on it. */}}
+       #9c, #11, #13, #14 and #15 depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
 {{- $gatewayPort := 8080 }}
@@ -73,9 +73,10 @@ spec:
 #     admits only what an allow policy names. The full ingress allowlist is
 #     the gateway's ingress-controller allow (#6b), spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
-#     executor same-namespace allow (#12), the gateway Valkey allow (#13) and
-#     the Polaris server allow (#14). The Polaris subchart's own policy is off
-#     in this umbrella (polaris.networkPolicy.enabled); #14 replaces it. #6b and #13
+#     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
+#     Polaris server allow (#14) and the agent's xDS allow (#15). The Polaris
+#     subchart's own policy is off in this umbrella
+#     (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13 and #15
 #     render only with the gateway. Any new pod that takes traffic from
 #     another pod needs its own allow, or this policy silently drops it.
 #     Kubelet probes and kubectl port-forward are not affected under Calico.
@@ -91,10 +92,10 @@ spec:
 ---
 # 2. Allow intra-namespace egress so services in the same tenant can talk
 #    (Trino→Polaris, Agent→Spark, etc.). This also covers
-#    the auth gateway's calls to the warehouse coordinators and to its Valkey:
-#    both are in this namespace, so the gateway needs no egress rule of its
-#    own for them. What those pods admit is decided on the ingress side (#11,
-#    #13).
+#    the auth gateway's calls to the warehouse coordinators, to its Valkey and
+#    to the agent's xDS server: all are in this namespace, so the gateway
+#    needs no egress rule of its own for them. What those pods admit is
+#    decided on the ingress side (#11, #13, #15).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -790,3 +791,34 @@ spec:
           port: {{ $polarisApiPort }}
         - protocol: TCP
           port: {{ $polarisMgmtPort }}
+{{- if $gateway }}
+{{- $agent := index .Values "allodium-agent" | default dict }}
+---
+# 15. Admit only the auth gateway to the agent, on the agent's xDS port
+#     (allodium-agent.xdsPort). The agent serves the gateway's Envoys their
+#     routes and clusters there over plaintext, unauthenticated gRPC, so no
+#     other pod may subscribe.
+#     Rendered whenever the gateway renders, regardless of
+#     networkPolicy.enabled, the same reasoning as #13. Selecting the agent
+#     isolates it for Ingress on its own; nothing else connects to the
+#     agent, and kubelet probes are not affected under Calico.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agent-xds-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: allodium-agent
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $agent.xdsPort | default 18000 | int }}
+{{- end }}

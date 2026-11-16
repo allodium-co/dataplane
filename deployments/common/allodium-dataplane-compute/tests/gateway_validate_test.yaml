@@ -9,6 +9,22 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: fails when the agent serves a gateway domain but gateway.domain is empty
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.gatewayDomain \"lakehouse.acme.internal\" is set but gateway.domain is empty"
+
+  - it: renders nothing when the agent has a gateway domain but is disabled
+    set:
+      allodium-agent.enabled: false
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+    asserts:
+      - hasDocuments:
+          count: 0
+
   - it: accepts an existing TLS Secret as the certificate source
     set:
       gateway.domain: lakehouse.acme.internal

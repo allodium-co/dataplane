@@ -54,7 +54,21 @@ func renderWithCatalog(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUp
 	return d, skipped
 }
 
+// virtualHosts returns every virtual host but the default, after checking
+// that the default is the last one and has its exact shape.
 func (d decoded) virtualHosts(t *testing.T) []any {
+	t.Helper()
+	vhs := d.allVirtualHosts(t)
+	if len(vhs) == 0 {
+		t.Fatal("virtual_hosts is empty, want at least the default virtual host")
+	}
+	if last := vhs[len(vhs)-1]; !reflect.DeepEqual(last, wantDefaultVirtualHost()) {
+		t.Fatalf("last virtual host =\n%#v\nwant the default\n%#v", last, wantDefaultVirtualHost())
+	}
+	return vhs[:len(vhs)-1]
+}
+
+func (d decoded) allVirtualHosts(t *testing.T) []any {
 	t.Helper()
 	resources := d.rds["resources"].([]any)
 	if len(resources) != 1 {
@@ -67,13 +81,43 @@ func (d decoded) virtualHosts(t *testing.T) []any {
 	return vhs
 }
 
+func wantDefaultVirtualHost() map[string]any {
+	return map[string]any{
+		"name":    "default",
+		"domains": []any{"*"},
+		"routes": []any{map[string]any{
+			"match": map[string]any{"prefix": "/"},
+			"route": map[string]any{"cluster": "unrouted", "timeout": "60s"},
+		}},
+		"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
+	}
+}
+
+// clusters returns every cluster but the unrouted one, after checking that
+// it is the last one and has its exact shape.
 func (d decoded) clusters(t *testing.T) []any {
 	t.Helper()
 	clusters, ok := d.cds["resources"].([]any)
 	if !ok {
 		t.Fatalf("cds resources is not a JSON array: %#v", d.cds["resources"])
 	}
-	return clusters
+	if len(clusters) == 0 {
+		t.Fatal("cds resources is empty, want at least the unrouted cluster")
+	}
+	if last := clusters[len(clusters)-1]; !reflect.DeepEqual(last, wantUnroutedCluster()) {
+		t.Fatalf("last cluster =\n%#v\nwant the unrouted cluster\n%#v", last, wantUnroutedCluster())
+	}
+	return clusters[:len(clusters)-1]
+}
+
+func wantUnroutedCluster() map[string]any {
+	return map[string]any{
+		"@type":           "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+		"name":            "unrouted",
+		"type":            "STATIC",
+		"connect_timeout": "5s",
+		"load_assignment": map[string]any{"cluster_name": "unrouted", "endpoints": []any{}},
+	}
 }
 
 func names(items []any) []string {
@@ -101,7 +145,7 @@ func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 				"route": map[string]any{"cluster": "wh-" + testWarehouseA, "timeout": "60s"},
 			}},
 			"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
-		}},
+		}, wantDefaultVirtualHost()},
 	}
 	if got := d.rds["resources"]; !reflect.DeepEqual(got, []any{wantRoute}) {
 		t.Errorf("rds resources =\n%#v\nwant\n%#v", got, []any{wantRoute})
@@ -125,8 +169,8 @@ func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 			}},
 		},
 	}
-	if got := d.cds["resources"]; !reflect.DeepEqual(got, []any{wantCluster}) {
-		t.Errorf("cds resources =\n%#v\nwant\n%#v", got, []any{wantCluster})
+	if got := d.cds["resources"]; !reflect.DeepEqual(got, []any{wantCluster, wantUnroutedCluster()}) {
+		t.Errorf("cds resources =\n%#v\nwant\n%#v", got, []any{wantCluster, wantUnroutedCluster()})
 	}
 
 	for name, doc := range map[string]map[string]any{"rds": d.rds, "cds": d.cds} {
@@ -201,27 +245,28 @@ func TestRenderGatewayRoutes_WarehouseSets(t *testing.T) {
 	}
 }
 
-func TestRenderGatewayRoutes_ZeroWarehousesRenderEmptyArrays(t *testing.T) {
-	// Envoy needs [] here, not null, to accept the file as an empty set.
-	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, nil)
-	if err != nil {
-		t.Fatalf("RenderGatewayRoutes: %v", err)
+func TestRenderGatewayRoutes_ZeroWarehousesRenderOnlyTheDefaults(t *testing.T) {
+	d, _ := render(t, nil)
+	if got := d.virtualHosts(t); len(got) != 0 {
+		t.Errorf("virtual hosts = %v, want only the default", names(got))
 	}
-	if !bytes.Contains(rds, []byte(`"virtual_hosts": []`)) {
-		t.Errorf("rds does not carry an empty virtual_hosts array:\n%s", rds)
-	}
-	if !bytes.Contains(cds, []byte(`"resources": []`)) {
-		t.Errorf("cds does not carry an empty resources array:\n%s", cds)
+	if got := d.clusters(t); len(got) != 0 {
+		t.Errorf("clusters = %v, want only the unrouted cluster", names(got))
 	}
 }
 
-func TestRenderGatewayRoutes_NoCatchAllVirtualHost(t *testing.T) {
+func TestRenderGatewayRoutes_OnlyTheDefaultVirtualHostIsCatchAll(t *testing.T) {
 	d, _ := renderWithCatalog(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB)}, testCatalog())
 	for _, vh := range d.virtualHosts(t) {
 		for _, dom := range vh.(map[string]any)["domains"].([]any) {
 			if s := dom.(string); strings.Contains(s, "*") || !strings.HasSuffix(s, "."+testGatewayDomain) {
 				t.Errorf("virtual host domain %q is not an exact hostname under the gateway domain", s)
 			}
+		}
+	}
+	for _, c := range d.clusters(t) {
+		if names([]any{c})[0] == "unrouted" {
+			t.Errorf("a cluster other than the last is named unrouted: %v", c)
 		}
 	}
 }
@@ -358,7 +403,7 @@ func wantCORSPolicy() map[string]any {
 
 func TestRenderGatewayRoutes_EveryVirtualHostCarriesTheCORSPolicy(t *testing.T) {
 	d, _ := render(t, []WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB), upstream(testWarehouseC)})
-	for _, vh := range d.virtualHosts(t) {
+	for _, vh := range d.allVirtualHosts(t) {
 		got := vh.(map[string]any)["typed_per_filter_config"]
 		want := map[string]any{"envoy.filters.http.cors": wantCORSPolicy()}
 		if !reflect.DeepEqual(got, want) {

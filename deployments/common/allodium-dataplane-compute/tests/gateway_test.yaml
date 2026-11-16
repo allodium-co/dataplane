@@ -25,12 +25,13 @@ tests:
     set:
       <<: *base
       gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
     asserts:
       - hasDocuments:
           count: 0
 
   - it: renders nothing when the agent is disabled
-    # Nothing would write the routes the gateway serves.
+    # Nothing would serve the gateway its routes.
     set:
       <<: *base
       allodium-agent.enabled: false
@@ -142,11 +143,26 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].image
           value: envoyproxy/envoy@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865
-      # Envoy refuses to start while a route file is missing, so it waits
-      # for the agent's ConfigMap before it execs.
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: "(?s)until \\[ -f /etc/envoy/routes/rds.yaml \\] && \\[ -f /etc/envoy/routes/cds.yaml \\].*exec envoy -c /etc/envoy/envoy.yaml"
+      # Envoy itself waits for the agent's xDS, so there is no shell wait
+      # loop, and its node id is the pod name the agent matches.
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value:
+            - envoy
+            - -c
+            - /etc/envoy/envoy.yaml
+            - --disable-hot-restart
+            - --service-node
+            - $(POD_NAME)
+            - --service-cluster
+            - allodium-gateway
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
       - equal:
           path: spec.template.spec.containers[1].name
           value: authz
@@ -156,11 +172,19 @@ tests:
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
+      # Routes come over xDS, not from a mounted ConfigMap.
       - equal:
-          path: spec.template.spec.volumes[1].configMap
+          path: spec.template.spec.containers[0].volumeMounts
           value:
-            name: gateway-routes
-            optional: true
+            - name: envoy-config
+              mountPath: /etc/envoy/envoy.yaml
+              subPath: envoy.yaml
+              readOnly: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: routes
+          any: true
 
   - it: locks both containers down
     set: *base
@@ -459,8 +483,13 @@ tests:
           content:
             name: polaris-identity-sync
           any: true
-      - notExists:
+      - equal:
           path: spec.template.spec.containers[0].env
+          value:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
 
   - it: points the verifier at the Polaris API port from polaris values
     set:
@@ -487,7 +516,7 @@ tests:
       value: Deployment
     asserts:
       - equal:
-          path: spec.template.spec.volumes[2].secret.secretName
+          path: spec.template.spec.volumes[1].secret.secretName
           value: vault-polaris-creds
 
   - it: renders no identity sync when it is turned off
@@ -936,7 +965,7 @@ tests:
           path: data["envoy.yaml"]
           pattern: "(?s)- name: authz-catalogs\\n.*http2_protocol_options"
 
-  - it: reads routes from the agent's files and keeps admin on loopback
+  - it: reads clusters and routes from the agent over ADS and keeps admin on loopback
     set: *base
     template: templates/gateway-envoy-config.yaml
     asserts:
@@ -945,13 +974,32 @@ tests:
           pattern: "(?s)admin:\\s+address:\\s+socket_address: \\{ address: 127\\.0\\.0\\.1, port_value: 9901 \\}"
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)route_config_name: warehouses.*path: /etc/envoy/routes/rds\\.yaml"
+          pattern: "(?s)ads_config:\\n\\s+api_type: GRPC\\n\\s+transport_api_version: V3\\n\\s+grpc_services:\\n\\s+- envoy_grpc:\\n\\s+cluster_name: xds\\n"
+      # initial_fetch_timeout 0s holds every listener, the health listener
+      # included, until the first clusters and routes arrive, so /ready
+      # means the pod has them.
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "path: /etc/envoy/routes/cds\\.yaml"
+          pattern: "(?s)cds_config:\\n\\s+resource_api_version: V3\\n\\s+initial_fetch_timeout: 0s\\n\\s+ads: \\{\\}\\n"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)route_config_name: warehouses\\n\\s+config_source:\\n\\s+resource_api_version: V3\\n\\s+initial_fetch_timeout: 0s\\n\\s+ads: \\{\\}\\n"
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "path_config_source|/etc/envoy/routes"
       - matchRegex:
           path: data["envoy.yaml"]
           pattern: "use_remote_address: false"
+
+  - it: dials the agent's xDS Service over HTTP/2 with keepalive pings
+    set: *base
+    release:
+      namespace: tenant-a
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)- name: xds\\n\\s+type: STRICT_DNS\\n\\s+connect_timeout: 1s\\n.*http2_protocol_options:\\n\\s+connection_keepalive:\\n\\s+interval: 30s\\n\\s+timeout: 5s\\n\\s+load_assignment:\\n\\s+cluster_name: xds\\n.*address: allodium-agent-xds\\.tenant-a\\.svc\\.cluster\\.local\\n\\s+port_value: 18000\\n"
 
   - it: normalizes the gateway listener's paths before routing
     # Prefix routing, and the catalog's token-endpoint block in particular,

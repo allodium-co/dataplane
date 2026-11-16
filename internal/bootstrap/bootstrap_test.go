@@ -217,6 +217,8 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_REQUIRE_AUTH"] = "true"
 	env["GATEWAY_DOMAIN"] = "dp.example.com"
 	env["GATEWAY_WORKSPACE_ORIGIN"] = "https://acme.app.example.com"
+	env["XDS_PORT"] = "18000"
+	env["GATEWAY_POD_SELECTOR"] = "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway"
 
 	readFile := readFileFrom(map[string][]byte{"/ca.pem": []byte("ca-bytes")})
 
@@ -345,10 +347,34 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	if cfg.Executor.GatewayWorkspaceOrigin != env["GATEWAY_WORKSPACE_ORIGIN"] {
 		t.Errorf("Executor.GatewayWorkspaceOrigin = %q, want %q", cfg.Executor.GatewayWorkspaceOrigin, env["GATEWAY_WORKSPACE_ORIGIN"])
 	}
+	if cfg.XDSPort != env["XDS_PORT"] {
+		t.Errorf("XDSPort = %q, want %q", cfg.XDSPort, env["XDS_PORT"])
+	}
+	if cfg.Executor.GatewayPodSelector != env["GATEWAY_POD_SELECTOR"] {
+		t.Errorf("Executor.GatewayPodSelector = %q, want %q", cfg.Executor.GatewayPodSelector, env["GATEWAY_POD_SELECTOR"])
+	}
 }
 
-// An unset GATEWAY_DOMAIN leaves the browser gateway off, so the agent
-// creates no route ConfigMap.
+// With the gateway on, the xDS port and the gateway pod selector are required.
+func TestLoadConfig_GatewayRequiresXDSSettings(t *testing.T) {
+	for _, key := range []string{"XDS_PORT", "GATEWAY_POD_SELECTOR"} {
+		t.Run(key, func(t *testing.T) {
+			env := validEnv()
+			env["GATEWAY_DOMAIN"] = "dp.example.com"
+			env["XDS_PORT"] = "18000"
+			env["GATEWAY_POD_SELECTOR"] = "app.kubernetes.io/name=allodium-gateway"
+			delete(env, key)
+
+			_, err := LoadConfig(getenvFrom(env), noFiles)
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("LoadConfig() with the gateway on and %s missing: err = %v, want one naming %s", key, err, key)
+			}
+		})
+	}
+}
+
+// An unset GATEWAY_DOMAIN leaves the browser gateway off: no xDS server, and
+// its settings are not required.
 func TestLoadConfig_GatewayDomainUnsetMeansOff(t *testing.T) {
 	cfg, err := LoadConfig(getenvFrom(validEnv()), noFiles)
 	if err != nil {

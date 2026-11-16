@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,28 +14,39 @@ import (
 )
 
 const (
-	gwNamespace     = "compute"
-	gwDomain        = "dp.example.com"
-	gwOrigin        = "https://acme.app.example.com"
-	gwServicesPath  = "/api/v1/namespaces/compute/services?labelSelector=app=trino-warehouse,managed-by=platform-agent"
-	gwConfigMapPath = "/api/v1/namespaces/compute/configmaps/gateway-routes"
-	gwCollection    = "/api/v1/namespaces/compute/configmaps"
-	gwWarehouseA    = "0a1b2c3d-0000-4000-8000-000000000001"
-	gwWarehouseB    = "7f8e9d0c-0000-4000-8000-000000000002"
+	gwNamespace    = "compute"
+	gwDomain       = "dp.example.com"
+	gwOrigin       = "https://acme.app.example.com"
+	gwSelector     = "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway"
+	gwServicesPath = "/api/v1/namespaces/compute/services?labelSelector=app=trino-warehouse,managed-by=platform-agent"
+	gwPodsPath     = "/api/v1/namespaces/compute/pods?labelSelector=app.kubernetes.io%2Fname%3Dallodium-gateway%2Capp.kubernetes.io%2Fcomponent%3Dgateway"
+	gwWarehouseA   = "0a1b2c3d-0000-4000-8000-000000000001"
+	gwWarehouseB   = "7f8e9d0c-0000-4000-8000-000000000002"
 )
 
-// patchRecordingK8s extends fakeK8s with the patch bodies and a scripted patch
-// error, which the shared fake does not keep.
-type patchRecordingK8s struct {
-	*fakeK8s
-	patchBodies [][]byte
-	patchErr    error
+type gatewayPublish struct {
+	rds, cds     string
+	warehouseIDs []string
 }
 
-func (p *patchRecordingK8s) Patch(ctx context.Context, path string, body []byte) error {
-	_ = p.fakeK8s.Patch(ctx, path, body)
-	p.patchBodies = append(p.patchBodies, body)
-	return p.patchErr
+// fakeGateway records what the executor publishes and answers Routed with
+// routed, recording the node IDs it was asked about.
+type fakeGateway struct {
+	publishes  []gatewayPublish
+	publishErr error
+	routed     bool
+	askedNodes []string
+	askedWH    string
+}
+
+func (g *fakeGateway) Publish(_ context.Context, rds, cds []byte, warehouseIDs []string) error {
+	g.publishes = append(g.publishes, gatewayPublish{rds: string(rds), cds: string(cds), warehouseIDs: warehouseIDs})
+	return g.publishErr
+}
+
+func (g *fakeGateway) Routed(nodeIDs []string, warehouseID string) bool {
+	g.askedNodes, g.askedWH = nodeIDs, warehouseID
+	return g.routed
 }
 
 // servicesJSON is a Service list as the API server returns it, with one item
@@ -51,15 +63,8 @@ func servicesJSON(ids ...string) []byte {
 	return b
 }
 
-// renderedData is what the ConfigMap should hold for ids, with no catalog.
-func renderedData(t *testing.T, ids ...string) map[string]string {
-	t.Helper()
-	return renderedDataWithCatalog(t, nil, ids...)
-}
-
-// renderedDataWithCatalog is what the ConfigMap should hold for ids and
-// catalog.
-func renderedDataWithCatalog(t *testing.T, catalog *domain.CatalogUpstream, ids ...string) map[string]string {
+// rendered is what the gateway should be sent for ids and catalog.
+func rendered(t *testing.T, catalog *domain.CatalogUpstream, ids ...string) gatewayPublish {
 	t.Helper()
 	ups := make([]domain.WarehouseUpstream, 0, len(ids))
 	for _, id := range ids {
@@ -69,198 +74,125 @@ func renderedDataWithCatalog(t *testing.T, catalog *domain.CatalogUpstream, ids 
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	return map[string]string{"rds.yaml": string(rds), "cds.yaml": string(cds)}
+	return gatewayPublish{rds: string(rds), cds: string(cds), warehouseIDs: ids}
 }
 
-func configMapJSON(data map[string]string) []byte {
-	b, _ := json.Marshal(map[string]any{
-		"metadata": map[string]any{"name": gatewayRoutesConfigMap, "namespace": gwNamespace},
-		"data":     data,
-	})
-	return b
-}
-
-func newGatewayExecutor(f *fakeK8s) (*Executor, *patchRecordingK8s) {
-	k := &patchRecordingK8s{fakeK8s: f}
-	return newWithClient(Config{Namespace: gwNamespace, GatewayDomain: gwDomain, GatewayWorkspaceOrigin: gwOrigin}, k), k
+func newGatewayExecutor(f *fakeK8s, g *fakeGateway) *Executor {
+	e := newWithClient(Config{
+		Namespace:              gwNamespace,
+		GatewayDomain:          gwDomain,
+		GatewayWorkspaceOrigin: gwOrigin,
+		GatewayPodSelector:     gwSelector,
+	}, f)
+	e.gateway = g
+	return e
 }
 
 func TestSyncWarehouseRoutes_OffWhenNoDomain(t *testing.T) {
 	f := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}}
+	g := &fakeGateway{}
 	e := newWithClient(Config{Namespace: gwNamespace}, f)
+	e.gateway = g
 
 	if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
 		t.Fatalf("SyncWarehouseRoutes: %v", err)
 	}
-	if len(f.gets)+len(f.posts)+len(f.patches)+len(f.deletes) != 0 {
-		t.Errorf("expected no k8s calls with the gateway off, got gets=%v posts=%v patches=%v deletes=%v",
-			f.gets, f.posts, f.patches, f.deletes)
+	if len(f.gets)+len(f.posts)+len(f.patches)+len(f.deletes)+len(g.publishes) != 0 {
+		t.Errorf("expected nothing with the gateway off, got gets=%v posts=%v patches=%v deletes=%v publishes=%d",
+			f.gets, f.posts, f.patches, f.deletes, len(g.publishes))
 	}
 }
 
-func TestSyncWarehouseRoutes_CreatesConfigMapOn404(t *testing.T) {
-	f := &fakeK8s{
-		getByPath: map[string]fakeGetResp{
-			gwServicesPath:  {body: servicesJSON(gwWarehouseB, gwWarehouseA), status: http.StatusOK},
-			gwConfigMapPath: {status: http.StatusNotFound},
-		},
-		postDefault: http.StatusCreated,
+func TestSyncWarehouseRoutes_Publishes(t *testing.T) {
+	cases := []struct {
+		name     string
+		services []string
+		want     []string
+	}{
+		{name: "warehouses are sorted by ID", services: []string{gwWarehouseB, gwWarehouseA}, want: []string{gwWarehouseA, gwWarehouseB}},
+		{name: "an invalid ID is skipped and the others routed", services: []string{gwWarehouseA, "Not_A_Label"}, want: []string{gwWarehouseA}},
+		{name: "no warehouses still publishes the route configuration", services: nil, want: []string{}},
 	}
-	e, k := newGatewayExecutor(f)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{
+				gwServicesPath: {body: servicesJSON(tc.services...), status: http.StatusOK},
+			}}
+			g := &fakeGateway{}
+			e := newGatewayExecutor(f, g)
 
-	if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
-		t.Fatalf("SyncWarehouseRoutes: %v", err)
-	}
-	if len(f.posts) != 1 || f.posts[0] != gwCollection {
-		t.Fatalf("posts = %v, want one POST to %s", f.posts, gwCollection)
-	}
-	if len(k.patchBodies) != 0 || len(f.deletes) != 0 {
-		t.Errorf("expected no patch or delete on create, got patches=%d deletes=%v", len(k.patchBodies), f.deletes)
-	}
-
-	var cm struct {
-		Kind     string `json:"kind"`
-		Metadata struct {
-			Name      string            `json:"name"`
-			Namespace string            `json:"namespace"`
-			Labels    map[string]string `json:"labels"`
-		} `json:"metadata"`
-		Data map[string]string `json:"data"`
-	}
-	if err := json.Unmarshal(f.postBodies[0], &cm); err != nil {
-		t.Fatalf("POST body: %v", err)
-	}
-	if cm.Kind != "ConfigMap" || cm.Metadata.Name != "gateway-routes" || cm.Metadata.Namespace != gwNamespace {
-		t.Errorf("created %s %s/%s, want ConfigMap %s/gateway-routes", cm.Kind, cm.Metadata.Namespace, cm.Metadata.Name, gwNamespace)
-	}
-	wantLabels := map[string]string{"managed-by": "platform-agent", "app.kubernetes.io/component": "gateway-routes"}
-	if !reflect.DeepEqual(cm.Metadata.Labels, wantLabels) {
-		t.Errorf("labels = %v, want %v", cm.Metadata.Labels, wantLabels)
-	}
-	if want := renderedData(t, gwWarehouseA, gwWarehouseB); !reflect.DeepEqual(cm.Data, want) {
-		t.Errorf("data does not match the rendered routes for both warehouses:\n%v", cm.Data)
-	}
-	if !strings.Contains(cm.Data["cds.yaml"], "trino-0a1b2c3d.compute.svc.cluster.local") {
-		t.Errorf("cds.yaml does not point at the coordinator Service:\n%s", cm.Data["cds.yaml"])
+			if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
+				t.Fatalf("SyncWarehouseRoutes: %v", err)
+			}
+			if len(f.posts)+len(f.patches)+len(f.deletes) != 0 {
+				t.Errorf("expected no k8s writes, got posts=%v patches=%v deletes=%v", f.posts, f.patches, f.deletes)
+			}
+			if len(g.publishes) != 1 {
+				t.Fatalf("publishes = %d, want 1", len(g.publishes))
+			}
+			got, want := g.publishes[0], rendered(t, nil, tc.want...)
+			if got.rds != want.rds || got.cds != want.cds {
+				t.Errorf("published routes do not match the render for %v:\n%s\n%s", tc.want, got.rds, got.cds)
+			}
+			if !slices.Equal(slices.Sorted(slices.Values(got.warehouseIDs)), want.warehouseIDs) {
+				t.Errorf("published warehouse IDs = %v, want %v", got.warehouseIDs, want.warehouseIDs)
+			}
+		})
 	}
 }
 
-func TestSyncWarehouseRoutes_PatchesWhenDataDiffers(t *testing.T) {
+func TestSyncWarehouseRoutes_PointsAtTheCoordinatorService(t *testing.T) {
 	f := &fakeK8s{getByPath: map[string]fakeGetResp{
-		gwServicesPath:  {body: servicesJSON(gwWarehouseA, gwWarehouseB), status: http.StatusOK},
-		gwConfigMapPath: {body: configMapJSON(renderedData(t, gwWarehouseA)), status: http.StatusOK},
+		gwServicesPath: {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
 	}}
-	e, k := newGatewayExecutor(f)
-
-	if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
+	g := &fakeGateway{}
+	if err := newGatewayExecutor(f, g).SyncWarehouseRoutes(context.Background()); err != nil {
 		t.Fatalf("SyncWarehouseRoutes: %v", err)
 	}
-	if len(f.posts) != 0 || len(f.deletes) != 0 {
-		t.Errorf("an existing ConfigMap must be patched in place, got posts=%v deletes=%v", f.posts, f.deletes)
-	}
-	if len(f.patches) != 1 || f.patches[0] != gwConfigMapPath {
-		t.Fatalf("patches = %v, want one PATCH to %s", f.patches, gwConfigMapPath)
-	}
-	var patch struct {
-		Metadata struct {
-			Labels map[string]string `json:"labels"`
-		} `json:"metadata"`
-		Data map[string]string `json:"data"`
-	}
-	if err := json.Unmarshal(k.patchBodies[0], &patch); err != nil {
-		t.Fatalf("PATCH body: %v", err)
-	}
-	if want := renderedData(t, gwWarehouseA, gwWarehouseB); !reflect.DeepEqual(patch.Data, want) {
-		t.Errorf("patched data does not match the rendered routes for both warehouses:\n%v", patch.Data)
-	}
-	if patch.Metadata.Labels["app.kubernetes.io/component"] != "gateway-routes" {
-		t.Errorf("patch labels = %v, want the gateway-routes component label", patch.Metadata.Labels)
-	}
-}
-
-func TestSyncWarehouseRoutes_NoWriteWhenUnchanged(t *testing.T) {
-	current := renderedData(t, gwWarehouseA, gwWarehouseB)
-	// A key the agent does not own must not make the data look changed.
-	current["notes"] = "added by an operator"
-	f := &fakeK8s{getByPath: map[string]fakeGetResp{
-		gwServicesPath:  {body: servicesJSON(gwWarehouseB, gwWarehouseA), status: http.StatusOK},
-		gwConfigMapPath: {body: configMapJSON(current), status: http.StatusOK},
-	}}
-	e, _ := newGatewayExecutor(f)
-
-	if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
-		t.Fatalf("SyncWarehouseRoutes: %v", err)
-	}
-	if len(f.posts)+len(f.patches)+len(f.deletes) != 0 {
-		t.Errorf("expected no writes for an unchanged set, got posts=%v patches=%v deletes=%v", f.posts, f.patches, f.deletes)
-	}
-}
-
-func TestSyncWarehouseRoutes_InvalidIDSkippedOthersRouted(t *testing.T) {
-	f := &fakeK8s{
-		getByPath: map[string]fakeGetResp{
-			gwServicesPath:  {body: servicesJSON(gwWarehouseA, "Not_A_Label"), status: http.StatusOK},
-			gwConfigMapPath: {status: http.StatusNotFound},
-		},
-		postDefault: http.StatusCreated,
-	}
-	e, _ := newGatewayExecutor(f)
-
-	if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
-		t.Fatalf("SyncWarehouseRoutes: %v", err)
-	}
-	var cm struct {
-		Data map[string]string `json:"data"`
-	}
-	if err := json.Unmarshal(f.postBodies[0], &cm); err != nil {
-		t.Fatalf("POST body: %v", err)
-	}
-	if want := renderedData(t, gwWarehouseA); !reflect.DeepEqual(cm.Data, want) {
-		t.Errorf("data should route only the valid warehouse:\n%v", cm.Data)
+	if !strings.Contains(g.publishes[0].cds, "trino-0a1b2c3d.compute.svc.cluster.local") {
+		t.Errorf("cds does not point at the coordinator Service:\n%s", g.publishes[0].cds)
 	}
 }
 
 func TestSyncWarehouseRoutes_Errors(t *testing.T) {
 	errBoom := errors.New("connection refused")
 	okServices := fakeGetResp{body: servicesJSON(gwWarehouseA), status: http.StatusOK}
-	stale := fakeGetResp{body: configMapJSON(map[string]string{"rds.yaml": "old"}), status: http.StatusOK}
 	cases := []struct {
-		name      string
-		domain    string
-		origin    string
-		gets      map[string]fakeGetResp
-		postSeq   []fakePostResp
-		patchErr  error
-		wantInErr string
+		name       string
+		domain     string
+		origin     string
+		gets       map[string]fakeGetResp
+		publishErr error
+		noGateway  bool
+		wantInErr  string
 	}{
+		{name: "no xDS server", noGateway: true, wantInErr: "no xDS server"},
 		{name: "list error", gets: map[string]fakeGetResp{gwServicesPath: {err: errBoom}}, wantInErr: "connection refused"},
 		{name: "list non-200", gets: map[string]fakeGetResp{gwServicesPath: {status: http.StatusForbidden}}, wantInErr: "HTTP 403"},
 		{name: "list undecodable", gets: map[string]fakeGetResp{gwServicesPath: {body: []byte("{"), status: http.StatusOK}}, wantInErr: "decode warehouse services"},
 		{name: "invalid domain", domain: "*.example.com", gets: map[string]fakeGetResp{gwServicesPath: okServices}, wantInErr: "render gateway routes"},
 		{name: "invalid origin", origin: "http://evil.localhost.io", gets: map[string]fakeGetResp{gwServicesPath: okServices}, wantInErr: "workspace origin"},
-		{name: "configmap get error", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {err: errBoom}}, wantInErr: "connection refused"},
-		{name: "configmap get non-200", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {status: http.StatusInternalServerError}}, wantInErr: "HTTP 500"},
-		{name: "configmap undecodable", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {body: []byte("nope"), status: http.StatusOK}}, wantInErr: "decode configmap"},
-		{name: "create error", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {status: http.StatusNotFound}}, postSeq: []fakePostResp{{err: errBoom}}, wantInErr: "connection refused"},
-		{name: "create rejected", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: {status: http.StatusNotFound}}, postSeq: []fakePostResp{{status: http.StatusConflict}}, wantInErr: "HTTP 409"},
-		{name: "patch error", gets: map[string]fakeGetResp{gwServicesPath: okServices, gwConfigMapPath: stale}, patchErr: errBoom, wantInErr: "patch configmap"},
+		{name: "publish error", gets: map[string]fakeGetResp{gwServicesPath: okServices}, publishErr: errBoom, wantInErr: "publish gateway routes"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeK8s{getByPath: tc.gets, postSeq: tc.postSeq}
-			k := &patchRecordingK8s{fakeK8s: f, patchErr: tc.patchErr}
+			f := &fakeK8s{getByPath: tc.gets}
+			g := &fakeGateway{publishErr: tc.publishErr}
 			e := newWithClient(Config{
 				Namespace:              gwNamespace,
 				GatewayDomain:          orDef(tc.domain, gwDomain),
 				GatewayWorkspaceOrigin: orDef(tc.origin, gwOrigin),
-			}, k)
+			}, f)
+			if !tc.noGateway {
+				e.gateway = g
+			}
 
 			err := e.SyncWarehouseRoutes(context.Background())
 			if err == nil || !strings.Contains(err.Error(), tc.wantInErr) {
 				t.Fatalf("SyncWarehouseRoutes err = %v, want one containing %q", err, tc.wantInErr)
 			}
-			if len(f.deletes) != 0 {
-				t.Errorf("the route ConfigMap must never be deleted, got deletes=%v", f.deletes)
+			if tc.publishErr == nil && len(g.publishes) != 0 {
+				t.Errorf("published %d renders on an error, want none", len(g.publishes))
 			}
 		})
 	}
@@ -284,39 +216,127 @@ func TestSyncWarehouseRoutes_CatalogRoute(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeK8s{
-				getByPath: map[string]fakeGetResp{
-					gwServicesPath:  {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
-					gwConfigMapPath: {status: http.StatusNotFound},
-				},
-				postDefault: http.StatusCreated,
-			}
-			e := newWithClient(Config{
-				Namespace:              gwNamespace,
-				IcebergRestURL:         tc.restURL,
-				GatewayDomain:          gwDomain,
-				GatewayWorkspaceOrigin: gwOrigin,
-			}, f)
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{
+				gwServicesPath: {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+			}}
+			g := &fakeGateway{}
+			e := newGatewayExecutor(f, g)
+			e.cfg.IcebergRestURL = tc.restURL
 
 			if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
 				t.Fatalf("SyncWarehouseRoutes: %v", err)
 			}
-			if len(f.postBodies) != 1 {
-				t.Fatalf("posts = %v, want one ConfigMap create", f.posts)
+			if len(g.publishes) != 1 {
+				t.Fatalf("publishes = %d, want 1", len(g.publishes))
 			}
-			var cm struct {
-				Data map[string]string `json:"data"`
+			got, want := g.publishes[0], rendered(t, tc.wantCatalog, gwWarehouseA)
+			if got.rds != want.rds || got.cds != want.cds {
+				t.Errorf("published routes do not match the render:\n%s", got.rds)
 			}
-			if err := json.Unmarshal(f.postBodies[0], &cm); err != nil {
-				t.Fatalf("POST body: %v", err)
-			}
-			if want := renderedDataWithCatalog(t, tc.wantCatalog, gwWarehouseA); !reflect.DeepEqual(cm.Data, want) {
-				t.Errorf("data does not match the rendered routes:\n%v", cm.Data)
-			}
-			if got := strings.Contains(cm.Data["rds.yaml"], `"catalog.`+gwDomain+`"`); got != (tc.wantCatalog != nil) {
-				t.Errorf("rds.yaml carries the catalog virtual host = %v, want %v:\n%s", got, tc.wantCatalog != nil, cm.Data["rds.yaml"])
+			if has := strings.Contains(got.rds, `"catalog.`+gwDomain+`"`); has != (tc.wantCatalog != nil) {
+				t.Errorf("rds carries the catalog virtual host = %v, want %v", has, tc.wantCatalog != nil)
 			}
 		})
+	}
+}
+
+// gatewayPodsJSON is a pod list; each pod is named, Ready or not, and
+// terminating or not.
+func gatewayPodsJSON(pods ...testPod) []byte {
+	items := make([]map[string]any, 0, len(pods))
+	for _, p := range pods {
+		meta := map[string]any{"name": p.name}
+		if p.terminating {
+			meta["deletionTimestamp"] = "2026-11-16T10:00:00Z"
+		}
+		status := map[string]any{"conditions": []map[string]string{
+			{"type": "PodScheduled", "status": "True"},
+			{"type": "Ready", "status": p.ready},
+		}}
+		items = append(items, map[string]any{"metadata": meta, "status": status})
+	}
+	b, _ := json.Marshal(map[string]any{"items": items})
+	return b
+}
+
+type testPod struct {
+	name        string
+	ready       string
+	terminating bool
+}
+
+func TestWarehouseRouted(t *testing.T) {
+	errBoom := errors.New("connection refused")
+	cases := []struct {
+		name      string
+		pods      fakeGetResp
+		routed    bool
+		want      bool
+		wantNodes []string
+		wantInErr string
+	}{
+		{
+			name: "only Ready, live pods are asked about",
+			pods: fakeGetResp{status: http.StatusOK, body: gatewayPodsJSON(
+				testPod{name: "gw-0", ready: "True"},
+				testPod{name: "gw-1", ready: "False"},
+				testPod{name: "gw-2", ready: "True", terminating: true},
+				testPod{name: "gw-3", ready: "True"},
+			)},
+			routed: true, want: true, wantNodes: []string{"gw-0", "gw-3"},
+		},
+		{
+			name:   "the tracker's answer is passed through",
+			pods:   fakeGetResp{status: http.StatusOK, body: gatewayPodsJSON(testPod{name: "gw-0", ready: "True"})},
+			routed: false, want: false, wantNodes: []string{"gw-0"},
+		},
+		{
+			name: "no Ready pods asks with an empty list",
+			pods: fakeGetResp{status: http.StatusOK, body: gatewayPodsJSON(testPod{name: "gw-0", ready: "Unknown"})},
+			want: false, wantNodes: []string{},
+		},
+		{name: "list error", pods: fakeGetResp{err: errBoom}, wantInErr: "connection refused"},
+		{name: "list non-200", pods: fakeGetResp{status: http.StatusForbidden}, wantInErr: "HTTP 403"},
+		{name: "list undecodable", pods: fakeGetResp{status: http.StatusOK, body: []byte("{")}, wantInErr: "decode gateway pods"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{gwPodsPath: tc.pods}, getDefault: fakeGetResp{status: http.StatusNotFound}}
+			g := &fakeGateway{routed: tc.routed}
+
+			got, err := newGatewayExecutor(f, g).WarehouseRouted(context.Background(), gwWarehouseA)
+			if tc.wantInErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantInErr) {
+					t.Fatalf("WarehouseRouted err = %v, want one containing %q", err, tc.wantInErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("WarehouseRouted: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("WarehouseRouted = %v, want %v", got, tc.want)
+			}
+			if !reflect.DeepEqual(g.askedNodes, tc.wantNodes) || g.askedWH != gwWarehouseA {
+				t.Errorf("asked about %v for %s, want %v for %s", g.askedNodes, g.askedWH, tc.wantNodes, gwWarehouseA)
+			}
+		})
+	}
+}
+
+func TestWarehouseRouted_GatewayOffOrUnwired(t *testing.T) {
+	f := &fakeK8s{}
+	off := newWithClient(Config{Namespace: gwNamespace}, f)
+	if got, err := off.WarehouseRouted(context.Background(), gwWarehouseA); !got || err != nil {
+		t.Errorf("WarehouseRouted with the gateway off = %v, %v; want true, nil", got, err)
+	}
+	if len(f.gets) != 0 {
+		t.Errorf("gets = %v, want none with the gateway off", f.gets)
+	}
+
+	unwired := newWithClient(Config{Namespace: gwNamespace, GatewayDomain: gwDomain}, f)
+	if got, err := unwired.WarehouseRouted(context.Background(), gwWarehouseA); got || !errors.Is(err, errNoGatewayXDS) {
+		t.Errorf("WarehouseRouted with no xDS server = %v, %v; want false, %v", got, err, errNoGatewayXDS)
 	}
 }
 
@@ -387,22 +407,20 @@ func TestParseCatalogUpstream(t *testing.T) {
 }
 
 // With the gateway on, a missing workspace origin is a config error: nothing
-// is written, so whatever routes Envoy already serves stay as they are.
+// is published, so whatever routes Envoy already serves stay as they are.
 func TestSyncWarehouseRoutes_EmptyOriginWithDomainIsAnError(t *testing.T) {
-	f := &fakeK8s{
-		getByPath: map[string]fakeGetResp{
-			gwServicesPath:  {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
-			gwConfigMapPath: {status: http.StatusNotFound},
-		},
-		postDefault: http.StatusCreated,
-	}
+	f := &fakeK8s{getByPath: map[string]fakeGetResp{
+		gwServicesPath: {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+	}}
+	g := &fakeGateway{}
 	e := newWithClient(Config{Namespace: gwNamespace, GatewayDomain: gwDomain}, f)
+	e.gateway = g
 
 	err := e.SyncWarehouseRoutes(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "workspace origin") {
 		t.Fatalf("SyncWarehouseRoutes err = %v, want a workspace origin error", err)
 	}
-	if len(f.posts)+len(f.patches)+len(f.deletes) != 0 {
-		t.Errorf("expected no writes, got posts=%v patches=%v deletes=%v", f.posts, f.patches, f.deletes)
+	if len(g.publishes) != 0 {
+		t.Errorf("published %d renders, want none", len(g.publishes))
 	}
 }

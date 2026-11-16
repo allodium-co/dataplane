@@ -7,7 +7,8 @@
 
   The checks run only when gateway.domain is set. An empty domain means the
   caller has not configured browser access, and the chart renders exactly
-  what it rendered without this block.
+  what it rendered without this block, unless the agent is still told to
+  serve a gateway domain.
 
   TLS is mandatory once a domain is set: the browser carries the user's
   token to every service under the domain, so there is no plaintext mode to
@@ -60,5 +61,10 @@
 {{- if not (has $issuerKind (list "Issuer" "ClusterIssuer")) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.tls.certManager.issuerKind %q must be Issuer or ClusterIssuer." $issuerKind) }}
 {{- end }}
+{{- end }}
+{{- else }}
+{{- $agent := index .Values "allodium-agent" | default dict }}
+{{- if and $agent.enabled $agent.gatewayDomain }}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayDomain %q is set but gateway.domain is empty. Without gateway.domain no gateway renders, so no Envoy ever applies the routes the agent serves and every warehouse stays starting. Set gateway.domain to the same domain, or unset allodium-agent.gatewayDomain." $agent.gatewayDomain) }}
 {{- end }}
 {{- end }}

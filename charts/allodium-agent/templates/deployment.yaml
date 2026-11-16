@@ -94,6 +94,11 @@ spec:
             - name: health
               containerPort: {{ .Values.healthPort }}
               protocol: TCP
+            {{- if .Values.gatewayDomain }}
+            - name: xds
+              containerPort: {{ .Values.xdsPort }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: CONTROL_PLANE_URL
               value: {{ .Values.controlPlaneUrl | quote }}
@@ -209,6 +214,12 @@ spec:
             # CLUSTER_SPEC_NAME.
             - name: GATEWAY_DOMAIN
               value: {{ .Values.gatewayDomain | quote }}
+            {{- if .Values.gatewayDomain }}
+            - name: XDS_PORT
+              value: {{ .Values.xdsPort | quote }}
+            - name: GATEWAY_POD_SELECTOR
+              value: {{ .Values.gatewayPodSelector | quote }}
+            {{- end }}
             # The one origin the gateway's CORS policy admits; required once
             # GATEWAY_DOMAIN is set.
             - name: GATEWAY_WORKSPACE_ORIGIN

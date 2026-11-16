@@ -209,7 +209,7 @@ resource "helm_release" "pl_compute" {
         k8sNamespace    = kubernetes_namespace.pl_compute.metadata[0].name
         # The same Secret as polaris.oidc.caSecretRef above.
         controlPlaneTlsCaBundleSecretRef = local.control_plane_ca_ref
-        # The agent writes the gateway's per-warehouse routes for this domain,
+        # The agent serves the gateway its per-warehouse routes for this domain,
         # with this origin as their CORS origin. Helm can't hand them down
         # from the gateway block, so they repeat its values; the chart refuses
         # to render when the two differ.

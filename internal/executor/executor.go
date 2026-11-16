@@ -98,9 +98,9 @@ type Config struct {
 
 	// GatewayDomain is the data-plane domain the browser gateway serves under:
 	// warehouses as wh-<warehouse-id>.<GatewayDomain>, and the catalog at
-	// IcebergRestURL as catalog.<GatewayDomain>. When set, the agent keeps the
-	// gateway's route ConfigMap in step with the warehouse Services in
-	// Namespace. Empty means no gateway: the agent creates and touches nothing
+	// IcebergRestURL as catalog.<GatewayDomain>. When set, the agent serves
+	// the gateway's routes over xDS in step with the warehouse Services in
+	// Namespace. Empty means no gateway: the agent serves and touches nothing
 	// for it.
 	// Corresponds to the GATEWAY_DOMAIN environment variable.
 	GatewayDomain string
@@ -110,6 +110,10 @@ type Config struct {
 	// rendered, the sync fails, and the next reconcile retries.
 	// Corresponds to the GATEWAY_WORKSPACE_ORIGIN environment variable.
 	GatewayWorkspaceOrigin string
+	// GatewayPodSelector is the label selector of the gateway's Envoy pods in
+	// Namespace. Required once GatewayDomain is set.
+	// Corresponds to the GATEWAY_POD_SELECTOR environment variable.
+	GatewayPodSelector string
 }
 
 // S3CredentialsSecret is a Secret name and the data keys of the access key
@@ -137,17 +141,19 @@ type k8sAPI interface {
 }
 
 type Executor struct {
-	cfg    Config
-	k8s    k8sAPI
-	k8sRaw *k8sclient.Client // kept so K8s() can return the concrete type for reconciler wiring
+	cfg     Config
+	k8s     k8sAPI
+	k8sRaw  *k8sclient.Client // kept so K8s() can return the concrete type for reconciler wiring
+	gateway GatewayRoutes
 }
 
-func New(cfg Config) (*Executor, error) {
+// New builds an Executor. gateway may be nil when cfg.GatewayDomain is empty.
+func New(cfg Config, gateway GatewayRoutes) (*Executor, error) {
 	k8s, err := k8sclient.New()
 	if err != nil {
 		return nil, fmt.Errorf("k8s client: %w", err)
 	}
-	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s}, nil
+	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway}, nil
 }
 
 // newWithClient creates an Executor with an injected k8s client — for tests.

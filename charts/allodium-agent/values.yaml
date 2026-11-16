@@ -202,12 +202,12 @@ reconciler:
   clusterSpecName: "default"
 
 # Data-plane domain the browser gateway serves warehouses under: warehouse <id>
-# is reachable at https://wh-<id>.<gatewayDomain>. When set, the agent keeps
-# the gateway-routes ConfigMap in k8sNamespace in step with the warehouses that
-# exist, and the gateway's Envoy routes from it. Set by the compute umbrella /
-# Terraform from the data-plane domain; a bare lowercase DNS name with no
-# scheme, port or wildcard. Empty means no browser gateway routes: the agent
-# creates no ConfigMap.
+# is reachable at https://wh-<id>.<gatewayDomain>. When set, the agent serves
+# the gateway's Envoys their routes and clusters over xDS on xdsPort, through
+# the allodium-agent-xds Service, in step with the warehouses that exist. Set
+# by the compute umbrella / Terraform from the data-plane domain; a bare
+# lowercase DNS name with no scheme, port or wildcard. Empty means no browser
+# gateway: no xDS port, no Service.
 gatewayDomain: ""
 
 # Exact origin of the workspace UI (e.g. https://acme.app.allodium.io), the
@@ -215,9 +215,16 @@ gatewayDomain: ""
 # CORS allowed origin on every warehouse route. Set together with
 # gatewayDomain, by the same caller. https://host[:port] with no path or
 # trailing slash; plain http only for localhost and *.localhost. Required when
-# gatewayDomain is set: if it is empty or invalid the agent writes no routes
-# and logs a warning on every reconcile.
+# gatewayDomain is set: if it is empty or invalid the agent serves the gateway
+# no routes and logs a warning on every reconcile.
 gatewayWorkspaceOrigin: ""
+
+# Port the agent serves the gateway's xDS on when gatewayDomain is set.
+xdsPort: 18000
+
+# Label selector of the gateway's Envoy pods, the labels the compute umbrella
+# gives them. Each Envoy's xDS node id is its pod name.
+gatewayPodSelector: app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway
 
 # Port for the /healthz HTTP liveness probe.
 healthPort: "8090"

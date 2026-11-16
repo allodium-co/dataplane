@@ -107,8 +107,8 @@ networkPolicy:
 #
 # The gateway (templates/gateway-*.yaml) renders when domain is set and
 # allodium-agent is enabled: an Envoy with the authz verifier as a sidecar,
-# a Valkey replay cache, a Service and a wildcard Ingress. The agent writes the
-# per-warehouse routes into the gateway-routes ConfigMap. The gateway checks
+# a Valkey replay cache, a Service and a wildcard Ingress. The agent serves
+# Envoy the per-warehouse routes over xDS. The gateway checks
 # every request's DPoP-bound access token against allodium-agent.compute.jwt,
 # so the render fails when that identity is incomplete. Helm can't pass these
 # values down to the agent, so allodium-agent.gatewayDomain and
@@ -116,8 +116,9 @@ networkPolicy:
 # workspaceOrigin as below; the render fails when they differ.
 #
 # Whenever the gateway renders, warehouse coordinators admit traffic only from
-# the gateway and from warehouse pods, and Valkey only from the gateway, with
-# or without networkPolicy.enabled (templates/networkpolicies.yaml #11, #13):
+# the gateway and from warehouse pods, and Valkey and the agent's xDS port only
+# from the gateway, with or without networkPolicy.enabled
+# (templates/networkpolicies.yaml #11, #13, #15):
 # Trino accepts a DPoP-bound token sent as a plain bearer token, so the proof
 # binding holds only while the gateway is the one way in.
 # templates/gateway-validate.yaml checks this block's values. Leaving domain

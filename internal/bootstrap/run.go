@@ -2,8 +2,10 @@ package bootstrap
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,6 +15,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/app"
 	"github.com/allodium-co/dataplane/internal/connector"
 	"github.com/allodium-co/dataplane/internal/executor"
+	"github.com/allodium-co/dataplane/internal/gatewayxds"
 	"github.com/allodium-co/dataplane/internal/reconciler"
 	"github.com/allodium-co/dataplane/internal/usagebuffer"
 	"github.com/allodium-co/dataplane/internal/usagereporter"
@@ -48,16 +51,10 @@ func Main() int {
 }
 
 // Run wires the agent's dependencies from cfg and blocks on the control-plane
-// stream until ctx is cancelled. The only fatal step is executor.New: every
-// other wiring failure (usage buffer, health server) is logged and degrades
-// rather than stopping the agent, matching cmd/agent's behaviour before this
-// package existed. The desired-state and usage wiring are split into their
-// own functions below (each handling its own disabled-when-unconfigured
-// case) so Run itself carries only the one decision point go test can never
-// exercise without a real cluster (executor.New) — keeping Run's CRAP score
-// low can't come from coverage here, so it has to come from a minimal CC.
+// stream until ctx is cancelled. Only building the executor and the gateway's
+// xDS listener is fatal; every other wiring failure is logged and degrades.
 func Run(ctx context.Context, cfg Config) error {
-	exec, err := executor.New(cfg.Executor)
+	exec, xds, err := newExecutor(ctx, cfg)
 	if err != nil {
 		slog.Error("failed to init executor", "err", err)
 		return err
@@ -67,7 +64,7 @@ func Run(ctx context.Context, cfg Config) error {
 	defer closer.Close()
 
 	specStore := wireSpecStore(cfg, exec)
-	applier, reporter := wireDesiredState(ctx, cfg, specStore, exec)
+	applier, reporter := wireDesiredState(ctx, cfg, specStore, exec, xds)
 
 	conn := connector.New(cfg.ControlPlaneURL, cfg.AgentID, cfg.WorkspaceID, cfg.ControlPlaneToken,
 		cfg.AgentVersion, cfg.ControlPlaneTLS, cfg.CABundlePEM, usageDrainer, applier, reporter)
@@ -78,6 +75,30 @@ func Run(ctx context.Context, cfg Config) error {
 		"control_plane", cfg.ControlPlaneURL, "health_port", cfg.HealthPort)
 	conn.Run(ctx)
 	return nil
+}
+
+// newExecutor builds the executor and, when the gateway is on, starts the
+// xDS server it publishes the gateway's routes to, serving until ctx is done.
+func newExecutor(ctx context.Context, cfg Config) (*executor.Executor, *gatewayxds.Server, error) {
+	if cfg.Executor.GatewayDomain == "" {
+		exec, err := executor.New(cfg.Executor, nil)
+		return exec, nil, err
+	}
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", ":"+cfg.XDSPort)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen for the gateway's xDS on :%s: %w", cfg.XDSPort, err)
+	}
+	xds := gatewayxds.New(slog.Default())
+	go serveGatewayXDS(ctx, xds, lis)
+	exec, err := executor.New(cfg.Executor, xds)
+	return exec, xds, err
+}
+
+func serveGatewayXDS(ctx context.Context, xds *gatewayxds.Server, lis net.Listener) {
+	if err := xds.Serve(ctx, lis); err != nil {
+		slog.Error("gateway xds server error", "err", err)
+	}
 }
 
 // wireUsage opens the on-disk usage buffer at cfg.UsageBufferPath (billing
@@ -137,15 +158,22 @@ func wireSpecStore(cfg Config, exec *executor.Executor) *reconciler.SpecStore {
 // reading the CR that ApplySpec keeps in sync with desired state. The
 // executor is also its RouteTable, so the gateway's routes are only kept in
 // step while the reconciler loop runs.
-func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor) (connector.DesiredApplier, connector.StatusReporter) {
+func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor, xds *gatewayxds.Server) (connector.DesiredApplier, connector.StatusReporter) {
 	if specStore == nil {
 		return nil, nil
 	}
 	rec := app.NewReconciler(app.ReconcilerConfig{
 		AgentVersion: cfg.AgentVersion,
 	}, specStore, exec, exec)
+	reconcileOnRoutingChange(xds, rec.Trigger)
 	go rec.Run(ctx)
 	return specStore, specStore
+}
+
+func reconcileOnRoutingChange(xds *gatewayxds.Server, trigger func()) {
+	if xds != nil {
+		xds.OnRoutingChange(trigger)
+	}
 }
 
 // healthChecker is the connectivity probe healthzHandler needs. Satisfied by

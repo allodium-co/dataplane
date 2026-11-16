@@ -65,6 +65,9 @@ type Config struct {
 	// HealthPort is the port the /healthz liveness/readiness probe listens
 	// on; defaults to defaultHealthPort.
 	HealthPort string
+	// XDSPort is the port the gateway's Envoys reach the agent's ADS server
+	// on. Required once Executor.GatewayDomain is set.
+	XDSPort string
 
 	Executor executor.Config
 }
@@ -95,7 +98,26 @@ func LoadConfig(getenv func(string) string, readFile func(string) ([]byte, error
 	executorCfg.TenantID = cfg.WorkspaceID
 	cfg.Executor = executorCfg
 
+	if err := loadGateway(&cfg, getenv); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
+}
+
+// loadGateway reads the gateway's xDS settings, required only when the
+// gateway is on.
+func loadGateway(cfg *Config, getenv func(string) string) error {
+	if cfg.Executor.GatewayDomain == "" {
+		return nil
+	}
+	var err error
+	if cfg.XDSPort, err = requireEnv(getenv, "XDS_PORT"); err != nil {
+		return err
+	}
+	if cfg.Executor.GatewayPodSelector, err = requireEnv(getenv, "GATEWAY_POD_SELECTOR"); err != nil {
+		return err
+	}
+	return nil
 }
 
 // loadCore reads the four env vars with no default and no fallback: an agent
@@ -215,7 +237,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// fails while it is unset.
 		SparkExecutorServiceAccount: getenv("SPARK_EXECUTOR_SERVICE_ACCOUNT"),
 		// The data-plane domain the browser gateway serves warehouses
-		// under. Empty leaves the gateway off: no route ConfigMap.
+		// under. Empty leaves the gateway off: no xDS server.
 		GatewayDomain: getenv("GATEWAY_DOMAIN"),
 		// The workspace UI's origin, the one origin the gateway's CORS
 		// policy admits. Validated when the routes are rendered.

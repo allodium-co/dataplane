@@ -4,15 +4,14 @@ Helpers shared by the browser auth gateway's templates (gateway-*.yaml).
 The gateway is an Envoy that terminates browser requests behind the
 TLS-terminating ingress, asks the authz verifier sidecar about each one
 (ext_authz), and routes allowed requests by Host: wh-<id>.<domain> to that
-warehouse's Trino coordinator, catalog.<domain> to Polaris. Its routes come
-from the gateway-routes ConfigMap the agent maintains, so the gateway is only
-useful together with the agent.
+warehouse's Trino coordinator, catalog.<domain> to Polaris. The agent serves
+its routes over xDS, so the gateway is only useful together with the agent.
 */ -}}
 
 {{- /*
 "true" when the gateway is rendered, "" otherwise. It renders only when
 gateway.domain is set and the agent is enabled: without a domain there is no
-browser access to serve, and without the agent nothing writes the routes.
+browser access to serve, and without the agent nothing serves the routes.
 
 When it renders, the tenant identity must be complete. The verifier checks
 every request's token against that issuer, audience and key set, so a gateway
@@ -23,7 +22,7 @@ The agent's own gatewayDomain and gatewayWorkspaceOrigin must also equal
 gateway.domain and gateway.workspaceOrigin. Helm can't hand one value to a
 subchart from the umbrella's, so every caller sets both pairs, and a mismatch
 fails quietly at runtime: the Ingress serves *.<gateway.domain> while the
-agent writes routes only for its own domain, or Envoy's CORS answers the
+agent serves routes only for its own domain, or Envoy's CORS answers the
 agent's origin while the verifier admits only gateway.workspaceOrigin.
 For the same reason polaris.oidc must match the agent's identity; see
 checkPolarisOIDC below. And Polaris may trust browser tokens only while the
@@ -48,7 +47,7 @@ defaults, so any level of compute.jwt may be absent or null.
 {{- end -}}
 {{- $agentDomain := $agent.gatewayDomain | default "" -}}
 {{- if ne $agentDomain $gw.domain -}}
-{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayDomain %q must equal gateway.domain %q. The Ingress serves *.<gateway.domain>, but the agent writes the gateway's routes only for names under allodium-agent.gatewayDomain, so a mismatch leaves every browser request unrouted. Set both to the same domain." $agentDomain $gw.domain) -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayDomain %q must equal gateway.domain %q. The Ingress serves *.<gateway.domain>, but the agent serves the gateway's routes only for names under allodium-agent.gatewayDomain, so a mismatch leaves every browser request unrouted. Set both to the same domain." $agentDomain $gw.domain) -}}
 {{- end -}}
 {{- $agentOrigin := $agent.gatewayWorkspaceOrigin | default "" -}}
 {{- $gwOrigin := $gw.workspaceOrigin | default "" -}}

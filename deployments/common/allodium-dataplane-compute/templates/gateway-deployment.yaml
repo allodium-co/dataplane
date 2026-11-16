@@ -70,25 +70,22 @@ spec:
         - name: envoy
           image: {{ $envoy.image | quote }}
           imagePullPolicy: IfNotPresent
-          # Envoy will not start while a filesystem-xDS path is missing, and
-          # the agent may not have written gateway-routes yet when this pod
-          # starts. The kubelet fills the optional ConfigMap volume once the
-          # ConfigMap exists, so wait for both files, then hand the process
-          # over to Envoy. Waiting here rather than crash-looping keeps the
-          # pod from backing off for minutes after the routes appear. The
-          # shell is invoked directly, bypassing the image's entrypoint
-          # wrapper, so the config path is unambiguous across Envoy image
-          # variants.
+          # The xDS node id must be the pod name: the agent matches it
+          # against the gateway pods it watches (GATEWAY_POD_SELECTOR).
           command:
-            - /bin/sh
+            - envoy
             - -c
-            - |
-              trap 'exit 0' TERM
-              until [ -f /etc/envoy/routes/rds.yaml ] && [ -f /etc/envoy/routes/cds.yaml ]; do
-                echo "waiting for the gateway-routes ConfigMap (rds.yaml, cds.yaml)"
-                sleep 2
-              done
-              exec envoy -c /etc/envoy/envoy.yaml --disable-hot-restart
+            - /etc/envoy/envoy.yaml
+            - --disable-hot-restart
+            - --service-node
+            - $(POD_NAME)
+            - --service-cluster
+            - allodium-gateway
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
           ports:
             - name: http
               containerPort: 8080
@@ -122,12 +119,6 @@ spec:
             - name: envoy-config
               mountPath: /etc/envoy/envoy.yaml
               subPath: envoy.yaml
-              readOnly: true
-            # A directory mount, not subPath: subPath mounts never see
-            # ConfigMap updates, and the routes change whenever a warehouse
-            # does.
-            - name: routes
-              mountPath: /etc/envoy/routes
               readOnly: true
         - name: authz
           image: {{ include "allodium-dataplane-compute.gateway.authzImage" . | quote }}
@@ -249,12 +240,6 @@ spec:
         - name: envoy-config
           configMap:
             name: gateway-envoy
-        # Written by the agent. Optional because the agent may not have
-        # created it yet; the envoy container waits for it.
-        - name: routes
-          configMap:
-            name: gateway-routes
-            optional: true
         {{- if $ca.name }}
         # Only the configured key is projected, so nothing else in that
         # Secret reaches the pod. A directory mount with items rather than
