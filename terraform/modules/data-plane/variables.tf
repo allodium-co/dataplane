@@ -297,7 +297,7 @@ variable "spark_image" {
 # name under one wildcard certificate for *.<dataplane_domain>. These three
 # inputs are passed to the compute chart's gateway block, which validates
 # them and renders the gateway from them; dataplane_domain and
-# workspace_origin also go to the agent, which writes the gateway's routes.
+# workspace_origin also go to the agent, which serves the gateway its routes.
 
 variable "dataplane_domain" {
   description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain> under one wildcard certificate for *.<dataplane_domain> (see tls). A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."

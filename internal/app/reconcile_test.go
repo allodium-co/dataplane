@@ -235,6 +235,66 @@ func TestWatchTick_ReconcileChTriggersReconcileAndContinues(t *testing.T) {
 	}
 }
 
+func TestWatchTick_TriggerReconcilesAndContinues(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{Warehouses: []domain.WarehouseSpec{{ID: "abc123"}}}}
+	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
+	r := newReconciler(store, wl)
+	r.Trigger()
+
+	done, err := r.watchTick(context.Background(), nil, nil, nil)
+	if done || err != nil {
+		t.Errorf("watchTick = (%v, %v), want (false, nil)", done, err)
+	}
+	if len(wl.startedWarehouseIDs) != 1 {
+		t.Error("expected Trigger to cause a reconcile")
+	}
+}
+
+func TestTrigger_CoalescesBurstsAndNeverBlocks(t *testing.T) {
+	r := newReconciler(&mockSpecStore{}, &mockWorkload{})
+	for range 5 {
+		r.Trigger()
+	}
+	if got := len(r.trigger); got != 1 {
+		t.Errorf("queued triggers = %d, want 1", got)
+	}
+}
+
+type getSignalStore struct {
+	*mockSpecStore
+	gets chan struct{}
+}
+
+func (s *getSignalStore) Get(_ context.Context) (*domain.ClusterSpec, error) {
+	s.gets <- struct{}{}
+	return &domain.ClusterSpec{}, nil
+}
+
+func (s *getSignalStore) Watch(ctx context.Context, _ func()) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRun_TriggerCausesAReconcile(t *testing.T) {
+	store := &getSignalStore{mockSpecStore: &mockSpecStore{}, gets: make(chan struct{}, 4)}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, &mockWorkload{}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.Run(ctx)
+
+	awaitGet := func(what string) {
+		t.Helper()
+		select {
+		case <-store.gets:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no reconcile %s", what)
+		}
+	}
+	awaitGet("on startup")
+	r.Trigger()
+	awaitGet("after Trigger")
+}
+
 // --- Run: initial reconcile, then the watch/retry loop ---
 
 // cancelOnWatchStore cancels ctx as a side effect of Watch returning, modelling

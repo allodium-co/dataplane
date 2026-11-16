@@ -20,6 +20,7 @@ type tracker struct {
 	nodes    map[string]*nodeAcks
 	contents map[versionKey]map[string]struct{}
 	current  map[string]string
+	onChange func()
 }
 
 // nodeAcks holds the ACKs of a node's newest stream: an Envoy that reconnects
@@ -51,9 +52,33 @@ func (t *tracker) callbacks() serverv3.CallbackFuncs {
 	}
 }
 
-func (t *tracker) onStreamRequest(streamID int64, req *discoveryv3.DiscoveryRequest) error {
+func (t *tracker) setOnChange(fn func()) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.onChange = fn
+}
+
+func (t *tracker) onStreamRequest(streamID int64, req *discoveryv3.DiscoveryRequest) error {
+	if notify := t.record(streamID, req); notify != nil {
+		notify()
+	}
+	return nil
+}
+
+func (t *tracker) record(streamID int64, req *discoveryv3.DiscoveryRequest) func() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	acks := t.acksFor(streamID, req)
+	version := req.GetVersionInfo()
+	if acks == nil || version == "" || acks.acked[req.GetTypeUrl()] == version {
+		return nil
+	}
+	acks.acked[req.GetTypeUrl()] = version
+	t.gc()
+	return t.onChange
+}
+
+func (t *tracker) acksFor(streamID int64, req *discoveryv3.DiscoveryRequest) *nodeAcks {
 	node := t.bind(streamID, req.GetNode().GetId())
 	if node == "" {
 		return nil
@@ -64,12 +89,10 @@ func (t *tracker) onStreamRequest(streamID int64, req *discoveryv3.DiscoveryRequ
 		return nil
 	}
 	acks, ok := t.nodes[node]
-	if !ok || acks.stream != streamID || req.GetVersionInfo() == "" {
+	if !ok || acks.stream != streamID {
 		return nil
 	}
-	acks.acked[req.GetTypeUrl()] = req.GetVersionInfo()
-	t.gc()
-	return nil
+	return acks
 }
 
 // bind returns the node ID of streamID, remembering it from the stream's
@@ -89,17 +112,26 @@ func (t *tracker) bind(streamID int64, nodeID string) string {
 }
 
 func (t *tracker) onStreamClosed(streamID int64, _ *corev3.Node) {
+	if notify := t.forget(streamID); notify != nil {
+		notify()
+	}
+}
+
+func (t *tracker) forget(streamID int64) func() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	node, ok := t.streams[streamID]
 	if !ok {
-		return
+		return nil
 	}
 	delete(t.streams, streamID)
-	if acks, ok := t.nodes[node]; ok && acks.stream == streamID {
-		delete(t.nodes, node)
+	acks, ok := t.nodes[node]
+	if !ok || acks.stream != streamID {
+		return nil
 	}
+	delete(t.nodes, node)
 	t.gc()
+	return t.onChange
 }
 
 func (t *tracker) publish(rdsVersion, cdsVersion string, warehouseIDs []string) {

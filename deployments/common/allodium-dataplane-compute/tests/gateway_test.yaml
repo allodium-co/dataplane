@@ -990,7 +990,7 @@ tests:
           path: data["envoy.yaml"]
           pattern: "use_remote_address: false"
 
-  - it: dials the agent's xDS Service over HTTP/2
+  - it: dials the agent's xDS Service over HTTP/2 with keepalive pings
     set: *base
     release:
       namespace: tenant-a
@@ -998,7 +998,7 @@ tests:
     asserts:
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)- name: xds\\n\\s+type: STRICT_DNS\\n\\s+connect_timeout: 1s\\n.*http2_protocol_options: \\{\\}\\n\\s+load_assignment:\\n\\s+cluster_name: xds\\n.*address: allodium-agent-xds\\.tenant-a\\.svc\\.cluster\\.local\\n\\s+port_value: 18000\\n"
+          pattern: "(?s)- name: xds\\n\\s+type: STRICT_DNS\\n\\s+connect_timeout: 1s\\n.*http2_protocol_options:\\n\\s+connection_keepalive:\\n\\s+interval: 30s\\n\\s+timeout: 5s\\n\\s+load_assignment:\\n\\s+cluster_name: xds\\n.*address: allodium-agent-xds\\.tenant-a\\.svc\\.cluster\\.local\\n\\s+port_value: 18000\\n"
 
   - it: normalizes the gateway listener's paths before routing
     # Prefix routing, and the catalog's token-endpoint block in particular,

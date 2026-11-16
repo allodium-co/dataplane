@@ -197,11 +197,9 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+func serveForTest(t *testing.T, ctx context.Context, s *Server) (<-chan error, *grpc.ClientConn) {
+	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	s := newTestServer()
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(ctx, lis) }()
 
@@ -212,7 +210,27 @@ func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { _ = conn.Close() })
+	return served, conn
+}
+
+func waitServed(t *testing.T, served <-chan error) {
+	t.Helper()
+	select {
+	case err := <-served:
+		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Errorf("Serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not stop after its context was cancelled")
+	}
+}
+
+func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newTestServer()
+	served, conn := serveForTest(t, ctx, s)
 	streamCtx, closeStream := context.WithCancel(ctx)
 	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(streamCtx)
 	if err != nil {
@@ -254,14 +272,62 @@ func TestServe_EnvoyACKsRouteTheWarehouse(t *testing.T) {
 	eventually(t, "the closed stream forgets gw-0", func() bool { return !s.Routed([]string{"gw-0"}, whA) })
 
 	cancel()
-	select {
-	case err := <-served:
-		if err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			t.Errorf("Serve: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Serve did not stop after its context was cancelled")
+	waitServed(t, served)
+}
+
+func TestServe_StopsWithAStreamOpen(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newTestServer()
+	served, conn := serveForTest(t, ctx, s)
+	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(context.Background())
+	if err != nil {
+		t.Fatalf("open ADS stream: %v", err)
 	}
+	envoy := &fakeEnvoy{t: t, stream: stream}
+	envoy.send(&discoveryv3.DiscoveryRequest{Node: &corev3.Node{Id: "gw-0"}, TypeUrl: cds, VersionInfo: "c1"})
+	eventually(t, "the stream is open", func() bool {
+		s.tracker.mu.Lock()
+		defer s.tracker.mu.Unlock()
+		return len(s.tracker.streams) == 1
+	})
+
+	cancel()
+	waitServed(t, served)
+}
+
+func TestServe_OnRoutingChange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := newTestServer()
+	changes := make(chan struct{}, 8)
+	s.OnRoutingChange(func() { changes <- struct{}{} })
+	served, conn := serveForTest(t, ctx, s)
+	streamCtx, closeStream := context.WithCancel(ctx)
+	stream, err := discoveryv3.NewAggregatedDiscoveryServiceClient(conn).StreamAggregatedResources(streamCtx)
+	if err != nil {
+		t.Fatalf("open ADS stream: %v", err)
+	}
+	envoy := &fakeEnvoy{t: t, stream: stream}
+	expect := func(what string) {
+		t.Helper()
+		select {
+		case <-changes:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no routing change after %s", what)
+		}
+	}
+
+	envoy.send(&discoveryv3.DiscoveryRequest{Node: &corev3.Node{Id: "gw-0"}, TypeUrl: cds, VersionInfo: "c1"})
+	expect("an ACK")
+	closeStream()
+	expect("the stream closed")
+	if len(changes) != 0 {
+		t.Errorf("%d extra routing changes", len(changes))
+	}
+
+	cancel()
+	waitServed(t, served)
 }
 
 func TestProtoCodec_RejectsNonProtoValues(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -20,6 +21,7 @@ import (
 	cachev3 "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	serverv3 "github.com/envoyproxy/go-control-plane/pkg/server/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -86,17 +88,24 @@ func (s *Server) Routed(nodeIDs []string, warehouseID string) bool {
 	return s.tracker.routed(nodeIDs, warehouseID)
 }
 
+func (s *Server) OnRoutingChange(fn func()) {
+	s.tracker.setOnChange(fn)
+}
+
 // Serve answers ADS streams on lis until ctx is done, then stops gracefully.
 func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
-	g := grpc.NewServer(grpc.ForceServerCodec(protoCodec{}))
+	g := grpc.NewServer(
+		grpc.ForceServerCodec(protoCodec{}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: 30 * time.Second, Timeout: 5 * time.Second}),
+	)
 	discoveryv3.RegisterAggregatedDiscoveryServiceServer(g, serverv3.NewServer(ctx, s.cache, s.tracker.callbacks()))
 	stop := context.AfterFunc(ctx, g.GracefulStop)
 	defer stop()
 	return g.Serve(lis)
 }
 
-// protoCodec is binary protobuf, what Envoy speaks. The agent binary replaces
-// gRPC's registered "proto" codec with JSON for its control-plane stream.
+// protoCodec is binary protobuf, what Envoy speaks.
 type protoCodec struct{}
 
 func (protoCodec) Marshal(v any) ([]byte, error) {

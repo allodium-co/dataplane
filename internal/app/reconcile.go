@@ -25,12 +25,20 @@ type Reconciler struct {
 	store    SpecStore
 	workload WorkloadManager
 	routes   RouteTable
+	trigger  chan struct{}
 }
 
 // NewReconciler builds a Reconciler. routes may be nil, which skips the
 // gateway route sync.
 func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManager, routes RouteTable) *Reconciler {
-	return &Reconciler{cfg: cfg, store: store, workload: workload, routes: routes}
+	return &Reconciler{cfg: cfg, store: store, workload: workload, routes: routes, trigger: make(chan struct{}, 1)}
+}
+
+func (r *Reconciler) Trigger() {
+	select {
+	case r.trigger <- struct{}{}:
+	default:
+	}
 }
 
 func (r *Reconciler) Run(ctx context.Context) {
@@ -82,8 +90,8 @@ func (r *Reconciler) watchAndReconcile(ctx context.Context) error {
 
 // watchTick handles one iteration of the watch loop: either the watch stream
 // ends (ctx done or Watch returns), in which case it's done, or a resync tick
-// or a queued change triggers a reconcile and the loop continues. Split out of
-// watchAndReconcile so the four-way select — the one branch (resync.C) that a
+// or a queued change or Trigger call triggers a reconcile and the loop
+// continues. Split out of watchAndReconcile so the five-way select — the one branch (resync.C) that a
 // unit test can't wait 30s for — can be driven directly with a fake channel.
 func (r *Reconciler) watchTick(ctx context.Context, watchErr <-chan error, reconcileCh <-chan struct{}, resyncC <-chan time.Time) (done bool, err error) {
 	select {
@@ -95,6 +103,9 @@ func (r *Reconciler) watchTick(ctx context.Context, watchErr <-chan error, recon
 		r.reconcile(ctx)
 		return false, nil
 	case <-reconcileCh:
+		r.reconcile(ctx)
+		return false, nil
+	case <-r.trigger:
 		r.reconcile(ctx)
 		return false, nil
 	}

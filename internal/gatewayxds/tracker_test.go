@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
@@ -248,5 +249,93 @@ func TestTracker_VersionGC(t *testing.T) {
 				t.Errorf("kept versions = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestTracker_OnChange(t *testing.T) {
+	cases := []struct {
+		name   string
+		events []event
+		want   int
+	}{
+		{
+			name:   "an ACK of a new version fires",
+			events: []event{request(1, "gw-0", cds, "c1")},
+			want:   1,
+		},
+		{
+			name:   "an ACK of each type fires once",
+			events: []event{acked(1, "gw-0", "r1", "c1")},
+			want:   2,
+		},
+		{
+			name:   "a repeated identical ACK does not fire",
+			events: []event{request(1, "gw-0", cds, "c1"), request(1, "", cds, "c1")},
+			want:   1,
+		},
+		{
+			name:   "a request with no version does not fire",
+			events: []event{request(1, "gw-0", cds, "")},
+			want:   0,
+		},
+		{
+			name:   "a NACK does not fire",
+			events: []event{request(1, "gw-0", cds, ""), nacked(1, cds, "c1", "bad cluster")},
+			want:   0,
+		},
+		{
+			name:   "a publish does not fire",
+			events: []event{published("r1", "c1", whA)},
+			want:   0,
+		},
+		{
+			name:   "closing a node's stream fires",
+			events: []event{request(1, "gw-0", cds, ""), closed(1)},
+			want:   1,
+		},
+		{
+			name:   "closing an unknown stream does not fire",
+			events: []event{closed(9)},
+			want:   0,
+		},
+		{
+			name:   "closing a stream a reconnect replaced does not fire",
+			events: []event{request(1, "gw-0", cds, ""), request(2, "gw-0", cds, ""), closed(1)},
+			want:   0,
+		},
+		{
+			name:   "an ACK on a stream a reconnect replaced does not fire",
+			events: []event{request(2, "gw-0", cds, ""), request(1, "gw-0", cds, "c1")},
+			want:   0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := 0
+			tr := newTracker(slog.New(slog.NewTextHandler(io.Discard, nil)))
+			tr.setOnChange(func() { got++ })
+			for _, e := range tc.events {
+				e(tr)
+			}
+			if got != tc.want {
+				t.Errorf("onChange calls = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTracker_OnChangeRunsOutsideTheLock(t *testing.T) {
+	tr := newTracker(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	tr.setOnChange(func() { tr.routed([]string{"gw-0"}, whA) })
+	done := make(chan struct{})
+	go func() {
+		acked(1, "gw-0", "r1", "c1")(tr)
+		closed(1)(tr)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("onChange deadlocked on the tracker's lock")
 	}
 }

@@ -61,7 +61,7 @@ func Main() int {
 // without a real cluster (executor.New) — keeping Run's CRAP score low can't
 // come from coverage here, so it has to come from a minimal CC.
 func Run(ctx context.Context, cfg Config) error {
-	exec, err := newExecutor(ctx, cfg)
+	exec, xds, err := newExecutor(ctx, cfg)
 	if err != nil {
 		slog.Error("failed to init executor", "err", err)
 		return err
@@ -71,7 +71,7 @@ func Run(ctx context.Context, cfg Config) error {
 	defer closer.Close()
 
 	specStore := wireSpecStore(cfg, exec)
-	applier, reporter := wireDesiredState(ctx, cfg, specStore, exec)
+	applier, reporter := wireDesiredState(ctx, cfg, specStore, exec, xds)
 
 	conn := connector.New(cfg.ControlPlaneURL, cfg.AgentID, cfg.WorkspaceID, cfg.ControlPlaneToken,
 		cfg.AgentVersion, cfg.ControlPlaneTLS, cfg.CABundlePEM, usageDrainer, applier, reporter)
@@ -86,18 +86,20 @@ func Run(ctx context.Context, cfg Config) error {
 
 // newExecutor builds the executor and, when the gateway is on, starts the
 // xDS server it publishes the gateway's routes to, serving until ctx is done.
-func newExecutor(ctx context.Context, cfg Config) (*executor.Executor, error) {
+func newExecutor(ctx context.Context, cfg Config) (*executor.Executor, *gatewayxds.Server, error) {
 	if cfg.Executor.GatewayDomain == "" {
-		return executor.New(cfg.Executor, nil)
+		exec, err := executor.New(cfg.Executor, nil)
+		return exec, nil, err
 	}
 	var lc net.ListenConfig
 	lis, err := lc.Listen(ctx, "tcp", ":"+cfg.XDSPort)
 	if err != nil {
-		return nil, fmt.Errorf("listen for the gateway's xDS on :%s: %w", cfg.XDSPort, err)
+		return nil, nil, fmt.Errorf("listen for the gateway's xDS on :%s: %w", cfg.XDSPort, err)
 	}
 	xds := gatewayxds.New(slog.Default())
 	go serveGatewayXDS(ctx, xds, lis)
-	return executor.New(cfg.Executor, xds)
+	exec, err := executor.New(cfg.Executor, xds)
+	return exec, xds, err
 }
 
 func serveGatewayXDS(ctx context.Context, xds *gatewayxds.Server, lis net.Listener) {
@@ -163,15 +165,22 @@ func wireSpecStore(cfg Config, exec *executor.Executor) *reconciler.SpecStore {
 // reading the CR that ApplySpec keeps in sync with desired state. The
 // executor is also its RouteTable, so the gateway's routes are only kept in
 // step while the reconciler loop runs.
-func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor) (connector.DesiredApplier, connector.StatusReporter) {
+func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor, xds *gatewayxds.Server) (connector.DesiredApplier, connector.StatusReporter) {
 	if specStore == nil {
 		return nil, nil
 	}
 	rec := app.NewReconciler(app.ReconcilerConfig{
 		AgentVersion: cfg.AgentVersion,
 	}, specStore, exec, exec)
+	reconcileOnRoutingChange(xds, rec.Trigger)
 	go rec.Run(ctx)
 	return specStore, specStore
+}
+
+func reconcileOnRoutingChange(xds *gatewayxds.Server, trigger func()) {
+	if xds != nil {
+		xds.OnRoutingChange(trigger)
+	}
 }
 
 // healthChecker is the connectivity probe healthzHandler needs. Satisfied by

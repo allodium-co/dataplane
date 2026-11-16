@@ -352,10 +352,9 @@ func ValidGatewayWarehouseID(id string) bool {
 //
 // The last virtual host is a default that never reaches an upstream: it
 // routes to a cluster with no endpoints, so a Host that names no known
-// warehouse gets Envoy's 503. It routes rather than answering directly
-// because Envoy's CORS filter skips direct-response routes. Every virtual
-// host carries a CORS policy that admits workspaceOrigin and no other origin,
-// so a browser can read that 503 too.
+// warehouse gets Envoy's 503. Every virtual host carries a CORS policy that
+// admits workspaceOrigin and no other origin, so a browser can read that 503
+// too.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
 // skipped, so one bad ID never takes down every other warehouse's route. A
