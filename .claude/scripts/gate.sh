@@ -99,10 +99,11 @@ run_helm() {
 
   # The umbrellas are what customers install (published to OCI, consumed by
   # terraform/modules/data-plane). Render each with its defaults, and with
-  # ci/render-values.yaml when it has one (the values the module always sets
-  # that the chart requires), so a subchart change that breaks the composed
-  # install fails here, not at `terraform apply`.
-  local u name
+  # every ci/*-values.yaml it has: render-values is what the module always
+  # sets, agent-only is what the release smoke test renders. A subchart change
+  # that breaks either shape fails here, not at `terraform apply` or after the
+  # chart is pushed.
+  local u name f
   for u in deployments/common/*/; do
     name="$(basename "$u")"
     step "helm dependency build $name"
@@ -117,10 +118,11 @@ run_helm() {
     fi
     step "helm template $name"
     helm template gate "$u" >/dev/null || fail "helm template $name (defaults)"
-    if [ -f "$u/ci/render-values.yaml" ]; then
-      helm template gate "$u" -f "$u/ci/render-values.yaml" >/dev/null \
-        || fail "helm template $name (ci/render-values.yaml)"
-    fi
+    for f in "$u"ci/*-values.yaml; do
+      [ -f "$f" ] || continue
+      helm template gate "$u" -f "$f" >/dev/null \
+        || fail "helm template $name (ci/$(basename "$f"))"
+    done
   done
 }
 

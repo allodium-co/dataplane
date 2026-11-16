@@ -171,9 +171,10 @@ jobs:
           set -euo pipefail
           # The umbrellas are what customers install (published to OCI,
           # consumed by terraform/modules/data-plane). Render each with its
-          # defaults, and with ci/render-values.yaml when it has one (the
-          # values the module always sets that the chart requires), so a
-          # subchart change that breaks the composed install fails here.
+          # defaults, and with every ci/*-values.yaml it has: render-values
+          # is what the module always sets, agent-only is what the release
+          # smoke test renders. A subchart change that breaks either shape
+          # fails here, not after the chart is pushed.
           for u in deployments/common/*/; do
             name="$(basename "$u")"
             echo "::group::helm dependency build ${name}"
@@ -192,11 +193,12 @@ jobs:
             echo "::group::helm template ${name} (defaults)"
             helm template ci "$u" >/dev/null
             echo "::endgroup::"
-            if [ -f "${u}ci/render-values.yaml" ]; then
-              echo "::group::helm template ${name} (ci/render-values.yaml)"
-              helm template ci "$u" -f "${u}ci/render-values.yaml" >/dev/null
+            for f in "${u}"ci/*-values.yaml; do
+              [ -f "$f" ] || continue
+              echo "::group::helm template ${name} (ci/$(basename "$f"))"
+              helm template ci "$u" -f "$f" >/dev/null
               echo "::endgroup::"
-            fi
+            done
           done
 
   terraform:
