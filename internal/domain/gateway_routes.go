@@ -92,9 +92,16 @@ const (
 	// is there for the CORS filter, which answers a preflight only on a
 	// request that matches a route.
 	gatewayCatalogListMethods = "^(GET|OPTIONS)$"
-	// gatewayCatalogListCluster is the verifier's catalog list listener, a
-	// static cluster in the gateway chart's Envoy bootstrap, not one the
-	// agent renders.
+	// gatewayCatalogGroupsPath lists and creates the principal roles that
+	// stand for IdP groups, answered by the verifier because Polaris lets
+	// only service_admin list or create principal roles. Matched exactly,
+	// like the catalog list.
+	gatewayCatalogGroupsPath = "/api/allodium/v1/groups"
+	// gatewayCatalogGroupsMethods must match the whole :method value.
+	gatewayCatalogGroupsMethods = "^(GET|POST|OPTIONS)$"
+	// gatewayCatalogListCluster is the verifier's listener for the catalog
+	// list and the groups, a static cluster in the gateway chart's Envoy
+	// bootstrap, not one the agent renders.
 	gatewayCatalogListCluster = "authz-catalogs"
 	// gatewayCatalogAPIPrefix is the Iceberg REST catalog API.
 	gatewayCatalogAPIPrefix = "/api/catalog/"
@@ -435,7 +442,7 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 }
 
 // gatewayCatalogVirtualHost routes Polaris's catalog and management APIs,
-// and the catalog list to the verifier, and nothing else. The token
+// and the catalog list and the groups to the verifier, and nothing else. The token
 // endpoint, any path with a matrix parameter, and the endpoints that hand
 // out storage or principal credentials get a 404 from Envoy before the
 // forwarding routes are tried, and every other path gets Envoy's 404 for
@@ -451,7 +458,8 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogMatrixParamRegex}}, DirectResponse: notFound},
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogStorageAccessRegex}}, DirectResponse: notFound},
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogPrincipalRotateRegex}}, DirectResponse: notFound},
-			gatewayCatalogListRoute(),
+			gatewayVerifierRoute(gatewayCatalogListPath, gatewayCatalogListMethods),
+			gatewayVerifierRoute(gatewayCatalogGroupsPath, gatewayCatalogGroupsMethods),
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},
@@ -459,11 +467,11 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 	}
 }
 
-func gatewayCatalogListRoute() route {
+func gatewayVerifierRoute(path, methods string) route {
 	return route{
 		Match: routeMatch{
-			Path:    gatewayCatalogListPath,
-			Headers: []headerMatcher{{Name: ":method", StringMatch: regexStringMatch{SafeRegex: regexMatcher{Regex: gatewayCatalogListMethods}}}},
+			Path:    path,
+			Headers: []headerMatcher{{Name: ":method", StringMatch: regexStringMatch{SafeRegex: regexMatcher{Regex: methods}}}},
 		},
 		Action: &routeAction{Cluster: gatewayCatalogListCluster, Timeout: gatewayRouteTimeout},
 	}

@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
+	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 )
@@ -312,7 +313,7 @@ func TestEnableIdentitySync(t *testing.T) {
 
 	t.Run("disabled when not configured", func(t *testing.T) {
 		target := &recordingTarget{}
-		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{})
+		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{}, noTokens{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +323,7 @@ func TestEnableIdentitySync(t *testing.T) {
 	})
 	t.Run("enabled when configured, before the credential exists", func(t *testing.T) {
 		target := &recordingTarget{}
-		catalogs, err := enableIdentitySync(target, enabled)
+		catalogs, err := enableIdentitySync(target, enabled, noTokens{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -346,7 +347,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := enableIdentitySync(checker, enabled); err != nil {
+		if _, err := enableIdentitySync(checker, enabled, noTokens{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -365,11 +366,18 @@ func TestEnableIdentitySync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := enabled
 			tc.edit(&cfg)
-			if _, err := enableIdentitySync(tc.target, cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := enableIdentitySync(tc.target, cfg, noTokens{}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want containing %q", err, tc.want)
 			}
 		})
 	}
+}
+
+// noTokens verifies no token.
+type noTokens struct{}
+
+func (noTokens) Groups(context.Context, string) ([]string, error) {
+	return nil, catalogapi.ErrInvalidToken
 }
 
 type fakeReplay struct{}
@@ -429,4 +437,108 @@ func TestCatalogDirectory(t *testing.T) {
 			t.Fatalf("ListCatalogs = %v, %v; want an error", got, err)
 		}
 	})
+}
+
+// fakePolarisRoles issues a service token, answers a role create with
+// create and a role read with read and readBody.
+func fakePolarisRoles(t *testing.T, create, read int, readBody string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/catalog/v1/oauth/tokens":
+			_, _ = w.Write([]byte(`{"access_token":"svc","expires_in":3600}`))
+		case r.Method == http.MethodPost:
+			w.WriteHeader(create)
+		default:
+			w.WriteHeader(read)
+			_, _ = w.Write([]byte(readBody))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestGroupDirectory(t *testing.T) {
+	cred := writeFile(t, "id:secret")
+	tests := []struct {
+		name        string
+		srv         *httptest.Server
+		wantCreated bool
+		wantErr     func(error) bool
+	}{
+		{
+			name:        "created",
+			srv:         fakePolarisRoles(t, http.StatusCreated, 0, ""),
+			wantCreated: true,
+			wantErr:     func(err error) bool { return err == nil },
+		},
+		{
+			name:    "not managed becomes the handler's error",
+			srv:     fakePolarisRoles(t, http.StatusConflict, http.StatusOK, `{"name":"analysts","properties":{}}`),
+			wantErr: func(err error) bool { return errors.Is(err, catalogapi.ErrRoleNotManaged) },
+		},
+		{
+			name: "other errors pass on",
+			srv:  fakePolarisRoles(t, http.StatusInternalServerError, 0, ""),
+			wantErr: func(err error) bool {
+				return err != nil && !errors.Is(err, catalogapi.ErrRoleNotManaged)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := polaris.New(tc.srv.URL, cred, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := groupDirectory{client}.CreateManagedRole(t.Context(), "analysts")
+			if created != tc.wantCreated || !tc.wantErr(err) {
+				t.Fatalf("CreateManagedRole = %v, %v", created, err)
+			}
+		})
+	}
+}
+
+func TestGatewayAPIRoutesEachPath(t *testing.T) {
+	answer := func(body string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+	}
+	h := gatewayAPI(answer("catalogs"), answer("groups"))
+	tests := []struct {
+		path, want string
+		code       int
+	}{
+		{path: catalogapi.Path, want: "catalogs", code: http.StatusOK},
+		{path: catalogapi.GroupsPath, want: "groups", code: http.StatusOK},
+		{path: catalogapi.GroupsPath + "/x", code: http.StatusNotFound},
+		{path: "/api/allodium/v1/", code: http.StatusNotFound},
+		{path: "/healthz", code: http.StatusNotFound},
+	}
+	for _, tc := range tests {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, http.NoBody))
+		if rec.Code != tc.code || (tc.want != "" && rec.Body.String() != tc.want) {
+			t.Errorf("GET %s = %d %q, want %d %q", tc.path, rec.Code, rec.Body, tc.code, tc.want)
+		}
+	}
+}
+
+func TestEnableIdentitySyncServesGroups(t *testing.T) {
+	cfg := IdentitySyncConfig{
+		CatalogHost:       "catalog.lakehouse.acme.internal",
+		PolarisURL:        "http://127.0.0.1:1",
+		CredentialFile:    filepath.Join(t.TempDir(), "not-yet-written"),
+		CatalogAdminGroup: "lakehouse-admins",
+	}
+	h, err := enableIdentitySync(&recordingTarget{}, cfg, noTokens{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, catalogapi.GroupsPath, http.NoBody)
+	req.Header.Set("Authorization", "Bearer forged")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET groups with a token that does not verify = %d, want 401", rec.Code)
+	}
 }

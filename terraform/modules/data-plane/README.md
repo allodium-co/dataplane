@@ -9,7 +9,8 @@ control-plane credential.
 
 - Two namespaces: `storage_namespace` (default
   `allodium-dataplane-storage`) and `compute_namespace` (default
-  `allodium-dataplane-compute`). They must differ.
+  `allodium-dataplane-compute`). They must differ. Both are labelled
+  `allodium.io/data-plane: "true"`.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
@@ -285,8 +286,12 @@ identity-sync TTL (5 minutes by default), so after the Job first marks the
 role, the group's members may wait up to that long before they get it.
 
 The group administers the catalog, not Polaris: its members cannot create
-principals or principal roles. The gateway creates each user's principal
-when the user signs in.
+principals. The only principal roles they can create are the ones that
+stand for IdP groups, through the gateway's `/api/allodium/v1/groups`: each
+is created with the property `allodium.idp-group=true` and no grants, so
+members can then grant it catalog roles. A name already taken by a
+principal role without that property is refused, never marked. The gateway
+creates each user's principal when the user signs in.
 
 The Job never revokes or deletes anything. When you change
 `catalog_admin_group`, the new group gets the role and the old group keeps

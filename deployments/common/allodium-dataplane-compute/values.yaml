@@ -197,7 +197,10 @@ gateway:
   # reaches it. The verifier, and only the verifier, gets the
   # gateway-identity-sync credential from polaris-catalog-credentials. That
   # principal holds service_admin, full Polaris administration, since Polaris
-  # has no narrower grant for managing principals. Also off when
+  # has no narrower grant for managing principals. The same credential
+  # serves the gateway's catalog list and, to members of
+  # polaris.catalog.adminGroup only, /api/allodium/v1/groups, which lists
+  # and creates the principal roles that stand for IdP groups. Also off when
   # polaris.catalog.enabled or polaris.identitySync.principal.enabled is false,
   # since nothing then provisions the credential. When turning it off here,
   # set polaris.identitySync.principal.enabled to false as well, so the admin

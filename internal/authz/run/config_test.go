@@ -214,6 +214,17 @@ func TestLoadConfigIdentitySync(t *testing.T) {
 			t.Fatalf("ttl = %s", cfg.IdentitySync.TTL)
 		}
 	})
+	t.Run("catalog admin group", func(t *testing.T) {
+		env := identitySyncEnv()
+		env["AUTHZ_CATALOG_ADMIN_GROUP"] = " lakehouse-admins "
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IdentitySync.CatalogAdminGroup != "lakehouse-admins" {
+			t.Fatalf("catalog admin group = %q", cfg.IdentitySync.CatalogAdminGroup)
+		}
+	})
 	t.Run("catalog list on another loopback address", func(t *testing.T) {
 		for _, addr := range []string{"127.0.0.2:8000", "[::1]:9193"} {
 			env := identitySyncEnv()
@@ -272,6 +283,31 @@ func TestLoadConfigIdentitySyncErrors(t *testing.T) {
 				env["AUTHZ_CATALOGS_ADDR"] = "127.0.0.1:9193"
 			},
 			want: []string{"AUTHZ_CATALOGS_ADDR is only used with"},
+		},
+		{
+			name: "catalog admin group without the sync",
+			edit: func(env map[string]string) {
+				for _, n := range identitySyncVars {
+					delete(env, n)
+				}
+				env["AUTHZ_CATALOG_ADMIN_GROUP"] = "lakehouse-admins"
+			},
+			want: []string{"AUTHZ_CATALOG_ADMIN_GROUP is only used with"},
+		},
+		{
+			name: "catalog admin group with a slash",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOG_ADMIN_GROUP"] = "/lakehouse-admins" },
+			want: []string{"AUTHZ_CATALOG_ADMIN_GROUP:", "1-64 characters"},
+		},
+		{
+			name: "catalog admin group too long",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOG_ADMIN_GROUP"] = strings.Repeat("a", 65) },
+			want: []string{"AUTHZ_CATALOG_ADMIN_GROUP:"},
+		},
+		{
+			name: "catalog admin group reserved",
+			edit: func(env map[string]string) { env["AUTHZ_CATALOG_ADMIN_GROUP"] = "service_admin" },
+			want: []string{"AUTHZ_CATALOG_ADMIN_GROUP:", "principal role"},
 		},
 		{
 			name: "catalogs addr on every interface",

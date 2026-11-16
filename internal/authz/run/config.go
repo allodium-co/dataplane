@@ -1,7 +1,7 @@
 // Package run is the auth gateway's composition root: it reads the
 // environment, wires the key source, the replay store and the checker
 // behind the ext_authz gRPC server, serves health probes and, with the
-// catalog identity sync, the catalog list. It is the testable body of
+// catalog identity sync, the catalog list and the IdP groups. It is the testable body of
 // cmd/authz, which go test never executes.
 package run
 
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
+	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
@@ -25,7 +26,8 @@ const (
 	// defaultHealthAddr listens on every interface so the kubelet can probe it.
 	defaultHealthAddr = ":9192"
 	// defaultCatalogsAddr is loopback-only, and must stay so: the catalog
-	// list trusts that Envoy in this pod already verified the request.
+	// list and the groups endpoint trust that Envoy in this pod already
+	// verified the request.
 	defaultCatalogsAddr = "127.0.0.1:9193"
 )
 
@@ -70,10 +72,13 @@ type IdentitySyncConfig struct {
 	// IdP-managed roles; 0 means the app default. Assignments are read from
 	// Polaris on every catalog request, never cached.
 	TTL time.Duration
-	// CatalogsAddr is the loopback address the catalog list is served on.
-	// It shares the sync's Polaris URL and credential, so it runs only with
-	// the sync.
+	// CatalogsAddr is the loopback address the catalog list and the groups
+	// endpoint are served on. They share the sync's Polaris URL and
+	// credential, so they run only with the sync.
 	CatalogsAddr string
+	// CatalogAdminGroup is the IdP group whose members may list and create
+	// IdP groups' principal roles. Empty: nobody may.
+	CatalogAdminGroup string
 }
 
 // Enabled reports whether the sync is configured.
@@ -146,7 +151,7 @@ func (l *loader) identitySync() IdentitySyncConfig {
 	missing := l.missing(identitySyncVars)
 	switch {
 	case len(missing) == len(identitySyncVars):
-		l.onlyWithSync("AUTHZ_IDENTITY_SYNC_TTL", "AUTHZ_CATALOGS_ADDR")
+		l.onlyWithSync("AUTHZ_IDENTITY_SYNC_TTL", "AUTHZ_CATALOGS_ADDR", "AUTHZ_CATALOG_ADMIN_GROUP")
 	case len(missing) > 0:
 		l.check(fmt.Errorf("the catalog identity sync needs %s together; missing %s",
 			strings.Join(identitySyncVars, ", "), strings.Join(missing, ", ")))
@@ -154,8 +159,18 @@ func (l *loader) identitySync() IdentitySyncConfig {
 		l.check(wrap("AUTHZ_CATALOG_HOST", validateCatalogHost(c.CatalogHost)))
 		l.check(wrap("AUTHZ_POLARIS_URL", polaris.ValidateURL(c.PolarisURL)))
 		c.CatalogsAddr = l.loopbackAddr("AUTHZ_CATALOGS_ADDR", defaultCatalogsAddr)
+		c.CatalogAdminGroup = l.groupName("AUTHZ_CATALOG_ADMIN_GROUP")
 	}
 	return c
+}
+
+// groupName reads an optional IdP group name.
+func (l *loader) groupName(name string) string {
+	v := l.get(name)
+	if v != "" && !catalogapi.ValidGroupName(v) {
+		l.check(fmt.Errorf("%s: %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit, and not a Polaris or chart principal role", name, v))
+	}
+	return v
 }
 
 // onlyWithSync reports each of names that is set although the sync is off.

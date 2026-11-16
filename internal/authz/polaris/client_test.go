@@ -930,3 +930,141 @@ func TestCanBrowseErrorsCarryNoNameOrToken(t *testing.T) {
 		})
 	}
 }
+
+// roleServer answers the role create with create, and a role read with read
+// and readBody.
+func roleServer(create, read int, readBody string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(create)
+			return
+		}
+		w.WriteHeader(read)
+		_, _ = io.WriteString(w, readBody)
+	}
+}
+
+func TestCreateManagedRole(t *testing.T) {
+	tests := []struct {
+		name        string
+		mgmt        http.HandlerFunc
+		wantCreated bool
+		wantErr     error
+		wantFail    bool
+		wantCalls   []string
+	}{
+		{
+			name:        "created",
+			mgmt:        roleServer(http.StatusCreated, 0, ""),
+			wantCreated: true,
+			wantCalls:   []string{"POST /api/management/v1/principal-roles"},
+		},
+		{
+			name:      "exists and is managed",
+			mgmt:      roleServer(http.StatusConflict, http.StatusOK, `{"name":"analysts","federated":false,"properties":{"allodium.idp-group":"true"},"entityVersion":1}`),
+			wantCalls: []string{"POST /api/management/v1/principal-roles", "GET /api/management/v1/principal-roles/analysts"},
+		},
+		{
+			name:    "exists and is not managed",
+			mgmt:    roleServer(http.StatusConflict, http.StatusOK, `{"name":"analysts","properties":{"team":"x"}}`),
+			wantErr: ErrRoleNotManaged,
+		},
+		{
+			name:    "exists without properties",
+			mgmt:    roleServer(http.StatusConflict, http.StatusOK, `{"name":"analysts"}`),
+			wantErr: ErrRoleNotManaged,
+		},
+		{
+			name:    "exists, marked other than true",
+			mgmt:    roleServer(http.StatusConflict, http.StatusOK, `{"name":"analysts","properties":{"allodium.idp-group":"TRUE"}}`),
+			wantErr: ErrRoleNotManaged,
+		},
+		{name: "exists, read malformed", mgmt: roleServer(http.StatusConflict, http.StatusOK, `not json`), wantFail: true},
+		{name: "exists, read without a name", mgmt: roleServer(http.StatusConflict, http.StatusOK, `{}`), wantFail: true},
+		{name: "exists, then gone", mgmt: roleServer(http.StatusConflict, http.StatusNotFound, ""), wantFail: true},
+		{name: "exists, read fails", mgmt: roleServer(http.StatusConflict, http.StatusInternalServerError, ""), wantFail: true},
+		{name: "create refused", mgmt: roleServer(http.StatusForbidden, 0, ""), wantFail: true},
+		{name: "create fails", mgmt: roleServer(http.StatusInternalServerError, 0, ""), wantFail: true},
+		{name: "create answers 200", mgmt: roleServer(http.StatusOK, 0, ""), wantFail: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t, tc.mgmt)
+			c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+			created, err := c.CreateManagedRole(t.Context(), "analysts")
+			if created != tc.wantCreated {
+				t.Errorf("created = %v, want %v", created, tc.wantCreated)
+			}
+			switch {
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+			case tc.wantFail:
+				if err == nil || errors.Is(err, ErrRoleNotManaged) {
+					t.Fatalf("err = %v, want a failure", err)
+				}
+			case err != nil:
+				t.Fatal(err)
+			}
+			if tc.wantCalls != nil && strings.Join(f.callLog(), ",") != strings.Join(tc.wantCalls, ",") {
+				t.Fatalf("calls = %v, want %v", f.callLog(), tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestCreateManagedRoleSendsAMarkedRole(t *testing.T) {
+	f := newFake(t, roleServer(http.StatusCreated, 0, ""))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	if _, err := c.CreateManagedRole(t.Context(), "data.eng_team-1"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	body := f.bodies[0]
+	f.mu.Unlock()
+	want := `{"principalRole":{"name":"data.eng_team-1","properties":{"allodium.idp-group":"true"}}}`
+	if body != want {
+		t.Fatalf("body = %s, want %s", body, want)
+	}
+}
+
+func TestCreateManagedRoleEscapesTheReadBack(t *testing.T) {
+	f := newFake(t, roleServer(http.StatusConflict, http.StatusOK, `{"name":"a b/c","properties":{"allodium.idp-group":"true"}}`))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	if _, err := c.CreateManagedRole(t.Context(), "a b/c"); err != nil {
+		t.Fatal(err)
+	}
+	if calls := f.callLog(); len(calls) != 2 || calls[1] != "GET /api/management/v1/principal-roles/a%20b%2Fc" {
+		t.Fatalf("calls = %v", calls)
+	}
+}
+
+func TestCreateManagedRoleRefusesDotSegmentsWithoutARequest(t *testing.T) {
+	f := newFake(t, roleServer(http.StatusCreated, 0, ""))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	for _, name := range []string{"", ".", ".."} {
+		if _, err := c.CreateManagedRole(t.Context(), name); err == nil {
+			t.Fatalf("CreateManagedRole(%q) succeeded", name)
+		}
+	}
+	if calls := f.callLog(); len(calls) != 0 {
+		t.Fatalf("calls = %v", calls)
+	}
+}
+
+func TestCreateManagedRoleErrorsCarryNoName(t *testing.T) {
+	const roleN = "role-secret-name"
+	for _, mgmt := range []http.HandlerFunc{
+		roleServer(http.StatusInternalServerError, 0, ""),
+		roleServer(http.StatusConflict, http.StatusOK, `{"name":"`+roleN+`"}`),
+		roleServer(http.StatusConflict, http.StatusOK, `{"name":`+roleN),
+	} {
+		f := newFake(t, mgmt)
+		c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+		_, err := c.CreateManagedRole(t.Context(), roleN)
+		if err == nil || strings.Contains(err.Error(), roleN) || strings.Contains(err.Error(), testClientSecret) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+}

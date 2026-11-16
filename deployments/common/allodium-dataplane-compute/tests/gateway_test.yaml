@@ -396,6 +396,52 @@ tests:
                 - key: identity-sync-credential
                   path: identity-sync-credential
 
+  - it: gives the verifier Polaris's catalog admin group for the groups endpoint
+    set:
+      <<: *base
+      polaris.catalog.adminGroup: lakehouse-admins
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOG_ADMIN_GROUP
+            value: lakehouse-admins
+
+  - it: renders no catalog admin group when Polaris has none
+    # The verifier then refuses every groups request.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOG_ADMIN_GROUP
+          any: true
+
+  - it: renders no catalog admin group without the identity sync
+    # The verifier refuses the variable without the sync it rides on.
+    set:
+      <<: *base
+      polaris.catalog.adminGroup: lakehouse-admins
+      gateway.identitySync.enabled: false
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CATALOG_ADMIN_GROUP
+          any: true
+
   - it: keeps the Polaris admin credential away from Envoy
     # Envoy faces the browser; the service_admin credential is the
     # verifier's alone.

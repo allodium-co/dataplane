@@ -1,7 +1,8 @@
-// Package catalogapi serves the gateway's own catalog list on the catalog
-// host. Polaris 1.5 lets only service_admin list catalogs, so a browser
-// asks the gateway instead, and gets the catalogs its user's token may
-// browse.
+// Package catalogapi serves the gateway's own endpoints on the catalog
+// host. Polaris 1.5 lets only service_admin list catalogs and list or
+// create principal roles, so a browser asks the gateway instead: for the
+// catalogs its user's token may browse, and, for a catalog admin, for the
+// principal roles that stand for IdP groups.
 //
 // Envoy routes the path here only after ext_authz has verified the request
 // and replaced its Authorization header with the plain Bearer token, so the

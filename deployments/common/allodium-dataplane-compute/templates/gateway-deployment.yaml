@@ -187,11 +187,17 @@ spec:
               value: {{ $sync.polarisUrl | quote }}
             - name: AUTHZ_POLARIS_CREDENTIAL_FILE
               value: {{ printf "%s/%s" $syncDir $syncKey | quote }}
-            # The catalog list, on loopback only: it trusts that Envoy in
-            # this pod verified the request. Must equal the authz-catalogs
-            # cluster in gateway-envoy-config.yaml.
+            # The catalog list and the groups, on loopback only: they trust
+            # that Envoy in this pod verified the request. Must equal the
+            # authz-catalogs cluster in gateway-envoy-config.yaml.
             - name: AUTHZ_CATALOGS_ADDR
               value: "127.0.0.1:9193"
+            {{- with dig "catalog" "adminGroup" "" (.Values.polaris | default dict) }}
+            # Only the group Polaris gives catalog_admin may list and create
+            # IdP groups' principal roles. Unset, nobody may.
+            - name: AUTHZ_CATALOG_ADMIN_GROUP
+              value: {{ . | quote }}
+            {{- end }}
             {{- end }}
           ports:
             - name: authz-health
