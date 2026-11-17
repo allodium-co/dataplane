@@ -5,8 +5,8 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 const (
@@ -14,6 +14,7 @@ const (
 	watchRetryDelay = 5 * time.Second
 
 	waitingForGatewayMessage = "waiting for the gateway to route the warehouse"
+	restartingStaleMessage   = "restarting to apply the agent's current configuration"
 )
 
 type ReconcilerConfig struct {
@@ -239,10 +240,38 @@ func (r *Reconciler) reconcileWarehouse(ctx context.Context, w domain.WarehouseS
 		}
 		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
 	}
+	if status, restarting := r.restartIfStale(ctx, w); restarting {
+		return status
+	}
 	if phase == clusterspec.PhaseRunning {
 		return r.runningWarehouseStatus(ctx, w)
 	}
 	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
+}
+
+// restartIfStale stops a warehouse that exists but was created from a
+// different rendering than the agent produces now, and reports true when it
+// decided the warehouse's status. Trino reads its config files only at
+// startup, so a running warehouse never picks up a changed config on its own.
+// It is only stopped here: the next pass reads it as stopped and the normal
+// start path recreates it with the current config, where starting it in this
+// pass would race the create against the delete still in progress. A failed
+// check leaves the warehouse alone, because a check that cannot run must never
+// take a healthy warehouse down.
+func (r *Reconciler) restartIfStale(ctx context.Context, w domain.WarehouseSpec) (domain.WarehouseStatus, bool) {
+	stale, err := r.workload.WarehouseConfigStale(ctx, w)
+	if err != nil {
+		slog.Warn("reconciler: warehouse config check failed, leaving it as it is", "id", w.ID, "name", w.Name, "err", err)
+		return domain.WarehouseStatus{}, false
+	}
+	if !stale {
+		return domain.WarehouseStatus{}, false
+	}
+	slog.Info("reconciler: restarting warehouse to apply its current config", "id", w.ID, "name", w.Name)
+	if err := r.workload.EnsureWarehouseStopped(ctx, w.ID); err != nil {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}, true
+	}
+	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage}, true
 }
 
 // runningWarehouseStatus reports a ready warehouse as running only once the

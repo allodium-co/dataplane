@@ -2,8 +2,11 @@ package executor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -15,12 +18,23 @@ const (
 	trinoPort = 8080
 	appLabel  = "trino-warehouse"
 	managedBy = "platform-agent"
+
+	// configHashAnnotation on the coordinator Deployment records the hash of
+	// every resource the warehouse was created from (warehouseConfigHash). It
+	// lets WarehouseConfigStale tell a warehouse running an older rendering
+	// apart from a current one with the single GET WarehousePhase already makes.
+	configHashAnnotation = "allodium.io/config-hash"
 )
+
+// whCoordPath is the coordinator Deployment, the object whose existence and
+// readiness stand for the whole warehouse.
+func (e *Executor) whCoordPath(warehouseID string) string {
+	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, whShortName(warehouseID))
+}
 
 func (e *Executor) WarehousePhase(ctx context.Context, warehouseID string) (clusterspec.Phase, error) {
 	name := whShortName(warehouseID)
-	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, name)
-	body, status, err := e.k8s.Get(ctx, path)
+	body, status, err := e.k8s.Get(ctx, e.whCoordPath(warehouseID))
 	if err != nil {
 		return clusterspec.PhaseError, err
 	}
@@ -45,73 +59,194 @@ func (e *Executor) WarehousePhase(ctx context.Context, warehouseID string) (clus
 }
 
 func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.WarehouseSpec) error {
-	if err := w.Validate(); err != nil {
-		return fmt.Errorf("invalid warehouse spec: %w", err)
-	}
-	if e.cfg.TenantID != "" && w.TenantID != "" && w.TenantID != e.cfg.TenantID {
-		return fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", w.TenantID, e.cfg.TenantID)
-	}
-	// Resolve query-path auth before any k8s call so a fail-closed policy
-	// (RequireWarehouseAuth with no identity) never leaves a half-created,
-	// unauthenticated warehouse behind — same discipline as the Validate and
-	// tenant-isolation guards above (T2/T9).
-	auth, err := e.resolveWarehouseAuth()
+	auth, err := e.preflightWarehouse(w)
 	if err != nil {
 		return err
 	}
-	if err := e.checkS3CredentialsSecret(); err != nil {
-		return err
-	}
 	return e.createWarehouseResources(ctx, w, auth)
+}
+
+// preflightWarehouse runs every check that needs no k8s call and resolves the
+// warehouse's query-path auth. Auth is resolved before any k8s call so a
+// fail-closed policy (RequireWarehouseAuth with no identity) never leaves a
+// half-created, unauthenticated warehouse behind, the same discipline as the
+// Validate and tenant-isolation guards. WarehouseConfigStale shares it, so a
+// spec or agent config that could not start a warehouse never reads as stale
+// and never takes a running one down.
+func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, error) {
+	if err := w.Validate(); err != nil {
+		return warehouseAuth{}, fmt.Errorf("invalid warehouse spec: %w", err)
+	}
+	if e.cfg.TenantID != "" && w.TenantID != "" && w.TenantID != e.cfg.TenantID {
+		return warehouseAuth{}, fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", w.TenantID, e.cfg.TenantID)
+	}
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		return warehouseAuth{}, err
+	}
+	if err := e.checkS3CredentialsSecret(); err != nil {
+		return warehouseAuth{}, err
+	}
+	return auth, nil
 }
 
 func (e *Executor) EnsureWarehouseStopped(ctx context.Context, warehouseID string) error {
 	return e.deleteWarehouseResources(ctx, strings.TrimSpace(warehouseID))
 }
 
-func (e *Executor) createWarehouseResources(ctx context.Context, w domain.WarehouseSpec, auth warehouseAuth) error {
+// WarehouseConfigStale reports whether a warehouse's coordinator was created
+// from a rendering other than the one this agent produces now. Trino reads its
+// config files only at startup, so such a warehouse keeps running the old
+// config until it is recreated. One GET and no writes, so it is safe on every
+// reconcile. A warehouse with no coordinator is not stale: nothing is running.
+// A coordinator without the annotation was created before the hash existed,
+// and its config is unknown, so it is stale.
+func (e *Executor) WarehouseConfigStale(ctx context.Context, w domain.WarehouseSpec) (bool, error) {
+	auth, err := e.preflightWarehouse(w)
+	if err != nil {
+		return false, err
+	}
+	want, err := e.warehouseConfigHash(w, auth)
+	if err != nil {
+		return false, fmt.Errorf("config hash: %w", err)
+	}
+	got, found, err := e.coordConfigHash(ctx, w.ID)
+	if err != nil || !found {
+		return false, err
+	}
+	return got != want, nil
+}
+
+// coordConfigHash reads the config-hash annotation off the warehouse's
+// coordinator Deployment: "" when the annotation is absent, found=false when
+// the Deployment is.
+func (e *Executor) coordConfigHash(ctx context.Context, warehouseID string) (hash string, found bool, err error) {
+	body, status, err := e.k8s.Get(ctx, e.whCoordPath(warehouseID))
+	if err != nil {
+		return "", false, err
+	}
+	if status == http.StatusNotFound {
+		return "", false, nil
+	}
+	if status != http.StatusOK {
+		return "", false, fmt.Errorf("GET warehouse deployment %s: HTTP %d", whShortName(warehouseID), status)
+	}
+	var dep struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		return "", false, err
+	}
+	return dep.Metadata.Annotations[configHashAnnotation], true, nil
+}
+
+// whResources is every object a warehouse is created from, rendered and not
+// yet sent. worker and scaled are nil when the worker mode renders neither:
+// a single-coordinator warehouse has no worker Deployment, and only keda mode
+// has a ScaledObject.
+type whResources struct {
+	cm, svc, coord, worker, scaled map[string]any
+}
+
+func (e *Executor) renderWarehouse(w domain.WarehouseSpec, auth warehouseAuth) whResources {
 	pre := whShortName(w.ID)
-	ns := e.cfg.Namespace
 	cmName := pre + "-config"
+	r := whResources{
+		cm:    e.buildWhConfigMap(w, pre, cmName, auth),
+		svc:   e.buildWhService(w.ID, pre),
+		coord: e.buildWhCoordDeployment(w, pre, cmName, auth),
+	}
+	if w.WorkerMode == "static" || w.WorkerMode == "keda" {
+		r.worker = e.buildWhWorkerDeployment(w, pre, cmName, auth)
+	}
+	if w.WorkerMode == "keda" {
+		r.scaled = e.buildWhScaledObject(w, pre)
+	}
+	return r
+}
+
+// warehouseConfigHash is the hex sha256 of the JSON of every resource the
+// warehouse is created from, in a fixed order: ConfigMap, Service,
+// coordinator Deployment, worker Deployment, ScaledObject, with null for one
+// the worker mode does not render. The objects are map[string]any, which
+// json.Marshal encodes with sorted keys, so the same spec and agent config
+// always give the same hash. createWarehouseResources stamps it and
+// WarehouseConfigStale compares against it, and both go through here so they
+// cannot disagree.
+//
+// It renders its own copy, so the annotation it is stamped as is never part of
+// its input. The catalog OAuth credential is blanked in that copy: it is the
+// one secret value rendered in plain text (into the ConfigMap), and nothing
+// derived from it belongs in an annotation. A rotated credential therefore
+// does not by itself restart a warehouse.
+func (e *Executor) warehouseConfigHash(w domain.WarehouseSpec, auth warehouseAuth) (string, error) {
+	view := Executor{cfg: e.cfg}
+	view.cfg.TrinoIcebergCredential = ""
+	r := view.renderWarehouse(w, auth)
+	b, err := json.Marshal([]map[string]any{r.cm, r.svc, r.coord, r.worker, r.scaled})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// withConfigHash returns a copy of a Deployment carrying hash as its
+// config-hash annotation, leaving dep itself untouched.
+func withConfigHash(dep map[string]any, hash string) map[string]any {
+	md := map[string]any{}
+	src, _ := dep["metadata"].(map[string]any)
+	maps.Copy(md, src)
+	md["annotations"] = map[string]string{configHashAnnotation: hash}
+	stamped := maps.Clone(dep)
+	stamped["metadata"] = md
+	return stamped
+}
+
+func (e *Executor) createWarehouseResources(ctx context.Context, w domain.WarehouseSpec, auth warehouseAuth) error {
+	hash, err := e.warehouseConfigHash(w, auth)
+	if err != nil {
+		return fmt.Errorf("config hash: %w", err)
+	}
+	r := e.renderWarehouse(w, auth)
+	r.coord = withConfigHash(r.coord, hash)
 
 	// Provision the internal shared secret before the pods that consume it. This
 	// generates real entropy once and reuses it on every later reconcile, so the
 	// coordinator and workers agree on internal-communication.shared-secret without
 	// it being derivable from public IDs.
 	if auth.enabled {
-		if err := e.ensureInternalSecret(ctx, w.ID, pre); err != nil {
+		if err := e.ensureInternalSecret(ctx, w.ID, whShortName(w.ID)); err != nil {
 			return fmt.Errorf("internal secret: %w", err)
 		}
 	}
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildWhConfigMap(w, pre, cmName, auth)); err != nil {
-		return fmt.Errorf("configmap: %w", err)
-	}
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildWhService(w.ID, pre)); err != nil {
-		return fmt.Errorf("service: %w", err)
-	}
-	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildWhCoordDeployment(w, pre, cmName, auth)); err != nil {
-		return fmt.Errorf("coordinator: %w", err)
-	}
-	return e.applyWarehouseWorkers(ctx, w, pre, cmName, auth)
+	return e.applyWarehouseResources(ctx, w.ID, r)
 }
 
-// applyWarehouseWorkers creates the worker deployment (static/keda modes) and,
-// for keda, the KEDA ScaledObject that drives it. A no-op for WorkerMode ""
-// (single-coordinator warehouses never had worker/scaler resources). Split out
-// of createWarehouseResources to bring both functions' cyclomatic complexity
-// under the CRAP threshold (ALL-165) — a pure extraction, no behaviour change.
-func (e *Executor) applyWarehouseWorkers(ctx context.Context, w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) error {
+// applyWarehouseResources creates the rendered resources in dependency order,
+// skipping the ones the worker mode did not render, and names the failing step
+// in its error.
+func (e *Executor) applyWarehouseResources(ctx context.Context, warehouseID string, r whResources) error {
+	pre := whShortName(warehouseID)
 	ns := e.cfg.Namespace
-	if w.WorkerMode == "static" || w.WorkerMode == "keda" {
-		workerName := pre + "-worker"
-		if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", workerName, e.buildWhWorkerDeployment(w, pre, cmName, auth)); err != nil {
-			return fmt.Errorf("worker: %w", err)
+	deployments := "/apis/apps/v1/namespaces/" + ns + "/deployments"
+	for _, step := range []struct {
+		what, collection, name string
+		obj                    map[string]any
+	}{
+		{"configmap", "/api/v1/namespaces/" + ns + "/configmaps", pre + "-config", r.cm},
+		{"service", "/api/v1/namespaces/" + ns + "/services", pre, r.svc},
+		{"coordinator", deployments, pre, r.coord},
+		{"worker", deployments, pre + "-worker", r.worker},
+		{"scaledobject", "/apis/keda.sh/v1alpha1/namespaces/" + ns + "/scaledobjects", pre + "-worker-scaler", r.scaled},
+	} {
+		if step.obj == nil {
+			continue
 		}
-	}
-	if w.WorkerMode == "keda" {
-		soName := pre + "-worker-scaler"
-		if err := e.applyResource(ctx, "/apis/keda.sh/v1alpha1/namespaces/"+ns+"/scaledobjects", soName, e.buildWhScaledObject(w, pre)); err != nil {
-			return fmt.Errorf("scaledobject: %w", err)
+		if err := e.applyResource(ctx, step.collection, step.name, step.obj); err != nil {
+			return fmt.Errorf("%s: %w", step.what, err)
 		}
 	}
 	return nil
@@ -286,9 +421,9 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 // the coordinator only: workers carry the same app and warehouse-id labels, and
 // discovery.uri points here, so a selector without role would spread worker
 // announcements and client queries across workers, which serve neither and
-// answer 404. No worker would ever register. A warehouse that is already
-// running is not re-applied, so it keeps its old Service until its next start,
-// which recreates every resource.
+// answer 404. No worker would ever register. The Service is part of
+// warehouseConfigHash, so a running warehouse whose Service differs from this
+// rendering is recreated rather than left on the old one.
 func (e *Executor) buildWhService(warehouseID, pre string) map[string]any {
 	return map[string]any{
 		"apiVersion": "v1", "kind": "Service",
