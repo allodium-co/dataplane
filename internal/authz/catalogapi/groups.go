@@ -23,7 +23,9 @@ var groupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // reservedGroupNames are the Polaris and chart principal roles the Polaris
 // chart refuses as catalog.adminGroup. A group of one of these names would
-// share that role's name, and so its grants.
+// share that role's name, and so its grants; and the Polaris bootstrap deletes
+// trino-catalog-reader wherever it finds it, which would take the group's
+// role with it.
 var reservedGroupNames = []string{"service_admin", "ALL", "trino-catalog-reader", "spark-catalog-writer"}
 
 // ValidGroupName reports whether name may name an IdP group's principal

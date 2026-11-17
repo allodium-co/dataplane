@@ -161,7 +161,14 @@ probe() {
   RT=$(curl -s -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$RID" --data-urlencode "client_secret=$RS" --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
   # The principal's name, which the umbrella's polaris.trino.principal.clientId
   # sets; Polaris generates the client ID in the credential separately.
-  echo "trino_roles=$(curl -s -m 10 -H "Authorization: Bearer $RT" "$M/principals/${TRINO_PRINCIPAL:-trino}/principal-roles" | grep -o '"name":"[^"]*"' | wc -l | tr -d ' ')"
+  # Counted only from a 200: an error body has no roles in it either, and
+  # must not read as "no roles".
+  TR_BODY=$(curl -s -m 10 -w '\n%{http_code}' -H "Authorization: Bearer $RT" "$M/principals/${TRINO_PRINCIPAL:-trino}/principal-roles")
+  if [ "$(printf '%s\n' "$TR_BODY" | tail -n 1)" = "200" ]; then
+    echo "trino_roles=$(printf '%s\n' "$TR_BODY" | sed '$d' | grep -o '"name":"[^"]*"' | wc -l | tr -d ' ')"
+  else
+    echo "trino_roles=unreadable-http-$(printf '%s\n' "$TR_BODY" | tail -n 1)"
+  fi
   ST=$(curl -s -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$SID" --data-urlencode "client_secret=$SS" --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
   [ -n "$ST" ] && echo 'spark_auth=200' || echo 'spark_auth=fail'
   echo "spark_write=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ST" -H 'Content-Type: application/json' -X POST "$A/api/catalog/v1/lakehouse/namespaces" -d '{"namespace":["ccv_write_probe"]}')"

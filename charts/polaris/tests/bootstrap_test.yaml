@@ -412,7 +412,10 @@ tests:
   - it: never revokes or deletes anything for the catalog admin group
     # A group named on an earlier run keeps its role until removed by hand.
     # The one principal role the job deletes is trino-catalog-reader, by its
-    # literal name, which catalog.adminGroup is refused from being.
+    # literal name, which catalog.adminGroup is refused from being. RE2 has no
+    # lookahead, so the second pattern lets only literal names starting with
+    # "t" through; the group reaches the script only through the environment
+    # (see the next test), so it can never be such a literal.
     template: templates/job-bootstrap-catalog.yaml
     set:
       catalog.adminGroup: data-admins

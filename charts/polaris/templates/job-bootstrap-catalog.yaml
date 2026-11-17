@@ -7,10 +7,11 @@
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" .) }}
 {{- fail (printf "catalog.adminGroup %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit" .) }}
 {{- end }}
-{{- /* Marking one of these idp-group would hand it to the IdP group's members:
-       service_admin is full Polaris administration, the engine roles would
-       pass catalog_admin to the engine principals, and Polaris reads ALL as
-       every granted role. */}}
+{{- /* Marking one of these idp-group would hand it to the IdP group's members
+       or break them: service_admin is full Polaris administration,
+       spark-catalog-writer would pass catalog_admin to the Spark principal,
+       the job deletes trino-catalog-reader on every run, and Polaris reads ALL
+       as every granted role. */}}
 {{- if has . (list "service_admin" "ALL" "trino-catalog-reader" "spark-catalog-writer") }}
 {{- fail (printf "catalog.adminGroup must not be %q: that name is a Polaris or chart principal role" .) }}
 {{- end }}
@@ -508,7 +509,7 @@ spec:
                 fi
 
                 # service_admin is built in, so there is no role to create. As
-                # for the engine principals, the assignment must succeed before
+                # for the Spark principal, the assignment must succeed before
                 # the credential is written: without the role the credential
                 # authenticates (and so would be skipped on the next run) but
                 # every principal call the verifier makes is refused. Failing
