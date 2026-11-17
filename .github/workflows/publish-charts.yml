@@ -111,7 +111,7 @@ jobs:
               echo "pulled $ref:$version"
             else
               pkg="${GITHUB_REPOSITORY#*/}%2Fcharts%2F${chart}"
-              echo "::error::anonymous pull of $ref:$version failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings, then re-run this job." >&2
+              echo "::error::anonymous pull of $ref:$version failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
               failed=1
             fi
           done <<< "$list"

@@ -72,6 +72,6 @@ jobs:
           ref="${IMAGE}:${GITHUB_REF_NAME#v}"
           if ! docker pull "$ref"; then
             pkg="${GITHUB_REPOSITORY#*/}%2Fallodium-agent"
-            echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings, then re-run this job." >&2
+            echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
             exit 1
           fi
