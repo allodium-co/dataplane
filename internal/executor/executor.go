@@ -34,10 +34,11 @@ type Config struct {
 	SparkExecutorServiceAccount string
 	TrinoImage                  string
 	IcebergRestURL              string
-	// Catalog credentials are per-engine least-privilege service principals
-	// (never root): agent-spawned Trino authenticates with the Trino principal,
-	// Spark with the Spark principal. A single shared credential cannot be
-	// correct for both — the two principals carry different grants.
+	// Catalog credentials are per-engine service principals, never root.
+	// Agent-spawned Trino initialises its catalog with the Trino principal,
+	// which holds no grants: each query reads the catalog as its user. Spark
+	// authenticates with the Spark principal, which holds Spark's grants. A
+	// single shared credential cannot be correct for both.
 	TrinoIcebergCredential string
 	SparkIcebergCredential string
 	IcebergScope           string

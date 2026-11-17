@@ -8,7 +8,10 @@
 # end to end. This catches two classes of regression that a pinned-credential dev
 # deploy would hide:
 #   1. a consumer silently binding to the well-known dev literal (parity),
-#   2. the Trino service principal failing to authenticate/authorize (af9z.24).
+#   2. the Trino service principal failing to authenticate, or holding any
+#      grant. Each query reads the catalog as its user, so the Trino principal
+#      must authenticate (Trino initialises its catalog with it) and be refused
+#      everything else.
 #
 # Usage: scripts/verify-catalog-credentials.sh
 #        make verify-catalog-credentials
@@ -155,16 +158,21 @@ probe() {
   [ -n "$TT" ] && echo 'trino_auth=200' || echo 'trino_auth=fail'
   LC=$(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Authorization: Bearer $TT" "$A/api/catalog/v1/lakehouse/namespaces")
   echo "trino_list_namespaces=$LC"
+  RT=$(curl -s -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$RID" --data-urlencode "client_secret=$RS" --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+  # The principal's name, which the umbrella's polaris.trino.principal.clientId
+  # sets; Polaris generates the client ID in the credential separately.
+  echo "trino_roles=$(curl -s -m 10 -H "Authorization: Bearer $RT" "$M/principals/${TRINO_PRINCIPAL:-trino}/principal-roles" | grep -o '"name":"[^"]*"' | wc -l | tr -d ' ')"
   ST=$(curl -s -X POST "$A/api/catalog/v1/oauth/tokens" --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$SID" --data-urlencode "client_secret=$SS" --data-urlencode scope=PRINCIPAL_ROLE:ALL | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
   [ -n "$ST" ] && echo 'spark_auth=200' || echo 'spark_auth=fail'
   echo "spark_write=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ST" -H 'Content-Type: application/json' -X POST "$A/api/catalog/v1/lakehouse/namespaces" -d '{"namespace":["ccv_write_probe"]}')"
   echo "spark_admin_denied=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ST" -H 'Content-Type: application/json' -X POST "$M/principals" -d '{"principal":{"name":"ccv-evil"}}')"
 }
-RESULT=$(probe 2>/dev/null | grep -E '^(root_auth|trino_auth|trino_list_namespaces|spark_auth|spark_write|spark_admin_denied)=')
+RESULT=$(probe 2>/dev/null | grep -E '^(root_auth|trino_auth|trino_list_namespaces|trino_roles|spark_auth|spark_write|spark_admin_denied)=')
 
 echo "$RESULT" | grep -q '^root_auth=200$'            && pass "root principal authenticates (200)"            || fail "root principal auth failed ($(echo "$RESULT" | grep root_auth))"
 echo "$RESULT" | grep -q '^trino_auth=200$'           && pass "Trino principal authenticates (200)"           || fail "Trino principal auth failed — af9z.24 regression"
-echo "$RESULT" | grep -q '^trino_list_namespaces=200$' && pass "Trino principal authorized for LIST_NAMESPACES (200)" || fail "Trino LIST_NAMESPACES not authorized ($(echo "$RESULT" | grep trino_list_namespaces)) — grant chain regression"
+echo "$RESULT" | grep -q '^trino_list_namespaces=403$' && pass "Trino principal refused LIST_NAMESPACES (403 — no grants)" || fail "Trino principal NOT refused LIST_NAMESPACES ($(echo "$RESULT" | grep trino_list_namespaces)) — it holds a grant every user would inherit"
+echo "$RESULT" | grep -q '^trino_roles=0$'            && pass "Trino principal holds no principal role"      || fail "Trino principal holds principal roles ($(echo "$RESULT" | grep trino_roles))"
 echo "$RESULT" | grep -q '^spark_auth=200$'           && pass "Spark principal authenticates (200)"           || fail "Spark principal auth failed — af9z.23 regression"
 echo "$RESULT" | grep -qE '^spark_write=(200|409)$'   && pass "Spark authorized to write (create namespace)"  || fail "Spark write not authorized ($(echo "$RESULT" | grep spark_write)) — af9z.23 grant regression"
 echo "$RESULT" | grep -q '^spark_admin_denied=403$'   && pass "Spark denied principal admin (403 — least privilege)" || fail "Spark NOT denied admin ($(echo "$RESULT" | grep spark_admin_denied)) — least-privilege regression"

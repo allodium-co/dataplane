@@ -143,12 +143,6 @@ tests:
           pattern: 'api (PUT|DELETE|GET) [^\n]* 409'
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: 'create_if_absent "\$API/api/management/v1/principal-roles" ''\{"principalRole":\{"name":"trino-catalog-reader"\}\}'''
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: 'create_if_absent "\$API/api/management/v1/catalogs/\$CATALOG/catalog-roles" ''\{"catalogRole":\{"name":"trino_reader"\}\}'''
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
           pattern: 'create_if_absent "\$API/api/management/v1/principal-roles" ''\{"principalRole":\{"name":"spark-catalog-writer"\}\}'''
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
@@ -182,21 +176,12 @@ tests:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?s)ensure_catalog_role\(\) \{\s+_ecr_url="\$API/api/management/v1/principal-roles/\$1/catalog-roles/\$CATALOG"\s+_ecr_have=\$\(api GET "\$_ecr_url"\) \|\| return 1\s+if listed "\$_ecr_have" "\$2"; then.*return 0\s+fi\s+api PUT "\$_ecr_url" "\{\\"catalogRole\\":\{\\"name\\":\\"\$2\\"\}\}" >/dev/null \|\| return 1'
 
-  - it: ensures every grant and role link of the catalog_admin and engine roles
+  - it: ensures every grant and role link of the catalog_admin and Spark roles
     template: templates/job-bootstrap-catalog.yaml
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?m)^\s*ensure_grant catalog_admin CATALOG_MANAGE_CONTENT$'
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: 'for PRIV in TABLE_READ_DATA TABLE_READ_PROPERTIES TABLE_LIST \\\s+NAMESPACE_LIST NAMESPACE_READ_PROPERTIES \\\s+VIEW_LIST VIEW_READ_PROPERTIES; do\s+ensure_grant trino_reader "\$PRIV"\s+done'
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: '(?m)^\s*ensure_principal_role "\$TRINO_CLIENT_ID" trino-catalog-reader$'
-      - matchRegex:
-          path: spec.template.spec.containers[0].command[2]
-          pattern: '(?m)^\s*ensure_catalog_role trino-catalog-reader trino_reader$'
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?m)^\s*ensure_grant spark_writer CATALOG_MANAGE_CONTENT$'
@@ -216,7 +201,7 @@ tests:
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '(?s)if \[ "\$NEED_PROVISION" = "1" \]; then.*api DELETE "\$API/api/management/v1/principals/\$TRINO_CLIENT_ID".*ensure_principal_role "\$TRINO_CLIENT_ID".*ensure_grant trino_reader.*ensure_catalog_role trino-catalog-reader trino_reader\s+(#[^\n]*\s+)*write_credential Trino trino-credential "\$GEN_ID:\$GEN_SEC"\s+fi'
+          pattern: '(?s)if \[ "\$NEED_PROVISION" = "1" \]; then.*api DELETE "\$API/api/management/v1/principals/\$TRINO_CLIENT_ID".*api POST "\$API/api/management/v1/principals".*\s+(#[^\n]*\s+)*write_credential Trino trino-credential "\$GEN_ID:\$GEN_SEC"\s+fi'
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?s)write_credential Trino .*(ensure_[a-z_]+|create_if_absent) [^\n]*(trino|TRINO)'
@@ -426,13 +411,18 @@ tests:
 
   - it: never revokes or deletes anything for the catalog admin group
     # A group named on an earlier run keeps its role until removed by hand.
+    # The one principal role the job deletes is trino-catalog-reader, by its
+    # literal name, which catalog.adminGroup is refused from being.
     template: templates/job-bootstrap-catalog.yaml
     set:
       catalog.adminGroup: data-admins
     asserts:
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '(-X|api) DELETE "\$(ADMIN_ROLE_URL|API/api/management/v1/principal-roles)'
+          pattern: '(-X|api) DELETE "\$(ADMIN_ROLE_URL|API/api/management/v1/principal-roles(/\$|"))'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(-X|api) DELETE "\$API/api/management/v1/principal-roles/[^t"]'
 
   - it: passes the group to the shell only through the environment, JSON-encoded
     template: templates/job-bootstrap-catalog.yaml
@@ -537,3 +527,51 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: 'catalog\.adminGroup must not be "trino-catalog-reader"'
+
+  # --- Trino principal: zero grants ---------------------------------------------
+
+  - it: never grants the Trino principal a role or the trino_reader chain
+    # Each query reads the catalog as its user; anything the Trino principal
+    # can read, every user can read.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ensure_principal_role "\$TRINO_CLIENT_ID"'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ensure_grant trino_reader|ensure_catalog_role trino-catalog-reader'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'create_if_absent [^\n]*(trino-catalog-reader|trino_reader)'
+
+  - it: revokes every role from the Trino principal on every run, not only when it is provisioned
+    # An existing install keeps its stored credential and skips provisioning,
+    # so the revocation must sit after that branch closes.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)write_credential Trino trino-credential "\$GEN_ID:\$GEN_SEC"\s*fi\n.*TRINO_ROLES=\$\(api GET "\$API/api/management/v1/principals/\$TRINO_CLIENT_ID/principal-roles"\)\s+for R in .*api DELETE "\$API/api/management/v1/principals/\$TRINO_CLIENT_ID/principal-roles/\$R" "" 404 >/dev/null'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/principal-roles/trino-catalog-reader" "" 404 >/dev/null'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/catalogs/\$CATALOG/catalog-roles/trino_reader" "" 404 >/dev/null'
+
+  - it: fails the job when a role is left on the Trino principal
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)STAGE="checking that \$TRINO_CLIENT_ID holds no principal role"\s+TRINO_ROLES=\$\(api GET [^\n]*\)\s+if [^\n]*grep -q ''"name"''; then\s+echo "ERROR: \$TRINO_CLIENT_ID still holds a principal role" >&2\s+exit 1'
+
+  - it: leaves Polaris alone when the Trino principal is off
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      trino.principal.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'TRINO_CLIENT_ID'

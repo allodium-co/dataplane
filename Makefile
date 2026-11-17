@@ -182,9 +182,10 @@ verify-egress-lockdown:
 # ---------------------------------------------------------------------------
 # verify-catalog-credentials — dev/prod-parity guard (af9z.22 + af9z.24).
 # Deploys the compute umbrella with RANDOM (unpinned) catalog credentials into a
-# throwaway namespace and asserts root + Trino principal auth and the Trino grant
-# chain all work — catching a consumer that silently binds to the dev literal or
-# a Trino principal auth/grant regression. Self-cleaning. Requires a running
+# throwaway namespace and asserts root and Trino principal auth work, that the
+# Trino principal holds no grants, and that Spark's grants work — catching a
+# consumer that silently binds to the dev literal or a grant on the Trino
+# principal that every user would inherit. Self-cleaning. Requires a running
 # shared cluster.
 # ---------------------------------------------------------------------------
 verify-catalog-credentials:
