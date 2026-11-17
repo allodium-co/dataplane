@@ -50,10 +50,12 @@ type TenantIdentity struct {
 }
 
 // JWKS is an embedded RFC 7517 key set. Keys are kept as raw JSON so the agent
-// never has to model every JWK field (kty, use, kid, n, e, crv, x, y, …): it
-// re-serialises them verbatim into the JWKS document Spark Connect's Envoy
-// sidecar reads, and decodes only the fields TrinoPEMKeyFiles needs to render
-// Trino's per-key PEM files (ALL-170).
+// never has to model every JWK field (kty, use, kid, n, e, crv, x, y, …).
+// Validate rejects any key carrying secret material, and both engines render
+// only the public members of the signing keys: Trino as per-key PEM files
+// (TrinoPEMKeyFiles), Spark Connect's Envoy sidecar as a filtered JWKS document
+// (JWKSDocument). Nothing re-serialises a key verbatim, because the rendered
+// config lands in a ConfigMap.
 type JWKS struct {
 	Keys []json.RawMessage `json:"keys"`
 }
@@ -107,28 +109,75 @@ func (ti TenantIdentity) validateKeySources() error {
 	return ti.validateJWKSKeys()
 }
 
-// validateJWKSKeys checks that every embedded JWKS key is well-formed JSON.
-// Split out of Validate so each guard stays small (ALL-168).
+// validateJWKSKeys checks that every embedded JWKS key is a JSON object that
+// carries public key material only. A tenant's key set is verification input:
+// a symmetric key or a private key in it is a misconfiguration, and whatever
+// the engines render from it ends up in a ConfigMap, so such a set is refused
+// outright rather than filtered. Both engines run this check, so they reject
+// the same inputs.
 func (ti TenantIdentity) validateJWKSKeys() error {
 	for i, k := range ti.JWKS.Keys {
 		if !json.Valid(k) {
 			return fmt.Errorf("tenant identity: jwks key %d is not valid JSON", i)
 		}
+		if err := rejectSecretMembers(k); err != nil {
+			return fmt.Errorf("tenant identity: jwks key %d %w", i, err)
+		}
 	}
 	return nil
 }
 
-// JWKSDocument renders the embedded keys as a standard JWKS document
-// (`{"keys":[…]}`, RFC 7517) — the shape Envoy's jwt_authn local_jwks reads.
-// Not for Trino: its key-file misreads a JWKS file as an HMAC secret (ALL-170);
-// see TrinoPEMKeyFiles. Returns "" when unconfigured.
+// secretJWKMembers are the RFC 7518 members that hold secret key material: the
+// symmetric key value of an `oct` key and the private parts of RSA, EC and OKP
+// keys.
+var secretJWKMembers = []string{"k", "d", "p", "q", "dp", "dq", "qi", "oth"}
+
+// rejectSecretMembers fails for a symmetric (`oct`) key or a key carrying any
+// secret member, whatever its value, even null or empty. The error names the
+// member, never its value.
+func rejectSecretMembers(raw json.RawMessage) error {
+	var members map[string]json.RawMessage
+	// A JSON null decodes to a nil map without error; it is not a key either.
+	if err := json.Unmarshal(raw, &members); err != nil || members == nil {
+		return fmt.Errorf("is not a JSON object")
+	}
+	var kty string
+	if err := json.Unmarshal(members["kty"], &kty); err == nil && kty == "oct" {
+		return fmt.Errorf("is a symmetric (oct) key; only public RSA or EC signing keys are accepted")
+	}
+	for _, m := range secretJWKMembers {
+		if _, ok := members[m]; ok {
+			return fmt.Errorf("carries private key member %q; only public keys are accepted", m)
+		}
+	}
+	return nil
+}
+
+// JWKSDocument renders the embedded signing keys as a standard JWKS document
+// (`{"keys":[…]}`, RFC 7517), the shape Envoy's jwt_authn local_jwks reads.
+// Each key is rebuilt from its public members only (see jwk.public), so a
+// member the agent does not know about never reaches the rendered config.
+// Not for Trino: its key-file misreads a JWKS file as an HMAC secret; see
+// TrinoPEMKeyFiles. Returns "" when unconfigured.
 func (ti TenantIdentity) JWKSDocument() (string, error) {
 	if len(ti.JWKS.Keys) == 0 {
 		return "", nil
 	}
+	keys, err := ti.JWKS.signingKeys()
+	if err != nil {
+		return "", err
+	}
+	public := make([]publicJWK, 0, len(keys))
+	for _, k := range keys {
+		p, err := k.public()
+		if err != nil {
+			return "", err
+		}
+		public = append(public, p)
+	}
 	doc, err := json.MarshalIndent(struct {
-		Keys []json.RawMessage `json:"keys"`
-	}{Keys: ti.JWKS.Keys}, "", "  ")
+		Keys []publicJWK `json:"keys"`
+	}{Keys: public}, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("render JWKS document: %w", err)
 	}
@@ -698,11 +747,12 @@ const maxConfigMapKeyLen = 253
 var trinoKIDPattern = regexp.MustCompile(`^[-_a-zA-Z0-9]+$`)
 
 // jwk is the subset of RFC 7517/7518 fields needed to turn a signing key into
-// a PEM public key. Unknown fields (alg, x5c, x5t, …) are ignored.
+// a PEM public key or a publicJWK. Unknown fields (x5c, x5t, …) are ignored.
 type jwk struct {
 	Kty string `json:"kty"`
 	Use string `json:"use"`
 	Kid string `json:"kid"`
+	Alg string `json:"alg"`
 	N   string `json:"n"`
 	E   string `json:"e"`
 	Crv string `json:"crv"`
@@ -753,9 +803,38 @@ func (j JWKS) signingKeys() ([]jwk, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("tenant identity: jwks contains no signing keys (use \"sig\" or no use); Trino would reject every token")
+		return nil, fmt.Errorf("tenant identity: jwks contains no signing keys (use \"sig\" or no use); no engine could verify a token")
 	}
 	return out, nil
+}
+
+// publicJWK is a signing key reduced to the members a verifier needs. It is
+// the only shape JWKSDocument renders, so it has no field for secret material.
+type publicJWK struct {
+	Kty string `json:"kty"`
+	Use string `json:"use,omitempty"`
+	Kid string `json:"kid,omitempty"`
+	Alg string `json:"alg,omitempty"`
+	N   string `json:"n,omitempty"`
+	E   string `json:"e,omitempty"`
+	Crv string `json:"crv,omitempty"`
+	X   string `json:"x,omitempty"`
+	Y   string `json:"y,omitempty"`
+}
+
+// public checks the key decodes to an RSA or EC public key, the same check
+// the Trino path applies, and copies only the members of its key type.
+func (k jwk) public() (publicJWK, error) {
+	if _, err := k.publicKey(); err != nil {
+		return publicJWK{}, fmt.Errorf("tenant identity: jwks key %q: %w", k.Kid, err)
+	}
+	p := publicJWK{Kty: k.Kty, Use: k.Use, Kid: k.Kid, Alg: k.Alg}
+	if k.Kty == "RSA" {
+		p.N, p.E = k.N, k.E
+	} else {
+		p.Crv, p.X, p.Y = k.Crv, k.X, k.Y
+	}
+	return p, nil
 }
 
 // pemKeyFile renders one signing key as a `<kid>.pem` PKIX public-key file.
