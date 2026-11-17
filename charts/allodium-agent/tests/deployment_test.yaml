@@ -66,6 +66,24 @@ tests:
             name: SPARK_IMAGE
             value: "ghcr.io/example/custom-spark:1.2.3"
 
+  - it: SPARK_IMAGE_PULL_POLICY defaults to IfNotPresent
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE_PULL_POLICY
+            value: "IfNotPresent"
+
+  - it: compute.sparkImagePullPolicy overrides the Spark image pull policy
+    set:
+      compute.sparkImagePullPolicy: Always
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE_PULL_POLICY
+            value: "Always"
+
   - it: SPARK_SERVICE_ACCOUNT carries compute.sparkServiceAccount
     # spark-rbac.yaml names the driver ServiceAccount from the same value.
     set:

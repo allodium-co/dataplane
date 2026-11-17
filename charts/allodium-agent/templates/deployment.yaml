@@ -130,6 +130,8 @@ spec:
               value: {{ .Values.compute.trinoImage | quote }}
             - name: SPARK_IMAGE
               value: {{ .Values.compute.sparkImage | default (printf "%s:%s" .Values.compute.sparkImageRepository (.Values.compute.sparkImageTag | default .Chart.AppVersion)) | quote }}
+            - name: SPARK_IMAGE_PULL_POLICY
+              value: {{ .Values.compute.sparkImagePullPolicy | quote }}
             - name: SPARK_SERVICE_ACCOUNT
               value: {{ .Values.compute.sparkServiceAccount | quote }}
             # Executors run as their own ServiceAccount, with no RBAC, so tenant
