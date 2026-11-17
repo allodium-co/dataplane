@@ -69,9 +69,9 @@ proof. This is a known gap, not a guarantee.
 A warehouse runs each query as the user its token names, and no one else.
 The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
-another user. Apart from that one rule, Trino allows every operation, because
-what a user may read or write is decided in your Polaris catalog, not by a
-second policy in the engine.
+another user. Apart from that, and from shutting a node down, Trino allows
+every operation, because what a user may read or write is decided in your
+Polaris catalog, not by a second policy in the engine.
 
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
