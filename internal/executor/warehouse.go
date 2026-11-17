@@ -182,6 +182,26 @@ func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[stri
 	return coordConfig, extra
 }
 
+// whAccessControlProperties pins the coordinator to Trino's built-in "default"
+// system access control: every operation is allowed except running as another
+// user and shutting a node down.
+//
+// Impersonation is what matters here. A user who authenticated with their own
+// token must not run a query as someone else, by the X-Trino-User header or by
+// SET SESSION AUTHORIZATION; the gateway strips the header but cannot see SQL,
+// so Trino has to refuse both. Naming yourself is not impersonation and still
+// works. Everything else stays allowed because what a user may read or write
+// is decided by Polaris, through the catalog, and Trino must not become a
+// second policy store. "default" is also what Trino runs with no
+// access-control file at all; it is rendered explicitly so the guarantee shows
+// in the config and cannot change without this line changing. "allow-all"
+// would permit impersonation, and a "file" policy would have to restate
+// Trino's defaults by hand.
+//
+// Coordinator only: access control is checked where queries are analysed, and
+// workers analyse none.
+const whAccessControlProperties = "access-control.name=default\n"
+
 func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	// Heap is guaranteed >= 1 by WarehouseSpec.Validate (the control plane resolves
 	// t-shirt sizes to concrete numbers and rejects a zero heap), so there is no
@@ -230,6 +250,8 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		"log.properties":       "io.trino=INFO\n",
 		"tpch.properties":      "connector.name=tpch\n",
 		"lakehouse.properties": lakehouse,
+		// Coordinator only, see buildWhCoordDeployment.
+		"access-control.properties": whAccessControlProperties,
 	}
 	for k, v := range coordAuthData {
 		data[k] = v
@@ -291,6 +313,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/log.properties", "subPath": "log.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
+		{"name": "config", "mountPath": "/etc/trino/access-control.properties", "subPath": "access-control.properties"},
 	}
 	env := e.s3CredentialEnv()
 	if auth.enabled {
