@@ -15,7 +15,7 @@ import (
 )
 
 // A minimal but structurally valid RSA JWK for tests. The values are not a real
-// key — the domain layer only re-serialises them verbatim, it does not verify.
+// key: the domain layer decodes them but never verifies a signature with them.
 const testJWK = `{"kty":"RSA","use":"sig","kid":"test-key-1","alg":"RS256","n":"abc","e":"AQAB"}`
 
 func identity(issuer, audience string, keys ...string) TenantIdentity {
@@ -89,7 +89,7 @@ func TestJWKSDocument(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Must be a valid JWKS document with a top-level "keys" array Trino can read.
+	// Must be a valid JWKS document with a top-level "keys" array Envoy can read.
 	var parsed struct {
 		Keys []map[string]any `json:"keys"`
 	}
@@ -97,7 +97,7 @@ func TestJWKSDocument(t *testing.T) {
 		t.Fatalf("rendered JWKS is not valid JSON: %v\n%s", err, doc)
 	}
 	if len(parsed.Keys) != 1 || parsed.Keys[0]["kid"] != "test-key-1" {
-		t.Fatalf("JWKS document did not carry the key verbatim: %s", doc)
+		t.Fatalf("JWKS document did not carry the signing key: %s", doc)
 	}
 }
 
