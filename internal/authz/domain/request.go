@@ -66,8 +66,9 @@ const (
 	ReasonProofReplayed          Reason = "proof_replayed"
 	ReasonReplayStoreUnavailable Reason = "replay_store_unavailable"
 	ReasonKeySourceUnavailable   Reason = "key_source_unavailable"
-	// ReasonIdentitySyncUnavailable is a catalog request whose principal and
-	// role assignments could not be brought in line with the token.
+	// ReasonIdentitySyncUnavailable is a request bound for Polaris, a catalog
+	// request or a warehouse statement, whose principal and role assignments
+	// could not be brought in line with the token.
 	ReasonIdentitySyncUnavailable Reason = "identity_sync_unavailable"
 )
 

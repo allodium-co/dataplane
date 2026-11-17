@@ -169,7 +169,8 @@ spec:
             - name: AUTHZ_HEALTH_ADDR
               value: ":9192"
             {{- if $sync.catalogHost }}
-            # Polaris identity sync for catalog.<domain>. All three or none:
+            # Polaris identity sync for catalog.<domain> and warehouse
+            # statements. All three or none:
             # the verifier syncs only when it has the host, the API and the
             # credential.
             - name: AUTHZ_CATALOG_HOST

@@ -632,45 +632,54 @@ func TestCheckIdentitySync(t *testing.T) {
 // Polaris unavailable fails closed: an error from any store method denies
 // with 503, is logged without credential material, and is not cached.
 func TestCheckIdentitySyncUnavailableFailsClosed(t *testing.T) {
-	for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
-		t.Run(method, func(t *testing.T) {
-			store := newFakeStore("analysts", "engineers")
-			store.assigned["user-42"] = []string{"engineers"}
-			store.errs[method] = errors.New("polaris: 503 Service Unavailable")
-			var buf bytes.Buffer
-			c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
-			req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+	// A POST to the catalog host, and to a warehouse, where a POST submits a
+	// statement: both must sync, so both fail closed.
+	for _, target := range []string{catalogHost, host} {
+		for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
+			t.Run(target+"/"+method, func(t *testing.T) {
+				testSyncUnavailableFailsClosed(t, target, method)
+			})
+		}
+	}
+}
 
-			d := c.Check(context.Background(), req)
+func testSyncUnavailableFailsClosed(t *testing.T, target, method string) {
+	t.Helper()
+	store := newFakeStore("analysts", "engineers")
+	store.assigned["user-42"] = []string{"engineers"}
+	store.errs[method] = errors.New("polaris: 503 Service Unavailable")
+	var buf bytes.Buffer
+	c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
+	req := scenario{host: target, token: setClaim("groups", []string{"analysts"})}.build(t)
 
-			if d.Allow || d.Reason != domain.ReasonIdentitySyncUnavailable || d.Status != 503 || d.WWWAuthenticate != "" {
-				t.Fatalf("decision = %+v, want deny 503 identity_sync_unavailable", d)
-			}
-			if d.SetHeaders != nil || d.RemoveHeaders != nil {
-				t.Fatalf("deny rewrites headers: %+v", d)
-			}
-			out := buf.String()
-			if !strings.Contains(out, "reason=identity_sync_unavailable") || !strings.Contains(out, "503 Service Unavailable") {
-				t.Fatalf("log = %q, want the reason and the store's error", out)
-			}
-			token := req.Authorization[len("DPoP "):]
-			for _, secret := range []string{token, req.DPoP, strings.Split(token, ".")[1], strings.Split(req.DPoP, ".")[1]} {
-				if strings.Contains(out, secret) {
-					t.Fatalf("log leaks credential material: %q", out)
-				}
-			}
+	d := c.Check(context.Background(), req)
 
-			// Nothing was cached: a fresh request syncs again.
-			delete(store.errs, method)
-			store.takeCalls()
-			fresh := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"}), proof: setClaim("jti", "proof-2")}.build(t)
-			if d := c.Check(context.Background(), fresh); !d.Allow {
-				t.Fatalf("retry denied: %+v", d)
-			}
-			if len(store.takeCalls()) == 0 {
-				t.Fatal("retry made no store calls")
-			}
-		})
+	if d.Allow || d.Reason != domain.ReasonIdentitySyncUnavailable || d.Status != 503 || d.WWWAuthenticate != "" {
+		t.Fatalf("decision = %+v, want deny 503 identity_sync_unavailable", d)
+	}
+	if d.SetHeaders != nil || d.RemoveHeaders != nil {
+		t.Fatalf("deny rewrites headers: %+v", d)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "reason=identity_sync_unavailable") || !strings.Contains(out, "503 Service Unavailable") {
+		t.Fatalf("log = %q, want the reason and the store's error", out)
+	}
+	token := req.Authorization[len("DPoP "):]
+	for _, secret := range []string{token, req.DPoP, strings.Split(token, ".")[1], strings.Split(req.DPoP, ".")[1]} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("log leaks credential material: %q", out)
+		}
+	}
+
+	// Nothing was cached: a fresh request syncs again.
+	delete(store.errs, method)
+	store.takeCalls()
+	fresh := scenario{host: target, token: setClaim("groups", []string{"analysts"}), proof: setClaim("jti", "proof-2")}.build(t)
+	if d := c.Check(context.Background(), fresh); !d.Allow {
+		t.Fatalf("retry denied: %+v", d)
+	}
+	if len(store.takeCalls()) == 0 {
+		t.Fatal("retry made no store calls")
 	}
 }
 

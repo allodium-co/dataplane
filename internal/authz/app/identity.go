@@ -63,7 +63,8 @@ const maxIdentitySyncEntries = 10_000
 // replicas, each with its own IdentitySync: any of them can change a
 // principal's assignments behind another's back, so no replica's memory of
 // "this subject is in sync" can be trusted. The cost is one read of the
-// assignments per catalog request.
+// assignments per synced request: each catalog request and each warehouse
+// statement.
 //
 // Only facts that are safe when stale are cached per replica, for the TTL:
 //   - principals known to exist, so EnsurePrincipal is skipped for them. Any
