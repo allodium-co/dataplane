@@ -166,6 +166,17 @@ jobs:
             -cases scripts/vapcheck/testdata/allowed-priority-class
           echo "::endgroup::"
 
+      # The release's anonymous-pull job reads the published chart list from
+      # this flag. It only runs on a tag, so a script change that breaks the
+      # flag would otherwise first show up mid-release. Same check as the helm
+      # section of gate.sh.
+      - name: List the charts the release publishes
+        run: |
+          set -euo pipefail
+          list="$(scripts/publish-charts.sh --list)"
+          [ -n "$list" ] || { echo "::error::scripts/publish-charts.sh --list printed no charts" >&2; exit 1; }
+          echo "$list"
+
       - name: Lint + unittest + template umbrellas
         run: |
           set -euo pipefail

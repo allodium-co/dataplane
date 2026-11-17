@@ -50,10 +50,16 @@ overwritten at release. Don't hand-bump them in a feature PR.
 - Changing visibility is **UI-only** (package → Settings → Change visibility).
   There's no REST endpoint, and the org must allow public packages. An agent
   can't do this step, so hand it back as a human step.
-- Adding a chart to `STANDALONE_CHARTS` creates a new package, which needs the
-  same one-time flip. A good guard: an anonymous `docker pull` / `helm pull`
-  step at the end of the release, after `docker logout` / `helm registry
-  logout`, so a private package fails the release.
+- Adding a chart to `STANDALONE_CHARTS` or `UMBRELLAS`, or a new image
+  workflow, creates a new package, which needs the same one-time flip.
+- Each publish workflow ends in a `public-pull` job: on a fresh runner, after
+  `docker logout` / `helm registry logout`, it pulls what the tag published.
+  The charts job reads its list from `scripts/publish-charts.sh --list`, so a
+  new chart is covered without a second list; a new image workflow needs its
+  own `public-pull` job. A private package fails the release. After the flip,
+  "Re-run failed jobs" re-runs only `public-pull`, never `publish`.
+- Anything that must wait for the packages to be pullable (the mirror push)
+  needs `public-pull`, not `publish`.
 
 ## Mirror rules (ALL-158)
 
