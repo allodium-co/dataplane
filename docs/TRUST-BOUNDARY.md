@@ -66,7 +66,8 @@ run your users' code and may reach Polaris, so code running there that gets
 hold of another user's access token could present it to Polaris without the
 proof. This is a known gap, not a guarantee.
 
-A warehouse runs each query as the user its token names, and no one else.
+With warehouse authentication on, which the Terraform module always sets
+up, a warehouse runs each query as the user its token names, and no one else.
 The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
 another user. Apart from that, and from shutting a node down, Trino allows
