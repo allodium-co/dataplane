@@ -41,9 +41,10 @@ spec:
   backoffLimit: 3
   # Must outlast the install's wait (the Terraform module's timeout = 600):
   # Helm aborts the wait when a Job it is watching has been deleted. A day
-  # leaves time to read the log. Helm deletes the Job on the next upgrade
-  # anyway: its name carries the revision, so the new release no longer
-  # contains it.
+  # leaves time to read the log. After a successful revision, Helm deletes
+  # the Job on the next upgrade anyway: its name carries the revision, so the
+  # new release no longer contains it. A failed revision's Job is not in the
+  # last deployed release Helm compares against, so this TTL removes it.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:

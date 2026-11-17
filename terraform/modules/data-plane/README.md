@@ -301,8 +301,8 @@ root principal: port-forward the `polaris` Service in the compute namespace
 and use the root credential in the `polaris-catalog-credentials` Secret.
 
 An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<revision>`
-means this Job failed. `kubectl logs -n <compute namespace> job/polaris-bootstrap-<revision>`
-shows why; the Job and its pods are kept for a day.
+means this Job failed. `kubectl logs -n <compute namespace> -l job-name=polaris-bootstrap-<revision> --prefix`
+shows why, one pod per attempt; the Job and its pods are kept for a day.
 
 ## Versioning
 
