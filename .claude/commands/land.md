@@ -64,7 +64,7 @@ issue text: who observes the problem, and where.
 | The symptom is seen… | Proof |
 |---|---|
 | inside the tenant's namespaces — install, upgrade, RBAC, NetworkPolicy, a credential rendered where it shouldn't be | `make up-tenant` from this branch, then the matching `verify-*` target |
-| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then the controlplane journey that exercises it, `make -C "$ALLODIUM_ROOT/controlplane" <target>` (it reads that checkout's `test/e2e/.env.local-kind`): `e2e-dataplane` (agent, warehouses, Spark, SQL), `e2e-metering` (usage samples), `e2e-browser` (UI paths), `e2e-provisioning` (tenant creation). Never `e2e-test`: it runs `down up` and destroys the shared stack |
+| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then the e2e journey that exercises it, through controlplane's wrapper `make -C "$ALLODIUM_ROOT/controlplane" <target>` (it reads `$ALLODIUM_ROOT/e2e/.env.local-kind`, made from that checkout's `.env.local-kind.example`): `e2e-dataplane` (agent, warehouses, Spark, SQL), `e2e-metering` (usage samples), `e2e-browser` (UI paths), `e2e-provisioning` (tenant creation). Never `e2e-test`: it runs `down up` and destroys the shared stack |
 | nowhere at runtime — a module input's validation, CI config, docs | no live proof applies: show the issue's "Done when" with `helm template` / `terraform validate` output, and say why |
 
 This repo's own proof — the tenant install and its `verify-*` target, or the
@@ -140,9 +140,10 @@ anyway, and record what is owed:
   The follow-up is workable once this PR merges; its blocker sitting in In
   Review, waiting on that proof, does not hold it.
 
-Before recording proof as owed, list in the PR body each controlplane journey
-you checked — every `Test*Journey` and `TestBrowser*` in controlplane's
-`test/e2e/` (`grep -n '^func Test' test/e2e/*_test.go`) — with one line
+Before recording proof as owed, list in the PR body each e2e journey
+you checked — every `Test*Journey` and `TestBrowser*` in the e2e checkout
+(`cd "$ALLODIUM_ROOT/e2e" && grep -nE '^func Test([A-Za-z0-9]*Journey|Browser)' *_test.go`;
+its other tests are unit tests) — with one line
 on why it does not exercise the symptom. If one does, run it. A journey that
 covers the symptom only in part is run, and the uncovered part recorded as
 owed — not skipped.
