@@ -21,8 +21,7 @@ control-plane credential.
   token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
   wildcard Ingress for `*.<dataplane_domain>`. It is the single entry point
   for browser traffic: it checks each request's access token and DPoP proof
-  against your tenant identity (`jwt_issuer`, `jwt_audience`, `jwks_uri` or
-  `jwks_json`) and routes it by hostname: `wh-<id>.<dataplane_domain>` to
+  against your tenant identity (`jwt_issuer`, `jwt_audience`, `jwks_uri`) and routes it by hostname: `wh-<id>.<dataplane_domain>` to
   that warehouse, `catalog.<dataplane_domain>` to Polaris. It is always
   installed, so the identity inputs are required.
 - NetworkPolicies that keep the engines behind the gateway: Trino warehouse
@@ -135,7 +134,7 @@ provider "helm" {
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
-| `jwks_uri` or `jwks_json` | The keys the access tokens are signed with; set at least one. `jwks_uri` is the HTTPS JWKS endpoint, fetched live so key rotation needs no redeploy (see "Egress"). `jwks_json` is a static JWKS document as a raw JSON string (RFC 7517), PUBLIC keys only. `jwks_uri` takes precedence when both are set. The plan fails when neither is set. Polaris validates users' tokens on the catalog route (`catalog.<dataplane_domain>`) only with a live `jwks_uri`: with `jwks_json` alone, warehouses work but every catalog request is refused with 401. |
+| `jwks_uri` | The HTTPS JWKS endpoint the access tokens are signed with, fetched live so key rotation needs no redeploy (see "Egress"). Required: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. `jwks_json`, a static JWKS document (RFC 7517, PUBLIC keys only), may be set alongside it but cannot replace it. |
 | `catalog_admin_group` | The IdP group that administers the catalog from day one, like a Databricks metastore admin (e.g. `lakehouse-admins`). Your own choice, set in your `terraform.tfvars`: the control plane neither stores nor issues it. 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |

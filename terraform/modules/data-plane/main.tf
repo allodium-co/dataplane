@@ -189,15 +189,15 @@ resource "helm_release" "pl_compute" {
           host    = local.postgres_host
           port    = 5432
         }
-        # Polaris verifies the user tokens the gateway forwards from
-        # catalog.<dataplane_domain> against the same tenant identity and CA
-        # as the agent's compute.jwt below; the chart refuses to render when
-        # they differ. Polaris can only fetch keys from a URL, so it is on
-        # exactly when jwks_uri is set. With only jwks_json, catalog requests
-        # through the gateway get 401 from Polaris. Trimmed because Polaris
-        # uses these verbatim while the chart compares the agent's trimmed.
+        # Polaris verifies the user tokens the gateway forwards, from
+        # catalog.<dataplane_domain> and, through Trino, from warehouse SQL,
+        # against the same tenant identity and CA as the agent's compute.jwt
+        # below; the chart refuses to render when they differ. Always on:
+        # warehouses read the catalog as each user, and jwks_uri, the one key
+        # source Polaris can use, is required. Trimmed because Polaris uses
+        # these verbatim while the chart compares the agent's trimmed.
         oidc = {
-          enabled     = trimspace(var.jwks_uri) != ""
+          enabled     = true
           issuer      = trimspace(var.jwt_issuer)
           audience    = trimspace(var.jwt_audience)
           jwksUri     = trimspace(var.jwks_uri)
@@ -312,15 +312,4 @@ resource "helm_release" "pl_compute" {
   # The agent pod mounts control_plane_ca when it is set; installing before
   # the Secret exists would leave the pod stuck on a failed mount.
   depends_on = [helm_release.pl_storage, kubernetes_secret.agent_token, kubernetes_secret.control_plane_ca]
-
-  lifecycle {
-    # Checked here because it spans two variables, which a variable's own
-    # validation can't do before Terraform 1.9. The gateway always renders,
-    # and it can verify no token without signing keys; the chart would fail
-    # the same way, but only after Terraform has started the install.
-    precondition {
-      condition     = var.jwks_uri != "" || var.jwks_json != ""
-      error_message = "Set jwks_uri (the tenant's live JWKS endpoint, e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs) or jwks_json (a static JWKS document). The data-plane auth gateway verifies every browser request's access token, so it needs the keys that sign them. Both come from the allodium-<workspace>.auto.tfvars file the control plane issues."
-    }
-  }
 }

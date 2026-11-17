@@ -206,9 +206,10 @@ gateway:
   # polaris.catalog.adminGroup only, /api/allodium/v1/groups, which lists
   # and creates the principal roles that stand for IdP groups. Also off when
   # polaris.catalog.enabled or polaris.identitySync.principal.enabled is false,
-  # since nothing then provisions the credential. When turning it off here,
-  # set polaris.identitySync.principal.enabled to false as well, so the admin
-  # principal is not created for nothing.
+  # since nothing then provisions the credential. Required whenever the
+  # gateway renders (gateway.domain set): warehouses read the catalog as each
+  # user, which needs the user's principal and assignments to be current, so
+  # turning it off then fails the render.
   identitySync:
     enabled: true
   ingress:

@@ -84,7 +84,7 @@ tests:
       - hasDocuments:
           count: 3
 
-  - it: fails when Polaris OIDC is off, since every catalog user would get 401
+  - it: fails when Polaris OIDC is off, since every catalog request and warehouse query would fail
     set:
       <<: *live
       polaris.oidc.enabled: false
@@ -148,29 +148,47 @@ tests:
           errorPattern: "polaris.oidc.caSecretRef.key \"ca.crt\" must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.key \"bundle.pem\""
 
   # --- Static JWKS -------------------------------------------------------------
+  # Warehouses read the catalog as each querying user, and Polaris can verify
+  # a user's token only with keys it fetches from a URL, so a static JWKS may
+  # accompany the live one but never replace it.
 
-  - it: renders the gateway with a static JWKS when Polaris OIDC is off
-    # Polaris can't use a static key set, so the catalog route answers 401,
-    # but warehouses must keep working.
+  - it: renders a static JWKS alongside the live one
+    set:
+      <<: *live
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+
+  - it: fails with a static JWKS alone when Polaris OIDC is off
     set:
       <<: *live
       allodium-agent.compute.jwt.jwksUri: ""
       allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
       polaris.oidc.enabled: false
     template: templates/gateway-valkey.yaml
-    asserts:
-      - hasDocuments:
-          count: 3
+    asserts: &staticFails
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.jwt.jwksUri is empty"
 
-  - it: fails with a static JWKS when Polaris OIDC is on
+  - it: fails with a static JWKS alone when Polaris OIDC is on
     set:
       <<: *live
       allodium-agent.compute.jwt.jwksUri: ""
       allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
     template: templates/gateway-valkey.yaml
-    asserts:
-      - failedTemplate:
-          errorPattern: "polaris.oidc.enabled is true but the tenant's keys are a static"
+    asserts: *staticFails
+
+  - it: fails with a static JWKS alone and the identity sync off
+    set:
+      <<: *live
+      allodium-agent.compute.jwt.jwksUri: ""
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+      gateway.identitySync.enabled: false
+      polaris.oidc.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts: *staticFails
 
   # --- Identity sync off -------------------------------------------------------
   # Polaris activates every assigned role when a token activates none, so it
@@ -199,42 +217,34 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts: *syncOffFails
 
-  - it: renders with the gateway's identity sync off when Polaris OIDC is off
-    # The catalog route then answers 401; warehouses are unaffected.
+  # Turning Polaris OIDC off does not escape the sync requirement: the gateway
+  # needs Polaris OIDC for every warehouse query, so the render fails on that.
+
+  - it: fails with the gateway's identity sync off and Polaris OIDC off
     set:
       <<: *live
       gateway.identitySync.enabled: false
       polaris.oidc.enabled: false
     template: templates/gateway-valkey.yaml
-    asserts: &renders
-      - hasDocuments:
-          count: 3
+    asserts: &oidcOffFails
+      - failedTemplate:
+          errorPattern: "jwksUri is set but polaris.oidc.enabled is false"
 
-  - it: renders with the Polaris bootstrap job off when Polaris OIDC is off
+  - it: fails with the Polaris bootstrap job off and Polaris OIDC off
     set:
       <<: *live
       polaris.catalog.enabled: false
       polaris.oidc.enabled: false
     template: templates/gateway-valkey.yaml
-    asserts: *renders
+    asserts: *oidcOffFails
 
-  - it: renders with the sync principal off when Polaris OIDC is off
+  - it: fails with the sync principal off and Polaris OIDC off
     set:
       <<: *live
       polaris.identitySync.principal.enabled: false
       polaris.oidc.enabled: false
     template: templates/gateway-valkey.yaml
-    asserts: *renders
-
-  - it: renders with a static JWKS and the identity sync off when Polaris OIDC is off
-    set:
-      <<: *live
-      allodium-agent.compute.jwt.jwksUri: ""
-      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
-      gateway.identitySync.enabled: false
-      polaris.oidc.enabled: false
-    template: templates/gateway-valkey.yaml
-    asserts: *renders
+    asserts: *oidcOffFails
 
   # --- Gateway off -------------------------------------------------------------
 

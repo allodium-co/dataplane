@@ -217,21 +217,21 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set. Limitation: Polaris can only fetch keys from a URL, so with jwks_json alone it does not verify user tokens and every catalog request through the auth gateway (catalog.<dataplane_domain>) gets 401. The Trino warehouses and Spark Connect clusters are unaffected. Use jwks_uri to serve the catalog to browsers."
+  description = "Optional raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, alongside jwks_uri. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. It cannot replace jwks_uri: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. jwks_uri takes precedence wherever both could be used."
   type        = string
   default     = ""
   nullable    = false
 }
 
 variable "jwks_uri" {
-  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). The auth gateway, Trino warehouses and Spark Connect clusters fetch the signing keys live from it, so key rotation needs no redeploy. Takes precedence over jwks_json when both are supplied. Set this or jwks_json; empty when jwks_json is set."
+  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). Required. The auth gateway, Polaris, the Trino warehouses and Spark Connect clusters fetch the signing keys live from it, so key rotation needs no redeploy. Polaris needs it to verify each user's token: warehouses read the catalog as the querying user. Takes precedence over jwks_json when both are supplied."
   type        = string
   default     = ""
   nullable    = false
 
   validation {
-    condition     = var.jwks_uri == "" || can(regex("^https://", var.jwks_uri))
-    error_message = "jwks_uri must be empty or an https:// URL"
+    condition     = can(regex("^https://[^/]", var.jwks_uri))
+    error_message = "jwks_uri must be set to the https:// URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). Warehouses read the catalog as each querying user, so Polaris must verify every user's token, and it can only fetch the signing keys from a URL; jwks_json alone is not enough. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
   }
 }
 
