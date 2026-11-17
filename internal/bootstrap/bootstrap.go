@@ -11,6 +11,7 @@ package bootstrap
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/allodium-co/dataplane/internal/executor"
@@ -187,8 +188,14 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		return executor.Config{}, err
 	}
 
+	sparkPullPolicy, err := envPullPolicy(getenv, "SPARK_IMAGE_PULL_POLICY")
+	if err != nil {
+		return executor.Config{}, err
+	}
+
 	return executor.Config{
 		SparkImage:             getenv("SPARK_IMAGE"),
+		SparkImagePullPolicy:   sparkPullPolicy,
 		SparkServiceAccount:    getenv("SPARK_SERVICE_ACCOUNT"),
 		TrinoImage:             getenv("TRINO_IMAGE"),
 		IcebergRestURL:         getenv("ICEBERG_REST_URL"),
@@ -269,6 +276,18 @@ func envBool(getenv func(string) string, key string) (bool, error) {
 		return false, fmt.Errorf("invalid boolean env var %s=%q: %w", key, v, err)
 	}
 	return b, nil
+}
+
+// envPullPolicy reads an optional Kubernetes imagePullPolicy env var. Unset or
+// empty is returned as empty (the executor then defaults it); a value
+// Kubernetes would reject is an error at startup rather than a Deployment the
+// API server refuses on every cluster create.
+func envPullPolicy(getenv func(string) string, key string) (string, error) {
+	v := getenv(key)
+	if v != "" && !slices.Contains(executor.ValidImagePullPolicies, v) {
+		return "", fmt.Errorf("invalid image pull policy env var %s=%q: want one of %v", key, v, executor.ValidImagePullPolicies)
+	}
+	return v, nil
 }
 
 // readOptionalFile reads the file at the path named by an optional env var

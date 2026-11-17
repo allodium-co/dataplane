@@ -1,4 +1,4 @@
-# Spark Connect server image — Spark 4.0 with Iceberg + S3A pre-staged.
+# Spark Connect server image — Spark with Iceberg + S3A pre-staged.
 #
 # Replaces the old spark-livy image. No Livy; Spark Connect gRPC server
 # runs on port 15002.
@@ -13,17 +13,18 @@ FROM apache/spark:4.1.0
 
 USER root
 
-# Spark 4.0 bundles Hadoop 3.4.x — use matching hadoop-aws.
+# The Spark base image bundles Hadoop 3.4.x — use matching hadoop-aws.
 ARG HADOOP_AWS_VERSION=3.4.1
 # AWS SDK versions
 ARG AWS_SDK_V2_VERSION=2.29.52
 ARG AWS_SDK_VERSION=1.12.565
-# Delta Lake for Spark 4.0 / Scala 2.13
+# Delta Lake for Scala 2.13
 ARG DELTA_VERSION=4.3.0
 # Unity Catalog Spark connector
 # (removed — platform now uses Polaris Iceberg REST exclusively)
-# Apache Iceberg — Spark 4.1 runtime + AWS bundle (S3FileIO) for the Polaris
-# REST catalog. 1.11.0 is the first Iceberg release with Spark 4.1 support.
+# Apache Iceberg — Spark runtime + AWS bundle (S3FileIO) for the Polaris
+# REST catalog. The runtime artifact must be built for the base image's Spark
+# minor version; internal/executor/spark_image_test.go enforces that.
 ARG ICEBERG_VERSION=1.11.0
 ARG ICEBERG_SPARK_RUNTIME=iceberg-spark-runtime-4.1_2.13
 
@@ -57,7 +58,7 @@ RUN apt-get update -qq && \
 # Install all PySpark Connect runtime dependencies in one shot.
 # pyspark[connect] pulls pandas, pyarrow, grpcio, grpcio-status, protobuf,
 # google-auth and their transitive requirements at the correct versions.
-RUN pip3 install --no-cache-dir "pyspark[connect]==4.0.0"
+RUN pip3 install --no-cache-dir "pyspark[connect]==4.1.0"
 
 ENV SPARK_HOME=/opt/spark
 

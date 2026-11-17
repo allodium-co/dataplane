@@ -14,11 +14,18 @@ const (
 	sparkConnectPort = 15002
 )
 
+// ValidImagePullPolicies are the values Kubernetes accepts for a container's
+// imagePullPolicy.
+var ValidImagePullPolicies = []string{"Always", "IfNotPresent", "Never"}
+
 type Config struct {
-	Namespace           string
-	TenantID            string
-	SparkImage          string
-	SparkServiceAccount string
+	Namespace  string
+	TenantID   string
+	SparkImage string
+	// SparkImagePullPolicy is the imagePullPolicy of the Spark driver and,
+	// through spark-defaults, of its executors. Empty means IfNotPresent.
+	SparkImagePullPolicy string
+	SparkServiceAccount  string
 	// SparkExecutorServiceAccount is the ServiceAccount Spark executor pods
 	// run as. It must differ from SparkServiceAccount and hold no RBAC: user
 	// code (UDFs) runs on the executors, while the driver's account may
@@ -248,4 +255,12 @@ func (e *Executor) applyResource(ctx context.Context, collectionPath, name strin
 		return fmt.Errorf("POST %s returned %d", collectionPath, status)
 	}
 	return nil
+}
+
+// sparkImagePullPolicy is the configured pull policy, IfNotPresent when unset.
+func (c Config) sparkImagePullPolicy() string {
+	if c.SparkImagePullPolicy == "" {
+		return "IfNotPresent"
+	}
+	return c.SparkImagePullPolicy
 }

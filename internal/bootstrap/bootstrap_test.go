@@ -124,6 +124,45 @@ func boolField(cfg Config, boolVar string) bool {
 	}
 }
 
+func TestLoadConfig_SparkImagePullPolicy(t *testing.T) {
+	tests := []struct {
+		value   string // "" means unset
+		want    string
+		wantErr bool
+	}{
+		{value: "", want: ""},
+		{value: "Always", want: "Always"},
+		{value: "IfNotPresent", want: "IfNotPresent"},
+		{value: "Never", want: "Never"},
+		{value: "always", wantErr: true},
+		{value: "Sometimes", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["SPARK_IMAGE_PULL_POLICY"] = tt.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("LoadConfig() with SPARK_IMAGE_PULL_POLICY=%q: got nil error", tt.value)
+				}
+				if !strings.Contains(err.Error(), "SPARK_IMAGE_PULL_POLICY") {
+					t.Errorf("error = %q, want it to name SPARK_IMAGE_PULL_POLICY", err.Error())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.SparkImagePullPolicy != tt.want {
+				t.Errorf("Executor.SparkImagePullPolicy = %q, want %q", cfg.Executor.SparkImagePullPolicy, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_CAFile(t *testing.T) {
 	t.Run("absent leaves CABundlePEM nil", func(t *testing.T) {
 		env := validEnv()

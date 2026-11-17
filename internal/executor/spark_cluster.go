@@ -224,6 +224,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 		"spark.master=%s\n"+
 			"spark.submit.deployMode=client\n"+
 			"spark.kubernetes.container.image=%s\n"+
+			"spark.kubernetes.container.image.pullPolicy=%s\n"+
 			"spark.kubernetes.authenticate.driver.serviceAccountName=%s\n"+
 			"spark.kubernetes.namespace=%s\n"+
 			"spark.executor.instances=%d\n"+
@@ -245,12 +246,13 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 			"spark.hadoop.fs.s3a.aws.credentials.provider=org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider\n"+
 			"spark.hadoop.fs.s3a.path.style.access=true\n"+
 			"spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem\n"+
-			"spark.jars=/opt/spark/jars/hadoop-aws-3.4.1.jar,/opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar,/opt/spark/jars/iceberg-spark-runtime-4.0_2.13-1.10.2.jar,/opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar\n"+
-			"spark.driver.extraClassPath=/opt/spark/jars/hadoop-aws-3.4.1.jar:/opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar:/opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar\n"+
+			// No spark.jars or extraClassPath: everything in /opt/spark/jars is
+			// already on the driver's and executors' classpath, so the image
+			// build is the only place a jar version is named.
 			"spark.jars.ivy=/tmp/.ivy\n"+
 			"spark.driver.extraJavaOptions=-Divy.cache.dir=/tmp/.ivy -Divy.home=/tmp/.ivy -Daws.region=%s\n",
 		k8sMaster,
-		e.cfg.SparkImage, e.cfg.SparkServiceAccount, e.cfg.Namespace,
+		e.cfg.SparkImage, e.cfg.sparkImagePullPolicy(), e.cfg.SparkServiceAccount, e.cfg.Namespace,
 		instances, memory, cores,
 		cat, cat, cat, e.cfg.IcebergRestURL, cat, cat,
 		cat, e.cfg.SparkIcebergCredential, cat, e.cfg.IcebergScope,
@@ -372,7 +374,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 	sparkContainer := map[string]any{
 		"name":            pre,
 		"image":           e.cfg.SparkImage,
-		"imagePullPolicy": "IfNotPresent",
+		"imagePullPolicy": e.cfg.sparkImagePullPolicy(),
 		"command":         []string{"/bin/bash", "-c"},
 		"args":            []string{startCmd},
 		"env": append([]map[string]any{

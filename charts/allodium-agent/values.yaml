@@ -93,6 +93,11 @@ compute:
   # spawns the matching pinned Spark Connect image. Set to a full ref to
   # override (e.g. the local-kind overlay's localhost/*-built image).
   sparkImage: ""
+  # sparkImagePullPolicy: imagePullPolicy of the Spark Connect driver and, via
+  # spark-defaults, of its executors. One of Always, IfNotPresent, Never; the
+  # agent refuses to start on anything else. IfNotPresent suits the published
+  # image and an image loaded into kind by tag alike.
+  sparkImagePullPolicy: IfNotPresent
   # sparkServiceAccount: the ServiceAccount spawned Spark Connect drivers run
   # as. With rbac.create, templates/spark-rbac.yaml creates it under this name
   # with a namespace-scoped Role for managing executor pods, and nothing else;

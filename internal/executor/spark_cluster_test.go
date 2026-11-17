@@ -339,6 +339,34 @@ func TestSparkCluster_DriverPullsMissingImage(t *testing.T) {
 	t.Fatal("no deployment posted")
 }
 
+// TestSparkImagePullPolicy pins that one setting drives both the driver's
+// container and, through spark-defaults, every executor pod.
+func TestSparkImagePullPolicy(t *testing.T) {
+	for _, tt := range []struct{ name, configured, want string }{
+		{"default is IfNotPresent", "", "IfNotPresent"},
+		{"configured value is used", "Always", "Always"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := isolationTestExecutor().cfg
+			cfg.SparkImagePullPolicy = tt.configured
+			e := newTestExecutor(cfg)
+			c := domain.SparkClusterSpec{ID: "abc12345"}
+
+			dep := e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{})
+			podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			driver := podSpec["containers"].([]map[string]any)[0]
+			if driver["imagePullPolicy"] != tt.want {
+				t.Errorf("driver imagePullPolicy = %v, want %s", driver["imagePullPolicy"], tt.want)
+			}
+
+			defaults := scConfigMapData(t, e)["spark-defaults.conf"]
+			if want := "spark.kubernetes.container.image.pullPolicy=" + tt.want + "\n"; !strings.Contains(defaults, want) {
+				t.Errorf("spark-defaults missing %q:\n%s", want, defaults)
+			}
+		})
+	}
+}
+
 func assertSparkConfigMapHasNoCredentials(t *testing.T, body []byte) {
 	t.Helper()
 	var cm struct {
