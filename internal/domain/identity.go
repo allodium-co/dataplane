@@ -747,7 +747,7 @@ const maxConfigMapKeyLen = 253
 var trinoKIDPattern = regexp.MustCompile(`^[-_a-zA-Z0-9]+$`)
 
 // jwk is the subset of RFC 7517/7518 fields needed to turn a signing key into
-// a PEM public key. Unknown fields (alg, x5c, x5t, …) are ignored.
+// a PEM public key or a publicJWK. Unknown fields (x5c, x5t, …) are ignored.
 type jwk struct {
 	Kty string `json:"kty"`
 	Use string `json:"use"`
