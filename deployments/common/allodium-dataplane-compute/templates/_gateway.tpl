@@ -173,9 +173,10 @@ key: {{ $ref.key | default "ca.crt" | quote }}
 {{- /*
 The verifier's Polaris identity sync, as YAML (catalogHost, polarisUrl,
 secretName), or empty when it is off. After verifying a request for
-catalog.<domain>, the verifier creates the user's Polaris principal and sets
-its principal-role assignments, using the gateway-identity-sync credential the
-Polaris bootstrap job writes into the catalog-credentials Secret.
+catalog.<domain>, or a statement submitted to a warehouse, the verifier
+creates the user's Polaris principal and sets its principal-role assignments,
+using the gateway-identity-sync credential the Polaris bootstrap job writes
+into the catalog-credentials Secret.
 
 Off when gateway.identitySync.enabled is false, and also when the Polaris side
 will never write that credential: the bootstrap job is off

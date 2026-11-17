@@ -391,7 +391,7 @@ func wantCORSPolicy() map[string]any {
 			"x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, " +
 			"x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, " +
 			"x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, " +
-			"x-trino-resource-estimate, x-trino-extra-credential, x-trino-query-data-encoding",
+			"x-trino-resource-estimate, x-trino-query-data-encoding",
 		"expose_headers": "www-authenticate, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, " +
 			"x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, " +
 			"x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, " +

@@ -192,10 +192,13 @@ gateway:
         memory: 32Mi
       limits:
         memory: 128Mi
-  # Polaris identity sync for catalog.<domain>. After verifying a request for
-  # that host, the verifier creates the user's Polaris principal and sets its
-  # principal-role assignments, so Polaris knows the user before the request
-  # reaches it. The verifier, and only the verifier, gets the
+  # Polaris identity sync. After verifying a request for catalog.<domain>, or
+  # a statement submitted to a warehouse, the verifier creates the user's
+  # Polaris principal and sets its principal-role assignments, so Polaris
+  # knows the user before it sees their token. Both kinds of request are
+  # refused with 503 while Polaris is unreachable, or before the bootstrap job
+  # has written the credential, because a stale assignment is never assumed
+  # fine. The verifier, and only the verifier, gets the
   # gateway-identity-sync credential from polaris-catalog-credentials. That
   # principal holds service_admin, full Polaris administration, since Polaris
   # has no narrower grant for managing principals. The same credential

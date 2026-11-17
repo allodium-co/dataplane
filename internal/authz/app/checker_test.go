@@ -336,6 +336,9 @@ func assertAllowed(t *testing.T, d domain.Decision, req domain.Request) {
 	if d.SetHeaders["authorization"] != "Bearer "+token {
 		t.Fatal("authorization is not the access token as Bearer")
 	}
+	if d.SetHeaders["x-trino-extra-credential"] != "token="+token {
+		t.Fatal("the extra credential is not the verified access token")
+	}
 	if !slices.Equal(d.RemoveHeaders, []string{"dpop", "x-trino-user", "x-trino-original-user"}) {
 		t.Fatalf("RemoveHeaders = %v", d.RemoveHeaders)
 	}
@@ -544,6 +547,24 @@ func newSyncingChecker(t *testing.T, store IdentityStore, rs ReplayStore, buf *b
 	return c
 }
 
+// onMethod sends s with method, with a proof signed for that method.
+func onMethod(s scenario, method string) scenario {
+	req, proof := s.req, s.proof
+	s.req = func(r *domain.Request) {
+		r.Method = method
+		if req != nil {
+			req(r)
+		}
+	}
+	s.proof = func(c map[string]any) {
+		c["htm"] = strings.ToUpper(method)
+		if proof != nil {
+			proof(c)
+		}
+	}
+	return s
+}
+
 func TestCheckIdentitySync(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -569,10 +590,20 @@ func TestCheckIdentitySync(t *testing.T) {
 		{name: "no groups claim syncs no roles",
 			s:         scenario{host: catalogHost},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42"}},
-		{name: "warehouse host never syncs",
-			s: scenario{token: setClaim("groups", []string{"analysts"})}},
-		{name: "another subdomain of the catalog host never syncs",
-			s: scenario{host: "x." + catalogHost, token: setClaim("groups", []string{"analysts"})}},
+		{name: "catalog host GET syncs too",
+			s:         onMethod(scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}, "GET"),
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "warehouse statement syncs the token's sub and groups",
+			s:         scenario{token: setClaim("groups", []string{"analysts"})},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "warehouse result page never syncs",
+			s: onMethod(scenario{token: setClaim("groups", []string{"analysts"})}, "GET")},
+		{name: "warehouse cancel never syncs",
+			s: onMethod(scenario{token: setClaim("groups", []string{"analysts"})}, "DELETE")},
+		{name: "another subdomain of the catalog host is not the catalog",
+			s: onMethod(scenario{host: "x." + catalogHost, token: setClaim("groups", []string{"analysts"})}, "GET")},
+		{name: "warehouse statement without sub", s: scenario{token: func(c map[string]any) { delete(c, "sub") }},
+			reason: domain.ReasonTokenMalformed},
 		{name: "catalog host without sub", s: scenario{host: catalogHost, token: func(c map[string]any) { delete(c, "sub") }},
 			reason: domain.ReasonTokenMalformed},
 		{name: "catalog host with a request that fails verification", s: scenario{host: catalogHost, token: setClaim("iss", "https://evil.example.com")},
@@ -601,45 +632,54 @@ func TestCheckIdentitySync(t *testing.T) {
 // Polaris unavailable fails closed: an error from any store method denies
 // with 503, is logged without credential material, and is not cached.
 func TestCheckIdentitySyncUnavailableFailsClosed(t *testing.T) {
-	for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
-		t.Run(method, func(t *testing.T) {
-			store := newFakeStore("analysts", "engineers")
-			store.assigned["user-42"] = []string{"engineers"}
-			store.errs[method] = errors.New("polaris: 503 Service Unavailable")
-			var buf bytes.Buffer
-			c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
-			req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+	// A POST to the catalog host, and to a warehouse, where a POST submits a
+	// statement: both must sync, so both fail closed.
+	for _, target := range []string{catalogHost, host} {
+		for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
+			t.Run(target+"/"+method, func(t *testing.T) {
+				testSyncUnavailableFailsClosed(t, target, method)
+			})
+		}
+	}
+}
 
-			d := c.Check(context.Background(), req)
+func testSyncUnavailableFailsClosed(t *testing.T, target, method string) {
+	t.Helper()
+	store := newFakeStore("analysts", "engineers")
+	store.assigned["user-42"] = []string{"engineers"}
+	store.errs[method] = errors.New("polaris: 503 Service Unavailable")
+	var buf bytes.Buffer
+	c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
+	req := scenario{host: target, token: setClaim("groups", []string{"analysts"})}.build(t)
 
-			if d.Allow || d.Reason != domain.ReasonIdentitySyncUnavailable || d.Status != 503 || d.WWWAuthenticate != "" {
-				t.Fatalf("decision = %+v, want deny 503 identity_sync_unavailable", d)
-			}
-			if d.SetHeaders != nil || d.RemoveHeaders != nil {
-				t.Fatalf("deny rewrites headers: %+v", d)
-			}
-			out := buf.String()
-			if !strings.Contains(out, "reason=identity_sync_unavailable") || !strings.Contains(out, "503 Service Unavailable") {
-				t.Fatalf("log = %q, want the reason and the store's error", out)
-			}
-			token := req.Authorization[len("DPoP "):]
-			for _, secret := range []string{token, req.DPoP, strings.Split(token, ".")[1], strings.Split(req.DPoP, ".")[1]} {
-				if strings.Contains(out, secret) {
-					t.Fatalf("log leaks credential material: %q", out)
-				}
-			}
+	d := c.Check(context.Background(), req)
 
-			// Nothing was cached: a fresh request syncs again.
-			delete(store.errs, method)
-			store.takeCalls()
-			fresh := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"}), proof: setClaim("jti", "proof-2")}.build(t)
-			if d := c.Check(context.Background(), fresh); !d.Allow {
-				t.Fatalf("retry denied: %+v", d)
-			}
-			if len(store.takeCalls()) == 0 {
-				t.Fatal("retry made no store calls")
-			}
-		})
+	if d.Allow || d.Reason != domain.ReasonIdentitySyncUnavailable || d.Status != 503 || d.WWWAuthenticate != "" {
+		t.Fatalf("decision = %+v, want deny 503 identity_sync_unavailable", d)
+	}
+	if d.SetHeaders != nil || d.RemoveHeaders != nil {
+		t.Fatalf("deny rewrites headers: %+v", d)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "reason=identity_sync_unavailable") || !strings.Contains(out, "503 Service Unavailable") {
+		t.Fatalf("log = %q, want the reason and the store's error", out)
+	}
+	token := req.Authorization[len("DPoP "):]
+	for _, secret := range []string{token, req.DPoP, strings.Split(token, ".")[1], strings.Split(req.DPoP, ".")[1]} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("log leaks credential material: %q", out)
+		}
+	}
+
+	// Nothing was cached: a fresh request syncs again.
+	delete(store.errs, method)
+	store.takeCalls()
+	fresh := scenario{host: target, token: setClaim("groups", []string{"analysts"}), proof: setClaim("jti", "proof-2")}.build(t)
+	if d := c.Check(context.Background(), fresh); !d.Allow {
+		t.Fatalf("retry denied: %+v", d)
+	}
+	if len(store.takeCalls()) == 0 {
+		t.Fatal("retry made no store calls")
 	}
 }
 

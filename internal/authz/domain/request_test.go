@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -92,8 +93,18 @@ func TestAllow(t *testing.T) {
 	if !d.Allow || d.Status != 0 || d.Reason != "" || d.WWWAuthenticate != "" || d.Subject != "user-42" {
 		t.Fatalf("unexpected decision %+v", d)
 	}
-	if len(d.SetHeaders) != 1 || d.SetHeaders["authorization"] != "Bearer a.b.c" {
-		t.Fatalf("SetHeaders = %v", d.SetHeaders)
+	wantSet := map[string]string{ //nolint:gosec // a test token, not a credential
+		"authorization":            "Bearer a.b.c",
+		"x-trino-extra-credential": "token=a.b.c",
+	}
+	if !maps.Equal(d.SetHeaders, wantSet) {
+		t.Fatalf("SetHeaders = %v, want %v", d.SetHeaders, wantSet)
+	}
+	// A set header already replaces what the client sent. Listing it for
+	// removal too is unnecessary, and depending on the order Envoy applies
+	// the two lists it could strip the gateway's own value.
+	if slices.Contains(d.RemoveHeaders, "x-trino-extra-credential") {
+		t.Fatalf("RemoveHeaders = %v must not remove the header the gateway sets", d.RemoveHeaders)
 	}
 	want := []string{"dpop", "x-trino-user", "x-trino-original-user"}
 	if !slices.Equal(d.RemoveHeaders, want) {

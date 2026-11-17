@@ -66,8 +66,9 @@ const (
 	ReasonProofReplayed          Reason = "proof_replayed"
 	ReasonReplayStoreUnavailable Reason = "replay_store_unavailable"
 	ReasonKeySourceUnavailable   Reason = "key_source_unavailable"
-	// ReasonIdentitySyncUnavailable is a catalog request whose principal and
-	// role assignments could not be brought in line with the token.
+	// ReasonIdentitySyncUnavailable is a request bound for Polaris, a catalog
+	// request or a warehouse statement, whose principal and role assignments
+	// could not be brought in line with the token.
 	ReasonIdentitySyncUnavailable Reason = "identity_sync_unavailable"
 )
 
@@ -178,11 +179,24 @@ func challenge(reason Reason, cfg Config) string {
 // impersonation headers are stripped because access policy belongs to the
 // customer and is enforced in the catalog: a user must never choose the
 // identity Trino runs a query as.
+//
+// The same verified token also goes to Trino as the extra credential
+// "token", which is the bearer Trino presents to Polaris for the query's
+// catalog calls when its catalog runs with session=USER, so Polaris
+// authorizes the querying user. Trino does not tie that credential to the
+// user it authenticated, so only the gateway may set it: set headers
+// overwrite every value the client sent, so no client-supplied extra
+// credential survives, whatever its name. It is set on every allowed request,
+// whatever the host: one that is not a warehouse ignores it, and it carries
+// nothing the request's Authorization header does not.
 func Allow(token AccessToken) Decision {
 	return Decision{
-		Allow:      true,
-		Subject:    token.Subject,
-		SetHeaders: map[string]string{"authorization": "Bearer " + token.raw},
+		Allow:   true,
+		Subject: token.Subject,
+		SetHeaders: map[string]string{
+			"authorization":            "Bearer " + token.raw,
+			trinoExtraCredentialHeader: trinoTokenCredential + "=" + token.raw,
+		},
 		RemoveHeaders: []string{
 			"dpop",
 			"x-trino-user",
@@ -190,6 +204,16 @@ func Allow(token AccessToken) Decision {
 		},
 	}
 }
+
+// trinoExtraCredentialHeader carries Trino's per-query extra credentials as
+// comma-separated name=value pairs. The gateway's value is a single pair, and
+// Precheck has already refused a token containing a comma or whitespace.
+const trinoExtraCredentialHeader = "x-trino-extra-credential" //nolint:gosec // a header name, not a credential value
+
+// trinoTokenCredential is the extra credential the Iceberg REST catalog, in
+// a user session, uses as the bearer token for Polaris instead of exchanging
+// one of its own.
+const trinoTokenCredential = "token"
 
 // Credentials are the raw access token and DPoP proof a request carries,
 // after the structural checks Precheck makes.
