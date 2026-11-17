@@ -158,13 +158,13 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Static JWKS of the workspace's realm (PUBLIC keys); from the downloaded tfvars. Empty when jwks_uri is set."
+  description = "Optional static JWKS of the workspace's realm (PUBLIC keys), alongside jwks_uri; from the downloaded tfvars."
   type        = string
   default     = ""
 }
 
 variable "jwks_uri" {
-  description = "Live JWKS endpoint of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>/protocol/openid-connect/certs; from the downloaded tfvars. Empty when jwks_json is set."
+  description = "Live JWKS endpoint of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>/protocol/openid-connect/certs; required; from the downloaded tfvars."
   type        = string
   default     = ""
 }

@@ -438,8 +438,8 @@ spec:
 # 9c. Allow the auth GATEWAY to fetch the same JWKS live. The verifier
 #     sidecar checks every browser request's access token and, with a live
 #     JWKS URI, fetches the keys itself, so it needs the same destination as
-#     #9. Rendered under the same condition, and only with the gateway: a
-#     static jwksJson is handed to the verifier directly and needs no egress.
+#     #9. Rendered under the same condition, and only with the gateway,
+#     which always has a live jwksUri.
 #     The rule covers the whole gateway pod, so Envoy shares it, on the
 #     control-plane port only.
 #     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production

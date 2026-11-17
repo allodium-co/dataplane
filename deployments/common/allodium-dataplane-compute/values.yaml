@@ -8,13 +8,12 @@ polaris:
   # tokens the gateway forwards from catalog.<gateway.domain>. Helm can't pass
   # the agent's identity down to Polaris, so when the gateway renders the
   # render fails unless polaris.oidc matches it:
-  #   - allodium-agent.compute.jwt.jwksUri set: oidc.enabled true, and
-  #     oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's;
-  #     oidc.caSecretRef equal to allodium-agent.controlPlaneTlsCaBundleSecretRef.
-  #   - only a static allodium-agent.compute.jwt.jwksJson: oidc.enabled false.
-  #     Polaris can only fetch keys from a URL, so in this mode every catalog
-  #     request through the gateway gets 401 from Polaris. Warehouses keep
-  #     working; serving the catalog to browsers needs a live jwksUri.
+  #   allodium-agent.compute.jwt.jwksUri must be set, and oidc.enabled true
+  #   with oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's
+  #   and oidc.caSecretRef equal to allodium-agent.controlPlaneTlsCaBundleSecretRef.
+  #   Warehouses read the catalog as each querying user, so Polaris must verify
+  #   every user's token, and it can only fetch keys from a URL: a static
+  #   jwksJson may accompany jwksUri but cannot replace it.
   # Without the gateway there is no constraint.
   # This chart owns the policy for who may reach Polaris
   # (templates/networkpolicies.yaml #14), because only it knows the auth

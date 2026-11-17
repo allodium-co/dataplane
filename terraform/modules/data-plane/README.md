@@ -128,7 +128,7 @@ provider "helm" {
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
 | `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
-| `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name resolves to and, when `jwks_uri` is set, what its (Keycloak) host resolves to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
+| `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name and the `jwks_uri` (Keycloak) host resolve to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent and the Polaris bootstrap Job may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6), or the control-plane / API load-balancer CIDR on a managed cluster. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
@@ -177,8 +177,8 @@ No secret or credential value is exposed as an output.
 The data plane runs default-deny egress. The agent is allowed to dial out
 only to the CIDR(s) in `control_plane_cidrs` — the IP block your
 `control_plane_endpoint` DNS name resolves to (its ingress / load-balancer).
-When `jwks_uri` is set, the coordinators of the Trino warehouses the agent
-runs, the Spark Connect drivers and the auth gateway may also reach those
+The coordinators of the Trino warehouses the agent runs, the Spark Connect
+drivers, Polaris and the auth gateway may also reach those
 same CIDR(s), on the same port, to fetch the JWKS from the control plane's
 Keycloak; workers stay blocked. If the `jwks_uri`
 host resolves to a different address than `control_plane_endpoint`, add its

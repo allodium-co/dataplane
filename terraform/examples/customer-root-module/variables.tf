@@ -109,13 +109,13 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Static JWKS (PUBLIC keys) the tokens are signed with, empty when jwks_uri is set (from your downloaded allodium-<workspace>.auto.tfvars)"
+  description = "Optional static JWKS (PUBLIC keys) alongside jwks_uri, which it cannot replace (from your downloaded allodium-<workspace>.auto.tfvars)"
   type        = string
   default     = ""
 }
 
 variable "jwks_uri" {
-  description = "Live JWKS endpoint the tokens' signing keys are fetched from, empty when jwks_json is set (from your downloaded allodium-<workspace>.auto.tfvars)"
+  description = "Live JWKS endpoint the tokens' signing keys are fetched from; required (from your downloaded allodium-<workspace>.auto.tfvars)"
   type        = string
   default     = ""
 }
