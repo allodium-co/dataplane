@@ -182,6 +182,43 @@ func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[stri
 	return coordConfig, extra
 }
 
+// whAccessControlProperties turns on Trino's file-based system access control
+// with whAccessRules as its policy. Only the coordinator mounts it: access
+// control is checked where queries are analysed, and workers analyse none.
+const whAccessControlProperties = "access-control.name=file\nsecurity.config-file=" + whAccessRulesPath + "\n"
+
+const whAccessRulesPath = "/etc/trino/rules.json"
+
+// whAccessRules allows everything in Trino except running as another user.
+//
+// What a user may read or write is decided by Polaris alone, through the
+// catalog, and Trino must not become a second policy store. Every section is
+// therefore allowed explicitly: file-based access control denies some of them
+// (CALL procedures, for one) when a rules file leaves them out, which Trino's
+// default allow-all does not.
+//
+// Impersonation is the one denial. Under allow-all, a user who authenticated
+// with their own token can name anyone else, with the X-Trino-User header or
+// SET SESSION AUTHORIZATION, and run the query as them. The gateway strips the
+// header but cannot see SQL, so Trino has to refuse both itself. Naming
+// yourself is not impersonation, so Trino never checks it and it keeps
+// working. new_user is a regular expression, which is why no rule tries to
+// allow "the same user": a pattern built from a user name would also match
+// other names.
+const whAccessRules = `{
+  "catalogs": [{"allow": "all"}],
+  "schemas": [{"owner": true}],
+  "tables": [{"privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP", "GRANT_SELECT"]}],
+  "functions": [{"privileges": ["EXECUTE", "GRANT_EXECUTE", "OWNERSHIP"]}],
+  "procedures": [{"privileges": ["EXECUTE"]}],
+  "system_session_properties": [{"allow": true}],
+  "catalog_session_properties": [{"allow": true}],
+  "system_information": [{"allow": ["read", "write"]}],
+  "authorization": [{"original_user": ".*", "new_user": ".*", "allow": true}],
+  "impersonation": [{"original_user": ".*", "new_user": ".*", "allow": false}]
+}
+`
+
 func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	// Heap is guaranteed >= 1 by WarehouseSpec.Validate (the control plane resolves
 	// t-shirt sizes to concrete numbers and rejects a zero heap), so there is no
@@ -230,6 +267,9 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 		"log.properties":       "io.trino=INFO\n",
 		"tpch.properties":      "connector.name=tpch\n",
 		"lakehouse.properties": lakehouse,
+		// Coordinator only, see buildWhCoordDeployment.
+		"access-control.properties": whAccessControlProperties,
+		"rules.json":                whAccessRules,
 	}
 	for k, v := range coordAuthData {
 		data[k] = v
@@ -291,6 +331,8 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/log.properties", "subPath": "log.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
+		{"name": "config", "mountPath": "/etc/trino/access-control.properties", "subPath": "access-control.properties"},
+		{"name": "config", "mountPath": whAccessRulesPath, "subPath": "rules.json"},
 	}
 	env := e.s3CredentialEnv()
 	if auth.enabled {

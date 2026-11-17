@@ -76,7 +76,7 @@ controlPlaneTokenSecret:
 
 # Optional Spark / Iceberg / S3 config passed to the executor.
 compute:
-  trinoImage: "trinodb/trino:469"
+  trinoImage: "trinodb/trino:484"
   # sparkImageRepository: the published Spark Connect image the agent uses to
   # spawn named Spark Connect clusters, built from images/spark-connect.
   # .github/workflows/publish-spark-connect-image.yml pushes to

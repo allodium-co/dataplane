@@ -668,14 +668,14 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 }
 
 // trinoKeyIDPlaceholder is the token Trino replaces with the JWT header's `kid`
-// in http-server.authentication.jwt.key-file before loading the file. Trino 469's
+// in http-server.authentication.jwt.key-file before loading the file. Trino's
 // FileSigningKeyLocator matches the literal "${KID}"; any other spelling (e.g.
 // "$KEYID", which some docs summaries give) makes Trino treat the path as ONE
 // static key file, fail to load it at startup, and crash with "Unknown signing
 // key ID".
 const trinoKeyIDPlaceholder = "${KID}"
 
-// trinoJWKTrustStoreProperty points the HTTP client Trino 469's JWT
+// trinoJWKTrustStoreProperty points the HTTP client Trino's JWT
 // authenticator uses for JWKS fetches at a trust store. Airlift's HTTP client
 // accepts a PEM CA bundle at this path.
 const trinoJWKTrustStoreProperty = "jwk.http-client.trust-store-path"

@@ -78,7 +78,7 @@ services:
       retries: 20
 
   trino:
-    image: ${TRINO_IMAGE:-trinodb/trino:469}
+    image: ${TRINO_IMAGE:-trinodb/trino:484}
     depends_on:
       polaris:
         condition: service_healthy
