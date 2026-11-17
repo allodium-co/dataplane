@@ -22,7 +22,8 @@ const (
 	// configHashAnnotation on the coordinator Deployment records the hash of
 	// every resource the warehouse was created from (warehouseConfigHash). It
 	// lets WarehouseConfigStale tell a warehouse running an older rendering
-	// apart from a current one with the single GET WarehousePhase already makes.
+	// apart from a current one with one GET of the coordinator Deployment, the
+	// same object WarehousePhase reads.
 	configHashAnnotation = "allodium.io/config-hash"
 )
 
