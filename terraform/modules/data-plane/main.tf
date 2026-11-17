@@ -155,6 +155,10 @@ resource "helm_release" "pl_compute" {
   version    = var.chart_version
   namespace  = kubernetes_namespace.pl_compute.metadata[0].name
   timeout    = 600
+  # The Polaris catalog bootstrap Job is a release resource. Its failure must
+  # fail the apply, naming the Job, instead of surfacing as a timeout on
+  # install or not at all on upgrade, where nothing else waits on it.
+  wait_for_jobs = true
 
   values = [
     yamlencode({

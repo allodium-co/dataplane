@@ -26,8 +26,11 @@ tests:
       - equal:
           path: metadata.name
           value: RELEASE-NAME-polaris-bootstrap-7
-      - isNotNullOrEmpty:
+      # Must outlast the module's 600s install wait: Helm aborts the wait when
+      # a Job it watches is deleted, and the log has to survive to be read.
+      - equal:
           path: spec.ttlSecondsAfterFinished
+          value: 86400
 
   - it: keeps the revision suffix when the release name is long
     template: templates/job-bootstrap-catalog.yaml
@@ -46,6 +49,229 @@ tests:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'if \[ "\$TRIES" -ge [0-9]+ \]; then'
+
+  - it: fails the release instead of retrying in place
+    # Helm's wait_for_jobs fails a release only once status.failed exceeds
+    # backoffLimit. Under OnFailure a failed attempt is a container restart,
+    # status.failed never moves, and the apply just times out.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.restartPolicy
+          value: Never
+      - equal:
+          path: spec.backoffLimit
+          value: 3
+
+  - it: puts the failing stage in the pod's termination message
+    # kubectl get/describe pod then shows why an attempt failed, without the
+    # log.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].terminationMessagePolicy
+          value: FallbackToLogsOnError
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)on_exit\(\) \{.*ERROR: bootstrap failed during \[\$STAGE\].*echo "\$msg" > /dev/termination-log.*\}\s+trap on_exit EXIT'
+
+  # --- Catalog bootstrap management API calls -------------------------------------
+  # Rendered with every principal and the admin group, so each call site is
+  # present.
+
+  - it: never ignores the result of a call
+    # An ignored grant failure leaves a principal whose credential works and
+    # so is never re-provisioned, but which holds no grants.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '\|\|\s*(true|:)'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'set -x|set -[a-wyz]*x'
+
+  - it: makes every management API write through the checked helper
+    # The only curl calls with a literal method are the token requests and
+    # the Secret PATCH to the apiserver; a bare curl write would skip the
+    # status check.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(-X|--request)\s+(PUT|POST|DELETE|PATCH|GET)\s+"(\$API/api/management|\$ADMIN_ROLE_URL)'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(-X|--request)\s+(PUT|DELETE|GET)\b'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '_api_r=\$\(curl -s -w ''\\n%\{http_code\}'' "\$@" "\$_api_u"\) \|\| _api_rc=\$\?'
+
+  - it: accepts only 2xx or a listed code from a call, and reports anything else
+    # Transport failures (HTTP 000, curl's exit code) count as failures. The
+    # error names method, path, status and response body, never the request
+    # body, which can carry credentials.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)if \[ "\$_api_rc" -eq 0 \]; then\s+case "\$_api_code" in\s+2\?\?\) printf ''%s\\n'' "\$_api_out"; return 0 ;;\s+esac\s+case " \$_api_ok " in\s+\*" \$_api_code "\*\) printf ''%s\\n'' "\$_api_out"; return 0 ;;'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'echo "ERROR: \$_api_m \$\{_api_u#"\$API"\} returned HTTP \$_api_code\$_api_why: \$_api_out" >&2\s+return 1'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'echo[^\n]*\$\{?_api_b'
+
+  - it: tolerates 409 only when creating a role
+    # Polaris answers a repeated role create with 409, but a repeated grant
+    # with a duplicate-key 500, so grants and assignments are read first
+    # rather than tolerated.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'create_if_absent\(\) \{\s+api POST "\$1" "\$2" 409 >/dev/null \|\| return 1\s+\}'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api (PUT|DELETE|GET) [^\n]* 409'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'create_if_absent "\$API/api/management/v1/principal-roles" ''\{"principalRole":\{"name":"trino-catalog-reader"\}\}'''
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'create_if_absent "\$API/api/management/v1/catalogs/\$CATALOG/catalog-roles" ''\{"catalogRole":\{"name":"trino_reader"\}\}'''
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'create_if_absent "\$API/api/management/v1/principal-roles" ''\{"principalRole":\{"name":"spark-catalog-writer"\}\}'''
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'create_if_absent "\$API/api/management/v1/catalogs/\$CATALOG/catalog-roles" ''\{"catalogRole":\{"name":"spark_writer"\}\}'''
+
+  - it: tolerates only 404 when deleting a principal before recreating it
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/principals/\$TRINO_CLIENT_ID" "" 404 >/dev/null'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/principals/\$SPARK_CLIENT_ID" "" 404 >/dev/null'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/principals/\$IDENTITY_SYNC_CLIENT_ID" "" 404 >/dev/null'
+
+  - it: reads grants and role links before writing them
+    # A repeated grant or assignment 500s on Polaris's JDBC store, so each
+    # helper writes only what the read did not list.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)ensure_grant\(\) \{\s+_eg_url="\$API/api/management/v1/catalogs/\$CATALOG/catalog-roles/\$1/grants"\s+_eg_have=\$\(api GET "\$_eg_url"\) \|\| return 1.*already granted.*return 0\s+fi\s+api PUT "\$_eg_url" "\{\\"type\\":\\"catalog\\",\\"privilege\\":\\"\$2\\"\}" >/dev/null \|\| return 1'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)ensure_principal_role\(\) \{\s+_epr_url="\$API/api/management/v1/principals/\$1/principal-roles"\s+_epr_have=\$\(api GET "\$_epr_url"\) \|\| return 1\s+if listed "\$_epr_have" "\$2"; then.*return 0\s+fi\s+api PUT "\$_epr_url" "\{\\"principalRole\\":\{\\"name\\":\\"\$2\\"\}\}" >/dev/null \|\| return 1'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)ensure_catalog_role\(\) \{\s+_ecr_url="\$API/api/management/v1/principal-roles/\$1/catalog-roles/\$CATALOG"\s+_ecr_have=\$\(api GET "\$_ecr_url"\) \|\| return 1\s+if listed "\$_ecr_have" "\$2"; then.*return 0\s+fi\s+api PUT "\$_ecr_url" "\{\\"catalogRole\\":\{\\"name\\":\\"\$2\\"\}\}" >/dev/null \|\| return 1'
+
+  - it: ensures every grant and role link of the catalog_admin and engine roles
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_grant catalog_admin CATALOG_MANAGE_CONTENT$'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'for PRIV in TABLE_READ_DATA TABLE_READ_PROPERTIES TABLE_LIST \\\s+NAMESPACE_LIST NAMESPACE_READ_PROPERTIES \\\s+VIEW_LIST VIEW_READ_PROPERTIES; do\s+ensure_grant trino_reader "\$PRIV"\s+done'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_principal_role "\$TRINO_CLIENT_ID" trino-catalog-reader$'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_catalog_role trino-catalog-reader trino_reader$'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_grant spark_writer CATALOG_MANAGE_CONTENT$'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_principal_role "\$SPARK_CLIENT_ID" spark-catalog-writer$'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_catalog_role spark-catalog-writer spark_writer$'
+
+  - it: grants each principal its roles before storing its credential
+    # A failed grant then fails the attempt before the new credential reaches
+    # the Secret. The stored one no longer authenticates, since the principal
+    # was recreated, so the retry provisions the principal and its grants
+    # again instead of skipping it.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)if \[ "\$NEED_PROVISION" = "1" \]; then.*api DELETE "\$API/api/management/v1/principals/\$TRINO_CLIENT_ID".*ensure_principal_role "\$TRINO_CLIENT_ID".*ensure_grant trino_reader.*ensure_catalog_role trino-catalog-reader trino_reader\s+(#[^\n]*\s+)*write_credential Trino trino-credential "\$GEN_ID:\$GEN_SEC"\s+fi'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)write_credential Trino .*(ensure_[a-z_]+|create_if_absent) [^\n]*(trino|TRINO)'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)if \[ "\$SPARK_NEED_PROVISION" = "1" \]; then.*api DELETE "\$API/api/management/v1/principals/\$SPARK_CLIENT_ID".*ensure_principal_role "\$SPARK_CLIENT_ID".*ensure_grant spark_writer.*ensure_catalog_role spark-catalog-writer spark_writer\s+write_credential Spark spark-credential "\$SGEN_ID:\$SGEN_SEC"\s+fi'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)write_credential Spark .*(ensure_[a-z_]+|create_if_absent) [^\n]*(spark|SPARK)'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)if \[ "\$IDSYNC_NEED_PROVISION" = "1" \]; then.*api DELETE "\$API/api/management/v1/principals/\$IDENTITY_SYNC_CLIENT_ID".*ensure_principal_role "\$IDENTITY_SYNC_CLIENT_ID" service_admin\s+write_credential identity-sync identity-sync-credential "\$IGEN_ID:\$IGEN_SEC"\s+fi'
+
+  - it: re-provisions a stored credential only when Polaris rejects it
+    # A Polaris blip (000, 5xx, a timeout) must fail the attempt, not rotate a
+    # credential that may still work.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)stored_credential_valid\(\) \{.*case "\$_sc_code" in\s+200\)\s+[^\n]*\n\s+return 0 ;;\s+400\|401\|403\)\s+[^\n]*\n\s+return 1 ;;\s+esac\s+echo "ERROR: [^\n]*" >&2\s+exit 1\s+\}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if stored_credential_valid Trino "\$\{TRINO_CURRENT_CREDENTIAL:-\}"; then\s+NEED_PROVISION=0'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if stored_credential_valid Spark "\$\{SPARK_CURRENT_CREDENTIAL:-\}"; then\s+SPARK_NEED_PROVISION=0'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if stored_credential_valid identity-sync "\$\{IDENTITY_SYNC_CURRENT_CREDENTIAL:-\}"; then\s+IDSYNC_NEED_PROVISION=0'
+
+  - it: names the root-secret key when Polaris refuses the root credential
+    # A root secret that differs from the one the Polaris database was
+    # bootstrapped with otherwise shows only as a failed token request.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalogCredentials.secretName: my-catalog-creds
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)case "\$TCODE" in.*?400\|401\|403\).*?Polaris refused the root credential \(HTTP \$TCODE\) read from Secret my-catalog-creds, key root-secret\..*?restore the original root secret into key root-secret of Secret my-catalog-creds.*?exit 1 ;;\s+\*\)'
+      # Neither the secret nor the token is printed; a response body is
+      # printed only for a non-2xx answer, which carries no token.
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'echo[^\n]*\$\{?(CLIENT_SECRET|TOKEN)\b'
+
+  - it: points at the apiserver CIDRs when a credential cannot be stored
+    # HTTP 000 from the Secret PATCH means the apiserver was unreachable,
+    # nearly always a networkPolicy.apiServer.cidrs that misses its endpoints.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)if \[ "\$_wc_code" = "000" \]; then\s+echo "[^"]*networkPolicy\.apiServer\.cidrs[^"]*api_server_cidrs'
 
   # --- Gateway identity-sync principal ------------------------------------------
 
@@ -69,13 +295,14 @@ tests:
                 key: identity-sync-credential
                 optional: true
       # Without the role the credential authenticates but can manage no
-      # principal, so the assignment must fail the job rather than be ignored.
+      # principal, so the assignment goes through the checked helper, which
+      # fails the job rather than ignoring a refusal.
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '(?m)curl -sf --fail-with-body -o /dev/null \\\s+-H "Authorization: Bearer \$TOKEN" \\\s+-H "Content-Type: application/json" \\\s+-X PUT "\$API/api/management/v1/principals/\$IDENTITY_SYNC_CLIENT_ID/principal-roles" \\\s+-d ''\{"principalRole":\{"name":"service_admin"\}\}''$'
+          pattern: '(?m)^\s*ensure_principal_role "\$IDENTITY_SYNC_CLIENT_ID" service_admin$'
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '\\"identity-sync-credential\\":\\"\$IGEN_ID:\$IGEN_SEC\\"'
+          pattern: '(?m)^\s*write_credential identity-sync identity-sync-credential "\$IGEN_ID:\$IGEN_SEC"$'
 
   - it: needs the bootstrap ServiceAccount for the identity-sync principal alone
     # The job writes the captured credential back into the Secret, so it
@@ -157,9 +384,11 @@ tests:
           content:
             name: CATALOG_ADMIN_ROLE_JSON
             value: '{"principalRole":{"name":"data-admins","properties":{"allodium.idp-group":"true"}}}'
+      # Created with no tolerated error code: a 409 would mean a role of that
+      # name appeared since the read, and it may not be marked.
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '-X POST "\$API/api/management/v1/principal-roles" \\\s+-d "\$CATALOG_ADMIN_ROLE_JSON"'
+          pattern: '(?m)^\s*api POST "\$API/api/management/v1/principal-roles" "\$CATALOG_ADMIN_ROLE_JSON" >/dev/null$'
       # An existing role is used only if already marked, never rewritten.
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
@@ -167,9 +396,11 @@ tests:
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '-X PUT "\$ADMIN_ROLE_URL" '
+      # Assigned only when absent: Polaris answers a repeated assignment with
+      # a duplicate-key 500.
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '-X PUT "\$ADMIN_ROLE_URL/catalog-roles/\$CATALOG" \\\s+-d ''\{"catalogRole":\{"name":"catalog_admin"\}\}'''
+          pattern: '(?m)^\s*ensure_catalog_role "\$CATALOG_ADMIN_GROUP" catalog_admin$'
 
   - it: handles the catalog admin group after every credential is written
     # A refusal in the admin-group block must not stop a fresh install's
@@ -201,7 +432,7 @@ tests:
     asserts:
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '-X DELETE "\$(ADMIN_ROLE_URL|API/api/management/v1/principal-roles)'
+          pattern: '(-X|api) DELETE "\$(ADMIN_ROLE_URL|API/api/management/v1/principal-roles)'
 
   - it: passes the group to the shell only through the environment, JSON-encoded
     template: templates/job-bootstrap-catalog.yaml

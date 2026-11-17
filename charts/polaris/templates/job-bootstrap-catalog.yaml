@@ -18,8 +18,9 @@
 # ---------------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog, grants the catalog_admin role
 # manage rights and gives that role to catalog.adminGroup, via the Polaris
-# management API. Idempotent (skips what already exists). Mirrors the
-# upstream polaris-setup container.
+# management API. Idempotent: every write first checks for, or tolerates,
+# what already exists, and any other answer from Polaris fails the attempt.
+# Mirrors the upstream polaris-setup container.
 #
 # A release resource, not a hook, so it runs alongside the install that waits
 # on its credentials. Named per revision: a Job's pod template is immutable.
@@ -31,14 +32,26 @@ metadata:
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
 spec:
-  ttlSecondsAfterFinished: 120
+  # With restartPolicy Never each failed attempt is a failed pod, which is
+  # what Helm's wait_for_jobs counts: it fails the release only once
+  # status.failed > backoffLimit. Under OnFailure a failed attempt is a
+  # container restart, status.failed never moves, and the apply waits out
+  # its whole timeout instead of reporting the failure. Each attempt also
+  # keeps its own pod and log.
+  backoffLimit: 3
+  # Must outlast the install's wait (the Terraform module's timeout = 600):
+  # Helm aborts the wait when a Job it is watching has been deleted. A day
+  # leaves time to read the log. Helm deletes the Job on the next upgrade
+  # anyway: its name carries the revision, so the new release no longer
+  # contains it.
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       labels:
         {{- include "polaris.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: bootstrap
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       {{- if $capture }}
       serviceAccountName: {{ include "polaris.fullname" . }}-bootstrap
       {{- end }}
@@ -46,6 +59,10 @@ spec:
         - name: bootstrap
           image: "{{ .Values.catalog.image.repository }}:{{ .Values.catalog.image.tag }}"
           imagePullPolicy: {{ .Values.catalog.image.pullPolicy }}
+          # The EXIT trap writes the failing stage to /dev/termination-log, so
+          # kubectl get/describe pod shows why an attempt failed; the log tail
+          # stands in if the script dies before the trap can write.
+          terminationMessagePolicy: FallbackToLogsOnError
           env:
             - name: API
               value: {{ include "polaris.apiUrl" . | quote }}
@@ -110,12 +127,177 @@ spec:
 
               # Bounded curl timeouts + a stage tracker so a blocked egress
               # (Polaris or the apiserver) fails FAST with a diagnosable line
-              # instead of a silent ~2min hang -> bare exit 28 (af9z.29). The
-              # wrapper applies to every curl below; STAGE names the operation
-              # in flight and the EXIT trap prints it on any non-zero exit.
+              # instead of a silent ~2min hang -> bare exit 28. The wrapper
+              # applies to every curl below; STAGE names the operation in
+              # flight and the EXIT trap prints it on any non-zero exit, also
+              # into the termination message the pod status shows.
               curl() { command curl --connect-timeout 5 --max-time 30 "$@"; }
               STAGE="startup"
-              trap 'rc=$?; [ "$rc" -ne 0 ] && echo "ERROR: bootstrap failed during [$STAGE] (curl/exit code $rc)" >&2' EXIT
+              on_exit() {
+                rc=$?
+                if [ "$rc" -ne 0 ]; then
+                  msg="ERROR: bootstrap failed during [$STAGE] (curl/exit code $rc); the pod log has the details"
+                  echo "$msg" >&2
+                  if [ -w /dev/termination-log ]; then
+                    echo "$msg" > /dev/termination-log
+                  fi
+                fi
+              }
+              trap on_exit EXIT
+
+              # api METHOD URL [BODY] [EXTRA_OK_CODES]
+              # One Polaris management API call as the root principal. Prints
+              # the response body on 2xx or on one of EXTRA_OK_CODES (a
+              # space-separated list). Any other answer, a transport failure
+              # (HTTP 000) included, prints the method, path, status and
+              # response body to stderr and returns 1. The request body is
+              # never printed: some requests carry credentials. Callers in an
+              # if or || run with errexit off, hence the explicit returns.
+              api() {
+                _api_m=$1 _api_u=$2 _api_b=${3:-} _api_ok=${4:-}
+                set -- -X "$_api_m" -H "Authorization: Bearer $TOKEN"
+                if [ -n "$_api_b" ]; then
+                  set -- "$@" -H "Content-Type: application/json" -d "$_api_b"
+                fi
+                _api_rc=0
+                _api_r=$(curl -s -w '\n%{http_code}' "$@" "$_api_u") || _api_rc=$?
+                _api_code=$(printf '%s\n' "$_api_r" | tail -n 1)
+                _api_out=$(printf '%s\n' "$_api_r" | sed '$d')
+                if [ "$_api_rc" -eq 0 ]; then
+                  case "$_api_code" in
+                    2??) printf '%s\n' "$_api_out"; return 0 ;;
+                  esac
+                  case " $_api_ok " in
+                    *" $_api_code "*) printf '%s\n' "$_api_out"; return 0 ;;
+                  esac
+                  _api_why=""
+                else
+                  _api_why=" (curl exit $_api_rc)"
+                fi
+                echo "ERROR: $_api_m ${_api_u#"$API"} returned HTTP $_api_code$_api_why: $_api_out" >&2
+                return 1
+              }
+
+              # listed JSON NAME: true when NAME is a "name" value in JSON.
+              listed() {
+                _ls_re=$(printf '%s' "$2" | sed 's/[][\\.*^$+?(){}|]/\\&/g')
+                printf '%s\n' "$1" | grep -Eq "\"name\"[[:space:]]*:[[:space:]]*\"$_ls_re\""
+              }
+
+              # create_if_absent URL BODY: creates a role; 409 means it
+              # already exists. Polaris answers a repeated create with 409,
+              # so that is the only error it tolerates.
+              create_if_absent() {
+                api POST "$1" "$2" 409 >/dev/null || return 1
+              }
+
+              # Polaris's JDBC store answers a repeated grant or role
+              # assignment with a duplicate-key 500, not a 409, so these read
+              # what is there and write only what is missing. Every read and
+              # write must return 2xx.
+
+              # ensure_grant CATALOG_ROLE PRIVILEGE: a catalog-level grant.
+              ensure_grant() {
+                _eg_url="$API/api/management/v1/catalogs/$CATALOG/catalog-roles/$1/grants"
+                _eg_have=$(api GET "$_eg_url") || return 1
+                # One grant object per line; a namespace or table grant of
+                # the same privilege does not count.
+                if printf '%s\n' "$_eg_have" | tr '{}' '\n\n' \
+                    | grep -E '"type"[[:space:]]*:[[:space:]]*"catalog"' \
+                    | grep -Eq "\"privilege\"[[:space:]]*:[[:space:]]*\"$2\""; then
+                  echo "$2 already granted to catalog role $1."
+                  return 0
+                fi
+                api PUT "$_eg_url" "{\"type\":\"catalog\",\"privilege\":\"$2\"}" >/dev/null || return 1
+                echo "Granted $2 to catalog role $1."
+              }
+
+              # ensure_principal_role PRINCIPAL PRINCIPAL_ROLE
+              ensure_principal_role() {
+                _epr_url="$API/api/management/v1/principals/$1/principal-roles"
+                _epr_have=$(api GET "$_epr_url") || return 1
+                if listed "$_epr_have" "$2"; then
+                  echo "Principal role $2 already assigned to $1."
+                  return 0
+                fi
+                api PUT "$_epr_url" "{\"principalRole\":{\"name\":\"$2\"}}" >/dev/null || return 1
+                echo "Principal role $2 assigned to $1."
+              }
+
+              # ensure_catalog_role PRINCIPAL_ROLE CATALOG_ROLE: on $CATALOG.
+              ensure_catalog_role() {
+                _ecr_url="$API/api/management/v1/principal-roles/$1/catalog-roles/$CATALOG"
+                _ecr_have=$(api GET "$_ecr_url") || return 1
+                if listed "$_ecr_have" "$2"; then
+                  echo "Catalog role $2 on $CATALOG already assigned to $1."
+                  return 0
+                fi
+                api PUT "$_ecr_url" "{\"catalogRole\":{\"name\":\"$2\"}}" >/dev/null || return 1
+                echo "Catalog role $2 on $CATALOG assigned to $1."
+              }
+
+              # token_request CLIENT_ID CLIENT_SECRET: prints the token
+              # endpoint's response body, then a last line with the HTTP
+              # status, 000 when the exchange did not complete.
+              token_request() {
+                if ! _tr_r=$(curl -s -w '\n%{http_code}' \
+                    -X POST "$API/api/catalog/v1/oauth/tokens" \
+                    --data-urlencode "grant_type=client_credentials" \
+                    --data-urlencode "client_id=$1" \
+                    --data-urlencode "client_secret=$2" \
+                    --data-urlencode "scope=PRINCIPAL_ROLE:ALL"); then
+                  printf '\n000\n'
+                  return 0
+                fi
+                printf '%s\n' "$_tr_r"
+              }
+
+              # stored_credential_valid LABEL CLIENT_ID:CLIENT_SECRET
+              # Returns 0 when the stored credential still authenticates and 1
+              # when it is empty or Polaris rejects it, so the caller
+              # re-provisions. Any other answer (000, 5xx, a timeout) exits: a
+              # Polaris blip must not rotate a working credential.
+              stored_credential_valid() {
+                if [ -z "$2" ]; then
+                  echo "No stored $1 credential."
+                  return 1
+                fi
+                _sc_code=$(token_request "${2%%:*}" "${2#*:}" | tail -n 1)
+                case "$_sc_code" in
+                  200)
+                    echo "Stored $1 credential still valid, skipping provisioning."
+                    return 0 ;;
+                  400|401|403)
+                    echo "Stored $1 credential rejected (HTTP $_sc_code), re-provisioning."
+                    return 1 ;;
+                esac
+                echo "ERROR: checking the stored $1 credential returned HTTP $_sc_code; not re-provisioning a credential that may still be valid." >&2
+                exit 1
+              }
+
+              # write_credential LABEL KEY CLIENT_ID:CLIENT_SECRET: stores the
+              # credential under KEY in the shared Secret via the apiserver.
+              # The value is never printed.
+              write_credential() {
+                STAGE="writing $1 credential to Secret $CREDENTIAL_SECRET_NAME via apiserver (needs egress to kubernetes.default.svc)"
+                _wc_tok=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                _wc_ns=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
+                _wc_rc=0
+                _wc_code=$(curl -s -o /dev/null -w "%{http_code}" \
+                  -X PATCH "https://kubernetes.default.svc/api/v1/namespaces/$_wc_ns/secrets/$CREDENTIAL_SECRET_NAME" \
+                  -H "Authorization: Bearer $_wc_tok" \
+                  -H "Content-Type: application/strategic-merge-patch+json" \
+                  --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                  -d "{\"stringData\":{\"$2\":\"$3\"}}") || _wc_rc=$?
+                if [ "$_wc_rc" -ne 0 ] || [ "$_wc_code" != "200" ]; then
+                  echo "ERROR: failed to write $1 credential to Secret $CREDENTIAL_SECRET_NAME (HTTP $_wc_code, curl exit $_wc_rc)" >&2
+                  if [ "$_wc_code" = "000" ]; then
+                    echo "The apiserver was unreachable: check that networkPolicy.apiServer.cidrs (the Terraform module's api_server_cidrs) lists the API server's endpoint addresses." >&2
+                  fi
+                  return 1
+                fi
+                echo "$1 principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
+              }
 
               STAGE="waiting for Polaris readiness"
               # Bounded, so a Polaris that never comes up fails the attempt and
@@ -133,59 +315,57 @@ spec:
               done
               echo "Polaris is ready."
 
-              STAGE="obtaining OAuth token from Polaris ($API)"
+              STAGE="obtaining OAuth token for the root principal from Polaris ($API)"
               echo "Obtaining OAuth token..."
-              TOKEN=$(curl -s -X POST "$API/api/catalog/v1/oauth/tokens" \
-                --data-urlencode "grant_type=client_credentials" \
-                --data-urlencode "client_id=$CLIENT_ID" \
-                --data-urlencode "client_secret=$CLIENT_SECRET" \
-                --data-urlencode "scope=PRINCIPAL_ROLE:ALL" \
-                | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4)
+              TRESP=$(token_request "$CLIENT_ID" "$CLIENT_SECRET")
+              TCODE=$(printf '%s\n' "$TRESP" | tail -n 1)
+              case "$TCODE" in
+                2??)
+                  TOKEN=$(printf '%s\n' "$TRESP" | grep -o '"access_token":"[^"]*"' | cut -d'"' -f4) ;;
+                400|401|403)
+                  # The root secret is whatever Polaris stored when its
+                  # database was bootstrapped; the Secret is only a copy.
+                  echo "ERROR: Polaris refused the root credential (HTTP $TCODE) read from Secret {{ .Values.catalogCredentials.secretName }}, key root-secret." >&2
+                  echo "The Polaris database was most likely bootstrapped with a different root secret: that Secret was recreated (for example by changing the compute namespace) while Postgres kept its data." >&2
+                  echo "Fix: restore the original root secret into key root-secret of Secret {{ .Values.catalogCredentials.secretName }}, then run the install again." >&2
+                  exit 1 ;;
+                *)
+                  echo "ERROR: Polaris's token endpoint returned HTTP $TCODE: $(printf '%s\n' "$TRESP" | sed '$d')" >&2
+                  exit 1 ;;
+              esac
               if [ -z "$TOKEN" ]; then
-                echo "ERROR: failed to obtain token" >&2
+                echo "ERROR: no access token in Polaris's token response (HTTP $TCODE)" >&2
                 exit 1
               fi
 
               STAGE="checking/creating catalog $CATALOG"
-              CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                -H "Authorization: Bearer $TOKEN" \
-                "$API/api/management/v1/catalogs/$CATALOG")
-              if [ "$CODE" = "200" ]; then
+              EXISTING_CATALOGS=$(api GET "$API/api/management/v1/catalogs")
+              if listed "$EXISTING_CATALOGS" "$CATALOG"; then
                 echo "Catalog $CATALOG already exists, skipping creation."
               else
                 echo "Creating catalog $CATALOG..."
-                curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/catalogs" \
-                  -d '{
-                        "catalog": {
-                          "name": "{{ .Values.catalog.name }}",
-                          "type": "INTERNAL",
-                          "properties": {
-                            "default-base-location": "{{ .Values.catalog.warehouse }}"
-                          },
-                          "storageConfigInfo": {
-                            "storageType": "S3",
-                            "allowedLocations": ["{{ .Values.catalog.warehouse }}/*"],
-                            "endpoint": "{{ $ext }}",
-                            "endpointInternal": "{{ .Values.s3.endpoint }}",
-                            "pathStyleAccess": {{ .Values.s3.pathStyleAccess }},
-                            "region": "{{ .Values.s3.region }}"
-                          }
+                api POST "$API/api/management/v1/catalogs" '{
+                      "catalog": {
+                        "name": "{{ .Values.catalog.name }}",
+                        "type": "INTERNAL",
+                        "properties": {
+                          "default-base-location": "{{ .Values.catalog.warehouse }}"
+                        },
+                        "storageConfigInfo": {
+                          "storageType": "S3",
+                          "allowedLocations": ["{{ .Values.catalog.warehouse }}/*"],
+                          "endpoint": "{{ $ext }}",
+                          "endpointInternal": "{{ .Values.s3.endpoint }}",
+                          "pathStyleAccess": {{ .Values.s3.pathStyleAccess }},
+                          "region": "{{ .Values.s3.region }}"
                         }
-                      }'
+                      }
+                    }' >/dev/null
                 echo "Catalog $CATALOG created."
               fi
 
               STAGE="granting CATALOG_MANAGE_CONTENT to catalog_admin"
-              echo "Granting CATALOG_MANAGE_CONTENT to catalog_admin..."
-              curl -sf --fail-with-body \
-                -H "Authorization: Bearer $TOKEN" \
-                -H "Content-Type: application/json" \
-                -X PUT \
-                "$API/api/management/v1/catalogs/$CATALOG/catalog-roles/catalog_admin/grants" \
-                -d '{"type":"catalog","privilege":"CATALOG_MANAGE_CONTENT"}' || true
+              ensure_grant catalog_admin CATALOG_MANAGE_CONTENT
 
               {{- if .Values.trino.principal.enabled }}
               # ---------------------------------------------------------------
@@ -199,32 +379,17 @@ spec:
               # ---------------------------------------------------------------
               STAGE="verifying stored Trino credential"
               NEED_PROVISION=1
-              if [ -n "${TRINO_CURRENT_CREDENTIAL:-}" ]; then
-                CUR_ID="${TRINO_CURRENT_CREDENTIAL%%:*}"
-                CUR_SEC="${TRINO_CURRENT_CREDENTIAL#*:}"
-                CUR_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                  -X POST "$API/api/catalog/v1/oauth/tokens" \
-                  --data-urlencode "grant_type=client_credentials" \
-                  --data-urlencode "client_id=$CUR_ID" \
-                  --data-urlencode "client_secret=$CUR_SEC" \
-                  --data-urlencode "scope=PRINCIPAL_ROLE:ALL")
-                if [ "$CUR_CODE" = "200" ]; then
-                  NEED_PROVISION=0
-                  echo "Stored Trino credential still valid, skipping provisioning."
-                fi
+              if stored_credential_valid Trino "${TRINO_CURRENT_CREDENTIAL:-}"; then
+                NEED_PROVISION=0
               fi
 
               if [ "$NEED_PROVISION" = "1" ]; then
-                STAGE="provisioning Trino service principal $TRINO_CLIENT_ID"
+                STAGE="recreating Trino service principal $TRINO_CLIENT_ID"
                 echo "Provisioning Trino service principal $TRINO_CLIENT_ID..."
                 # Recreate to obtain a fresh, known-good generated credential.
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -X DELETE "$API/api/management/v1/principals/$TRINO_CLIENT_ID" || true
-                RESP=$(curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principals" \
-                  -d "{\"principal\":{\"name\":\"$TRINO_CLIENT_ID\"}}")
+                # 404: there was no principal to delete.
+                api DELETE "$API/api/management/v1/principals/$TRINO_CLIENT_ID" "" 404 >/dev/null
+                RESP=$(api POST "$API/api/management/v1/principals" "{\"principal\":{\"name\":\"$TRINO_CLIENT_ID\"}}")
                 GEN_ID=$(echo "$RESP" | grep -o '"clientId":"[^"]*"' | head -1 | cut -d'"' -f4)
                 GEN_SEC=$(echo "$RESP" | grep -o '"clientSecret":"[^"]*"' | cut -d'"' -f4)
                 if [ -z "$GEN_ID" ] || [ -z "$GEN_SEC" ]; then
@@ -237,48 +402,26 @@ spec:
                 #   -> catalog-role 'trino_reader' -> read grants on the catalog.
                 # All three links are required; granting privileges to a role the
                 # principal is not connected to yields 403 on LIST_NAMESPACES etc.
-                # (idempotent: 201 first run, 409/2xx on re-run — ignored).
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principal-roles" \
-                  -d '{"principalRole":{"name":"trino-catalog-reader"}}' || true
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$API/api/management/v1/principals/$TRINO_CLIENT_ID/principal-roles" \
-                  -d '{"principalRole":{"name":"trino-catalog-reader"}}' || true
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/catalogs/$CATALOG/catalog-roles" \
-                  -d '{"catalogRole":{"name":"trino_reader"}}' || true
+                # Every call must succeed before the credential is written: it
+                # authenticates without its grants, so a later run would skip
+                # provisioning and leave Trino refused. A failure here leaves
+                # the old key in the Secret, which no longer authenticates now
+                # the principal is recreated, so the Job's retry provisions the
+                # principal and its grants again.
+                STAGE="granting Trino principal $TRINO_CLIENT_ID its catalog roles"
+                create_if_absent "$API/api/management/v1/principal-roles" '{"principalRole":{"name":"trino-catalog-reader"}}'
+                ensure_principal_role "$TRINO_CLIENT_ID" trino-catalog-reader
+                create_if_absent "$API/api/management/v1/catalogs/$CATALOG/catalog-roles" '{"catalogRole":{"name":"trino_reader"}}'
                 for PRIV in TABLE_READ_DATA TABLE_READ_PROPERTIES TABLE_LIST \
                             NAMESPACE_LIST NAMESPACE_READ_PROPERTIES \
                             VIEW_LIST VIEW_READ_PROPERTIES; do
-                  curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                    -H "Content-Type: application/json" \
-                    -X PUT "$API/api/management/v1/catalogs/$CATALOG/catalog-roles/trino_reader/grants" \
-                    -d "{\"type\":\"catalog\",\"privilege\":\"$PRIV\"}" || true
+                  ensure_grant trino_reader "$PRIV"
                 done
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$API/api/management/v1/principal-roles/trino-catalog-reader/catalog-roles/$CATALOG" \
-                  -d '{"catalogRole":{"name":"trino_reader"}}' || true
+                ensure_catalog_role trino-catalog-reader trino_reader
 
                 # Persist the captured credential into the shared Secret so Trino
                 # can consume it (Trino's initContainer waits for it to be valid).
-                STAGE="writing Trino credential to Secret $CREDENTIAL_SECRET_NAME via apiserver (needs egress to kubernetes.default.svc)"
-                KTOK=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
-                KNS=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
-                PCODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                  -X PATCH "https://kubernetes.default.svc/api/v1/namespaces/$KNS/secrets/$CREDENTIAL_SECRET_NAME" \
-                  -H "Authorization: Bearer $KTOK" \
-                  -H "Content-Type: application/strategic-merge-patch+json" \
-                  --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
-                  -d "{\"stringData\":{\"trino-credential\":\"$GEN_ID:$GEN_SEC\"}}")
-                if [ "$PCODE" != "200" ]; then
-                  echo "ERROR: failed to write Trino credential to Secret $CREDENTIAL_SECRET_NAME (HTTP $PCODE)" >&2
-                  exit 1
-                fi
-                echo "Trino principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
+                write_credential Trino trino-credential "$GEN_ID:$GEN_SEC"
               fi
               {{- end }}
 
@@ -291,31 +434,15 @@ spec:
               # ---------------------------------------------------------------
               STAGE="verifying stored Spark credential"
               SPARK_NEED_PROVISION=1
-              if [ -n "${SPARK_CURRENT_CREDENTIAL:-}" ]; then
-                SCUR_ID="${SPARK_CURRENT_CREDENTIAL%%:*}"
-                SCUR_SEC="${SPARK_CURRENT_CREDENTIAL#*:}"
-                SCUR_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                  -X POST "$API/api/catalog/v1/oauth/tokens" \
-                  --data-urlencode "grant_type=client_credentials" \
-                  --data-urlencode "client_id=$SCUR_ID" \
-                  --data-urlencode "client_secret=$SCUR_SEC" \
-                  --data-urlencode "scope=PRINCIPAL_ROLE:ALL")
-                if [ "$SCUR_CODE" = "200" ]; then
-                  SPARK_NEED_PROVISION=0
-                  echo "Stored Spark credential still valid, skipping provisioning."
-                fi
+              if stored_credential_valid Spark "${SPARK_CURRENT_CREDENTIAL:-}"; then
+                SPARK_NEED_PROVISION=0
               fi
 
               if [ "$SPARK_NEED_PROVISION" = "1" ]; then
-                STAGE="provisioning Spark service principal $SPARK_CLIENT_ID"
+                STAGE="recreating Spark service principal $SPARK_CLIENT_ID"
                 echo "Provisioning Spark service principal $SPARK_CLIENT_ID..."
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -X DELETE "$API/api/management/v1/principals/$SPARK_CLIENT_ID" || true
-                SRESP=$(curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principals" \
-                  -d "{\"principal\":{\"name\":\"$SPARK_CLIENT_ID\"}}")
+                api DELETE "$API/api/management/v1/principals/$SPARK_CLIENT_ID" "" 404 >/dev/null
+                SRESP=$(api POST "$API/api/management/v1/principals" "{\"principal\":{\"name\":\"$SPARK_CLIENT_ID\"}}")
                 SGEN_ID=$(echo "$SRESP" | grep -o '"clientId":"[^"]*"' | head -1 | cut -d'"' -f4)
                 SGEN_SEC=$(echo "$SRESP" | grep -o '"clientSecret":"[^"]*"' | cut -d'"' -f4)
                 if [ -z "$SGEN_ID" ] || [ -z "$SGEN_SEC" ]; then
@@ -326,41 +453,16 @@ spec:
                 # Grant chain: principal 'spark' -> principal-role
                 # 'spark-catalog-writer' -> catalog-role 'spark_writer' ->
                 # CATALOG_MANAGE_CONTENT (content read/write/drop, no admin).
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principal-roles" \
-                  -d '{"principalRole":{"name":"spark-catalog-writer"}}' || true
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$API/api/management/v1/principals/$SPARK_CLIENT_ID/principal-roles" \
-                  -d '{"principalRole":{"name":"spark-catalog-writer"}}' || true
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/catalogs/$CATALOG/catalog-roles" \
-                  -d '{"catalogRole":{"name":"spark_writer"}}' || true
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$API/api/management/v1/catalogs/$CATALOG/catalog-roles/spark_writer/grants" \
-                  -d '{"type":"catalog","privilege":"CATALOG_MANAGE_CONTENT"}' || true
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$API/api/management/v1/principal-roles/spark-catalog-writer/catalog-roles/$CATALOG" \
-                  -d '{"catalogRole":{"name":"spark_writer"}}' || true
+                # As for Trino, every call must succeed before the credential
+                # is written, so a failure is retried with a fresh principal.
+                STAGE="granting Spark principal $SPARK_CLIENT_ID its catalog roles"
+                create_if_absent "$API/api/management/v1/principal-roles" '{"principalRole":{"name":"spark-catalog-writer"}}'
+                ensure_principal_role "$SPARK_CLIENT_ID" spark-catalog-writer
+                create_if_absent "$API/api/management/v1/catalogs/$CATALOG/catalog-roles" '{"catalogRole":{"name":"spark_writer"}}'
+                ensure_grant spark_writer CATALOG_MANAGE_CONTENT
+                ensure_catalog_role spark-catalog-writer spark_writer
 
-                STAGE="writing Spark credential to Secret $CREDENTIAL_SECRET_NAME via apiserver (needs egress to kubernetes.default.svc)"
-                KTOK=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
-                KNS=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
-                SPCODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                  -X PATCH "https://kubernetes.default.svc/api/v1/namespaces/$KNS/secrets/$CREDENTIAL_SECRET_NAME" \
-                  -H "Authorization: Bearer $KTOK" \
-                  -H "Content-Type: application/strategic-merge-patch+json" \
-                  --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
-                  -d "{\"stringData\":{\"spark-credential\":\"$SGEN_ID:$SGEN_SEC\"}}")
-                if [ "$SPCODE" != "200" ]; then
-                  echo "ERROR: failed to write Spark credential to Secret $CREDENTIAL_SECRET_NAME (HTTP $SPCODE)" >&2
-                  exit 1
-                fi
-                echo "Spark principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
+                write_credential Spark spark-credential "$SGEN_ID:$SGEN_SEC"
               fi
               {{- end }}
 
@@ -378,31 +480,15 @@ spec:
               # ---------------------------------------------------------------
               STAGE="verifying stored identity-sync credential"
               IDSYNC_NEED_PROVISION=1
-              if [ -n "${IDENTITY_SYNC_CURRENT_CREDENTIAL:-}" ]; then
-                ICUR_ID="${IDENTITY_SYNC_CURRENT_CREDENTIAL%%:*}"
-                ICUR_SEC="${IDENTITY_SYNC_CURRENT_CREDENTIAL#*:}"
-                ICUR_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                  -X POST "$API/api/catalog/v1/oauth/tokens" \
-                  --data-urlencode "grant_type=client_credentials" \
-                  --data-urlencode "client_id=$ICUR_ID" \
-                  --data-urlencode "client_secret=$ICUR_SEC" \
-                  --data-urlencode "scope=PRINCIPAL_ROLE:ALL")
-                if [ "$ICUR_CODE" = "200" ]; then
-                  IDSYNC_NEED_PROVISION=0
-                  echo "Stored identity-sync credential still valid, skipping provisioning."
-                fi
+              if stored_credential_valid identity-sync "${IDENTITY_SYNC_CURRENT_CREDENTIAL:-}"; then
+                IDSYNC_NEED_PROVISION=0
               fi
 
               if [ "$IDSYNC_NEED_PROVISION" = "1" ]; then
-                STAGE="provisioning identity-sync principal $IDENTITY_SYNC_CLIENT_ID"
+                STAGE="recreating identity-sync principal $IDENTITY_SYNC_CLIENT_ID"
                 echo "Provisioning identity-sync principal $IDENTITY_SYNC_CLIENT_ID..."
-                curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" \
-                  -X DELETE "$API/api/management/v1/principals/$IDENTITY_SYNC_CLIENT_ID" || true
-                IRESP=$(curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principals" \
-                  -d "{\"principal\":{\"name\":\"$IDENTITY_SYNC_CLIENT_ID\"}}")
+                api DELETE "$API/api/management/v1/principals/$IDENTITY_SYNC_CLIENT_ID" "" 404 >/dev/null
+                IRESP=$(api POST "$API/api/management/v1/principals" "{\"principal\":{\"name\":\"$IDENTITY_SYNC_CLIENT_ID\"}}")
                 IGEN_ID=$(echo "$IRESP" | grep -o '"clientId":"[^"]*"' | head -1 | cut -d'"' -f4)
                 IGEN_SEC=$(echo "$IRESP" | grep -o '"clientSecret":"[^"]*"' | cut -d'"' -f4)
                 if [ -z "$IGEN_ID" ] || [ -z "$IGEN_SEC" ]; then
@@ -410,33 +496,17 @@ spec:
                   exit 1
                 fi
 
-                # service_admin is built in, so there is no role to create. Unlike
-                # the Trino and Spark grant chains this call must succeed: without
-                # the role the credential authenticates (and so would be skipped on
-                # the next run) but every principal call the verifier makes is
-                # refused. Failing here leaves the old key in the Secret, so the
-                # retry recreates the principal.
+                # service_admin is built in, so there is no role to create. As
+                # for the engine principals, the assignment must succeed before
+                # the credential is written: without the role the credential
+                # authenticates (and so would be skipped on the next run) but
+                # every principal call the verifier makes is refused. Failing
+                # here leaves the old key in the Secret, which no longer
+                # authenticates, so the retry recreates the principal.
                 STAGE="assigning service_admin to $IDENTITY_SYNC_CLIENT_ID"
-                curl -sf --fail-with-body -o /dev/null \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$API/api/management/v1/principals/$IDENTITY_SYNC_CLIENT_ID/principal-roles" \
-                  -d '{"principalRole":{"name":"service_admin"}}'
+                ensure_principal_role "$IDENTITY_SYNC_CLIENT_ID" service_admin
 
-                STAGE="writing identity-sync credential to Secret $CREDENTIAL_SECRET_NAME via apiserver (needs egress to kubernetes.default.svc)"
-                KTOK=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
-                KNS=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
-                IPCODE=$(curl -s -o /dev/null -w "%{http_code}" \
-                  -X PATCH "https://kubernetes.default.svc/api/v1/namespaces/$KNS/secrets/$CREDENTIAL_SECRET_NAME" \
-                  -H "Authorization: Bearer $KTOK" \
-                  -H "Content-Type: application/strategic-merge-patch+json" \
-                  --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
-                  -d "{\"stringData\":{\"identity-sync-credential\":\"$IGEN_ID:$IGEN_SEC\"}}")
-                if [ "$IPCODE" != "200" ]; then
-                  echo "ERROR: failed to write identity-sync credential to Secret $CREDENTIAL_SECRET_NAME (HTTP $IPCODE)" >&2
-                  exit 1
-                fi
-                echo "Identity-sync principal provisioned; credential written to Secret $CREDENTIAL_SECRET_NAME."
+                write_credential identity-sync identity-sync-credential "$IGEN_ID:$IGEN_SEC"
               fi
               {{- end }}
 
@@ -460,12 +530,10 @@ spec:
               CODE=$(printf '%s\n' "$RESP" | tail -n 1)
               BODY=$(printf '%s\n' "$RESP" | sed '$d')
               if [ "$CODE" = "404" ]; then
+                # Not create_if_absent: a 409 would mean a role of that name
+                # appeared since the read, and it may not be marked.
                 STAGE="creating principal role $CATALOG_ADMIN_GROUP"
-                curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X POST "$API/api/management/v1/principal-roles" \
-                  -d "$CATALOG_ADMIN_ROLE_JSON"
+                api POST "$API/api/management/v1/principal-roles" "$CATALOG_ADMIN_ROLE_JSON" >/dev/null
                 echo "Principal role $CATALOG_ADMIN_GROUP created."
               elif [ "$CODE" = "200" ]; then
                 # A role of that name made outside this job may carry grants
@@ -482,22 +550,8 @@ spec:
                 exit 1
               fi
 
-              # Polaris's JDBC store fails a repeated grant on its primary key,
-              # so assign only when the role is not already there.
               STAGE="assigning catalog_admin on $CATALOG to principal role $CATALOG_ADMIN_GROUP"
-              ASSIGNED=$(curl -sf --fail-with-body \
-                -H "Authorization: Bearer $TOKEN" \
-                "$ADMIN_ROLE_URL/catalog-roles/$CATALOG")
-              if printf '%s' "$ASSIGNED" | grep -q '"name":"catalog_admin"'; then
-                echo "catalog_admin on $CATALOG already assigned to $CATALOG_ADMIN_GROUP."
-              else
-                curl -sf --fail-with-body \
-                  -H "Authorization: Bearer $TOKEN" \
-                  -H "Content-Type: application/json" \
-                  -X PUT "$ADMIN_ROLE_URL/catalog-roles/$CATALOG" \
-                  -d '{"catalogRole":{"name":"catalog_admin"}}'
-                echo "catalog_admin on $CATALOG assigned to $CATALOG_ADMIN_GROUP."
-              fi
+              ensure_catalog_role "$CATALOG_ADMIN_GROUP" catalog_admin
               {{- end }}
 
               echo "Bootstrap complete."
