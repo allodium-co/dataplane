@@ -336,6 +336,9 @@ func assertAllowed(t *testing.T, d domain.Decision, req domain.Request) {
 	if d.SetHeaders["authorization"] != "Bearer "+token {
 		t.Fatal("authorization is not the access token as Bearer")
 	}
+	if d.SetHeaders["x-trino-extra-credential"] != "token="+token {
+		t.Fatal("the extra credential is not the verified access token")
+	}
 	if !slices.Equal(d.RemoveHeaders, []string{"dpop", "x-trino-user", "x-trino-original-user"}) {
 		t.Fatalf("RemoveHeaders = %v", d.RemoveHeaders)
 	}
@@ -544,6 +547,24 @@ func newSyncingChecker(t *testing.T, store IdentityStore, rs ReplayStore, buf *b
 	return c
 }
 
+// onMethod sends s with method, with a proof signed for that method.
+func onMethod(s scenario, method string) scenario {
+	req, proof := s.req, s.proof
+	s.req = func(r *domain.Request) {
+		r.Method = method
+		if req != nil {
+			req(r)
+		}
+	}
+	s.proof = func(c map[string]any) {
+		c["htm"] = strings.ToUpper(method)
+		if proof != nil {
+			proof(c)
+		}
+	}
+	return s
+}
+
 func TestCheckIdentitySync(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -569,10 +590,20 @@ func TestCheckIdentitySync(t *testing.T) {
 		{name: "no groups claim syncs no roles",
 			s:         scenario{host: catalogHost},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42"}},
-		{name: "warehouse host never syncs",
-			s: scenario{token: setClaim("groups", []string{"analysts"})}},
-		{name: "another subdomain of the catalog host never syncs",
-			s: scenario{host: "x." + catalogHost, token: setClaim("groups", []string{"analysts"})}},
+		{name: "catalog host GET syncs too",
+			s:         onMethod(scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}, "GET"),
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "warehouse statement syncs the token's sub and groups",
+			s:         scenario{token: setClaim("groups", []string{"analysts"})},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+		{name: "warehouse result page never syncs",
+			s: onMethod(scenario{token: setClaim("groups", []string{"analysts"})}, "GET")},
+		{name: "warehouse cancel never syncs",
+			s: onMethod(scenario{token: setClaim("groups", []string{"analysts"})}, "DELETE")},
+		{name: "another subdomain of the catalog host is not the catalog",
+			s: onMethod(scenario{host: "x." + catalogHost, token: setClaim("groups", []string{"analysts"})}, "GET")},
+		{name: "warehouse statement without sub", s: scenario{token: func(c map[string]any) { delete(c, "sub") }},
+			reason: domain.ReasonTokenMalformed},
 		{name: "catalog host without sub", s: scenario{host: catalogHost, token: func(c map[string]any) { delete(c, "sub") }},
 			reason: domain.ReasonTokenMalformed},
 		{name: "catalog host with a request that fails verification", s: scenario{host: catalogHost, token: setClaim("iss", "https://evil.example.com")},

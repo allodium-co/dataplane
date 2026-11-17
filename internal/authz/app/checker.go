@@ -55,8 +55,9 @@ type Checker struct {
 	now    func() time.Time
 	// log records why a port failed; the Decision carries only the reason.
 	log *slog.Logger
-	// identity, when set, syncs the catalog principal for requests whose
-	// host is catalogHost (lower case, no port).
+	// identity, when set, syncs the catalog principal for every request
+	// to catalogHost (lower case, no port) and every statement submitted to
+	// a warehouse; see reachesCatalog.
 	identity    *IdentitySync
 	catalogHost string
 }
@@ -92,15 +93,12 @@ func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision
 	return domain.Allow(token)
 }
 
-// EnableIdentitySync makes requests to catalogHost sync the token's principal
-// into the catalog before they are allowed. catalogHost is the bare host,
-// lower case and without a port, e.g. catalog.acme.example.com. Call it
-// before the checker serves requests; it is not safe to call concurrently
-// with Check.
-//
-// The sync reads only the token's claims, never the host, so enabling it
-// for other hosts would change only the host test in syncIdentity. Only the
-// catalog needs it, because only Polaris authorizes by stored principal.
+// EnableIdentitySync makes the checker sync the token's principal into the
+// catalog before it allows a request that will reach Polaris with that token:
+// every request to catalogHost, and every statement submitted to a warehouse.
+// catalogHost is the bare host, lower case and without a port, e.g.
+// catalog.acme.example.com. Call it before the checker serves requests; it is
+// not safe to call concurrently with Check.
 func (c *Checker) EnableIdentitySync(catalogHost string, sync *IdentitySync) error {
 	if sync == nil {
 		return errors.New("authz checker: identity sync is nil")
@@ -117,7 +115,7 @@ func (c *Checker) EnableIdentitySync(catalogHost string, sync *IdentitySync) err
 // catalog. A sync error denies: an assignment that may be stale is never
 // assumed fine (fail closed).
 func (c *Checker) syncIdentity(ctx context.Context, req domain.Request, token domain.AccessToken) error {
-	if c.identity == nil || requestHost(req.Host) != c.catalogHost {
+	if c.identity == nil || !c.reachesCatalog(req) {
 		return nil
 	}
 	if token.Subject == "" {
@@ -127,6 +125,28 @@ func (c *Checker) syncIdentity(ctx context.Context, req domain.Request, token do
 		return c.portFailed(ctx, domain.ReasonIdentitySyncUnavailable, "catalog identity sync is unavailable", err)
 	}
 	return nil
+}
+
+// reachesCatalog reports whether Polaris will act on req's token, so the
+// principal's role assignments must match the token first. Polaris activates
+// every role assigned to a principal when a token activates none, so a user
+// the IdP has removed from their groups would otherwise keep the roles an
+// earlier sync gave them.
+//
+// A catalog request carries the token to Polaris itself. A warehouse passes
+// it on as the extra credential Allow sets, and Trino binds that credential
+// to a query when the statement is submitted: a POST. The GETs that page
+// through results and the DELETE that cancels reuse the query's session and
+// call Polaris with nothing new, so syncing them would only add a Polaris
+// round trip per page.
+//
+// The gateway forwards to the catalog host or to a warehouse host and to
+// nothing else, so every host other than the catalog's is treated as a
+// warehouse rather than matched by name. Matching generously is the safe
+// direction: a needless match costs only an idempotent sync, while a missed
+// one would let a stale assignment through to Polaris.
+func (c *Checker) reachesCatalog(req domain.Request) bool {
+	return requestHost(req.Host) == c.catalogHost || strings.EqualFold(req.Method, "POST")
 }
 
 // requestHost reduces a Host header to the bare host compared with the

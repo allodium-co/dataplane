@@ -56,8 +56,9 @@ type Config struct {
 // identitySyncVars must be set together to enable the catalog identity sync.
 var identitySyncVars = []string{"AUTHZ_CATALOG_HOST", "AUTHZ_POLARIS_URL", "AUTHZ_POLARIS_CREDENTIAL_FILE"}
 
-// IdentitySyncConfig enables syncing each catalog request's principal into
-// Polaris. Set all of CatalogHost, PolarisURL and CredentialFile, or none.
+// IdentitySyncConfig enables syncing the principal of each request that
+// reaches Polaris with its token (catalog requests and warehouse statements)
+// into Polaris. Set all of CatalogHost, PolarisURL and CredentialFile, or none.
 type IdentitySyncConfig struct {
 	// CatalogHost is the catalog's bare host, lower case and without a
 	// port; requests to it are synced.
@@ -66,11 +67,11 @@ type IdentitySyncConfig struct {
 	PolarisURL string
 	// CredentialFile holds the sync principal's clientId:clientSecret. It
 	// is read on every token fetch, so it may be missing or empty at
-	// start-up; catalog requests are denied until it is usable.
+	// start-up; requests that need a sync are denied until it is usable.
 	CredentialFile string
 	// TTL is how long the sync trusts that a principal exists and its list of
 	// IdP-managed roles; 0 means the app default. Assignments are read from
-	// Polaris on every catalog request, never cached.
+	// Polaris on every synced request, never cached.
 	TTL time.Duration
 	// CatalogsAddr is the loopback address the catalog list and the groups
 	// endpoint are served on. They share the sync's Polaris URL and

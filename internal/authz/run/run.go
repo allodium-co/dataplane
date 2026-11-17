@@ -161,7 +161,7 @@ type identitySyncTarget interface {
 // endpoint, which use the same client; tokens reads the groups endpoint's
 // caller's groups. When cfg is not enabled it does nothing and returns no
 // handler. No call reaches Polaris here: the credential file is read on the
-// first catalog request.
+// first request that needs a sync.
 func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, tokens catalogapi.TokenGroups) (http.Handler, error) {
 	if !cfg.Enabled() {
 		return nil, nil
