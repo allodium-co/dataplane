@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 // --- mock ports ---
@@ -47,6 +47,9 @@ type mockWorkload struct {
 	ensureWarehouseStopErr error
 	startedWarehouseIDs    []string
 	stoppedWarehouseIDs    []string
+	staleWarehouseIDs      map[string]bool
+	warehouseStaleErr      error
+	staleCheckedIDs        []string
 
 	scPhases        map[string]clusterspec.Phase
 	scPhaseErr      error
@@ -76,6 +79,13 @@ func (m *mockWorkload) EnsureWarehouseRunning(_ context.Context, w domain.Wareho
 func (m *mockWorkload) EnsureWarehouseStopped(_ context.Context, id string) error {
 	m.stoppedWarehouseIDs = append(m.stoppedWarehouseIDs, id)
 	return m.ensureWarehouseStopErr
+}
+func (m *mockWorkload) WarehouseConfigStale(_ context.Context, w domain.WarehouseSpec) (bool, error) {
+	m.staleCheckedIDs = append(m.staleCheckedIDs, w.ID)
+	if m.warehouseStaleErr != nil {
+		return false, m.warehouseStaleErr
+	}
+	return m.staleWarehouseIDs[w.ID], nil
 }
 func (m *mockWorkload) RunningSparkClusterIDs(_ context.Context) []string {
 	return m.runningScIDs
@@ -760,6 +770,68 @@ func TestReconcileWarehouse_RunningWaitsForTheGateway(t *testing.T) {
 			want := domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: tc.wantPhase, Message: tc.wantMessage}
 			if got != want {
 				t.Errorf("status = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// TestReconcileWarehouse_RestartsStaleConfig pins how a warehouse created from
+// an older rendering converges: it is stopped in one pass and left for the
+// next pass's normal start, while a fresh one, a stopped one, or one whose
+// check fails is handled exactly as before.
+func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
+	w := domain.WarehouseSpec{ID: "abc123", Name: "wh", Profile: "s"}
+	cases := []struct {
+		name        string
+		phase       clusterspec.Phase
+		stale       bool
+		staleErr    error
+		stopErr     error
+		want        domain.WarehouseStatus
+		wantChecked int
+		wantStopped int
+		wantStarted int
+	}{
+		{name: "running and current is left running", phase: clusterspec.PhaseRunning,
+			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}, wantChecked: 1},
+		{name: "running and stale is stopped and reported starting", phase: clusterspec.PhaseRunning, stale: true,
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
+			wantChecked: 1, wantStopped: 1},
+		{name: "starting and stale is stopped too", phase: clusterspec.PhaseStarting, stale: true,
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
+			wantChecked: 1, wantStopped: 1},
+		{name: "starting and current is left starting", phase: clusterspec.PhaseStarting,
+			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}, wantChecked: 1},
+		{name: "a failed check leaves a running warehouse alone", phase: clusterspec.PhaseRunning, staleErr: errors.New("GET deployment: HTTP 500"),
+			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}, wantChecked: 1},
+		{name: "a failed stop is an error", phase: clusterspec.PhaseRunning, stale: true, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: "DELETE deployment returned 403"},
+			wantChecked: 1, wantStopped: 1},
+		{name: "stopped is started without a check", phase: clusterspec.PhaseStopped, stale: true,
+			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}, wantStarted: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wl := &mockWorkload{
+				warehousePhases:        map[string]clusterspec.Phase{w.ID: tc.phase},
+				staleWarehouseIDs:      map[string]bool{w.ID: tc.stale},
+				warehouseStaleErr:      tc.staleErr,
+				ensureWarehouseStopErr: tc.stopErr,
+			}
+			r := newReconciler(&mockSpecStore{}, wl)
+
+			got := r.reconcileWarehouse(context.Background(), w)
+			if got != tc.want {
+				t.Errorf("status = %+v, want %+v", got, tc.want)
+			}
+			if len(wl.staleCheckedIDs) != tc.wantChecked {
+				t.Errorf("stale checks = %v, want %d", wl.staleCheckedIDs, tc.wantChecked)
+			}
+			if len(wl.stoppedWarehouseIDs) != tc.wantStopped {
+				t.Errorf("stopped = %v, want %d", wl.stoppedWarehouseIDs, tc.wantStopped)
+			}
+			if len(wl.startedWarehouseIDs) != tc.wantStarted {
+				t.Errorf("started = %v, want %d", wl.startedWarehouseIDs, tc.wantStarted)
 			}
 		})
 	}

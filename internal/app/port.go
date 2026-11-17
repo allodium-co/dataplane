@@ -20,6 +20,10 @@ type WorkloadManager interface {
 	WarehousePhase(ctx context.Context, warehouseID string) (domain.Phase, error)
 	EnsureWarehouseRunning(ctx context.Context, spec domain.WarehouseSpec) error
 	EnsureWarehouseStopped(ctx context.Context, warehouseID string) error
+	// WarehouseConfigStale reports whether a running warehouse was created from
+	// a different rendering than the agent would produce for spec now. False,
+	// with no error, when the warehouse does not exist.
+	WarehouseConfigStale(ctx context.Context, spec domain.WarehouseSpec) (bool, error)
 
 	RunningSparkClusterIDs(ctx context.Context) []string
 	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, error)
