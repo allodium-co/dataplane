@@ -97,6 +97,17 @@ run_helm() {
     || fail "vapcheck spark-admission (allowed priority class)"
   rm -rf "$vap"
 
+  # The release's anonymous-pull job reads the published chart list from this
+  # flag. It only runs on a tag, so a script change that breaks the flag would
+  # otherwise first show up mid-release. Same check as the helm job in ci.yml.
+  step "publish-charts.sh --list"
+  local list
+  if list="$(scripts/publish-charts.sh --list)" && [ -n "$list" ]; then
+    printf '%s\n' "$list"
+  else
+    fail "publish-charts.sh --list"
+  fi
+
   # The umbrellas are what customers install (published to OCI, consumed by
   # terraform/modules/data-plane). Render each with its defaults, and with
   # every ci/*-values.yaml it has: render-values is what the module always

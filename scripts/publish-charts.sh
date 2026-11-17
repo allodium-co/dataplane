@@ -4,6 +4,7 @@
 #
 # Usage:
 #   VERSION=0.3.0 REGISTRY=ghcr.io/allodium-co/dataplane/charts scripts/publish-charts.sh
+#   scripts/publish-charts.sh --list   # print the published chart names, one per line
 #
 # Env vars:
 #   VERSION       semver, no leading 'v' (required)
@@ -17,17 +18,52 @@
 # tree is left untouched.
 set -euo pipefail
 
-VERSION="${VERSION:?VERSION env var required, e.g. VERSION=0.3.0}"
-REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
-PUSH_FLAGS=()
-[ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
-
 if ! yq --version 2>/dev/null | grep -q 'mikefarah/yq.* v4\.'; then
   echo "error: needs mikefarah yq v4 (https://github.com/mikefarah/yq), found: $(yq --version 2>&1 || echo none)" >&2
   exit 1
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# The charts this script publishes, relative to the repo root. Standalone
+# charts are keyed by their dependency name in the umbrella Chart.yaml files
+# (so we know which dependency version to bump).
+#
+# Each chart and image name is its own GHCR package, and a package pushed from
+# a private repo starts PRIVATE. It needs a one-time, UI-only flip to public
+# (there is no REST endpoint for it) before any customer can pull it. Adding a
+# chart here, or a new image to a publish-*-image.yml, creates a new package
+# that no earlier flip covers. The release's anonymous-pull job reads this list
+# through --list, so a chart added here and left private fails the release.
+STANDALONE_CHARTS=(
+  charts/polaris
+  charts/allodium-agent
+  charts/allodium-dataplane-postgres
+)
+
+UMBRELLAS=(
+  deployments/common/allodium-dataplane-compute
+  deployments/common/allodium-dataplane-storage
+)
+
+case "${1:-}" in
+  "") ;;
+  --list)
+    for c in "${STANDALONE_CHARTS[@]}" "${UMBRELLAS[@]}"; do
+      yq '.name' "$REPO_ROOT/$c/Chart.yaml"
+    done
+    exit 0
+    ;;
+  *)
+    echo "error: unknown argument: $1 (the only flag is --list)" >&2
+    exit 2
+    ;;
+esac
+
+VERSION="${VERSION:?VERSION env var required, e.g. VERSION=0.3.0}"
+REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
+PUSH_FLAGS=()
+[ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 OUT_DIR="$WORK_DIR/out"
@@ -41,28 +77,9 @@ cp -R "$REPO_ROOT/charts" "$COPY_ROOT/"
 cp -R "$REPO_ROOT/deployments/common" "$COPY_ROOT/deployments/"
 rm -rf "${COPY_ROOT:?}"/deployments/common/*/charts
 
-# Standalone charts published independently, keyed by their dependency name in
-# the umbrella Chart.yaml files (so we know which dependency version to bump).
-#
-# ALL-157: each chart/image name here is its own GHCR package, and a package
-# pushed from a private repo starts PRIVATE — it needs a one-time, UI-only
-# flip to public (no REST endpoint for this) before any customer can pull it.
-# Adding a chart here (or a new image to publish-*-image.yml) creates a new
-# package and a new manual step; it is not covered by any existing flip.
-STANDALONE_CHARTS=(
-  "$COPY_ROOT/charts/polaris"
-  "$COPY_ROOT/charts/allodium-agent"
-  "$COPY_ROOT/charts/allodium-dataplane-postgres"
-)
-
-UMBRELLAS=(
-  "$COPY_ROOT/deployments/common/allodium-dataplane-compute"
-  "$COPY_ROOT/deployments/common/allodium-dataplane-storage"
-)
-
 echo "==> Bumping standalone chart versions to $VERSION"
 for c in "${STANDALONE_CHARTS[@]}"; do
-  yq -i ".version = \"$VERSION\"" "$c/Chart.yaml"
+  yq -i ".version = \"$VERSION\"" "$COPY_ROOT/$c/Chart.yaml"
 done
 
 # Pin the agent chart's appVersion to the release semver. The chart templates
@@ -84,21 +101,21 @@ yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/deployments/common/allodium-datap
 
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
 for u in "${UMBRELLAS[@]}"; do
-  yq -i ".version = \"$VERSION\"" "$u/Chart.yaml"
-  yq -i '(.dependencies[]).version = "'"$VERSION"'"' "$u/Chart.yaml"
+  yq -i ".version = \"$VERSION\"" "$COPY_ROOT/$u/Chart.yaml"
+  yq -i '(.dependencies[]).version = "'"$VERSION"'"' "$COPY_ROOT/$u/Chart.yaml"
 done
 
 echo "==> Linting + packaging standalone charts"
 for c in "${STANDALONE_CHARTS[@]}"; do
-  helm lint "$c"
-  helm package "$c" -d "$OUT_DIR"
+  helm lint "$COPY_ROOT/$c"
+  helm package "$COPY_ROOT/$c" -d "$OUT_DIR"
 done
 
 echo "==> helm dependency update + lint + package umbrellas"
 for u in "${UMBRELLAS[@]}"; do
-  helm dependency update "$u"
-  helm lint "$u"
-  helm package "$u" -d "$OUT_DIR"
+  helm dependency update "$COPY_ROOT/$u"
+  helm lint "$COPY_ROOT/$u"
+  helm package "$COPY_ROOT/$u" -d "$OUT_DIR"
 done
 
 echo "==> Pushing to oci://$REGISTRY"
