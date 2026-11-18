@@ -4,18 +4,23 @@ templates:
   - templates/gateway-deployment.yaml
   - templates/gateway-ingress.yaml
   - templates/gateway-valkey.yaml
-# A complete, valid gateway configuration with a static JWKS. Tests override
+# A complete, valid gateway configuration with a live JWKS, Polaris trusting
+# the same identity, and no control-plane CA on either side. Tests override
 # single values on top of it.
 set: &base
   allodium-agent.enabled: true
   allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
   allodium-agent.compute.jwt.audience: dataplane-acme
-  allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+  allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
   allodium-agent.gatewayDomain: lakehouse.acme.internal
   allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
   gateway.domain: lakehouse.acme.internal
   gateway.workspaceOrigin: https://acme.app.allodium.io
   gateway.tls.secretName: lakehouse-tls
+  polaris.oidc.enabled: true
+  polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+  polaris.oidc.audience: dataplane-acme
+  polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
 tests:
   # --- When the gateway renders ---------------------------------------------
 
@@ -63,11 +68,24 @@ tests:
   - it: fails without a key source
     set:
       <<: *base
-      allodium-agent.compute.jwt.jwksJson: ""
+      allodium-agent.compute.jwt.jwksUri: ""
     template: templates/gateway-valkey.yaml
     asserts:
       - failedTemplate:
           errorPattern: "no token signing keys are configured"
+
+  - it: fails with a static JWKS alone, since Polaris can fetch keys only from a URL
+    # Warehouses read the catalog as each querying user, so Polaris must
+    # verify the same tokens the verifier does.
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.jwksUri: ""
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+      polaris.oidc.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.jwt.jwksUri is empty"
 
   # The agent's gatewayDomain and gatewayWorkspaceOrigin can't be derived from
   # the gateway block, so a caller that sets one pair and not the other must
@@ -209,11 +227,8 @@ tests:
           path: spec.template.spec.containers[1].securityContext.capabilities.drop
           value: ["ALL"]
 
-  - it: maps a static JWKS and the workspace origin into the verifier's env
-    set:
-      <<: *base
-      # Static mode fetches nothing, so the CA must not be mounted.
-      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
+  - it: maps the tenant identity and the workspace origin into the verifier's env
+    set: *base
     template: templates/gateway-deployment.yaml
     documentSelector:
       path: kind
@@ -237,8 +252,8 @@ tests:
       - contains:
           path: spec.template.spec.containers[1].env
           content:
-            name: AUTHZ_JWKS_JSON
-            value: '{"keys":[]}'
+            name: AUTHZ_JWKS_URI
+            value: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
       - contains:
           path: spec.template.spec.containers[1].env
           content:
@@ -247,26 +262,6 @@ tests:
               secretKeyRef:
                 name: gateway-valkey
                 key: password
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_JWKS_URI
-          any: true
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_JWKS_CA_FILE
-          any: true
-      - notContains:
-          path: spec.template.spec.containers[1].volumeMounts
-          content:
-            name: control-plane-ca
-          any: true
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: control-plane-ca
-          any: true
       # Empty proof windows leave the verifier's defaults.
       - notContains:
           path: spec.template.spec.containers[1].env
@@ -277,14 +272,11 @@ tests:
   - it: prefers a live JWKS URI and mounts only the CA key when configured
     set:
       <<: *base
-      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      # A static JWKS may accompany the live one; the live one wins.
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
       allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
       allodium-agent.controlPlaneTlsCaBundleSecretRef.key: bundle.pem
-      # A live JWKS requires Polaris to trust the same identity.
-      polaris.oidc.enabled: true
-      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
-      polaris.oidc.audience: dataplane-acme
-      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      # Polaris fetches the same keys, so it must trust the same CA.
       polaris.oidc.caSecretRef.name: controlplane-ca
       polaris.oidc.caSecretRef.key: bundle.pem
       gateway.authz.proofMaxAge: 30s
@@ -337,15 +329,7 @@ tests:
             value: 10s
 
   - it: mounts no CA in URI mode when none is configured
-    set:
-      <<: *base
-      allodium-agent.compute.jwt.jwksJson: ""
-      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/certs
-      # A live JWKS requires Polaris to trust the same identity.
-      polaris.oidc.enabled: true
-      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
-      polaris.oidc.audience: dataplane-acme
-      polaris.oidc.jwksUri: https://idp.acme.internal/certs
+    set: *base
     template: templates/gateway-deployment.yaml
     documentSelector:
       path: kind
@@ -449,22 +433,18 @@ tests:
             name: AUTHZ_CATALOG_ADMIN_GROUP
           any: true
 
-  - it: renders no catalog admin group without the identity sync
-    # The verifier refuses the variable without the sync it rides on.
+  - it: fails with a catalog admin group but no identity sync
+    # The admin group rides on the sync, and the gateway cannot run without
+    # the sync: warehouses read the catalog as each user, whose principal
+    # and role assignments only the sync writes.
     set:
       <<: *base
       polaris.catalog.adminGroup: lakehouse-admins
       gateway.identitySync.enabled: false
-    template: templates/gateway-deployment.yaml
-    documentSelector:
-      path: kind
-      value: Deployment
-    asserts:
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_CATALOG_ADMIN_GROUP
-          any: true
+    template: templates/gateway-valkey.yaml
+    asserts: &identitySyncOffFails
+      - failedTemplate:
+          errorPattern: "polaris.oidc.enabled is true but the gateway's Polaris identity sync is off"
 
   - it: keeps the Polaris admin credential away from Envoy
     # Envoy faces the browser; the service_admin credential is the
@@ -519,63 +499,30 @@ tests:
           path: spec.template.spec.volumes[1].secret.secretName
           value: vault-polaris-creds
 
-  - it: renders no identity sync when it is turned off
+  # The gateway requires Polaris OIDC, and Polaris may trust browser tokens
+  # only while the sync keeps principal-role assignments current, so every
+  # way of turning the sync off fails the render.
+  - it: fails when the identity sync is turned off
     set:
       <<: *base
       gateway.identitySync.enabled: false
-    template: templates/gateway-deployment.yaml
-    documentSelector:
-      path: kind
-      value: Deployment
-    asserts: &noIdentitySync
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_CATALOG_HOST
-          any: true
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_POLARIS_URL
-          any: true
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_POLARIS_CREDENTIAL_FILE
-          any: true
-      - notContains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_CATALOGS_ADDR
-          any: true
-      - notExists:
-          path: spec.template.spec.containers[1].volumeMounts
-      - notContains:
-          path: spec.template.spec.volumes
-          content:
-            name: polaris-identity-sync
-          any: true
+    template: templates/gateway-valkey.yaml
+    asserts: *identitySyncOffFails
 
-  - it: renders no identity sync when Polaris will not provision the principal
+  - it: fails when Polaris will not provision the sync principal
     # Nothing would ever write the credential the verifier waits for.
     set:
       <<: *base
       polaris.identitySync.principal.enabled: false
-    template: templates/gateway-deployment.yaml
-    documentSelector:
-      path: kind
-      value: Deployment
-    asserts: *noIdentitySync
+    template: templates/gateway-valkey.yaml
+    asserts: *identitySyncOffFails
 
-  - it: renders no identity sync when the Polaris bootstrap job is off
+  - it: fails when the Polaris bootstrap job is off
     set:
       <<: *base
       polaris.catalog.enabled: false
-    template: templates/gateway-deployment.yaml
-    documentSelector:
-      path: kind
-      value: Deployment
-    asserts: *noIdentitySync
+    template: templates/gateway-valkey.yaml
+    asserts: *identitySyncOffFails
 
   - it: tags the verifier image with the umbrella's appVersion by default
     # The release stamps the umbrella's appVersion, so the published chart

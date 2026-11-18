@@ -133,13 +133,13 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "[tier-specific] Static JWKS (PUBLIC keys) of this tier's workspace realm, empty when jwks_uri is set. From the downloaded allodium-<workspace>.auto.tfvars file."
+  description = "[tier-specific] Optional static JWKS (PUBLIC keys) of this tier's workspace realm, alongside jwks_uri, which it cannot replace. From the downloaded allodium-<workspace>.auto.tfvars file."
   type        = string
   default     = ""
 }
 
 variable "jwks_uri" {
-  description = "[tier-specific] Live JWKS endpoint of this tier's workspace realm, empty when jwks_json is set. From the downloaded allodium-<workspace>.auto.tfvars file."
+  description = "[tier-specific] Live JWKS endpoint of this tier's workspace realm; required. From the downloaded allodium-<workspace>.auto.tfvars file."
   type        = string
   default     = ""
 }

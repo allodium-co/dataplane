@@ -147,10 +147,11 @@ oidc:
     key: ca.crt
 
 # -----------------------------------------------------------------------
-# Trino service principal — a dedicated, non-root Polaris principal for
-# Trino's catalog access. Created by the bootstrap job when enabled.
-# Separating this from the root bootstrap credential narrows the blast
-# radius: Trino can only read catalog metadata, not manage principals.
+# Trino service principal — a dedicated, non-root Polaris principal that
+# Trino initialises its catalog with. Created by the bootstrap job when
+# enabled, which also keeps it at zero grants on every run: each query reads
+# the catalog as its user, with the user's own token, so whatever this
+# principal could read, every user could read too.
 # -----------------------------------------------------------------------
 trino:
   principal:

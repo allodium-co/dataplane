@@ -371,9 +371,18 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 			"-XX:+HeapDumpOnOutOfMemoryError\n-XX:+ExitOnOutOfMemoryError\n-Djdk.attach.allowAttachSelf=true\n", heap)
 	}
 
+	// The catalog runs as the querying user: with session=USER, Trino presents
+	// the extra credential "token", which the gateway sets to the user's
+	// verified access token, as the bearer for the query's Polaris calls, so
+	// the user's own grants decide what they read. oauth2.credential is the
+	// Trino principal, which holds no grants: Trino uses it only to initialise
+	// the catalog. A query without the user's token reaches Polaris with an
+	// unsigned token Polaris refuses, so it fails rather than falling back to
+	// a shared identity.
 	lakehouse := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
 		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=%s\niceberg.rest-catalog.oauth2.scope=%s\n"+
+		"iceberg.rest-catalog.session=USER\n"+
 		"fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n"+
 		"s3.aws-access-key=${ENV:%s}\ns3.aws-secret-key=${ENV:%s}\ns3.region=%s\n",
 		e.cfg.IcebergRestURL, e.cfg.CatalogName, e.cfg.TrinoIcebergCredential, e.cfg.IcebergScope,

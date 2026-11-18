@@ -1,18 +1,23 @@
 suite: gateway network policies
 templates:
   - templates/networkpolicies.yaml
-# A complete, valid gateway configuration with a static JWKS, the lockdown on
-# (the chart default). Tests override single values on top of it.
+# A complete, valid gateway configuration with a live JWKS and Polaris
+# trusting the same identity, the lockdown on (the chart default). Tests
+# override single values on top of it.
 set: &base
   allodium-agent.enabled: true
   allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
   allodium-agent.compute.jwt.audience: dataplane-acme
-  allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+  allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
   allodium-agent.gatewayDomain: lakehouse.acme.internal
   allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
   gateway.domain: lakehouse.acme.internal
   gateway.workspaceOrigin: https://acme.app.allodium.io
   gateway.tls.secretName: lakehouse-tls
+  polaris.oidc.enabled: true
+  polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+  polaris.oidc.audience: dataplane-acme
+  polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
 tests:
   # --- Coordinators -----------------------------------------------------------
 
@@ -81,13 +86,6 @@ tests:
     set:
       <<: *base
       networkPolicy.enabled: false
-      allodium-agent.compute.jwt.jwksJson: ""
-      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
-      # A live JWKS requires Polaris to trust the same identity.
-      polaris.oidc.enabled: true
-      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
-      polaris.oidc.audience: dataplane-acme
-      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
     asserts:
       - hasDocuments:
           count: 5
@@ -249,24 +247,21 @@ tests:
 
   # --- JWKS egress --------------------------------------------------------------
 
-  - it: does not open gateway JWKS egress with a static JWKS
-    # The verifier gets static keys directly and fetches nothing.
-    set: *base
+  - it: fails the render with a static JWKS alone
+    # The policies depend on whether the gateway renders, so they run its
+    # checks, and the gateway needs a live JWKS that Polaris can fetch too.
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.jwksUri: ""
+      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+      polaris.oidc.enabled: false
     asserts:
-      - notEqual:
-          path: metadata.name
-          value: allow-gateway-jwks-egress
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.jwt.jwksUri is empty"
 
   - it: lets the gateway fetch a live JWKS from the control plane's endpoints
     set:
       <<: *base
-      allodium-agent.compute.jwt.jwksJson: ""
-      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
-      # A live JWKS requires Polaris to trust the same identity.
-      polaris.oidc.enabled: true
-      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
-      polaris.oidc.audience: dataplane-acme
-      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
       networkPolicy.controlPlane.cidrs:
         - 203.0.113.10/32
     documentSelector:
@@ -300,8 +295,6 @@ tests:
     set:
       <<: *base
       gateway.domain: ""
-      allodium-agent.compute.jwt.jwksJson: ""
-      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
     asserts:
       - notEqual:
           path: metadata.name

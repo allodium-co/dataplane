@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -68,5 +69,33 @@ func assertConfigMountsExist(t *testing.T, node string, mounts []map[string]any,
 		if _, ok := data[sub]; !ok {
 			t.Errorf("%s mounts ConfigMap key %q at %v, but the ConfigMap has no such key", node, sub, m["mountPath"])
 		}
+	}
+}
+
+// TestWarehouse_CatalogRunsAsTheQueryingUser checks, in every auth mode, that
+// the lakehouse catalog runs with session=USER: Polaris then authorizes each
+// query as its user, through the token the gateway passes as the extra
+// credential, not as the Trino principal. The Trino principal holds no grants,
+// so a catalog without the user session could read nothing at all.
+func TestWarehouse_CatalogRunsAsTheQueryingUser(t *testing.T) {
+	cfgs := map[string]Config{
+		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds},
+		"auth static": authCfg(),
+		"auth uri":    authURICfg(),
+	}
+	for name, cfg := range cfgs {
+		t.Run(name, func(t *testing.T) {
+			e := newTestExecutor(cfg)
+			auth, err := e.resolveWarehouseAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+			pre := whShortName(w.ID)
+			lakehouse := configMapData(t, e.buildWhConfigMap(w, pre, pre+"-config", auth))["lakehouse.properties"]
+			if n := strings.Count(lakehouse, "iceberg.rest-catalog.session="); n != 1 || !strings.Contains(lakehouse, "\niceberg.rest-catalog.session=USER\n") {
+				t.Errorf("lakehouse.properties must set iceberg.rest-catalog.session=USER exactly once:\n%s", lakehouse)
+			}
+		})
 	}
 }

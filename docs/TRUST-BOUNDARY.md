@@ -74,6 +74,16 @@ another user. Apart from that, and from shutting a node down, Trino allows
 every operation, because what a user may read or write is decided in your
 Polaris catalog, not by a second policy in the engine.
 
+The warehouse reads the catalog as that user too. The gateway hands Trino
+the user's verified token, replacing any the browser sent, and Trino
+presents it to Polaris for the query's catalog calls, so your Polaris grants
+decide which tables each user can load through SQL. Reading a table's data
+needs `TABLE_READ_DATA`; metadata-only grants are not enough to query it. A
+write must commit while the user's token is still valid. The warehouses' own
+Polaris principal, which Trino needs to initialise the catalog, holds no
+grants: the data plane's bootstrap revokes any it finds on every install and
+upgrade.
+
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
 principal and sets that principal's role assignments. The catalog admin

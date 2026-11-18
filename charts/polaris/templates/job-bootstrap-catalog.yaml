@@ -7,10 +7,11 @@
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" .) }}
 {{- fail (printf "catalog.adminGroup %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit" .) }}
 {{- end }}
-{{- /* Marking one of these idp-group would hand it to the IdP group's members:
-       service_admin is full Polaris administration, the engine roles would
-       pass catalog_admin to the engine principals, and Polaris reads ALL as
-       every granted role. */}}
+{{- /* Marking one of these idp-group would hand it to the IdP group's members
+       or break them: service_admin is full Polaris administration,
+       spark-catalog-writer would pass catalog_admin to the Spark principal,
+       the job deletes trino-catalog-reader on every run, and Polaris reads ALL
+       as every granted role. */}}
 {{- if has . (list "service_admin" "ALL" "trino-catalog-reader" "spark-catalog-writer") }}
 {{- fail (printf "catalog.adminGroup must not be %q: that name is a Polaris or chart principal role" .) }}
 {{- end }}
@@ -370,7 +371,7 @@ spec:
 
               {{- if .Values.trino.principal.enabled }}
               # ---------------------------------------------------------------
-              # Dedicated Trino service principal (non-root, least privilege).
+              # Dedicated Trino service principal (non-root, no grants).
               # Polaris GENERATES the principal's clientId+clientSecret and
               # ignores any we supply, so we (re)create the principal, capture
               # the generated credential from the create response, and write it
@@ -398,32 +399,42 @@ spec:
                   exit 1
                 fi
 
-                # Grant chain (least privilege). Polaris authorizes via:
-                #   principal 'trino' -> principal-role 'trino-catalog-reader'
-                #   -> catalog-role 'trino_reader' -> read grants on the catalog.
-                # All three links are required; granting privileges to a role the
-                # principal is not connected to yields 403 on LIST_NAMESPACES etc.
-                # Every call must succeed before the credential is written: it
-                # authenticates without its grants, so a later run would skip
-                # provisioning and leave Trino refused. A failure here leaves
-                # the old key in the Secret, which no longer authenticates now
-                # the principal is recreated, so the Job's retry provisions the
-                # principal and its grants again.
-                STAGE="granting Trino principal $TRINO_CLIENT_ID its catalog roles"
-                create_if_absent "$API/api/management/v1/principal-roles" '{"principalRole":{"name":"trino-catalog-reader"}}'
-                ensure_principal_role "$TRINO_CLIENT_ID" trino-catalog-reader
-                create_if_absent "$API/api/management/v1/catalogs/$CATALOG/catalog-roles" '{"catalogRole":{"name":"trino_reader"}}'
-                for PRIV in TABLE_READ_DATA TABLE_READ_PROPERTIES TABLE_LIST \
-                            NAMESPACE_LIST NAMESPACE_READ_PROPERTIES \
-                            VIEW_LIST VIEW_READ_PROPERTIES; do
-                  ensure_grant trino_reader "$PRIV"
-                done
-                ensure_catalog_role trino-catalog-reader trino_reader
-
                 # Persist the captured credential into the shared Secret so Trino
                 # can consume it (Trino's initContainer waits for it to be valid).
                 write_credential Trino trino-credential "$GEN_ID:$GEN_SEC"
               fi
+
+              # ---------------------------------------------------------------
+              # The Trino principal holds no grants, on every run. Warehouses
+              # read the catalog as the querying user, with that user's own
+              # token; Trino uses this principal only to initialise the catalog
+              # and to refresh vended storage credentials, so any role on it
+              # would widen what every user can read. Revoke every principal
+              # role it holds, and delete the trino-catalog-reader principal
+              # role and trino_reader catalog role wherever they exist: that
+              # pair grants catalog-wide read. Every call must succeed or find
+              # nothing to remove (404), and the job then checks that no role
+              # is left: a failure fails the job, because this is a security
+              # property, not a convenience.
+              # ---------------------------------------------------------------
+              STAGE="listing the principal roles of $TRINO_CLIENT_ID"
+              TRINO_ROLES=$(api GET "$API/api/management/v1/principals/$TRINO_CLIENT_ID/principal-roles")
+              for R in $(printf '%s\n' "$TRINO_ROLES" | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | cut -d'"' -f4); do
+                STAGE="revoking principal role $R from $TRINO_CLIENT_ID"
+                api DELETE "$API/api/management/v1/principals/$TRINO_CLIENT_ID/principal-roles/$R" "" 404 >/dev/null
+                echo "Revoked principal role $R from $TRINO_CLIENT_ID."
+              done
+              STAGE="deleting the trino-catalog-reader principal role"
+              api DELETE "$API/api/management/v1/principal-roles/trino-catalog-reader" "" 404 >/dev/null
+              STAGE="deleting the trino_reader catalog role"
+              api DELETE "$API/api/management/v1/catalogs/$CATALOG/catalog-roles/trino_reader" "" 404 >/dev/null
+              STAGE="checking that $TRINO_CLIENT_ID holds no principal role"
+              TRINO_ROLES=$(api GET "$API/api/management/v1/principals/$TRINO_CLIENT_ID/principal-roles")
+              if printf '%s\n' "$TRINO_ROLES" | grep -q '"name"'; then
+                echo "ERROR: $TRINO_CLIENT_ID still holds a principal role" >&2
+                exit 1
+              fi
+              echo "Trino principal $TRINO_CLIENT_ID holds no grants."
               {{- end }}
 
               {{- if .Values.spark.principal.enabled }}
@@ -454,8 +465,8 @@ spec:
                 # Grant chain: principal 'spark' -> principal-role
                 # 'spark-catalog-writer' -> catalog-role 'spark_writer' ->
                 # CATALOG_MANAGE_CONTENT (content read/write/drop, no admin).
-                # As for Trino, every call must succeed before the credential
-                # is written, so a failure is retried with a fresh principal.
+                # Every call must succeed before the credential is written, so
+                # a failure is retried with a fresh principal.
                 STAGE="granting Spark principal $SPARK_CLIENT_ID its catalog roles"
                 create_if_absent "$API/api/management/v1/principal-roles" '{"principalRole":{"name":"spark-catalog-writer"}}'
                 ensure_principal_role "$SPARK_CLIENT_ID" spark-catalog-writer
@@ -498,7 +509,7 @@ spec:
                 fi
 
                 # service_admin is built in, so there is no role to create. As
-                # for the engine principals, the assignment must succeed before
+                # for the Spark principal, the assignment must succeed before
                 # the credential is written: without the role the credential
                 # authenticates (and so would be skipped on the next run) but
                 # every principal call the verifier makes is refused. Failing

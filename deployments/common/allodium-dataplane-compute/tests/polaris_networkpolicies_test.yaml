@@ -72,17 +72,22 @@ tests:
   - it: adds the gateway as the only other source when the gateway renders
     # Envoy routes catalog.<domain> here and the verifier syncs principals
     # through the API, both on the API port. The set below is a complete,
-    # valid gateway configuration with a static JWKS; later tests reuse it.
+    # valid gateway configuration with a live JWKS and Polaris trusting the
+    # same identity; later tests reuse it.
     set: &gateway
       allodium-agent.enabled: true
       allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
       allodium-agent.compute.jwt.audience: dataplane-acme
-      allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
       allodium-agent.gatewayDomain: lakehouse.acme.internal
       allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
       gateway.domain: lakehouse.acme.internal
       gateway.workspaceOrigin: https://acme.app.allodium.io
       gateway.tls.secretName: lakehouse-tls
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
     documentSelector:
       path: metadata.name
       value: allow-polaris-ingress

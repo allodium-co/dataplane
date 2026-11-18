@@ -137,7 +137,7 @@ variable "control_plane_endpoint" {
 }
 
 variable "control_plane_cidrs" {
-  description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and, when jwks_uri is set, the JWKS (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators and Spark Connect drivers may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
+  description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and the jwks_uri (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators and Spark Connect drivers may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
   type        = list(string)
 }
 
@@ -191,9 +191,7 @@ variable "enrollment_token" {
 # and Spark Connect clusters it spawns. The control plane's tfvars generator
 # emits tfvars matching these exact names, so do NOT rename one without
 # updating it. The gateway always runs, so the identity is mandatory:
-# jwt_issuer and jwt_audience are required, and helm_release.pl_compute's
-# precondition requires jwks_uri or jwks_json, a check that spans two
-# variables.
+# jwt_issuer, jwt_audience and jwks_uri are required.
 variable "jwt_issuer" {
   description = "OIDC issuer (iss) of the tenant's access tokens, e.g. https://keycloak.example.com/realms/TENANT. The auth gateway and the agent-spawned Trino warehouses accept only tokens from this issuer. From the allodium-<workspace>.auto.tfvars file the control plane issues."
   type        = string
@@ -217,21 +215,20 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, used when the keys can't be fetched live. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. Set this or jwks_uri; empty when jwks_uri is set. Limitation: Polaris can only fetch keys from a URL, so with jwks_json alone it does not verify user tokens and every catalog request through the auth gateway (catalog.<dataplane_domain>) gets 401. The Trino warehouses and Spark Connect clusters are unaffected. Use jwks_uri to serve the catalog to browsers."
+  description = "Optional raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, alongside jwks_uri. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. It cannot replace jwks_uri: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. jwks_uri takes precedence wherever both could be used."
   type        = string
   default     = ""
   nullable    = false
 }
 
 variable "jwks_uri" {
-  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). The auth gateway, Trino warehouses and Spark Connect clusters fetch the signing keys live from it, so key rotation needs no redeploy. Takes precedence over jwks_json when both are supplied. Set this or jwks_json; empty when jwks_json is set."
+  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). Required. The auth gateway, Polaris, the Trino warehouses and Spark Connect clusters fetch the signing keys live from it, so key rotation needs no redeploy. Polaris needs it to verify each user's token: warehouses read the catalog as the querying user. Takes precedence over jwks_json when both are supplied."
   type        = string
-  default     = ""
   nullable    = false
 
   validation {
-    condition     = var.jwks_uri == "" || can(regex("^https://", var.jwks_uri))
-    error_message = "jwks_uri must be empty or an https:// URL"
+    condition     = can(regex("^https://[^/]", var.jwks_uri))
+    error_message = "jwks_uri must be set to the https:// URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). Warehouses read the catalog as each querying user, so Polaris must verify every user's token, and it can only fetch the signing keys from a URL; jwks_json alone is not enough. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
   }
 }
 

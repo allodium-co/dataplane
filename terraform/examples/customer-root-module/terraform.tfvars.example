@@ -39,7 +39,7 @@ tls = { secret_name = "lakehouse-tls" }
 catalog_admin_group = "lakehouse-admins"
 
 # control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
-# (jwt_issuer, jwt_audience, jwks_uri / jwks_json) are NOT set here — they come from the allodium-<workspace>.auto.tfvars file you
+# (jwt_issuer, jwt_audience, jwks_uri and optionally jwks_json) are NOT set here — they come from the allodium-<workspace>.auto.tfvars file you
 # download from the accounts portal. Drop that file in this directory
 # unchanged; Terraform auto-loads every *.auto.tfvars file alongside this one.
 # See README.md.

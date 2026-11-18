@@ -132,20 +132,16 @@ spec:
             - name: AUTHZ_ALLOWED_ORIGIN
               value: {{ $gw.workspaceOrigin | quote }}
             {{- /*
-              One key source, with the agent's precedence: a live jwksUri
-              wins over a static jwksJson, so the gateway trusts exactly the
-              keys the warehouses' Trino does. The verifier refuses both.
+              The live jwksUri, which the gateway requires (checkPolarisOIDC),
+              so the gateway trusts exactly the keys Polaris and the
+              warehouses' Trino do. A static jwksJson alongside it is not
+              passed: the verifier refuses both at once.
             */}}
-            {{- if $jwt.jwksUri }}
             - name: AUTHZ_JWKS_URI
               value: {{ $jwt.jwksUri | quote }}
             {{- if $ca.name }}
             - name: AUTHZ_JWKS_CA_FILE
               value: {{ printf "%s/%s" $caDir $ca.key | quote }}
-            {{- end }}
-            {{- else }}
-            - name: AUTHZ_JWKS_JSON
-              value: {{ $jwt.jwksJson | quote }}
             {{- end }}
             - name: AUTHZ_VALKEY_ADDR
               value: "gateway-valkey:6379"
