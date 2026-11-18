@@ -92,8 +92,10 @@ s3:
   credentialVending: true
   # Vended mode only. The STS endpoint, as http(s)://host[:port] with no
   # path, for an S3-compatible store whose STS is not served at `endpoint`.
-  # Empty: Polaris calls STS at the S3 endpoint (or AWS's own STS). On a
-  # port other than the object store's, egress to it must be allowed too.
+  # Empty: Polaris calls STS at the S3 endpoint (endpointInternal). AWS
+  # answers STS only at its own endpoint, so on AWS set this to the region's,
+  # https://sts.<region>.amazonaws.com. On a port other than the object
+  # store's, egress to it must be allowed too.
   stsEndpoint: ""
   # Vended mode only. The IAM role Polaris assumes for subscoped
   # credentials, on AWS. Empty: no role is named.

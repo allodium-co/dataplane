@@ -91,7 +91,7 @@ variable "storage_credential_mode" {
 }
 
 variable "s3_sts_endpoint" {
-  description = "STS endpoint Polaris calls to vend credentials, when the store's STS does not answer at s3_endpoint. Only used when storage_credential_mode is vended. Same shape as s3_endpoint: scheme://host[:port] with no path, e.g. https://sts.example.com. Its host must resolve to an address within object_store_cidrs; its port is opened alongside s3_endpoint's. Empty (the default) uses s3_endpoint, or on AWS the region's STS endpoint."
+  description = "STS endpoint Polaris calls to vend credentials, when the store's STS does not answer at s3_endpoint. Only used when storage_credential_mode is vended. Same shape as s3_endpoint: scheme://host[:port] with no path, e.g. https://sts.example.com. Its host must resolve to an address within object_store_cidrs; its port is opened alongside s3_endpoint's. Empty (the default): on AWS the region's STS endpoint, https://sts.<s3_region>.amazonaws.com, whose addresses must then be in object_store_cidrs; elsewhere s3_endpoint, where S3-compatible stores usually serve STS."
   type        = string
   default     = ""
   nullable    = false

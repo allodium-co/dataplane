@@ -33,11 +33,20 @@ locals {
   s3_endpoint_parts = regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", var.s3_endpoint)
   object_store_port = tonumber(coalesce(local.s3_endpoint_parts[1], local.s3_endpoint_parts[0] == "https" ? "443" : "80"))
 
+  # Polaris sends STS calls to the catalog's stsEndpoint and, without one, to
+  # the S3 endpoint. AWS answers STS only at its own endpoint, so on AWS an
+  # empty s3_sts_endpoint means the region's. Catalog-only mode calls no STS.
+  s3_endpoint_aws_domain = try(regex("amazonaws\\.com(?:\\.cn)?", var.s3_endpoint), "")
+  sts_endpoint = !local.vended ? "" : (
+    var.s3_sts_endpoint != "" ? var.s3_sts_endpoint :
+    local.s3_endpoint_is_aws ? "https://sts.${var.s3_region}.${local.s3_endpoint_aws_domain}" : ""
+  )
+
   # A separate STS endpoint is reached at object_store_cidrs too (its host
   # must resolve within them), so its port joins the same egress rule. Empty
   # adds nothing: STS then answers at s3_endpoint, on its port.
   sts_endpoint_ports = [
-    for e in compact([var.s3_sts_endpoint]) : tonumber(coalesce(
+    for e in compact([local.sts_endpoint]) : tonumber(coalesce(
       regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", e)[1],
       regex("^(https?)://", e)[0] == "https" ? "443" : "80",
     ))
@@ -185,7 +194,8 @@ resource "helm_release" "pl_compute" {
       polaris = {
         # In vended mode Polaris uses the key in credentialsSecret to request
         # credentials scoped to each query's tables, from stsEndpoint (empty:
-        # STS at endpoint) by assuming roleArn where the store needs a role.
+        # STS at endpoint; see local.sts_endpoint for AWS) by assuming roleArn
+        # where the store needs a role.
         s3 = {
           endpoint = var.s3_endpoint
           region   = var.s3_region
@@ -193,7 +203,7 @@ resource "helm_release" "pl_compute" {
             name = kubernetes_secret.object_store_credentials.metadata[0].name
           }
           credentialVending = local.vended
-          stsEndpoint       = var.s3_sts_endpoint
+          stsEndpoint       = local.sts_endpoint
           roleArn           = var.s3_role_arn
         }
         catalog = {

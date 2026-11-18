@@ -150,7 +150,7 @@ provider "helm" {
 | `chart_registry` | `ghcr.io/allodium-co/dataplane/charts` | OCI registry + path hosting the published charts, no `oci://` prefix. One value is right for every install; override only to pull from a private mirror. |
 | `s3_region` | `us-east-1` | Region the object store expects in signed requests. Most S3-compatible stores accept the default. |
 | `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
-| `s3_sts_endpoint` | `""` (STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
+| `s3_sts_endpoint` | `""` (on AWS `https://sts.<s3_region>.amazonaws.com`, elsewhere STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
 | `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
@@ -219,6 +219,10 @@ table files.
   yours answers elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn`
   to a role that can read and write the bucket and that `s3_access_key` may
   assume: the module refuses an AWS `s3_endpoint` in this mode without one.
+  AWS answers STS only at its own endpoint, so there the module points
+  Polaris at `https://sts.<s3_region>.amazonaws.com` unless
+  `s3_sts_endpoint` names another; list its addresses in
+  `object_store_cidrs`.
 - `catalog_only`: for stores without STS, such as Cloudflare R2 or
   Backblaze B2. Polaris still decides which tables each user can load, but
   the warehouses read files with the bucket-wide `s3_access_key`, so file
@@ -231,6 +235,13 @@ Vended credentials last about an hour. Trino renews them near expiry with
 the warehouse's own catalog principal, which holds no grants, so a single
 read that runs longer than the credentials' lifetime fails rather than
 continuing.
+
+The module owns the catalog's storage configuration. Every install and
+upgrade writes it again from these inputs, so a mode change reaches an
+existing catalog, and a location or setting added to it by hand through
+Polaris's management API is replaced. A change Polaris won't make in place,
+such as a warehouse location other than the one the catalog was created
+with, fails the apply and names the bootstrap Job.
 
 ## Network policies
 
