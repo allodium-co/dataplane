@@ -111,15 +111,44 @@ repo share this cluster, and the lock is what keeps one from testing another's
 build. Take it:
 
 ```bash
-~/.claude/allodium/stack-lock acquire "dataplane $(git branch --show-current) <ids>" 600
+~/.claude/allodium/stack-lock acquire "dataplane <branch> <ids>" 600
 kubectl --context kind-allodium get ns allodium-controlplane   # the stack is up
 kubectl config current-context    # must print kind-allodium
 ```
 
 `acquire` polls with `sleep`, which an agent harness may block in the
 foreground. When the lock may be held, run it as a background command and
-start once its output says `acquired:`. If it stays held, wait; never take a
-lock another agent holds unless it is reported stale.
+start once its output says `acquired:`. If it stays held, wait; never `steal`
+a live lock.
+
+Write the holder with the branch name spelled out, never as
+`$(git branch --show-current)`: the restore runs from `main`'s checkout, where
+that prints `main`. `renew`, `hold` and `release` accept only the exact string
+`acquire` was given, and refuse with any other.
+
+The lock is a lease: it expires 20 minutes after your last `acquire` or
+`renew`, and the next `acquire` takes an expired lock by itself. So a lease
+that lapsed means someone else may be on the stack. Before deploying the
+branch, and before each later step below, check you still hold it:
+
+```bash
+~/.claude/allodium/stack-lock renew "dataplane <branch> <ids>"
+```
+
+If `renew` fails, you lost the lock: stop, and do not touch the cluster.
+Wrap a step that can outlast the lease in `hold`, which renews while the
+command runs and exits with its status. Here those steps are `make up-tenant`
+(the branch's and the restore's), `make build-dataplane-images`, every
+`verify-*` target and every e2e journey. `hold` exits non-zero if the lock
+changed hands while the command ran: another agent may have deployed
+mid-step, so that step's result does not count. These steps also outlast the
+harness's foreground limit, so run `hold` as a background command:
+
+```bash
+~/.claude/allodium/stack-lock hold "dataplane <branch> <ids>" -- make up-tenant TENANT=<t> TFVARS=<path>
+```
+
+The script's source is `scripts/stack-lock` in the controlplane checkout.
 
 Some `verify-*` scripts act on the current kube context rather than naming
 one, so switch to `kind-allodium` (`kubectl config use-context kind-allodium`)
@@ -139,19 +168,28 @@ Then, in this order and nothing else:
    TENANT=<t> TFVARS=<path>`.
 3. **After.** Run the check. Save its output, and the agent's and gateway's
    logs from the run, to files.
-4. **Restore.** Delete every fixture you created, and redeploy `main`'s build
-   of anything you replaced, as prepared in **b**.
+4. **Restore.** Delete every fixture you created, redeploy `main`'s build
+   of anything you replaced, as prepared in **b**, and reclaim the podman
+   disk.
 5. **Release.**
 
 ```bash
-~/.claude/allodium/stack-lock release "dataplane $(git branch --show-current) <ids>"
+make -C "$ALLODIUM_ROOT/controlplane" podman-reclaim
+~/.claude/allodium/stack-lock release "dataplane <branch> <ids>"
 ```
+
+`podman-reclaim` lives in controlplane, since the podman store is shared by
+every repo's builds and the kind node. It frees dangling images and anonymous
+volumes no container references, and removes nothing else: created volumes,
+the kind node and every tagged image survive. Run it under the lock, so it
+cannot race another agent's image load or rollout. The lease is a backstop for
+a holder that never comes back, not a substitute for releasing.
 
 **Never while you hold the lock:** wait on CI, run or wait on the reviewer,
 edit the PR body or the Linear issue, fix code, debug, wait on a background
 task that doesn't touch the cluster, ask a question, or end your turn. A turn
-that ends, or a response that is cut off, can leave the lock held for hours
-with nobody driving the stack.
+that ends, or a response that is cut off, leaves the lock held with nobody
+driving the stack until its lease runs out, and every agent waits that long.
 
 **d. When the check fails or surprises you, release first.** Save what you
 have — the output, the logs, `kubectl describe` of anything unhealthy — then
