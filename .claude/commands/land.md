@@ -40,11 +40,15 @@ Never push a tag as part of landing. A `v*.*.*` tag publishes to GHCR.
 ```bash
 git push -u origin HEAD
 gh pr create --title "..." --body-file -
-gh pr checks --watch             # CI on the pushed commit
+gh pr checks --watch             # CI on the pushed commit, in the background
 ```
 
 If a CI job is red, stop and fix it (or report it). Do not hand a red PR to the
 reviewer.
+
+Step 3 does not depend on CI, so start it while CI runs — but never watch CI
+while holding the stack lock. Run `gh pr checks --watch` in the background, or
+come back to it once step 3 has released the lock.
 
 Write the body yourself: every Linear issue it closes; what changed at the level
 of intent; a **Gate** line (`gate.sh green at <sha>`, CI result,
@@ -80,8 +84,31 @@ Write the check down before deploying: what "broken" and "fixed" each look
 like, plus one **control** that must keep working (the agent still connects,
 an existing warehouse still answers).
 
-**b. Take the stack lock**, and hold it until **e** is done — release it even
-if the check fails:
+**The lock covers the stack, not the proof.** Every agent on this machine
+waits while you hold it. Deploying, checking and restoring a stack takes a few
+minutes; locks held for an hour or a night were held across CI waits, reviews,
+PR edits and debugging, none of which touch the cluster. So **b** happens
+before you take the lock, only **c** happens under it, and **d** and **e**
+after you release it.
+
+**b. Prepare, without the lock.** Do everything that doesn't touch the
+cluster first, so the lock is held only for commands you've already written:
+
+- the branch worktree, never the main checkout, which other sessions and the
+  user share: this session's worktree, or `git worktree add <scratch>/wt <branch>`;
+- the check from **a** as a script that saves its raw output (the `verify-*`
+  or journey output, `kubectl` state, the control) to a file in your
+  scratchpad — including which journeys **f** has you run;
+- the fixtures it needs, as commands to create them and commands to delete
+  them;
+- what you'll restore: `make up-tenant` from `main`'s checkout with the same
+  `TENANT` and `TFVARS`, after `make build-dataplane-images TENANT=<t>` there
+  if you rebuild the images (without `TENANT` it loads `main`'s images but
+  leaves the branch's agent pod running).
+
+**c. Under the lock: deploy, check, save, restore, release.** Agents in every
+repo share this cluster, and the lock is what keeps one from testing another's
+build. Take it:
 
 ```bash
 ~/.claude/allodium/stack-lock acquire "dataplane $(git branch --show-current) <ids>" 600
@@ -89,34 +116,58 @@ kubectl --context kind-allodium get ns allodium-controlplane   # the stack is up
 kubectl config current-context    # must print kind-allodium
 ```
 
+`acquire` polls with `sleep`, which an agent harness may block in the
+foreground. When the lock may be held, run it as a background command and
+start once its output says `acquired:`. If it stays held, wait; never take a
+lock another agent holds unless it is reported stale.
+
 Some `verify-*` scripts act on the current kube context rather than naming
 one, so switch to `kind-allodium` (`kubectl config use-context kind-allodium`)
-before running anything in **c** and **d**, or don't run them.
+before running any check, or don't run them.
 
 If the namespace is missing, the stack is down. Release the lock and tell me;
 the cluster is controlplane's to create (`scripts/cluster.sh`), not yours.
 
-**c. Deploy this branch** from its worktree, never by switching the main
-checkout: `make build-dataplane-images TENANT=<t>` if the agent or Spark image
-changed, then `make up-tenant TENANT=<t> TFVARS=<path>`. When it's practical,
-run the check against `main` first and watch it fail the way the issue says —
-a check that never saw the bug proves nothing about the fix.
+Then, in this order and nothing else:
 
-**d. Record the evidence**: a **Verified on the local stack** section in the PR
-body and on the Linear issue — the commands, before and after results, and the
-control. Check the agent's and gateway's logs from the run for new errors.
-
-**e. Restore and release.** Re-run `make up-tenant` from `main`'s checkout so
-the next agent starts from a known stack, delete any fixtures you created, then:
+1. **Before.** A free stack runs `main`'s build, because every holder restores
+   it before releasing. Run the check against it first and watch it fail the
+   way the issue says. A check that never saw the bug proves nothing about the
+   fix. Rebuild `main` first only if it has changed the code under test since.
+2. **Deploy the branch** from its worktree: `make build-dataplane-images
+   TENANT=<t>` if the agent or Spark image changed, then `make up-tenant
+   TENANT=<t> TFVARS=<path>`.
+3. **After.** Run the check. Save its output, and the agent's and gateway's
+   logs from the run, to files.
+4. **Restore.** Delete every fixture you created, and redeploy `main`'s build
+   of anything you replaced, as prepared in **b**.
+5. **Release.**
 
 ```bash
 ~/.claude/allodium/stack-lock release "dataplane $(git branch --show-current) <ids>"
 ```
 
+**Never while you hold the lock:** wait on CI, run or wait on the reviewer,
+edit the PR body or the Linear issue, fix code, debug, wait on a background
+task that doesn't touch the cluster, ask a question, or end your turn. A turn
+that ends, or a response that is cut off, can leave the lock held for hours
+with nobody driving the stack.
+
+**d. When the check fails or surprises you, release first.** Save what you
+have — the output, the logs, `kubectl describe` of anything unhealthy — then
+restore and release as in **c** 4–5, and debug from the saved files. When a
+question can only be answered by the live branch, write the commands that
+answer it and take the lock again for that one run. A failed check means the
+PR is not ready: treat it like a **BLOCK** in step 5.
+
+**e. Record the evidence, after releasing.** From the saved files, add a
+**Verified on the local stack** section to the PR body and the Linear issue:
+the commands, before and after results, and the control. Check the saved
+agent and gateway logs for new errors. Remove any worktree you added.
+
 If the issue cannot be reproduced locally, say so in the PR body and on the
 issue, and name what a human must verify. Never imply a live verification that
-didn't happen. If the check fails, the PR is not ready: treat it as a **BLOCK**
-in step 5.
+didn't happen.
 
 **f. Proof another repo owes.** When the symptom is seen by a user or the
 control plane and controlplane's journey can't prove this change yet — no
@@ -144,7 +195,9 @@ Before recording proof as owed, list in the PR body each e2e journey
 you checked — every `Test*Journey` and `TestBrowser*` in the e2e checkout
 (`cd "$ALLODIUM_ROOT/e2e" && grep -nE '^func Test([A-Za-z0-9]*Journey|Browser)' *_test.go`;
 its other tests are unit tests) — with one line
-on why it does not exercise the symptom. If one does, run it. A journey that
+on why it does not exercise the symptom. Do this survey in **b**: a journey
+that covers the symptom is part of the check, and runs under the lock in **c**,
+never after it. A journey that
 covers the symptom only in part is run, and the uncovered part recorded as
 owed — not skipped.
 
@@ -153,7 +206,7 @@ a **BLOCK** in step 5.
 
 ## 4. Review
 
-Spawn **one** `reviewer`. Give it:
+Spawn **one** `reviewer`, after step 3 has released the stack lock. Give it:
 
 - the PR number and the SHA the gate passed on;
 - the issues it closes and, a sentence each, what they were meant to do;
@@ -170,9 +223,13 @@ Spawn **one** `reviewer`. Give it:
   included — → a BLOCK whatever the reviewer said: local fix or rework, as
   the cause dictates. Never step 6.
 - **BLOCK, local fix** → apply it yourself, re-run the gate, push, update the
-  PR's Gate line. A fix that changes behaviour re-runs step 3 on the new build.
+  PR's Gate line.
 - **BLOCK, rework** → re-brief an `implementer` on that finding alone, then
   re-run the reviewer on the delta only.
+
+After any fix that changes behaviour, re-run step 3 on the new build before
+calling the PR ready, taking the lock afresh: prepare off the lock, hold it
+only for the run.
 
 No more than two rounds. A third means it was mis-scoped; bring it to me.
 
