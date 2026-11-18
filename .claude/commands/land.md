@@ -40,7 +40,7 @@ Never push a tag as part of landing. A `v*.*.*` tag publishes to GHCR.
 ```bash
 git push -u origin HEAD
 gh pr create --title "..." --body-file -
-gh pr checks --watch             # CI on the pushed commit
+gh pr checks --watch             # CI on the pushed commit, in the background
 ```
 
 If a CI job is red, stop and fix it (or report it). Do not hand a red PR to the
@@ -102,8 +102,9 @@ cluster first, so the lock is held only for commands you've already written:
 - the fixtures it needs, as commands to create them and commands to delete
   them;
 - what you'll restore: `make up-tenant` from `main`'s checkout with the same
-  `TENANT` and `TFVARS`, after `make build-dataplane-images` there if you
-  rebuild the images.
+  `TENANT` and `TFVARS`, after `make build-dataplane-images TENANT=<t>` there
+  if you rebuild the images (without `TENANT` it loads `main`'s images but
+  leaves the branch's agent pod running).
 
 **c. Under the lock: deploy, check, save, restore, release.** Agents in every
 repo share this cluster, and the lock is what keeps one from testing another's
@@ -194,7 +195,9 @@ Before recording proof as owed, list in the PR body each e2e journey
 you checked — every `Test*Journey` and `TestBrowser*` in the e2e checkout
 (`cd "$ALLODIUM_ROOT/e2e" && grep -nE '^func Test([A-Za-z0-9]*Journey|Browser)' *_test.go`;
 its other tests are unit tests) — with one line
-on why it does not exercise the symptom. If one does, run it. A journey that
+on why it does not exercise the symptom. Do this survey in **b**: a journey
+that covers the symptom is part of the check, and runs under the lock in **c**,
+never after it. A journey that
 covers the symptom only in part is run, and the uncovered part recorded as
 owed — not skipped.
 
@@ -220,10 +223,13 @@ Spawn **one** `reviewer`, after step 3 has released the stack lock. Give it:
   included — → a BLOCK whatever the reviewer said: local fix or rework, as
   the cause dictates. Never step 6.
 - **BLOCK, local fix** → apply it yourself, re-run the gate, push, update the
-  PR's Gate line. A fix that changes behaviour re-runs step 3 on the new build,
-  taking the lock afresh: prepare off the lock, hold it only for the run.
+  PR's Gate line.
 - **BLOCK, rework** → re-brief an `implementer` on that finding alone, then
   re-run the reviewer on the delta only.
+
+After any fix that changes behaviour, re-run step 3 on the new build before
+calling the PR ready, taking the lock afresh: prepare off the lock, hold it
+only for the run.
 
 No more than two rounds. A third means it was mis-scoped; bring it to me.
 
