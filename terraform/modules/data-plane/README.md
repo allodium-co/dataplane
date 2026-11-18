@@ -37,8 +37,8 @@ control-plane credential.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 - A Secret `object-store-credentials` in the compute namespace holding
-  `s3_access_key` and `s3_secret_key`; Trino, Spark and Polaris read them
-  from it.
+  `s3_access_key` and `s3_secret_key`. Polaris and Spark read them from it,
+  and so does Trino in `catalog_only` mode; see "Storage credentials" below.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle.
 
@@ -58,6 +58,8 @@ filesystem dependency on anything outside itself.
 - An S3-compatible object store reachable from the cluster at fixed
   addresses (`object_store_cidrs`), an existing bucket in it, and an access
   key that can read and write that bucket. Clients use path-style addressing.
+  By default (`storage_credential_mode = "vended"`) the store must also
+  support STS AssumeRole for that key; see "Storage credentials" below.
 - No service-mesh sidecar injection into the compute namespace. Istio and
   Linkerd add labels and volumes to every pod, and the Spark admission policy
   admits only plain executor pods, so injected executors are denied and Spark
@@ -76,6 +78,7 @@ module "data_plane" {
   s3_access_key      = var.s3_access_key
   s3_secret_key      = var.s3_secret_key
   s3_bucket          = "acme-lakehouse"
+  s3_role_arn        = "arn:aws:iam::123456789012:role/acme-lakehouse-polaris"
   object_store_cidrs = ["198.51.100.0/24"]
 
   postgres_password = var.postgres_password
@@ -122,7 +125,7 @@ provider "helm" {
 |---|---|
 | `chart_version` | Pinned semver of the published `allodium-dataplane-compute`/`allodium-dataplane-storage` charts to install. Moves together with this module's own `version` — see below. |
 | `s3_endpoint` | URL of your S3-compatible object store, `scheme://host[:port]` with no path (e.g. `https://s3.eu-west-1.amazonaws.com`, `http://10.0.20.15:9000`). Use `http` only for a store reached over a private network: credentials and table data then cross it unencrypted. |
-| `s3_access_key` | Access key ID for the object store. Polaris, the Trino warehouses and the Spark Connect clusters use it to read and write table data. Sensitive; must not be empty. |
+| `s3_access_key` | Access key ID for the object store, with read and write access to the bucket. Polaris and the Spark Connect clusters always use it; the Trino warehouses only in `catalog_only` mode. In `vended` mode Polaris uses it to request table-scoped credentials, so it must be allowed STS AssumeRole on the store. Sensitive; must not be empty. |
 | `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
 | `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
@@ -146,6 +149,9 @@ provider "helm" {
 |---|---|---|
 | `chart_registry` | `ghcr.io/allodium-co/dataplane/charts` | OCI registry + path hosting the published charts, no `oci://` prefix. One value is right for every install; override only to pull from a private mirror. |
 | `s3_region` | `us-east-1` | Region the object store expects in signed requests. Most S3-compatible stores accept the default. |
+| `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
+| `s3_sts_endpoint` | `""` (STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
+| `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs. |
 | `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
@@ -192,9 +198,39 @@ in the same cluster — never in a real cross-cluster install.
 The Polaris server, the Trino warehouse pods and the Spark Connect drivers
 and executors may reach the object store, and only at `object_store_cidrs`,
 on the port in `s3_endpoint` (443 for `https` and 80 for `http` when it has
-none). Nothing else in the data plane can reach it: not the agent, not the
-auth gateway. List every address the `s3_endpoint` host resolves to; a
-missing or stale CIDR fails every query that reads or writes a table.
+none) and, when `s3_sts_endpoint` is set, on its port too. Nothing else in
+the data plane can reach it: not the agent, not the auth gateway. List every
+address the `s3_endpoint` host resolves to, and the `s3_sts_endpoint` host's
+(on AWS, the region's STS endpoint's); a missing or stale CIDR fails every
+query that reads or writes a table.
+
+## Storage credentials
+
+`storage_credential_mode` decides how the Trino warehouses read and write
+table files.
+
+- `vended` (the default): the warehouses hold no object-store key. For each
+  query, Polaris vends short-lived credentials scoped to the tables it
+  reads: read-only for a user with `TABLE_READ_DATA`, read-write with write
+  privileges. So a user's catalog grants decide which files they can read,
+  not only which tables they can load. Polaris gets those credentials
+  through STS AssumeRole with `s3_access_key`. S3-compatible stores such as
+  MinIO, RustFS and Ceph usually answer STS at `s3_endpoint` itself; if
+  yours answers elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn`
+  to a role that can read and write the bucket and that `s3_access_key` may
+  assume: the module refuses an AWS `s3_endpoint` in this mode without one.
+- `catalog_only`: for stores without STS, such as Cloudflare R2 or
+  Backblaze B2. Polaris still decides which tables each user can load, but
+  the warehouses read files with the bucket-wide `s3_access_key`, so file
+  reads are not scoped per table or per user. `s3_sts_endpoint` and
+  `s3_role_arn` are refused in this mode.
+
+The Spark Connect clusters hold the bucket-wide key in both modes.
+
+Vended credentials last about an hour. Trino renews them near expiry with
+the warehouse's own catalog principal, which holds no grants, so a single
+read that runs longer than the credentials' lifetime fails rather than
+continuing.
 
 ## Network policies
 

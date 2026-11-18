@@ -85,10 +85,29 @@ func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, er
 	if err != nil {
 		return warehouseAuth{}, err
 	}
-	if err := e.checkS3CredentialsSecret(); err != nil {
+	if err := e.checkWarehouseStorage(); err != nil {
 		return warehouseAuth{}, err
 	}
 	return auth, nil
+}
+
+// checkWarehouseStorage requires the static-key Secret only where a warehouse
+// reads files with it: with vended credentials its pods never reference it.
+func (e *Executor) checkWarehouseStorage() error {
+	if e.cfg.WarehouseVendedCredentials {
+		return nil
+	}
+	return e.checkS3CredentialsSecret()
+}
+
+// whStorageEnv is the env that gives a Trino pod the static object-store key:
+// none with vended credentials, where Polaris hands Trino a per-table
+// credential instead and the pod must hold no key of its own.
+func (e *Executor) whStorageEnv() []map[string]any {
+	if e.cfg.WarehouseVendedCredentials {
+		return nil
+	}
+	return e.s3CredentialEnv()
 }
 
 func (e *Executor) EnsureWarehouseStopped(ctx context.Context, warehouseID string) error {
@@ -338,6 +357,40 @@ func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[stri
 // workers analyse none.
 const whAccessControlProperties = "access-control.name=default\n"
 
+// whLakehouseProperties is the Iceberg catalog Trino queries the lakehouse
+// through.
+//
+// The catalog runs as the querying user: with session=USER, Trino presents
+// the extra credential "token", which the gateway sets to the user's verified
+// access token, as the bearer for the query's Polaris calls, so the user's own
+// grants decide what they read. oauth2.credential is the Trino principal,
+// which holds no grants: Trino uses it only to initialise the catalog. A query
+// without the user's token reaches Polaris with an unsigned token Polaris
+// refuses, so it fails rather than falling back to a shared identity.
+//
+// With vended credentials the warehouse holds no storage key. Polaris vends a
+// credential scoped to each table it loads for the user, read-only with
+// TABLE_READ_DATA and read-write with write privileges, so the same grants
+// also decide which files the user can read. Catalog-only keeps the static key
+// from the pod env (substituted by Trino, never written here) for object
+// stores Polaris cannot vend credentials for; there file reads are not scoped
+// to the user. The endpoint, path style and region apply in both modes:
+// Polaris vends keys, not where the store is.
+func (e *Executor) whLakehouseProperties() string {
+	catalog := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
+		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
+		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=%s\niceberg.rest-catalog.oauth2.scope=%s\n"+
+		"iceberg.rest-catalog.session=USER\n",
+		e.cfg.IcebergRestURL, e.cfg.CatalogName, e.cfg.TrinoIcebergCredential, e.cfg.IcebergScope)
+	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
+	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
+	if e.cfg.WarehouseVendedCredentials {
+		return catalog + "iceberg.rest-catalog.vended-credentials-enabled=true\n" + store + region
+	}
+	staticKey := "s3.aws-access-key=${ENV:" + awsAccessKeyIDEnv + "}\ns3.aws-secret-key=${ENV:" + awsSecretAccessKeyEnv + "}\n"
+	return catalog + store + staticKey + region
+}
+
 func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	// Heap is guaranteed >= 1 by WarehouseSpec.Validate (the control plane resolves
 	// t-shirt sizes to concrete numbers and rejects a zero heap), so there is no
@@ -345,7 +398,6 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	heapSizeGb := w.HeapSizeGb
 	maxQuery := orDef(w.MaxQueryMemoryPerNode, "768MB")
 	headroom := orDef(w.HeapHeadroom, "512MB")
-	region := orDef(e.cfg.S3Region, "us-east-1")
 	hasWorkers := w.WorkerMode == "static" || w.WorkerMode == "keda"
 
 	var coordConfig string
@@ -371,30 +423,13 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 			"-XX:+HeapDumpOnOutOfMemoryError\n-XX:+ExitOnOutOfMemoryError\n-Djdk.attach.allowAttachSelf=true\n", heap)
 	}
 
-	// The catalog runs as the querying user: with session=USER, Trino presents
-	// the extra credential "token", which the gateway sets to the user's
-	// verified access token, as the bearer for the query's Polaris calls, so
-	// the user's own grants decide what they read. oauth2.credential is the
-	// Trino principal, which holds no grants: Trino uses it only to initialise
-	// the catalog. A query without the user's token reaches Polaris with an
-	// unsigned token Polaris refuses, so it fails rather than falling back to
-	// a shared identity.
-	lakehouse := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
-		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
-		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=%s\niceberg.rest-catalog.oauth2.scope=%s\n"+
-		"iceberg.rest-catalog.session=USER\n"+
-		"fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n"+
-		"s3.aws-access-key=${ENV:%s}\ns3.aws-secret-key=${ENV:%s}\ns3.region=%s\n",
-		e.cfg.IcebergRestURL, e.cfg.CatalogName, e.cfg.TrinoIcebergCredential, e.cfg.IcebergScope,
-		e.cfg.S3Endpoint, awsAccessKeyIDEnv, awsSecretAccessKeyEnv, region)
-
 	data := map[string]string{
 		"node.properties":      fmt.Sprintf("node.environment=production\nnode.id=%s\n", pre),
 		"config.properties":    coordConfig,
 		"jvm.config":           jvmConfig(heapSizeGb),
 		"log.properties":       "io.trino=INFO\n",
 		"tpch.properties":      "connector.name=tpch\n",
-		"lakehouse.properties": lakehouse,
+		"lakehouse.properties": e.whLakehouseProperties(),
 		// Coordinator only, see buildWhCoordDeployment.
 		"access-control.properties": whAccessControlProperties,
 	}
@@ -460,7 +495,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 		{"name": "config", "mountPath": "/etc/trino/access-control.properties", "subPath": "access-control.properties"},
 	}
-	env := e.s3CredentialEnv()
+	env := e.whStorageEnv()
 	if auth.enabled {
 		// Static JWKS mode: mount every `<kid>.pem` into KeyDir, where key-file's
 		// ${KID} placeholder resolves it (ALL-170). KeyFiles is sorted, so the
@@ -540,7 +575,7 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	env := e.s3CredentialEnv()
+	env := e.whStorageEnv()
 	if auth.enabled {
 		env = append(env, internalSecretEnv(pre)...)
 	}

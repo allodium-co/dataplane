@@ -1,0 +1,71 @@
+suite: storage credential mode
+templates:
+  - templates/storage-validate.yaml
+tests:
+  - it: renders nothing with the defaults
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing for the agent-only shape the release smoke test renders
+    # The smoke test renders the published chart with only the agent enabled,
+    # so the two defaults must agree.
+    set:
+      allodium-agent.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts vended mode set explicitly on both sides, as the Terraform module sets it
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.vendedCredentials: true
+      polaris.s3.credentialVending: true
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts catalog-only mode on both sides
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.vendedCredentials: false
+      polaris.s3.credentialVending: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails when Polaris vends nothing but the warehouses expect vended credentials
+    # Every query would fail with "no credentials are available".
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.vendedCredentials: true
+      polaris.s3.credentialVending: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.s3.credentialVending \\(false\\) must equal allodium-agent.compute.vendedCredentials \\(true\\)"
+
+  - it: fails when Polaris vends but the warehouses hold the bucket-wide key
+    # Queries would work, but read files unscoped by the user's grants.
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.vendedCredentials: false
+      polaris.s3.credentialVending: true
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.s3.credentialVending \\(true\\) must equal allodium-agent.compute.vendedCredentials \\(false\\)"
+
+  - it: reads an absent agent value as the vended default
+    set:
+      allodium-agent.enabled: true
+      polaris.s3.credentialVending: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.s3.credentialVending \\(false\\) must equal allodium-agent.compute.vendedCredentials \\(true\\)"
+
+  - it: renders nothing when the agent is disabled, since no warehouse starts
+    set:
+      allodium-agent.enabled: false
+      polaris.s3.credentialVending: false
+    asserts:
+      - hasDocuments:
+          count: 0

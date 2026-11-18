@@ -258,6 +258,127 @@ tests:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?s)if \[ "\$_wc_code" = "000" \]; then\s+echo "[^"]*networkPolicy\.apiServer\.cidrs[^"]*api_server_cidrs'
 
+  # --- Catalog storage config -----------------------------------------------------
+
+  - it: creates the catalog in vended mode by default, with stsUnavailable explicit
+    # An omitted stsUnavailable leaves the mode to Polaris's default, so a
+    # switch back to vended mode would not be explicit.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: STORAGE_CONFIG_JSON
+            value: '{"allowedLocations":["s3://lakehouse/*"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":false}'
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_CREATE_JSON
+            value: '{"catalog":{"name":"lakehouse","properties":{"default-base-location":"s3://lakehouse"},"storageConfigInfo":{"allowedLocations":["s3://lakehouse/*"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":false},"type":"INTERNAL"}}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*api POST "\$API/api/management/v1/catalogs" "\$CATALOG_CREATE_JSON" >/dev/null$'
+
+  - it: creates the catalog without STS in catalog-only mode
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      s3.credentialVending: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: STORAGE_CONFIG_JSON
+            value: '{"allowedLocations":["s3://lakehouse/*"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":true}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "CATALOG_CREATE_JSON")].value
+          pattern: '"storageConfigInfo":\{[^}]*"stsUnavailable":true\}'
+
+  - it: passes the STS endpoint and role in vended mode
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      s3.endpoint: http://rustfs:9000
+      s3.stsEndpoint: https://sts.example.com:9443
+      s3.roleArn: arn:aws:iam::123456789012:role/polaris
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: STORAGE_CONFIG_JSON
+            value: '{"allowedLocations":["s3://lakehouse/*"],"endpoint":"http://rustfs:9000","endpointInternal":"http://rustfs:9000","pathStyleAccess":true,"region":"us-east-1","roleArn":"arn:aws:iam::123456789012:role/polaris","storageType":"S3","stsEndpoint":"https://sts.example.com:9443","stsUnavailable":false}'
+
+  - it: keeps the catalog name and warehouse out of the script
+    # They reach the create body JSON-encoded through the environment, so no
+    # value can break out of the shell quoting.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.name: my_catalog
+      catalog.warehouse: s3://my-bucket/wh
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'my_catalog|my-bucket'
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "STORAGE_CONFIG_JSON")].value
+          pattern: '"allowedLocations":\["s3://my-bucket/wh/\*"\]'
+
+  - it: applies the storage config to an existing catalog on every run
+    # The catalog is created once; without this, a mode change would never
+    # reach an existing install. Polaris needs the current entityVersion.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      # In the branch for an existing catalog: read it, take its
+      # entityVersion, PUT the desired config, then the create branch.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)if listed "\$EXISTING_CATALOGS" "\$CATALOG"; then.*CATALOG_BODY=\$\(api GET "\$API/api/management/v1/catalogs/\$CATALOG"\).*grep -o ''"entityVersion"[^'']*''.*if ! api PUT "\$API/api/management/v1/catalogs/\$CATALOG" \\\s+"\{\\"currentEntityVersion\\":\$CATALOG_VERSION,\\"storageConfigInfo\\":\$STORAGE_CONFIG_JSON\}" >/dev/null; then.*else\s+echo "Creating catalog'
+      # A missing entityVersion or a refused PUT fails the attempt loudly.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if \[ -z "\$CATALOG_VERSION" \]; then\s+echo "ERROR: [^\n]*" >&2\s+exit 1\s+fi'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)>/dev/null; then\s+echo "ERROR: Polaris refused the storage config of catalog \$CATALOG[^\n]*" >&2\s+echo "[^\n]*" >&2\s+exit 1\s+fi'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'skipping creation'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'STAGE="applying the storage config of catalog \$CATALOG"'
+
+  - it: refuses an STS endpoint or role in catalog-only mode
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      s3.credentialVending: false
+      s3.roleArn: arn:aws:iam::123456789012:role/polaris
+    asserts:
+      - failedTemplate:
+          errorPattern: 's3\.stsEndpoint and s3\.roleArn are only used when credentialVending is true'
+
+  - it: refuses an STS endpoint with a path
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      s3.stsEndpoint: https://sts.example.com/sts
+    asserts:
+      - failedTemplate:
+          errorPattern: 's3\.stsEndpoint "https://sts\.example\.com/sts" must be http\(s\)://host\[:port\] with no path'
+
+  - it: refuses an STS endpoint without a scheme
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      s3.stsEndpoint: sts.example.com:9443
+    asserts:
+      - failedTemplate:
+          errorPattern: 'must be http\(s\)://host\[:port\] with no path'
+
+  - it: refuses a credentialVending that is not a bool
+    # A string "false" would otherwise read as true and switch vending on.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      s3.credentialVending: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: 's3\.credentialVending must be true or false'
+
   # --- Gateway identity-sync principal ------------------------------------------
 
   - it: provisions the identity-sync principal with service_admin by default

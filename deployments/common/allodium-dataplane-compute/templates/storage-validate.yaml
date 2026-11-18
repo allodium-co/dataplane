@@ -1,0 +1,8 @@
+{{- /*
+  Render-time check that Polaris and the agent agree on how the Trino
+  warehouses get access to table files (see _storage.tpl). This template
+  never emits an object: it only fails the render when the two disagree, so
+  the mismatch is caught at `helm template` / `terraform apply` instead of as
+  failing or silently unscoped queries.
+*/}}
+{{- include "allodium-dataplane-compute.storage.checkCredentialMode" . }}

@@ -39,7 +39,7 @@ variable "s3_region" {
 }
 
 variable "s3_access_key" {
-  description = "Access key ID for the object store. Polaris, the Trino warehouses and the Spark Connect clusters use it to read and write table data in s3_bucket."
+  description = "Access key ID for the object store, with read and write access to s3_bucket. Polaris and the Spark Connect clusters always use it. The Trino warehouses use it only when storage_credential_mode is catalog_only; in vended mode Polaris uses it to request credentials scoped to each table, so it must also be allowed to call STS AssumeRole on the store."
   type        = string
   sensitive   = true
   nullable    = false
@@ -73,8 +73,54 @@ variable "s3_bucket" {
   }
 }
 
+# How the Trino warehouses get access to table files. The rules that span
+# several inputs (an AWS endpoint needs s3_role_arn; catalog_only takes
+# neither s3_sts_endpoint nor s3_role_arn) are preconditions on the compute
+# release in main.tf, because a variable's own validation can't read another
+# variable before Terraform 1.9.
+variable "storage_credential_mode" {
+  description = "How the Trino warehouses get access to table files. \"vended\" (the default): the warehouses hold no object-store key; for each query Polaris vends short-lived credentials scoped to the tables it reads (read-only for a user with TABLE_READ_DATA, read-write with write privileges), so a user's catalog grants decide which files they can read as well as which tables they can load. It needs STS AssumeRole on the store: S3-compatible stores such as MinIO, RustFS and Ceph usually answer STS at s3_endpoint (else set s3_sts_endpoint), and AWS needs s3_role_arn. \"catalog_only\": for stores without STS, such as Cloudflare R2 or Backblaze B2. It is weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide s3_access_key, so file reads are not scoped per table or per user. Spark Connect clusters hold the bucket-wide key in both modes."
+  type        = string
+  default     = "vended"
+  nullable    = false
+
+  validation {
+    condition     = contains(["vended", "catalog_only"], var.storage_credential_mode)
+    error_message = "storage_credential_mode must be \"vended\" (Polaris vends table-scoped credentials; needs STS on the store) or \"catalog_only\" (for stores without STS; warehouses read files with the bucket-wide key)."
+  }
+}
+
+variable "s3_sts_endpoint" {
+  description = "STS endpoint Polaris calls to vend credentials, when the store's STS does not answer at s3_endpoint. Only used when storage_credential_mode is vended. Same shape as s3_endpoint: scheme://host[:port] with no path, e.g. https://sts.example.com. Its host must resolve to an address within object_store_cidrs; its port is opened alongside s3_endpoint's. Empty (the default) uses s3_endpoint, or on AWS the region's STS endpoint."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.s3_sts_endpoint == "" || can(regex("^https?://(\\[[0-9A-Fa-f:]+\\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?$", var.s3_sts_endpoint))
+    error_message = "s3_sts_endpoint must be empty or an http:// or https:// URL with a host and optional port, and no path or trailing slash, e.g. https://sts.example.com or http://10.0.20.15:9000."
+  }
+
+  validation {
+    condition     = try(tonumber(regex(":([0-9]+)$", var.s3_sts_endpoint)[0]) >= 1 && tonumber(regex(":([0-9]+)$", var.s3_sts_endpoint)[0]) <= 65535, true)
+    error_message = "The port in s3_sts_endpoint must be between 1 and 65535."
+  }
+}
+
+variable "s3_role_arn" {
+  description = "ARN of the IAM role Polaris assumes to vend table-scoped credentials, e.g. arn:aws:iam::123456789012:role/acme-lakehouse-polaris. Required on AWS when storage_credential_mode is vended: AWS STS issues scoped credentials only by assuming a role. The role must be able to read and write s3_bucket, and s3_access_key must be allowed to assume it. Only used in vended mode; leave empty for S3-compatible stores that do not need one."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.s3_role_arn == "" || can(regex("^arn:aws[a-zA-Z-]*:iam::[0-9]{12}:role/.+$", var.s3_role_arn))
+    error_message = "s3_role_arn must be empty or an IAM role ARN, e.g. arn:aws:iam::123456789012:role/acme-lakehouse-polaris."
+  }
+}
+
 variable "object_store_cidrs" {
-  description = "CIDR(s) the s3_endpoint host resolves to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the Polaris server, Trino warehouses and Spark Connect clusters may reach the object store only at these CIDRs, on the port in s3_endpoint (443 for https, 80 for http when none is given). List each address as /32 (IPv4) or /128 (IPv6), e.g. [\"10.0.20.15/32\"], or the provider's published ranges for a hosted store."
+  description = "CIDR(s) the s3_endpoint host resolves to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the Polaris server, Trino warehouses and Spark Connect clusters may reach the object store only at these CIDRs, on the port in s3_endpoint (443 for https, 80 for http when none is given) and, when set, the port in s3_sts_endpoint, whose host must resolve within them too. List each address as /32 (IPv4) or /128 (IPv6), e.g. [\"10.0.20.15/32\"], or the provider's published ranges for a hosted store."
   type        = list(string)
   nullable    = false
 

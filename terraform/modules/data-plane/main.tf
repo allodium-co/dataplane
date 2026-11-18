@@ -33,6 +33,26 @@ locals {
   s3_endpoint_parts = regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", var.s3_endpoint)
   object_store_port = tonumber(coalesce(local.s3_endpoint_parts[1], local.s3_endpoint_parts[0] == "https" ? "443" : "80"))
 
+  # A separate STS endpoint is reached at object_store_cidrs too (its host
+  # must resolve within them), so its port joins the same egress rule. Empty
+  # adds nothing: STS then answers at s3_endpoint, on its port.
+  sts_endpoint_ports = [
+    for e in compact([var.s3_sts_endpoint]) : tonumber(coalesce(
+      regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", e)[1],
+      regex("^(https?)://", e)[0] == "https" ? "443" : "80",
+    ))
+  ]
+  object_store_ports = distinct(concat([local.object_store_port], local.sts_endpoint_ports))
+
+  # Vended: Polaris hands each query credentials scoped to its tables and the
+  # warehouses hold no key. Polaris and the agent must agree on the mode (the
+  # compute chart refuses to render otherwise), so both take it from here.
+  vended = var.storage_credential_mode == "vended"
+
+  # AWS STS vends scoped credentials only by assuming a role, unlike the
+  # S3-compatible stores, which scope the caller's own key.
+  s3_endpoint_is_aws = can(regex("^https?://([^/:]*\\.)?amazonaws\\.com(\\.cn)?(:[0-9]+)?$", var.s3_endpoint))
+
   warehouse = "s3://${var.s3_bucket}"
 }
 
@@ -83,9 +103,9 @@ resource "kubernetes_secret" "polaris_db" {
   }
 }
 
-# The only copy of the object-store keys in the cluster. Polaris, Trino and
-# the Spark drivers read them through secretKeyRef; the charts get only the
-# name.
+# The only copy of the object-store keys in the cluster. Polaris and the Spark
+# drivers read them through secretKeyRef, and so does Trino in catalog_only
+# mode; the charts get only the name.
 resource "kubernetes_secret" "object_store_credentials" {
   metadata {
     name      = "object-store-credentials"
@@ -163,12 +183,18 @@ resource "helm_release" "pl_compute" {
   values = [
     yamlencode({
       polaris = {
+        # In vended mode Polaris uses the key in credentialsSecret to request
+        # credentials scoped to each query's tables, from stsEndpoint (empty:
+        # STS at endpoint) by assuming roleArn where the store needs a role.
         s3 = {
           endpoint = var.s3_endpoint
           region   = var.s3_region
           credentialsSecret = {
             name = kubernetes_secret.object_store_credentials.metadata[0].name
           }
+          credentialVending = local.vended
+          stsEndpoint       = var.s3_sts_endpoint
+          roleArn           = var.s3_role_arn
         }
         catalog = {
           warehouse  = local.warehouse
@@ -236,14 +262,17 @@ resource "helm_release" "pl_compute" {
         # rather than a separate spark-specific toggle.
         #
         # The agent writes the object-store endpoint into the Trino
-        # warehouses and Spark Connect clusters it starts, and references
-        # the credentials Secret from their pods.
+        # warehouses and Spark Connect clusters it starts. Spark clusters
+        # always reference the credentials Secret from their pods; warehouses
+        # do only when vendedCredentials is false, and otherwise read files
+        # with the table-scoped credentials Polaris vends.
         compute = merge({
           s3Endpoint = var.s3_endpoint
           s3Region   = var.s3_region
           s3CredentialsSecret = {
             name = kubernetes_secret.object_store_credentials.metadata[0].name
           }
+          vendedCredentials = local.vended
           jwt = {
             issuer      = var.jwt_issuer
             audience    = var.jwt_audience
@@ -274,7 +303,8 @@ resource "helm_release" "pl_compute" {
       # blocks the agent from ever registering.
       #
       # objectStore opens the object store to the Polaris server, Trino
-      # warehouses and Spark Connect clusters only.
+      # warehouses and Spark Connect clusters only, on s3_endpoint's port and
+      # s3_sts_endpoint's when that is set.
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
@@ -284,7 +314,7 @@ resource "helm_release" "pl_compute" {
         }
         objectStore = {
           cidrs = var.object_store_cidrs
-          ports = [local.object_store_port]
+          ports = local.object_store_ports
         }
         storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
       }
@@ -308,6 +338,19 @@ resource "helm_release" "pl_compute" {
       }
     })
   ]
+
+  lifecycle {
+    # Checked here because they span several variables, which a variable's own
+    # validation can't do before Terraform 1.9.
+    precondition {
+      condition     = local.vended || (var.s3_sts_endpoint == "" && var.s3_role_arn == "")
+      error_message = "s3_sts_endpoint and s3_role_arn are used only when storage_credential_mode is \"vended\": in catalog_only mode Polaris vends no credentials and the warehouses read files with the bucket-wide s3_access_key. Unset them, or use storage_credential_mode = \"vended\"."
+    }
+    precondition {
+      condition     = !(local.vended && local.s3_endpoint_is_aws && var.s3_role_arn == "")
+      error_message = "s3_endpoint is an AWS endpoint and storage_credential_mode is \"vended\", but s3_role_arn is empty. AWS STS vends credentials scoped to a table only by assuming a role: set s3_role_arn to an IAM role that can read and write s3_bucket and that s3_access_key may assume. For a store where Polaris cannot vend credentials, set storage_credential_mode = \"catalog_only\" instead; the warehouses then read files with the bucket-wide key, unscoped."
+    }
+  }
 
   # The agent pod mounts control_plane_ca when it is set; installing before
   # the Secret exists would leave the pod stuck on a failed mount.
