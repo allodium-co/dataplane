@@ -111,7 +111,7 @@ repo share this cluster, and the lock is what keeps one from testing another's
 build. Take it:
 
 ```bash
-~/.claude/allodium/stack-lock acquire "dataplane $(git branch --show-current) <ids>" 600
+~/.claude/allodium/stack-lock acquire "dataplane <branch> <ids>" 600
 kubectl --context kind-allodium get ns allodium-controlplane   # the stack is up
 kubectl config current-context    # must print kind-allodium
 ```
@@ -121,13 +121,18 @@ foreground. When the lock may be held, run it as a background command and
 start once its output says `acquired:`. If it stays held, wait; never `steal`
 a live lock.
 
+Write the holder with the branch name spelled out, never as
+`$(git branch --show-current)`: the restore runs from `main`'s checkout, where
+that prints `main`. `renew`, `hold` and `release` accept only the exact string
+`acquire` was given, and refuse with any other.
+
 The lock is a lease: it expires 20 minutes after your last `acquire` or
 `renew`, and the next `acquire` takes an expired lock by itself. So a lease
 that lapsed means someone else may be on the stack. Before deploying the
 branch, and before each later step below, check you still hold it:
 
 ```bash
-~/.claude/allodium/stack-lock renew "dataplane $(git branch --show-current) <ids>"
+~/.claude/allodium/stack-lock renew "dataplane <branch> <ids>"
 ```
 
 If `renew` fails, you lost the lock: stop, and do not touch the cluster.
@@ -140,7 +145,7 @@ mid-step, so that step's result does not count. These steps also outlast the
 harness's foreground limit, so run `hold` as a background command:
 
 ```bash
-~/.claude/allodium/stack-lock hold "dataplane $(git branch --show-current) <ids>" -- make up-tenant TENANT=<t> TFVARS=<path>
+~/.claude/allodium/stack-lock hold "dataplane <branch> <ids>" -- make up-tenant TENANT=<t> TFVARS=<path>
 ```
 
 The script's source is `scripts/stack-lock` in the controlplane checkout.
@@ -170,14 +175,14 @@ Then, in this order and nothing else:
 
 ```bash
 make -C "$ALLODIUM_ROOT/controlplane" podman-reclaim
-~/.claude/allodium/stack-lock release "dataplane $(git branch --show-current) <ids>"
+~/.claude/allodium/stack-lock release "dataplane <branch> <ids>"
 ```
 
 `podman-reclaim` lives in controlplane, since the podman store is shared by
 every repo's builds and the kind node. It frees dangling images and anonymous
 volumes no container references, and removes nothing else: created volumes,
 the kind node and every tagged image survive. Run it under the lock, so it
-cannot race another agent's image build or load. The lease is a backstop for
+cannot race another agent's image load or rollout. The lease is a backstop for
 a holder that never comes back, not a substitute for releasing.
 
 **Never while you hold the lock:** wait on CI, run or wait on the reviewer,
