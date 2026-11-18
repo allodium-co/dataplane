@@ -96,11 +96,21 @@ release it even when the proof fails:
 ```bash
 ~/.claude/allodium/stack-lock status
 ~/.claude/allodium/stack-lock acquire "<repo> <branch> <issue>" 600   # waits up to 600s
+~/.claude/allodium/stack-lock renew   "<repo> <branch> <issue>"       # before each step under it
+~/.claude/allodium/stack-lock hold    "<repo> <branch> <issue>" -- <cmd>   # around a long step
 ~/.claude/allodium/stack-lock release "<repo> <branch> <issue>"
 ```
 
-If it stays held, tell the human who holds it and for how long; do not steal a
-lock that is not reported stale.
+The lock is a lease: it expires 20 minutes after your last `acquire` or
+`renew`, and the next `acquire` takes an expired lock by itself. So a `renew`
+that fails means you lost it and someone else may be on the stack: stop and
+touch nothing. `hold` renews while a step such as an e2e journey runs, and
+exits non-zero if the lock changed hands meanwhile, which voids that step's
+result. The lease is a backstop for a holder that never comes back, not a
+substitute for releasing. If the lock stays held, tell the human who holds it
+and when its lease expires (`status` says); never `steal` a live lease. The
+script itself lives in controlplane, as scripts/stack-lock; this path forwards
+to it.
 
 **Proof is owned by scope, not by where the code lives.** A change is proven
 by the narrowest check that sees its symptom: a tenant's install, upgrade or
