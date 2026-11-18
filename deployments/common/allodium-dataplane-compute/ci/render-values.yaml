@@ -3,7 +3,9 @@
 # chart can't render without: the agent, the auth gateway, and the tenant
 # identity the gateway and Polaris verify tokens against. It also sets the
 # catalog admin group, which the module always passes, so the render covers
-# the bootstrap Job's admin-group block. Placeholder values.
+# the bootstrap Job's admin-group block, and the storage credential mode,
+# which the module always passes to both Polaris and the agent. Placeholder
+# values.
 allodium-agent:
   enabled: true
   gatewayDomain: lakehouse.example.com
@@ -16,8 +18,11 @@ allodium-agent:
       issuer: https://keycloak.example.com/realms/render-check
       audience: dataplane-render-check
       jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+    vendedCredentials: true
 
 polaris:
+  s3:
+    credentialVending: true
   catalog:
     adminGroup: lakehouse-admins
   oidc:

@@ -171,6 +171,11 @@ spec:
               value: {{ .Values.compute.s3CredentialsSecret.secretKeyKey | quote }}
             - name: S3_REGION
               value: {{ .Values.compute.s3Region | quote }}
+            # "true": warehouses read files with credentials Polaris vends per
+            # table and get no key from S3_CREDENTIALS_SECRET. "false": they
+            # use that static key. The agent accepts only these two values.
+            - name: WAREHOUSE_VENDED_CREDENTIALS
+              value: {{ .Values.compute.vendedCredentials | quote }}
             # Query-path JWT auth for agent-spawned Trino warehouses (TenantSpec
             # identity.*). JWKS is public keys only, delivered as a JSON string
             # (TRINO_JWT_JWKS) or as a live endpoint URL (TRINO_JWT_JWKS_URI).

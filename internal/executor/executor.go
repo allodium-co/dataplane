@@ -46,9 +46,20 @@ type Config struct {
 	S3Endpoint             string
 	S3Region               string
 	// S3CredentialsSecret names the Secret in Namespace holding the object
-	// store's static credentials. The agent never reads it: Trino and Spark
-	// pods get the keys through secretKeyRef env.
+	// store's static credentials. The agent never reads it: Spark pods, and
+	// Trino pods when WarehouseVendedCredentials is off, get the keys through
+	// secretKeyRef env.
 	S3CredentialsSecret S3CredentialsSecret
+	// WarehouseVendedCredentials selects how Trino warehouses read table
+	// files. On, warehouse pods hold no object-store key: Trino asks Polaris
+	// for storage credentials scoped to each table, so the querying user's
+	// grants also decide which files can be read, and S3CredentialsSecret is
+	// not needed to start a warehouse. Off (catalog-only), warehouses read
+	// files with the static key from S3CredentialsSecret, for object stores
+	// Polaris cannot vend credentials for; file reads are then not scoped to
+	// the user. Spark clusters use the static key either way.
+	// Corresponds to the WAREHOUSE_VENDED_CREDENTIALS environment variable.
+	WarehouseVendedCredentials bool
 
 	// Query-path JWT authentication for Trino warehouses. These mirror the
 	// TenantSpec CRD's identity.* fields (charts/allodium-agent/crds/tenantspec.yaml:
@@ -132,8 +143,8 @@ type S3CredentialsSecret struct {
 	SecretKeyKey string
 }
 
-// The env vars the object-store credentials reach Trino and Spark pods as.
-// Both are what the AWS SDK's default chain reads.
+// The env vars the static object-store credentials reach Spark pods, and
+// catalog-only Trino pods, as. Both are what the AWS SDK's default chain reads.
 const (
 	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
 	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY" //nolint:gosec // an env var name, not a credential value
@@ -210,8 +221,8 @@ func (e *Executor) RunningWarehouseIDs(ctx context.Context) []string {
 	return ids
 }
 
-// checkS3CredentialsSecret refuses to start compute that could not reach the
-// object store.
+// checkS3CredentialsSecret refuses to start compute that reads the object store
+// with the static key when that key's Secret is not configured.
 func (e *Executor) checkS3CredentialsSecret() error {
 	if e.cfg.S3CredentialsSecret.Name == "" {
 		return errors.New("object-store credentials Secret not configured (S3_CREDENTIALS_SECRET)")

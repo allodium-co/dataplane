@@ -59,6 +59,12 @@ variable "object_store_cidrs" {
   type        = list(string)
 }
 
+variable "storage_credential_mode" {
+  description = "How the warehouses get access to table files: vended (Polaris vends table-scoped credentials; needs STS on the store) or catalog_only (warehouses use the bucket-wide key). Set TF_VAR_storage_credential_mode=catalog_only to prove the mode for stores without STS."
+  type        = string
+  default     = "vended"
+}
+
 variable "postgres_password" {
   description = "Data-plane Postgres admin password (dev default)"
   type        = string

@@ -263,6 +263,25 @@ tests:
       - notExists:
           path: spec.template.spec.containers[0].env[?(@.name =~ /^(S3_(ACCESS|SECRET)_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY)$/)]
 
+  - it: WAREHOUSE_VENDED_CREDENTIALS defaults to "true"
+    # Warehouses hold no object-store key unless the install opts out.
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WAREHOUSE_VENDED_CREDENTIALS
+            value: "true"
+
+  - it: compute.vendedCredentials false renders WAREHOUSE_VENDED_CREDENTIALS "false"
+    set:
+      compute.vendedCredentials: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: WAREHOUSE_VENDED_CREDENTIALS
+            value: "false"
+
   - it: fails the render without an object-store credentials Secret name
     set:
       compute.s3CredentialsSecret.name: ""

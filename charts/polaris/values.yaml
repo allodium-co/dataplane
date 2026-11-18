@@ -59,11 +59,16 @@ catalogCredentials:
   # writes it into this Secret's trino-credential key for Trino to consume.
 
 # -----------------------------------------------------------------------
-# Object store. Polaris uses these credentials to vend scoped, short-lived
-# access to clients (credential vending). `endpoint` is what Polaris itself
+# Object store. Polaris reaches it with the static credentials below and,
+# with credential vending on, exchanges them through STS for scoped,
+# short-lived access it hands to clients. `endpoint` is what Polaris itself
 # uses to reach storage; `endpointExternal` is the endpoint vended to clients
 # that live outside the cluster (e.g. a laptop pyiceberg via port-forward).
 # In-cluster engines (Trino, Spark Connect) use the internal endpoint.
+#
+# The bootstrap job writes these into the catalog's storage config on every
+# run, so changing them on an existing install takes effect on the next
+# upgrade.
 # -----------------------------------------------------------------------
 s3:
   endpoint: ""            # Endpoint for the Object Store
@@ -77,6 +82,24 @@ s3:
     accessKeyKey: access-key
     secretKeyKey: secret-key
   pathStyleAccess: true   # most S3-compatible stores (e.g. RustFS) require path-style
+  # true: vended mode. Polaris calls STS (AssumeRole) for subscoped
+  # credentials, both for the ones it vends to clients and for its own
+  # writes, so the object store must offer STS.
+  # false: catalog-only mode, for object stores without STS. Polaris never
+  # calls STS and does its own file I/O with the static key above; a client
+  # that asks for vended credentials is refused (HTTP 400), so engines need
+  # their own object-store credentials.
+  credentialVending: true
+  # Vended mode only. The STS endpoint, as http(s)://host[:port] with no
+  # path, for an S3-compatible store whose STS is not served at `endpoint`.
+  # Empty: Polaris calls STS at the S3 endpoint (endpointInternal). AWS
+  # answers STS only at its own endpoint, so on AWS set this to the region's,
+  # https://sts.<region>.amazonaws.com. On a port other than the object
+  # store's, egress to it must be allowed too.
+  stsEndpoint: ""
+  # Vended mode only. The IAM role Polaris assumes for subscoped
+  # credentials, on AWS. Empty: no role is named.
+  roleArn: ""
 
 
 # -----------------------------------------------------------------------
@@ -233,8 +256,9 @@ networkPolicy:
 # -----------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog, grants the catalog_admin
 # role manage rights and gives that role to adminGroup, via the management
-# API. Idempotent (skips what is present). Runs as a fresh Job on every
-# install and upgrade.
+# API. Idempotent (skips what is present), except the catalog's storage
+# config, which it rewrites from the s3 values on every run. Runs as a fresh
+# Job on every install and upgrade.
 # -----------------------------------------------------------------------
 catalog:
   enabled: true

@@ -124,6 +124,51 @@ func boolField(cfg Config, boolVar string) bool {
 	}
 }
 
+// WAREHOUSE_VENDED_CREDENTIALS defaults on and accepts exactly the two values
+// the chart renders; anything else must stop the agent, naming the variable
+// and what it accepts.
+func TestLoadConfig_WarehouseVendedCredentials(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string // "" means unset
+		want    bool
+		wantErr bool
+	}{
+		{name: "unset defaults true", value: "", want: true},
+		{name: "true", value: "true", want: true},
+		{name: "false", value: "false", want: false},
+		{name: "0 is an error", value: "0", wantErr: true},
+		{name: "TRUE is an error", value: "TRUE", wantErr: true},
+		{name: "garbage is an error", value: "yes please", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["WAREHOUSE_VENDED_CREDENTIALS"] = tt.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("LoadConfig() with WAREHOUSE_VENDED_CREDENTIALS=%q: got nil error", tt.value)
+				}
+				for _, want := range []string{"WAREHOUSE_VENDED_CREDENTIALS", `"true"`, `"false"`} {
+					if !strings.Contains(err.Error(), want) {
+						t.Errorf("error = %q, want it to contain %s", err.Error(), want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.WarehouseVendedCredentials != tt.want {
+				t.Errorf("Executor.WarehouseVendedCredentials = %v, want %v", cfg.Executor.WarehouseVendedCredentials, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_SparkImagePullPolicy(t *testing.T) {
 	tests := []struct {
 		value   string // "" means unset

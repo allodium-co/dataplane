@@ -14,7 +14,8 @@ import (
 // Golden JSON renderings of buildWhConfigMap, buildWhCoordDeployment,
 // buildWhWorkerDeployment and buildWhScaledObject across representative specs:
 // auth off, auth with a static JWKS and auth with a live JWKS URI; no workers,
-// static workers and KEDA workers. TestBuildWhResources_RenderUnchanged
+// static workers and KEDA workers; catalog-only storage (the static key) and
+// vended credentials. TestBuildWhResources_RenderUnchanged
 // re-renders the same specs and asserts byte-identical JSON, so any change to a
 // resource shipped to a customer cluster (path, name, label, body or field)
 // shows up here and has to be made on purpose.
@@ -33,6 +34,9 @@ const (
 	goldenAuthuriStaticCm          = `{"apiVersion":"v1","data":{"access-control.properties":"access-control.name=default\n","config.properties":"coordinator=true\nnode-scheduler.include-coordinator=false\nhttp-server.http.port=8080\ndiscovery.uri=http://trino-wh-abc12:8080\nhttp-server.process-forwarded=true\nquery.max-memory-per-node=768MB\nmemory.heap-headroom-per-node=512MB\nhttp-server.authentication.jwt.key-file=https://kc/realms/tenant-a/protocol/openid-connect/certs\nhttp-server.authentication.jwt.principal-field=sub\nhttp-server.authentication.jwt.required-audience=trino-tenant-a\nhttp-server.authentication.jwt.required-issuer=https://kc/realms/tenant-a\nhttp-server.authentication.type=JWT\ninternal-communication.shared-secret=${ENV:TRINO_INTERNAL_SHARED_SECRET}\n","jvm.config":"-server\n-Xmx2G\n-XX:InitialRAMPercentage=80\n-XX:MaxRAMPercentage=80\n-XX:+UseG1GC\n-XX:G1HeapRegionSize=32M\n-XX:+ExplicitGCInvokesConcurrent\n-XX:+HeapDumpOnOutOfMemoryError\n-XX:+ExitOnOutOfMemoryError\n-Djdk.attach.allowAttachSelf=true\n","lakehouse.properties":"connector.name=iceberg\niceberg.catalog.type=rest\niceberg.rest-catalog.uri=\niceberg.rest-catalog.warehouse=\niceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=\niceberg.rest-catalog.oauth2.scope=\niceberg.rest-catalog.session=USER\nfs.native-s3.enabled=true\ns3.endpoint=\ns3.path-style-access=true\ns3.aws-access-key=${ENV:AWS_ACCESS_KEY_ID}\ns3.aws-secret-key=${ENV:AWS_SECRET_ACCESS_KEY}\ns3.region=us-east-1\n","log.properties":"io.trino=INFO\n","node.properties":"node.environment=production\nnode.id=trino-wh-abc12\n","tpch.properties":"connector.name=tpch\n","worker-config.properties":"coordinator=false\nhttp-server.http.port=8080\ndiscovery.uri=http://trino-wh-abc12:8080\nhttp-server.process-forwarded=true\nquery.max-memory-per-node=768MB\nmemory.heap-headroom-per-node=512MB\ninternal-communication.shared-secret=${ENV:TRINO_INTERNAL_SHARED_SECRET}\n","worker-jvm.config":"-server\n-Xmx2G\n-XX:InitialRAMPercentage=80\n-XX:MaxRAMPercentage=80\n-XX:+UseG1GC\n-XX:G1HeapRegionSize=32M\n-XX:+ExplicitGCInvokesConcurrent\n-XX:+HeapDumpOnOutOfMemoryError\n-XX:+ExitOnOutOfMemoryError\n-Djdk.attach.allowAttachSelf=true\n","worker-node.properties":"node.environment=production\n"},"kind":"ConfigMap","metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","warehouse-id":"wh-abc12345"},"name":"trino-wh-abc12-config","namespace":"allodium-dataplane-compute"}}`
 	goldenAuthuriStaticCoord       = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"coordinator","warehouse-id":"wh-abc12345"},"name":"trino-wh-abc12","namespace":"allodium-dataplane-compute"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"trino-warehouse","warehouse-id":"wh-abc12345"}},"template":{"metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"coordinator","warehouse-id":"wh-abc12345"}},"spec":{"containers":[{"env":[{"name":"AWS_ACCESS_KEY_ID","valueFrom":{"secretKeyRef":{"key":"access-key","name":"object-store-credentials"}}},{"name":"AWS_SECRET_ACCESS_KEY","valueFrom":{"secretKeyRef":{"key":"secret-key","name":"object-store-credentials"}}},{"name":"TRINO_INTERNAL_SHARED_SECRET","valueFrom":{"secretKeyRef":{"key":"shared-secret","name":"trino-wh-abc12-internal"}}}],"image":"trino:test","imagePullPolicy":"IfNotPresent","livenessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":30,"periodSeconds":20},"name":"trino","ports":[{"containerPort":8080,"name":"http","protocol":"TCP"}],"readinessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":20,"periodSeconds":10},"resources":{"limits":{"memory":"3072Mi"},"requests":{"cpu":"500m","memory":"2560Mi"}},"volumeMounts":[{"mountPath":"/etc/trino/node.properties","name":"config","subPath":"node.properties"},{"mountPath":"/etc/trino/config.properties","name":"config","subPath":"config.properties"},{"mountPath":"/etc/trino/jvm.config","name":"config","subPath":"jvm.config"},{"mountPath":"/etc/trino/log.properties","name":"config","subPath":"log.properties"},{"mountPath":"/etc/trino/catalog/tpch.properties","name":"config","subPath":"tpch.properties"},{"mountPath":"/etc/trino/catalog/lakehouse.properties","name":"config","subPath":"lakehouse.properties"},{"mountPath":"/etc/trino/access-control.properties","name":"config","subPath":"access-control.properties"}]}],"volumes":[{"configMap":{"name":"trino-wh-abc12-config"},"name":"config"}]}}}}`
 	goldenAuthuriStaticWorker      = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"worker","warehouse-id":"wh-abc12345"},"name":"trino-wh-abc12-worker","namespace":"allodium-dataplane-compute"},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"trino-warehouse","role":"worker","warehouse-id":"wh-abc12345"}},"template":{"metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"worker","warehouse-id":"wh-abc12345"}},"spec":{"containers":[{"env":[{"name":"AWS_ACCESS_KEY_ID","valueFrom":{"secretKeyRef":{"key":"access-key","name":"object-store-credentials"}}},{"name":"AWS_SECRET_ACCESS_KEY","valueFrom":{"secretKeyRef":{"key":"secret-key","name":"object-store-credentials"}}},{"name":"TRINO_INTERNAL_SHARED_SECRET","valueFrom":{"secretKeyRef":{"key":"shared-secret","name":"trino-wh-abc12-internal"}}}],"image":"trino:test","imagePullPolicy":"IfNotPresent","livenessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":30,"periodSeconds":20},"name":"trino","ports":[{"containerPort":8080,"name":"http","protocol":"TCP"}],"readinessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":20,"periodSeconds":10},"resources":{"limits":{"memory":"3072Mi"},"requests":{"cpu":"500m","memory":"2560Mi"}},"volumeMounts":[{"mountPath":"/etc/trino/node.properties","name":"config","subPath":"worker-node.properties"},{"mountPath":"/etc/trino/config.properties","name":"config","subPath":"worker-config.properties"},{"mountPath":"/etc/trino/jvm.config","name":"config","subPath":"worker-jvm.config"},{"mountPath":"/etc/trino/log.properties","name":"config","subPath":"log.properties"},{"mountPath":"/etc/trino/catalog/tpch.properties","name":"config","subPath":"tpch.properties"},{"mountPath":"/etc/trino/catalog/lakehouse.properties","name":"config","subPath":"lakehouse.properties"}]}],"volumes":[{"configMap":{"name":"trino-wh-abc12-config"},"name":"config"}]}}}}`
+	goldenVendedStaticCm           = `{"apiVersion":"v1","data":{"access-control.properties":"access-control.name=default\n","config.properties":"coordinator=true\nnode-scheduler.include-coordinator=false\nhttp-server.http.port=8080\ndiscovery.uri=http://trino-wh-abc12:8080\nhttp-server.process-forwarded=true\nquery.max-memory-per-node=768MB\nmemory.heap-headroom-per-node=512MB\n","jvm.config":"-server\n-Xmx2G\n-XX:InitialRAMPercentage=80\n-XX:MaxRAMPercentage=80\n-XX:+UseG1GC\n-XX:G1HeapRegionSize=32M\n-XX:+ExplicitGCInvokesConcurrent\n-XX:+HeapDumpOnOutOfMemoryError\n-XX:+ExitOnOutOfMemoryError\n-Djdk.attach.allowAttachSelf=true\n","lakehouse.properties":"connector.name=iceberg\niceberg.catalog.type=rest\niceberg.rest-catalog.uri=\niceberg.rest-catalog.warehouse=\niceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=\niceberg.rest-catalog.oauth2.scope=\niceberg.rest-catalog.session=USER\niceberg.rest-catalog.vended-credentials-enabled=true\nfs.native-s3.enabled=true\ns3.endpoint=\ns3.path-style-access=true\ns3.region=us-east-1\n","log.properties":"io.trino=INFO\n","node.properties":"node.environment=production\nnode.id=trino-wh-abc12\n","tpch.properties":"connector.name=tpch\n","worker-config.properties":"coordinator=false\nhttp-server.http.port=8080\ndiscovery.uri=http://trino-wh-abc12:8080\nhttp-server.process-forwarded=true\nquery.max-memory-per-node=768MB\nmemory.heap-headroom-per-node=512MB\n","worker-jvm.config":"-server\n-Xmx2G\n-XX:InitialRAMPercentage=80\n-XX:MaxRAMPercentage=80\n-XX:+UseG1GC\n-XX:G1HeapRegionSize=32M\n-XX:+ExplicitGCInvokesConcurrent\n-XX:+HeapDumpOnOutOfMemoryError\n-XX:+ExitOnOutOfMemoryError\n-Djdk.attach.allowAttachSelf=true\n","worker-node.properties":"node.environment=production\n"},"kind":"ConfigMap","metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","warehouse-id":"wh-abc12345"},"name":"trino-wh-abc12-config","namespace":"ns"}}`
+	goldenVendedStaticCoord        = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"coordinator","warehouse-id":"wh-abc12345"},"name":"trino-wh-abc12","namespace":"ns"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"trino-warehouse","warehouse-id":"wh-abc12345"}},"template":{"metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"coordinator","warehouse-id":"wh-abc12345"}},"spec":{"containers":[{"env":null,"image":"trino:test","imagePullPolicy":"IfNotPresent","livenessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":30,"periodSeconds":20},"name":"trino","ports":[{"containerPort":8080,"name":"http","protocol":"TCP"}],"readinessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":20,"periodSeconds":10},"resources":{"limits":{"memory":"3072Mi"},"requests":{"cpu":"500m","memory":"2560Mi"}},"volumeMounts":[{"mountPath":"/etc/trino/node.properties","name":"config","subPath":"node.properties"},{"mountPath":"/etc/trino/config.properties","name":"config","subPath":"config.properties"},{"mountPath":"/etc/trino/jvm.config","name":"config","subPath":"jvm.config"},{"mountPath":"/etc/trino/log.properties","name":"config","subPath":"log.properties"},{"mountPath":"/etc/trino/catalog/tpch.properties","name":"config","subPath":"tpch.properties"},{"mountPath":"/etc/trino/catalog/lakehouse.properties","name":"config","subPath":"lakehouse.properties"},{"mountPath":"/etc/trino/access-control.properties","name":"config","subPath":"access-control.properties"}]}],"volumes":[{"configMap":{"name":"trino-wh-abc12-config"},"name":"config"}]}}}}`
+	goldenVendedStaticWorker       = `{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"worker","warehouse-id":"wh-abc12345"},"name":"trino-wh-abc12-worker","namespace":"ns"},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"trino-warehouse","role":"worker","warehouse-id":"wh-abc12345"}},"template":{"metadata":{"labels":{"app":"trino-warehouse","managed-by":"platform-agent","role":"worker","warehouse-id":"wh-abc12345"}},"spec":{"containers":[{"env":null,"image":"trino:test","imagePullPolicy":"IfNotPresent","livenessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":30,"periodSeconds":20},"name":"trino","ports":[{"containerPort":8080,"name":"http","protocol":"TCP"}],"readinessProbe":{"httpGet":{"path":"/v1/info","port":"http"},"initialDelaySeconds":20,"periodSeconds":10},"resources":{"limits":{"memory":"3072Mi"},"requests":{"cpu":"500m","memory":"2560Mi"}},"volumeMounts":[{"mountPath":"/etc/trino/node.properties","name":"config","subPath":"worker-node.properties"},{"mountPath":"/etc/trino/config.properties","name":"config","subPath":"worker-config.properties"},{"mountPath":"/etc/trino/jvm.config","name":"config","subPath":"worker-jvm.config"},{"mountPath":"/etc/trino/log.properties","name":"config","subPath":"log.properties"},{"mountPath":"/etc/trino/catalog/tpch.properties","name":"config","subPath":"tpch.properties"},{"mountPath":"/etc/trino/catalog/lakehouse.properties","name":"config","subPath":"lakehouse.properties"}]}],"volumes":[{"configMap":{"name":"trino-wh-abc12-config"},"name":"config"}]}}}}`
 )
 
 // TestBuildWhResources_RenderUnchanged pins the rendered k8s resources against
@@ -41,6 +45,8 @@ func TestBuildWhResources_RenderUnchanged(t *testing.T) {
 	cfgNoAuth := Config{Namespace: "ns", TrinoImage: "trino:test", S3Region: "us-east-1", S3CredentialsSecret: testS3Creds}
 	cfgAuthStatic := authCfg()
 	cfgAuthURI := authURICfg()
+	cfgVended := cfgNoAuth
+	cfgVended.WarehouseVendedCredentials = true
 
 	cases := []struct {
 		name       string
@@ -76,6 +82,11 @@ func TestBuildWhResources_RenderUnchanged(t *testing.T) {
 			name: "authuri_static", cfg: cfgAuthURI,
 			spec:   domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, WorkerMode: "static", WorkerHeapSizeGb: 2, WorkerMaxReplicas: 3},
 			wantCM: goldenAuthuriStaticCm, wantCoord: goldenAuthuriStaticCoord, wantWorker: goldenAuthuriStaticWorker,
+		},
+		{
+			name: "vended_static", cfg: cfgVended,
+			spec:   domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, WorkerMode: "static", WorkerHeapSizeGb: 2, WorkerMaxReplicas: 3},
+			wantCM: goldenVendedStaticCm, wantCoord: goldenVendedStaticCoord, wantWorker: goldenVendedStaticWorker,
 		},
 	}
 
@@ -390,6 +401,140 @@ func TestWarehouse_S3CredentialsOnlyBySecretRef(t *testing.T) {
 			}
 			if deployments != 2 {
 				t.Errorf("posted %d deployments, want coordinator and worker", deployments)
+			}
+		})
+	}
+}
+
+// vended returns cfg with vended credentials on.
+func vended(cfg Config) Config {
+	cfg.WarehouseVendedCredentials = true
+	return cfg
+}
+
+// TestWarehouse_VendedCredentialsHoldNoStorageKey pins that with vended
+// credentials a warehouse holds no object-store key in any form: the catalog
+// asks Polaris for per-table credentials and names no key, and no posted object
+// (ConfigMap, coordinator, worker, ScaledObject) references the static-key
+// Secret or the env vars it would arrive as, even with that Secret configured.
+// The store's location settings stay, since Polaris vends keys, not endpoints.
+// The agent's own env carries key values throughout, so the leak check still
+// proves no literal key reaches the API server.
+func TestWarehouse_VendedCredentialsHoldNoStorageKey(t *testing.T) {
+	t.Setenv("AWS_ACCESS_KEY_ID", agentEnvAccessKey)
+	t.Setenv("AWS_SECRET_ACCESS_KEY", agentEnvSecretKey)
+	noAuth := Config{Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds}
+	for name, cfg := range map[string]Config{"auth off": vended(noAuth), "auth on": vended(authCfg())} {
+		cfg.S3Endpoint, cfg.S3Region = "http://minio:9000", "eu-north-1"
+		for _, mode := range []string{"static", "keda"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				f := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postDefault: http.StatusCreated}
+				spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, WorkerMode: mode, WorkerHeapSizeGb: 2, WorkerMinReplicas: 1, WorkerMaxReplicas: 2}
+				if err := newWithClient(cfg, f).EnsureWarehouseRunning(context.Background(), spec); err != nil {
+					t.Fatal(err)
+				}
+				lakehouse, deployments := assertNoStorageKeyPosted(t, f)
+				if deployments != 2 {
+					t.Errorf("posted %d deployments, want coordinator and worker", deployments)
+				}
+				for _, line := range []string{
+					"\niceberg.rest-catalog.vended-credentials-enabled=true\n",
+					"\nfs.native-s3.enabled=true\n",
+					"\ns3.endpoint=http://minio:9000\n",
+					"\ns3.path-style-access=true\n",
+					"\ns3.region=eu-north-1\n",
+				} {
+					if !strings.Contains(lakehouse, line) {
+						t.Errorf("lakehouse.properties lacks %q:\n%s", strings.TrimSpace(line), lakehouse)
+					}
+				}
+				for _, key := range []string{"s3.aws-access-key", "s3.aws-secret-key"} {
+					if strings.Contains(lakehouse, key) {
+						t.Errorf("lakehouse.properties sets %s:\n%s", key, lakehouse)
+					}
+				}
+			})
+		}
+	}
+}
+
+// assertNoStorageKeyPosted checks every posted object for a literal key and for
+// any reference to the static-key Secret or its env vars, and returns the
+// posted lakehouse.properties and the number of Deployments posted.
+func assertNoStorageKeyPosted(t *testing.T, f *fakeK8s) (lakehouse string, deployments int) {
+	t.Helper()
+	for i, body := range f.postBodies {
+		assertNoS3KeyLiteral(t, f.posts[i], body)
+		for _, ref := range []string{testS3Creds.Name, "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+			if strings.Contains(string(body), ref) {
+				t.Errorf("POST %s references %q", f.posts[i], ref)
+			}
+		}
+		switch {
+		case strings.HasSuffix(f.posts[i], "/configmaps"):
+			var cm struct {
+				Data map[string]string `json:"data"`
+			}
+			if err := json.Unmarshal(body, &cm); err != nil {
+				t.Fatal(err)
+			}
+			lakehouse = cm.Data["lakehouse.properties"]
+		case strings.HasSuffix(f.posts[i], "/deployments"):
+			deployments++
+		}
+	}
+	return lakehouse, deployments
+}
+
+// TestWarehouse_CatalogOnlyNeverVends pins that catalog-only storage leaves
+// Polaris credential vending off, so the static key is the only one Trino uses.
+func TestWarehouse_CatalogOnlyNeverVends(t *testing.T) {
+	e := newTestExecutor(Config{Namespace: "ns", S3CredentialsSecret: testS3Creds})
+	if l := e.whLakehouseProperties(); strings.Contains(l, "vended-credentials") {
+		t.Errorf("catalog-only lakehouse.properties mentions vended credentials:\n%s", l)
+	}
+}
+
+// TestStaticKeySecretRequiredWhereUsed pins which compute refuses to start
+// without the static-key Secret configured: a catalog-only warehouse and a
+// Spark cluster in either mode, but not a warehouse with vended credentials,
+// which never references it. A refusal makes no k8s call.
+func TestStaticKeySecretRequiredWhereUsed(t *testing.T) {
+	warehouse := func(e *Executor) error {
+		return e.EnsureWarehouseRunning(context.Background(), domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2})
+	}
+	spark := func(e *Executor) error {
+		return e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+	}
+	cases := []struct {
+		name     string
+		vended   bool
+		run      func(e *Executor) error
+		required bool
+	}{
+		{"warehouse, vended", true, warehouse, false},
+		{"warehouse, catalog-only", false, warehouse, true},
+		{"spark cluster, vended", true, spark, true},
+		{"spark cluster, catalog-only", false, spark, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testCfg()
+			cfg.S3CredentialsSecret = S3CredentialsSecret{}
+			cfg.WarehouseVendedCredentials = tc.vended
+			fake := &recordingK8s{}
+			err := tc.run(newWithClient(cfg, fake))
+			if !tc.required {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "S3_CREDENTIALS_SECRET") {
+				t.Fatalf("want error naming S3_CREDENTIALS_SECRET, got %v", err)
+			}
+			if len(fake.posts)+len(fake.deletes)+len(fake.patches)+len(fake.gets) != 0 {
+				t.Errorf("rejected config made k8s calls: %+v", fake)
 			}
 		})
 	}

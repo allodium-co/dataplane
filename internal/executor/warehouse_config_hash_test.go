@@ -92,6 +92,17 @@ func TestWarehouseConfigHash(t *testing.T) {
 		}
 	})
 
+	// A warehouse started in one storage mode is recreated in the other,
+	// rather than keeping, or going on without, the static key.
+	t.Run("differs between storage modes in every worker mode", func(t *testing.T) {
+		for _, mode := range []string{"", "static", "keda"} {
+			catalogOnly := mustConfigHash(t, hashTestCfg(), hashTestSpec(mode))
+			if mustConfigHash(t, vended(hashTestCfg()), hashTestSpec(mode)) == catalogOnly {
+				t.Errorf("mode %q: vended and catalog-only storage hash the same", mode)
+			}
+		}
+	})
+
 	t.Run("differs across worker modes", func(t *testing.T) {
 		seen := map[string]string{}
 		for _, mode := range []string{"", "static", "keda"} {
@@ -200,6 +211,8 @@ func TestWarehouseConfigStale(t *testing.T) {
 	tenantCfg.TenantID = "tenant-a"
 	noS3 := hashTestCfg()
 	noS3.S3CredentialsSecret = S3CredentialsSecret{}
+	vendedNoS3 := vended(noS3)
+	vendedCurrent := mustConfigHash(t, vendedNoS3, hashTestSpec(""))
 
 	cases := []struct {
 		name     string
@@ -221,6 +234,8 @@ func TestWarehouseConfigStale(t *testing.T) {
 		{name: "an invalid spec makes no k8s call", spec: invalid, wantErr: true},
 		{name: "another tenant's spec makes no k8s call", cfg: tenantCfg, spec: otherTenant, wantErr: true},
 		{name: "no object-store Secret makes no k8s call", cfg: noS3, wantErr: true},
+		{name: "vended credentials need no object-store Secret", cfg: vendedNoS3, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: vendedCurrent})}, wantGets: 1},
+		{name: "a catalog-only coordinator is stale under vended credentials", cfg: vendedNoS3, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: current})}, want: true, wantGets: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

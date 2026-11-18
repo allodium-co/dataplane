@@ -192,6 +192,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	if err != nil {
 		return executor.Config{}, err
 	}
+	warehouseVendedCredentials, err := envTrueFalse(getenv, "WAREHOUSE_VENDED_CREDENTIALS", true)
+	if err != nil {
+		return executor.Config{}, err
+	}
 
 	return executor.Config{
 		SparkImage:             getenv("SPARK_IMAGE"),
@@ -210,6 +214,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 			AccessKeyKey: getenv("S3_CREDENTIALS_ACCESS_KEY_KEY"),
 			SecretKeyKey: getenv("S3_CREDENTIALS_SECRET_KEY_KEY"),
 		},
+		// Whether Trino warehouses read table files with credentials Polaris
+		// vends per table (no key in the warehouse pods) or with the static
+		// key above. Spark clusters use the static key either way.
+		WarehouseVendedCredentials: warehouseVendedCredentials,
 		// Query-path JWT auth for Trino warehouses. These carry the tenant's
 		// TenantSpec.identity.* values into the agent's namespaced config
 		// (the JWKS is public keys only). RequireWarehouseAuth=true makes
@@ -276,6 +284,23 @@ func envBool(getenv func(string) string, key string) (bool, error) {
 		return false, fmt.Errorf("invalid boolean env var %s=%q: %w", key, v, err)
 	}
 	return b, nil
+}
+
+// envTrueFalse reads an optional boolean env var that accepts exactly "true"
+// or "false"; unset or empty is def. It is stricter than envBool, so the
+// values the chart renders are the only ones that start the agent, and a
+// hand-set "no" or "off" fails startup instead of being read either way.
+func envTrueFalse(getenv func(string) string, key string, def bool) (bool, error) {
+	switch v := getenv(key); v {
+	case "":
+		return def, nil
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid env var %s=%q: want \"true\" or \"false\"", key, v)
+	}
 }
 
 // envPullPolicy reads an optional Kubernetes imagePullPolicy env var. Unset or

@@ -158,13 +158,24 @@ compute:
   s3Endpoint: ""
   # The Secret in k8sNamespace holding the object store's static credentials.
   # The agent gets only these names and puts secretKeyRefs to them into the
-  # Trino and Spark driver pods it creates; it never reads the Secret. Must
-  # exist before a warehouse or Spark cluster starts.
+  # Spark driver pods it creates, and into Trino pods when vendedCredentials
+  # is false; it never reads the Secret. Must exist before a Spark cluster, or
+  # a warehouse without vended credentials, starts.
   s3CredentialsSecret:
     name: object-store-credentials
     accessKeyKey: access-key
     secretKeyKey: secret-key
   s3Region: "us-east-1"
+  # vendedCredentials: how Trino warehouses read table files. true: warehouse
+  # pods hold no object-store key; Trino asks Polaris for a credential scoped
+  # to each table, read-only or read-write by the querying user's grants, so
+  # those grants also decide which files a user can read. Needs a Polaris
+  # catalog that can vend credentials for the store (STS or equivalent).
+  # false (catalog-only): warehouses read files with the static key from
+  # s3CredentialsSecret, for stores Polaris cannot vend for; file reads are
+  # then not scoped to the user. Spark clusters use the static key either way.
+  # Changing it recreates running warehouses.
+  vendedCredentials: true
   # Query-path JWT authentication for agent-spawned Trino warehouses. These carry
   # the tenant's TenantSpec.identity.* values (issuer/audience/jwks) into the
   # agent's namespaced config — the agent does NOT read the cluster-scoped

@@ -84,6 +84,17 @@ Polaris principal, which Trino needs to initialise the catalog, holds no
 grants: the data plane's bootstrap revokes any it finds on every install and
 upgrade.
 
+By default the warehouses hold no storage key either. For each query,
+Polaris vends credentials scoped to the table, read-only unless the user may
+write it, so a user's grants decide which files they read as well as which
+tables they load. Trino renews those credentials near expiry with the
+warehouse's own principal, which holds no grants, so a single read that runs
+longer than the credentials' lifetime (about an hour) fails rather than
+continuing. Catalog-only mode, for object stores without STS, keeps a
+bucket-wide key in the warehouses: there Polaris still enforces which tables
+a user can load, but file reads are not scoped. Spark always holds a
+bucket-wide key and is not a boundary between users.
+
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
 principal and sets that principal's role assignments. The catalog admin

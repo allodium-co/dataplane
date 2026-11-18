@@ -16,12 +16,47 @@
 {{- fail (printf "catalog.adminGroup must not be %q: that name is a Polaris or chart principal role" .) }}
 {{- end }}
 {{- end }}
+{{- /* Unset (null) keeps the default, vended mode. Anything but a bool is
+       refused rather than read: a string "false" would otherwise switch
+       credential vending on. */}}
+{{- $vending := true }}
+{{- if kindIs "bool" .Values.s3.credentialVending }}
+{{- $vending = .Values.s3.credentialVending }}
+{{- else if not (kindIs "invalid" .Values.s3.credentialVending) }}
+{{- fail (printf "polaris: s3.credentialVending must be true or false, not %q." (toString .Values.s3.credentialVending)) }}
+{{- end }}
+{{- $sts := .Values.s3.stsEndpoint | default "" }}
+{{- $roleArn := .Values.s3.roleArn | default "" }}
+{{- if and (not $vending) (or $sts $roleArn) }}
+{{- fail "polaris: s3.stsEndpoint and s3.roleArn are only used when credentialVending is true. In catalog-only mode Polaris never calls STS; unset them, or set s3.credentialVending to true." }}
+{{- end }}
+{{- if and $sts (not (regexMatch "^https?://([A-Za-z0-9.-]+|\\[[0-9A-Fa-f:.]+\\])(:[0-9]{1,5})?$" $sts)) }}
+{{- fail (printf "polaris: s3.stsEndpoint %q must be http(s)://host[:port] with no path, query or trailing slash." $sts) }}
+{{- end }}
+{{- /* The catalog's full storage config, built once and sent both when the
+       catalog is created and on every later run. stsUnavailable is always
+       explicit: an omitted field would leave the mode to Polaris's default,
+       and switching modes must work in either direction. */}}
+{{- $storage := dict
+      "storageType" "S3"
+      "allowedLocations" (list (printf "%s/*" .Values.catalog.warehouse))
+      "endpoint" $ext
+      "endpointInternal" .Values.s3.endpoint
+      "pathStyleAccess" .Values.s3.pathStyleAccess
+      "region" .Values.s3.region
+      "stsUnavailable" (not $vending) }}
+{{- if $vending }}
+{{- with $sts }}{{- $_ := set $storage "stsEndpoint" . }}{{- end }}
+{{- with $roleArn }}{{- $_ := set $storage "roleArn" . }}{{- end }}
+{{- end }}
 # ---------------------------------------------------------------------------
-# Bootstrap Job — creates the default catalog, grants the catalog_admin role
-# manage rights and gives that role to catalog.adminGroup, via the Polaris
-# management API. Idempotent: every write first checks for, or tolerates,
-# what already exists, and any other answer from Polaris fails the attempt.
-# Mirrors the upstream polaris-setup container.
+# Bootstrap Job — creates the default catalog and keeps its storage config
+# in line with the s3 values, grants the catalog_admin role manage rights and
+# gives that role to catalog.adminGroup, via the Polaris management API.
+# Idempotent: every write first checks for, or tolerates, what already
+# exists, or (the storage config) writes the same thing again, and any other
+# answer from Polaris fails the attempt. Mirrors the upstream polaris-setup
+# container.
 #
 # A release resource, not a hook, so it runs alongside the install that waits
 # on its credentials. Named per revision: a Job's pod template is immutable.
@@ -77,6 +112,12 @@ spec:
                   key: root-secret
             - name: CATALOG
               value: {{ .Values.catalog.name | quote }}
+            # JSON-encoded here rather than spliced into the script, so no
+            # value can break out of the shell quoting or the JSON.
+            - name: CATALOG_CREATE_JSON
+              value: {{ dict "catalog" (dict "name" .Values.catalog.name "type" "INTERNAL" "properties" (dict "default-base-location" .Values.catalog.warehouse) "storageConfigInfo" $storage) | toJson | quote }}
+            - name: STORAGE_CONFIG_JSON
+              value: {{ $storage | toJson | quote }}
             {{- with .Values.catalog.adminGroup }}
             - name: CATALOG_ADMIN_GROUP
               value: {{ . | quote }}
@@ -343,26 +384,35 @@ spec:
               STAGE="checking/creating catalog $CATALOG"
               EXISTING_CATALOGS=$(api GET "$API/api/management/v1/catalogs")
               if listed "$EXISTING_CATALOGS" "$CATALOG"; then
-                echo "Catalog $CATALOG already exists, skipping creation."
+                # The catalog is created once, so without this a change to
+                # its storage config (credential vending on or off, the STS
+                # endpoint, the role) would never reach an existing install.
+                # The whole desired config is written on every run rather
+                # than compared first: writing the same config again is
+                # harmless, and comparing JSON in shell is not reliable.
+                # Polaris refuses an update that does not carry the catalog's
+                # current entityVersion.
+                echo "Catalog $CATALOG already exists, applying its storage config..."
+                STAGE="reading the entityVersion of catalog $CATALOG"
+                CATALOG_BODY=$(api GET "$API/api/management/v1/catalogs/$CATALOG")
+                CATALOG_VERSION=$(printf '%s\n' "$CATALOG_BODY" \
+                  | grep -o '"entityVersion"[[:space:]]*:[[:space:]]*[0-9][0-9]*' \
+                  | head -n 1 | grep -o '[0-9][0-9]*$') || CATALOG_VERSION=""
+                if [ -z "$CATALOG_VERSION" ]; then
+                  echo "ERROR: no entityVersion in Polaris's answer for catalog $CATALOG: $CATALOG_BODY" >&2
+                  exit 1
+                fi
+                STAGE="applying the storage config of catalog $CATALOG"
+                if ! api PUT "$API/api/management/v1/catalogs/$CATALOG" \
+                    "{\"currentEntityVersion\":$CATALOG_VERSION,\"storageConfigInfo\":$STORAGE_CONFIG_JSON}" >/dev/null; then
+                  echo "ERROR: Polaris refused the storage config of catalog $CATALOG (the line above has its answer)." >&2
+                  echo "The s3 values or catalog.warehouse most likely ask for a change Polaris does not make in place, for example a warehouse location that differs from the one the catalog was created with." >&2
+                  exit 1
+                fi
+                echo "Catalog $CATALOG storage config applied."
               else
                 echo "Creating catalog $CATALOG..."
-                api POST "$API/api/management/v1/catalogs" '{
-                      "catalog": {
-                        "name": "{{ .Values.catalog.name }}",
-                        "type": "INTERNAL",
-                        "properties": {
-                          "default-base-location": "{{ .Values.catalog.warehouse }}"
-                        },
-                        "storageConfigInfo": {
-                          "storageType": "S3",
-                          "allowedLocations": ["{{ .Values.catalog.warehouse }}/*"],
-                          "endpoint": "{{ $ext }}",
-                          "endpointInternal": "{{ .Values.s3.endpoint }}",
-                          "pathStyleAccess": {{ .Values.s3.pathStyleAccess }},
-                          "region": "{{ .Values.s3.region }}"
-                        }
-                      }
-                    }' >/dev/null
+                api POST "$API/api/management/v1/catalogs" "$CATALOG_CREATE_JSON" >/dev/null
                 echo "Catalog $CATALOG created."
               fi
 
