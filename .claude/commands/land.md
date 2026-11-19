@@ -84,6 +84,12 @@ Write the check down before deploying: what "broken" and "fixed" each look
 like, plus one **control** that must keep working (the agent still connects,
 an existing warehouse still answers).
 
+A check that fails with `ExpiredToken` or `InvalidAccessKeyId` from the
+object store, after the host slept for more than half an hour, is Polaris
+serving vended credentials the store has already expired, not your change. The
+README's *Vended credentials after the host sleeps* says how to clear them
+before you run it again.
+
 **The lock covers the stack, not the proof.** Every agent on this machine
 waits while you hold it. Deploying, checking and restoring a stack takes a few
 minutes; locks held for an hour or a night were held across CI waits, reviews,

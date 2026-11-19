@@ -100,6 +100,32 @@ Locally that can be any S3-compatible store you run, such as RustFS. Each tenant
 set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
 ```
 
+### Vended credentials after the host sleeps
+
+With credential vending on (the default), Polaris caches each STS credential it
+vends for up to 30 minutes, but it times that on the node's monotonic clock,
+which stands still while the laptop, and with it the VM that runs kind, is
+asleep. The store expires the credential after an hour of wall-clock time. So
+after the host has slept for more than about half an hour, Polaris can hand out
+credentials the store has already expired. Queries on tables used shortly
+before the sleep, and creates that reuse such a table's location (dropping a
+table and creating it again under the same name), then fail with
+`ExpiredToken` or, once the store has deleted the expired key (RustFS does
+within two minutes), `InvalidAccessKeyId` ("The Access Key Id you provided
+does not exist in our records"). The errors stop by themselves within 30
+minutes of awake time, once those entries age out. To clear them at once,
+restart Polaris:
+
+```bash
+kubectl --context kind-allodium -n tenant-<name>-compute rollout restart deploy/polaris
+```
+
+Polaris signs the tokens it issues with a key it generates at startup, so the
+restart also invalidates them. Stop and start any running Spark cluster, which
+holds one. A warehouse sends each user's own token to Polaris and uses its
+Polaris-issued one only to set up the catalog, so restart it only if its
+catalog calls start failing.
+
 ## Contract dependency
 
 The agent imports the wire contract as a released Go module:
