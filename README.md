@@ -74,7 +74,7 @@ up from the control-plane repo first.
 A local tenant installs the way a customer's does: `terraform apply` of the data-plane
 module, through `terraform/harness/e2e-local`, with the tfvars file the control plane
 issues for the workspace. Create the workspace in the accounts UI, download its
-`allodium-<ws>.auto.tfvars`, build the images once, then:
+`allodium-<ws>.auto.tfvars`, build the images, then:
 
 ```bash
 make build-dataplane-images
@@ -88,6 +88,16 @@ make down-tenant TENANT=<name>
 workspace. The control-plane CA bundle is built from the controlplane checkout's
 public `agent-gateway` certificate and mkcert's root CA, and the gateway's TLS
 certificate is issued with mkcert for the workspace's `dataplane_domain`.
+
+The images are tagged with the checkout's commit (`<short sha>`, or `<short sha>-dirty`
+with uncommitted changes), so building changes nothing that runs. `up-tenant` deploys
+that tag and fails fast if it was not built; `IMAGE_TAG=<tag>` deploys another
+checkout's build. Tags pile up, so clear the stale ones now and then:
+
+```bash
+make prune-dataplane-images            # DRY_RUN=1 lists what it would remove
+make -C ../controlplane podman-reclaim
+```
 
 Object storage is an external S3-compatible store, never part of the data plane.
 Locally that can be any S3-compatible store you run, such as RustFS. Each tenant's settings live outside the repo in

@@ -4,7 +4,7 @@ name: Publish Spark Connect image
 # — apache/spark + Iceberg/S3A jars pre-staged, see that file's header) to GHCR
 # on every semver tag. The agent's compute.sparkImage default points here, so
 # the Spark Connect clusters it spawns pull from a registry every customer
-# cluster can reach; scripts/build-spark-connect.sh is only for local kind.
+# cluster can reach; make build-dataplane-images builds it for local kind.
 #
 # Three tags, each with a different contract:
 #   - <release version>  — the canonical, customer-facing tag. Matches the

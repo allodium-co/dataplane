@@ -3,8 +3,8 @@
 # Replaces the old spark-livy image. No Livy; Spark Connect gRPC server
 # runs on port 15002.
 #
-# Build & load into kind:
-#   bash scripts/build-spark-connect.sh
+# Build & load into kind, with the agent image, at the checkout's commit tag:
+#   make build-dataplane-images
 #
 # The Connect server is started via sbin/start-connect-server.sh which
 # reads spark-defaults.conf for catalog / S3 configuration.

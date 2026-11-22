@@ -23,6 +23,9 @@
 #   KUBE_CONTEXT         kubeconfig context (default kind-allodium)
 #   AGENT_IMAGE          agent image as repository:tag (default: published)
 #   SPARK_IMAGE          Spark Connect image as repository:tag (default: published)
+#   KIND_NODE            kind node container (e.g. allodium-control-plane). When
+#                        set, apply first checks that every localhost/ image
+#                        above is in that node's image store.
 #   OBJECT_STORE_CIDRS   space- or comma-separated (default: S3_ENDPOINT's host, resolved here)
 #   API_SERVER_CIDRS     space- or comma-separated (default: the kubernetes Endpoints)
 #   CONTROLPLANE_DIR     controlplane checkout (default: ../controlplane)
@@ -166,6 +169,28 @@ if [ "$action" = apply ]; then
     || die "$mkcert_root not found: run 'make up' in the controlplane repo first, which issues its Keycloak certificate with mkcert"
   TF_VAR_control_plane_ca_bundle="$(cat "$gateway_cert" "$mkcert_root")"
   export TF_VAR_control_plane_ca_bundle
+
+  # Locally built images are never pulled, so one missing from the kind node
+  # would only surface as a rollout timing out on ErrImageNeverPull. This asks
+  # the node, not the host podman store: recreating the cluster wipes the
+  # node's images while the host's survive. Published images are pulled and
+  # not checked.
+  if [ -n "${KIND_NODE:-}" ]; then
+    node_images="$(podman exec "$KIND_NODE" crictl images </dev/null 2>/dev/null)" \
+      || die "cannot list the images in kind node $KIND_NODE: is the cluster running? (make cluster in the controlplane repo)"
+    for image in "${AGENT_IMAGE:-}" "${SPARK_IMAGE:-}"; do
+      case "$image" in localhost/*) ;; *) continue ;; esac
+      repo="$image" tag=""
+      if [[ "${image##*/}" == *:* ]]; then
+        repo="${image%:*}"
+        tag="${image##*:}"
+      fi
+      # Repository and tag must both match: a name match alone would accept
+      # another commit's build.
+      awk -v r="$repo" -v t="$tag" '$1 == r && $2 == t { f = 1 } END { exit !f }' <<<"$node_images" \
+        || die "$image is not in the image store of kind node $KIND_NODE: run make build-dataplane-images in the checkout whose tag it is, or pass the IMAGE_TAG that was built"
+    done
+  fi
 fi
 
 args=(
@@ -202,11 +227,32 @@ case "$action" in
     if ! [ "$TFVARS_FILE" -ef "$saved_tfvars" ]; then
       (umask 077 && cp "$TFVARS_FILE" "$saved_tfvars")
     fi
+    # The agent image the tenant runs before this apply; empty on a fresh install.
+    live_agent_image=""
+    if [ -n "${AGENT_IMAGE:-}" ]; then
+      live_agent_image="$(kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" get deployment/agent \
+        --ignore-not-found -o jsonpath='{.spec.template.spec.containers[?(@.name=="agent")].image}')"
+    fi
     # TF_WORKSPACE pins this run to the tenant's state even if another run
     # selects a different workspace meanwhile.
     TF_WORKSPACE="$TENANT" tf apply "${args[@]}"
     KUBE_CONTEXT="$KUBE_CONTEXT" NAMESPACE="$compute_ns" DOMAIN="$domain" \
       SECRET_NAME="$TLS_SECRET_NAME" bash "$REPO_ROOT/scripts/local-dataplane-cert.sh"
+    # An unchanged agent ref means Helm rolled nothing, yet a local build may
+    # have been rebuilt under the same tag (a -dirty tag names a tree, not a
+    # commit), so restart what runs the agent image: the agent, and the
+    # gateway, whose authz verifier ships in it. A changed ref is rolled by Helm.
+    if [[ "${AGENT_IMAGE:-}" == localhost/* && "$live_agent_image" == "$AGENT_IMAGE" ]]; then
+      restart=(deployment/agent)
+      if [ -n "$(kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" get deployment/gateway --ignore-not-found -o name)" ]; then
+        restart+=(deployment/gateway)
+      fi
+      echo "==> $AGENT_IMAGE already deployed; restarting ${restart[*]} to pick up a rebuild under the same tag"
+      kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" rollout restart "${restart[@]}"
+      for workload in "${restart[@]}"; do
+        kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" rollout status "$workload" --timeout=5m
+      done
+    fi
     echo "==> Tenant $TENANT is up. Namespaces: $storage_ns, $compute_ns"
     ;;
   destroy)
