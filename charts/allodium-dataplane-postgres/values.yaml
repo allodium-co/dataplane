@@ -42,7 +42,9 @@ database:
   adminPasswordSecret: "pgadmin-secret"
   # createSecret=true: the chart creates adminPasswordSecret. It holds
   # adminPassword when that is set, and otherwise a random password,
-  # generated on install and kept across upgrades of the release.
+  # generated on install and kept across upgrades of the release. Keeping it
+  # reads the live Secret, so a render without cluster access (helm template,
+  # GitOps) generates a new one each time: set adminPassword there instead.
   # createSecret=false: create adminPasswordSecret yourself.
   # Polaris runs in another namespace and does not read this Secret: give it
   # the same password in its own Secret (polaris persistence.postgres.passwordSecret).
