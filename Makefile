@@ -141,6 +141,10 @@ build-dataplane-images:
 #   Port-forward it first, in another shell:
 #     kubectl port-forward svc/polaris 8181:8181 -n tenant-<name>-compute
 #   port-forward goes through the kubelet, so the NetworkPolicy doesn't block it.
+#   Both authenticate as the catalog's root principal, whose secret the chart
+#   generates per tenant:
+#     export POLARIS_CREDENTIAL="$(kubectl get secret polaris-catalog-credentials \
+#       -n tenant-<name>-compute -o jsonpath='{.data.root-credential}' | base64 -d)"
 #   seed-data also writes to the object store, read from the environment:
 #     set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
 # ---------------------------------------------------------------------------

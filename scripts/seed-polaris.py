@@ -7,8 +7,12 @@ principal roles (account_admin, metastore_admin) then grants catalog roles to
 principal roles. Idempotent: existing resources are left unchanged.
 
 Usage:
-    python3 scripts/seed-polaris.py
-    POLARIS_URL=http://localhost:8181 python3 scripts/seed-polaris.py
+    POLARIS_CREDENTIAL=<clientId>:<secret> python3 scripts/seed-polaris.py
+    POLARIS_URL=http://localhost:8181 POLARIS_CREDENTIAL=... python3 scripts/seed-polaris.py
+
+POLARIS_CREDENTIAL is the catalog's root principal and has no default: every
+Polaris this seeds has a generated secret. On a tenant it is in the catalog
+credentials Secret (see the seed-polaris target in the Makefile).
 """
 
 import json
@@ -19,9 +23,16 @@ import urllib.parse
 import urllib.request
 
 POLARIS_URL = os.environ.get("POLARIS_URL", "http://localhost:8181")
-CREDENTIAL   = os.environ.get("POLARIS_CREDENTIAL", "root:s3cr3t")
+CREDENTIAL   = os.environ.get("POLARIS_CREDENTIAL", "")
 CATALOG      = os.environ.get("POLARIS_CATALOG", "lakehouse")
 SCOPE        = "PRINCIPAL_ROLE:ALL"
+
+if ":" not in CREDENTIAL:
+    sys.exit(
+        "seed-polaris.py: POLARIS_CREDENTIAL must be <clientId>:<secret>. For a tenant:\n"
+        "  export POLARIS_CREDENTIAL=\"$(kubectl get secret polaris-catalog-credentials \\\n"
+        "    -n tenant-<name>-compute -o jsonpath='{.data.root-credential}' | base64 -d)\""
+    )
 
 client_id, client_secret = CREDENTIAL.split(":", 1)
 
