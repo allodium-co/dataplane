@@ -41,8 +41,10 @@ override S3_ENV_FILE := $(patsubst ~/%,$(HOME)/%,$(S3_ENV_FILE))
 # The tag every image target builds, checks and deploys: HEAD's short SHA, plus
 # -dirty when the tree has uncommitted or untracked changes, because the build
 # context is the tree, not the commit. Evaluated once, on first use, so targets
-# that never touch an image pay nothing for the git calls.
-IMAGE_TAG ?= $(eval IMAGE_TAG := $(shell sha=$$(git -C '$(CURDIR)' rev-parse --short HEAD) && \
+# that never touch an image pay nothing for the git calls. Plain `=`, like the
+# image refs below: an IMAGE_TAG exported for another repo's images must not
+# change what this one builds and deploys; pass it on the command line.
+IMAGE_TAG = $(eval IMAGE_TAG := $(shell sha=$$(git -C '$(CURDIR)' rev-parse --short HEAD) && \
 	if [ -n "$$(git -C '$(CURDIR)' status --porcelain)" ]; then echo "$$sha-dirty"; else echo "$$sha"; fi))$(IMAGE_TAG)
 
 # Locally built images at IMAGE_TAG, loaded into kind by build-dataplane-images.
@@ -51,6 +53,12 @@ IMAGE_TAG ?= $(eval IMAGE_TAG := $(shell sha=$$(git -C '$(CURDIR)' rev-parse --s
 # still override, which is how a recorded pair of refs is restored.
 AGENT_IMAGE = localhost/allodium-agent:$(IMAGE_TAG)
 SPARK_IMAGE = localhost/spark-connect:$(IMAGE_TAG)
+
+# The kind node behind KUBE_CONTEXT, whose image store up-tenant checks before
+# deploying: taken from the context it deploys to, not CLUSTER_NAME, since a
+# caller may name only the context. Empty for a context that is not a kind
+# cluster's, which skips the check.
+KIND_NODE = $(if $(filter kind-%,$(KUBE_CONTEXT)),$(patsubst kind-%,%,$(KUBE_CONTEXT))-control-plane)
 
 # IdP group that administers the tenant's catalog. Set by the customer in their
 # own Terraform, never issued by the control plane, so it is not in TFVARS.
@@ -119,7 +127,7 @@ up-tenant:
 	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
 	KUBE_CONTEXT='$(KUBE_CONTEXT)' CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' \
-	KIND_NODE='$(CLUSTER_NAME)-control-plane' \
+	KIND_NODE='$(KIND_NODE)' \
 	CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh apply
 

@@ -114,6 +114,11 @@ cluster first, so the lock is held only for commands you've already written:
   build and `kind load` belong here, not under the lock. Build even when the
   agent and Spark code didn't change: `up-tenant` deploys the checkout's tag
   and refuses one the kind node doesn't have;
+- the images of every checkout a journey deploys from: a journey that installs
+  a tenant (`e2e-provisioning`) runs `make up-tenant` in the dataplane
+  checkout its `DATAPLANE_REF` names, which deploys that checkout's tag and
+  stops if the node doesn't have it, so run `make build-dataplane-images`
+  there too;
 - `main`'s images too, from `main`'s checkout or a worktree on `origin/main`,
   only when `main` has changed the code under test since the stack's build and
   you want "before" to run on it;
