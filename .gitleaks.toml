@@ -1,6 +1,5 @@
-# gitleaks configuration — secret scanning for the (soon source-available)
-# dataplane surface and the rest of the monorepo. Wired into the af9z.15
-# "scrub the dataplane surface" gate; run with:  gitleaks dir . --no-banner
+# gitleaks configuration — secret scanning for the published dataplane
+# surface and the rest of the repo. Run with:  gitleaks dir . --no-banner
 #
 # Extends the upstream default ruleset; the allowlist below suppresses
 # vetted false positives ONLY. Every entry documents why it is not a leak.
@@ -26,15 +25,6 @@ regexes = [
 
 paths = [
   # Test fixtures use obviously-fake credentials (e.g. clientSecret
-  # "secret-789ghi", root:s3cr3t). Not real secrets; kept out of the scan.
+  # "secret-789ghi"). Not real secrets; kept out of the scan.
   '''.*_test\.go$''',
-]
-
-stopwords = [
-  # Well-known local-dev placeholder credentials. These are labeled dev
-  # defaults in chart values (overridden in every real deployment); they are
-  # not vendor secrets. Tracked separately in af9z.15 as a "force-empty vs.
-  # keep as dev default" decision.
-  "pgadmin",
-  "s3cr3t",
 ]

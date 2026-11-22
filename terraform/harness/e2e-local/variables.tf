@@ -65,13 +65,6 @@ variable "storage_credential_mode" {
   default     = "vended"
 }
 
-variable "postgres_password" {
-  description = "Data-plane Postgres admin password (dev default)"
-  type        = string
-  default     = "s3cr3t"
-  sensitive   = true
-}
-
 variable "storage_class" {
   description = "Kubernetes StorageClass for PVCs (empty = kind default 'standard')"
   type        = string

@@ -38,10 +38,15 @@ database:
   initialDatabaseName: "lakehouse_db"
   postgresVersion: "14"
   adminUser: "pgadmin"
+  # Secret (key: password) the admin password is read from.
   adminPasswordSecret: "pgadmin-secret"
-  # adminPassword is only used when createSecret=true (dev/local deployments).
-  # In production: set createSecret=false and create the secret externally.
-  adminPassword: "pgadmin"
+  # createSecret=true: the chart creates adminPasswordSecret. It holds
+  # adminPassword when that is set, and otherwise a random password,
+  # generated on install and kept across upgrades of the release.
+  # createSecret=false: create adminPasswordSecret yourself.
+  # Polaris runs in another namespace and does not read this Secret: give it
+  # the same password in its own Secret (polaris persistence.postgres.passwordSecret).
+  adminPassword: ""
   createSecret: true
   # extraDatabases: additional databases created at first boot via initdb script.
   extraDatabases: []
