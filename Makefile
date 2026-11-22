@@ -1,6 +1,7 @@
 # Makefile — the only make entrypoint for the data-plane repo: the per-tenant
 # local inner loop (`up-tenant`, `down-tenant`, `build-dataplane-images`,
-# `seed-*`, `verify-*`, `dp-*`) and the architecture tests (`arch-test*`).
+# `prune-dataplane-images`, `seed-*`, `verify-*`, `dp-*`) and the architecture
+# tests (`arch-test*`).
 # The cross-plane e2e journeys live in the controlplane repo and install
 # tenants here with `make up-tenant`.
 #
@@ -10,7 +11,8 @@
 # Local tenants install the way customers do: `terraform apply` of the
 # data-plane module (scripts/tenant-tf.sh, terraform/harness/e2e-local) with
 # the tfvars the control plane issues, against charts pushed from this working
-# tree to a local registry and locally built images.
+# tree to a local registry and locally built images, tagged with the commit
+# they were built from.
 
 # ---------------------------------------------------------------------------
 # Shared variables
@@ -36,9 +38,19 @@ override TFVARS := $(patsubst ~/%,$(HOME)/%,$(TFVARS))
 S3_ENV_FILE = $(HOME)/.config/allodium/s3/$(TENANT).env
 override S3_ENV_FILE := $(patsubst ~/%,$(HOME)/%,$(S3_ENV_FILE))
 
-# Locally built images, loaded into kind by build-dataplane-images.
-AGENT_IMAGE := localhost/allodium-agent:latest
-SPARK_IMAGE := localhost/spark-connect:4.0.0
+# The tag every image target builds, checks and deploys: HEAD's short SHA, plus
+# -dirty when the tree has uncommitted or untracked changes, because the build
+# context is the tree, not the commit. Evaluated once, on first use, so targets
+# that never touch an image pay nothing for the git calls.
+IMAGE_TAG ?= $(eval IMAGE_TAG := $(shell sha=$$(git -C '$(CURDIR)' rev-parse --short HEAD) && \
+	if [ -n "$$(git -C '$(CURDIR)' status --porcelain)" ]; then echo "$$sha-dirty"; else echo "$$sha"; fi))$(IMAGE_TAG)
+
+# Locally built images at IMAGE_TAG, loaded into kind by build-dataplane-images.
+# Plain `=`, so an exported AGENT_IMAGE or SPARK_IMAGE in the environment cannot
+# silently change what up-tenant deploys; the same names on the command line
+# still override, which is how a recorded pair of refs is restored.
+AGENT_IMAGE = localhost/allodium-agent:$(IMAGE_TAG)
+SPARK_IMAGE = localhost/spark-connect:$(IMAGE_TAG)
 
 # IdP group that administers the tenant's catalog. Set by the customer in their
 # own Terraform, never issued by the control plane, so it is not in TFVARS.
@@ -57,7 +69,7 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 # .PHONY declarations
 # ---------------------------------------------------------------------------
 
-.PHONY: up-tenant down-tenant build-dataplane-images \
+.PHONY: up-tenant down-tenant build-dataplane-images prune-dataplane-images \
         seed-data seed-polaris \
         verify-agent-rbac verify-egress-lockdown \
         verify-catalog-credentials verify-catalog-credentials-lockdown \
@@ -75,10 +87,18 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 #   install the tenant with Terraform into tenant-<TENANT>-storage and
 #   tenant-<TENANT>-compute. Re-run it to apply chart or module changes.
 # Usage: make up-tenant TENANT=<name> TFVARS=<path>/allodium-<ws>.auto.tfvars
-#          [CATALOG_ADMIN_GROUP=<IdP group>]
+#          [CATALOG_ADMIN_GROUP=<IdP group>] [IMAGE_TAG=<tag>]
+#          [AGENT_IMAGE=<repository:tag> SPARK_IMAGE=<repository:tag>]
 # Needs: the workspace's tfvars (create the workspace in the accounts UI and
-#   download it), ~/.config/allodium/s3/<TENANT>.env, and the images from
-#   make build-dataplane-images.
+#   download it), ~/.config/allodium/s3/<TENANT>.env, and the images at
+#   IMAGE_TAG from make build-dataplane-images.
+# It deploys the agent and Spark Connect images at IMAGE_TAG, by default this
+#   checkout's; IMAGE_TAG=<tag> deploys a build made from another checkout. It
+#   fails before Terraform runs when the kind node lacks either image, rather
+#   than leaving a rollout to time out on ErrImageNeverPull.
+# To put a stack back on the images it ran before, pass the recorded refs
+#   instead: AGENT_IMAGE=<repository:tag> SPARK_IMAGE=<repository:tag>. They
+#   need not be commit tags.
 # CATALOG_ADMIN_GROUP (default lakehouse-admins) names the IdP group whose
 #   members administer the catalog. It is the customer's own input, so the
 #   issued tfvars does not carry it.
@@ -99,6 +119,7 @@ up-tenant:
 	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
 	KUBE_CONTEXT='$(KUBE_CONTEXT)' CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' \
+	KIND_NODE='$(CLUSTER_NAME)-control-plane' \
 	CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh apply
 
@@ -119,21 +140,35 @@ down-tenant:
 	bash scripts/tenant-tf.sh destroy
 
 # ---------------------------------------------------------------------------
-# build-dataplane-images — build & load the data-plane images (spark, agent)
-#   into the kind cluster. Pass TENANT=<name> to also restart the agent
-#   deployment in tenant-<name>-compute. Spark Connect clusters the agent has
-#   already spawned keep their image until they are recreated.
+# build-dataplane-images — build the data-plane images (spark, agent) at
+#   IMAGE_TAG and load them into the kind cluster. One tag only, never also
+#   :latest, so the build is inert: no workload runs a tag until make up-tenant
+#   points the tenant at it, which makes it safe to run without the shared
+#   stack lock. Spark Connect clusters the agent has already spawned keep their
+#   image until they are recreated.
+# Usage: make build-dataplane-images, then make up-tenant ... IMAGE_TAG=<tag>
+#   from any checkout (this one deploys its own tag by default).
 # ---------------------------------------------------------------------------
 build-dataplane-images:
-	@echo "==> Building spark-connect"
+	@echo "==> Building $(SPARK_IMAGE)"
 	podman build -t $(SPARK_IMAGE) images/spark-connect
 	podman save $(SPARK_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
-	@echo "==> Building allodium-agent"
+	@echo "==> Loaded $(SPARK_IMAGE) into kind-$(CLUSTER_NAME)"
+	@echo "==> Building $(AGENT_IMAGE)"
 	podman build -f Dockerfile -t $(AGENT_IMAGE) .
 	podman save $(AGENT_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
-	@if [ -n "$(TENANT)" ]; then \
-	  kubectl --context $(KUBE_CONTEXT) rollout restart deployment/agent -n $(NS_COMPUTE) 2>/dev/null || true; \
-	fi
+	@echo "==> Loaded $(AGENT_IMAGE) into kind-$(CLUSTER_NAME)"
+	@echo "==> Deploy it with: make up-tenant TENANT=<name> TFVARS=<path> IMAGE_TAG=$(IMAGE_TAG)"
+
+# ---------------------------------------------------------------------------
+# prune-dataplane-images — untag stale commit-tagged agent and Spark Connect
+#   images in the kind node and the host store; the script's header says what
+#   it keeps. Run the controlplane repo's make podman-reclaim after it to free
+#   the layers it leaves dangling.
+# Usage: make prune-dataplane-images [DRY_RUN=1]
+# ---------------------------------------------------------------------------
+prune-dataplane-images:
+	@CLUSTER_NAME=$(CLUSTER_NAME) bash scripts/prune-dataplane-images.sh $(if $(filter 1,$(DRY_RUN)),--dry-run,)
 
 # ---------------------------------------------------------------------------
 # seed-data / seed-polaris — dev data seeding against a running tenant.

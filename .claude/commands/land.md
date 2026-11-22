@@ -107,10 +107,19 @@ cluster first, so the lock is held only for commands you've already written:
   scratchpad — including which journeys **f** has you run;
 - the fixtures it needs, as commands to create them and commands to delete
   them;
+- the branch's images, built from its worktree with `make
+  build-dataplane-images`, which prints the tag it built (the worktree's short
+  SHA, `-dirty` with uncommitted changes). Images are tagged with their commit
+  and change nothing until `make up-tenant` points a tenant at them, so the
+  build and `kind load` belong here, not under the lock. Build even when the
+  agent and Spark code didn't change: `up-tenant` deploys the checkout's tag
+  and refuses one the kind node doesn't have;
+- `main`'s images too, from `main`'s checkout or a worktree on `origin/main`,
+  only when `main` has changed the code under test since the stack's build and
+  you want "before" to run on it;
 - what you'll restore: `make up-tenant` from `main`'s checkout with the same
-  `TENANT` and `TFVARS`, after `make build-dataplane-images TENANT=<t>` there
-  if you rebuild the images (without `TENANT` it loads `main`'s images but
-  leaves the branch's agent pod running).
+  `TENANT` and `TFVARS`, pinned to the image refs you record after taking the
+  lock (see **c**).
 
 **c. Under the lock: deploy, check, save, restore, release.** Agents in every
 repo share this cluster, and the lock is what keeps one from testing another's
@@ -120,7 +129,14 @@ build. Take it:
 ~/.claude/allodium/stack-lock acquire "dataplane <branch> <ids>" 600
 kubectl --context kind-allodium get ns allodium-controlplane   # the stack is up
 kubectl config current-context    # must print kind-allodium
+kubectl --context kind-allodium -n tenant-<t>-compute get deploy/agent -o jsonpath=\
+'{.spec.template.spec.containers[?(@.name=="agent")].image}{"\n"}{.spec.template.spec.containers[?(@.name=="agent")].env[?(@.name=="SPARK_IMAGE")].value}{"\n"}'
 ```
+
+The last command prints the restore target: the agent image the tenant runs,
+then the Spark Connect image it spawns clusters from. Record both **now**, not
+in **b**: another holder may have switched them since, and a ref a workload
+uses is one `make prune-dataplane-images` never removes.
 
 `acquire` polls with `sleep`, which an agent harness may block in the
 foreground. When the lock may be held, run it as a background command and
@@ -144,8 +160,8 @@ branch, and before each later step below, check you still hold it:
 If `renew` fails, you lost the lock: stop, and do not touch the cluster.
 Wrap a step that can outlast the lease in `hold`, which renews while the
 command runs and exits with its status. Here those steps are `make up-tenant`
-(the branch's and the restore's), `make build-dataplane-images`, every
-`verify-*` target and every e2e journey. `hold` exits non-zero if the lock
+(the branch's and the restore's), every `verify-*` target and every e2e
+journey. `hold` exits non-zero if the lock
 changed hands while the command ran: another agent may have deployed
 mid-step, so that step's result does not count. These steps also outlast the
 harness's foreground limit, so run `hold` as a background command:
@@ -168,28 +184,49 @@ Then, in this order and nothing else:
 1. **Before.** A free stack runs `main`'s build, because every holder restores
    it before releasing. Run the check against it first and watch it fail the
    way the issue says. A check that never saw the bug proves nothing about the
-   fix. Rebuild `main` first only if it has changed the code under test since.
-2. **Deploy the branch** from its worktree: `make build-dataplane-images
-   TENANT=<t>` if the agent or Spark image changed, then `make up-tenant
-   TENANT=<t> TFVARS=<path>`.
+   fix. If you built a newer `main` in **b**, switch to it first with
+   `make up-tenant` from that checkout. It is only for this check; restore
+   still goes back to the refs you recorded.
+2. **Deploy the branch** from its worktree: `make up-tenant TENANT=<t>
+   TFVARS=<path>`. It deploys the worktree's charts with the tag
+   `make build-dataplane-images` built there in **b**; pass `IMAGE_TAG=<tag>`
+   to deploy a build from another checkout. No build here.
 3. **After.** Run the check. Save its output, and the agent's and gateway's
    logs from the run, to files.
-4. **Restore.** Delete every fixture you created, redeploy `main`'s build
-   of anything you replaced, as prepared in **b**, and reclaim the podman
-   disk.
-5. **Release.**
+4. **Restore.** Delete every fixture you created, then put back exactly the
+   refs you recorded after taking the lock, from `main`'s checkout:
+
+   ```bash
+   make up-tenant TENANT=<t> TFVARS=<path> \
+     AGENT_IMAGE=<recorded agent image> SPARK_IMAGE=<recorded Spark image>
+   ```
+
+   No rebuild: the recorded refs are still in the kind node, since nothing
+   prunes a ref a workload uses. Restore what you found even when you
+   switched to a newer `main` for **1**: moving the stack's images is a
+   decision for whoever runs `make up-tenant` on purpose, not a side effect of
+   a proof.
+5. **Prune, reclaim, release.**
 
 ```bash
+make prune-dataplane-images
 make -C "$ALLODIUM_ROOT/controlplane" podman-reclaim
 ~/.claude/allodium/stack-lock release "dataplane <branch> <ids>"
 ```
 
-`podman-reclaim` lives in controlplane, since the podman store is shared by
-every repo's builds and the kind node. It frees dangling images and anonymous
-volumes no container references, and removes nothing else: created volumes,
-the kind node and every tagged image survive. Run it under the lock, so it
-cannot race another agent's image load or rollout. The lease is a backstop for
-a holder that never comes back, not a substitute for releasing.
+`make prune-dataplane-images` untags old `localhost/allodium-agent` and
+`localhost/spark-connect` images in the kind node and on the host. It keeps
+every image a workload uses, including the Spark image an agent's
+`SPARK_IMAGE` names before any cluster runs it, `latest`, and the HEAD of
+every worktree of this repo, so another agent's build that is waiting to be
+deployed survives; that is also why you remove your worktree in **e**, after
+releasing. `podman-reclaim` lives in controlplane, since the podman store is
+shared by every repo's builds and the kind node. It frees the layers the prune
+left dangling and anonymous volumes no container references, and removes
+nothing else: created volumes, the kind node and every tagged image survive.
+Run both under the lock, so they cannot race another agent's image load or
+rollout. The lease is a backstop for a holder that never comes back, not a
+substitute for releasing.
 
 **Never while you hold the lock:** wait on CI, run or wait on the reviewer,
 edit the PR body or the Linear issue, fix code, debug, wait on a background
@@ -207,7 +244,8 @@ PR is not ready: treat it like a **BLOCK** in step 5.
 **e. Record the evidence, after releasing.** From the saved files, add a
 **Verified on the local stack** section to the PR body and the Linear issue:
 the commands, before and after results, and the control. Check the saved
-agent and gateway logs for new errors. Remove any worktree you added.
+agent and gateway logs for new errors. Remove any worktree you added: one left
+behind keeps its images safe from `make prune-dataplane-images` for good.
 
 If the issue cannot be reproduced locally, say so in the PR body and on the
 issue, and name what a human must verify. Never imply a live verification that
