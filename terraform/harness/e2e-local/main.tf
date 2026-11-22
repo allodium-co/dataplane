@@ -14,6 +14,10 @@ terraform {
       source  = "hashicorp/kubernetes"
       version = "~> 2.27"
     }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
   }
 }
 
@@ -27,6 +31,13 @@ provider "helm" {
     config_path    = var.kubeconfig_path
     config_context = var.kube_context
   }
+}
+
+# Each tenant's Postgres password, generated once and kept in that tenant's
+# Terraform workspace state, so every later apply passes the same one.
+resource "random_password" "postgres" {
+  length  = 32
+  special = false
 }
 
 module "data_plane" {
@@ -47,7 +58,7 @@ module "data_plane" {
   object_store_cidrs      = var.object_store_cidrs
   storage_credential_mode = var.storage_credential_mode
 
-  postgres_password = var.postgres_password
+  postgres_password = random_password.postgres.result
   storage_class     = var.storage_class
 
   postgres_storage_size = "2Gi"
