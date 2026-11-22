@@ -50,7 +50,16 @@ S3_BUCKET = require_env("S3_BUCKET")
 S3_ACCESS_KEY_ID = require_env("S3_ACCESS_KEY_ID")
 S3_SECRET_ACCESS_KEY = require_env("S3_SECRET_ACCESS_KEY")
 S3_PATH_STYLE = os.environ.get("S3_FORCE_PATH_STYLE", "true").lower()
-POLARIS_CREDENTIAL = os.environ.get("POLARIS_CREDENTIAL", "root:s3cr3t")
+# The catalog's root principal as "<clientId>:<secret>". No default: every
+# Polaris this seeds has a generated secret. On a tenant it is in the
+# catalog credentials Secret (see the seed-data target in the Makefile).
+POLARIS_CREDENTIAL = os.environ.get("POLARIS_CREDENTIAL", "")
+if ":" not in POLARIS_CREDENTIAL:
+    sys.exit(
+        "seed-data.py: POLARIS_CREDENTIAL must be <clientId>:<secret>. For a tenant:\n"
+        "  export POLARIS_CREDENTIAL=\"$(kubectl get secret polaris-catalog-credentials \\\n"
+        "    -n tenant-<name>-compute -o jsonpath='{.data.root-credential}' | base64 -d)\""
+    )
 POLARIS_SCOPE = os.environ.get("POLARIS_SCOPE", "PRINCIPAL_ROLE:ALL")
 CATALOG_NAME = os.environ.get("CATALOG_NAME", "lakehouse")
 
@@ -185,6 +194,11 @@ def make_iceberg_catalog():
             "s3.secret-access-key": S3_SECRET_ACCESS_KEY,
             "s3.path-style-access": S3_PATH_STYLE,
             "s3.region": S3_REGION,
+            # pyiceberg asks for vended credentials by default, and Polaris
+            # refuses to create a table when the catalog has no STS
+            # (stsUnavailable). This script writes with the static keys
+            # above, so it asks for no delegation at all.
+            "header.X-Iceberg-Access-Delegation": "",
         }
     )
     # Polaris's /v1/config response may return its in-cluster endpoint in the

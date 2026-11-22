@@ -12,12 +12,21 @@
 # S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_BUCKET and S3_REGION.
 # integration-test.sh sets them; run it rather than this file directly.
 #
+# Polaris has no default image or credential here, so a direct run fails at
+# interpolation instead of starting something unintended:
+#   POLARIS_IMAGE       the image integration-test.sh derives from the polaris
+#                       chart's appVersion, so this stack tests the Polaris
+#                       version the chart ships
+#   POLARIS_ROOT_SECRET the bootstrap root principal's secret, random per run
+#   POLARIS_CREDENTIAL  root:<that secret>, the OAuth2 credential Trino uses
+#
 # Published host ports are env-overridable so this stack can run alongside a
 # dev stack that already holds the defaults. integration-test.sh picks free
 # ports automatically. Defaults (host → container):
-#   RustFS       ${RUSTFS_HOST_PORT:-9000} → 9000
-#   Polaris      ${POLARIS_HOST_PORT:-8181} → 8181
-#   Trino        ${TRINO_HOST_PORT:-8889} → 8080
+#   RustFS        ${RUSTFS_HOST_PORT:-9000} → 9000
+#   Polaris       ${POLARIS_HOST_PORT:-8181} → 8181 (Iceberg REST + management API)
+#   Polaris mgmt  ${POLARIS_MGMT_HOST_PORT:-8182} → 8182 (Quarkus health)
+#   Trino         ${TRINO_HOST_PORT:-8889} → 8080
 
 services:
   rustfs:
@@ -59,20 +68,31 @@ services:
         esac
 
   polaris:
-    image: ${POLARIS_IMAGE:-apache/polaris:1.0.0}
+    image: ${POLARIS_IMAGE:?set POLARIS_IMAGE (integration-test.sh derives it from charts/polaris/Chart.yaml)}
     depends_on:
       createbucket:
         condition: service_completed_successfully
     environment:
+      # Realm and root principal, bootstrapped on startup into the in-memory
+      # metastore. Format "<realm>,<clientId>,<clientSecret>"; the realm
+      # matches the chart's default realm value.
+      POLARIS_BOOTSTRAP_CREDENTIALS: POLARIS,root,${POLARIS_ROOT_SECRET:?set POLARIS_ROOT_SECRET (integration-test.sh generates one per run)}
+      POLARIS_REALM_CONTEXT_REALMS: POLARIS
+      # Ephemeral by design: every run starts from an empty catalog.
+      POLARIS_PERSISTENCE_TYPE: in-memory
+      # No OpenTelemetry collector and no EC2 instance metadata here.
+      QUARKUS_OTEL_SDK_DISABLED: "true"
+      AWS_EC2_METADATA_DISABLED: "true"
+      # Polaris writes table metadata files itself, with these static keys.
       AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
       AWS_REGION: ${S3_REGION:-us-east-1}
-      polaris.persistence.type: in-memory
-      polaris.realm-context.realms: default-realm
     ports:
       - "${POLARIS_HOST_PORT:-8181}:8181"
+      - "${POLARIS_MGMT_HOST_PORT:-8182}:8182"
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8181/healthcheck || exit 1"]
+      # Polaris serves health on the Quarkus management port, not the API port.
+      test: ["CMD-SHELL", "curl -sf http://localhost:8182/q/health || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -88,7 +108,7 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_ACCESS_KEY:-}
       S3_REGION: ${S3_REGION:-us-east-1}
       ICEBERG_REST_URL: http://polaris:8181/api/catalog
-      POLARIS_CREDENTIAL: ${POLARIS_CREDENTIAL:-root:s3cr3t}
+      POLARIS_CREDENTIAL: ${POLARIS_CREDENTIAL:?set POLARIS_CREDENTIAL (integration-test.sh generates one per run)}
       POLARIS_SCOPE: ${POLARIS_SCOPE:-PRINCIPAL_ROLE:ALL}
     volumes:
       - ./trino/catalog:/etc/trino/catalog:ro
