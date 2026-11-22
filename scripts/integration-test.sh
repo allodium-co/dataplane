@@ -137,7 +137,10 @@ teardown() {
   if [[ "${KEEP_UP:-0}" == "1" ]]; then
     echo ""
     echo "==> KEEP_UP=1 — leaving stack running. Tear down with:"
-    echo "    ${COMPOSE_CMD[*]} -f ${COMPOSE_FILE} down -v"
+    # compose.yaml requires these on every subcommand; down never uses them,
+    # so placeholders keep the real secret out of the terminal.
+    echo "    POLARIS_IMAGE=${POLARIS_IMAGE} POLARIS_ROOT_SECRET=unused POLARIS_CREDENTIAL=unused \\"
+    echo "      ${COMPOSE_CMD[*]} -f ${COMPOSE_FILE} down -v"
     return
   fi
   echo ""
