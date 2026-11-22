@@ -185,6 +185,11 @@ def make_iceberg_catalog():
             "s3.secret-access-key": S3_SECRET_ACCESS_KEY,
             "s3.path-style-access": S3_PATH_STYLE,
             "s3.region": S3_REGION,
+            # pyiceberg asks for vended credentials by default, and Polaris
+            # refuses to create a table when the catalog has no STS
+            # (stsUnavailable). This script writes with the static keys
+            # above, so it asks for no delegation at all.
+            "header.X-Iceberg-Access-Delegation": "",
         }
     )
     # Polaris's /v1/config response may return its in-cluster endpoint in the
