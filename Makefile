@@ -189,10 +189,10 @@ build-dataplane-images:
 	@echo "==> Deploy it with: make up-tenant TENANT=<name> TFVARS=<path> IMAGE_TAG=$(IMAGE_TAG)"
 
 # ---------------------------------------------------------------------------
-# prune-dataplane-images — untag stale commit-tagged agent and Spark Connect
-#   images in the kind node and the host store; the script's header says what
-#   it keeps. Run the controlplane repo's make podman-reclaim after it to free
-#   the layers it leaves dangling.
+# prune-dataplane-images — remove stale commit-tagged agent, Spark Connect and
+#   marimo images, and their digest names, from the kind node and the host
+#   store; the script's header says what it keeps. Run the controlplane repo's
+#   make podman-reclaim after it to free the layers it leaves dangling.
 # Usage: make prune-dataplane-images [DRY_RUN=1]
 # ---------------------------------------------------------------------------
 prune-dataplane-images:

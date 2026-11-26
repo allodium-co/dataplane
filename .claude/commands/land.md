@@ -219,10 +219,11 @@ make -C "$ALLODIUM_ROOT/controlplane" podman-reclaim
 ~/.claude/allodium/stack-lock release "dataplane <branch> <ids>"
 ```
 
-`make prune-dataplane-images` untags old `localhost/allodium-agent` and
-`localhost/spark-connect` images in the kind node and on the host. It keeps
-every image a workload uses, including the Spark image an agent's
-`SPARK_IMAGE` names before any cluster runs it, `latest`, and the HEAD of
+`make prune-dataplane-images` removes old `localhost/allodium-agent`,
+`localhost/spark-connect` and `localhost/allodium-marimo` images, tags and
+digest names, in the kind node and on the host. It keeps every image a
+workload uses, including the Spark image an agent's `SPARK_IMAGE` and the tool
+images its `TOOL_CATALOG` name before anything runs them, `latest`, and the HEAD of
 every worktree of this repo, so another agent's build that is waiting to be
 deployed survives; that is also why you remove your worktree in **e**, after
 releasing. `podman-reclaim` lives in controlplane, since the podman store is
