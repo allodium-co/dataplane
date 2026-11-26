@@ -61,7 +61,12 @@ filesystem dependency on anything outside itself.
 - The credentials the Kubernetes provider uses must be able to list
   `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
   CRD schema check (see "Cluster CRDs and upgrades" below).
-- A CNI that enforces NetworkPolicy.
+- A CNI that enforces NetworkPolicy, including egress policy on traffic from
+  a pod to its own node. Without that, every pod in the data plane can reach
+  any service listening on its node's address, such as the kubelet, and the
+  Kubernetes API server and etcd on a control-plane node. Calico and Cilium
+  enforce it; check your CNI's documentation otherwise. kind's default CNI (kindnet) does not, so a kind cluster is fine
+  for development but does not hold this boundary.
 - An S3-compatible object store reachable from the cluster at fixed
   addresses (`object_store_cidrs`), an existing bucket in it, and an access
   key that can read and write that bucket. Clients use path-style addressing.

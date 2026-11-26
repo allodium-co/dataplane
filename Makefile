@@ -189,10 +189,10 @@ build-dataplane-images:
 	@echo "==> Deploy it with: make up-tenant TENANT=<name> TFVARS=<path> IMAGE_TAG=$(IMAGE_TAG)"
 
 # ---------------------------------------------------------------------------
-# prune-dataplane-images — untag stale commit-tagged agent and Spark Connect
-#   images in the kind node and the host store; the script's header says what
-#   it keeps. Run the controlplane repo's make podman-reclaim after it to free
-#   the layers it leaves dangling.
+# prune-dataplane-images — remove stale commit-tagged agent, Spark Connect and
+#   marimo images, and their digest names, from the kind node and the host
+#   store; the script's header says what it keeps. Run the controlplane repo's
+#   make podman-reclaim after it to free the layers it leaves dangling.
 # Usage: make prune-dataplane-images [DRY_RUN=1]
 # ---------------------------------------------------------------------------
 prune-dataplane-images:
@@ -262,9 +262,11 @@ verify-catalog-credentials:
 # verify-catalog-credentials-lockdown — same parity guard, but with NetworkPolicy
 # ENFORCED (networkPolicy.enabled=true). Exercises the real tenant-deploy egress
 # path so a regression in the bootstrap/agent apiserver-egress policies
-# (af9z.26/af9z.28) fails here instead of only on a live tenant deploy. Requires
-# the Calico cluster (installed by the control-plane repo's `make cluster`) for
-# enforcement to be real. (af9z.30)
+# fails here instead of only on a live tenant deploy. Requires
+# a cluster whose CNI enforces NetworkPolicy, including on traffic from a pod to
+# its own node, for enforcement to be real. kind's default CNI (kindnet) does not
+# police that traffic, so on kind the API server is reachable from every pod and a
+# missing apiserver-egress policy does not fail here.
 # ---------------------------------------------------------------------------
 verify-catalog-credentials-lockdown:
 	@LOCKDOWN=1 bash scripts/verify-catalog-credentials.sh

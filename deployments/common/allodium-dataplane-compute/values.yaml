@@ -32,8 +32,9 @@ allodium-agent:
     icebergRestUrl: "http://polaris:8181/api/catalog"
     icebergScope: "PRINCIPAL_ROLE:ALL"
 
-# NetworkPolicy: enforce the cp/dp boundary (requires a CNI that supports it,
-# e.g. Calico — installed by 'make cluster').
+# NetworkPolicy: enforce the cp/dp boundary. Requires a CNI that enforces it,
+# including on pod-to-own-node traffic (e.g. Calico or Cilium); kind's kindnet
+# does not enforce the latter.
 networkPolicy:
   enabled: true
   # The customer's S3-compatible object store. With cidrs set, the Polaris
