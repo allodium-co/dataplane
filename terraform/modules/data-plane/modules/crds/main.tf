@@ -1,10 +1,12 @@
 locals {
   # The CRDs the data-plane charts ship, decoded once so the resource and the
-  # outputs read the same objects. Keyed by file name, which stays stable when
-  # a CRD's schema changes, so a schema bump updates the object in place.
+  # outputs read the same objects. Keyed by the CRD's name, which is its
+  # identity on the cluster: a schema bump updates the object in place, and
+  # renaming or splitting the files can't plan a destroy, which would delete
+  # every ClusterSpec on the cluster.
   crds = {
     for f in fileset("${path.module}/crds", "*.yaml") :
-    f => yamldecode(file("${path.module}/crds/${f}"))
+    yamldecode(file("${path.module}/crds/${f}")).metadata.name => yamldecode(file("${path.module}/crds/${f}"))
   }
 }
 

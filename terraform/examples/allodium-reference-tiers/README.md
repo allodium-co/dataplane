@@ -64,9 +64,9 @@ first installed. Before the first apply that includes `module "crds"`, import th
 into that tier's state, with the same `-var-file` as the apply:
 
 ```bash
-terraform import -var-file=dev.tfvars 'module.crds.kubernetes_manifest.crd["clusterspec.yaml"]' \
+terraform import -var-file=dev.tfvars 'module.crds.kubernetes_manifest.crd["clusterspecs.lakehouse.allodium.dev"]' \
   'apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=clusterspecs.lakehouse.allodium.dev'
-terraform import -var-file=dev.tfvars 'module.crds.kubernetes_manifest.crd["tenantspec.yaml"]' \
+terraform import -var-file=dev.tfvars 'module.crds.kubernetes_manifest.crd["tenantspecs.lakehouse.allodium.dev"]' \
   'apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=tenantspecs.lakehouse.allodium.dev'
 ```
 

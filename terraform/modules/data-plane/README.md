@@ -75,9 +75,17 @@ filesystem dependency on anything outside itself.
 ## Usage
 
 ```hcl
+# Once per cluster, before any tenant: see "Cluster CRDs and upgrades".
+module "crds" {
+  source  = "allodium-co/allodium-dataplane/kubernetes//modules/crds"
+  version = "0.1.0"
+}
+
 module "data_plane" {
   source  = "allodium-co/allodium-dataplane/kubernetes"
   version = "0.1.0"
+
+  depends_on = [module.crds]
 
   chart_version = "0.1.0"
 

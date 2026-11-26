@@ -70,9 +70,9 @@ refuses to create an object that already exists, so import each CRD into
 Terraform state once, before the first apply:
 
 ```sh
-terraform import 'module.crds.kubernetes_manifest.crd["clusterspec.yaml"]' \
+terraform import 'module.crds.kubernetes_manifest.crd["clusterspecs.lakehouse.allodium.dev"]' \
   'apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=clusterspecs.lakehouse.allodium.dev'
-terraform import 'module.crds.kubernetes_manifest.crd["tenantspec.yaml"]' \
+terraform import 'module.crds.kubernetes_manifest.crd["tenantspecs.lakehouse.allodium.dev"]' \
   'apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=tenantspecs.lakehouse.allodium.dev'
 ```
 
@@ -80,12 +80,12 @@ Or declare the imports in your root module and let the next apply do them:
 
 ```hcl
 import {
-  to = module.crds.kubernetes_manifest.crd["clusterspec.yaml"]
+  to = module.crds.kubernetes_manifest.crd["clusterspecs.lakehouse.allodium.dev"]
   id = "apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=clusterspecs.lakehouse.allodium.dev"
 }
 
 import {
-  to = module.crds.kubernetes_manifest.crd["tenantspec.yaml"]
+  to = module.crds.kubernetes_manifest.crd["tenantspecs.lakehouse.allodium.dev"]
   id = "apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=tenantspecs.lakehouse.allodium.dev"
 }
 ```
