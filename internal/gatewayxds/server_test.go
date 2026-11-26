@@ -36,12 +36,12 @@ func renderRoutes(t *testing.T, ids ...string) (rdsDoc, cdsDoc []byte) {
 	for _, id := range ids {
 		ups = append(ups, domain.WarehouseUpstream{ID: id, Host: "trino-" + id[:8] + ".compute.svc.cluster.local", Port: 8080})
 	}
-	rdsDoc, cdsDoc, _, err := domain.RenderGatewayRoutes(testDomain, testOrigin, ups,
-		&domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181})
+	out, err := domain.RenderGatewayRoutes(testDomain, testOrigin, ups,
+		&domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181}, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	return rdsDoc, cdsDoc
+	return out.RDS, out.CDS
 }
 
 func resourceNames(resources []types.Resource) []string {

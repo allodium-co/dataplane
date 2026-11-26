@@ -70,11 +70,11 @@ func rendered(t *testing.T, catalog *domain.CatalogUpstream, ids ...string) gate
 	for _, id := range ids {
 		ups = append(ups, domain.WarehouseUpstream{ID: id, Host: whShortName(id) + "." + gwNamespace + ".svc.cluster.local", Port: trinoPort})
 	}
-	rds, cds, _, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, catalog)
+	out, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, catalog, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	return gatewayPublish{rds: string(rds), cds: string(cds), warehouseIDs: ids}
+	return gatewayPublish{rds: string(out.RDS), cds: string(out.CDS), warehouseIDs: ids}
 }
 
 func newGatewayExecutor(f *fakeK8s, g *fakeGateway) *Executor {

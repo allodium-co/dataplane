@@ -45,17 +45,26 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rds, cds, skipped, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream())
+	routes, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream(), nil)
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
-	for _, id := range skipped {
-		slog.Warn("gateway routes: skipping warehouse whose ID cannot be a hostname label", "warehouse_id", id)
-	}
-	if err := e.gateway.Publish(ctx, rds, cds, routedWarehouseIDs(ups)); err != nil {
+	logSkippedGatewayRoutes(routes)
+	if err := e.gateway.Publish(ctx, routes.RDS, routes.CDS, routedWarehouseIDs(ups)); err != nil {
 		return fmt.Errorf("publish gateway routes: %w", err)
 	}
 	return nil
+}
+
+// logSkippedGatewayRoutes warns about each warehouse and tool session the
+// render left out; the rest of the routes are published regardless.
+func logSkippedGatewayRoutes(routes domain.GatewayRoutes) {
+	for _, id := range routes.SkippedWarehouses {
+		slog.Warn("gateway routes: skipping warehouse whose ID cannot be a hostname label", "warehouse_id", id)
+	}
+	for _, id := range routes.SkippedTools {
+		slog.Warn("gateway routes: skipping tool session", "session_id", id)
+	}
 }
 
 func routedWarehouseIDs(ups []domain.WarehouseUpstream) []string {

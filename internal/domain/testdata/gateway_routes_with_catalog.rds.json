@@ -1,0 +1,230 @@
+{
+  "version_info": "2dd73c51ed4e816344ca04f6d6da89c6b1565262cfdc41af95b78e81e56d2030",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
+      "name": "warehouses",
+      "virtual_hosts": [
+        {
+          "name": "wh-w1",
+          "domains": [
+            "wh-w1.lakehouse.example.com"
+          ],
+          "routes": [
+            {
+              "match": {
+                "prefix": "/"
+              },
+              "route": {
+                "cluster": "wh-w1",
+                "timeout": "60s"
+              }
+            }
+          ],
+          "typed_per_filter_config": {
+            "envoy.filters.http.cors": {
+              "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+              "allow_origin_string_match": [
+                {
+                  "exact": "https://workspace.example.com"
+                }
+              ],
+              "allow_methods": "GET, POST, DELETE, OPTIONS",
+              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
+              "expose_headers": "www-authenticate, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, x-trino-set-authorization-user, x-trino-reset-authorization-user",
+              "allow_credentials": false,
+              "max_age": "600"
+            }
+          }
+        },
+        {
+          "name": "wh-w2",
+          "domains": [
+            "wh-w2.lakehouse.example.com"
+          ],
+          "routes": [
+            {
+              "match": {
+                "prefix": "/"
+              },
+              "route": {
+                "cluster": "wh-w2",
+                "timeout": "60s"
+              }
+            }
+          ],
+          "typed_per_filter_config": {
+            "envoy.filters.http.cors": {
+              "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+              "allow_origin_string_match": [
+                {
+                  "exact": "https://workspace.example.com"
+                }
+              ],
+              "allow_methods": "GET, POST, DELETE, OPTIONS",
+              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
+              "expose_headers": "www-authenticate, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, x-trino-set-authorization-user, x-trino-reset-authorization-user",
+              "allow_credentials": false,
+              "max_age": "600"
+            }
+          }
+        },
+        {
+          "name": "catalog",
+          "domains": [
+            "catalog.lakehouse.example.com"
+          ],
+          "routes": [
+            {
+              "match": {
+                "prefix": "/api/catalog/v1/oauth/"
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
+            {
+              "match": {
+                "safe_regex": {
+                  "regex": ".*;.*"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
+            {
+              "match": {
+                "safe_regex": {
+                  "regex": "^/api/catalog/v1/[^/]+/namespaces/[^/]+/tables/[^/]+/(credentials|sign|plan(/[^/]+)?|tasks)/?$"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
+            {
+              "match": {
+                "safe_regex": {
+                  "regex": "^/api/management/v1/principals/[^/]+/(rotate|reset)/?$"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/catalogs",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(GET|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/groups",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(GET|POST|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "prefix": "/api/catalog/"
+              },
+              "route": {
+                "cluster": "catalog",
+                "timeout": "60s"
+              },
+              "request_headers_to_remove": [
+                "x-iceberg-access-delegation"
+              ]
+            },
+            {
+              "match": {
+                "prefix": "/api/management/v1/"
+              },
+              "route": {
+                "cluster": "catalog",
+                "timeout": "60s"
+              },
+              "request_headers_to_remove": [
+                "x-iceberg-access-delegation"
+              ]
+            }
+          ],
+          "typed_per_filter_config": {
+            "envoy.filters.http.cors": {
+              "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+              "allow_origin_string_match": [
+                {
+                  "exact": "https://workspace.example.com"
+                }
+              ],
+              "allow_methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
+              "allow_headers": "authorization, dpop, content-type, if-none-match",
+              "expose_headers": "www-authenticate, etag",
+              "allow_credentials": false,
+              "max_age": "600"
+            }
+          }
+        },
+        {
+          "name": "default",
+          "domains": [
+            "*"
+          ],
+          "routes": [
+            {
+              "match": {
+                "prefix": "/"
+              },
+              "route": {
+                "cluster": "unrouted",
+                "timeout": "60s"
+              }
+            }
+          ],
+          "typed_per_filter_config": {
+            "envoy.filters.http.cors": {
+              "@type": "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+              "allow_origin_string_match": [
+                {
+                  "exact": "https://workspace.example.com"
+                }
+              ],
+              "allow_methods": "GET, POST, DELETE, OPTIONS",
+              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
+              "expose_headers": "www-authenticate, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, x-trino-set-authorization-user, x-trino-reset-authorization-user",
+              "allow_credentials": false,
+              "max_age": "600"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
