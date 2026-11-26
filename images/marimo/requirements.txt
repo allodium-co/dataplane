@@ -1,0 +1,10 @@
+# The marimo tool image's Python packages. Pinned exactly, so one release tag
+# always builds the same editor; bump them here deliberately.
+#
+# trino without its [sqlalchemy] extra: marimo's SQL cells take a DB-API
+# (PEP 249) connection, which trino.dbapi.connect() returns. No marimo[sql]
+# extras either: they bring DuckDB as a second, local SQL engine, and Trino is
+# the only engine a notebook here should query.
+marimo==0.26.0
+trino==0.340.0
+polars==2.2.0

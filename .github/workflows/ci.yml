@@ -3,13 +3,15 @@ name: CI
 # Pull-request and push-to-main checks for this repo: go build/vet/test/lint
 # and the CRAP gate, helm lint/unittest/template plus an evaluation of the
 # Spark admission policy's CEL, terraform fmt/validate, a
-# push-less docker build of both images, actionlint on this directory, and
-# shellcheck on scripts/. One job per area, so a failure points at the right place.
+# push-less docker build of every image (agent, spark-connect, marimo),
+# actionlint on this directory, and shellcheck on scripts/ and the images'
+# entrypoint scripts. One job per area, so a failure points at the right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
-# publish-agent-image.yml / publish-charts.yml / publish-spark-connect-image.yml,
-# triggered by a v*.*.* tag.
+# publish-agent-image.yml / publish-charts.yml (which also builds the marimo
+# image the charts pin by digest) / publish-spark-connect-image.yml, triggered
+# by a v*.*.* tag.
 #
 # `.claude/scripts/gate.sh` is the fast local mirror of this file (minus the
 # docker builds, which are too slow for the local loop). CI is the source of
@@ -23,6 +25,7 @@ on:
       - "go.mod"
       - "go.sum"
       - "scripts/**"
+      - "images/**"
       - "charts/**"
       - "deployments/**"
       - "terraform/**"
@@ -36,6 +39,7 @@ on:
       - "go.mod"
       - "go.sum"
       - "scripts/**"
+      - "images/**"
       - "charts/**"
       - "deployments/**"
       - "terraform/**"
@@ -292,6 +296,16 @@ jobs:
           cache-from: type=gha,scope=spark-connect
           cache-to: type=gha,mode=max,scope=spark-connect
 
+      - name: Build marimo image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: images/marimo
+          file: images/marimo/Dockerfile
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha,scope=marimo
+          cache-to: type=gha,mode=max,scope=marimo
+
   actionlint:
     name: actionlint
     runs-on: ubuntu-latest
@@ -314,5 +328,6 @@ jobs:
       # info/style findings. Tightening to those is its own follow-up, not
       # part of standing up CI — same reasoning as golangci-lint's
       # --new-from-rev above. ubuntu-latest ships shellcheck, no install step
-      # needed.
-      - run: shellcheck --severity=warning scripts/*.sh
+      # needed. images/*/*.sh are container entrypoints: a mistake there only
+      # shows up when a pod starts, so they get the same check.
+      - run: shellcheck --severity=warning scripts/*.sh images/*/*.sh

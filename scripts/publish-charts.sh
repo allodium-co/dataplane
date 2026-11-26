@@ -3,12 +3,19 @@
 # Helm charts to an OCI registry. One release tag drives every chart's version.
 #
 # Usage:
-#   VERSION=0.3.0 REGISTRY=ghcr.io/allodium-co/dataplane/charts scripts/publish-charts.sh
+#   VERSION=0.3.0 REGISTRY=ghcr.io/allodium-co/dataplane/charts \
+#     MARIMO_IMAGE=ghcr.io/allodium-co/dataplane/marimo@sha256:<digest> scripts/publish-charts.sh
 #   scripts/publish-charts.sh --list   # print the published chart names, one per line
 #
 # Env vars:
 #   VERSION       semver, no leading 'v' (required)
 #   REGISTRY      OCI registry + path, no oci:// prefix (required)
+#   MARIMO_IMAGE  the marimo tool image as repository@sha256:<64 hex>, written
+#                 into allodium-agent's tools.catalog.marimo.image (required).
+#                 The release passes the digest it just pushed for this tag.
+#                 Set but empty keeps the chart's empty default, which offers no
+#                 marimo: for local charts built without the image.
+#                 make push-local-charts passes a kind-loaded build here.
 #   PLAIN_HTTP    set to "1" to push over plain HTTP (local registry testing only)
 #
 # Only data-plane charts are published — control-plane charts
@@ -62,6 +69,14 @@ esac
 
 VERSION="${VERSION:?VERSION env var required, e.g. VERSION=0.3.0}"
 REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
+# Checked before any work, so a release with a missing or tag-pinned image
+# fails before anything is pushed. Only a digest names exactly the image built
+# from this tag, and the chart refuses to render anything else.
+MARIMO_IMAGE="${MARIMO_IMAGE?MARIMO_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
+if [ -n "$MARIMO_IMAGE" ] && ! [[ "$MARIMO_IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]]; then
+  echo "error: MARIMO_IMAGE must be pinned by digest (repository@sha256:<64 hex>), got: $MARIMO_IMAGE" >&2
+  exit 1
+fi
 PUSH_FLAGS=()
 [ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 WORK_DIR="$(mktemp -d)"
@@ -91,6 +106,17 @@ done
 # .github/workflows/publish-spark-connect-image.yml publishes on this tag.
 echo "==> Pinning allodium-agent appVersion to $VERSION"
 yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/charts/allodium-agent/Chart.yaml"
+
+# The agent starts marimo sessions from the image in its tool catalog. The
+# catalog takes only digests, so there is no tag for appVersion to default;
+# the release writes the digest of the image it built from this tag instead.
+if [ -n "$MARIMO_IMAGE" ]; then
+  echo "==> Pinning allodium-agent tools.catalog.marimo.image to $MARIMO_IMAGE"
+  MARIMO_IMAGE="$MARIMO_IMAGE" yq -i '.tools.catalog.marimo.image = strenv(MARIMO_IMAGE)' \
+    "$COPY_ROOT/charts/allodium-agent/values.yaml"
+else
+  echo "==> MARIMO_IMAGE empty: allodium-agent keeps its empty marimo image (no marimo offered)"
+fi
 
 # The compute umbrella runs the browser gateway's verifier (/app/authz) from
 # the same agent image, with the tag defaulting to the umbrella's own
