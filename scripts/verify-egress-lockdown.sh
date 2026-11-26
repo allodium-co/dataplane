@@ -74,6 +74,9 @@ trap cleanup EXIT
 # probe <name> <labels> <sh script> — run the script in a busybox pod carrying
 # <labels> (comma-separated, may be empty) and append its KEY=EXIT lines to RAW.
 # nc -w3: 3-second connect timeout; exit 0 on success, non-zero on failure.
+# The pod sleeps before probing because a CNI may start policing a new pod a
+# few seconds after it starts (kindnet lets its first connections through), and
+# these checks are about the policy every running pod is held to.
 probe() {
   local name="$1" labels="egress-probe=$$${2:+,$2}" script="$3" pod out
   pod="${PROBE_PREFIX}-${name}"
@@ -82,7 +85,7 @@ probe() {
     --restart=Never \
     --labels="$labels" \
     -n "$COMPUTE_NS" \
-    --command -- sh -c "$script" >/dev/null 2>&1 || true
+    --command -- sh -c "sleep 10; $script" >/dev/null 2>&1 || true
   kubectl wait pod "$pod" -n "$COMPUTE_NS" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
   out=$(kubectl logs "$pod" -n "$COMPUTE_NS" 2>/dev/null) || true
   kubectl delete pod "$pod" -n "$COMPUTE_NS" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
