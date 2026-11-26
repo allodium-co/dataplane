@@ -266,6 +266,10 @@ type route struct {
 	Action                 *routeAction    `json:"route,omitempty"`
 	DirectResponse         *directResponse `json:"direct_response,omitempty"`
 	RequestHeadersToRemove []string        `json:"request_headers_to_remove,omitempty"`
+	// SPIKE fields.
+	Redirect             map[string]any `json:"redirect,omitempty"`
+	ResponseHeadersToAdd []any          `json:"response_headers_to_add,omitempty"`
+	TypedPerFilterConfig map[string]any `json:"typed_per_filter_config,omitempty"`
 }
 
 // routeMatch carries exactly one of a prefix, an exact path or a regex.
@@ -274,6 +278,9 @@ type routeMatch struct {
 	Path      string          `json:"path,omitempty"`
 	SafeRegex *regexMatcher   `json:"safe_regex,omitempty"`
 	Headers   []headerMatcher `json:"headers,omitempty"`
+	// SPIKE fields.
+	QueryParameters     []any  `json:"query_parameters,omitempty"`
+	PathSeparatedPrefix string `json:"path_separated_prefix,omitempty"`
 }
 
 type regexMatcher struct {
@@ -296,6 +303,9 @@ type directResponse struct {
 type routeAction struct {
 	Cluster string `json:"cluster"`
 	Timeout string `json:"timeout"`
+	// SPIKE fields.
+	IdleTimeout    string `json:"idle_timeout,omitempty"`
+	UpgradeConfigs []any  `json:"upgrade_configs,omitempty"`
 }
 
 type cluster struct {
@@ -578,4 +588,107 @@ func encodeDiscoveryResponse[T any](resources []T) ([]byte, error) {
 		return nil, fmt.Errorf("encode gateway discovery response: %w", err)
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// SPIKE (throwaway): one tool UI behind the gateway at tools.<domain>.
+//
+// Corners cut on purpose, recorded in the spike findings:
+//   - ext_authz is disabled on these routes: no token, no DPoP, no user check.
+//   - in its place a single static cookie value gates the forward route. It
+//     names no user and is set by visiting <prefix>_spike_login?k=<value>.
+//   - one tool, one upstream, configured by environment variables on the agent.
+// ---------------------------------------------------------------------------
+
+// SpikeTool is the one tool upstream the spike routes to.
+type SpikeTool struct {
+	Prefix string // e.g. /tools/marimo-spike (leading slash, no trailing slash)
+	Host   string
+	Port   int
+	Cookie string // the static cookie value that gates the forward route
+}
+
+const spikeToolCookieName = "allodium_spike_tool"
+
+// RenderGatewayRoutesWithTool is RenderGatewayRoutes plus the spike's tool
+// virtual host, inserted before the catch-all default.
+func RenderGatewayRoutesWithTool(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream, tool *SpikeTool) (rds, cds []byte, skipped []string, err error) {
+	rds, cds, skipped, err = RenderGatewayRoutes(domain, workspaceOrigin, ups, catalog)
+	if err != nil || tool == nil {
+		return rds, cds, skipped, err
+	}
+	var rd discoveryResponse[routeConfiguration]
+	var cd discoveryResponse[cluster]
+	if err := json.Unmarshal(rds, &rd); err != nil {
+		return nil, nil, nil, err
+	}
+	if err := json.Unmarshal(cds, &cd); err != nil {
+		return nil, nil, nil, err
+	}
+	vhs := rd.Resources[0].VirtualHosts
+	last := vhs[len(vhs)-1]
+	vhs = append(vhs[:len(vhs)-1], spikeToolVirtualHost(domain, tool, gatewayCORSPolicy(workspaceOrigin)), last)
+	rd.Resources[0].VirtualHosts = vhs
+	cd.Resources = append(cd.Resources, gatewayCluster("spike-tool", tool.Host, tool.Port))
+	if rds, err = encodeDiscoveryResponse(rd.Resources); err != nil {
+		return nil, nil, nil, err
+	}
+	if cds, err = encodeDiscoveryResponse(cd.Resources); err != nil {
+		return nil, nil, nil, err
+	}
+	return rds, cds, skipped, nil
+}
+
+func spikeToolVirtualHost(domain string, tool *SpikeTool, cors corsPolicy) virtualHost {
+	noAuthz := map[string]any{
+		"envoy.filters.http.ext_authz": map[string]any{
+			"@type":    "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
+			"disabled": true,
+		},
+	}
+	cookieRe := `(^|.*;\s*)` + spikeToolCookieName + `=` + regexp.QuoteMeta(tool.Cookie) + `(;.*)?`
+	return virtualHost{
+		Name:    "spike-tools",
+		Domains: []string{"tools." + domain},
+		Routes: []route{
+			{
+				// "Login": sets the static cookie and redirects into the tool.
+				Match: routeMatch{
+					Path:            tool.Prefix + "/_spike_login",
+					QueryParameters: []any{map[string]any{"name": "k", "string_match": map[string]any{"exact": tool.Cookie}}},
+				},
+				Redirect: map[string]any{"path_redirect": tool.Prefix + "/", "strip_query": true, "scheme_redirect": "https", "response_code": "FOUND"},
+				ResponseHeadersToAdd: []any{map[string]any{
+					"header": map[string]any{
+						"key":   "set-cookie",
+						"value": spikeToolCookieName + "=" + tool.Cookie + "; Path=" + tool.Prefix + "; HttpOnly; Secure; SameSite=Strict",
+					},
+					"append_action": "APPEND_IF_EXISTS_OR_ADD",
+				}},
+				TypedPerFilterConfig: noAuthz,
+			},
+			{
+				// Forward, only with the cookie. Websocket upgrade on, no
+				// overall request timeout (the websocket lives for the whole
+				// session), an idle timeout instead.
+				Match: routeMatch{
+					PathSeparatedPrefix: tool.Prefix,
+					Headers:             []headerMatcher{{Name: "cookie", StringMatch: regexStringMatch{SafeRegex: regexMatcher{Regex: cookieRe}}}},
+				},
+				Action: &routeAction{
+					Cluster:        "spike-tool",
+					Timeout:        "0s",
+					IdleTimeout:    "3600s",
+					UpgradeConfigs: []any{map[string]any{"upgrade_type": "websocket"}},
+				},
+				TypedPerFilterConfig: noAuthz,
+			},
+			{
+				Match:                routeMatch{Prefix: "/"},
+				DirectResponse:       &directResponse{Status: 401},
+				TypedPerFilterConfig: noAuthz,
+			},
+		},
+		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
+	}
 }

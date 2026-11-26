@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -45,7 +46,7 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rds, cds, skipped, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream())
+	rds, cds, skipped, err := domain.RenderGatewayRoutesWithTool(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream(), spikeToolFromEnv())
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
@@ -56,6 +57,21 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 		return fmt.Errorf("publish gateway routes: %w", err)
 	}
 	return nil
+}
+
+// spikeToolFromEnv is the SPIKE's one tool upstream, or nil when unset.
+func spikeToolFromEnv() *domain.SpikeTool {
+	host := os.Getenv("SPIKE_TOOL_HOST")
+	if host == "" {
+		return nil
+	}
+	port, _ := strconv.Atoi(os.Getenv("SPIKE_TOOL_PORT"))
+	return &domain.SpikeTool{
+		Prefix: os.Getenv("SPIKE_TOOL_PREFIX"),
+		Host:   host,
+		Port:   port,
+		Cookie: os.Getenv("SPIKE_TOOL_COOKIE"),
+	}
 }
 
 func routedWarehouseIDs(ups []domain.WarehouseUpstream) []string {
