@@ -1,0 +1,88 @@
+commit b3ccd0d second marimo save: rename a column
+
+diff --git a/spike.py b/spike.py
+index 8749778..d312101 100644
+--- a/spike.py
++++ b/spike.py
+@@ -26,7 +26,7 @@ def _(mo, trino):
+     who = mo.sql(
+         f"""
+         SELECT current_user AS trino_user,
+-               (SELECT count(*) FROM tpch.tiny.nation) AS nations
++               (SELECT count(*) FROM tpch.tiny.nation) AS nation_count
+         """,
+         engine=trino
+     )
+commit 828d9dc first marimo save
+
+diff --git a/spike.py b/spike.py
+index b1717d1..8749778 100644
+--- a/spike.py
++++ b/spike.py
+@@ -8,6 +8,7 @@ app = marimo.App(width="medium")
+ def _():
+     import marimo as mo
+     import allodium_dpop
++
+     return allodium_dpop, mo
+ 
+ 
+@@ -24,12 +25,11 @@ def _(allodium_dpop):
+ def _(mo, trino):
+     who = mo.sql(
+         f"""
+-        SELECT current_user AS trino_user, count(*) AS nations
+-        FROM tpch.tiny.nation
++        SELECT current_user AS trino_user,
++               (SELECT count(*) FROM tpch.tiny.nation) AS nations
+         """,
+         engine=trino
+     )
+-    return (who,)
+ 
+ 
+ if __name__ == "__main__":
+commit bbfa0f0 seed notebook (hand-written)
+
+diff --git a/spike.py b/spike.py
+new file mode 100644
+index 0000000..b1717d1
+--- /dev/null
++++ b/spike.py
+@@ -0,0 +1,36 @@
++import marimo
++
++__generated_with = "0.26.0"
++app = marimo.App(width="medium")
++
++
++@app.cell
++def _():
++    import marimo as mo
++    import allodium_dpop
++    return allodium_dpop, mo
++
++
++@app.cell
++def _(allodium_dpop):
++    # The user's token and the kernel's own DPoP key, placed in the pod by hand.
++    trino = allodium_dpop.trino_engine(
++        "wh-796c09d8-81f0-4d00-aed8-be8c06a5493a.lakehouse.localhost"
++    )
++    return (trino,)
++
++
++@app.cell
++def _(mo, trino):
++    who = mo.sql(
++        f"""
++        SELECT current_user AS trino_user, count(*) AS nations
++        FROM tpch.tiny.nation
++        """,
++        engine=trino
++    )
++    return (who,)
++
++
++if __name__ == "__main__":
++    app.run()
