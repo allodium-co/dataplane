@@ -29,6 +29,20 @@ type WorkloadManager interface {
 	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, error)
 	EnsureSparkClusterRunning(ctx context.Context, spec domain.SparkClusterSpec) error
 	EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
+
+	// ToolSessionIDs is every tool session that has a pod, ready or not.
+	ToolSessionIDs(ctx context.Context) []string
+	// ToolSessionPhase is the observed phase of a session. PhaseError with
+	// no error means the session cannot serve as it is, because its pod has
+	// ended or its Service is missing, and the message says which; a failed
+	// lookup is an error.
+	ToolSessionPhase(ctx context.Context, sessionID string) (domain.Phase, string, error)
+	// EnsureToolSessionRunning creates the session's pod and Service, and the
+	// owner's volume for the tool if they have none.
+	EnsureToolSessionRunning(ctx context.Context, spec domain.ToolSessionSpec) error
+	// EnsureToolSessionStopped removes the session's pod and Service and
+	// keeps the owner's volume.
+	EnsureToolSessionStopped(ctx context.Context, sessionID string) error
 }
 
 type SpecStore interface {

@@ -25,6 +25,17 @@ locals {
     var.spark_image.repository != "" ? { sparkImageRepository = var.spark_image.repository } : {},
     var.spark_image.tag != "" ? { sparkImageTag = var.spark_image.tag } : {},
   )
+  # Only the image of each listed tool: Helm merges it into the chart's catalog
+  # entry, which keeps the rest of the entry (port, sizes, ...). An empty map
+  # passes no catalog key at all, so every tool keeps the image published with
+  # the chart. Tool volumes use the same StorageClass as the module's other
+  # PVCs: on a cluster with no default class, an unset one would leave every
+  # tool session Pending.
+  tool_values = merge(
+    var.storage_class != "" ? { storageClassName = var.storage_class } : {},
+    length(var.tool_images) > 0 ? { catalog = { for tool, image in var.tool_images : tool => { image = image } } } : {},
+  )
+  tool_catalog_values = length(local.tool_values) > 0 ? { tools = local.tool_values } : {}
 
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
 
@@ -300,7 +311,7 @@ resource "helm_release" "pl_compute" {
             allowedPriorityClasses = var.spark_allowed_priority_classes
           }
         }, local.spark_image_values)
-      }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {})
+      }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {}, local.tool_catalog_values)
       # The data plane runs default-deny egress. The agent may dial the control
       # plane, and Trino warehouse coordinators, Spark Connect drivers and the
       # auth gateway may fetch the JWKS from its Keycloak (only when jwks_uri

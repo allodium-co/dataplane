@@ -48,11 +48,12 @@ IMAGE_TAG = $(eval IMAGE_TAG := $(shell sha=$$(git -C '$(CURDIR)' rev-parse --sh
 	if [ -n "$$(git -C '$(CURDIR)' status --porcelain)" ]; then echo "$$sha-dirty"; else echo "$$sha"; fi))$(IMAGE_TAG)
 
 # Locally built images at IMAGE_TAG, loaded into kind by build-dataplane-images.
-# Plain `=`, so an exported AGENT_IMAGE or SPARK_IMAGE in the environment cannot
-# silently change what up-tenant deploys; the same names on the command line
-# still override, which is how a recorded pair of refs is restored.
+# Plain `=`, so an exported AGENT_IMAGE, SPARK_IMAGE or MARIMO_IMAGE in the
+# environment cannot silently change what up-tenant deploys; the same names on
+# the command line still override, which is how recorded refs are restored.
 AGENT_IMAGE = localhost/allodium-agent:$(IMAGE_TAG)
 SPARK_IMAGE = localhost/spark-connect:$(IMAGE_TAG)
+MARIMO_IMAGE = localhost/allodium-marimo:$(IMAGE_TAG)
 
 # The kind node behind KUBE_CONTEXT, whose image store up-tenant checks before
 # deploying: taken from the context it deploys to, not CLUSTER_NAME, since a
@@ -97,16 +98,21 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 # Usage: make up-tenant TENANT=<name> TFVARS=<path>/allodium-<ws>.auto.tfvars
 #          [CATALOG_ADMIN_GROUP=<IdP group>] [IMAGE_TAG=<tag>]
 #          [AGENT_IMAGE=<repository:tag> SPARK_IMAGE=<repository:tag>]
+#          [MARIMO_IMAGE=<repository:tag|repository@sha256:digest|empty>]
 # Needs: the workspace's tfvars (create the workspace in the accounts UI and
 #   download it), ~/.config/allodium/s3/<TENANT>.env, and the images at
 #   IMAGE_TAG from make build-dataplane-images.
-# It deploys the agent and Spark Connect images at IMAGE_TAG, by default this
-#   checkout's; IMAGE_TAG=<tag> deploys a build made from another checkout. It
-#   fails before Terraform runs when the kind node lacks either image, rather
-#   than leaving a rollout to time out on ErrImageNeverPull.
+# It deploys the agent, Spark Connect and marimo images at IMAGE_TAG, by
+#   default this checkout's; IMAGE_TAG=<tag> deploys a build made from another
+#   checkout. It fails before Terraform runs when the kind node lacks any of
+#   them, rather than leaving a rollout to time out on ErrImageNeverPull.
+#   The agent's tool catalog takes images only by digest, so
+#   push-local-charts reads the marimo build's digest from the kind node and
+#   writes localhost/allodium-marimo@sha256:<digest> into the local charts.
 # To put a stack back on the images it ran before, pass the recorded refs
-#   instead: AGENT_IMAGE=<repository:tag> SPARK_IMAGE=<repository:tag>. They
-#   need not be commit tags.
+#   instead: AGENT_IMAGE=<repository:tag> SPARK_IMAGE=<repository:tag>
+#   MARIMO_IMAGE=<ref>. They need not be commit tags. MARIMO_IMAGE= (empty)
+#   deploys without marimo, for a build that predates the image.
 # CATALOG_ADMIN_GROUP (default lakehouse-admins) names the IdP group whose
 #   members administer the catalog. It is the customer's own input, so the
 #   issued tfvars does not carry it.
@@ -121,7 +127,7 @@ up-tenant:
 	  echo "$(S3_ENV_FILE) not found: it holds the tenant's object store settings" >&2; \
 	  echo "  (S3_ENDPOINT, S3_REGION, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY)." >&2; \
 	  exit 1; }
-	@$(MAKE) --no-print-directory push-local-charts
+	@$(MAKE) --no-print-directory push-local-charts MARIMO_IMAGE='$(MARIMO_IMAGE)'
 	set -a && . "$(S3_ENV_FILE)" && set +a && \
 	TENANT='$(TENANT)' TFVARS_FILE='$(abspath $(TFVARS))' \
 	CHART_REGISTRY='$(LOCAL_CHART_REGISTRY)' CHART_VERSION="$$(cat $(LOCAL_CHARTS_VERSION_FILE))" \
@@ -148,16 +154,30 @@ down-tenant:
 	bash scripts/tenant-tf.sh destroy
 
 # ---------------------------------------------------------------------------
-# build-dataplane-images — build the data-plane images (spark, agent) at
-#   IMAGE_TAG and load them into the kind cluster. One tag only, never also
+# build-dataplane-images — build the data-plane images (spark, agent, marimo)
+#   at IMAGE_TAG and load them into the kind cluster. One tag only, never also
 #   :latest, so the build is inert: no workload runs a tag until make up-tenant
 #   points the tenant at it, which makes it safe to run without the shared
-#   stack lock. Spark Connect clusters the agent has already spawned keep their
-#   image until they are recreated.
+#   stack lock. Spark Connect clusters and tool sessions the agent has already
+#   spawned keep their image until they are recreated.
+# The agent starts marimo by digest, and kind load names an image only by its
+#   tag: the kubelet would not find localhost/allodium-marimo@sha256:<digest>
+#   on the node and would try to pull it from localhost. So each node also gets
+#   the marimo image under the digest it stored it as.
 # Usage: make build-dataplane-images, then make up-tenant ... IMAGE_TAG=<tag>
 #   from any checkout (this one deploys its own tag by default).
 # ---------------------------------------------------------------------------
 build-dataplane-images:
+	@echo "==> Building $(MARIMO_IMAGE)"
+	podman build -t $(MARIMO_IMAGE) images/marimo
+	podman save $(MARIMO_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
+	@ref='$(MARIMO_IMAGE)' && \
+	for node in $$(KIND_EXPERIMENTAL_PROVIDER=podman kind get nodes --name $(CLUSTER_NAME)); do \
+	  digest="$$(podman exec "$$node" ctr -n k8s.io images ls "name==$$ref" | awk 'NR > 1 { print $$3 }')" && \
+	  test -n "$$digest" && \
+	  podman exec "$$node" ctr -n k8s.io images tag --force "$$ref" "$${ref%:*}@$$digest" >/dev/null && \
+	  echo "==> Loaded $$ref into $$node, also as $${ref%:*}@$$digest" || exit 1; \
+	done
 	@echo "==> Building $(SPARK_IMAGE)"
 	podman build -t $(SPARK_IMAGE) images/spark-connect
 	podman save $(SPARK_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
@@ -277,12 +297,23 @@ chart-registry:
 # ---------------------------------------------------------------------------
 # push-local-charts — package the data-plane charts from the working tree and
 #   push them to the local registry as version 0.0.0-local.<unix seconds>.
-#   The version is written to $(LOCAL_CHARTS_VERSION_FILE).
+#   The version is written to $(LOCAL_CHARTS_VERSION_FILE). publish-charts.sh
+#   sets the agent chart's marimo image the way a release does, to MARIMO_IMAGE
+#   pinned by digest: a repository:tag names a kind-loaded build and is
+#   resolved to its digest on KIND_NODE. MARIMO_IMAGE= keeps the chart's empty
+#   image, which offers no marimo.
 # Usage: make push-local-charts
+#          [MARIMO_IMAGE=<repository:tag|repository@sha256:digest|empty>]
 # ---------------------------------------------------------------------------
 push-local-charts: chart-registry
-	@version="0.0.0-local.$$(date +%s)" && \
-	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" bash scripts/publish-charts.sh && \
+	@marimo='$(MARIMO_IMAGE)' && \
+	case "$$marimo" in \
+	  ''|*@sha256:*) ;; \
+	  *) test -n '$(KIND_NODE)' || { echo "MARIMO_IMAGE=$$marimo is a tag, which only a kind node can resolve to a digest: pass repository@sha256:<digest>, or MARIMO_IMAGE= to offer no marimo" >&2; exit 1; } && \
+	     marimo="$$(bash scripts/kind-image-digest.sh '$(KIND_NODE)' "$$marimo")" ;; \
+	esac && \
+	version="0.0.0-local.$$(date +%s)" && \
+	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" MARIMO_IMAGE="$$marimo" bash scripts/publish-charts.sh && \
 	mkdir -p "$(dir $(LOCAL_CHARTS_VERSION_FILE))" && \
 	echo "$$version" > "$(LOCAL_CHARTS_VERSION_FILE)" && \
 	echo "==> Registry: oci://$(LOCAL_CHART_REGISTRY)" && \

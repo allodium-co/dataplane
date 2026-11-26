@@ -184,11 +184,13 @@ run_lint() {
 
   # Warning severity only: scripts/*.sh carries ~15 pre-existing info/style
   # findings. Tightening to those is its own follow-up, not part of this gate.
-  step "shellcheck --severity=warning scripts/*.sh"
+  # images/*/*.sh are container entrypoints, whose mistakes only show up when
+  # a pod starts. Same globs as the shellcheck job in ci.yml.
+  step "shellcheck --severity=warning scripts/*.sh images/*/*.sh"
   if ! command -v shellcheck >/dev/null 2>&1; then
     fail "shellcheck not installed (see https://github.com/koalaman/shellcheck)"
   else
-    shellcheck --severity=warning scripts/*.sh || fail "shellcheck"
+    shellcheck --severity=warning scripts/*.sh images/*/*.sh || fail "shellcheck"
   fi
 }
 

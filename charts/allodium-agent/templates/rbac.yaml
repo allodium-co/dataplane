@@ -35,17 +35,30 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  # pods: create and delete start and stop tool sessions, each a bare pod the
+  # agent owns; get/list/watch are for the usage reporter, which lists pods
+  # for billing. Pod create is no wider than deployments create above: either
+  # runs any pod spec in this namespace.
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  # persistentvolumeclaims: the per-user volume behind a tool session. The
+  # agent reads it by name (get) and creates it on a user's first session of a
+  # tool. It never deletes one: the volume holds the user's work and outlives
+  # every session, so no delete, and no list, since it is only ever looked up
+  # by the name derived from the user and the tool.
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "create"]
   - apiGroups: [""]
     resources: ["pods/exec"]
     verbs: ["create"]
   # No networkpolicies access, deliberately. NetworkPolicies are the tenant's
   # trust boundary: an agent that could create them could widen egress past
   # default-deny, and one that could delete them could remove default-deny
-  # itself. The Spark Connect driver's port lockdown is a static policy in the
-  # compute umbrella instead.
+  # itself. The Spark Connect driver's port lockdown and the isolation of tool
+  # session pods (app: tool-session) are static policies in the compute
+  # umbrella instead.
   #
   # scaledobjects: a Trino warehouse with workerMode=keda gets a KEDA
   # ScaledObject driving its worker Deployment. The agent applies it as POST

@@ -1,0 +1,176 @@
+suite: tool session network policies
+templates:
+  - templates/networkpolicies.yaml
+# A complete, valid gateway configuration with a live JWKS and Polaris
+# trusting the same identity, the lockdown on (the chart default), the same
+# base as gateway_networkpolicies_test.yaml. Tests override single values on
+# top of it.
+set: &base
+  allodium-agent.enabled: true
+  allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+  allodium-agent.compute.jwt.audience: dataplane-acme
+  allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  allodium-agent.gatewayDomain: lakehouse.acme.internal
+  allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+  gateway.domain: lakehouse.acme.internal
+  gateway.workspaceOrigin: https://acme.app.allodium.io
+  gateway.tls.secretName: lakehouse-tls
+  polaris.oidc.enabled: true
+  polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+  polaris.oidc.audience: dataplane-acme
+  polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+tests:
+  # A tool pod runs user code holding the user's identity: only the gateway
+  # may reach it, and it may reach only the ingress controller (the gateway's
+  # public address) and DNS.
+
+  - it: isolates tool session pods for both ingress and egress
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: tool-session
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+            - Egress
+
+  - it: admits only the gateway to a tool pod, on its http port
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+              ports:
+                - protocol: TCP
+                  port: http
+
+  - it: lets a tool pod reach only the ingress controller on 443 and kube-dns
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 443
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+              ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+
+  - it: follows the configured ingress controller namespace
+    set:
+      <<: *base
+      networkPolicy.ingressController.namespace: kube-ingress
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.egress[0].to
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-ingress
+
+  - it: keeps tool pods isolated with the lockdown off
+    # The isolation is part of the gateway, not of the optional lockdown: a
+    # tenant that manages its own policies still must not let user code reach
+    # the engines around the gateway.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+            - Egress
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: allodium-gateway
+                  app.kubernetes.io/component: gateway
+
+  - it: renders no tool policy without the gateway
+    # Tool sessions are reached only through the gateway.
+    set:
+      <<: *base
+      gateway.domain: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: tool-session-isolation
+
+  - it: excludes tool pods from intra-tenant egress
+    # Policies are additive: if #2 selected tool pods, they could reach
+    # Polaris, the coordinators, Valkey and the agent whatever #16 says.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-intra-tenant-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchExpressions:
+              - key: app
+                operator: NotIn
+                values:
+                  - tool-session
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - podSelector: {}
+
+  - it: selects every pod only to deny, or to allow DNS
+    # A new catch-all allow would re-open tool pod egress. The only policies
+    # selecting every pod are the two default-denies and DNS (#4), which #16
+    # allows anyway.
+    set:
+      <<: *base
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.0/16
+      networkPolicy.objectStore.cidrs:
+        - 10.0.0.0/8
+    documentSelector:
+      path: spec.podSelector
+      value: {}
+      matchMany: true
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^(default-deny-egress|default-deny-ingress|allow-dns-egress)$

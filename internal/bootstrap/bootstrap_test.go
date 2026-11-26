@@ -208,6 +208,40 @@ func TestLoadConfig_SparkImagePullPolicy(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_ToolCatalog(t *testing.T) {
+	t.Run("unset offers no tools", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(validEnv()), noFiles)
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		if len(cfg.Executor.ToolCatalog.Catalog) != 0 {
+			t.Errorf("ToolCatalog = %+v, want empty", cfg.Executor.ToolCatalog)
+		}
+	})
+
+	t.Run("JSON is parsed", func(t *testing.T) {
+		env := validEnv()
+		env["TOOL_CATALOG"] = `{"storageClassName":"fast","catalog":{"marimo":{"image":"","port":2718}}}`
+		cfg, err := LoadConfig(getenvFrom(env), noFiles)
+		if err != nil {
+			t.Fatalf("LoadConfig() unexpected error: %v", err)
+		}
+		got := cfg.Executor.ToolCatalog
+		if got.StorageClassName != "fast" || got.Catalog["marimo"].Port != 2718 {
+			t.Errorf("ToolCatalog = %+v, want the parsed catalog", got)
+		}
+	})
+
+	t.Run("invalid JSON is an error naming TOOL_CATALOG", func(t *testing.T) {
+		env := validEnv()
+		env["TOOL_CATALOG"] = `{"catalog":`
+		_, err := LoadConfig(getenvFrom(env), noFiles)
+		if err == nil || !strings.Contains(err.Error(), "TOOL_CATALOG") {
+			t.Fatalf("LoadConfig() err = %v, want one naming TOOL_CATALOG", err)
+		}
+	})
+}
+
 func TestLoadConfig_CAFile(t *testing.T) {
 	t.Run("absent leaves CABundlePEM nil", func(t *testing.T) {
 		env := validEnv()

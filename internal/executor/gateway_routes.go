@@ -23,17 +23,18 @@ type GatewayRoutes interface {
 
 var errNoGatewayXDS = errors.New("the gateway is on but no xDS server is configured")
 
-// SyncWarehouseRoutes renders the gateway's routes from the warehouse Services
-// that exist, plus the catalog route to Polaris, and publishes them to the
-// gateway's xDS server. Every created warehouse gets a route whether or not
-// its coordinator is ready yet: Envoy answers 503 for an unready one, which
-// tells a browser more than a 404.
+// SyncWarehouseRoutes renders the gateway's routes from the warehouse and
+// tool session Services that exist, plus the catalog route to Polaris, and
+// publishes them to the gateway's xDS server. Every created warehouse and
+// session gets a route whether or not its pod is ready yet: Envoy answers 503
+// for an unready one, which tells a browser more than a 404.
 //
 // It is a no-op when no gateway domain is configured. With a domain but no
 // valid workspace origin it publishes nothing and returns the render error,
 // so the routes Envoy already has stay in place until the config is fixed. An
-// unusable catalog URL only drops the catalog route, with a warning: the
-// warehouse routes do not depend on it.
+// unusable catalog URL only drops the catalog route, and a failed tool
+// session listing only the tool routes, each with a warning: the warehouse
+// routes depend on neither.
 func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if e.cfg.GatewayDomain == "" {
 		return nil
@@ -45,7 +46,7 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	routes, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream(), nil)
+	routes, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream(), e.gatewayToolUpstreams(ctx))
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
@@ -125,10 +126,13 @@ type podList struct {
 
 type pod struct {
 	Metadata struct {
-		Name              string  `json:"name"`
-		DeletionTimestamp *string `json:"deletionTimestamp"`
+		Name              string            `json:"name"`
+		Labels            map[string]string `json:"labels"`
+		DeletionTimestamp *string           `json:"deletionTimestamp"`
 	} `json:"metadata"`
 	Status struct {
+		Phase      string `json:"phase"`
+		Reason     string `json:"reason"`
 		Conditions []struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
@@ -184,6 +188,69 @@ func (e *Executor) warehouseUpstream(id string) domain.WarehouseUpstream {
 		Host: fmt.Sprintf("%s.%s.svc.cluster.local", whShortName(id), e.cfg.Namespace),
 		Port: trinoPort,
 	}
+}
+
+// gatewayToolUpstreams is the tool sessions to route, or none (with a
+// warning) when they cannot be listed.
+func (e *Executor) gatewayToolUpstreams(ctx context.Context) []domain.ToolUpstream {
+	tools, err := e.toolUpstreams(ctx)
+	if err != nil {
+		slog.Warn("gateway routes: no tool session routes", "err", err)
+		return nil
+	}
+	return tools
+}
+
+// toolUpstreams lists the tool session Services and maps each to the
+// session it serves, its owner, and its in-cluster address. A Service the
+// renderer cannot route, such as one without an owner or a port, is passed
+// on for the renderer to skip with a warning.
+func (e *Executor) toolUpstreams(ctx context.Context) ([]domain.ToolUpstream, error) {
+	body, status, err := e.k8s.Get(ctx, e.namespacePath("services")+"?labelSelector="+domain.ToolSessionSelector)
+	if err != nil {
+		return nil, fmt.Errorf("list tool session services: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("list tool session services: HTTP %d", status)
+	}
+	var list struct {
+		Items []toolService `json:"items"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode tool session services: %w", err)
+	}
+	tools := make([]domain.ToolUpstream, 0, len(list.Items))
+	for _, svc := range list.Items {
+		if id := svc.Metadata.Labels[domain.ToolSessionLabelID]; id != "" {
+			tools = append(tools, domain.ToolUpstream{
+				SessionID: id,
+				OwnerSub:  svc.Metadata.Annotations[domain.ToolSessionOwnerAnnotation],
+				Host:      fmt.Sprintf("%s.%s.svc.cluster.local", domain.ToolSessionName(id), e.cfg.Namespace),
+				Port:      svc.firstPort(),
+			})
+		}
+	}
+	return tools, nil
+}
+
+type toolService struct {
+	Metadata struct {
+		Labels      map[string]string `json:"labels"`
+		Annotations map[string]string `json:"annotations"`
+	} `json:"metadata"`
+	Spec struct {
+		Ports []struct {
+			Port int `json:"port"`
+		} `json:"ports"`
+	} `json:"spec"`
+}
+
+// firstPort is the Service's first port, or 0 when it has none.
+func (s toolService) firstPort() int {
+	if len(s.Spec.Ports) == 0 {
+		return 0
+	}
+	return s.Spec.Ports[0].Port
 }
 
 // gatewayCatalogUpstream is the Polaris address the catalog route forwards

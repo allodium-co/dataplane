@@ -37,8 +37,11 @@ is.
     {{- end }}
 {{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #6b,
-       #9c, #11, #13, #14 and #15 depend on it. */}}
+       #9c, #11, #13, #14, #15 and #16 depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- /* Where the ingress controller runs: the gateway's only source (#6b) and
+       a tool pod's only egress destination besides DNS (#16). */}}
+{{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
 {{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
 {{- $gatewayPort := 8080 }}
 {{- /*
@@ -74,10 +77,10 @@ spec:
 #     the gateway's ingress-controller allow (#6b), spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
 #     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
-#     Polaris server allow (#14) and the agent's xDS allow (#15). The Polaris
-#     subchart's own policy is off in this umbrella
-#     (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13 and #15
-#     render only with the gateway. Any new pod that takes traffic from
+#     Polaris server allow (#14), the agent's xDS allow (#15) and the tool
+#     session allow (#16). The Polaris subchart's own policy is off in this
+#     umbrella (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13,
+#     #15 and #16 render only with the gateway. Any new pod that takes traffic from
 #     another pod needs its own allow, or this policy silently drops it.
 #     Kubelet probes and kubectl port-forward are not affected under Calico.
 apiVersion: networking.k8s.io/v1
@@ -92,17 +95,27 @@ spec:
 ---
 # 2. Allow intra-namespace egress so services in the same tenant can talk
 #    (Trino→Polaris, Agent→Spark, etc.). This also covers
-#    the auth gateway's calls to the warehouse coordinators, to its Valkey and
-#    to the agent's xDS server: all are in this namespace, so the gateway
-#    needs no egress rule of its own for them. What those pods admit is
-#    decided on the ingress side (#11, #13, #15).
+#    the auth gateway's calls to the warehouse coordinators, to its Valkey,
+#    to the agent's xDS server and to tool session pods: all are in this
+#    namespace, so the gateway needs no egress rule of its own for them.
+#    What those pods admit is decided on the ingress side (#11, #13, #15,
+#    #16).
+#    Every pod but tool session pods (app: tool-session). They run user code
+#    under the user's identity and must not reach anything in this namespace
+#    directly; their egress is #16 alone. Policies are additive, so selecting
+#    them here would undo #16. NotIn also matches pods with no app label.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-intra-tenant-egress
   namespace: {{ .Release.Namespace }}
 spec:
-  podSelector: {}
+  podSelector:
+    matchExpressions:
+      - key: app
+        operator: NotIn
+        values:
+          - tool-session
   policyTypes:
     - Egress
   egress:
@@ -266,7 +279,6 @@ spec:
   egress:
     {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
 {{- end }}
-{{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
 {{- if $gateway }}
 ---
 # 6b. Allow ingress from the ingress controller's namespace to the auth
@@ -821,4 +833,67 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $agent.xdsPort | default 18000 | int }}
+{{- end }}
+{{- if $gateway }}
+---
+# 16. Isolate tool session pods (app: tool-session), the per-user browser
+#     tools the agent starts (marimo and the like). A tool pod runs user code
+#     holding the user's identity, so it must reach no other tool pod, and
+#     not Polaris, the Trino coordinators, the gateway's Valkey or the agent's
+#     xDS port. Its only way to the engines is the browser's path: out
+#     through the ingress controller to the gateway, which checks the
+#     user's token and proof like any other request.
+#       - Ingress: only from the gateway pods, on the container port named
+#         http, where the gateway proxies t-<id>.<gateway.domain> to the
+#         session.
+#       - Egress: only to the ingress controller's namespace
+#         (networkPolicy.ingressController.namespace) on 443, the gateway's
+#         public address, and to kube-dns to resolve it.
+#     Intra-tenant egress (#2) excludes tool pods, and the only other egress
+#     policy that selects them is DNS (#4), which this policy allows anyway.
+#     Rendered whenever the gateway renders, regardless of
+#     networkPolicy.enabled, the same reasoning as #13 and #15: a tool pod
+#     is reached only through the gateway, so its isolation is part of the
+#     gateway, not of the optional namespace lockdown. Selecting the pods
+#     with both policy types isolates them on its own. The agent creates the
+#     pods but cannot write this policy: it has no NetworkPolicy access,
+#     because NetworkPolicies are the tenant's trust boundary (#10).
+#     Kubelet probes are not affected under Calico.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tool-session-isolation
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: tool-session
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: http
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs }}
+      ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
 {{- end }}

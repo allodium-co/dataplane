@@ -14,6 +14,7 @@ including its Go source and history. Customers get:
 |---|---|---|
 | Agent image | `ghcr.io/allodium-co/dataplane/allodium-agent:<ver>` | `.github/workflows/publish-agent-image.yml` |
 | Spark Connect image | `ghcr.io/allodium-co/dataplane/spark-connect:<ver>` (also `:latest` and the moving `:spark-<upstream spark ver>`) | `.github/workflows/publish-spark-connect-image.yml` (ALL-160) |
+| marimo tool image | `ghcr.io/allodium-co/dataplane/marimo:<ver>` (also `:latest`); the agent chart pins it as `marimo@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `marimo-image`, before `publish` |
 | Charts (3 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
 | Terraform module | public mirror `allodium-co/terraform-kubernetes-allodium-dataplane`, then the Registry as `allodium-co/allodium-dataplane/kubernetes` | Release workflow to be added (ALL-158) |
 
@@ -31,6 +32,15 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   `compute.sparkImage` (the Spark Connect image it spawns clusters from) both
   default to that `.Chart.AppVersion`, so a published chart pulls the images
   built from the same tag.
+- The tool catalog (`tools.catalog.<tool>.image`) takes images only by
+  digest, so no appVersion default can reach it. `publish-charts.yml` builds
+  and pushes the marimo image first, then passes
+  `MARIMO_IMAGE=ghcr.io/<repo>/marimo@<digest>` to `publish-charts.sh`, which
+  writes it into the agent chart's values copy. The script fails when
+  `MARIMO_IMAGE` is unset or not a digest; set but empty keeps the chart's
+  empty default (no marimo), which is what `make push-local-charts` does,
+  since local installs pass the image through the module's `tool_images`.
+  The smoke test checks the rendered `TOOL_CATALOG` names that digest.
 - The module's `chart_version` input is that same version, so module and chart
   releases share one number.
 - **Ordering:** the mirror push has to run after the image and charts are
@@ -44,8 +54,8 @@ overwritten at release. Don't hand-bump them in a feature PR.
 ## Public packages from a private repo
 
 - A package pushed from a private repo starts out **private**. GHCR creates
-  one package per image or chart name: that's 2 images (agent, spark-connect)
-  plus 5 charts, and each has to be made public **once**. Later versions
+  one package per image or chart name: that's 3 images (agent, spark-connect,
+  marimo) plus 5 charts, and each has to be made public **once**. Later versions
   inherit the setting.
 - Changing visibility is **UI-only** (package → Settings → Change visibility).
   There's no REST endpoint, and the org must allow public packages. An agent
@@ -55,8 +65,8 @@ overwritten at release. Don't hand-bump them in a feature PR.
 - Each publish workflow ends in a `public-pull` job: on a fresh runner, after
   `docker logout` / `helm registry logout`, it pulls what the tag published.
   The charts job reads its list from `scripts/publish-charts.sh --list`, so a
-  new chart is covered without a second list; a new image workflow needs its
-  own `public-pull` job. A private package fails the release. After the flip,
+  new chart is covered without a second list; a new image needs its own pull
+  job (`marimo-public-pull` in `publish-charts.yml` for the marimo image). A private package fails the release. After the flip,
   "Re-run failed jobs" re-runs only `public-pull`, never `publish`.
 - Anything that must wait for the packages to be pullable (the mirror push)
   needs `public-pull`, not `publish`.
@@ -77,7 +87,7 @@ overwritten at release. Don't hand-bump them in a feature PR.
   Publishing can't be undone.
 - Workflows can't run locally. Check them by reading them, plus `actionlint`
   (the gate's `lint` section; CI runs it too). The publish workflows only run
-  on a tag, so the PR CI's `docker` job, which builds both images without
+  on a tag, so the PR CI's `docker` job, which builds every image without
   pushing, is the only pre-release check that their Dockerfiles build.
 - `ci.yml` (PR + push to `main`) is the source of truth for checks;
   `.claude/scripts/gate.sh` mirrors it locally. Change one, change the other.

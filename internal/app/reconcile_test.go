@@ -58,6 +58,15 @@ type mockWorkload struct {
 	ensureScStopErr error
 	startedScIDs    []string
 	stoppedScIDs    []string
+
+	toolIDs           []string
+	toolPhases        map[string]clusterspec.Phase
+	toolMessages      map[string]string
+	toolPhaseErr      error
+	ensureToolRunErr  error
+	ensureToolStopErr error
+	startedToolIDs    []string
+	stoppedToolIDs    []string
 }
 
 func (m *mockWorkload) RunningWarehouseIDs(_ context.Context) []string {
@@ -106,6 +115,27 @@ func (m *mockWorkload) EnsureSparkClusterRunning(_ context.Context, c domain.Spa
 func (m *mockWorkload) EnsureSparkClusterStopped(_ context.Context, id string) error {
 	m.stoppedScIDs = append(m.stoppedScIDs, id)
 	return m.ensureScStopErr
+}
+
+func (m *mockWorkload) ToolSessionIDs(_ context.Context) []string {
+	return m.toolIDs
+}
+func (m *mockWorkload) ToolSessionPhase(_ context.Context, id string) (clusterspec.Phase, string, error) {
+	if m.toolPhaseErr != nil {
+		return clusterspec.PhaseError, "", m.toolPhaseErr
+	}
+	if p, ok := m.toolPhases[id]; ok {
+		return p, m.toolMessages[id], nil
+	}
+	return clusterspec.PhaseStopped, "", nil
+}
+func (m *mockWorkload) EnsureToolSessionRunning(_ context.Context, s domain.ToolSessionSpec) error {
+	m.startedToolIDs = append(m.startedToolIDs, s.ID)
+	return m.ensureToolRunErr
+}
+func (m *mockWorkload) EnsureToolSessionStopped(_ context.Context, id string) error {
+	m.stoppedToolIDs = append(m.stoppedToolIDs, id)
+	return m.ensureToolStopErr
 }
 
 func newReconciler(store *mockSpecStore, workload *mockWorkload) *Reconciler {
@@ -663,6 +693,7 @@ func (m *mockRouteTable) WarehouseRouted(_ context.Context, warehouseID string) 
 type syncPoint struct {
 	specReads         int
 	warehousesStarted int
+	toolsStarted      int
 }
 
 func (m *mockRouteTable) SyncWarehouseRoutes(_ context.Context) error {
@@ -673,6 +704,7 @@ func (m *mockRouteTable) SyncWarehouseRoutes(_ context.Context) error {
 	}
 	if m.workload != nil {
 		p.warehousesStarted = len(m.workload.startedWarehouseIDs)
+		p.toolsStarted = len(m.workload.startedToolIDs)
 	}
 	m.atSync = append(m.atSync, p)
 	return m.err
@@ -834,5 +866,186 @@ func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 				t.Errorf("started = %v, want %d", wl.startedWarehouseIDs, tc.wantStarted)
 			}
 		})
+	}
+}
+
+// --- tool sessions ---
+
+const (
+	testToolSessionA = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testToolSessionB = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+func toolSession(id string, desired clusterspec.Phase) domain.ToolSessionSpec {
+	return domain.ToolSessionSpec{ID: id, OwnerSub: "user-1", Tool: "marimo", Size: "small", DesiredPhase: desired}
+}
+
+func TestReconcileToolSession(t *testing.T) {
+	errBoom := errors.New("GET tool session pod: HTTP 500")
+	cases := []struct {
+		name        string
+		desired     clusterspec.Phase
+		phase       clusterspec.Phase
+		message     string
+		phaseErr    error
+		runErr      error
+		stopErr     error
+		want        domain.ToolSessionStatus
+		wantStarted int
+		wantStopped int
+	}{
+		{name: "stopped and wanted running is started", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseStopped,
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting}, wantStarted: 1},
+		{name: "a failed start is an error with its message", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseStopped,
+			runErr: errors.New(`tool "rstudio" is not in this data plane's catalog`),
+			want:   domain.ToolSessionStatus{Phase: clusterspec.PhaseError, Message: `tool "rstudio" is not in this data plane's catalog`}, wantStarted: 1},
+		{name: "running is left running", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseRunning,
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseRunning}},
+		{name: "starting is left starting", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseStarting,
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting}},
+		// An ended pod was evicted or lost with its node, never crashed: it is
+		// stopped and reported starting, and the next pass starts it again.
+		{name: "a pod left without its Service by a cut-short start is stopped and reported restarting", desired: clusterspec.PhaseRunning,
+			phase: clusterspec.PhaseError, message: "the session's Service is missing",
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting, Message: "restarting: the session's Service is missing"}, wantStopped: 1},
+		{name: "an ended pod is stopped and reported restarting", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseError,
+			message: "the pod ended (Failed/Evicted)",
+			want:    domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting, Message: "restarting: the pod ended (Failed/Evicted)"}, wantStopped: 1},
+		{name: "a failed stop of an ended pod is an error", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseError,
+			message: "the pod ended (Failed/Evicted)", stopErr: errors.New("service: DELETE returned 403"),
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseError, Message: "service: DELETE returned 403"}, wantStopped: 1},
+		{name: "a failed phase check is an error and starts nothing", desired: clusterspec.PhaseRunning, phaseErr: errBoom,
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseError, Message: errBoom.Error()}},
+		{name: "wanted stopped is stopped", desired: clusterspec.PhaseStopped, phase: clusterspec.PhaseRunning,
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStopped}, wantStopped: 1},
+		{name: "wanted stopped with no pod is still stopped, so a lone Service goes too", desired: clusterspec.PhaseStopped, phase: clusterspec.PhaseStopped,
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStopped}, wantStopped: 1},
+		{name: "a failed stop is an error", desired: clusterspec.PhaseStopped, stopErr: errors.New("service: DELETE returned 403"),
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseError, Message: "service: DELETE returned 403"}, wantStopped: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wl := &mockWorkload{
+				toolPhases:        map[string]clusterspec.Phase{testToolSessionA: tc.phase},
+				toolMessages:      map[string]string{testToolSessionA: tc.message},
+				toolPhaseErr:      tc.phaseErr,
+				ensureToolRunErr:  tc.runErr,
+				ensureToolStopErr: tc.stopErr,
+			}
+			store := &mockSpecStore{spec: domain.ClusterSpec{ToolSessions: []domain.ToolSessionSpec{toolSession(testToolSessionA, tc.desired)}}}
+			newReconciler(store, wl).reconcile(context.Background())
+
+			want := tc.want
+			want.ID = testToolSessionA
+			if got := store.patchedStatus.ToolSessions; len(got) != 1 || got[0] != want {
+				t.Errorf("tool session statuses = %+v, want [%+v]", got, want)
+			}
+			if len(wl.startedToolIDs) != tc.wantStarted {
+				t.Errorf("started = %v, want %d", wl.startedToolIDs, tc.wantStarted)
+			}
+			if len(wl.stoppedToolIDs) != tc.wantStopped {
+				t.Errorf("stopped = %v, want %d", wl.stoppedToolIDs, tc.wantStopped)
+			}
+		})
+	}
+}
+
+func TestReconcileToolSessions_StopsRemovedSessions(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{
+		ToolSessions: []domain.ToolSessionSpec{toolSession(testToolSessionB, clusterspec.PhaseRunning)},
+	}}
+	wl := &mockWorkload{
+		toolIDs:           []string{testToolSessionA, testToolSessionB},
+		toolPhases:        map[string]clusterspec.Phase{testToolSessionB: clusterspec.PhaseRunning},
+		ensureToolStopErr: errors.New("a failed stop is only logged"),
+	}
+	newReconciler(store, wl).reconcile(context.Background())
+
+	if !reflect.DeepEqual(wl.stoppedToolIDs, []string{testToolSessionA}) {
+		t.Errorf("stopped = %v, want only the removed session %s", wl.stoppedToolIDs, testToolSessionA)
+	}
+	want := []domain.ToolSessionStatus{{ID: testToolSessionB, Phase: clusterspec.PhaseRunning}}
+	if !reflect.DeepEqual(store.patchedStatus.ToolSessions, want) {
+		t.Errorf("statuses = %+v, want %+v", store.patchedStatus.ToolSessions, want)
+	}
+}
+
+// The last session's removal stops it and reports no sessions at all.
+func TestReconcileToolSessions_LastSessionRemoved(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{}}
+	wl := &mockWorkload{toolIDs: []string{testToolSessionA}}
+	newReconciler(store, wl).reconcile(context.Background())
+
+	if !reflect.DeepEqual(wl.stoppedToolIDs, []string{testToolSessionA}) {
+		t.Errorf("stopped = %v, want %s", wl.stoppedToolIDs, testToolSessionA)
+	}
+	if len(store.patchedStatus.ToolSessions) != 0 {
+		t.Errorf("statuses = %+v, want none", store.patchedStatus.ToolSessions)
+	}
+}
+
+func TestReconcileToolSessions_NoneDesiredOrRunning(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{}}
+	wl := &mockWorkload{}
+	routes := &mockRouteTable{}
+	NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, routes).reconcile(context.Background())
+
+	if len(wl.startedToolIDs)+len(wl.stoppedToolIDs) != 0 {
+		t.Errorf("tool session actions with none desired: started %v stopped %v", wl.startedToolIDs, wl.stoppedToolIDs)
+	}
+	if store.patchedStatus.ToolSessions != nil {
+		t.Errorf("statuses = %+v, want nil", store.patchedStatus.ToolSessions)
+	}
+	if routes.calls != 2 {
+		t.Errorf("SyncWarehouseRoutes calls = %d, want 2 with no tool sessions", routes.calls)
+	}
+}
+
+// A session started in a pass is routed in that pass: the routes are synced
+// once more after the tool sessions converge.
+func TestReconcile_SyncsRoutesAfterToolSessions(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{
+		ToolSessions: []domain.ToolSessionSpec{toolSession(testToolSessionA, clusterspec.PhaseRunning)},
+	}}
+	wl := &mockWorkload{}
+	routes := &mockRouteTable{store: store, workload: wl}
+	NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, routes).reconcile(context.Background())
+
+	want := []syncPoint{
+		{specReads: 0},
+		{specReads: 1},
+		{specReads: 1, toolsStarted: 1},
+	}
+	if !reflect.DeepEqual(routes.atSync, want) {
+		t.Errorf("sync points = %+v, want %+v", routes.atSync, want)
+	}
+}
+
+// An ended pod is restarted over two passes: stopped in the first, started
+// through the normal stopped path in the second, never both in one pass.
+func TestReconcileToolSession_EndedPodRestartsOverTwoPasses(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{
+		ToolSessions: []domain.ToolSessionSpec{toolSession(testToolSessionA, clusterspec.PhaseRunning)},
+	}}
+	wl := &mockWorkload{
+		toolIDs:      []string{testToolSessionA},
+		toolPhases:   map[string]clusterspec.Phase{testToolSessionA: clusterspec.PhaseError},
+		toolMessages: map[string]string{testToolSessionA: "the pod ended (Failed/NodeLost)"},
+	}
+	r := newReconciler(store, wl)
+
+	r.reconcile(context.Background())
+	if len(wl.stoppedToolIDs) != 1 || len(wl.startedToolIDs) != 0 {
+		t.Fatalf("first pass: stopped %v started %v, want one stop and no start", wl.stoppedToolIDs, wl.startedToolIDs)
+	}
+
+	wl.toolPhases[testToolSessionA] = clusterspec.PhaseStopped
+	r.reconcile(context.Background())
+	if len(wl.startedToolIDs) != 1 {
+		t.Errorf("second pass: started %v, want the session started", wl.startedToolIDs)
+	}
+	want := []domain.ToolSessionStatus{{ID: testToolSessionA, Phase: clusterspec.PhaseStarting}}
+	if !reflect.DeepEqual(store.patchedStatus.ToolSessions, want) {
+		t.Errorf("second pass statuses = %+v, want %+v", store.patchedStatus.ToolSessions, want)
 	}
 }

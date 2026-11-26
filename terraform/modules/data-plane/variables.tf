@@ -148,7 +148,7 @@ variable "postgres_storage_size" {
 }
 
 variable "storage_class" {
-  description = "Kubernetes StorageClass for PVCs (empty = cluster default)"
+  description = "Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes (empty = cluster default)"
   type        = string
   default     = ""
 }
@@ -332,6 +332,23 @@ variable "spark_image" {
   validation {
     condition     = var.spark_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.spark_image.tag))
     error_message = "spark_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
+  }
+}
+
+variable "tool_images" {
+  description = "Images for the per-user tool sessions the agent starts, keyed by tool (marimo is the one tool today), each pinned by digest as repository@sha256:<digest>. Leave empty to use the images published with this chart version; list a tool only to pull from a mirror or run a different build. The agent's tool catalog accepts digests only, so a session always runs exactly the image named here. Example: { marimo = \"registry.example.com/allodium/marimo@sha256:<64 hex>\" }."
+  type        = map(string)
+  default     = {}
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for tool in keys(var.tool_images) : can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", tool))])
+    error_message = "Each tool_images key must be a tool name: a DNS label of 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit, e.g. marimo."
+  }
+
+  validation {
+    condition     = alltrue([for image in values(var.tool_images) : can(regex("^[^@\\s]+@sha256:[a-f0-9]{64}$", image))])
+    error_message = "Each tool_images value must be an image pinned by digest, repository@sha256:<64 lowercase hex>, e.g. registry.example.com/allodium/marimo@sha256:<digest>. Tags are refused: the agent's tool catalog accepts digests only."
   }
 }
 

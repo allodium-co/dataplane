@@ -41,6 +41,39 @@ tests:
             verbs: ["create", "delete"]
           count: 1
 
+  - it: lets the agent create and delete pods for tool sessions, and nothing more on pods
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["get", "list", "watch", "create", "delete"]
+          count: 1
+
+  - it: lets the agent get and create per-user volumes but never delete or list them
+    # A tool session's volume holds the user's work and outlives the session;
+    # the agent only looks one up by name or creates it.
+    documentIndex: 1
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["persistentvolumeclaims"]
+            verbs: ["get", "create"]
+          count: 1
+      - notContains:
+          path: rules[?(@.resources[0] == "persistentvolumeclaims")].verbs
+          content: delete
+      - notContains:
+          path: rules[?(@.resources[0] == "persistentvolumeclaims")].verbs
+          content: list
+      - lengthEqual:
+          path: rules[?(@.resources[0] == "persistentvolumeclaims")].verbs
+          count: 2
+
   - it: grants no wildcard API groups, resources or verbs
     documentIndex: 1
     asserts:

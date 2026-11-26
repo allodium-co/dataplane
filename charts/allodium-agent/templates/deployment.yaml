@@ -1,3 +1,4 @@
+{{- include "agent.validateTools" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -231,6 +232,11 @@ spec:
             # GATEWAY_DOMAIN is set.
             - name: GATEWAY_WORKSPACE_ORIGIN
               value: {{ .Values.gatewayWorkspaceOrigin | quote }}
+            # The tool catalog (tools), as JSON with the values' keys. An entry
+            # with an empty image is not offered; validateTools has already
+            # refused any image not pinned by digest.
+            - name: TOOL_CATALOG
+              value: {{ .Values.tools | default dict | toJson | quote }}
             - name: AGENT_VERSION
               value: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
             # Billing & metering (usage reporter, epic cff.1).

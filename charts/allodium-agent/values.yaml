@@ -242,6 +242,67 @@ xdsPort: 18000
 # gives them. Each Envoy's xDS node id is its pod name.
 gatewayPodSelector: app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway
 
+# Browser tools a user can start a personal session of, passed to the agent as
+# one JSON env var (TOOL_CATALOG). Each session is a pod and a Service named
+# t-<session id> in k8sNamespace, reached only through the gateway at
+# https://t-<session id>.<gatewayDomain>, plus a per-user volume. Tool pods run
+# user code under the user's identity, so the compute umbrella isolates them
+# with a static NetworkPolicy: only the gateway may reach them, and they may
+# reach only the ingress controller and DNS.
+tools:
+  # StorageClass of the per-user, per-tool volumes that hold each user's Git
+  # working copy. Empty uses the cluster's default StorageClass.
+  storageClassName: ""
+  catalog:
+    marimo:
+      # repository@sha256:<64 hex>. The release pipeline stamps it with the
+      # digest of the image built from the same tag, so a published chart runs
+      # exactly the image that was built and scanned for it; a tag could be
+      # moved under it. Empty: the tool is not offered (a session asking for
+      # it gets an error status), which is the default so an unreleased chart
+      # never points at an image that does not exist. The chart refuses to
+      # render a non-empty image that is not pinned by digest.
+      image: ""
+      imagePullPolicy: IfNotPresent
+      # The tool's HTTP port. The container port is named "http"; the Service
+      # and the NetworkPolicy refer to it by that name.
+      port: 2718
+      # Readiness probe path (httpGet on port "http").
+      healthPath: /health
+      # The agent passes <originFlag> https://t-<session id>.<gatewayDomain>,
+      # so the tool accepts browser requests from its own gateway host only.
+      originFlag: --allow-origins
+      # "*" trusts X-Forwarded-* from any peer. That is safe only because the
+      # tool NetworkPolicy makes the gateway the pod's sole ingress peer; the
+      # gateway's address is not stable enough to list.
+      trustedProxies:
+        env: FORWARDED_ALLOW_IPS
+        value: "*"
+      # Where the per-user volume mounts.
+      workDir: /home/user/work
+      runAsUser: 1000
+      # User code runs in this container. A read-only root keeps it from
+      # rewriting the tool's own files, so what a user changes lives only on
+      # their volume at workDir. Set false only for an image that cannot run
+      # that way.
+      readOnlyRootFilesystem: true
+      # Size of a new per-user volume. The volume outlives the session: the
+      # agent creates it on a user's first session of this tool, keeps it when
+      # the session stops and never deletes it, so the next session finds the
+      # same working copy. Changing this affects only volumes created after.
+      storage: 5Gi
+      # Extra env (name: value), the tool's environment contract.
+      env: {}
+      # Sizes a session may ask for. Every size needs requests, so the
+      # scheduler reserves what the session is promised.
+      sizes:
+        small:
+          requests: { cpu: 250m, memory: 512Mi }
+          limits: { memory: 2Gi }
+        medium:
+          requests: { cpu: "1", memory: 2Gi }
+          limits: { memory: 4Gi }
+
 # Port for the /healthz HTTP liveness probe.
 healthPort: "8090"
 

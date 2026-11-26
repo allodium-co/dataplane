@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
@@ -133,6 +134,13 @@ type Config struct {
 	// Namespace. Required once GatewayDomain is set.
 	// Corresponds to the GATEWAY_POD_SELECTOR environment variable.
 	GatewayPodSelector string
+
+	// ToolCatalog is the tools users may start sessions of, each with its
+	// image pinned by digest, as the agent chart renders them. Empty offers
+	// no tools: every session gets an error status. Tool sessions also need
+	// GatewayDomain, since a session is only reachable through the gateway.
+	// Corresponds to the TOOL_CATALOG environment variable.
+	ToolCatalog domain.ToolCatalog
 }
 
 // S3CredentialsSecret is a Secret name and the data keys of the access key

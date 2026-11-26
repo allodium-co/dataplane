@@ -161,7 +161,7 @@ func TestPatchStatusBody_ClearsEmptiedLists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listClearingPatch: %v", err)
 	}
-	for _, want := range []string{`"warehouses":[]`, `"sparkClusters":[]`, `"agentVersion":"v0.1.0"`, `"lastReconcileTime":"2026-06-29T12:00:00Z"`} {
+	for _, want := range []string{`"warehouses":[]`, `"sparkClusters":[]`, `"toolSessions":[]`, `"agentVersion":"v0.1.0"`, `"lastReconcileTime":"2026-06-29T12:00:00Z"`} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("status patch body missing %s: %s", want, body)
 		}
@@ -565,10 +565,10 @@ func TestSpecStore_ApplySpec(t *testing.T) {
 		if gotContentType != "application/merge-patch+json" {
 			t.Errorf("Content-Type = %q, want application/merge-patch+json", gotContentType)
 		}
-		// The patched spec is the contract's serialization plus an explicit
-		// empty sparkClusters list (ALL-185: an omitted key would keep the
-		// CR's old value under merge patch).
-		want := roundTrip(t, map[string]any{"warehouses": spec.Warehouses, "sparkClusters": []any{}})
+		// The patched spec is the contract's serialization plus explicit
+		// empty sparkClusters and toolSessions lists: an omitted key would
+		// keep the CR's old value under merge patch.
+		want := roundTrip(t, map[string]any{"warehouses": spec.Warehouses, "sparkClusters": []any{}, "toolSessions": []any{}})
 		if !deepEqual(t, gotBody["spec"], want) {
 			t.Errorf("spec = %+v, want %+v", gotBody["spec"], want)
 		}
@@ -624,9 +624,9 @@ func TestSpecStore_PatchStatus(t *testing.T) {
 	if gotContentType != "application/merge-patch+json" {
 		t.Errorf("Content-Type = %q, want application/merge-patch+json", gotContentType)
 	}
-	// Both lists are stated explicitly even though st has none: an omitted key
-	// would leave a stopped workload's stale entry in .status (ALL-185).
-	want := map[string]any{"agentVersion": "v0.3.0", "warehouses": []any{}, "sparkClusters": []any{}}
+	// Every list is stated explicitly even though st has none: an omitted key
+	// would leave a stopped workload's stale entry in .status.
+	want := map[string]any{"agentVersion": "v0.3.0", "warehouses": []any{}, "sparkClusters": []any{}, "toolSessions": []any{}}
 	if !deepEqual(t, gotBody["status"], want) {
 		t.Errorf("status = %+v, want %+v", gotBody["status"], want)
 	}
@@ -721,12 +721,12 @@ func TestSpecMergePatchBody(t *testing.T) {
 		{
 			name: "nil lists become explicit empty arrays",
 			spec: &clusterspec.ClusterSpec{},
-			want: `{"spec":{"sparkClusters":[],"warehouses":[]}}`,
+			want: `{"spec":{"sparkClusters":[],"toolSessions":[],"warehouses":[]}}`,
 		},
 		{
 			name: "empty non-nil lists become explicit empty arrays",
-			spec: &clusterspec.ClusterSpec{Warehouses: []clusterspec.WarehouseSpec{}, SparkClusters: []clusterspec.SparkClusterSpec{}},
-			want: `{"spec":{"sparkClusters":[],"warehouses":[]}}`,
+			spec: &clusterspec.ClusterSpec{Warehouses: []clusterspec.WarehouseSpec{}, SparkClusters: []clusterspec.SparkClusterSpec{}, ToolSessions: []clusterspec.ToolSessionSpec{}},
+			want: `{"spec":{"sparkClusters":[],"toolSessions":[],"warehouses":[]}}`,
 		},
 		{
 			name: "non-empty lists serialize as before",
@@ -734,12 +734,12 @@ func TestSpecMergePatchBody(t *testing.T) {
 				Warehouses:    []clusterspec.WarehouseSpec{{ID: "wh-1", Name: "sales", HeapSizeGb: 4}},
 				SparkClusters: []clusterspec.SparkClusterSpec{{ID: "sc-1", Packages: []string{"g:a:1"}}},
 			},
-			want: `{"spec":{"sparkClusters":[{"id":"sc-1","packages":["g:a:1"]}],"warehouses":[{"id":"wh-1","name":"sales","heap_size_gb":4}]}}`,
+			want: `{"spec":{"sparkClusters":[{"id":"sc-1","packages":["g:a:1"]}],"toolSessions":[],"warehouses":[{"id":"wh-1","name":"sales","heap_size_gb":4}]}}`,
 		},
 		{
 			name: "one list empty, the other not",
 			spec: &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{{ID: "sc-1"}}},
-			want: `{"spec":{"sparkClusters":[{"id":"sc-1"}],"warehouses":[]}}`,
+			want: `{"spec":{"sparkClusters":[{"id":"sc-1"}],"toolSessions":[],"warehouses":[]}}`,
 		},
 	}
 	for _, tc := range tests {
@@ -804,5 +804,63 @@ func TestSpecStore_ApplySpec_ClearsLastWarehouse(t *testing.T) {
 	}
 	if len(got) != 0 {
 		t.Errorf("stored warehouses = %+v, want none", got)
+	}
+}
+
+// TestToolSessions_LastRemovalEmptiesSpecAndStatus applies {1 tool session}
+// then {} to a server that merges each PATCH with RFC 7396 semantics, once
+// for .spec and once for .status: both must end with no tool sessions.
+func TestToolSessions_LastRemovalEmptiesSpecAndStatus(t *testing.T) {
+	t.Parallel()
+
+	stored := map[string]map[string]json.RawMessage{"spec": {}, "status": {}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"metadata":{"name":"default"},"spec":{}}`))
+		case http.MethodPatch:
+			var patch map[string]map[string]json.RawMessage
+			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+				t.Errorf("decode PATCH body: %v", err)
+			}
+			for field, fields := range patch {
+				for k, v := range fields {
+					stored[field][k] = v
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+		}
+	}))
+	defer srv.Close()
+
+	const sid = "abcdefghijklmnopqrstuvwxyz"
+	store := newTestSpecStore(srv)
+	ctx := context.Background()
+	one := &clusterspec.ClusterSpec{ToolSessions: []clusterspec.ToolSessionSpec{
+		{ID: sid, OwnerSub: "user-1", Tool: "marimo", Size: "small", DesiredPhase: clusterspec.PhaseRunning},
+	}}
+	if err := store.ApplySpec(ctx, one); err != nil {
+		t.Fatalf("ApplySpec(1 tool session): %v", err)
+	}
+	if err := store.PatchStatus(ctx, domain.ClusterStatus{ToolSessions: []domain.ToolSessionStatus{{ID: sid, Phase: clusterspec.PhaseRunning}}}); err != nil {
+		t.Fatalf("PatchStatus(1 tool session): %v", err)
+	}
+	if string(stored["spec"]["toolSessions"]) == "[]" || string(stored["status"]["toolSessions"]) == "[]" {
+		t.Fatalf("the session was not stored: %s", stored)
+	}
+
+	if err := store.ApplySpec(ctx, &clusterspec.ClusterSpec{}); err != nil {
+		t.Fatalf("ApplySpec(empty): %v", err)
+	}
+	if err := store.PatchStatus(ctx, domain.ClusterStatus{}); err != nil {
+		t.Fatalf("PatchStatus(empty): %v", err)
+	}
+	for _, field := range []string{"spec", "status"} {
+		if got := string(stored[field]["toolSessions"]); got != "[]" {
+			t.Errorf("stored %s.toolSessions = %s, want []", field, got)
+		}
 	}
 }
