@@ -32,6 +32,16 @@ type Request struct {
 	DPoP string
 	// Origin is the raw Origin header value.
 	Origin string
+	// Cookie is the raw Cookie header value. Only tool hosts read it; a
+	// warehouse or catalog request is decided on its DPoP credentials alone.
+	Cookie string
+	// Upgrade is the raw Upgrade header value, e.g. "websocket".
+	Upgrade string
+	// ToolSessionID and ToolOwnerSub are the context extensions a tool
+	// session's route hands the verifier: the session the host serves and
+	// the subject of the user who owns it. Both are "" on every other route.
+	ToolSessionID string
+	ToolOwnerSub  string
 }
 
 // Reason is a stable machine-readable code for why a request was denied. It
@@ -70,10 +80,22 @@ const (
 	// request or a warehouse statement, whose principal and role assignments
 	// could not be brought in line with the token.
 	ReasonIdentitySyncUnavailable Reason = "identity_sync_unavailable"
+
+	// ReasonToolAccessDenied is every refusal on a tool host. It names no
+	// cause, so a caller probing a host learns nothing about whose session
+	// it is or why it was refused; the cause goes to Decision.Cause.
+	ReasonToolAccessDenied Reason = "tool_access_denied"
+	// ReasonToolStoreUnavailable is a tool host request that could not be
+	// decided because the session store (or the random source) failed.
+	ReasonToolStoreUnavailable Reason = "tool_store_unavailable"
+	// ReasonToolSignedIn is the redirect that follows a redeemed sign-in
+	// code; it is answered by the gateway, never forwarded.
+	ReasonToolSignedIn Reason = "tool_signed_in"
 )
 
 // HTTP statuses a Decision carries. Plain ints keep net/http out of the domain.
 const (
+	statusFound              = 302
 	statusUnauthorized       = 401
 	statusForbidden          = 403
 	statusServiceUnavailable = 503
@@ -82,13 +104,16 @@ const (
 // Status is the HTTP status a denial with this reason returns. A foreign
 // Origin is a 403 because no credential would make it acceptable; a
 // dependency outage is a 503 so clients retry rather than re-authenticate;
-// every credential problem is a 401 with a DPoP challenge.
+// every credential problem is a 401 with a DPoP challenge. A tool host
+// refusal is a 403 without a challenge: tool hosts take no DPoP credential.
 func (r Reason) Status() int {
 	switch r {
-	case ReasonOriginMismatch:
+	case ReasonOriginMismatch, ReasonToolAccessDenied:
 		return statusForbidden
-	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable, ReasonIdentitySyncUnavailable:
+	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable, ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable:
 		return statusServiceUnavailable
+	case ReasonToolSignedIn:
+		return statusFound
 	default:
 		return statusUnauthorized
 	}
@@ -133,9 +158,15 @@ func ReasonOf(err error) Reason {
 // Decision is the verdict handed back to Envoy.
 type Decision struct {
 	Allow bool
-	// Status is 0 on allow; 401, 403 or 503 on deny.
+	// Status is 0 on allow; on deny 401, 403 or 503, or 302 for the
+	// redirect a tool host answers once a sign-in code is redeemed.
 	Status int
+	// Reason is the public reason code, sent as a denial's body.
 	Reason Reason
+	// Cause is the specific reason behind a Reason that deliberately says
+	// less, such as ReasonToolAccessDenied. It is for the decision log only
+	// and must never reach a response.
+	Cause Reason
 	// WWWAuthenticate is set on 401 only (RFC 9449 §7.1).
 	WWWAuthenticate string
 	// Subject is the token's sub on allow, for access logs.
@@ -145,6 +176,9 @@ type Decision struct {
 	// RemoveHeaders are the lower-case request headers Envoy strips before
 	// forwarding.
 	RemoveHeaders []string
+	// ResponseHeaders are the lower-case headers a denial sends to the
+	// browser besides its content type, e.g. location and set-cookie.
+	ResponseHeaders map[string]string
 }
 
 // Deny is the Decision for a request that failed with reason. cfg supplies

@@ -1,0 +1,380 @@
+package domain
+
+import (
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	gateway "github.com/allodium-co/dataplane/internal/domain"
+)
+
+const (
+	toolSID   = "s1"
+	toolOwner = "user-42"
+	toolHost  = "t-s1.dp.example.com"
+)
+
+// Valid-shaped tokens: 43 base64url characters, as 32 random bytes encode.
+var (
+	toolCode   = strings.Repeat("c", 42) + "_"
+	toolCookie = strings.Repeat("k", 42) + "-"
+)
+
+func toolRequest(mod func(r *Request)) Request {
+	r := Request{
+		Method:        "GET",
+		Host:          toolHost,
+		Path:          "/",
+		Cookie:        ToolCookieName + "=" + toolCookie,
+		ToolSessionID: toolSID,
+		ToolOwnerSub:  toolOwner,
+	}
+	if mod != nil {
+		mod(&r)
+	}
+	return r
+}
+
+func TestValidToolSessionIDMatchesTheRouteRenderer(t *testing.T) {
+	for _, id := range []string{
+		"", "s1", "a", "0", "abc-123", "-a", "a-", "A", "a_b", "a.b", "a b", "ä",
+		strings.Repeat("a", 61), strings.Repeat("a", 62), strings.Repeat("a", 63),
+	} {
+		if got, want := ValidToolSessionID(id), gateway.ValidGatewayToolSessionID(id); got != want {
+			t.Errorf("ValidToolSessionID(%q) = %v, route renderer says %v", id, got, want)
+		}
+	}
+}
+
+func TestIsToolRequest(t *testing.T) {
+	cases := []struct {
+		name string
+		req  Request
+		want bool
+	}{
+		{name: "tool route", req: toolRequest(nil), want: true},
+		{name: "t- host without extensions", req: Request{Host: "t-s1.dp.example.com"}, want: true},
+		{name: "upper-case T- host", req: Request{Host: "T-S1.dp.example.com"}, want: true},
+		{name: "t- host with port", req: Request{Host: "t-s1:443"}, want: true},
+		{name: "owner extension alone", req: Request{Host: testHost, ToolOwnerSub: "u"}, want: true},
+		{name: "session extension alone", req: Request{Host: testHost, ToolSessionID: "s"}, want: true},
+		{name: "warehouse", req: Request{Host: testHost}},
+		{name: "t- deeper in the host", req: Request{Host: "catalog.t-corp.example.com"}},
+		{name: "first label ends in t-", req: Request{Host: "at-1.example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsToolRequest(tc.req); got != tc.want {
+				t.Fatalf("IsToolRequest = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPrecheckTool(t *testing.T) {
+	sameOrigin := "https://" + toolHost
+	cases := []struct {
+		name string
+		req  func(r *Request)
+		want Reason
+	}{
+		{name: "GET without origin"},
+		{name: "HEAD without origin", req: func(r *Request) { r.Method = "HEAD" }},
+		{name: "OPTIONS without origin", req: func(r *Request) { r.Method = "OPTIONS" }},
+		{name: "GET with a foreign origin", req: func(r *Request) { r.Origin = "https://evil.example.com" }},
+		{name: "upper-case host", req: func(r *Request) { r.Host = "T-S1.dp.example.com" }},
+		{name: "POST from the tool's origin", req: func(r *Request) { r.Method, r.Origin = "POST", sameOrigin }},
+		{name: "websocket from the tool's origin", req: func(r *Request) { r.Upgrade, r.Origin = "websocket", sameOrigin }},
+
+		{name: "POST without origin", req: func(r *Request) { r.Method = "POST" }, want: ReasonToolOriginMismatch},
+		{name: "PUT without origin", req: func(r *Request) { r.Method = "PUT" }, want: ReasonToolOriginMismatch},
+		{name: "DELETE from the workspace", req: func(r *Request) { r.Method, r.Origin = "DELETE", testOrigin }, want: ReasonToolOriginMismatch},
+		{name: "lower-case get is not safe", req: func(r *Request) { r.Method = "get" }, want: ReasonToolOriginMismatch},
+		{name: "POST from another tool host", req: func(r *Request) { r.Method, r.Origin = "POST", "https://t-s2.dp.example.com" }, want: ReasonToolOriginMismatch},
+		{name: "POST from http", req: func(r *Request) { r.Method, r.Origin = "POST", "http://"+toolHost }, want: ReasonToolOriginMismatch},
+		{name: "POST with null origin", req: func(r *Request) { r.Method, r.Origin = "POST", "null" }, want: ReasonToolOriginMismatch},
+		{name: "websocket without origin", req: func(r *Request) { r.Upgrade = "websocket" }, want: ReasonToolOriginMismatch},
+		{name: "WebSocket in any case", req: func(r *Request) { r.Upgrade = "WebSocket" }, want: ReasonToolOriginMismatch},
+		{name: "websocket from elsewhere", req: func(r *Request) { r.Upgrade, r.Origin = "websocket", "https://evil.example.com" }, want: ReasonToolOriginMismatch},
+
+		{name: "no extensions", req: func(r *Request) { r.ToolSessionID, r.ToolOwnerSub = "", "" }, want: ReasonToolNotRouted},
+		{name: "owner without session", req: func(r *Request) { r.ToolSessionID = "" }, want: ReasonToolNotRouted},
+		{name: "session without owner", req: func(r *Request) { r.ToolOwnerSub = "" }, want: ReasonToolOwnerMissing},
+		{name: "session ID not a label", req: func(r *Request) { r.ToolSessionID = "S1" }, want: ReasonToolSessionIDBad},
+		{name: "host of another session", req: func(r *Request) { r.Host = "t-s2.dp.example.com" }, want: ReasonToolHostMismatch},
+		{name: "host whose sid only starts the same", req: func(r *Request) { r.Host = "t-s12.dp.example.com" }, want: ReasonToolHostMismatch},
+		{name: "warehouse host", req: func(r *Request) { r.Host = testHost }, want: ReasonToolHostMismatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			route, err := PrecheckTool(toolRequest(tc.req))
+			wantReason(t, err, tc.want)
+			if tc.want == "" && route != (ToolRoute{SessionID: toolSID, OwnerSub: toolOwner}) {
+				t.Fatalf("route = %+v", route)
+			}
+		})
+	}
+}
+
+func TestParseToolSignIn(t *testing.T) {
+	cases := []struct {
+		name     string
+		req      func(r *Request)
+		found    bool
+		location string
+		want     Reason
+	}{
+		{name: "no query"},
+		{name: "query without code", req: func(r *Request) { r.Path = "/nb?file=a.py" }},
+		{name: "code-like key", req: func(r *Request) { r.Path = "/?codes=" + toolCode }},
+		{name: "code alone", req: func(r *Request) { r.Path = "/?code=" + toolCode }, found: true, location: "https://" + toolHost + "/"},
+		{name: "other params kept in order", req: func(r *Request) { r.Path = "/nb/x?a=1&code=" + toolCode + "&b=2&a=3" },
+			found: true, location: "https://" + toolHost + "/nb/x?a=1&b=2&a=3"},
+		{name: "protocol-relative path stays on the host", req: func(r *Request) { r.Path = "//evil.example.com/?code=" + toolCode },
+			found: true, location: "https://" + toolHost + "//evil.example.com/"},
+
+		{name: "two codes", req: func(r *Request) { r.Path = "/?code=" + toolCode + "&code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
+		{name: "short code", req: func(r *Request) { r.Path = "/?code=abc" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "empty code", req: func(r *Request) { r.Path = "/?code" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "padded code", req: func(r *Request) { r.Path = "/?code=" + toolCode[:42] + "=" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "path not absolute", req: func(r *Request) { r.Path = "?code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", req: func(r *Request) { r.Method, r.Path = "POST", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+		{name: "HEAD", req: func(r *Request) { r.Method, r.Path = "HEAD", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+		{name: "websocket", req: func(r *Request) { r.Upgrade, r.Path = "websocket", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, found, err := ParseToolSignIn(toolRequest(tc.req))
+			wantReason(t, err, tc.want)
+			if found != tc.found {
+				t.Fatalf("found = %v, want %v", found, tc.found)
+			}
+			if tc.want == "" && tc.found && (s.Code != toolCode || s.Location != tc.location) {
+				t.Fatalf("sign-in = %+v, want code and location %q", s, tc.location)
+			}
+		})
+	}
+}
+
+func TestParseToolCookie(t *testing.T) {
+	ours := ToolCookieName + "=" + toolCookie
+	cases := []struct {
+		name   string
+		header string
+		rest   string
+		want   Reason
+	}{
+		{name: "ours alone", header: ours},
+		{name: "ours among others", header: "a=1; " + ours + "; b=2", rest: "a=1; b=2"},
+		{name: "no spaces", header: "a=1;" + ours + ";b=2", rest: "a=1; b=2"},
+		{name: "joined repeated headers", header: "a=1, " + ours, rest: "a=1"},
+		{name: "same name in another case is not ours", header: "__host-allodium-tool=x; " + ours, rest: "__host-allodium-tool=x"},
+		{name: "empty segments dropped", header: ";; " + ours + " ;", rest: ""},
+
+		{name: "missing header", header: "", want: ReasonToolCookieMissing},
+		{name: "only others", header: "a=1; b=2", want: ReasonToolCookieMissing},
+		{name: "ours as a prefix of another name", header: ToolCookieName + "x=" + toolCookie, want: ReasonToolCookieMissing},
+		{name: "duplicate", header: ours + "; " + ours, want: ReasonToolCookieDuplicate},
+		{name: "duplicate with different values", header: ours + "; " + ToolCookieName + "=" + toolCode, want: ReasonToolCookieDuplicate},
+		{name: "duplicate across joined headers", header: ours + "," + ours, want: ReasonToolCookieDuplicate},
+		{name: "empty value", header: ToolCookieName + "=", want: ReasonToolCookieMalformed},
+		{name: "no value", header: ToolCookieName, want: ReasonToolCookieMalformed},
+		{name: "quoted value", header: ToolCookieName + `="` + toolCookie + `"`, want: ReasonToolCookieMalformed},
+		{name: "long value", header: ours + "A", want: ReasonToolCookieMalformed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, rest, err := ParseToolCookie(tc.header)
+			wantReason(t, err, tc.want)
+			if tc.want == "" && (id != toolCookie || rest != tc.rest) {
+				t.Fatalf("id, rest = %q, %q; want %q, %q", id, rest, toolCookie, tc.rest)
+			}
+		})
+	}
+}
+
+func TestToolSetCookie(t *testing.T) {
+	got := ToolSetCookie(toolCookie)
+	want := "__Host-allodium-tool=" + toolCookie + "; Path=/; Secure; HttpOnly; SameSite=Lax"
+	if got != want {
+		t.Fatalf("Set-Cookie = %q, want %q", got, want)
+	}
+	if strings.Contains(strings.ToLower(got), "domain=") {
+		t.Fatal("a __Host- cookie must carry no Domain")
+	}
+}
+
+func TestCheckToolGrant(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner}
+	cases := []struct {
+		name  string
+		grant ToolGrant
+		want  Reason
+	}{
+		{name: "this session, this owner", grant: ToolGrant{SessionID: toolSID, Subject: toolOwner}},
+		{name: "code for another session", grant: ToolGrant{SessionID: "s2", Subject: toolOwner}, want: ReasonToolCodeSession},
+		{name: "code for another user", grant: ToolGrant{SessionID: toolSID, Subject: "user-7"}, want: ReasonToolCodeOwner},
+		{name: "empty grant", grant: ToolGrant{}, want: ReasonToolCodeSession},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantReason(t, CheckToolGrant(tc.grant, route), tc.want)
+		})
+	}
+}
+
+func TestNewToolSession(t *testing.T) {
+	s := NewToolSession(ToolGrant{SessionID: toolSID, Subject: toolOwner}, testNow)
+	want := ToolSession{SessionID: toolSID, Subject: toolOwner, CreatedAt: testNow, LastUsedAt: testNow, ExpiresAt: testNow.Add(12 * time.Hour)}
+	if s != want {
+		t.Fatalf("session = %+v, want %+v", s, want)
+	}
+}
+
+func TestCheckToolSession(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner}
+	fresh := NewToolSession(ToolGrant{SessionID: toolSID, Subject: toolOwner}, testNow)
+	at := func(created, lastUse time.Duration) ToolSession {
+		s := NewToolSession(ToolGrant{SessionID: toolSID, Subject: toolOwner}, testNow.Add(-created))
+		s.LastUsedAt = testNow.Add(-lastUse)
+		return s
+	}
+	cases := []struct {
+		name    string
+		session ToolSession
+		ttl     time.Duration
+		want    Reason
+	}{
+		{name: "just created", session: fresh, ttl: time.Hour},
+		{name: "used a minute ago", session: at(3*time.Hour, time.Minute), ttl: time.Hour},
+		{name: "idle just under an hour", session: at(time.Hour, time.Hour-time.Second), ttl: time.Hour},
+		{name: "absolute expiry cuts the ttl short", session: at(11*time.Hour+50*time.Minute, time.Minute), ttl: 10 * time.Minute},
+
+		{name: "another user's session", session: ToolSession{SessionID: toolSID, Subject: "user-7", CreatedAt: testNow, LastUsedAt: testNow, ExpiresAt: testNow.Add(time.Hour)}, want: ReasonToolOwnerMismatch},
+		{name: "another tool session's session", session: ToolSession{SessionID: "s2", Subject: toolOwner, CreatedAt: testNow, LastUsedAt: testNow, ExpiresAt: testNow.Add(time.Hour)}, want: ReasonToolSessionMismatch},
+		{name: "idle an hour", session: at(2*time.Hour, time.Hour), want: ReasonToolSessionIdle},
+		{name: "past the absolute age", session: at(12*time.Hour, 0), want: ReasonToolSessionExpired},
+		{name: "ExpiresAt beyond the maximum age", session: func() ToolSession {
+			s := at(12*time.Hour, 0)
+			s.ExpiresAt = testNow.Add(time.Hour)
+			return s
+		}(), want: ReasonToolSessionExpired},
+		{name: "ExpiresAt earlier than the maximum age", session: func() ToolSession {
+			s := at(time.Hour, 0)
+			s.ExpiresAt = testNow
+			return s
+		}(), want: ReasonToolSessionExpired},
+		{name: "zero times", session: ToolSession{SessionID: toolSID, Subject: toolOwner}, want: ReasonToolSessionExpired},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ttl, err := CheckToolSession(tc.session, route, testNow)
+			wantReason(t, err, tc.want)
+			if ttl != tc.ttl {
+				t.Fatalf("ttl = %v, want %v", ttl, tc.ttl)
+			}
+		})
+	}
+}
+
+func TestToolAllow(t *testing.T) {
+	credentials := []string{"authorization", "dpop", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"}
+
+	d := ToolAllow(toolOwner, "a=1; b=2")
+	if !d.Allow || d.Status != 0 || d.Reason != "" || d.Subject != toolOwner || d.ResponseHeaders != nil {
+		t.Fatalf("decision = %+v", d)
+	}
+	if len(d.SetHeaders) != 1 || d.SetHeaders["cookie"] != "a=1; b=2" {
+		t.Fatalf("SetHeaders = %v, want only the other cookies", d.SetHeaders)
+	}
+	if !slices.Equal(d.RemoveHeaders, credentials) {
+		t.Fatalf("RemoveHeaders = %v, want %v", d.RemoveHeaders, credentials)
+	}
+
+	d = ToolAllow(toolOwner, "")
+	if d.SetHeaders != nil {
+		t.Fatalf("SetHeaders = %v, want none", d.SetHeaders)
+	}
+	if want := append(slices.Clone(credentials), "cookie"); !slices.Equal(d.RemoveHeaders, want) {
+		t.Fatalf("RemoveHeaders = %v, want %v", d.RemoveHeaders, want)
+	}
+
+	// Each decision owns its slice: appending to one must not reach another.
+	d.RemoveHeaders[0] = "mutated"
+	if ToolAllow(toolOwner, "").RemoveHeaders[0] != "authorization" {
+		t.Fatal("ToolAllow shares its header list between decisions")
+	}
+}
+
+func TestToolRedirect(t *testing.T) {
+	d := ToolRedirect(toolOwner, ToolSignIn{Code: toolCode, Location: "https://" + toolHost + "/nb"}, toolCookie)
+	if d.Allow || d.Status != 302 || d.Reason != ReasonToolSignedIn || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v", d)
+	}
+	want := map[string]string{
+		"location":      "https://" + toolHost + "/nb",
+		"set-cookie":    ToolSetCookie(toolCookie),
+		"cache-control": "no-store",
+	}
+	if !reflect.DeepEqual(d.ResponseHeaders, want) {
+		t.Fatalf("ResponseHeaders = %v, want %v", d.ResponseHeaders, want)
+	}
+	if d.SetHeaders != nil || d.RemoveHeaders != nil {
+		t.Fatalf("a redirect forwards nothing: %+v", d)
+	}
+	for _, v := range d.ResponseHeaders {
+		if strings.Contains(v, toolCode) {
+			t.Fatal("the redirect must not carry the code")
+		}
+	}
+}
+
+// TestToolDenyIsIdentical holds every refusal to one response: whatever the
+// cause, only Cause, which never leaves the log, differs.
+func TestToolDenyIsIdentical(t *testing.T) {
+	causes := []Reason{
+		ReasonToolNotRouted, ReasonToolOwnerMissing, ReasonToolSessionIDBad, ReasonToolHostMismatch,
+		ReasonToolOriginMismatch, ReasonToolDisabled, ReasonToolCodeMalformed, ReasonToolCodeMethod,
+		ReasonToolCodeUnknown, ReasonToolCodeSession, ReasonToolCodeOwner, ReasonToolCookieMissing,
+		ReasonToolCookieDuplicate, ReasonToolCookieMalformed, ReasonToolSessionUnknown,
+		ReasonToolSessionMismatch, ReasonToolOwnerMismatch, ReasonToolSessionExpired, ReasonToolSessionIdle,
+	}
+	want := Decision{Status: 403, Reason: ReasonToolAccessDenied, ResponseHeaders: map[string]string{"cache-control": "no-store"}}
+	for _, cause := range causes {
+		d := ToolDeny(NewError(cause, "detail"))
+		if d.Cause != cause {
+			t.Errorf("%s: Cause = %s", cause, d.Cause)
+		}
+		d.Cause = ""
+		if !reflect.DeepEqual(d, want) {
+			t.Errorf("%s: decision = %+v, want %+v", cause, d, want)
+		}
+	}
+
+	d := ToolDeny(errors.New("no reason"))
+	if d.Status != 403 || d.Reason != ReasonToolAccessDenied {
+		t.Fatalf("an error without a reason must still be the 403: %+v", d)
+	}
+}
+
+func TestToolDenyStoreUnavailable(t *testing.T) {
+	d := ToolDeny(NewError(ReasonToolStoreUnavailable, "down"))
+	if d.Status != 503 || d.Reason != ReasonToolStoreUnavailable || d.Cause != ReasonToolStoreUnavailable || d.WWWAuthenticate != "" {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+func TestToolReasonStatus(t *testing.T) {
+	for r, want := range map[Reason]int{
+		ReasonToolAccessDenied:     403,
+		ReasonToolStoreUnavailable: 503,
+		ReasonToolSignedIn:         302,
+	} {
+		if got := r.Status(); got != want {
+			t.Errorf("%s.Status() = %d, want %d", r, got, want)
+		}
+	}
+}

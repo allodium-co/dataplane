@@ -897,7 +897,7 @@ tests:
           pattern: "encode_raw_headers"
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\n"
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\n"
 
   - it: defines the catalog list cluster the agent's catalog route names
     # A static cluster: the agent's route points at it by name, and the

@@ -13,10 +13,11 @@ import (
 // ErrInvalidToken marks a bearer token that does not verify.
 var ErrInvalidToken = errors.New("catalogapi: the bearer token does not verify")
 
-// Verifier reads the groups claim of the token Envoy forwards. It verifies
-// the token again, with ext_authz's key source and policy, rather than
-// decode claims it has not checked. The DPoP proof is not checked again:
-// ext_authz has already spent it.
+// Verifier reads the claims of the token Envoy forwards: the groups claim
+// for the groups endpoint and the subject for a tool sign-in code. It
+// verifies the token again, with ext_authz's key source and policy, rather
+// than decode claims it has not checked. The DPoP proof is not checked
+// again: ext_authz has already spent it.
 type Verifier struct {
 	keys   app.KeySource
 	policy domain.Config
@@ -38,13 +39,36 @@ func NewVerifier(keys app.KeySource, policy domain.Config, now func() time.Time)
 // Groups returns bearer's groups claim. A token that does not verify is
 // ErrInvalidToken; any other error means the key set is unavailable.
 func (v *Verifier) Groups(ctx context.Context, bearer string) ([]string, error) {
+	token, err := v.verify(ctx, bearer)
+	if err != nil {
+		return nil, err
+	}
+	return token.Groups, nil
+}
+
+// Subject returns bearer's sub. A token that does not verify, or that names
+// no subject and so no one a sign-in code could be bound to, is
+// ErrInvalidToken; any other error means the key set is unavailable.
+func (v *Verifier) Subject(ctx context.Context, bearer string) (string, error) {
+	token, err := v.verify(ctx, bearer)
+	if err != nil {
+		return "", err
+	}
+	if token.Subject == "" {
+		return "", fmt.Errorf("%w: no subject", ErrInvalidToken)
+	}
+	return token.Subject, nil
+}
+
+// verify checks bearer against the current key set and the policy.
+func (v *Verifier) verify(ctx context.Context, bearer string) (domain.AccessToken, error) {
 	keys, err := v.keys.KeySet(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("catalogapi: key set: %w", err)
+		return domain.AccessToken{}, fmt.Errorf("catalogapi: key set: %w", err)
 	}
 	token, err := domain.VerifyAccessToken(bearer, keys, v.policy, v.now())
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+		return domain.AccessToken{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
-	return token.Groups, nil
+	return token, nil
 }

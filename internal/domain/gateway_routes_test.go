@@ -567,6 +567,7 @@ func wantCatalogVirtualHost() map[string]any {
 			},
 			wantCatalogListRoute(),
 			wantGroupsRoute(),
+			wantToolSignInRoute(),
 			forward("/api/catalog/"),
 			forward("/api/management/v1/"),
 		},
@@ -588,6 +589,10 @@ func wantCatalogListRoute() map[string]any {
 
 func wantGroupsRoute() map[string]any {
 	return wantVerifierRoute("/api/allodium/v1/groups", "^(GET|POST|OPTIONS)$")
+}
+
+func wantToolSignInRoute() map[string]any {
+	return wantVerifierRoute("/api/allodium/v1/tool-sign-in-codes", "^(POST|OPTIONS)$")
 }
 
 func wantVerifierRoute(path, methods string) map[string]any {
@@ -687,8 +692,8 @@ func TestRenderGatewayRoutes_CatalogPresence(t *testing.T) {
 func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
-	if len(routes) != 8 {
-		t.Fatalf("catalog routes = %d, want 8", len(routes))
+	if len(routes) != 9 {
+		t.Fatalf("catalog routes = %d, want 9", len(routes))
 	}
 	cases := []struct {
 		name        string
@@ -706,6 +711,7 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 		// added to them later may take the path from the verifier.
 		{name: "catalog list goes to the verifier", match: wantCatalogListRoute()["match"].(map[string]any), wantForward: true},
 		{name: "groups go to the verifier", match: wantGroupsRoute()["match"].(map[string]any), wantForward: true},
+		{name: "tool sign-in codes go to the verifier", match: wantToolSignInRoute()["match"].(map[string]any), wantForward: true},
 		{name: "catalog API is forwarded", match: map[string]any{"prefix": "/api/catalog/"}, wantForward: true},
 		{name: "management API is forwarded", match: map[string]any{"prefix": "/api/management/v1/"}, wantForward: true},
 	}
@@ -825,9 +831,10 @@ func methodMatches(m map[string]any, method string) bool {
 }
 
 // The catalog list is the verifier's for GET and the preflight on exactly
-// its path, and the groups for GET, POST and the preflight on exactly
-// theirs. Any other method or path under /api/allodium/ matches no route,
-// so Envoy answers 404 and neither the verifier nor Polaris sees it.
+// its path, the groups for GET, POST and the preflight on exactly theirs,
+// and the tool sign-in codes for POST and the preflight on exactly theirs.
+// Any other method or path under /api/allodium/ matches no route, so Envoy
+// answers 404 and neither the verifier nor Polaris sees it.
 func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
@@ -861,6 +868,16 @@ func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 		{method: "POST", path: "/api/allodium/v1/groupsx"},
 		{method: "POST", path: "/api/allodium/v1/"},
 		{method: "GET", path: "/api/management/v1/principal-roles", wantCluster: "catalog"},
+		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codes", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/tool-sign-in-codes", wantCluster: "authz-catalogs"},
+		{method: "GET", path: "/api/allodium/v1/tool-sign-in-codes"},
+		{method: "HEAD", path: "/api/allodium/v1/tool-sign-in-codes"},
+		{method: "PUT", path: "/api/allodium/v1/tool-sign-in-codes"},
+		{method: "DELETE", path: "/api/allodium/v1/tool-sign-in-codes"},
+		{method: "post", path: "/api/allodium/v1/tool-sign-in-codes"},
+		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codes/"},
+		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codes/nb-7f3a"},
+		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codesx"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
@@ -880,9 +897,10 @@ func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 	}
 }
 
-// The workspace UI calls the catalog list and the groups cross-origin with
-// its token and proof, so the catalog CORS policy must admit GET, POST with
-// a JSON body, the preflight and both headers from the workspace origin.
+// The workspace UI calls the catalog list, the groups and the tool sign-in
+// codes cross-origin with its token and proof, so the catalog CORS policy
+// must admit GET, POST with a JSON body, the preflight and both headers from
+// the workspace origin.
 func TestRenderGatewayRoutes_CatalogCORSAdmitsTheCatalogList(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	cors := d.virtualHosts(t)[0].(map[string]any)["typed_per_filter_config"].(map[string]any)["envoy.filters.http.cors"].(map[string]any)

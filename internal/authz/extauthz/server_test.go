@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"maps"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,8 +18,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
 // fakeChecker records the request it was asked about and returns a fixed
@@ -278,5 +282,166 @@ func TestRegister(t *testing.T) {
 		if err != nil || h.GetStatus() != healthpb.HealthCheckResponse_SERVING {
 			t.Fatalf("health %q = %v, %v", svc, h.GetStatus(), err)
 		}
+	}
+}
+
+const toolCookieValue = "SESSIONVALUEsessionvalueSESSIONVALUEsessio"
+
+func toolCheckRequest() *authv3.CheckRequest {
+	return &authv3.CheckRequest{Attributes: &authv3.AttributeContext{
+		Request: &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{
+			Method: "GET",
+			Host:   "t-s1.example.com",
+			Path:   "/?code=secret-sign-in-code",
+			Headers: map[string]string{
+				"cookie":  "a=1; __Host-allodium-tool=" + toolCookieValue,
+				"upgrade": "websocket",
+				"origin":  "https://t-s1.example.com",
+			},
+		}},
+		ContextExtensions: map[string]string{
+			gateway.GatewayToolSessionIDKey: "s1",
+			gateway.GatewayToolOwnerSubKey:  "user-42",
+			"unrelated":                     "x",
+		},
+	}}
+}
+
+func assertNoToolSecrets(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	for _, s := range []string{toolCookieValue, "secret-sign-in-code", "a=1"} {
+		if strings.Contains(logs.String(), s) {
+			t.Errorf("log contains %q: %s", s, logs.String())
+		}
+	}
+}
+
+func TestCheckMapsToolRequest(t *testing.T) {
+	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonToolAccessDenied})
+	if _, err := s.Check(t.Context(), toolCheckRequest()); err != nil {
+		t.Fatal(err)
+	}
+	want := domain.Request{
+		Method:        "GET",
+		Host:          "t-s1.example.com",
+		Path:          "/?code=secret-sign-in-code",
+		Origin:        "https://t-s1.example.com",
+		Cookie:        "a=1; __Host-allodium-tool=" + toolCookieValue,
+		Upgrade:       "websocket",
+		ToolSessionID: "s1",
+		ToolOwnerSub:  "user-42",
+	}
+	if fc.got != want {
+		t.Fatalf("request = %+v, want %+v", fc.got, want)
+	}
+}
+
+func TestCheckToolAllowRewritesCookie(t *testing.T) {
+	for name, d := range map[string]domain.Decision{
+		"other cookies kept": domain.ToolAllow("user-42", "a=1"),
+		"lone cookie":        domain.ToolAllow("user-42", ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, _, logs := newServer(d)
+			resp, err := s.Check(t.Context(), toolCheckRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok := resp.GetOkResponse()
+			assertOverwrite(t, ok.GetHeaders())
+			set := headerMap(ok.GetHeaders())
+			removed := ok.GetHeadersToRemove()
+			cookie, overwritten := set["cookie"]
+			if overwritten == slices.Contains(removed, "cookie") {
+				t.Fatalf("cookie must be either overwritten or removed: set %v, removed %v", set, removed)
+			}
+			if overwritten && cookie != "a=1" {
+				t.Fatalf("cookie = %q", cookie)
+			}
+			if _, ok := set["authorization"]; ok || !slices.Contains(removed, "authorization") {
+				t.Fatalf("a tool host must get no authorization: set %v, removed %v", set, removed)
+			}
+			assertNoToolSecrets(t, logs)
+		})
+	}
+}
+
+func TestCheckToolRedirect(t *testing.T) {
+	d := domain.ToolRedirect("user-42", domain.ToolSignIn{Location: "https://t-s1.example.com/"}, toolCookieValue)
+	s, _, logs := newServer(d)
+	resp, err := s.Check(t.Context(), toolCheckRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := resp.GetStatus().GetCode(); code != int32(codes.PermissionDenied) {
+		t.Fatalf("rpc code = %v, want PERMISSION_DENIED so Envoy answers itself", code)
+	}
+	den := resp.GetDeniedResponse()
+	if den.GetStatus().GetCode() != 302 {
+		t.Fatalf("http status = %v, want 302", den.GetStatus().GetCode())
+	}
+	assertOverwrite(t, den.GetHeaders())
+	want := map[string]string{
+		"content-type":  "text/plain",
+		"location":      "https://t-s1.example.com/",
+		"set-cookie":    "__Host-allodium-tool=" + toolCookieValue + "; Path=/; Secure; HttpOnly; SameSite=Lax",
+		"cache-control": "no-store",
+	}
+	if got := headerMap(den.GetHeaders()); !maps.Equal(got, want) {
+		t.Fatalf("headers = %v, want %v", got, want)
+	}
+	if d.ResponseHeaders["content-type"] != "" {
+		t.Fatal("denied must not write into the Decision's headers")
+	}
+	line := logLine(t, logs)
+	if line["status"] != float64(302) || line["reason"] != string(domain.ReasonToolSignedIn) {
+		t.Fatalf("log line = %v", line)
+	}
+	assertNoToolSecrets(t, logs)
+}
+
+func TestCheckToolDenyLogsCauseOnly(t *testing.T) {
+	d := domain.ToolDeny(domain.NewError(domain.ReasonToolOwnerMismatch, "x"))
+	s, _, logs := newServer(d)
+	resp, err := s.Check(t.Context(), toolCheckRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	den := resp.GetDeniedResponse()
+	if den.GetStatus().GetCode() != 403 || den.GetBody() != string(domain.ReasonToolAccessDenied) {
+		t.Fatalf("response = %v", den)
+	}
+	if strings.Contains(resp.String(), string(domain.ReasonToolOwnerMismatch)) {
+		t.Fatalf("the cause leaked into the response: %v", resp)
+	}
+	line := logLine(t, logs)
+	if line["reason"] != string(domain.ReasonToolAccessDenied) || line["cause"] != string(domain.ReasonToolOwnerMismatch) {
+		t.Fatalf("log line = %v", line)
+	}
+	assertNoToolSecrets(t, logs)
+}
+
+// TestToolDenialsAreIdenticalOnTheWire compares whole responses: whatever
+// the cause, a tool host refusal is byte for byte the same.
+func TestToolDenialsAreIdenticalOnTheWire(t *testing.T) {
+	first := denied(domain.ToolDeny(domain.NewError(domain.ReasonToolCookieMissing, "a")))
+	for _, cause := range []domain.Reason{
+		domain.ReasonToolOwnerMismatch, domain.ReasonToolSessionUnknown, domain.ReasonToolCodeUnknown,
+		domain.ReasonToolOriginMismatch, domain.ReasonToolNotRouted, domain.ReasonToolCookieDuplicate,
+	} {
+		got := denied(domain.ToolDeny(domain.NewError(cause, "b")))
+		if !proto.Equal(got, first) {
+			t.Errorf("%s: response %v differs from %v", cause, got, first)
+		}
+	}
+}
+
+func TestCheckDecisionLogHasEmptyCauseOnDPoPDenials(t *testing.T) {
+	s, _, logs := newServer(domain.Decision{Status: 401, Reason: domain.ReasonTokenExpired})
+	if _, err := s.Check(t.Context(), checkRequest()); err != nil {
+		t.Fatal(err)
+	}
+	if line := logLine(t, logs); line["cause"] != "" {
+		t.Fatalf("log line = %v", line)
 	}
 }
