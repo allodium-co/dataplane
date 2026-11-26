@@ -10,11 +10,12 @@ metadata:
 spec:
   automountServiceAccountToken: false   # user code runs here: no API token
   enableServiceLinks: false
-  # Corner cut: the warehouse's public name resolves to the gateway Service
-  # inside the pod, so the kernel reaches Trino through the gateway over plain
-  # HTTP in-namespace instead of hairpinning through the ingress.
+  # Corner cut: the warehouse's public name resolves to the ingress-nginx
+  # controller inside the pod (kind has no real DNS for *.lakehouse.localhost),
+  # so the kernel takes the browser's path: TLS to the ingress, then the
+  # gateway's token and DPoP checks, then Trino.
   hostAliases:
-    - ip: "10.96.87.75"   # svc/gateway ClusterIP
+    - ip: "10.96.202.230"   # svc/ingress-nginx-controller ClusterIP
       hostnames: ["wh-796c09d8-81f0-4d00-aed8-be8c06a5493a.lakehouse.localhost"]
   securityContext:
     runAsNonRoot: true
@@ -26,9 +27,10 @@ spec:
       image: localhost/marimo-spike:0.1
       imagePullPolicy: IfNotPresent
       command: ["/opt/allodium/start.sh"]
-      args: ["--allow-origins", "https://tools.lakehouse.localhost"]
+      args: ["--allow-origins", "https://tools.lakehouse.localhost", "--watch"]
       env:
         - { name: FORWARDED_ALLOW_IPS, value: "*" }
+        - { name: REQUESTS_CA_BUNDLE, value: /etc/allodium/ca/ca.crt }
         - { name: BASE_URL, value: /tools/marimo-spike }
         - { name: GIT_USER_NAME, value: "acme admin" }
         - { name: GIT_USER_EMAIL, value: "admin@acme.test" }
@@ -45,6 +47,7 @@ spec:
       volumeMounts:
         - { name: work, mountPath: /home/user/work }
         - { name: user-token, mountPath: /var/run/allodium/user-token, readOnly: true }
+        - { name: ca, mountPath: /etc/allodium/ca, readOnly: true }
   volumes:
     - name: work
       emptyDir: {}
@@ -52,6 +55,9 @@ spec:
       secret:
         secretName: marimo-spike-user-token
         optional: true
+    - name: ca
+      configMap:
+        name: marimo-spike-ca   # the local mkcert root that signs the ingress cert
 ---
 apiVersion: v1
 kind: Service
@@ -79,20 +85,20 @@ spec:
             matchLabels: { app.kubernetes.io/name: allodium-gateway, app.kubernetes.io/component: gateway }
       ports: [{ port: 2718 }]
 ---
-# Corner cut / widening: the tool pod may reach the gateway's listener directly
-# (today only ingress-nginx may), so the kernel's Trino calls go through the
-# gateway's token and DPoP checks.
+# The tool pod may reach the ingress controller (and so the gateway, as a
+# browser does). Today only the agent and the JWKS fetchers may leave the
+# namespace for ingress-nginx.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: spike-gateway-from-marimo
+  name: spike-marimo-egress-ingress
   namespace: tenant-acme-compute
   labels: { allodium.io/spike: all-392 }
 spec:
-  podSelector:
-    matchLabels: { app.kubernetes.io/name: allodium-gateway, app.kubernetes.io/component: gateway }
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - podSelector: { matchLabels: { app: marimo-spike } }
-      ports: [{ port: 8080 }]
+  podSelector: { matchLabels: { app: marimo-spike } }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports: [{ port: 443 }]

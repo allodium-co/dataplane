@@ -2,9 +2,8 @@
 so a kernel can talk to Trino through the data-plane gateway with a token bound
 to the kernel's own key.
 
-Corner cut: the htu is always signed as https://<host><path>, because the
-kernel reaches the gateway Service over plain HTTP inside the namespace while
-the gateway rebuilds the request URL as https://Host+path.
+The htu is signed as https://<host><path>, which is how the gateway rebuilds
+the request URL.
 """
 import base64
 import hashlib
@@ -29,6 +28,9 @@ def _int_b64(n: int) -> str:
 
 class DPoPAuth(requests.auth.AuthBase):
     def __init__(self, token: str, private_jwk: dict):
+        self._load(token, private_jwk)
+
+    def _load(self, token: str, private_jwk: dict):
         self.token = token
         d = int.from_bytes(base64.urlsafe_b64decode(private_jwk["d"] + "=="), "big")
         self.key = ec.derive_private_key(d, ec.SECP256R1())
@@ -36,13 +38,32 @@ class DPoPAuth(requests.auth.AuthBase):
         self.jwk = {"kty": "EC", "crv": "P-256", "x": _int_b64(nums.x), "y": _int_b64(nums.y)}
         self.ath = _b64(hashlib.sha256(token.encode()).digest())
 
-    @classmethod
-    def from_files(cls, directory: str = "/var/run/allodium/user-token"):
+    @staticmethod
+    def _read(directory: str):
         with open(os.path.join(directory, "token")) as f:
             token = f.read().strip()
         with open(os.path.join(directory, "dpop-key.jwk")) as f:
             jwk = json.load(f)
-        return cls(token, jwk)
+        return token, jwk
+
+    @classmethod
+    def from_files(cls, directory: str = "/var/run/allodium/user-token"):
+        """Reads the token and key, and re-reads them whenever the mounted
+        Secret changes (the kubelet swaps both files atomically), so a token
+        refreshed into the Secret reaches a running kernel without a restart."""
+        auth = cls(*cls._read(directory))
+        auth._dir = directory
+        auth._stamp = os.stat(os.path.join(directory, "token")).st_mtime_ns
+        return auth
+
+    def _maybe_reload(self):
+        d = getattr(self, "_dir", None)
+        if d is None:
+            return
+        stamp = os.stat(os.path.join(d, "token")).st_mtime_ns
+        if stamp != self._stamp:
+            self._load(*self._read(d))
+            self._stamp = stamp
 
     def proof(self, method: str, url: str) -> str:
         u = urlsplit(url)
@@ -53,6 +74,7 @@ class DPoPAuth(requests.auth.AuthBase):
                           headers={"typ": "dpop+jwt", "jwk": self.jwk})
 
     def __call__(self, r):
+        self._maybe_reload()
         r.headers["Authorization"] = "DPoP " + self.token
         r.headers["DPoP"] = self.proof(r.method, r.url)
         return r
@@ -67,6 +89,6 @@ def trino_engine(warehouse_host: str, catalog: str = "lakehouse", token_dir: str
     # The user in the URL is a placeholder: the gateway strips X-Trino-User and
     # Trino takes the user from the verified token.
     return sqlalchemy.create_engine(
-        f"trino://kernel@{warehouse_host}:80/{catalog}",
-        connect_args={"http_scheme": "http", "http_session": session},
+        f"trino://kernel@{warehouse_host}:443/{catalog}",
+        connect_args={"http_scheme": "https", "http_session": session},
     )

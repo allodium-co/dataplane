@@ -1,0 +1,51 @@
+//go:build e2e
+
+package e2e
+
+// SPIKE (ALL-392): mint a data-plane token for a kernel, bound to a DPoP key
+// generated here rather than in a browser, and write the token and the private
+// JWK to SPIKE_OUT. Copied into a scratch copy of the e2e repo and run there;
+// it reuses the journey's own login and token helpers unchanged.
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+)
+
+func TestSpikeMintKernelToken(t *testing.T) {
+	out := os.Getenv("SPIKE_OUT")
+	wsID, tenantID, email := os.Getenv("E2E_WORKSPACE_ID"), os.Getenv("E2E_TENANT_ID"), os.Getenv("E2E_ACCOUNT_ADMIN_EMAIL")
+	if out == "" || wsID == "" {
+		t.Skip("set SPIKE_OUT and E2E_WORKSPACE_ID")
+	}
+	h := NewHarness(t)
+	h.oidcLoginAsAdmin(t, tenantID, email)
+	wsClient := dpWorkspaceClient(t, h, wsID, tenantID, email, loginPassword)
+	wsURL := h.Profile.WorkspaceURL(wsID)
+	endpoint := dpTokenEndpoint(t, wsClient, wsURL)
+	key, err := newDPoPKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := requestDataplaneToken(context.Background(), wsClient, wsURL, endpoint, key)
+	if err != nil || reply.Status != 200 {
+		t.Fatalf("token: %v status=%d code=%s", err, reply.Status, reply.Code)
+	}
+	d := make([]byte, 32)
+	key.priv.D.FillBytes(d)
+	jwk := map[string]string{"kty": "EC", "crv": "P-256", "x": key.jwk.X, "y": key.jwk.Y, "d": b64url.EncodeToString(d)}
+	raw, _ := json.Marshal(jwk)
+	must := func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.WriteFile(filepath.Join(out, "token"), []byte(reply.Token.AccessToken), 0o600))
+	must(os.WriteFile(filepath.Join(out, "dpop-key.jwk"), raw, 0o600))
+	must(os.WriteFile(filepath.Join(out, "expires_at"), []byte(strconv.FormatInt(reply.Token.ExpiresAt, 10)), 0o600))
+	t.Logf("token endpoint %s, data-plane domain %s, expires_at %d", endpoint, reply.Token.DataplaneDomain, reply.Token.ExpiresAt)
+}
