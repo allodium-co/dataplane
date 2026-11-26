@@ -67,7 +67,7 @@ The root `Makefile` is the local-kind inner loop for hacking on the agent and ch
 (`up-tenant`, `down-tenant`, `build-dataplane-images`, `seed-*`, `verify-*`, `e2e-*`).
 This repo does **not** own the shared local-kind cluster — the
 [control plane repo](https://github.com/allodium-co/controlplane) creates and owns it
-(`make cluster`) along with the cluster-scoped shared infra (Calico, ingress-nginx, KEDA,
+(`make cluster`) along with the cluster-scoped shared infra (ingress-nginx, KEDA,
 monitoring). Check both repos out side by side and bring the cluster and control plane
 up from the control-plane repo first.
 

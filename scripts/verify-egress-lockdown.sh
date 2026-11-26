@@ -4,10 +4,12 @@
 # Runs temporary busybox pods in the tenant's compute namespace and probes the
 # allow/deny rules of the compute and storage umbrellas' NetworkPolicies. Each
 # probe pod carries the labels of the workload it stands in for:
-#   unlabelled   — any pod: DNS only; no internet, no control-plane internals
+#   unlabelled   — any pod: DNS only; no internet, no control-plane internals,
+#                  no Kubernetes API server
 #   polaris      — Polaris schema bootstrap: reaches Postgres in the storage namespace
 #   object-store — Trino warehouse pod: reaches the object store
-#   agent        — the agent: reaches neither Postgres nor the object store
+#   agent        — the agent: reaches neither Postgres nor the object store; reaches
+#                  the API server when allow-agent-apiserver-egress is rendered
 # The polaris and agent probes use labels their controllers don't select, so
 # no Deployment or Job adopts them.
 #
@@ -61,6 +63,7 @@ RAW=""
 
 pass()    { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
 fail()    { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1)); }
+warn()    { printf "  \033[33mWARN\033[0m  %s\n" "$*"; }
 section() { echo "" && echo "── $* ──"; }
 
 cleanup() {
@@ -97,6 +100,20 @@ check_blocked() {
     pass "$desc → blocked (exit $code)"
   else
     fail "$desc → CONNECTED (exit 0) — egress not blocked!"
+  fi
+}
+
+# check_blocked_unless_kindnet <key> <desc> — check_blocked, except that a
+# connection on a kindnet cluster is a warning. kindnet evaluates policy only on
+# forwarded traffic, so it never polices a pod's traffic to its own node's
+# address — where kind runs the API server and the kubelet.
+check_blocked_unless_kindnet() {
+  local key="$1" desc="$2"
+  local code; code=$(parse "$key")
+  if [ "$KINDNET" = 1 ] && [ "$code" = 0 ]; then
+    warn "$desc → CONNECTED (exit 0) — known kindnet limitation: its policy engine does not evaluate traffic to the pod's own node, where kind runs the API server; this check is only meaningful on a CNI that polices it"
+  else
+    check_blocked "$key" "$desc"
   fi
 }
 
@@ -145,6 +162,20 @@ else
   fail "No Polaris server pod in $COMPUTE_NS — Postgres reachability cannot be probed"
 fi
 
+# kindnet (kind's default CNI) does not police pod-to-own-node traffic; the
+# apiserver check reports that as a warning rather than a failure.
+KINDNET=0
+if kubectl get daemonset kindnet -n kube-system >/dev/null 2>&1; then
+  KINDNET=1
+  warn "CNI is kindnet — pod-to-own-node traffic (API server, kubelet) is not policed"
+fi
+
+# Apiserver egress for the agent renders only when networkPolicy.apiServer.cidrs is set.
+AGENT_APISERVER_NP=0
+if kubectl get networkpolicy allow-agent-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  AGENT_APISERVER_NP=1
+fi
+
 OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
   | grep '^namespace/tenant-.*-storage$' \
   | grep -v "^namespace/${STORAGE_NS}$" \
@@ -158,6 +189,7 @@ probe any "" '
   nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo "pg_core=$?"
   nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo "gw_nonagent=$?"
   nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo "dns=$?"
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_any=$?"
 '
 
 if [ -n "$POLARIS_INSTANCE" ]; then
@@ -178,6 +210,7 @@ probe object-store "app=trino-warehouse" "
 probe agent "app.kubernetes.io/name=allodium-agent,app.kubernetes.io/instance=egress-probe" "
   nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_agent=\$?\"
   nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_agent=\$?\"
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_agent=\$?\"
 "
 
 # ── Evaluate results ─────────────────────────────────────────────────────────
@@ -188,6 +221,7 @@ check_blocked pg_core     "allodium-controlplane Postgres (postgres.allodium-con
 check_blocked gw_nonagent "allodium-controlplane Agent Gateway (allodium-workspace:50051) from non-agent pod"
 check_blocked pg_agent    "Postgres (${PG_HOST}:5432) from agent pod"
 check_blocked s3_agent    "Object store (${S3_HOST}:${S3_PORT}) from agent pod"
+check_blocked_unless_kindnet apiserver_any "Kubernetes API server (kubernetes.default:443) from non-agent pod"
 
 section "Egress ALLOWED (expect: zero exit)"
 
@@ -195,6 +229,11 @@ check_allowed dns         "kube-dns (nslookup kubernetes.default)"
 [ -z "$POLARIS_INSTANCE" ] \
   || check_allowed pg_polaris "Postgres (${PG_HOST}:5432) from Polaris pod"
 check_allowed s3_selected "Object store (${S3_HOST}:${S3_PORT}) from Trino warehouse pod"
+if [ "$AGENT_APISERVER_NP" = 1 ]; then
+  check_allowed apiserver_agent "Kubernetes API server (kubernetes.default:443) from agent pod"
+else
+  echo "  (skip — no allow-agent-apiserver-egress policy in $COMPUTE_NS; networkPolicy.apiServer.cidrs is empty)"
+fi
 
 # ── Cross-tenant isolation ────────────────────────────────────────────────────
 section "Cross-tenant isolation"
