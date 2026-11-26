@@ -3,6 +3,8 @@ package domain
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -40,18 +42,26 @@ func render(t *testing.T, ups []WarehouseUpstream) (decoded, []string) {
 
 func renderWithCatalog(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (decoded, []string) {
 	t.Helper()
-	rds, cds, skipped, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog)
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
+	if out.SkippedTools != nil {
+		t.Errorf("SkippedTools = %q with no tool sessions, want none", out.SkippedTools)
+	}
+	return decodeRender(t, out), out.SkippedWarehouses
+}
+
+func decodeRender(t *testing.T, out GatewayRoutes) decoded {
+	t.Helper()
 	var d decoded
-	if err := json.Unmarshal(rds, &d.rds); err != nil {
-		t.Fatalf("rds is not JSON: %v\n%s", err, rds)
+	if err := json.Unmarshal(out.RDS, &d.rds); err != nil {
+		t.Fatalf("rds is not JSON: %v\n%s", err, out.RDS)
 	}
-	if err := json.Unmarshal(cds, &d.cds); err != nil {
-		t.Fatalf("cds is not JSON: %v\n%s", err, cds)
+	if err := json.Unmarshal(out.CDS, &d.cds); err != nil {
+		t.Fatalf("cds is not JSON: %v\n%s", err, out.CDS)
 	}
-	return d, skipped
+	return d
 }
 
 // virtualHosts returns every virtual host but the default, after checking
@@ -126,6 +136,46 @@ func names(items []any) []string {
 		out = append(out, it.(map[string]any)["name"].(string))
 	}
 	return out
+}
+
+// The golden files are a render of warehouses and the catalog with no tool
+// sessions. A render without tool sessions must match them byte for byte:
+// any change to these bytes changes every version_info and makes every
+// gateway Envoy reload.
+func TestRenderGatewayRoutes_WithoutToolsMatchesGolden(t *testing.T) {
+	ups := []WarehouseUpstream{
+		{ID: "w2", Host: "trino-w2-coordinator.tenant.svc.cluster.local", Port: 8080},
+		{ID: "w1", Host: "trino-w1-coordinator.tenant.svc.cluster.local", Port: 8080},
+		{ID: "Bad_ID", Host: "x.tenant.svc.cluster.local", Port: 8080},
+		{ID: "w1", Host: "dup.tenant.svc.cluster.local", Port: 9090},
+	}
+	catalogs := map[string]*CatalogUpstream{
+		"with_catalog": {Host: "polaris.tenant.svc.cluster.local", Port: 8181},
+		"no_catalog":   nil,
+	}
+	tools := map[string][]ToolUpstream{"nil tools": nil, "empty tools": {}}
+	for golden, catalog := range catalogs {
+		for toolsName, ts := range tools {
+			t.Run(golden+"/"+toolsName, func(t *testing.T) {
+				out, err := RenderGatewayRoutes("lakehouse.example.com", "https://workspace.example.com", ups, catalog, ts)
+				if err != nil {
+					t.Fatalf("RenderGatewayRoutes: %v", err)
+				}
+				for ext, got := range map[string][]byte{"rds": out.RDS, "cds": out.CDS} {
+					want, err := os.ReadFile(filepath.Join("testdata", "gateway_routes_"+golden+"."+ext+".json"))
+					if err != nil {
+						t.Fatalf("read golden: %v", err)
+					}
+					if !bytes.Equal(got, want) {
+						t.Errorf("%s differs from testdata:\n%s\nwant\n%s", ext, got, want)
+					}
+				}
+				if out.SkippedTools != nil {
+					t.Errorf("SkippedTools = %q, want none", out.SkippedTools)
+				}
+			})
+		}
+	}
 }
 
 func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
@@ -321,11 +371,11 @@ func TestRenderGatewayRoutes_CatalogChangesTheVersion(t *testing.T) {
 
 func mustRender(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte) {
 	t.Helper()
-	rds, cds, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog)
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
-	return rds, cds
+	return out.RDS, out.CDS
 }
 
 func versionOf(t *testing.T, doc []byte) string {
@@ -351,7 +401,7 @@ func TestRenderGatewayRoutes_RejectsUnusableDomain(t *testing.T) {
 		strings.Repeat("a.", 95) + "com",
 	} {
 		t.Run(dom, func(t *testing.T) {
-			if _, _, _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog()); err == nil {
+			if _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), nil); err == nil {
 				t.Errorf("RenderGatewayRoutes(%q) returned no error", dom)
 			}
 		})
@@ -426,7 +476,7 @@ func TestRenderGatewayRoutes_CORSNeverAdvertisesIdentityHeaders(t *testing.T) {
 func TestRenderGatewayRoutes_RequiresAValidWorkspaceOrigin(t *testing.T) {
 	for _, origin := range []string{"", "http://evil.example.com", "https://Acme.example.com/"} {
 		t.Run(origin, func(t *testing.T) {
-			_, _, _, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog())
+			_, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), nil)
 			if err == nil || !strings.Contains(err.Error(), "workspace origin") {
 				t.Errorf("RenderGatewayRoutes with origin %q: err = %v, want a workspace origin error", origin, err)
 			}
@@ -881,7 +931,7 @@ func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, _, _, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, &c)
+			_, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, &c, nil)
 			if err == nil || !strings.Contains(err.Error(), "catalog upstream") {
 				t.Errorf("RenderGatewayRoutes with catalog %+v: err = %v, want a catalog upstream error", c, err)
 			}

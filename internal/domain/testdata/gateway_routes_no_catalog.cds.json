@@ -1,0 +1,67 @@
+{
+  "version_info": "7cb8daafbf86de67b75001d83fb509db6344f06cc05997a5deae5026edad82da",
+  "resources": [
+    {
+      "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "name": "wh-w1",
+      "type": "STRICT_DNS",
+      "connect_timeout": "5s",
+      "dns_lookup_family": "V4_ONLY",
+      "load_assignment": {
+        "cluster_name": "wh-w1",
+        "endpoints": [
+          {
+            "lb_endpoints": [
+              {
+                "endpoint": {
+                  "address": {
+                    "socket_address": {
+                      "address": "trino-w1-coordinator.tenant.svc.cluster.local",
+                      "port_value": 8080
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "name": "wh-w2",
+      "type": "STRICT_DNS",
+      "connect_timeout": "5s",
+      "dns_lookup_family": "V4_ONLY",
+      "load_assignment": {
+        "cluster_name": "wh-w2",
+        "endpoints": [
+          {
+            "lb_endpoints": [
+              {
+                "endpoint": {
+                  "address": {
+                    "socket_address": {
+                      "address": "trino-w2-coordinator.tenant.svc.cluster.local",
+                      "port_value": 8080
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "@type": "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+      "name": "unrouted",
+      "type": "STATIC",
+      "connect_timeout": "5s",
+      "load_assignment": {
+        "cluster_name": "unrouted",
+        "endpoints": []
+      }
+    }
+  ]
+}

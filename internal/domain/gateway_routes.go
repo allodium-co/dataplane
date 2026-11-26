@@ -33,7 +33,8 @@ const (
 	maxGatewayWarehouseIDLen = 63 - len(gatewayHostPrefix)
 	// maxGatewayDomainLen leaves room for the "wh-<id>." label in front of the
 	// domain within the 253-octet limit of a whole DNS name. The shorter
-	// "catalog." label fits whenever that one does.
+	// "catalog." label fits whenever that one does, and so does a tool
+	// session's "t-<id>.", which is held to the same 63-octet label.
 	maxGatewayDomainLen = 253 - 64
 	// maxGatewayUpstreamHostLen is the 253-octet limit of a whole DNS name.
 	maxGatewayUpstreamHostLen = 253
@@ -217,8 +218,23 @@ type CatalogUpstream struct {
 // IPv4 address and a TCP port. Envoy rejects a whole cluster update over one
 // bad endpoint, so an invalid one must never reach it.
 func (u CatalogUpstream) Valid() bool {
-	return u.Port > 0 && u.Port <= 65535 &&
-		len(u.Host) <= maxGatewayUpstreamHostLen && gatewayUpstreamHostPattern.MatchString(u.Host)
+	return validGatewayUpstream(u.Host, u.Port)
+}
+
+// validGatewayUpstream is the endpoint check every rendered cluster passes: a
+// lowercase DNS name or IPv4 address of at most 253 octets and a TCP port.
+func validGatewayUpstream(host string, port int) bool {
+	return port > 0 && port <= 65535 &&
+		len(host) <= maxGatewayUpstreamHostLen && gatewayUpstreamHostPattern.MatchString(host)
+}
+
+// GatewayRoutes is one render of the gateway's routes and clusters: RDS and
+// CDS are Envoy DiscoveryResponses as JSON, and the skipped lists name the
+// warehouses and tool sessions left out because they cannot be routed.
+type GatewayRoutes struct {
+	RDS, CDS          []byte
+	SkippedWarehouses []string
+	SkippedTools      []string
 }
 
 // discoveryResponse is an Envoy DiscoveryResponse as JSON.
@@ -234,14 +250,15 @@ type routeConfiguration struct {
 }
 
 type virtualHost struct {
-	Name                 string                `json:"name"`
-	Domains              []string              `json:"domains"`
-	Routes               []route               `json:"routes"`
-	TypedPerFilterConfig typedPerFilterConfigs `json:"typed_per_filter_config"`
+	Name                 string                 `json:"name"`
+	Domains              []string               `json:"domains"`
+	Routes               []route                `json:"routes"`
+	TypedPerFilterConfig *typedPerFilterConfigs `json:"typed_per_filter_config,omitempty"`
 }
 
 // typedPerFilterConfigs is keyed by the HTTP filter name the gateway's
-// listener registers its CORS filter under.
+// listener registers its CORS filter under. A virtual host without one has
+// no CORS policy, so the CORS filter admits no cross-origin read of it.
 type typedPerFilterConfigs struct {
 	CORS corsPolicy `json:"envoy.filters.http.cors"`
 }
@@ -266,6 +283,7 @@ type route struct {
 	Action                 *routeAction    `json:"route,omitempty"`
 	DirectResponse         *directResponse `json:"direct_response,omitempty"`
 	RequestHeadersToRemove []string        `json:"request_headers_to_remove,omitempty"`
+	TypedPerFilterConfig   *routeFilters   `json:"typed_per_filter_config,omitempty"`
 }
 
 // routeMatch carries exactly one of a prefix, an exact path or a regex.
@@ -294,8 +312,10 @@ type directResponse struct {
 }
 
 type routeAction struct {
-	Cluster string `json:"cluster"`
-	Timeout string `json:"timeout"`
+	Cluster        string          `json:"cluster"`
+	Timeout        string          `json:"timeout"`
+	IdleTimeout    string          `json:"idle_timeout,omitempty"`
+	UpgradeConfigs []upgradeConfig `json:"upgrade_configs,omitempty"`
 }
 
 type cluster struct {
@@ -346,36 +366,40 @@ func ValidGatewayWarehouseID(id string) bool {
 	return len(id) <= maxGatewayWarehouseIDLen && gatewayWarehouseIDPattern.MatchString(id)
 }
 
-// RenderGatewayRoutes renders the gateway's routes (rds) and clusters (cds)
+// RenderGatewayRoutes renders the gateway's routes (RDS) and clusters (CDS)
 // for ups, one virtual host and one cluster per warehouse, plus one of each
-// for the catalog when catalog is non-nil. Both are Envoy DiscoveryResponses
-// as JSON.
+// for the catalog when catalog is non-nil and one of each per tool session.
+// Both are Envoy DiscoveryResponses as JSON.
 //
 // The last virtual host is a default that never reaches an upstream: it
 // routes to a cluster with no endpoints, so a Host that names no known
-// warehouse gets Envoy's 503. Every virtual host carries a CORS policy that
-// admits workspaceOrigin and no other origin, so a browser can read that 503
-// too.
+// warehouse gets Envoy's 503. Every virtual host but a tool session's carries
+// a CORS policy that admits workspaceOrigin and no other origin, so a browser
+// can read that 503 too. A tool session's has none: its UI is same-origin
+// with itself and admits no cross-origin read.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
-// skipped, so one bad ID never takes down every other warehouse's route. A
-// catalog that is not Valid is an error. The warehouses are sorted by ID and
-// the catalog comes after them, and the version is a hash of the content, so
-// the same input always renders byte-identical output and an unchanged one
+// SkippedWarehouses, so one bad ID never takes down every other warehouse's
+// route; tool sessions that cannot be routed are left out the same way and
+// returned in SkippedTools. A catalog that is not Valid is an error. The
+// warehouses are sorted by ID, the catalog comes after them and the tool
+// sessions, sorted by ID, after it, and the version is a hash of the content,
+// so the same input always renders byte-identical output and an unchanged one
 // never makes Envoy reload.
-func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte, skipped []string, err error) {
+func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream, tools []ToolUpstream) (GatewayRoutes, error) {
 	if err := validateGatewayInputs(domain, workspaceOrigin, catalog); err != nil {
-		return nil, nil, nil, err
+		return GatewayRoutes{}, err
 	}
 	valid, skipped := selectGatewayUpstreams(ups)
+	liveTools, skippedTools := selectGatewayTools(tools)
 	cors := gatewayCORSPolicy(workspaceOrigin)
 
 	routes := routeConfiguration{
 		Type:         gatewayRouteTypeURL,
 		Name:         gatewayRouteConfigName,
-		VirtualHosts: make([]virtualHost, 0, len(valid)+2),
+		VirtualHosts: make([]virtualHost, 0, len(valid)+len(liveTools)+2),
 	}
-	clusters := make([]cluster, 0, len(valid)+2)
+	clusters := make([]cluster, 0, len(valid)+len(liveTools)+2)
 	for _, u := range valid {
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayVirtualHost(domain, u.ID, cors))
 		clusters = append(clusters, gatewayCluster(gatewayHostPrefix+u.ID, u.Host, u.Port))
@@ -384,16 +408,19 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayCatalogVirtualHost(domain, workspaceOrigin))
 		clusters = append(clusters, gatewayCluster(gatewayCatalogName, catalog.Host, catalog.Port))
 	}
+	routes.VirtualHosts, clusters = appendGatewayTools(routes.VirtualHosts, clusters, domain, liveTools)
 	routes.VirtualHosts = append(routes.VirtualHosts, gatewayDefaultVirtualHost(cors))
 	clusters = append(clusters, gatewayUnroutedCluster())
 
-	if rds, err = encodeDiscoveryResponse([]routeConfiguration{routes}); err != nil {
-		return nil, nil, nil, err
+	out := GatewayRoutes{SkippedWarehouses: skipped, SkippedTools: skippedTools}
+	var err error
+	if out.RDS, err = encodeDiscoveryResponse([]routeConfiguration{routes}); err != nil {
+		return GatewayRoutes{}, err
 	}
-	if cds, err = encodeDiscoveryResponse(clusters); err != nil {
-		return nil, nil, nil, err
+	if out.CDS, err = encodeDiscoveryResponse(clusters); err != nil {
+		return GatewayRoutes{}, err
 	}
-	return rds, cds, skipped, nil
+	return out, nil
 }
 
 // validateGatewayInputs rejects a domain, origin or catalog that would put an
@@ -442,7 +469,7 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 			Match:  routeMatch{Prefix: "/"},
 			Action: &routeAction{Cluster: name, Timeout: gatewayRouteTimeout},
 		}},
-		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
+		TypedPerFilterConfig: &typedPerFilterConfigs{CORS: cors},
 	}
 }
 
@@ -451,7 +478,7 @@ func gatewayDefaultVirtualHost(cors corsPolicy) virtualHost {
 		Name:                 gatewayDefaultName,
 		Domains:              []string{"*"},
 		Routes:               []route{{Match: routeMatch{Prefix: "/"}, Action: &routeAction{Cluster: gatewayUnroutedName, Timeout: gatewayRouteTimeout}}},
-		TypedPerFilterConfig: typedPerFilterConfigs{CORS: cors},
+		TypedPerFilterConfig: &typedPerFilterConfigs{CORS: cors},
 	}
 }
 
@@ -487,7 +514,7 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},
-		TypedPerFilterConfig: typedPerFilterConfigs{CORS: gatewayCatalogCORSPolicy(workspaceOrigin)},
+		TypedPerFilterConfig: &typedPerFilterConfigs{CORS: gatewayCatalogCORSPolicy(workspaceOrigin)},
 	}
 }
 
