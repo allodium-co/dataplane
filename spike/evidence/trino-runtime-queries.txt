@@ -1,0 +1,6 @@
+('20261126_172652_00008_67ccq', '5d7c35dc-ca55-42a2-a6e6-b3ddf2fdfd0c', 'trino-sqlalchemy', 'RUNNING', 'select query_id, "user", source, state, substr(regexp_replace(query, c')
+('20261126_172513_00007_67ccq', '5d7c35dc-ca55-42a2-a6e6-b3ddf2fdfd0c', 'trino-sqlalchemy', 'FINISHED', '     SELECT current_user AS trino_user,            (SELECT count(*) FR')
+('20261126_172048_00006_67ccq', '5d7c35dc-ca55-42a2-a6e6-b3ddf2fdfd0c', 'trino-sqlalchemy', 'FINISHED', '     SELECT current_user AS trino_user,            (SELECT count(*) FR')
+('20261126_171947_00005_67ccq', '5d7c35dc-ca55-42a2-a6e6-b3ddf2fdfd0c', 'trino-sqlalchemy', 'FINISHED', '     SELECT current_user AS trino_user,            (SELECT count(*) FR')
+('20261126_171933_00004_67ccq', '5d7c35dc-ca55-42a2-a6e6-b3ddf2fdfd0c', 'trino-sqlalchemy', 'FAILED', '     SELECT current_user AS trino_user, count(*) AS nations     FROM t')
+('20261126_171715_00003_67ccq', '5d7c35dc-ca55-42a2-a6e6-b3ddf2fdfd0c', 'trino-sqlalchemy', 'FAILED', 'select query_id from system.runtime.queries where query like %(q)s ord')

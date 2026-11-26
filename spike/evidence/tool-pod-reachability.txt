@@ -1,0 +1,9 @@
+polaris:8181 (catalog, accepts unbound tokens)       blocked (TimeoutError)
+trino coordinator:8080 (accepts unbound tokens)      blocked (TimeoutError)
+gateway pod listener:8080 (via svc gateway:80)       blocked (TimeoutError)
+gateway-valkey:6379 (DPoP replay store)              blocked (TimeoutError)
+agent xds:18000                                      blocked (TimeoutError)
+ingress-nginx:443                                    CONNECTED
+keycloak (control plane ns):8080                     blocked (TimeoutError)
+kube-apiserver:443                                   CONNECTED
+internet 1.1.1.1:443                                 blocked (TimeoutError)
