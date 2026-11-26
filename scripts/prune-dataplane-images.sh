@@ -107,12 +107,11 @@ is_protected_tag() {
   grep -q "^$sha" <<<"$PROTECTED"
 }
 
-# The repository of repo:tag or repo@sha256:<digest>; empty for a bare
-# sha256:<id>, the name the node's runtime gives every image.
+# The repository of repo:tag or repo@sha256:<digest>.
 repo_of() {
   local ref=${1%%@*}
   if [[ ${ref##*/} == *:* ]]; then ref=${ref%:*}; fi
-  if [[ $ref != sha256 ]]; then echo "$ref"; fi
+  echo "$ref"
 }
 
 is_managed() { [[ $(repo_of "$1") =~ $IMAGE_REPOS ]]; }
@@ -132,7 +131,7 @@ stale() {
   local rows ref id kept_ids
   rows=$(cat)
   kept_ids=$(while read -r ref id; do
-    [[ -n $ref && -n $(repo_of "$ref") ]] || continue
+    [[ -n $ref ]] || continue
     if ! is_managed "$ref" || is_kept "$ref"; then echo "$id"; fi
   done <<<"$rows")
   while read -r ref id; do
@@ -141,12 +140,16 @@ stale() {
   done <<<"$rows"
 }
 
-# Every name on the node with its manifest digest, from ctr rather than
-# crictl: crictl lists an image once per tag and hides its digest names, so an
-# image whose tag moved to a newer build, left with only its digest name,
-# would never be listed.
+# Every name on the node with its image ID, the config digest crictl rmi
+# groups names by: each row's tag, and its digest name, which is how a tool
+# pod refers to the image and all an image whose tag moved to a newer build
+# has left. Either field may be <none>.
 node_images() {
-  podman exec "$NODE" ctr -n k8s.io images ls </dev/null | awk 'NR > 1 { print $1, $3 }'
+  podman exec "$NODE" crictl images --digests --no-trunc </dev/null |
+    awk 'NR > 1 {
+      if ($2 != "<none>") print $1 ":" $2, $4
+      if ($3 != "<none>") print $1 "@" $3, $4
+    }' | sort -u
 }
 
 # The host only ever has tags: podman build and save name no digest.
@@ -156,9 +159,12 @@ host_images() {
 }
 
 # Removed, or already gone with a sibling name the node removed before it.
+# A node that cannot be listed counts as refused, not as gone.
 remove_from_node() {
-  podman exec "$NODE" crictl rmi "$1" </dev/null >/dev/null 2>&1 ||
-    ! podman exec "$NODE" ctr -n k8s.io images ls -q "name==$1" </dev/null 2>/dev/null | grep -q .
+  local left
+  podman exec "$NODE" crictl rmi "$1" </dev/null >/dev/null 2>&1 && return 0
+  left=$(podman exec "$NODE" ctr -n k8s.io images ls -q "name==$1" </dev/null 2>/dev/null) &&
+    [[ -z $left ]]
 }
 remove_from_host() { podman rmi "$1" </dev/null >/dev/null 2>&1; }
 
