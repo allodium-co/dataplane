@@ -42,6 +42,15 @@ provider "helm" {
   }
 }
 
+# The cluster's CRDs, shared by every tenant on it. Each tier's cluster runs
+# one tenant, the one this root installs, so this root applies them too. A
+# tier that ever runs a second tenant on its cluster needs this block moved
+# to a cluster-level root applied before every tenant: destroying it deletes
+# every tenant's ClusterSpecs.
+module "crds" {
+  source = "../../modules/data-plane/modules/crds"
+}
+
 module "data_plane" {
   source = "../../modules/data-plane"
 
@@ -77,4 +86,8 @@ module "data_plane" {
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls
+
+  # The module refuses to upgrade over CRDs older than it needs, and reads
+  # them only after module.crds has applied them.
+  depends_on = [module.crds]
 }

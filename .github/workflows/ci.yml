@@ -2,7 +2,8 @@ name: CI
 
 # Pull-request and push-to-main checks for this repo: go build/vet/test/lint
 # and the CRAP gate, helm lint/unittest/template plus an evaluation of the
-# Spark admission policy's CEL, terraform fmt/validate, a
+# Spark admission policy's CEL, terraform fmt/validate plus a check that the
+# CRD copies in the chart and the module match, a
 # push-less docker build of every image (agent, spark-connect, marimo),
 # actionlint on this directory, and shellcheck on scripts/ and the images'
 # entrypoint scripts. One job per area, so a failure points at the right place.
@@ -221,6 +222,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history: check-crds compares each CRD with its version at
+          # the merge-base, which must be present locally.
+          fetch-depth: 0
+
+      # The CRDs ship in the agent chart and in the module's crds submodule.
+      # The copies must match, and a changed CRD must bump its schema
+      # revision. The base resolves as in the go job's lint_base step: the
+      # PR's target branch, or on a push the sha main pointed at before it.
+      # Same check as the tf section of gate.sh.
+      - name: Check CRD copies and schema revisions
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BASE="origin/$BASE_REF"
+          else
+            BASE="$BEFORE_SHA"
+          fi
+          bash scripts/check-crds.sh "$BASE"
 
       - uses: hashicorp/setup-terraform@v4
         with:

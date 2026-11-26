@@ -25,6 +25,18 @@ pins the Helm chart version pulled from the OCI registry; the `data-plane`
 module itself is sourced from the Terraform Registry with its own `version`
 pin in `main.tf`, and the two move together — bump both when upgrading.
 
+## Cluster CRDs
+
+`main.tf` also applies the cluster's CRDs with the module's `modules/crds`
+submodule, and the data-plane module depends on it, so each upgrade applies
+the new CRD schemas before the new agent. The CRDs are shared by every tenant
+on the cluster: this layout fits one tenant per cluster. If you run several
+tenants on one cluster, move `module "crds"` into a separate, cluster-level
+root and apply it before any tenant's. On a cluster first installed with
+module version 0.1.0, import the CRDs once before the first apply; see the
+module's `modules/crds/README.md` and its "Cluster CRDs and upgrades"
+section.
+
 ## Images
 
 The agent container image is pinned to the chart you install — the published

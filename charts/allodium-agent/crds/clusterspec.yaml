@@ -3,9 +3,14 @@ kind: CustomResourceDefinition
 metadata:
   name: clusterspecs.lakehouse.allodium.dev
   annotations:
-    # This CRD is installed automatically by `helm install`.
-    # For helm upgrade, apply manually: kubectl apply -f charts/allodium-agent/crds/
+    # Helm installs this CRD on first install only and never upgrades it. An
+    # upgrade applies it through the data-plane Terraform module's
+    # modules/crds submodule, which ships an identical copy, or with
+    # `kubectl apply --server-side`. The schema revision increases whenever
+    # this CRD changes; a tenant's install refuses a cluster whose revision is
+    # older than the one it ships.
     "helm.sh/resource-policy": keep
+    lakehouse.allodium.dev/schema-revision: "1"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced

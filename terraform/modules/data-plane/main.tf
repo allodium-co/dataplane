@@ -188,6 +188,54 @@ resource "helm_release" "pl_storage" {
   depends_on = [kubernetes_namespace.pl_storage]
 }
 
+locals {
+  # The schema revision of each CRD the agent this module installs was built
+  # against, read from the copies the crds submodule applies. Read from inside
+  # this module's own directory, so the module stands alone.
+  crd_manifests = [
+    for f in fileset("${path.module}/modules/crds/crds", "*.yaml") :
+    yamldecode(file("${path.module}/modules/crds/crds/${f}"))
+  ]
+  required_crd_revisions = {
+    for crd in local.crd_manifests :
+    crd.metadata.name => tonumber(crd.metadata.annotations["lakehouse.allodium.dev/schema-revision"])
+  }
+
+  # The CRDs on the cluster whose revision is lower than required. A CRD with
+  # no revision annotation, or one that isn't a number, predates revisions and
+  # counts as 0. An absent CRD is not stale: the compute chart's crds/ installs
+  # the current schema on the release's first install.
+  installed_crd_revisions = {
+    for name, found in data.kubernetes_resources.crd :
+    name => try(tonumber(found.objects[0].metadata.annotations["lakehouse.allodium.dev/schema-revision"]), 0)
+    if try(length(found.objects), 0) > 0
+  }
+  stale_crds = {
+    for name, installed in local.installed_crd_revisions :
+    name => { installed = installed, required = local.required_crd_revisions[name] }
+    if installed < local.required_crd_revisions[name]
+  }
+}
+
+# The CRDs are cluster-scoped and shared by every tenant on the cluster, so
+# this module can't own them: destroying one tenant would delete every
+# tenant's ClusterSpecs. Helm installs them on a first install only and never
+# upgrades them, and an old schema silently prunes the fields a newer agent
+# writes. So the module reads the revision on the cluster and refuses to
+# upgrade over a stale schema (the precondition on pl_compute); the crds
+# submodule is what upgrades them, once per cluster.
+#
+# A depends_on = [module.crds] on this module makes this read wait for the
+# CRDs. When they change in the same run, the read, and so the check, moves
+# from plan to apply time.
+data "kubernetes_resources" "crd" {
+  for_each = local.required_crd_revisions
+
+  api_version    = "apiextensions.k8s.io/v1"
+  kind           = "CustomResourceDefinition"
+  field_selector = "metadata.name=${each.key}"
+}
+
 resource "helm_release" "pl_compute" {
   name       = "allodium-dataplane-compute"
   repository = "oci://${var.chart_registry}"
@@ -370,6 +418,13 @@ resource "helm_release" "pl_compute" {
     precondition {
       condition     = !(local.vended && local.s3_endpoint_is_aws && var.s3_role_arn == "")
       error_message = "s3_endpoint is an AWS endpoint and storage_credential_mode is \"vended\", but s3_role_arn is empty. AWS STS vends credentials scoped to a table only by assuming a role: set s3_role_arn to an IAM role that can read and write s3_bucket and that s3_access_key may assume. For a store where Polaris cannot vend credentials, set storage_credential_mode = \"catalog_only\" instead; the warehouses then read files with the bucket-wide key, unscoped."
+    }
+    # Helm never upgrades the CRDs, so an upgrade over a stale schema would
+    # run the new agent against CRDs that drop its new fields. See
+    # data.kubernetes_resources.crd.
+    precondition {
+      condition     = length(local.stale_crds) == 0
+      error_message = "The cluster's CRDs are older than this module needs: ${join("; ", [for name, r in local.stale_crds : "${name} has schema revision ${r.installed}, this module requires ${r.required}"])}. Upgrading over them would silently drop the fields the new agent uses. Apply this module's modules/crds submodule for the cluster first (once per cluster; on a cluster first installed by Helm, import the CRDs into it first, see modules/crds/README.md), and add depends_on = [module.crds] to this module so this check reads the CRDs after they are applied. Alternatively, whoever owns the cluster's CRDs applies them with: kubectl apply --server-side --force-conflicts --field-manager=allodium-dataplane-crds -f <the CRDs>."
     }
   }
 
