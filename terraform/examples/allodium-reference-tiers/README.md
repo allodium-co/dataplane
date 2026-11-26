@@ -48,6 +48,33 @@ No secrets backend is prescribed or wired here. However dev/uat tfvars values ar
 supplied at apply time (plain file, CI-injected, or otherwise) is entirely up to whoever
 runs this — same as the customer path.
 
+## Cluster CRDs
+
+`main.tf` also applies the cluster's CRDs (`module "crds"`, the data-plane module's
+`modules/crds` submodule), and the data-plane module depends on it, so each apply brings
+the CRD schemas up to date before the agent that needs them. The CRDs are cluster-scoped
+and shared by every tenant on a cluster, which fits here only because each tier's cluster
+runs exactly one tenant, the one this root installs. If a tier's cluster ever runs a
+second tenant, move `module "crds"` into a separate cluster-level root, applied before
+any tenant's, and never keep it in a root applied once per tenant: destroying it deletes
+the CRDs and every tenant's ClusterSpecs and TenantSpecs with them.
+
+The existing dev and uat clusters got their CRDs from Helm, when the compute chart was
+first installed. Before the first apply that includes `module "crds"`, import them once
+into that tier's state, with the same `-var-file` as the apply:
+
+```bash
+terraform import -var-file=dev.tfvars 'module.crds.kubernetes_manifest.crd["clusterspec.yaml"]' \
+  'apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=clusterspecs.lakehouse.allodium.dev'
+terraform import -var-file=dev.tfvars 'module.crds.kubernetes_manifest.crd["tenantspec.yaml"]' \
+  'apiVersion=apiextensions.k8s.io/v1,kind=CustomResourceDefinition,name=tenantspecs.lakehouse.allodium.dev'
+```
+
+Without the import, the apply fails creating CRDs that already exist. The next apply
+then takes the CRDs over and upgrades their schemas in place, keeping every existing
+ClusterSpec and TenantSpec. See `terraform/modules/data-plane/modules/crds/README.md`
+for the details and for removing the module without deleting the CRDs.
+
 ## Which variables differ per tier vs stay fixed
 
 Every variable in `variables.tf` is tagged `[tier-specific]` or `[structural]` inline; the

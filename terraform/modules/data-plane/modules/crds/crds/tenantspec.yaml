@@ -1,0 +1,89 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: tenantspecs.lakehouse.allodium.dev
+  annotations:
+    # Helm installs this CRD on first install only and never upgrades it. An
+    # upgrade applies it through the data-plane Terraform module's
+    # modules/crds submodule, or with `kubectl apply --server-side`. Bump the
+    # schema revision whenever this CRD changes, and keep the copy in
+    # terraform/modules/data-plane/modules/crds/crds/ identical
+    # (scripts/check-crds.sh checks both).
+    "helm.sh/resource-policy": keep
+    lakehouse.allodium.dev/schema-revision: "1"
+spec:
+  group: lakehouse.allodium.dev
+  scope: Cluster
+  names:
+    plural: tenantspecs
+    singular: tenantspec
+    kind: TenantSpec
+    shortNames: [tspec]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Tenant
+          type: string
+          jsonPath: .spec.tenantId
+        - name: Subdomain
+          type: string
+          jsonPath: .spec.subdomain
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [tenantId, subdomain]
+              properties:
+                tenantId:
+                  type: string
+                  description: Stable opaque identifier for this tenant.
+                subdomain:
+                  type: string
+                  description: Subdomain under which this tenant's data plane is reachable.
+                controlPlaneUrl:
+                  type: string
+                  description: gRPC URL of the control plane endpoint for this tenant.
+                identity:
+                  type: object
+                  description: Token validation parameters. Embedded so the data plane can validate JWTs without calling the control plane at runtime.
+                  properties:
+                    issuer:
+                      type: string
+                      description: Expected JWT iss claim (Keycloak issuer URL for this tenant's realm).
+                    audience:
+                      type: string
+                      description: Expected JWT aud claim.
+                    jwks:
+                      type: object
+                      description: Embedded JWKS public key set (RFC 7517). Rotated by updating this field — no live fetch.
+                      properties:
+                        keys:
+                          type: array
+                          items:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                            description: A single JWK entry (kty, use, kid, n, e, etc.).
+                policies:
+                  type: object
+                  description: Resource and operational policy caps for this tenant.
+                  properties:
+                    maxCpuCores:
+                      type: integer
+                      minimum: 0
+                      description: Maximum CPU cores the data plane may allocate across all compute workloads.
+                    maxMemoryGb:
+                      type: integer
+                      minimum: 0
+                      description: Maximum memory (GiB) across all compute workloads.
+                    idleTimeoutSeconds:
+                      type: integer
+                      minimum: 0
+                      description: Idle period after which the reconciler shuts down running compute clusters.

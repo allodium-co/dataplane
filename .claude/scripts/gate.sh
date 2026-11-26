@@ -147,6 +147,11 @@ TF_SKIP=(
 )
 
 run_tf() {
+  # The CRDs ship in the chart and in the module's crds submodule; the copies
+  # must match and a changed CRD must bump its revision. Same as ci.yml.
+  step "check-crds (base $LINT_BASE)"
+  scripts/check-crds.sh "$LINT_BASE" || fail "check-crds"
+
   step "terraform fmt -check"
   terraform fmt -check -recursive terraform || fail "terraform fmt (run: terraform fmt -recursive terraform)"
 

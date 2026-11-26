@@ -41,6 +41,10 @@ control-plane credential.
   and so does Trino in `catalog_only` mode; see "Storage credentials" below.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle.
+- Not the cluster's CRDs (`clusterspecs.lakehouse.allodium.dev` and
+  `tenantspecs.lakehouse.allodium.dev`) after the first install. They are
+  shared by every tenant on the cluster; the `modules/crds` submodule applies
+  and upgrades them. See "Cluster CRDs and upgrades" below.
 
 Both charts are pulled from an OCI registry (`chart_registry`) at a pinned
 version (`chart_version`) — never a local chart tree, so this module has no
@@ -54,6 +58,9 @@ filesystem dependency on anything outside itself.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces and ValidatingAdmissionPolicies and their bindings, all
   cluster-scoped.
+- The credentials the Kubernetes provider uses must be able to list
+  `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
+  CRD schema check (see "Cluster CRDs and upgrades" below).
 - A CNI that enforces NetworkPolicy.
 - An S3-compatible object store reachable from the cluster at fixed
   addresses (`object_store_cidrs`), an existing bucket in it, and an access
@@ -116,6 +123,66 @@ provider "helm" {
   }
 }
 ```
+
+## Cluster CRDs and upgrades
+
+The agent stores the warehouses and Spark Connect clusters your users create
+as ClusterSpec resources. Their CRD and the TenantSpec CRD are
+cluster-scoped and shared by every tenant on the cluster, so this module
+does not own them: destroying one tenant would delete every tenant's
+resources. Helm installs them with the compute chart's first install and
+never upgrades them, so a cluster keeps the schema of its first install
+until something else applies a newer one. A stale schema silently drops the
+fields a newer agent writes.
+
+The [`modules/crds`](modules/crds/README.md) submodule applies and upgrades
+the CRDs. Apply it **once per cluster**, before the data-plane module of any
+tenant, keep it on the same version as this module, and make each tenant
+depend on it:
+
+```hcl
+module "crds" {
+  source  = "allodium-co/allodium-dataplane/kubernetes//modules/crds"
+  version = "0.2.0"
+}
+
+module "data_plane" {
+  source  = "allodium-co/allodium-dataplane/kubernetes"
+  version = "0.2.0"
+
+  # ... the tenant's inputs ...
+
+  depends_on = [module.crds]
+}
+```
+
+If each tenant on a cluster has its own Terraform root, put `modules/crds`
+in a separate, cluster-level root instead, and apply it before any tenant's.
+Never put it in a root that is applied once per tenant.
+
+Each CRD carries a `lakehouse.allodium.dev/schema-revision` annotation that
+increases whenever the CRD changes. At plan time this module reads the
+revision on the cluster and compares it with the one it was built against.
+When a CRD on the cluster is older (a CRD without the annotation counts as
+revision 0), the plan fails before anything is installed, naming each stale
+CRD with its installed and required revision: upgrading would run the new
+agent against a schema that drops its new fields. Apply `modules/crds` for
+the cluster first, or have whoever owns the cluster's CRDs apply them with
+`kubectl apply --server-side --force-conflicts --field-manager=allodium-dataplane-crds`.
+A CRD that is not on the cluster yet passes the check, since the compute
+chart installs the current one on its first install.
+
+With `depends_on = [module.crds]`, when the CRDs change in the same run the
+check reads them only after they are applied, so it runs at apply time
+rather than at plan time.
+
+### Upgrading from 0.1.0 or a Helm-installed cluster
+
+A cluster installed by module version 0.1.0, or by a plain `helm install` of
+the charts, already has the CRDs, without a schema revision. Before the
+first apply of `modules/crds`, import each CRD once into the state of the
+root that holds it; the submodule's README gives the [import commands](modules/crds/README.md#upgrading-a-cluster-first-installed-by-helm).
+Until then, an upgrade of this module on that cluster fails the CRD check.
 
 ## Inputs
 
@@ -356,4 +423,5 @@ shows why, one pod per attempt; the Job and its pods are kept for a day.
 This module and the charts it installs are released together under one
 version number: module `0.1.0` is built and tested against charts `0.1.0`.
 Set `chart_version` to the same value as the module's `version`, and bump
-both together when you upgrade.
+both together when you upgrade. Upgrade the cluster's `modules/crds` to the
+same version first (see "Cluster CRDs and upgrades").
