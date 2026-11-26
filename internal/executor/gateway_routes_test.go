@@ -424,3 +424,112 @@ func TestSyncWarehouseRoutes_EmptyOriginWithDomainIsAnError(t *testing.T) {
 		t.Errorf("published %d renders, want none", len(g.publishes))
 	}
 }
+
+const (
+	gwToolServicesPath = "/api/v1/namespaces/compute/services?labelSelector=app=tool-session,managed-by=platform-agent"
+	gwToolA            = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+	gwToolB            = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+)
+
+// toolServicesJSON is a tool session Service list: one Service per session,
+// owned by owner-<first letter>, plus one without a session label.
+func toolServicesJSON(ids ...string) []byte {
+	items := []map[string]any{{"metadata": map[string]any{"name": "stray", "labels": map[string]string{"app": "tool-session"}}}}
+	for _, id := range ids {
+		items = append(items, map[string]any{
+			"metadata": map[string]any{
+				"name":        "t-" + id,
+				"labels":      map[string]string{"app": "tool-session", "managed-by": "platform-agent", "tool-session-id": id},
+				"annotations": map[string]string{"allodium.dev/tool-owner-sub": "owner-" + id[:1]},
+			},
+			"spec": map[string]any{"ports": []map[string]any{{"name": "http", "port": 2718, "targetPort": "http"}}},
+		})
+	}
+	b, _ := json.Marshal(map[string]any{"items": items})
+	return b
+}
+
+func TestSyncWarehouseRoutes_RoutesToolSessions(t *testing.T) {
+	f := &fakeK8s{getByPath: map[string]fakeGetResp{
+		gwServicesPath:     {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+		gwToolServicesPath: {body: toolServicesJSON(gwToolB, gwToolA), status: http.StatusOK},
+	}}
+	g := &fakeGateway{}
+	if err := newGatewayExecutor(f, g).SyncWarehouseRoutes(context.Background()); err != nil {
+		t.Fatalf("SyncWarehouseRoutes: %v", err)
+	}
+	if len(g.publishes) != 1 {
+		t.Fatalf("publishes = %d, want 1", len(g.publishes))
+	}
+
+	tools := []domain.ToolUpstream{
+		{SessionID: gwToolB, OwnerSub: "owner-b", Host: "t-" + gwToolB + ".compute.svc.cluster.local", Port: 2718},
+		{SessionID: gwToolA, OwnerSub: "owner-a", Host: "t-" + gwToolA + ".compute.svc.cluster.local", Port: 2718},
+	}
+	ups := []domain.WarehouseUpstream{{ID: gwWarehouseA, Host: whShortName(gwWarehouseA) + ".compute.svc.cluster.local", Port: trinoPort}}
+	want, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, nil, tools)
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	got := g.publishes[0]
+	if got.rds != string(want.RDS) || got.cds != string(want.CDS) {
+		t.Errorf("published routes do not match the render with tools:\n%s\n%s", got.rds, got.cds)
+	}
+	for _, host := range []string{`"t-` + gwToolA + `.` + gwDomain + `"`, `"t-` + gwToolB + `.` + gwDomain + `"`} {
+		if !strings.Contains(got.rds, host) {
+			t.Errorf("rds has no virtual host %s", host)
+		}
+	}
+	if !reflect.DeepEqual(got.warehouseIDs, []string{gwWarehouseA}) {
+		t.Errorf("warehouse IDs = %v, want only the warehouse", got.warehouseIDs)
+	}
+}
+
+// Warehouse routes never share fate with tool routes: when the tool session
+// Services cannot be listed, the warehouses are still routed.
+func TestSyncWarehouseRoutes_ToolListFailureKeepsWarehouseRoutes(t *testing.T) {
+	cases := []struct {
+		name  string
+		tools fakeGetResp
+	}{
+		{name: "list error", tools: fakeGetResp{err: errors.New("connection refused")}},
+		{name: "list non-200", tools: fakeGetResp{status: http.StatusForbidden}},
+		{name: "list undecodable", tools: fakeGetResp{body: []byte("{"), status: http.StatusOK}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{
+				gwServicesPath:     {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+				gwToolServicesPath: tc.tools,
+			}}
+			g := &fakeGateway{}
+			if err := newGatewayExecutor(f, g).SyncWarehouseRoutes(context.Background()); err != nil {
+				t.Fatalf("SyncWarehouseRoutes: %v", err)
+			}
+			if len(g.publishes) != 1 {
+				t.Fatalf("publishes = %d, want 1", len(g.publishes))
+			}
+			got, want := g.publishes[0], rendered(t, nil, gwWarehouseA)
+			if got.rds != want.rds || got.cds != want.cds {
+				t.Errorf("published routes do not match the warehouse-only render:\n%s", got.rds)
+			}
+		})
+	}
+}
+
+// A Service the renderer cannot route, with no owner or no port, is skipped
+// and the rest are routed.
+func TestToolUpstreams_PassesUnroutableServicesOn(t *testing.T) {
+	body, _ := json.Marshal(map[string]any{"items": []map[string]any{
+		{"metadata": map[string]any{"labels": map[string]string{"tool-session-id": gwToolA}}},
+	}})
+	f := &fakeK8s{getByPath: map[string]fakeGetResp{gwToolServicesPath: {body: body, status: http.StatusOK}}}
+	got, err := newGatewayExecutor(f, &fakeGateway{}).toolUpstreams(context.Background())
+	if err != nil {
+		t.Fatalf("toolUpstreams: %v", err)
+	}
+	want := []domain.ToolUpstream{{SessionID: gwToolA, Host: "t-" + gwToolA + ".compute.svc.cluster.local"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("toolUpstreams = %+v, want %+v", got, want)
+	}
+}

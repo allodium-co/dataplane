@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/dataplane/internal/executor"
 )
 
@@ -196,6 +197,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	if err != nil {
 		return executor.Config{}, err
 	}
+	toolCatalog, err := domain.ParseToolCatalog(getenv("TOOL_CATALOG"))
+	if err != nil {
+		return executor.Config{}, fmt.Errorf("invalid TOOL_CATALOG: %w", err)
+	}
 
 	return executor.Config{
 		SparkImage:             getenv("SPARK_IMAGE"),
@@ -257,6 +262,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// The workspace UI's origin, the one origin the gateway's CORS
 		// policy admits. Validated when the routes are rendered.
 		GatewayWorkspaceOrigin: getenv("GATEWAY_WORKSPACE_ORIGIN"),
+		// The tools users may start sessions of, as the agent chart renders
+		// them. Unset offers none. Each entry is checked when a session asks
+		// for it, so a bad entry fails that tool's sessions, not startup.
+		ToolCatalog: toolCatalog,
 	}, nil
 }
 

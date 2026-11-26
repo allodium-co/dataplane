@@ -144,12 +144,12 @@ func (s *SpecStore) createSpec(ctx context.Context, spec *clusterspec.ClusterSpe
 // clearableSpecLists are the top-level list fields, tagged `omitempty` in both
 // clusterspec.ClusterSpec and the ClusterStatus, that an update must be able
 // to empty. Under JSON merge patch (RFC 7396) an omitted key keeps its old
-// value, so without an explicit [] stopping the last warehouse or Spark
-// cluster never reached the CR's spec (ALL-185), and its stale entry stayed
-// in .status reporting "running" to the control plane forever. Nested
+// value, so without an explicit [] removing the last warehouse, Spark cluster
+// or tool session would never reach the CR's spec, and its stale entry would
+// stay in .status reporting "running" to the control plane forever. Nested
 // omitempty fields (e.g. SparkClusterSpec.Packages) need no entry: they live
 // inside list elements, and merge patch replaces a list wholesale.
-var clearableSpecLists = []string{"warehouses", "sparkClusters"}
+var clearableSpecLists = []string{"warehouses", "sparkClusters", "toolSessions"}
 
 // specMergePatch builds the merge-patch body for .spec. It serializes spec as
 // the contract defines it — so a field added to the contract later still

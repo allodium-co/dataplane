@@ -15,6 +15,7 @@ const (
 
 	waitingForGatewayMessage = "waiting for the gateway to route the warehouse"
 	restartingStaleMessage   = "restarting to apply the agent's current configuration"
+	restartingEndedPrefix    = "restarting: "
 )
 
 type ReconcilerConfig struct {
@@ -136,6 +137,14 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	// An unchanged set costs two reads and no write.
 	r.syncRoutes(ctx)
 	status.SparkClusters = r.reconcileSparkClusters(ctx, spec.SparkClusters)
+	var toolsPresent bool
+	status.ToolSessions, toolsPresent = r.reconcileToolSessions(ctx, spec.ToolSessions)
+	// And again once tool sessions have converged, so a session started or
+	// stopped in this pass gets its host in this pass. A data plane with no
+	// sessions, desired or running, skips it.
+	if toolsPresent {
+		r.syncRoutes(ctx)
+	}
 
 	if err := r.store.PatchStatus(ctx, status); err != nil {
 		slog.Warn("reconciler: patch status failed", "err", err)
@@ -143,7 +152,8 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 
 	slog.Info("reconciler: reconcile done",
 		"warehouses", len(status.Warehouses),
-		"spark_clusters", len(status.SparkClusters))
+		"spark_clusters", len(status.SparkClusters),
+		"tool_sessions", len(status.ToolSessions))
 }
 
 // syncRoutes refreshes the gateway's routes. A failure only means stale routes
@@ -200,6 +210,89 @@ func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkCl
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
 	}
 	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
+}
+
+// reconcileToolSessions stops every session that has a pod but is no longer
+// in the spec, then converges each desired session. It reports false when
+// there was nothing to do: no session desired and none running.
+func (r *Reconciler) reconcileToolSessions(ctx context.Context, desired []domain.ToolSessionSpec) ([]domain.ToolSessionStatus, bool) {
+	existing := r.workload.ToolSessionIDs(ctx)
+	if len(desired) == 0 && len(existing) == 0 {
+		return nil, false
+	}
+
+	desiredIDs := make(map[string]struct{}, len(desired))
+	for _, s := range desired {
+		desiredIDs[s.ID] = struct{}{}
+	}
+	for _, id := range existing {
+		if _, ok := desiredIDs[id]; !ok {
+			slog.Info("reconciler: stopping removed tool session", "id", id)
+			if err := r.workload.EnsureToolSessionStopped(ctx, id); err != nil {
+				slog.Warn("reconciler: stop removed tool session failed", "id", id, "err", err)
+			}
+		}
+	}
+
+	statuses := make([]domain.ToolSessionStatus, 0, len(desired))
+	for _, s := range desired {
+		statuses = append(statuses, r.reconcileToolSession(ctx, s))
+	}
+	return statuses, true
+}
+
+// reconcileToolSession stops a session the spec wants stopped, and converges
+// any other towards running; a desired phase the contract does not allow is
+// refused when the session is started.
+func (r *Reconciler) reconcileToolSession(ctx context.Context, s domain.ToolSessionSpec) domain.ToolSessionStatus {
+	if s.DesiredPhase == clusterspec.PhaseStopped {
+		return r.stopToolSession(ctx, s.ID)
+	}
+	return r.runToolSession(ctx, s)
+}
+
+// stopToolSession stops the session on every pass rather than only when it
+// has a pod, so a Service whose pod is already gone is removed too.
+func (r *Reconciler) stopToolSession(ctx context.Context, id string) domain.ToolSessionStatus {
+	if err := r.workload.EnsureToolSessionStopped(ctx, id); err != nil {
+		return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseStopped}
+}
+
+func (r *Reconciler) runToolSession(ctx context.Context, s domain.ToolSessionSpec) domain.ToolSessionStatus {
+	phase, message, err := r.workload.ToolSessionPhase(ctx, s.ID)
+	if err != nil {
+		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	switch phase {
+	case clusterspec.PhaseStopped:
+		slog.Info("reconciler: starting tool session", "id", s.ID, "tool", s.Tool, "size", s.Size)
+		if err := r.workload.EnsureToolSessionRunning(ctx, s); err != nil {
+			return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseError, Message: err.Error()}
+		}
+		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseStarting}
+	case clusterspec.PhaseRunning:
+		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseRunning}
+	case clusterspec.PhaseError:
+		return r.restartEndedToolSession(ctx, s.ID, message)
+	}
+	return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseStarting}
+}
+
+// restartEndedToolSession stops a session whose pod has ended. With
+// restartPolicy Always a pod only ends when the node removes it, such as on
+// eviction or node loss, so the session is wanted and is brought back rather
+// than left in error. It is only stopped here: the next pass reads it as
+// stopped and the normal start path recreates it, where starting it in this
+// pass would race the create against the delete still in progress. The
+// user's volume is kept.
+func (r *Reconciler) restartEndedToolSession(ctx context.Context, id, message string) domain.ToolSessionStatus {
+	slog.Info("reconciler: restarting tool session whose pod ended", "id", id, "reason", message)
+	if err := r.workload.EnsureToolSessionStopped(ctx, id); err != nil {
+		return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseStarting, Message: restartingEndedPrefix + message}
 }
 
 func (r *Reconciler) reconcileWarehouses(ctx context.Context, desired []domain.WarehouseSpec) []domain.WarehouseStatus {

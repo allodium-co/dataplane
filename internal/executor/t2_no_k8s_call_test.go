@@ -117,3 +117,75 @@ func TestT2_ValidSparkClusterSpec_MakesK8sCalls(t *testing.T) {
 		t.Error("valid spec must produce k8s POST calls to create resources")
 	}
 }
+
+// A tool session is validated, resolved against the catalog and checked for
+// the gateway before any k8s call, so a session that cannot run creates
+// nothing, not even a read.
+func TestT2_UnrunnableToolSession_NoK8sCalls(t *testing.T) {
+	withSpec := func(mutate func(*domain.ToolSessionSpec)) domain.ToolSessionSpec {
+		s := validToolSpec()
+		mutate(&s)
+		return s
+	}
+	cases := []struct {
+		name string
+		spec domain.ToolSessionSpec
+		cfg  func(*Config)
+	}{
+		{name: "invalid ID", spec: withSpec(func(s *domain.ToolSessionSpec) { s.ID = "short" })},
+		{name: "no owner", spec: withSpec(func(s *domain.ToolSessionSpec) { s.OwnerSub = "" })},
+		{name: "invalid desired phase", spec: withSpec(func(s *domain.ToolSessionSpec) { s.DesiredPhase = "paused" })},
+		{name: "unknown tool", spec: withSpec(func(s *domain.ToolSessionSpec) { s.Tool = "rstudio" })},
+		{name: "unknown size", spec: withSpec(func(s *domain.ToolSessionSpec) { s.Size = "huge" })},
+		{name: "tool with no image", spec: withSpec(func(s *domain.ToolSessionSpec) { s.Tool = "jupyter" })},
+		{name: "image not pinned by digest", spec: validToolSpec(), cfg: func(c *Config) {
+			e := c.ToolCatalog.Catalog["marimo"]
+			e.Image = "ghcr.io/example/marimo:latest"
+			c.ToolCatalog.Catalog["marimo"] = e
+		}},
+		{name: "empty catalog", spec: validToolSpec(), cfg: func(c *Config) { c.ToolCatalog = domain.ToolCatalog{} }},
+		{name: "no gateway domain", spec: validToolSpec(), cfg: func(c *Config) { c.GatewayDomain = "" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := toolCfg()
+			if tc.cfg != nil {
+				tc.cfg(&cfg)
+			}
+			fake := &recordingK8s{}
+			if err := newWithClient(cfg, fake).EnsureToolSessionRunning(context.Background(), tc.spec); err == nil {
+				t.Fatal("expected an error, got nil")
+			}
+			if n := len(fake.gets) + len(fake.posts) + len(fake.deletes) + len(fake.patches); n != 0 {
+				t.Errorf("unrunnable session must make no k8s call: gets=%v posts=%v deletes=%v patches=%v",
+					fake.gets, fake.posts, fake.deletes, fake.patches)
+			}
+		})
+	}
+}
+
+// An ID the contract refuses never shapes a request path, whether the
+// session is being observed or stopped.
+func TestT2_InvalidToolSessionID_NoK8sCalls(t *testing.T) {
+	fake := &recordingK8s{}
+	e := newWithClient(toolCfg(), fake)
+	if _, _, err := e.ToolSessionPhase(context.Background(), "../../secrets/x"); err == nil {
+		t.Error("ToolSessionPhase: expected an error for an invalid ID")
+	}
+	if err := e.EnsureToolSessionStopped(context.Background(), "../../secrets/x"); err == nil {
+		t.Error("EnsureToolSessionStopped: expected an error for an invalid ID")
+	}
+	if n := len(fake.gets) + len(fake.posts) + len(fake.deletes) + len(fake.patches); n != 0 {
+		t.Errorf("invalid ID must make no k8s call: gets=%v deletes=%v", fake.gets, fake.deletes)
+	}
+}
+
+func TestT2_ValidToolSession_MakesK8sCalls(t *testing.T) {
+	f := startFake(http.StatusNotFound)
+	if err := newWithClient(toolCfg(), f).EnsureToolSessionRunning(context.Background(), validToolSpec()); err != nil {
+		t.Fatalf("valid tool session should start with fake k8s: %v", err)
+	}
+	if len(f.posts) == 0 {
+		t.Error("valid tool session must produce k8s POST calls")
+	}
+}
