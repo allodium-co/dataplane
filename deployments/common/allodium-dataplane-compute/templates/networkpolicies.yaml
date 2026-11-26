@@ -59,7 +59,10 @@ is.
 {{- if .Values.networkPolicy.enabled }}
 # Enforce the cp/dp boundary for this tenant namespace.
 # Applied automatically by 'make up-tenant' via the allodium-dataplane-compute umbrella chart.
-# Requires a CNI that enforces NetworkPolicy (Calico, installed by 'make cluster').
+# Requires a CNI that enforces NetworkPolicy, including on traffic from a pod to
+# its own node's address. kind's default CNI, kindnet, does not police that
+# traffic, so on kind every pod reaches the API server and the kubelet on its
+# node regardless of these policies.
 
 # 1. Default-deny all egress — baseline; specific rules below open only what's needed.
 apiVersion: networking.k8s.io/v1
@@ -324,7 +327,8 @@ spec:
 #    Calico evaluates egress against the post-DNAT apiserver endpoint, so the
 #    values list the endpoint CIDR(s) (node network in kind; control-plane/LB CIDR
 #    in production), not the service ClusterIP. Only the agent pod gets this — all
-#    other data-plane pods stay denied.
+#    other data-plane pods stay denied, where the CNI polices pod-to-own-node
+#    traffic (see the note at the top of this file).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
