@@ -81,14 +81,14 @@ tests:
     # Workers stay unselected without the lockdown: nothing isolates them, so
     # coordinators reach them, and they serve no client queries. The gateway
     # itself needs no allow and no egress rule without default-deny. Polaris
-    # stays behind the gateway, like the coordinators, and only the gateway
-    # may reach the agent's xDS port.
+    # stays behind the gateway, like the coordinators, only the gateway
+    # may reach the agent's xDS port, and tool session pods stay isolated.
     set:
       <<: *base
       networkPolicy.enabled: false
     asserts:
       - hasDocuments:
-          count: 5
+          count: 6
       - equal:
           path: metadata.name
           value: spark-connect-internal-port
@@ -109,6 +109,10 @@ tests:
           path: metadata.name
           value: allow-agent-xds-ingress
         documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: tool-session-isolation
+        documentIndex: 5
 
   - it: still admits only warehouse pods to workers with the gateway on
     # Workers are not a client entry point, so the gateway is not a source.

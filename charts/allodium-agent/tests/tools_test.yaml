@@ -1,0 +1,93 @@
+suite: tool catalog
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: passes the default catalog to the agent as TOOL_CATALOG JSON
+    # The agent parses exactly these keys. marimo is listed with its port and
+    # sizes but no image, so it is not offered until the release pipeline
+    # stamps a digest.
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TOOL_CATALOG
+            value: '{"catalog":{"marimo":{"env":{},"healthPath":"/health","image":"","imagePullPolicy":"IfNotPresent","originFlag":"--allow-origins","port":2718,"readOnlyRootFilesystem":true,"runAsUser":1000,"sizes":{"medium":{"limits":{"memory":"4Gi"},"requests":{"cpu":"1","memory":"2Gi"}},"small":{"limits":{"memory":"2Gi"},"requests":{"cpu":"250m","memory":"512Mi"}}},"storage":"5Gi","trustedProxies":{"env":"FORWARDED_ALLOW_IPS","value":"*"},"workDir":"/home/user/work"}},"storageClassName":""}'
+
+  - it: renders a digest-pinned image into the catalog
+    set:
+      tools.catalog.marimo.image: ghcr.io/allodium-co/dataplane/marimo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
+          pattern: '"image":"ghcr.io/allodium-co/dataplane/marimo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"'
+
+  - it: refuses a tag-only image
+    # A tag can be moved to another image after release; a digest cannot.
+    set:
+      tools.catalog.marimo.image: ghcr.io/x/marimo:1.0
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.image "ghcr\.io/x/marimo:1\.0" must be pinned by digest'
+
+  - it: refuses a digest that is too short
+    set:
+      tools.catalog.marimo.image: ghcr.io/x/marimo@sha256:0123456789abcdef
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.image .* must be pinned by digest'
+
+  - it: refuses a digest that is not lowercase hex
+    set:
+      tools.catalog.marimo.image: ghcr.io/x/marimo@sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdeg
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.image .* must be pinned by digest'
+
+  - it: accepts a tag alongside the digest
+    # The runtime pulls by the digest and ignores the tag, so the image is
+    # still pinned.
+    set:
+      tools.catalog.marimo.image: ghcr.io/x/marimo:1.0@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: names the offending tool key
+    set:
+      tools.catalog.other.image: ghcr.io/x/other:latest
+      tools.catalog.other.port: 8080
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.other\.image'
+
+  - it: renders an empty image, which leaves the tool unoffered
+    set:
+      tools.catalog.marimo.image: ""
+    asserts:
+      - notFailedTemplate: {}
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
+          pattern: '"image":""'
+
+  - it: refuses an entry without a port
+    set:
+      tools.catalog.other.image: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.other\.port must be set'
+
+  - it: refuses a size without requests
+    set:
+      tools.catalog.marimo.sizes.large.limits.memory: 8Gi
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.sizes\.large\.requests must be set'
+
+  - it: passes an empty catalog when tools are cleared
+    set:
+      tools: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TOOL_CATALOG
+            value: "{}"

@@ -90,7 +90,9 @@ networkPolicy:
   # Ingress, the only Ingress in this release. With the lockdown on, the
   # gateway admits ingress from this namespace only
   # (templates/networkpolicies.yaml #6b), so it must be where the controller
-  # pods run, or every request through the Ingress is dropped.
+  # pods run, or every request through the Ingress is dropped. Tool session
+  # pods may reach this namespace on 443 and nothing else but DNS (#16), so
+  # a wrong value also cuts them off from the gateway.
   ingressController:
     namespace: ingress-nginx
   # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
