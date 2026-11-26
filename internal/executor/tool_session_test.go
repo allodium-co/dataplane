@@ -90,13 +90,21 @@ func TestToolSessionPhase(t *testing.T) {
 		return b
 	}
 	errBoom := errors.New("connection refused")
+	readyPod := fakeGetResp{status: http.StatusOK, body: podJSON("Running", "", "True", false)}
 	cases := []struct {
 		name      string
 		resp      fakeGetResp
+		svc       *fakeGetResp // nil: the Service exists
 		want      clusterspec.Phase
 		wantMsg   string
 		wantInErr string
 	}{
+		{name: "a ready pod without its Service is an error", resp: readyPod, svc: &fakeGetResp{status: http.StatusNotFound},
+			want: clusterspec.PhaseError, wantMsg: "the session's Service is missing"},
+		{name: "an unready pod without its Service is an error", resp: fakeGetResp{status: http.StatusOK, body: podJSON("Pending", "", "False", false)},
+			svc: &fakeGetResp{status: http.StatusNotFound}, want: clusterspec.PhaseError, wantMsg: "the session's Service is missing"},
+		{name: "a Service GET error", resp: readyPod, svc: &fakeGetResp{err: errBoom}, want: clusterspec.PhaseError, wantInErr: "connection refused"},
+		{name: "a Service GET non-200", resp: readyPod, svc: &fakeGetResp{status: http.StatusForbidden}, want: clusterspec.PhaseError, wantInErr: "service t-" + toolSID + ": HTTP 403"},
 		{name: "no pod is stopped", resp: fakeGetResp{status: http.StatusNotFound}, want: clusterspec.PhaseStopped},
 		{name: "a ready pod is running", resp: fakeGetResp{status: http.StatusOK, body: podJSON("Running", "", "True", false)}, want: clusterspec.PhaseRunning},
 		{name: "an unready pod is starting", resp: fakeGetResp{status: http.StatusOK, body: podJSON("Running", "", "False", false)}, want: clusterspec.PhaseStarting},
@@ -112,7 +120,14 @@ func TestToolSessionPhase(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeK8s{getByPath: map[string]fakeGetResp{toolPodsPath + "/t-" + toolSID: tc.resp}}
+			svc := fakeGetResp{status: http.StatusOK}
+			if tc.svc != nil {
+				svc = *tc.svc
+			}
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{
+				toolPodsPath + "/t-" + toolSID:     tc.resp,
+				toolServicesPath + "/t-" + toolSID: svc,
+			}}
 			got, msg, err := newWithClient(toolCfg(), f).ToolSessionPhase(context.Background(), toolSID)
 			if tc.wantInErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantInErr) {

@@ -18,11 +18,14 @@ const (
 )
 
 // ToolSessionPhase is the phase of a session's pod: stopped when there is no
-// pod, running once it is Ready, error once it has ended, and starting
-// otherwise. The message says how an ended pod ended. A pod with
+// pod, running once it is Ready, error once it has ended or when its Service
+// is missing, and starting otherwise. The message says which. A pod with
 // restartPolicy Always only ends when the node removes it, such as on
 // eviction, never by the tool crashing, and an ended pod is never restarted
 // in place: the reconciler stops the session so the next pass recreates it.
+// A pod without its Service is the same case: the pod is created first, so a
+// Service create that failed, or an agent replaced between the two, leaves a
+// pod nothing routes to, which would otherwise read as running forever.
 func (e *Executor) ToolSessionPhase(ctx context.Context, id string) (domain.Phase, string, error) {
 	name, err := toolSessionName(id)
 	if err != nil {
@@ -43,7 +46,29 @@ func (e *Executor) ToolSessionPhase(ctx context.Context, id string) (domain.Phas
 		return clusterspec.PhaseError, "", fmt.Errorf("decode tool session pod %s: %w", name, err)
 	}
 	phase, message := toolPodPhase(p)
-	return phase, message, nil
+	if phase == clusterspec.PhaseError {
+		return phase, message, nil
+	}
+	return e.requireToolService(ctx, name, phase)
+}
+
+// toolServiceMissing is the message of a session whose pod has no Service.
+const toolServiceMissing = "the session's Service is missing"
+
+// requireToolService returns phase when the session's Service exists, and
+// PhaseError with toolServiceMissing when it does not.
+func (e *Executor) requireToolService(ctx context.Context, name string, phase domain.Phase) (domain.Phase, string, error) {
+	_, status, err := e.k8s.Get(ctx, e.namespacePath("services")+"/"+name)
+	if err != nil {
+		return clusterspec.PhaseError, "", fmt.Errorf("GET tool session service %s: %w", name, err)
+	}
+	switch status {
+	case http.StatusOK:
+		return phase, "", nil
+	case http.StatusNotFound:
+		return clusterspec.PhaseError, toolServiceMissing, nil
+	}
+	return clusterspec.PhaseError, "", fmt.Errorf("GET tool session service %s: HTTP %d", name, status)
 }
 
 // toolPodPhase reads a pod's phase. The message names only the pod phase and

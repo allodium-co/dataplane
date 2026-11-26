@@ -33,7 +33,8 @@ type WorkloadManager interface {
 	// ToolSessionIDs is every tool session that has a pod, ready or not.
 	ToolSessionIDs(ctx context.Context) []string
 	// ToolSessionPhase is the observed phase of a session. PhaseError with
-	// no error means the pod has ended, and the message says how; a failed
+	// no error means the session cannot serve as it is, because its pod has
+	// ended or its Service is missing, and the message says which; a failed
 	// lookup is an error.
 	ToolSessionPhase(ctx context.Context, sessionID string) (domain.Phase, string, error)
 	// EnsureToolSessionRunning creates the session's pod and Service, and the

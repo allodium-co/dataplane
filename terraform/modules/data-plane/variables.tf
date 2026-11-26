@@ -148,7 +148,7 @@ variable "postgres_storage_size" {
 }
 
 variable "storage_class" {
-  description = "Kubernetes StorageClass for PVCs (empty = cluster default)"
+  description = "Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes (empty = cluster default)"
   type        = string
   default     = ""
 }

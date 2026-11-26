@@ -905,6 +905,9 @@ func TestReconcileToolSession(t *testing.T) {
 			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting}},
 		// An ended pod was evicted or lost with its node, never crashed: it is
 		// stopped and reported starting, and the next pass starts it again.
+		{name: "a pod left without its Service by a cut-short start is stopped and reported restarting", desired: clusterspec.PhaseRunning,
+			phase: clusterspec.PhaseError, message: "the session's Service is missing",
+			want: domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting, Message: "restarting: the session's Service is missing"}, wantStopped: 1},
 		{name: "an ended pod is stopped and reported restarting", desired: clusterspec.PhaseRunning, phase: clusterspec.PhaseError,
 			message: "the pod ended (Failed/Evicted)",
 			want:    domain.ToolSessionStatus{Phase: clusterspec.PhaseStarting, Message: "restarting: the pod ended (Failed/Evicted)"}, wantStopped: 1},

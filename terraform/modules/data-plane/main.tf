@@ -27,11 +27,15 @@ locals {
   )
   # Only the image of each listed tool: Helm merges it into the chart's catalog
   # entry, which keeps the rest of the entry (port, sizes, ...). An empty map
-  # passes no tools key at all, so every tool keeps the image published with
-  # the chart.
-  tool_catalog_values = length(var.tool_images) > 0 ? {
-    tools = { catalog = { for tool, image in var.tool_images : tool => { image = image } } }
-  } : {}
+  # passes no catalog key at all, so every tool keeps the image published with
+  # the chart. Tool volumes use the same StorageClass as the module's other
+  # PVCs: on a cluster with no default class, an unset one would leave every
+  # tool session Pending.
+  tool_values = merge(
+    var.storage_class != "" ? { storageClassName = var.storage_class } : {},
+    length(var.tool_images) > 0 ? { catalog = { for tool, image in var.tool_images : tool => { image = image } } } : {},
+  )
+  tool_catalog_values = length(local.tool_values) > 0 ? { tools = local.tool_values } : {}
 
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
 

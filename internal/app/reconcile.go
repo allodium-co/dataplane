@@ -280,15 +280,17 @@ func (r *Reconciler) runToolSession(ctx context.Context, s domain.ToolSessionSpe
 	return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseStarting}
 }
 
-// restartEndedToolSession stops a session whose pod has ended. With
-// restartPolicy Always a pod only ends when the node removes it, such as on
-// eviction or node loss, so the session is wanted and is brought back rather
-// than left in error. It is only stopped here: the next pass reads it as
+// restartEndedToolSession stops a session that cannot serve as it is: its pod
+// has ended, or its pod has no Service. With restartPolicy Always a pod only
+// ends when the node removes it, such as on eviction or node loss, and a pod
+// lacks its Service only when a start was cut short between the two creates.
+// Either way the session is wanted and is brought back rather than left in
+// error. It is only stopped here: the next pass reads it as
 // stopped and the normal start path recreates it, where starting it in this
 // pass would race the create against the delete still in progress. The
 // user's volume is kept.
 func (r *Reconciler) restartEndedToolSession(ctx context.Context, id, message string) domain.ToolSessionStatus {
-	slog.Info("reconciler: restarting tool session whose pod ended", "id", id, "reason", message)
+	slog.Info("reconciler: restarting tool session", "id", id, "reason", message)
 	if err := r.workload.EnsureToolSessionStopped(ctx, id); err != nil {
 		return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseError, Message: err.Error()}
 	}

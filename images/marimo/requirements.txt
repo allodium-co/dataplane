@@ -1,5 +1,7 @@
-# The marimo tool image's Python packages. Pinned exactly, so one release tag
-# always builds the same editor; bump them here deliberately.
+# The marimo tool image's Python packages. The packages named here are pinned
+# exactly so their versions change only deliberately; their own dependencies
+# and the base image still resolve at build time. What a chart runs is fixed
+# by the digest the release pins, not by this file.
 #
 # trino without its [sqlalchemy] extra: marimo's SQL cells take a DB-API
 # (PEP 249) connection, which trino.dbapi.connect() returns. No marimo[sql]
