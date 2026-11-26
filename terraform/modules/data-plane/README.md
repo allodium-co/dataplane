@@ -56,9 +56,9 @@ filesystem dependency on anything outside itself.
   cluster-scoped.
 - A CNI that enforces NetworkPolicy, including egress policy on traffic from
   a pod to its own node. Without that, every pod in the data plane can reach
-  the kubelet on its node, and the Kubernetes API server too when it runs on
-  that node. Calico and Cilium enforce it; check your CNI's documentation
-  otherwise. kind's default CNI (kindnet) does not, so a kind cluster is fine
+  any service listening on its node's address, such as the kubelet, and the
+  Kubernetes API server and etcd on a control-plane node. Calico and Cilium
+  enforce it; check your CNI's documentation otherwise. kind's default CNI (kindnet) does not, so a kind cluster is fine
   for development but does not hold this boundary.
 - An S3-compatible object store reachable from the cluster at fixed
   addresses (`object_store_cidrs`), an existing bucket in it, and an access

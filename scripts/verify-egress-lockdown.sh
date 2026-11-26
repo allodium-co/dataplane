@@ -233,7 +233,11 @@ check_allowed dns         "kube-dns (nslookup kubernetes.default)"
   || check_allowed pg_polaris "Postgres (${PG_HOST}:5432) from Polaris pod"
 check_allowed s3_selected "Object store (${S3_HOST}:${S3_PORT}) from Trino warehouse pod"
 if [ "$AGENT_APISERVER_NP" = 1 ]; then
-  check_allowed apiserver_agent "Kubernetes API server (kubernetes.default:443) from agent pod"
+  agent_api_desc="Kubernetes API server (kubernetes.default:443) from agent pod"
+  # On kindnet every pod reaches the API server, so a pass there says nothing
+  # about the agent's policy; only a block would.
+  [ "$KINDNET" = 0 ] || agent_api_desc+=" (kindnet: every pod reaches it, so a pass does not prove the policy)"
+  check_allowed apiserver_agent "$agent_api_desc"
 else
   echo "  (skip — no allow-agent-apiserver-egress policy in $COMPUTE_NS; networkPolicy.apiServer.cidrs is empty)"
 fi

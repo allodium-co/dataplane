@@ -26,16 +26,18 @@ REL="ccv"
 CHART="$(dirname "$0")/../deployments/common/allodium-dataplane-compute"
 SECRET="polaris-catalog-credentials"
 
-# Lockdown mode (af9z.30). Off by default: NetworkPolicy is disabled and the
+# Lockdown mode. Off by default: NetworkPolicy is disabled and the
 # check only proves the credential + authorization chain (fast, CNI-agnostic).
 # With LOCKDOWN=1 the umbrella is deployed with networkPolicy.enabled=true — the
 # real tenant-deploy egress path — so the bootstrap Job's apiserver PATCH (which
 # writes the Trino/Spark credentials) must traverse the default-deny + scoped
 # apiserver-egress NetworkPolicies. That turns a regression in the bootstrap/agent
-# egress policies (af9z.26/af9z.28) into a hard failure here instead of only
-# surfacing on a real tenant deploy. Requires a policy-enforcing CNI (Calico,
-# installed by 'make cluster') for the egress to actually be enforced; the
-# apiserver CIDRs are the kubernetes Endpoints' addresses.
+# egress policies into a hard failure here instead of only surfacing on a real
+# tenant deploy. Requires a CNI that enforces NetworkPolicy, including on traffic
+# from a pod to its own node, for the egress to actually be enforced. kind's
+# default CNI (kindnet) does not police that traffic, so on kind a missing
+# apiserver-egress policy does not fail here. The apiserver CIDRs are the
+# kubernetes Endpoints' addresses.
 LOCKDOWN="${LOCKDOWN:-0}"
 API_SERVER_SET=()
 if [ "$LOCKDOWN" = "1" ]; then
