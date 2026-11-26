@@ -20,9 +20,14 @@ const (
 var ValidImagePullPolicies = []string{"Always", "IfNotPresent", "Never"}
 
 type Config struct {
-	Namespace  string
-	TenantID   string
-	SparkImage string
+	Namespace string
+	TenantID  string
+	// WorkspaceID is the workspace this data plane serves. A tool's identity
+	// container signs its kernel in as the workspace's kernel client, which
+	// the control plane names after it.
+	// Corresponds to the WORKSPACE_ID environment variable.
+	WorkspaceID string
+	SparkImage  string
 	// SparkImagePullPolicy is the imagePullPolicy of the Spark driver and,
 	// through spark-defaults, of its executors. Empty means IfNotPresent.
 	SparkImagePullPolicy string

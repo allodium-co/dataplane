@@ -55,6 +55,13 @@ const maxToolSessionIDLen = 63 - len(toolHostPrefix)
 // route renderer applies before it routes a tool host.
 var toolSessionIDPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 
+// toolLandingPathPattern is one or more "/"-led segments of RFC 3986 path
+// characters (unreserved, sub-delims, ":" and "@"). It admits no query,
+// fragment, backslash or percent-encoding, which could hide a dot segment
+// or a slash, and no control character that could split the Location
+// header the path ends up in.
+var toolLandingPathPattern = regexp.MustCompile(`^(/[A-Za-z0-9._~!$&'()*+,;=:@-]*)+$`)
+
 // Causes behind ReasonToolAccessDenied, for the decision log only.
 const (
 	ReasonToolNotRouted       Reason = "tool_not_routed"
@@ -76,13 +83,18 @@ const (
 	ReasonToolOwnerMismatch   Reason = "tool_owner_mismatch"
 	ReasonToolSessionExpired  Reason = "tool_session_expired"
 	ReasonToolSessionIdle     Reason = "tool_session_idle"
+	ReasonToolLandingPathBad  Reason = "tool_landing_path_invalid"
 )
 
 // ToolRoute is what Envoy's route vouches for: the session the host serves
-// and the subject of the user who owns it.
+// and the subject of the user who owns it. LandingPath, when set, is the
+// path on the tool host a redeemed sign-in code sends the browser to
+// instead of the URL the code arrived on; a session with a kernel identity
+// sets it so that signing in to the tool signs the kernel in too.
 type ToolRoute struct {
-	SessionID string
-	OwnerSub  string
+	SessionID   string
+	OwnerSub    string
+	LandingPath string
 }
 
 // ToolGrant is what a sign-in code was issued for: one session, one user.
@@ -108,12 +120,12 @@ func ValidToolSessionID(id string) bool {
 }
 
 // IsToolRequest reports whether req must be decided as a tool host request:
-// it carries either tool context extension, or its host's first label starts
+// it carries any tool context extension, or its host's first label starts
 // with "t-". Matching generously is the safe direction: a tool-looking host
 // without a tool route is refused on the tool path instead of being let
 // through to DPoP, whose allow would forward a user token into the pod.
 func IsToolRequest(req Request) bool {
-	if req.ToolSessionID != "" || req.ToolOwnerSub != "" {
+	if req.ToolSessionID != "" || req.ToolOwnerSub != "" || req.ToolLandingPath != "" {
 		return true
 	}
 	label, _, _ := strings.Cut(strings.ToLower(req.Host), ".")
@@ -124,7 +136,7 @@ func IsToolRequest(req Request) bool {
 // the Host against the route, and the Origin a state-changing request must
 // carry.
 func PrecheckTool(req Request) (ToolRoute, error) {
-	route := ToolRoute{SessionID: req.ToolSessionID, OwnerSub: req.ToolOwnerSub}
+	route := ToolRoute{SessionID: req.ToolSessionID, OwnerSub: req.ToolOwnerSub, LandingPath: req.ToolLandingPath}
 	if err := route.validate(); err != nil {
 		return ToolRoute{}, err
 	}
@@ -145,8 +157,25 @@ func (r ToolRoute) validate() error {
 		return NewError(ReasonToolOwnerMissing, "tool route names no owner")
 	case !ValidToolSessionID(r.SessionID):
 		return NewError(ReasonToolSessionIDBad, "tool route's session ID is not a host label")
+	case r.LandingPath != "" && !validToolLandingPath(r.LandingPath):
+		return NewError(ReasonToolLandingPathBad, "tool route's landing path is not a plain absolute path")
 	}
 	return nil
+}
+
+// validToolLandingPath reports whether p is a plain absolute path that can
+// only ever name a path on the tool host itself: not "//", which a browser
+// would read as another host, and no "." or ".." segment.
+func validToolLandingPath(p string) bool {
+	if !toolLandingPathPattern.MatchString(p) || strings.HasPrefix(p, "//") {
+		return false
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // needsOrigin reports whether req could change state on the user's behalf,
@@ -167,16 +196,18 @@ func needsOrigin(req Request) bool {
 }
 
 // ToolSignIn is a sign-in code found in a request's query, and the URL to
-// send the browser to once it is redeemed: the same URL without the code.
+// send the browser to once it is redeemed: the route's landing path on the
+// tool host when it names one, otherwise the same URL without the code.
 type ToolSignIn struct {
 	Code     string
 	Location string
 }
 
-// ParseToolSignIn looks for a sign-in code in req's query. found is false
-// when there is none, and the request is decided by its cookie. A code is
-// redeemed only by a plain GET, and must appear once and be well formed.
-func ParseToolSignIn(req Request) (s ToolSignIn, found bool, err error) {
+// ParseToolSignIn looks for a sign-in code in req's query, for route, which
+// PrecheckTool returned for req. found is false when there is none, and the
+// request is decided by its cookie. A code is redeemed only by a plain GET,
+// and must appear once and be well formed.
+func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
 	path, query, _ := strings.Cut(req.Path, "?")
 	codes, kept := splitQuery(query, toolCodeParam)
 	if len(codes) == 0 {
@@ -188,7 +219,7 @@ func ParseToolSignIn(req Request) (s ToolSignIn, found bool, err error) {
 	if len(codes) > 1 || !validToolToken(codes[0]) || !strings.HasPrefix(path, "/") {
 		return ToolSignIn{}, true, NewError(ReasonToolCodeMalformed, "sign-in code or its URL is malformed")
 	}
-	return ToolSignIn{Code: codes[0], Location: toolLocation(req.Host, path, kept)}, true, nil
+	return ToolSignIn{Code: codes[0], Location: toolLocation(req.Host, path, kept, route.LandingPath)}, true, nil
 }
 
 // splitQuery returns the values of every key parameter in a raw query and
@@ -209,10 +240,16 @@ func splitQuery(query, key string) (values, kept []string) {
 }
 
 // toolLocation is the absolute URL of the tool host's path with the kept
-// query parameters. It is absolute so that no path, "//evil.example" say,
-// can turn it into a redirect to another host. The Host is trusted: Envoy
-// matched it to the tool's exact virtual host and PrecheckTool to the route.
-func toolLocation(host, path string, kept []string) string {
+// query parameters or, when the route names a landing path, of that path
+// alone: the original path and query are dropped, since the landing page
+// does not serve them. It is absolute so that no path, "//evil.example"
+// say, can turn it into a redirect to another host. The Host is trusted:
+// Envoy matched it to the tool's exact virtual host and PrecheckTool to the
+// route, which also checked the landing path.
+func toolLocation(host, path string, kept []string, landingPath string) string {
+	if landingPath != "" {
+		return "https://" + host + landingPath
+	}
 	loc := "https://" + host + path
 	if len(kept) > 0 {
 		loc += "?" + strings.Join(kept, "&")

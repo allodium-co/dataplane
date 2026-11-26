@@ -3,7 +3,8 @@
 #
 # The full gate (.claude/scripts/gate.sh) takes ~30s, too slow for every stop,
 # so this runs only the sections whose files are uncommitted: Go without its
-# tests (~4s), Helm, Terraform, and the shell and workflow linters. A turn that
+# tests (~4s), Helm, Terraform, the marimo image's Python tests, and the shell
+# and workflow linters. A turn that
 # touched nothing costs one git status. Exit 2 hands the output back to the
 # agent instead of letting it stop; a second stop in the same turn goes
 # through, so stopping on purpose to ask a question is never a loop.
@@ -32,6 +33,7 @@ if touched '\.go$|(^|/)go\.(mod|sum)$'; then
 fi
 touched '^(charts|deployments)/' && run .claude/scripts/gate.sh helm
 touched '^terraform/' && run .claude/scripts/gate.sh tf
+touched '^images/marimo/' && run .claude/scripts/gate.sh py
 touched '\.sh$|^\.github/' && run .claude/scripts/gate.sh lint
 
 (( red )) || exit 0

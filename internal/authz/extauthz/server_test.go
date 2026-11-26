@@ -336,6 +336,28 @@ func TestCheckMapsToolRequest(t *testing.T) {
 	}
 }
 
+// The landing path comes from the route's context extension alone, never
+// from anything the client sends.
+func TestCheckMapsToolLandingPath(t *testing.T) {
+	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonToolAccessDenied})
+	req := toolCheckRequest()
+	req.Attributes.Request.Http.Headers[gateway.GatewayToolLandingPathKey] = "/from-a-header"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ToolLandingPath != "" {
+		t.Fatalf("landing path without the extension = %q, want none", fc.got.ToolLandingPath)
+	}
+
+	req.Attributes.ContextExtensions[gateway.GatewayToolLandingPathKey] = gateway.ToolKernelLoginPath
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ToolLandingPath != gateway.ToolKernelLoginPath || fc.got.ToolSessionID != "s1" || fc.got.ToolOwnerSub != "user-42" {
+		t.Fatalf("request = %+v, want the route's landing path, session and owner", fc.got)
+	}
+}
+
 func TestCheckToolAllowRewritesCookie(t *testing.T) {
 	for name, d := range map[string]domain.Decision{
 		"other cookies kept": domain.ToolAllow("user-42", "a=1"),

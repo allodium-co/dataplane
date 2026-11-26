@@ -253,6 +253,30 @@ tools:
   # StorageClass of the per-user, per-tool volumes that hold each user's Git
   # working copy. Empty uses the cluster's default StorageClass.
   storageClassName: ""
+  # Kernel sign-in, for tools whose catalog entry has an identity block. The
+  # identity sidecar signs the user's kernel in with the tenant IdP and keeps
+  # its token fresh; the kernel then calls the gateway's public names as that
+  # user, with a DPoP proof like any browser request.
+  kernel:
+    # Where the identity sidecar sends its token requests: the IdP route the
+    # gateway's verifier serves. Must name the compute umbrella's gateway-idp
+    # Service and its port; the NetworkPolicies admit tool pods to that port
+    # on the gateway pods and to nothing else in the namespace.
+    tokenURL: http://gateway-idp:9194/token
+    # host:port the kernel dials for the gateway's public names
+    # (wh-<id>.<domain>, catalog.<domain>), sending the real name as SNI and
+    # Host. *.<domain> usually does not resolve inside the cluster, and the
+    # tool NetworkPolicy lets a tool pod reach only the ingress controller's
+    # namespace, so this is the ingress controller's in-cluster Service on
+    # 443. It must agree with the compute umbrella's
+    # networkPolicy.ingressController.namespace. Empty: the kernel resolves
+    # the public names itself.
+    gatewayAddress: ingress-nginx-controller.ingress-nginx.svc.cluster.local:443
+    # Name of a ConfigMap in the compute namespace whose key ca.crt holds the
+    # CA that signed the gateway's certificate, for a certificate that does
+    # not chain to a system root (a private or self-signed issuer). Mounted
+    # read-only into the tool container only. Empty: system roots.
+    gatewayCAConfigMap: ""
   catalog:
     marimo:
       # repository@sha256:<64 hex>. The release pipeline stamps it with the
@@ -286,6 +310,31 @@ tools:
       # their volume at workDir. Set false only for an image that cannot run
       # that way.
       readOnlyRootFilesystem: true
+      # The identity sidecar that signs the kernel in (see tools.kernel).
+      # Omit the block for a tool without kernel sign-in.
+      # It holds the session's refresh token and DPoP private key, so it is
+      # a separate container from the tool, under its own uid, with its own
+      # memory-backed state volume mounted into it alone: the user code in
+      # the tool container can neither read those files nor inspect the
+      # sidecar's process. User code gets only short-lived, per-request
+      # header values from the signer, never a credential it could carry
+      # out of the pod. Same image as the tool.
+      identity:
+        command: ["python", "-m", "allodium_kernel.identity"]
+        # Browser-facing. The container port is named "identity"; the gateway
+        # routes /_allodium/kernel/ on the tool's host here, and the tool
+        # NetworkPolicy admits only the gateway to it.
+        port: 8091
+        # The signer the kernel asks for Authorization and DPoP header values.
+        # Bound to loopback and never a container port, so only containers in
+        # the same pod reach it.
+        signerPort: 8092
+        # Must differ from the tool's runAsUser, or user code could read the
+        # sidecar's state as the same user.
+        runAsUser: 1001
+        resources:
+          requests: { cpu: 10m, memory: 48Mi }
+          limits: { memory: 96Mi }
       # Size of a new per-user volume. The volume outlives the session: the
       # agent creates it on a user's first session of this tool, keeps it when
       # the session stops and never deletes it, so the next session finds the

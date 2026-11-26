@@ -26,9 +26,9 @@ const (
 )
 
 // Config holds every value cmd/agent reads from the environment, resolved by
-// LoadConfig. Executor is the subset executor.New needs directly; Namespace
-// and TenantID inside it are populated from K8sNamespace and WorkspaceID
-// below rather than read a second time.
+// LoadConfig. Executor is the subset executor.New needs directly; Namespace,
+// TenantID and WorkspaceID inside it are populated from K8sNamespace and
+// WorkspaceID below rather than read a second time.
 type Config struct {
 	ControlPlaneURL string
 	AgentID         string
@@ -98,6 +98,7 @@ func LoadConfig(getenv func(string) string, readFile func(string) ([]byte, error
 	}
 	executorCfg.Namespace = cfg.K8sNamespace
 	executorCfg.TenantID = cfg.WorkspaceID
+	executorCfg.WorkspaceID = cfg.WorkspaceID
 	cfg.Executor = executorCfg
 
 	if err := loadGateway(&cfg, getenv); err != nil {
@@ -175,10 +176,10 @@ func loadMisc(cfg *Config, getenv func(string) string) {
 }
 
 // loadExecutorConfig reads every env var executor.New's Config needs, except
-// Namespace and TenantID — LoadConfig fills those in from K8sNamespace and
-// WorkspaceID, which it reads once and reuses in several other places (the
-// usage reporter and reconciler configs), rather than re-reading the same
-// two env vars here.
+// Namespace, TenantID and WorkspaceID — LoadConfig fills those in from
+// K8sNamespace and WorkspaceID, which it reads once and reuses in several
+// other places (the usage reporter and reconciler configs), rather than
+// re-reading the same two env vars here.
 func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	requireWarehouseAuth, err := envBool(getenv, "WAREHOUSE_REQUIRE_AUTH")
 	if err != nil {

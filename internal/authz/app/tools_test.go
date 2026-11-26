@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
 // --- fake tool session store ---
@@ -229,6 +230,57 @@ func TestToolRedirect(t *testing.T) {
 	want := domain.ToolSession{SessionID: toolSID, Subject: toolOwner, CreatedAt: now, LastUsedAt: now, ExpiresAt: now.Add(12 * time.Hour)}
 	if s.v != want || s.expires != now.Add(time.Hour) {
 		t.Fatalf("stored session = %+v until %v", s.v, s.expires)
+	}
+}
+
+// A session with a kernel identity lands every sign-in on the kernel's
+// login path, dropping the URL the code arrived on, and the session works
+// as any other afterwards.
+func TestToolRedirectToTheLandingPath(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	landing := func(q *domain.Request) { q.ToolLandingPath = gateway.ToolKernelLoginPath }
+
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		landing(q)
+		q.Path = "/nb/x?a=1&code=" + code + "&b=2"
+	}))
+
+	if d.Allow || d.Status != 302 || d.Reason != domain.ReasonToolSignedIn || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v", d)
+	}
+	if got, want := d.ResponseHeaders["location"], "https://"+toolHost+gateway.ToolKernelLoginPath; got != want {
+		t.Fatalf("location = %q, want %q", got, want)
+	}
+	id, ok := strings.CutPrefix(strings.SplitN(d.ResponseHeaders["set-cookie"], ";", 2)[0], domain.ToolCookieName+"=")
+	if !ok || len(r.store.sessions) != 1 {
+		t.Fatalf("set-cookie = %q with %d sessions stored", d.ResponseHeaders["set-cookie"], len(r.store.sessions))
+	}
+	follow := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		landing(q)
+		q.Path = gateway.ToolKernelLoginPath
+		withCookie(id)(q)
+	}))
+	if !follow.Allow || follow.Subject != toolOwner {
+		t.Fatalf("the redirected request = %+v, want allowed for the owner", follow)
+	}
+}
+
+// A route whose landing path could send the browser anywhere but a plain
+// path on the tool host is refused outright, before any code is spent.
+func TestToolBadLandingPathFailsClosed(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		q.ToolLandingPath = "//evil.example.com/"
+		q.Path = "/?code=" + code
+	}))
+	assertToolDenied(t, d, domain.ReasonToolLandingPathBad)
+	if _, ok := d.ResponseHeaders["location"]; ok {
+		t.Fatalf("a refusal carries a location: %+v", d)
+	}
+	if len(r.store.codes) != 1 || len(r.store.sessions) != 0 {
+		t.Fatalf("store holds %d codes and %d sessions, want the code unspent and no session", len(r.store.codes), len(r.store.sessions))
 	}
 }
 

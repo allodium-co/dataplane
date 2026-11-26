@@ -95,7 +95,7 @@ func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Deci
 	if c.tools == nil {
 		return domain.ToolDeny(domain.NewError(domain.ReasonToolDisabled, "tool sessions are not enabled"))
 	}
-	signIn, found, err := domain.ParseToolSignIn(req)
+	signIn, found, err := domain.ParseToolSignIn(req, route)
 	switch {
 	case err != nil:
 		return domain.ToolDeny(err)
@@ -105,8 +105,10 @@ func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Deci
 	return c.resumeSession(ctx, req, route)
 }
 
-// redeemCode spends a sign-in code and starts a session. The code is spent
-// before it is checked, so a code tried on the wrong host is gone as well.
+// redeemCode spends a sign-in code, starts a session and redirects to the
+// sign-in's location, the route's landing path when it names one. The code
+// is spent before it is checked, so a code tried on the wrong host is gone
+// as well.
 func (c *Checker) redeemCode(ctx context.Context, route domain.ToolRoute, signIn domain.ToolSignIn) domain.Decision {
 	g, ok, err := c.tools.SpendCode(ctx, signIn.Code)
 	if err != nil {

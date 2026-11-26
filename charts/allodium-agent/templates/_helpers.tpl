@@ -36,6 +36,9 @@ Fails the render on a tool catalog entry the agent could not run safely. An
 image must be pinned by digest so a session runs exactly the released image
 and a moved tag cannot swap it; an empty image is allowed and means the tool
 is not offered. Every entry needs its port, and every size its requests.
+An identity block and tools.kernel are checked as the agent checks them
+(validateToolIdentity, validateToolKernel), so a bad value fails the install
+rather than every session that asks for the tool.
 Renders nothing; deployment.yaml includes it so every render of the agent
 runs it.
 */ -}}
@@ -55,6 +58,80 @@ runs it.
 {{- if not ($spec | default dict).requests }}
 {{- fail (printf "tools.catalog.%s.sizes.%s.requests must be set: the scheduler reserves a session's requests" $key $size) }}
 {{- end }}
+{{- end }}
+{{- with $tool.identity }}
+{{- include "agent.validateToolIdentity" (dict "key" $key "tool" $tool "identity" .) }}
+{{- end }}
+{{- end }}
+{{- include "agent.validateToolKernel" ((.Values.tools | default dict).kernel | default dict) }}
+{{- end }}
+
+{{- /*
+"true" when the value is a whole number written as a number, "" otherwise.
+A quoted "8091" is refused: the agent decodes these fields as JSON numbers.
+*/ -}}
+{{- define "agent.isWholeNumber" -}}
+{{- if and (not (kindIs "string" .)) (regexMatch `^[0-9]+$` (toString .)) }}true{{ end }}
+{{- end }}
+
+{{- /*
+Fails the render on a catalog entry's identity block the agent would refuse.
+The sidecar holds the session's refresh token and DPoP key, so it must run
+under a uid of its own, not root and not the tool's, or user code in the
+tool container could read its state. Its two ports share the pod's network
+with the tool, so they must differ from each other and from the tool's
+port. Called with a dict: key (the catalog key), tool, identity.
+*/ -}}
+{{- define "agent.validateToolIdentity" -}}
+{{- $key := .key }}
+{{- $id := .identity }}
+{{- if not (kindIs "map" $id) }}
+{{- fail (printf "tools.catalog.%s.identity must be a map (command, port, signerPort, runAsUser, resources), or absent for a tool without kernel sign-in" $key) }}
+{{- end }}
+{{- if not (and (kindIs "slice" $id.command) $id.command) }}
+{{- fail (printf "tools.catalog.%s.identity.command must be a non-empty list: the identity container's entrypoint" $key) }}
+{{- end }}
+{{- range $field := list "port" "signerPort" }}
+{{- $v := index $id $field }}
+{{- if not (and (include "agent.isWholeNumber" $v) (ge (int $v) 1) (le (int $v) 65535)) }}
+{{- fail (printf "tools.catalog.%s.identity.%s %v must be a port number, 1 to 65535" $key $field $v) }}
+{{- end }}
+{{- end }}
+{{- if eq (int $id.port) (int $id.signerPort) }}
+{{- fail (printf "tools.catalog.%s.identity.port and signerPort must differ: both listen in the same pod" $key) }}
+{{- end }}
+{{- $toolPort := int (.tool.port | default 0) }}
+{{- range $field := list "port" "signerPort" }}
+{{- if eq (int (index $id $field)) $toolPort }}
+{{- fail (printf "tools.catalog.%s.identity.%s must differ from tools.catalog.%s.port %d: both listen in the same pod" $key $field $key $toolPort) }}
+{{- end }}
+{{- end }}
+{{- if not (and (include "agent.isWholeNumber" $id.runAsUser) (ge (int $id.runAsUser) 1)) }}
+{{- fail (printf "tools.catalog.%s.identity.runAsUser %v must be a uid of 1 or more: the identity sidecar never runs as root" $key $id.runAsUser) }}
+{{- end }}
+{{- $toolUser := int (.tool.runAsUser | default 0) }}
+{{- if eq (int $id.runAsUser) $toolUser }}
+{{- fail (printf "tools.catalog.%s.identity.runAsUser must differ from tools.catalog.%s.runAsUser %d: user code runs as the tool's uid and must not read the sidecar's token and key" $key $key $toolUser) }}
+{{- end }}
+{{- end }}
+
+{{- /*
+Fails the render on a tools.kernel block the agent would refuse.
+gatewayAddress is dialled as host:port; gatewayCAConfigMap becomes a
+ConfigMap volume, so it must be a valid ConfigMap name.
+*/ -}}
+{{- define "agent.validateToolKernel" -}}
+{{- with .gatewayAddress }}
+{{- $addr := toString . }}
+{{- $port := regexReplaceAll `^.*:` $addr "" }}
+{{- if not (and (regexMatch `^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?):[0-9]{1,5}$` $addr) (ge (atoi $port) 1) (le (atoi $port) 65535)) }}
+{{- fail (printf "tools.kernel.gatewayAddress %q must be host:port, the address kernels dial for the gateway's public names, or empty" $addr) }}
+{{- end }}
+{{- end }}
+{{- with .gatewayCAConfigMap }}
+{{- $name := toString . }}
+{{- if not (and (le (len $name) 253) (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $name)) }}
+{{- fail (printf "tools.kernel.gatewayCAConfigMap %q must be a ConfigMap name (lowercase DNS-1123), or empty for the system roots" $name) }}
 {{- end }}
 {{- end }}
 {{- end }}

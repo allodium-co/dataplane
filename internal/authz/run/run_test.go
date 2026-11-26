@@ -90,12 +90,13 @@ func httpGet(t *testing.T, url string) int {
 }
 
 func TestServeAnswersAndShutsDown(t *testing.T) {
-	ls := listeners{grpc: localListener(t), health: localListener(t), catalogs: localListener(t)}
+	ls := listeners{grpc: localListener(t), health: localListener(t), catalogs: localListener(t), kernelIdP: localListener(t)}
 	ping := &fakePinger{}
 	catalogs := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	kernelIdP := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs) }()
+	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, kernelIdP) }()
 
 	conn, err := grpc.NewClient(ls.grpc.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -124,6 +125,9 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 	if got := httpGet(t, "http://"+ls.catalogs.Addr().String()+"/"); got != http.StatusTeapot {
 		t.Fatalf("catalog list server = %d, want the catalogs handler's answer", got)
 	}
+	if got := httpGet(t, "http://"+ls.kernelIdP.Addr().String()+"/token"); got != http.StatusAccepted {
+		t.Fatalf("kernel IdP server = %d, want the kernel IdP handler's answer", got)
+	}
 
 	cancel()
 	select {
@@ -140,7 +144,7 @@ func TestServeReturnsServerFailure(t *testing.T) {
 	health := localListener(t)
 	_ = health.Close() // Serve fails at once on a closed listener
 	ls := listeners{grpc: localListener(t), health: health}
-	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil)
+	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil)
 	if err == nil {
 		t.Fatal("serve must return the failed server's error")
 	}
@@ -150,7 +154,7 @@ func TestServeWithoutTheCatalogList(t *testing.T) {
 	ls := listeners{grpc: localListener(t), health: localListener(t)}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil); err != nil {
+	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil); err != nil {
 		t.Fatalf("serve = %v, want nil", err)
 	}
 }
@@ -222,6 +226,34 @@ func TestRunWiringErrors(t *testing.T) {
 				}
 			},
 			want: "AUTHZ_CATALOGS_ADDR",
+		},
+		{
+			name: "kernel IdP port cannot be bound",
+			edit: func(cfg *Config) {
+				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
+				cfg.KernelIdP = testKernelIdP("256.0.0.1:1")
+			},
+			want: "AUTHZ_KERNEL_IDP_ADDR",
+		},
+		{
+			name: "kernel IdP port cannot be bound with the catalog list",
+			edit: func(cfg *Config) {
+				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
+				cfg.IdentitySync = IdentitySyncConfig{
+					CatalogHost: "catalog.acme.internal", PolarisURL: "http://polaris:8181", CredentialFile: "/c",
+					CatalogsAddr: "127.0.0.1:0",
+				}
+				cfg.KernelIdP = testKernelIdP("256.0.0.1:1")
+			},
+			want: "AUTHZ_KERNEL_IDP_ADDR",
+		},
+		{
+			name: "kernel IdP CA file missing",
+			edit: func(cfg *Config) {
+				cfg.JWKSCAFile = filepath.Join(t.TempDir(), "nope")
+				cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
+			},
+			want: "AUTHZ_JWKS_CA_FILE",
 		},
 	}
 	for _, tc := range tests {
@@ -592,5 +624,125 @@ func TestNewCheckerEnablesToolSessions(t *testing.T) {
 	cfg.Policy.Issuer = ""
 	if _, err := newChecker(cfg.Policy, keys, fakeReplay{}, tools); err == nil {
 		t.Fatal("newChecker accepted an invalid policy")
+	}
+}
+
+func testKernelIdP(addr string) KernelIdPConfig {
+	return KernelIdPConfig{ //nolint:gosec // a public client ID and an endpoint, not credentials
+		ClientID:      "dataplane-kernel-ws-7f3a",
+		TokenEndpoint: "https://idp.acme.internal/realms/acme/protocol/openid-connect/token",
+		Addr:          addr,
+	}
+}
+
+// The route's port is bound only when the route is enabled, so a gateway
+// without it has nothing listening there.
+func TestListenBindsTheKernelIdPPortOnlyWhenEnabled(t *testing.T) {
+	cfg := Config{GRPCAddr: "127.0.0.1:0", HealthAddr: "127.0.0.1:0"}
+	ls, err := listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeAll(ls.grpc, ls.health, ls.catalogs, ls.kernelIdP)
+	if ls.kernelIdP != nil {
+		t.Fatalf("kernel IdP listener %v bound while the route is off", ls.kernelIdP.Addr())
+	}
+
+	cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
+	ls, err = listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll(ls.grpc, ls.health, ls.catalogs, ls.kernelIdP)
+	if ls.kernelIdP == nil {
+		t.Fatal("no kernel IdP listener while the route is on")
+	}
+	if ls.catalogs != nil {
+		t.Fatal("catalog list listener bound without the identity sync")
+	}
+}
+
+func TestHTTPServersBoundTheKernelIdPServer(t *testing.T) {
+	ls := listeners{health: localListener(t), kernelIdP: localListener(t)}
+	defer closeAll(ls.health, ls.kernelIdP)
+	servers := httpServers(ls, http.NotFoundHandler(), nil, http.NotFoundHandler())
+	if len(servers) != 2 || servers[1].ln != ls.kernelIdP {
+		t.Fatalf("servers = %+v, want health and the kernel IdP route", servers)
+	}
+	s := servers[1].srv
+	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
+		t.Fatalf("kernel IdP server unbounded: %+v", s)
+	}
+	if s.WriteTimeout <= kernelUpstreamTimeout {
+		t.Fatalf("write timeout %s must outlast the upstream timeout %s", s.WriteTimeout, kernelUpstreamTimeout)
+	}
+}
+
+func TestNewKernelIdP(t *testing.T) {
+	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("DPoP") != "proof" || r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"at"}`))
+	}))
+	defer idp.Close()
+	caFile := writeFile(t, string(pemCert(idp)))
+
+	t.Run("off", func(t *testing.T) {
+		h, err := newKernelIdP(Config{}, os.ReadFile)
+		if err != nil || h != nil {
+			t.Fatalf("newKernelIdP = %v, %v; want nil, nil", h, err)
+		}
+	})
+	t.Run("relays through the CA bundle", func(t *testing.T) {
+		cfg := Config{JWKSCAFile: caFile, KernelIdP: KernelIdPConfig{ClientID: "dataplane-kernel-ws", TokenEndpoint: idp.URL + "/token"}}
+		h, err := newKernelIdP(cfg, os.ReadFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/token",
+			strings.NewReader("grant_type=refresh_token&client_id=dataplane-kernel-ws&refresh_token=rt"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("DPoP", "proof")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"access_token":"at"`) {
+			t.Fatalf("relay = %d %q, want the IdP's token", rec.Code, rec.Body)
+		}
+	})
+
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{name: "CA file without PEM", cfg: Config{JWKSCAFile: writeFile(t, "garbage"), KernelIdP: testKernelIdP("")}, want: "AUTHZ_JWKS_CA_FILE"},
+		{name: "missing CA file", cfg: Config{JWKSCAFile: filepath.Join(t.TempDir(), "nope"), KernelIdP: testKernelIdP("")}, want: "AUTHZ_JWKS_CA_FILE"},
+		{
+			name: "bad client id",
+			cfg:  Config{KernelIdP: KernelIdPConfig{ClientID: "workspace-ui", TokenEndpoint: idp.URL}},
+			want: "kernel IdP route",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := newKernelIdP(tc.cfg, os.ReadFile); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMainStartsWithTheKernelIdPRoute(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	env := runEnv(t)
+	env["AUTHZ_KERNEL_CLIENT_ID"] = "dataplane-kernel-ws-7f3a"
+	env["AUTHZ_KERNEL_TOKEN_ENDPOINT"] = "https://127.0.0.1:1/token"
+	env["AUTHZ_KERNEL_IDP_ADDR"] = "127.0.0.1:0"
+	if code := Main(cancelled, getenvFrom(env)); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
 	}
 }

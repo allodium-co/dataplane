@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
+	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
 	"github.com/allodium-co/dataplane/internal/authz/toolstore"
@@ -76,6 +78,24 @@ const (
 	// shutdownTimeout bounds the drain of in-flight checks and probes after
 	// SIGTERM; past it the gRPC server is stopped hard.
 	shutdownTimeout = 10 * time.Second
+
+	// kernelUpstreamTimeout bounds one token request to the IdP, connect to
+	// last byte. The identity container retries a failed refresh well
+	// before its access token expires, so a slow IdP costs a retry, not a
+	// sign-out.
+	kernelUpstreamTimeout = 10 * time.Second
+	// kernelReadTimeout bounds reading a token request, at most a few KiB,
+	// so a client trickling its body cannot hold a connection open.
+	kernelReadTimeout = 10 * time.Second
+	// kernelWriteTimeout outlasts kernelUpstreamTimeout, so a slow IdP
+	// still gets its 502 written instead of a dropped connection.
+	kernelWriteTimeout = kernelUpstreamTimeout + 5*time.Second
+	// kernelIdleTimeout closes keep-alive connections a tool pod leaves open
+	// between refreshes, minutes apart.
+	kernelIdleTimeout = 60 * time.Second
+	// kernelMaxHeaderBytes caps a token request's headers: a DPoP proof
+	// carrying its public key is under 1 KiB.
+	kernelMaxHeaderBytes = 16 << 10
 )
 
 // Main is cmd/authz's whole job after signal setup: load the config, run
@@ -102,7 +122,8 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // deny with 503. Polaris, when the identity sync is enabled, need not be
 // reachable either, and /readyz ignores it: its outage denies catalog
 // requests and fails the catalog list, groups and tool sign-in codes only,
-// and must not take warehouse routes out of service.
+// and must not take warehouse routes out of service. The same holds for the
+// IdP's token endpoint and the kernel IdP route.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -125,12 +146,40 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
+	if err != nil {
+		return err
+	}
 	ls, err := listen(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	keys.Start(ctx)
-	return serve(ctx, ls, checker, keys, store, catalogs)
+	return serve(ctx, ls, checker, keys, store, catalogs, kernelIdP)
+}
+
+// newKernelIdP builds the kernel IdP route when cfg enables it, and returns
+// nil otherwise. Its client trusts the JWKS CA bundle when one is set: the
+// token endpoint is on the same IdP as the jwks_uri.
+func newKernelIdP(cfg Config, readFile func(string) ([]byte, error)) (http.Handler, error) {
+	if !cfg.KernelIdP.Enabled() {
+		return nil, nil
+	}
+	caPEM, err := readCA(cfg.JWKSCAFile, readFile)
+	if err != nil {
+		return nil, err
+	}
+	client, err := jwks.NewHTTPClient(caPEM)
+	if err != nil {
+		return nil, wrap("AUTHZ_JWKS_CA_FILE", err)
+	}
+	client.Timeout = kernelUpstreamTimeout
+	p, err := kernelidp.New(cfg.KernelIdP.ClientID, cfg.KernelIdP.TokenEndpoint, client, slog.Default())
+	if err != nil {
+		return nil, fmt.Errorf("kernel IdP route: %w", err)
+	}
+	slog.Info("authz: kernel IdP route enabled", "client_id", cfg.KernelIdP.ClientID)
+	return p, nil
 }
 
 // newChecker builds the checker on the replay store and lets it decide tool
@@ -225,9 +274,9 @@ func gatewayAPI(catalogs, groups, signIn http.Handler) http.Handler {
 }
 
 // listeners holds the bound ports. catalogs is nil when the catalog list is
-// not served.
+// not served, kernelIdP when the kernel IdP route is not.
 type listeners struct {
-	grpc, health, catalogs net.Listener
+	grpc, health, catalogs, kernelIdP net.Listener
 }
 
 // listen binds every port before anything is served, so a port conflict is
@@ -240,16 +289,39 @@ func listen(ctx context.Context, cfg Config) (listeners, error) {
 	}
 	h, err := lc.Listen(ctx, "tcp", cfg.HealthAddr)
 	if err != nil {
-		_ = g.Close()
+		closeAll(g)
 		return listeners{}, wrap("AUTHZ_HEALTH_ADDR", err)
 	}
 	c, err := listenCatalogs(ctx, lc, cfg.IdentitySync)
 	if err != nil {
-		_ = g.Close()
-		_ = h.Close()
+		closeAll(g, h)
 		return listeners{}, err
 	}
-	return listeners{grpc: g, health: h, catalogs: c}, nil
+	k, err := listenKernelIdP(ctx, lc, cfg.KernelIdP)
+	if err != nil {
+		closeAll(g, h, c)
+		return listeners{}, err
+	}
+	return listeners{grpc: g, health: h, catalogs: c, kernelIdP: k}, nil
+}
+
+// closeAll closes every listener in ls that was bound.
+func closeAll(ls ...net.Listener) {
+	for _, l := range ls {
+		if l != nil {
+			_ = l.Close()
+		}
+	}
+}
+
+// listenKernelIdP binds the kernel IdP route's port when the route is
+// enabled, and returns nil otherwise.
+func listenKernelIdP(ctx context.Context, lc net.ListenConfig, cfg KernelIdPConfig) (net.Listener, error) {
+	if !cfg.Enabled() {
+		return nil, nil
+	}
+	k, err := lc.Listen(ctx, "tcp", cfg.Addr)
+	return k, wrap("AUTHZ_KERNEL_IDP_ADDR", err)
 }
 
 // listenCatalogs binds the catalog list's port when the sync is enabled,
@@ -272,14 +344,14 @@ type pinger interface {
 	Ping(ctx context.Context) error
 }
 
-// serve runs the ext_authz gRPC server, the health server and, when ls has
-// its listener, the catalog list server until ctx is done or any server
-// fails, then shuts them all down. It returns the server failure, or nil
-// after a requested shutdown.
-func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs http.Handler) error {
+// serve runs the ext_authz gRPC server, the health server and, each when
+// ls has its listener, the catalog list server and the kernel IdP route
+// until ctx is done or any server fails, then shuts them all down. It
+// returns the server failure, or nil after a requested shutdown.
+func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs, kernelIdP http.Handler) error {
 	g := grpc.NewServer()
 	hs := extauthz.Register(g, extauthz.New(checker, slog.Default()))
-	servers := httpServers(ls, newHealthMux(keys, store), catalogs)
+	servers := httpServers(ls, newHealthMux(keys, store), catalogs, kernelIdP)
 
 	errc := make(chan error, 1+len(servers))
 	go func() { errc <- g.Serve(ls.grpc) }()
@@ -304,13 +376,17 @@ type httpServer struct {
 	ln  net.Listener
 }
 
-// httpServers pairs the health handler, and the catalog list handler when
-// ls has its listener, with their listeners.
-func httpServers(ls listeners, health, catalogs http.Handler) []httpServer {
+// httpServers pairs the health handler, and the catalog list handler and
+// the kernel IdP route each when ls has its listener, with their listeners.
+func httpServers(ls listeners, health, catalogs, kernelIdP http.Handler) []httpServer {
 	out := []httpServer{{srv: newHTTPServer(health), ln: ls.health}}
 	if ls.catalogs != nil {
 		out = append(out, httpServer{srv: newHTTPServer(catalogs), ln: ls.catalogs})
 		slog.Info("authz: serving the catalog list", "addr", ls.catalogs.Addr().String())
+	}
+	if ls.kernelIdP != nil {
+		out = append(out, httpServer{srv: newKernelIdPServer(kernelIdP), ln: ls.kernelIdP})
+		slog.Info("authz: serving the kernel IdP route", "addr", ls.kernelIdP.Addr().String())
 	}
 	return out
 }
@@ -319,8 +395,22 @@ func newHTTPServer(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: readHeaderTimeout}
 }
 
-// shutdown drains in-flight checks, probes and catalog lists, stopping the
-// gRPC server hard if the drain outlasts shutdownTimeout.
+// newKernelIdPServer bounds every phase of a connection, since its clients
+// are tool pods, which run users' code, rather than Envoy in this pod.
+func newKernelIdPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       kernelReadTimeout,
+		WriteTimeout:      kernelWriteTimeout,
+		IdleTimeout:       kernelIdleTimeout,
+		MaxHeaderBytes:    kernelMaxHeaderBytes,
+	}
+}
+
+// shutdown drains in-flight checks, probes, catalog lists and token
+// requests, stopping the gRPC server hard if the drain outlasts
+// shutdownTimeout.
 func shutdown(g *grpc.Server, servers []httpServer) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

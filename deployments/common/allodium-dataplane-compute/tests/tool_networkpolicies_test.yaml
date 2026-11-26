@@ -124,6 +124,95 @@ tests:
                   app.kubernetes.io/name: allodium-gateway
                   app.kubernetes.io/component: gateway
 
+  # --- Kernel IdP route ------------------------------------------------------
+  # With a workspaceId the gateway's verifier serves the kernel IdP route.
+  # The tests above have none, so they pin the policy without it: no
+  # identity port and no way to the gateway pods.
+
+  - it: admits only the gateway to a tool pod, on its http and identity ports, with the kernel IdP route
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+              ports:
+                - protocol: TCP
+                  port: http
+                - protocol: TCP
+                  port: identity
+
+  - it: lets a tool pod reach only the ingress controller, the gateway's IdP route and kube-dns
+    # The IdP route is the identity sidecar's one way to the tenant IdP;
+    # nothing else on the gateway pods, and nothing else in the namespace.
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 443
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+              ports:
+                - protocol: TCP
+                  port: 9194
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+              ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+
+  - it: keeps the IdP route egress with the lockdown off
+    # Without the lockdown nothing selects the gateway for ingress, but the
+    # tool pod is still egress-isolated by this policy, so without the rule
+    # kernel sign-in would break.
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: allodium-gateway
+                    app.kubernetes.io/component: gateway
+            ports:
+              - protocol: TCP
+                port: 9194
+
   - it: renders no tool policy without the gateway
     # Tool sessions are reached only through the gateway.
     set:

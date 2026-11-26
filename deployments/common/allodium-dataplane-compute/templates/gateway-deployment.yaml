@@ -11,6 +11,16 @@
 {{- $syncDir := "/etc/authz/polaris" }}
 {{- $syncKey := "identity-sync-credential" }}
 {{- /*
+  The kernel IdP route: the verifier relays tool pods' kernel sign-in and
+  refresh token requests to the tenant IdP, for the one public client named
+  after the workspace. It needs the agent's workspaceId to name that client,
+  so without one it is not served. The agent's values are read defensively,
+  as in _gateway.tpl. The port must equal $kernelIdPPort in
+  networkpolicies.yaml; gateway-idp-service.yaml targets it by name.
+*/}}
+{{- $workspaceId := (index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim }}
+{{- $kernelIdPPort := 9194 }}
+{{- /*
   Both containers sleep in preStop so that, after the pod leaves the Service
   endpoints, the ingress stops sending to it before Envoy gets SIGTERM; Envoy
   exits on SIGTERM without draining. The verifier sleeps longer, so it still
@@ -20,7 +30,8 @@
 {{- $authzDrainSeconds := 20 }}
 # The browser gateway: Envoy in front of every warehouse, with the authz
 # verifier as a sidecar. Envoy asks the verifier about every request over
-# loopback; nothing else can reach the verifier.
+# loopback. The verifier's one port on the pod network is the kernel IdP
+# route, which only tool session pods may reach (networkpolicies.yaml).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -187,10 +198,27 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- if $workspaceId }}
+            # The kernel IdP route. The verifier forwards only the
+            # authorization-code and refresh grants of this public client,
+            # each with its DPoP proof, to the issuer's token endpoint, and
+            # trusts AUTHZ_JWKS_CA_FILE for it, the same IdP.
+            - name: AUTHZ_KERNEL_CLIENT_ID
+              value: {{ printf "dataplane-kernel-%s" $workspaceId | quote }}
+            - name: AUTHZ_KERNEL_TOKEN_ENDPOINT
+              value: {{ printf "%s/protocol/openid-connect/token" ($jwt.issuer | trimSuffix "/") | quote }}
+            - name: AUTHZ_KERNEL_IDP_ADDR
+              value: {{ printf ":%d" $kernelIdPPort | quote }}
+            {{- end }}
           ports:
             - name: authz-health
               containerPort: 9192
               protocol: TCP
+            {{- if $workspaceId }}
+            - name: idp
+              containerPort: {{ $kernelIdPPort }}
+              protocol: TCP
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -283,7 +311,8 @@ spec:
       {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
 ---
 # The ingress's backend. Only Envoy's request port: the health port is for
-# the kubelet and the verifier listens on loopback.
+# the kubelet, and the verifier's kernel IdP route has its own Service,
+# gateway-idp, which the Ingress never routes to.
 apiVersion: v1
 kind: Service
 metadata:

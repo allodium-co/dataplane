@@ -2,10 +2,11 @@ name: CI
 
 # Pull-request and push-to-main checks for this repo: go build/vet/test/lint
 # and the CRAP gate, helm lint/unittest/template plus an evaluation of the
-# Spark admission policy's CEL, terraform fmt/validate, a
-# push-less docker build of every image (agent, spark-connect, marimo),
-# actionlint on this directory, and shellcheck on scripts/ and the images'
-# entrypoint scripts. One job per area, so a failure points at the right place.
+# Spark admission policy's CEL, terraform fmt/validate, pytest on the marimo
+# image's kernel identity package, a push-less docker build of every image
+# (agent, spark-connect, marimo), actionlint on this directory, and shellcheck
+# on scripts/ and the images' entrypoint scripts. One job per area, so a
+# failure points at the right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
@@ -265,6 +266,28 @@ jobs:
               && terraform validate -no-color )
             echo "::endgroup::"
           done < <(find terraform -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u)
+
+  python:
+    name: python
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # setup-uv publishes no moving major tag past v7, so this pins a full
+      # release.
+      - uses: astral-sh/setup-uv@v10.3.3
+
+      # The marimo image's kernel identity package: the identity sidecar and
+      # the `allodium` helper notebooks import. uv builds a throwaway
+      # environment from the pinned test requirements on the image's Python
+      # minor version. Same command as the py section of gate.sh.
+      - name: pytest images/marimo/tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          uv run --no-project --python 3.12 \
+            --with-requirements images/marimo/requirements-test.txt \
+            -- python -m pytest -q -p no:cacheprovider images/marimo/tests
 
   docker:
     name: docker

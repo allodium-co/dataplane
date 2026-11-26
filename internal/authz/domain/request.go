@@ -42,6 +42,10 @@ type Request struct {
 	// the subject of the user who owns it. Both are "" on every other route.
 	ToolSessionID string
 	ToolOwnerSub  string
+	// ToolLandingPath is the context extension a tool session with a kernel
+	// identity adds: the path on the tool host a redeemed sign-in code
+	// sends the browser to. It is "" on every other route.
+	ToolLandingPath string
 }
 
 // Reason is a stable machine-readable code for why a request was denied. It

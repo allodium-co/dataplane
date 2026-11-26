@@ -1,10 +1,19 @@
 # marimo tool image — the notebook editor the agent starts for one user's tool
 # session: marimo, the Trino client its SQL cells query warehouses through,
-# polars for their results, and git for the user's working copy.
+# polars for their results, git for the user's working copy, and the kernel
+# identity package under python/.
 #
 # The agent runs it as uid 1000 with a read-only root filesystem: HOME and
 # /tmp are emptyDirs and the user's volume mounts at WORK_DIR. start.sh is the
 # entrypoint, so the args the agent passes (--allow-origins) reach marimo.
+#
+# The same image also runs as the pod's identity sidecar, with the command
+# `python -m allodium_kernel.identity` under a different uid (1001) and a
+# memory-backed state directory only that container mounts. It holds the
+# pod's DPoP key and the owner's tokens and signs each request the kernel
+# makes, so the key and the refresh token never enter the tool container;
+# notebook code reaches it through `import allodium`. Both containers import
+# the package from /opt/allodium/python.
 #
 # Build & load into kind, with the other data-plane images, at the checkout's
 # commit tag:
@@ -23,6 +32,12 @@ COPY requirements.txt /opt/allodium/requirements.txt
 RUN pip install --no-cache-dir --no-compile -r /opt/allodium/requirements.txt
 
 COPY --chmod=0755 start.sh /opt/allodium/start.sh
+
+# The kernel identity package: `allodium` for notebook code and
+# `allodium_kernel` for the sidecar. On PYTHONPATH rather than pip-installed,
+# so it needs no packaging metadata and is the same tree the tests import.
+COPY python/ /opt/allodium/python/
+ENV PYTHONPATH=/opt/allodium/python
 
 # The uid the agent's pod securityContext runs as; USER by number, so a
 # runAsNonRoot check can verify it without resolving a name.

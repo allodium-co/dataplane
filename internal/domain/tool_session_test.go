@@ -17,6 +17,16 @@ const (
 	testToolImage     = "ghcr.io/example/marimo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
+// testToolPodContext is the agent's own configuration a tool pod takes. The
+// issuer ends in a slash, which the IdP endpoints must not double.
+var testToolPodContext = ToolPodContext{
+	Namespace:     testToolNamespace,
+	GatewayDomain: testToolDomain,
+	WorkspaceID:   "ws-1",
+	Issuer:        "https://idp.example.com/realms/acme/",
+	Audience:      "allodium-dataplane",
+}
+
 // testCatalogJSON is TOOL_CATALOG as the agent chart renders it from its
 // default values, with an image stamped in and a bare number where YAML
 // would leave one unquoted.
@@ -236,7 +246,7 @@ func TestToolVolumeName(t *testing.T) {
 func TestRenderToolPod_SharesVolumePerUserAndTool(t *testing.T) {
 	c := testToolCatalog(t)
 	claim := func(s ToolSessionSpec) any {
-		pod := asJSON(t, RenderToolPod(s, resolveTest(t, c, s), testToolNamespace, testToolDomain))
+		pod := asJSON(t, RenderToolPod(s, resolveTest(t, c, s), testToolPodContext))
 		return at(t, pod, "spec", "volumes", 0, "persistentVolumeClaim", "claimName")
 	}
 	first := testToolSession()
@@ -255,7 +265,7 @@ func TestRenderToolPod_SharesVolumePerUserAndTool(t *testing.T) {
 
 func TestRenderToolPod(t *testing.T) {
 	s := testToolSession()
-	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testToolCatalog(t), s), testToolNamespace, testToolDomain))
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testToolCatalog(t), s), testToolPodContext))
 	volume := ToolVolumeName("marimo", testToolOwner)
 
 	wantMeta := map[string]any{
@@ -347,7 +357,7 @@ func TestRenderToolPod_WritableRootAndNoTrustedProxies(t *testing.T) {
 	c.Catalog["marimo"] = e
 	s := testToolSession()
 	s.Size = "medium"
-	pod := asJSON(t, RenderToolPod(s, resolveTest(t, c, s), testToolNamespace, testToolDomain))
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, c, s), testToolPodContext))
 
 	if got := at(t, pod, "spec", "volumes").([]any); len(got) != 1 {
 		t.Errorf("volumes = %v, want the work volume alone", got)
@@ -428,12 +438,14 @@ func TestRenderToolVolumeClaim(t *testing.T) {
 }
 
 // The owner's subject is only ever in the owner annotation of the pod and
-// the Service: never in a name or label, and nowhere on the volume.
+// the Service, and the identity container's env when the tool has one
+// (TestRenderToolPod_IdentitySubjectOnlyInIdentityEnv): never in a name or
+// label, and nowhere on the volume.
 func TestRenderTool_SubjectOnlyInOwnerAnnotation(t *testing.T) {
 	s := testToolSession()
 	r := resolveTest(t, testToolCatalog(t), s)
 	for name, obj := range map[string]map[string]any{
-		"pod":     RenderToolPod(s, r, testToolNamespace, testToolDomain),
+		"pod":     RenderToolPod(s, r, testToolPodContext),
 		"service": RenderToolService(s, r, testToolNamespace),
 		"pvc":     RenderToolVolumeClaim(s, r, testToolNamespace),
 	} {
@@ -443,5 +455,341 @@ func TestRenderTool_SubjectOnlyInOwnerAnnotation(t *testing.T) {
 		if strings.Contains(string(b), testToolOwner) {
 			t.Errorf("%s carries the subject outside the owner annotation: %s", name, b)
 		}
+	}
+}
+
+// testIdentityCatalogJSON is TOOL_CATALOG with kernel settings and a tool
+// that has an identity, as the agent chart renders them.
+const testIdentityCatalogJSON = `{
+  "kernel": {
+    "tokenURL": "http://gateway-idp:9194/token",
+    "gatewayAddress": "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443",
+    "gatewayCAConfigMap": "gateway-ca"
+  },
+  "catalog": {
+    "marimo": {
+      "image": "` + testToolImage + `",
+      "port": 2718,
+      "identity": {
+        "command": ["python", "-m", "allodium_kernel.identity"],
+        "port": 8091,
+        "signerPort": 8092,
+        "runAsUser": 1001,
+        "resources": {"requests": {"cpu": "10m", "memory": "48Mi"}, "limits": {"memory": 96}}
+      }
+    }
+  }
+}`
+
+func TestParseToolCatalog_Identity(t *testing.T) {
+	c, err := ParseToolCatalog(testIdentityCatalogJSON)
+	if err != nil {
+		t.Fatalf("ParseToolCatalog: %v", err)
+	}
+	wantKernel := ToolKernel{
+		TokenURL:           "http://gateway-idp:9194/token",
+		GatewayAddress:     "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443",
+		GatewayCAConfigMap: "gateway-ca",
+	}
+	if c.Kernel != wantKernel {
+		t.Errorf("Kernel = %+v, want %+v", c.Kernel, wantKernel)
+	}
+	want := &ToolIdentity{
+		Command: []string{"python", "-m", "allodium_kernel.identity"},
+		Port:    8091, SignerPort: 8092, RunAsUser: 1001,
+		Resources: ToolSize{Requests: ToolResources{CPU: "10m", Memory: "48Mi"}, Limits: ToolResources{Memory: "96"}},
+	}
+	if got := c.Catalog["marimo"].Identity; !reflect.DeepEqual(got, want) {
+		t.Errorf("Identity = %+v, want %+v", got, want)
+	}
+}
+
+// testIdentityCatalog is the default test catalog with the kernel settings
+// and identity of testIdentityCatalogJSON.
+func testIdentityCatalog(t *testing.T) ToolCatalog {
+	t.Helper()
+	parsed, err := ParseToolCatalog(testIdentityCatalogJSON)
+	if err != nil {
+		t.Fatalf("ParseToolCatalog: %v", err)
+	}
+	c := testToolCatalog(t)
+	c.Kernel = parsed.Kernel
+	e := c.Catalog["marimo"]
+	e.Identity = parsed.Catalog["marimo"].Identity
+	c.Catalog["marimo"] = e
+	return c
+}
+
+func TestToolCatalogResolve_Identity(t *testing.T) {
+	c := testIdentityCatalog(t)
+	r := resolveTest(t, c, testToolSession())
+	if r.Kernel != c.Kernel {
+		t.Errorf("Resolve kernel = %+v, want the catalog's %+v", r.Kernel, c.Kernel)
+	}
+	if r.Entry.Identity == nil || r.Entry.Identity.Port != 8091 {
+		t.Errorf("Resolve identity = %+v", r.Entry.Identity)
+	}
+}
+
+// Kernel settings are optional past the token URL, and are not checked at
+// all for a tool without an identity, which does not use them.
+func TestToolCatalogResolve_KernelOptionalParts(t *testing.T) {
+	c := testIdentityCatalog(t)
+	c.Kernel.GatewayAddress, c.Kernel.GatewayCAConfigMap = "", ""
+	resolveTest(t, c, testToolSession())
+
+	c = testToolCatalog(t)
+	c.Kernel = ToolKernel{TokenURL: "not a url", GatewayAddress: "nope", GatewayCAConfigMap: "Not_A_Name"}
+	resolveTest(t, c, testToolSession())
+}
+
+func TestToolCatalogResolve_IdentityErrors(t *testing.T) {
+	cases := []struct {
+		name     string
+		identity func(*ToolIdentity)
+		kernel   func(*ToolKernel)
+		wantErr  string
+	}{
+		{name: "no command", identity: func(i *ToolIdentity) { i.Command = nil }, wantErr: "identity: command is required"},
+		{name: "no port", identity: func(i *ToolIdentity) { i.Port = 0 }, wantErr: "identity: port 0 is out of range"},
+		{name: "port too large", identity: func(i *ToolIdentity) { i.Port = 70000 }, wantErr: "identity: port 70000 is out of range"},
+		{name: "no signer port", identity: func(i *ToolIdentity) { i.SignerPort = 0 }, wantErr: "identity: signerPort 0 is out of range"},
+		{name: "signer port too large", identity: func(i *ToolIdentity) { i.SignerPort = 65536 }, wantErr: "identity: signerPort 65536 is out of range"},
+		{name: "port is the signer port", identity: func(i *ToolIdentity) { i.SignerPort = i.Port }, wantErr: "must all differ"},
+		{name: "port is the tool's", identity: func(i *ToolIdentity) { i.Port = 2718 }, wantErr: "must all differ"},
+		{name: "signer port is the tool's", identity: func(i *ToolIdentity) { i.SignerPort = 2718 }, wantErr: "must all differ"},
+		{name: "root user", identity: func(i *ToolIdentity) { i.RunAsUser = 0 }, wantErr: "identity: runAsUser must be a non-root UID"},
+		{name: "the tool's user", identity: func(i *ToolIdentity) { i.RunAsUser = 1000 }, wantErr: "identity: runAsUser 1000 is the tool's"},
+		{name: "no token URL", kernel: func(k *ToolKernel) { k.TokenURL = "" }, wantErr: `kernel: tokenURL ""`},
+		{name: "relative token URL", kernel: func(k *ToolKernel) { k.TokenURL = "/token" }, wantErr: "kernel: tokenURL"},
+		{name: "token URL without a host", kernel: func(k *ToolKernel) { k.TokenURL = "http:///token" }, wantErr: "kernel: tokenURL"},
+		{name: "token URL of another scheme", kernel: func(k *ToolKernel) { k.TokenURL = "ftp://gateway-idp/token" }, wantErr: "kernel: tokenURL"},
+		{name: "unparseable token URL", kernel: func(k *ToolKernel) { k.TokenURL = "http://bad host/%zz" }, wantErr: "kernel: tokenURL"},
+		{name: "gateway address without a port", kernel: func(k *ToolKernel) { k.GatewayAddress = "ingress.example" }, wantErr: "kernel: gatewayAddress"},
+		{name: "gateway address without a host", kernel: func(k *ToolKernel) { k.GatewayAddress = ":443" }, wantErr: "kernel: gatewayAddress"},
+		{name: "gateway address with a bad port", kernel: func(k *ToolKernel) { k.GatewayAddress = "ingress.example:https" }, wantErr: "kernel: gatewayAddress"},
+		{name: "gateway address with a port out of range", kernel: func(k *ToolKernel) { k.GatewayAddress = "ingress.example:0" }, wantErr: "kernel: gatewayAddress"},
+		{name: "CA ConfigMap not DNS-1123", kernel: func(k *ToolKernel) { k.GatewayCAConfigMap = "Gateway_CA" }, wantErr: "kernel: gatewayCAConfigMap"},
+		{name: "CA ConfigMap too long", kernel: func(k *ToolKernel) { k.GatewayCAConfigMap = strings.Repeat("a", 254) }, wantErr: "kernel: gatewayCAConfigMap"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testIdentityCatalog(t)
+			e := c.Catalog["marimo"]
+			id := *e.Identity
+			if tc.identity != nil {
+				tc.identity(&id)
+			}
+			e.Identity = &id
+			c.Catalog["marimo"] = e
+			if tc.kernel != nil {
+				tc.kernel(&c.Kernel)
+			}
+			_, err := c.Resolve(testToolSession())
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Resolve err = %v, want one containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A 253-character ConfigMap name is the longest Kubernetes accepts.
+func TestToolCatalogResolve_LongestCAConfigMap(t *testing.T) {
+	c := testIdentityCatalog(t)
+	c.Kernel.GatewayCAConfigMap = strings.Repeat("a", 253)
+	resolveTest(t, c, testToolSession())
+}
+
+func TestRenderToolPod_Identity(t *testing.T) {
+	s := testToolSession()
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testIdentityCatalog(t), s), testToolPodContext))
+	volume := ToolVolumeName("marimo", testToolOwner)
+	origin := "https://t-" + testToolSessionID + "." + testToolDomain
+
+	wantVolumes := []any{
+		map[string]any{"name": "work", "persistentVolumeClaim": map[string]any{"claimName": volume}},
+		map[string]any{"name": "tmp", "emptyDir": map[string]any{}},
+		map[string]any{"name": "home", "emptyDir": map[string]any{}},
+		map[string]any{"name": "identity-state", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": "1Mi"}},
+		map[string]any{"name": "gateway-ca", "configMap": map[string]any{
+			"name":  "gateway-ca",
+			"items": []any{map[string]any{"key": "ca.crt", "path": "ca.crt"}},
+		}},
+	}
+	if got := at(t, pod, "spec", "volumes"); !reflect.DeepEqual(got, wantVolumes) {
+		t.Errorf("volumes = %v\nwant %v", got, wantVolumes)
+	}
+	// The pod's own user stays the tool's: only the identity container runs
+	// as the identity's user.
+	if got := at(t, pod, "spec", "securityContext", "runAsUser"); got != float64(1000) {
+		t.Errorf("pod runAsUser = %v, want the tool's 1000", got)
+	}
+
+	containers := at(t, pod, "spec", "containers").([]any)
+	if len(containers) != 2 {
+		t.Fatalf("containers = %d, want the tool and its identity", len(containers))
+	}
+	tool := containers[0]
+	for key, want := range map[string]any{
+		"name": "tool",
+		"env": []any{
+			map[string]any{"name": "FORWARDED_ALLOW_IPS", "value": "*"},
+			map[string]any{"name": "HOME", "value": "/home/tool"},
+			map[string]any{"name": "ALLODIUM_KERNEL_SIGNER_URL", "value": "http://127.0.0.1:8092"},
+			map[string]any{"name": "ALLODIUM_GATEWAY_DOMAIN", "value": testToolDomain},
+			map[string]any{"name": "ALLODIUM_GATEWAY_ADDRESS", "value": "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"},
+			map[string]any{"name": "ALLODIUM_GATEWAY_CA_FILE", "value": "/etc/allodium/gateway-ca/ca.crt"},
+			map[string]any{"name": "ALPHA", "value": "first"},
+			map[string]any{"name": "WORKERS", "value": "2"},
+			map[string]any{"name": "ZED", "value": "last"},
+		},
+		"volumeMounts": []any{
+			map[string]any{"name": "work", "mountPath": "/home/user/work"},
+			map[string]any{"name": "tmp", "mountPath": "/tmp"},
+			map[string]any{"name": "home", "mountPath": "/home/tool"},
+			map[string]any{"name": "gateway-ca", "mountPath": "/etc/allodium/gateway-ca", "readOnly": true},
+		},
+		"ports": []any{map[string]any{"name": "http", "containerPort": float64(2718), "protocol": "TCP"}},
+	} {
+		if got := at(t, tool, key); !reflect.DeepEqual(got, want) {
+			t.Errorf("tool container %s = %v\nwant %v", key, got, want)
+		}
+	}
+
+	wantIdentity := map[string]any{
+		"name":            "identity",
+		"image":           testToolImage,
+		"imagePullPolicy": "IfNotPresent",
+		"command":         []any{"python", "-m", "allodium_kernel.identity"},
+		"env": []any{
+			map[string]any{"name": "ALLODIUM_IDENTITY_PORT", "value": "8091"},
+			map[string]any{"name": "ALLODIUM_SIGNER_PORT", "value": "8092"},
+			map[string]any{"name": "ALLODIUM_IDENTITY_STATE_DIR", "value": "/var/run/allodium/identity"},
+			map[string]any{"name": "ALLODIUM_OWNER_SUB", "value": testToolOwner},
+			map[string]any{"name": "ALLODIUM_TOOL_ORIGIN", "value": origin},
+			map[string]any{"name": "ALLODIUM_GATEWAY_DOMAIN", "value": testToolDomain},
+			map[string]any{"name": "ALLODIUM_KERNEL_CLIENT_ID", "value": "dataplane-kernel-ws-1"},
+			map[string]any{"name": "ALLODIUM_KERNEL_SCOPE", "value": "allodium-dataplane"},
+			map[string]any{"name": "ALLODIUM_KERNEL_REDIRECT_URI", "value": "https://tools-callback." + testToolDomain + "/" + testToolSessionID},
+			map[string]any{"name": "ALLODIUM_IDP_AUTH_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/auth"},
+			map[string]any{"name": "ALLODIUM_IDP_TOKEN_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/token"},
+			map[string]any{"name": "ALLODIUM_IDP_TOKEN_URL", "value": "http://gateway-idp:9194/token"},
+		},
+		"ports": []any{map[string]any{"name": "identity", "containerPort": float64(8091), "protocol": "TCP"}},
+		"readinessProbe": map[string]any{
+			"httpGet":       map[string]any{"path": "/_allodium/kernel/healthz", "port": "identity"},
+			"periodSeconds": float64(1),
+		},
+		"resources": map[string]any{
+			"requests": map[string]any{"cpu": "10m", "memory": "48Mi"},
+			"limits":   map[string]any{"memory": "96"},
+		},
+		"securityContext": map[string]any{
+			"runAsUser":                float64(1001),
+			"runAsNonRoot":             true,
+			"allowPrivilegeEscalation": false,
+			"capabilities":             map[string]any{"drop": []any{"ALL"}},
+			"readOnlyRootFilesystem":   true,
+		},
+		"volumeMounts": []any{map[string]any{"name": "identity-state", "mountPath": "/var/run/allodium/identity"}},
+	}
+	if got := containers[1]; !reflect.DeepEqual(got, wantIdentity) {
+		t.Errorf("identity container = %v\nwant %v", got, wantIdentity)
+	}
+}
+
+// Without a gateway address or CA the kernel gets neither variable and no
+// CA is mounted; the identity container's root stays read-only even when the
+// tool's is writable, and the catalog's env still comes last.
+func TestRenderToolPod_IdentityWithoutGatewayAddressOrCA(t *testing.T) {
+	c := testIdentityCatalog(t)
+	c.Kernel.GatewayAddress = ""
+	c.Kernel.GatewayCAConfigMap = ""
+	e := c.Catalog["marimo"]
+	e.ReadOnlyRootFilesystem = false
+	e.TrustedProxies = ToolTrustedProxies{}
+	e.Env = map[string]ToolValue{"ALLODIUM_GATEWAY_DOMAIN": "overridden"}
+	c.Catalog["marimo"] = e
+	s := testToolSession()
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, c, s), testToolPodContext))
+
+	wantVolumes := []any{
+		map[string]any{"name": "work", "persistentVolumeClaim": map[string]any{"claimName": ToolVolumeName("marimo", testToolOwner)}},
+		map[string]any{"name": "identity-state", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": "1Mi"}},
+	}
+	if got := at(t, pod, "spec", "volumes"); !reflect.DeepEqual(got, wantVolumes) {
+		t.Errorf("volumes = %v\nwant %v", got, wantVolumes)
+	}
+	tool := at(t, pod, "spec", "containers", 0)
+	wantEnv := []any{
+		map[string]any{"name": "ALLODIUM_KERNEL_SIGNER_URL", "value": "http://127.0.0.1:8092"},
+		map[string]any{"name": "ALLODIUM_GATEWAY_DOMAIN", "value": testToolDomain},
+		map[string]any{"name": "ALLODIUM_GATEWAY_DOMAIN", "value": "overridden"},
+	}
+	if got := at(t, tool, "env"); !reflect.DeepEqual(got, wantEnv) {
+		t.Errorf("tool env = %v\nwant %v", got, wantEnv)
+	}
+	wantMounts := []any{map[string]any{"name": "work", "mountPath": "/home/user/work"}}
+	if got := at(t, tool, "volumeMounts"); !reflect.DeepEqual(got, wantMounts) {
+		t.Errorf("tool volumeMounts = %v\nwant %v", got, wantMounts)
+	}
+	if got := at(t, pod, "spec", "containers", 1, "securityContext", "readOnlyRootFilesystem"); got != true {
+		t.Errorf("identity readOnlyRootFilesystem = %v, want true", got)
+	}
+}
+
+// Only the identity container mounts its state: the tool, which runs the
+// user's code, cannot reach the key or the refresh token through the
+// filesystem.
+func TestRenderToolPod_IdentityStateOnlyInIdentity(t *testing.T) {
+	s := testToolSession()
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testIdentityCatalog(t), s), testToolPodContext))
+	for i, ctr := range at(t, pod, "spec", "containers").([]any) {
+		name := at(t, ctr, "name")
+		for _, m := range at(t, ctr, "volumeMounts").([]any) {
+			mounted := at(t, m, "name") == "identity-state"
+			if mounted != (name == "identity") {
+				t.Errorf("container %d (%v) mounts %v", i, name, m)
+			}
+		}
+	}
+}
+
+// With an identity the subject is also in the identity container's env,
+// which signs only that user in, and still never in the tool container, a
+// name or a label.
+func TestRenderToolPod_IdentitySubjectOnlyInIdentityEnv(t *testing.T) {
+	s := testToolSession()
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testIdentityCatalog(t), s), testToolPodContext))
+	delete(at(t, pod, "metadata").(map[string]any), "annotations")
+	identity := at(t, pod, "spec", "containers", 1).(map[string]any)
+	env := identity["env"].([]any)
+	if got := at(t, env, 3, "value"); got != testToolOwner {
+		t.Fatalf("ALLODIUM_OWNER_SUB = %v, want the owner", got)
+	}
+	identity["env"] = append(append([]any{}, env[:3]...), env[4:]...)
+	b, _ := json.Marshal(pod)
+	if strings.Contains(string(b), testToolOwner) {
+		t.Errorf("pod carries the subject outside the owner annotation and ALLODIUM_OWNER_SUB: %s", b)
+	}
+}
+
+func TestToolOIDCEndpoint(t *testing.T) {
+	for _, issuer := range []string{"https://idp.example.com/realms/acme", "https://idp.example.com/realms/acme/"} {
+		if got, want := toolOIDCEndpoint(issuer, "token"), "https://idp.example.com/realms/acme/protocol/openid-connect/token"; got != want {
+			t.Errorf("toolOIDCEndpoint(%q) = %q, want %q", issuer, got, want)
+		}
+	}
+}
+
+func TestRenderToolService_Identity(t *testing.T) {
+	s := testToolSession()
+	svc := asJSON(t, RenderToolService(s, resolveTest(t, testIdentityCatalog(t), s), testToolNamespace))
+	want := []any{
+		map[string]any{"name": "http", "port": float64(2718), "targetPort": "http", "protocol": "TCP"},
+		map[string]any{"name": "identity", "port": float64(8091), "targetPort": "identity", "protocol": "TCP"},
+	}
+	if got := at(t, svc, "spec", "ports"); !reflect.DeepEqual(got, want) {
+		t.Errorf("service ports = %v\nwant %v", got, want)
 	}
 }

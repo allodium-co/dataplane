@@ -61,6 +61,7 @@ func TestIsToolRequest(t *testing.T) {
 		{name: "t- host with port", req: Request{Host: "t-s1:443"}, want: true},
 		{name: "owner extension alone", req: Request{Host: testHost, ToolOwnerSub: "u"}, want: true},
 		{name: "session extension alone", req: Request{Host: testHost, ToolSessionID: "s"}, want: true},
+		{name: "landing path extension alone", req: Request{Host: testHost, ToolLandingPath: "/x"}, want: true},
 		{name: "warehouse", req: Request{Host: testHost}},
 		{name: "t- deeper in the host", req: Request{Host: "catalog.t-corp.example.com"}},
 		{name: "first label ends in t-", req: Request{Host: "at-1.example.com"}},
@@ -107,6 +108,8 @@ func TestPrecheckTool(t *testing.T) {
 		{name: "host of another session", req: func(r *Request) { r.Host = "t-s2.dp.example.com" }, want: ReasonToolHostMismatch},
 		{name: "host whose sid only starts the same", req: func(r *Request) { r.Host = "t-s12.dp.example.com" }, want: ReasonToolHostMismatch},
 		{name: "warehouse host", req: func(r *Request) { r.Host = testHost }, want: ReasonToolHostMismatch},
+		{name: "landing path on a route without a session", req: func(r *Request) { r.ToolSessionID, r.ToolLandingPath = "", toolLanding }, want: ReasonToolNotRouted},
+		{name: "bad landing path", req: func(r *Request) { r.ToolLandingPath = "//evil.example.com/" }, want: ReasonToolLandingPathBad},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +117,71 @@ func TestPrecheckTool(t *testing.T) {
 			wantReason(t, err, tc.want)
 			if tc.want == "" && route != (ToolRoute{SessionID: toolSID, OwnerSub: toolOwner}) {
 				t.Fatalf("route = %+v", route)
+			}
+		})
+	}
+}
+
+const toolLanding = "/_allodium/kernel/login"
+
+func TestPrecheckTool_CarriesTheLandingPath(t *testing.T) {
+	if toolLanding != gateway.ToolKernelLoginPath {
+		t.Fatalf("test landing path %q is not the one the route renderer sends, %q", toolLanding, gateway.ToolKernelLoginPath)
+	}
+	route, err := PrecheckTool(toolRequest(func(r *Request) { r.ToolLandingPath = toolLanding }))
+	if err != nil {
+		t.Fatalf("PrecheckTool: %v", err)
+	}
+	if want := (ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingPath: toolLanding}); route != want {
+		t.Fatalf("route = %+v, want %+v", route, want)
+	}
+}
+
+// A landing path ends up in a Location header after "https://<tool host>",
+// so anything but a plain absolute path could send the browser elsewhere or
+// split the header. Every such path fails the route closed.
+func TestPrecheckTool_LandingPath(t *testing.T) {
+	cases := []struct {
+		path string
+		ok   bool
+	}{
+		{path: gateway.ToolKernelLoginPath, ok: true},
+		{path: "/", ok: true},
+		{path: "/a/b/", ok: true},
+		{path: "/a//b", ok: true},
+		{path: "/a.b/..c/c../.x/~u/-_!$&'()*+,;=:@", ok: true},
+
+		{path: "relative"},
+		{path: "//evil.example.com/"},
+		{path: "//"},
+		{path: "/\\evil.example.com"},
+		{path: "\\\\evil.example.com"},
+		{path: "/login?next=https://evil.example.com"},
+		{path: "/login#x"},
+		{path: "/a/../b"},
+		{path: "/.."},
+		{path: "/a/./b"},
+		{path: "/."},
+		{path: "/%2e%2e/x"},
+		{path: "/a%2Fb"},
+		{path: "/a b"},
+		{path: "/a\r\nset-cookie: x=y"},
+		{path: "/a\tb"},
+		{path: "/ä"},
+		{path: "/a\"b"},
+		{path: "/a<b>"},
+		{path: "https://evil.example.com/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			_, err := PrecheckTool(toolRequest(func(r *Request) { r.ToolLandingPath = tc.path }))
+			if tc.ok {
+				wantReason(t, err, "")
+				return
+			}
+			wantReason(t, err, ReasonToolLandingPathBad)
+			if d := ToolDeny(err); d.Status != 403 || d.Reason != ReasonToolAccessDenied || d.Cause != ReasonToolLandingPathBad {
+				t.Errorf("ToolDeny = status %d reason %q cause %q, want the generic 403 with the landing path cause", d.Status, d.Reason, d.Cause)
 			}
 		})
 	}
@@ -147,7 +215,48 @@ func TestParseToolSignIn(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s, found, err := ParseToolSignIn(toolRequest(tc.req))
+			s, found, err := ParseToolSignIn(toolRequest(tc.req), ToolRoute{SessionID: toolSID, OwnerSub: toolOwner})
+			wantReason(t, err, tc.want)
+			if found != tc.found {
+				t.Fatalf("found = %v, want %v", found, tc.found)
+			}
+			if tc.want == "" && tc.found && (s.Code != toolCode || s.Location != tc.location) {
+				t.Fatalf("sign-in = %+v, want code and location %q", s, tc.location)
+			}
+		})
+	}
+}
+
+// On a route with a landing path a redeemed code goes to that path on the
+// tool host, whatever path and query it arrived with. The checks on the code
+// and its request are the same as without one.
+func TestParseToolSignIn_LandingPath(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingPath: toolLanding}
+	landing := "https://" + toolHost + toolLanding
+	cases := []struct {
+		name     string
+		path     string
+		method   string
+		found    bool
+		location string
+		want     Reason
+	}{
+		{name: "no code", path: "/nb?file=a.py"},
+		{name: "code at the root", path: "/?code=" + toolCode, found: true, location: landing},
+		{name: "original path and query dropped", path: "/nb/x?a=1&code=" + toolCode + "&b=2", found: true, location: landing},
+		{name: "protocol-relative path dropped", path: "//evil.example.com/?code=" + toolCode, found: true, location: landing},
+		{name: "malformed code", path: "/?code=abc", found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", path: "/?code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := toolRequest(func(r *Request) {
+				r.Path, r.ToolLandingPath = tc.path, toolLanding
+				if tc.method != "" {
+					r.Method = tc.method
+				}
+			})
+			s, found, err := ParseToolSignIn(req, route)
 			wantReason(t, err, tc.want)
 			if found != tc.found {
 				t.Fatalf("found = %v, want %v", found, tc.found)

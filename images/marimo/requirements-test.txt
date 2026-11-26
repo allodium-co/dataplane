@@ -1,0 +1,8 @@
+# What the kernel identity tests (images/marimo/tests) need, for the gate and
+# CI. cryptography and trino carry the same pins as requirements.txt, so the
+# tests exercise the versions the image ships; requests and urllib3 come in
+# through trino, as they do in the image. marimo and polars stay out: nothing
+# under test imports them.
+pytest==9.2.0
+cryptography==50.0.2
+trino==0.340.0

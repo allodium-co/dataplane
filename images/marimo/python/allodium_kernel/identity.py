@@ -1,0 +1,231 @@
+"""The identity sidecar: ``python -m allodium_kernel.identity``.
+
+The agent runs it as a second container of a tool pod, from the tool's image
+but under its own uid, with a state directory no other container mounts. It
+serves two listeners:
+
+* ``0.0.0.0:$ALLODIUM_IDENTITY_PORT``, reached only through the gateway on the
+  tool's host: /_allodium/kernel/login, /callback and /healthz.
+* ``127.0.0.1:$ALLODIUM_SIGNER_PORT``, for the kernel in the tool container
+  (same network namespace): POST /v1/sign and GET /v1/status.
+
+Logs carry request paths and outcomes only, never a query string, code,
+state, verifier or token.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from allodium_kernel.login import LoginConfig, LoginFlow
+from allodium_kernel.oauth import TokenClient
+from allodium_kernel.responses import Response, json_response, text
+from allodium_kernel.session import KernelSession, Refresher
+from allodium_kernel.signer import MAX_BODY_BYTES, Signer
+from allodium_kernel.statefiles import load_or_create_key
+
+log = logging.getLogger("allodium_kernel.identity")
+
+KERNEL_PREFIX = "/_allodium/kernel/"
+
+
+@dataclass(frozen=True)
+class Config:
+    identity_port: int
+    signer_port: int
+    state_dir: Path
+    owner_sub: str
+    tool_origin: str
+    gateway_domain: str
+    client_id: str
+    scope: str
+    redirect_uri: str
+    auth_endpoint: str
+    token_endpoint: str
+    token_url: str
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> Config:
+        def need(name: str) -> str:
+            value = env.get(name, "")
+            if not value:
+                raise SystemExit(f"identity sidecar: {name} is not set")
+            return value
+
+        return cls(
+            identity_port=int(need("ALLODIUM_IDENTITY_PORT")),
+            signer_port=int(need("ALLODIUM_SIGNER_PORT")),
+            state_dir=Path(need("ALLODIUM_IDENTITY_STATE_DIR")),
+            owner_sub=need("ALLODIUM_OWNER_SUB"),
+            tool_origin=need("ALLODIUM_TOOL_ORIGIN"),
+            gateway_domain=need("ALLODIUM_GATEWAY_DOMAIN"),
+            client_id=need("ALLODIUM_KERNEL_CLIENT_ID"),
+            scope=need("ALLODIUM_KERNEL_SCOPE"),
+            redirect_uri=need("ALLODIUM_KERNEL_REDIRECT_URI"),
+            auth_endpoint=need("ALLODIUM_IDP_AUTH_ENDPOINT"),
+            token_endpoint=need("ALLODIUM_IDP_TOKEN_ENDPOINT"),
+            token_url=need("ALLODIUM_IDP_TOKEN_URL"),
+        )
+
+
+class Browser:
+    """The routes the gateway forwards from the tool's host."""
+
+    def __init__(self, login: LoginFlow) -> None:
+        self._login = login
+
+    def get(self, path: str, query: str) -> Response:
+        if path == KERNEL_PREFIX + "healthz":
+            return text(200, "ok")
+        if path == KERNEL_PREFIX + "login":
+            return self._login.login()
+        if path == KERNEL_PREFIX + "callback":
+            return self._login.callback(parse_qs(query, keep_blank_values=True))
+        return text(404, "not found")
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "allodium-identity"
+    sys_version = ""
+
+    def _send(self, resp: Response) -> None:
+        self.send_response(resp.status)
+        for name, value in resp.headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(resp.body)))
+        self.end_headers()
+        self.wfile.write(resp.body)
+
+    def _path(self) -> tuple[str, str]:
+        parts = urlsplit(self.path)
+        return parts.path, parts.query
+
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        log.info("%s %s %s", self.command, self._path()[0], code)
+
+    def log_message(self, format: str, *args: object) -> None:
+        # The default line includes the full request line, query and all.
+        pass
+
+
+class BrowserHandler(_Handler):
+    browser: Browser
+
+    def do_GET(self) -> None:
+        path, query = self._path()
+        self._send(self.browser.get(path, query))
+
+
+class SignerHandler(_Handler):
+    signer: Signer
+
+    def do_GET(self) -> None:
+        if self._path()[0] == "/v1/status":
+            self._send(self.signer.status())
+        else:
+            self._send(text(404, "not found"))
+
+    def do_POST(self) -> None:
+        if self._path()[0] != "/v1/sign":
+            self._send(text(404, "not found"))
+            return
+        body = self._body()
+        if body is None:
+            self.close_connection = True
+            self._send(json_response(400, {"error": "bad_request", "message": "body missing or too large"}))
+            return
+        self._send(self.signer.sign(body))
+
+    def _body(self) -> bytes | None:
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return None
+        if not 0 < length <= MAX_BODY_BYTES:
+            return None
+        return self.rfile.read(length)
+
+
+def serve(
+    handler: type[_Handler], host: str, port: int, *, poll_interval: float = 0.5, **attrs: object
+) -> ThreadingHTTPServer:
+    """Start a server for handler on its own thread; attrs become class
+    attributes of a per-server handler subclass. poll_interval bounds how
+    long shutdown() waits."""
+    bound = type(handler.__name__, (handler,), attrs)
+    server = ThreadingHTTPServer((host, port), bound)
+    server.daemon_threads = True
+    threading.Thread(
+        target=server.serve_forever, args=(poll_interval,), name=f"{handler.__name__}:{port}", daemon=True
+    ).start()
+    return server
+
+
+@dataclass
+class Sidecar:
+    session: KernelSession
+    browser: Browser
+    signer: Signer
+
+
+def build(config: Config, clock: Callable[[], float] = time.time) -> Sidecar:
+    key = load_or_create_key(config.state_dir)
+    client = TokenClient(
+        key=key,
+        token_url=config.token_url,
+        token_endpoint=config.token_endpoint,
+        client_id=config.client_id,
+        clock=clock,
+    )
+    session = KernelSession(client=client, owner_sub=config.owner_sub, state_dir=config.state_dir, clock=clock)
+    login = LoginFlow(
+        config=LoginConfig(
+            auth_endpoint=config.auth_endpoint,
+            client_id=config.client_id,
+            scope=config.scope,
+            redirect_uri=config.redirect_uri,
+            tool_origin=config.tool_origin,
+            key_thumbprint=key.thumbprint,
+        ),
+        client=client,
+        session=session,
+        clock=clock,
+    )
+    signer = Signer(key=key, session=session, gateway_domain=config.gateway_domain, clock=clock)
+    return Sidecar(session=session, browser=Browser(login), signer=signer)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", stream=sys.stderr)
+    config = Config.from_env(os.environ)
+    sidecar = build(config)
+    sidecar.session.load()
+    refresher = Refresher(sidecar.session)
+    refresher.start()
+    servers = [
+        serve(SignerHandler, "127.0.0.1", config.signer_port, signer=sidecar.signer),
+        serve(BrowserHandler, "0.0.0.0", config.identity_port, browser=sidecar.browser),
+    ]
+    log.info("serving on :%d, signer on 127.0.0.1:%d", config.identity_port, config.signer_port)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    stop.wait()
+    refresher.stop()
+    for server in servers:
+        server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

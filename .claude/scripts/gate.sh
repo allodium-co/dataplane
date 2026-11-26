@@ -12,13 +12,15 @@
 # wants the matching change to the other.
 #
 # Usage:
-#   .claude/scripts/gate.sh                 # everything: go (incl. crap), helm, tf, lint
+#   .claude/scripts/gate.sh                 # everything: go (incl. crap), helm, tf, py, lint
 #   .claude/scripts/gate.sh go helm         # just the named sections
 #
 # Exit 0 only if every section that ran is green. Leaves the working tree
 # untouched: Terraform validates a copy of terraform/ in a temp dir, so no
-# .terraform/ or .terraform.lock.hcl lands in the repo, and Helm's dependency
-# build writes only into the gitignored deployments/common/*/charts/.
+# .terraform/ or .terraform.lock.hcl lands in the repo, Helm's dependency
+# build writes only into the gitignored deployments/common/*/charts/, and the
+# Python tests run in a uv-managed environment outside the repo with bytecode
+# and pytest's cache turned off.
 
 set -uo pipefail
 
@@ -26,7 +28,7 @@ REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 SECTIONS=("$@")
-[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf lint)
+[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py lint)
 
 FAILED=()
 step() { printf '\n==> %s\n' "$*"; }
@@ -174,6 +176,22 @@ run_tf() {
   done < <(find "$tmp/terraform" -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u)
 }
 
+# The marimo image's kernel identity package (images/marimo/python): the
+# identity sidecar and the `allodium` helper notebooks import. uv builds a
+# throwaway environment from the pinned test requirements, on the image's
+# Python minor version. Same command as the python job in ci.yml.
+run_py() {
+  step "pytest images/marimo/tests"
+  if ! command -v uv >/dev/null 2>&1; then
+    fail "uv not installed (see https://docs.astral.sh/uv/)"
+    return
+  fi
+  PYTHONDONTWRITEBYTECODE=1 uv run --no-project --python 3.12 \
+    --with-requirements images/marimo/requirements-test.txt \
+    -- python -m pytest -q -p no:cacheprovider images/marimo/tests \
+    || fail "pytest images/marimo/tests"
+}
+
 run_lint() {
   step "actionlint"
   if ! command -v actionlint >/dev/null 2>&1; then
@@ -199,8 +217,9 @@ for s in "${SECTIONS[@]}"; do
     go)   run_go ;;
     helm) run_helm ;;
     tf)   run_tf ;;
+    py)   run_py ;;
     lint) run_lint ;;
-    *)    echo "unknown section: $s (want go, helm, tf, lint)" >&2; exit 2 ;;
+    *)    echo "unknown section: $s (want go, helm, tf, py, lint)" >&2; exit 2 ;;
   esac
 done
 
