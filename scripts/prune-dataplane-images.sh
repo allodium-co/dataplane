@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
-# prune-dataplane-images.sh — remove stale commit-tagged agent and Spark
-# Connect images from the kind node and the host podman store.
+# prune-dataplane-images.sh — remove stale commit-tagged agent, Spark Connect
+# and marimo images from the kind node and the host podman store.
 #
-# Every `make build-dataplane-images` tags localhost/allodium-agent and
-# localhost/spark-connect as :<short sha>[-dirty] and loads both into the kind
-# node, so tags pile up in both stores. This removes those two repositories'
-# tags from both, and never one that is:
+# Every `make build-dataplane-images` tags localhost/allodium-agent,
+# localhost/spark-connect and localhost/allodium-marimo as :<short
+# sha>[-dirty] and loads them into the kind node, which also names the marimo
+# image localhost/allodium-marimo@sha256:<digest>, the ref tool pods run. So
+# tags and digest names pile up in both stores. This removes those three
+# repositories' names from both, and never one that is:
 #   - referenced by any workload in the cluster, in any namespace, either as
-#     a container image or as the value of a container env var SPARK_IMAGE;
+#     a container image, as the value of a container env var SPARK_IMAGE, or
+#     as a tool image in the value of a container env var TOOL_CATALOG;
 #   - latest;
 #   - the HEAD of any worktree of this repo, or of main or origin/main, with
 #     or without -dirty;
-#   - the same image as one of the above under another tag.
+#   - the same image as one of the above, or as any name outside those three
+#     repositories, under another name.
 #
-# The SPARK_IMAGE rule exists because the agent does not run the Spark Connect
-# image: it names it in its SPARK_IMAGE env var and spawns pods from it only
-# when a user creates a Spark cluster. Until then no `image:` field anywhere
-# references it, and pruning by image fields alone would delete the image the
-# agent's next Spark cluster needs.
+# The SPARK_IMAGE and TOOL_CATALOG rules exist because the agent does not run
+# the Spark Connect or the tool images: it names them in its env and spawns
+# pods from them only when a user creates a Spark cluster or starts a tool
+# session. Until then no `image:` field anywhere references them, and pruning
+# by image fields alone would delete the image the agent's next one needs.
 #
 # The keep rule is worktree-based, not age-based, because agents build off the
 # stack lock and deploy later: until then their image is referenced by nothing,
@@ -29,7 +33,9 @@
 # run when kubectl cannot reach kind-<cluster>. The node refusing to remove an
 # image in use is not an error. On the host, `podman rmi` drops the tag, and
 # the image with its last tag; the controlplane repo's `make podman-reclaim`
-# then frees the layers that leaves dangling.
+# then frees the layers that leaves dangling. The node removes an image with
+# every name it has, which is why an image is kept whole or removed whole,
+# and why a name that is already gone when its turn comes counts as removed.
 #
 # Usage:
 #   scripts/prune-dataplane-images.sh            prune both stores
@@ -47,7 +53,7 @@ esac
 CLUSTER_NAME=${CLUSTER_NAME:-allodium}
 NODE="$CLUSTER_NAME-control-plane"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE_REPOS='^localhost/(allodium-agent|spark-connect)$'
+IMAGE_REPOS='^localhost/(allodium-agent|spark-connect|allodium-marimo)$'
 WORKLOAD_KINDS=pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs
 
 if ! command -v podman >/dev/null 2>&1; then
@@ -55,14 +61,19 @@ if ! command -v podman >/dev/null 2>&1; then
   exit 0
 fi
 
+# One value per line, ending in a newline: jsonpath prints none at the end,
+# and without it the last value of one query and the first of the next would
+# run together into a ref that matches nothing.
 workloads_jsonpath() {
-  kubectl --context "kind-$CLUSTER_NAME" --request-timeout=20s get "$WORKLOAD_KINDS" \
-    --all-namespaces -o jsonpath="$1" | tr -s '[:space:]' '\n'
+  local out
+  out=$(kubectl --context "kind-$CLUSTER_NAME" --request-timeout=20s get "$WORKLOAD_KINDS" \
+    --all-namespaces -o jsonpath="$1") || return 1
+  tr -s '[:space:]' '\n' <<<"$out"
 }
 
-# Two separate queries, each failing the whole set on its own: this runs as an
+# Separate queries, each failing the whole set on its own: this runs as an
 # `if` condition, where set -e does not stop at a failed command, and a set
-# missing either half would let a referenced image be pruned.
+# missing any one would let a referenced image be pruned.
 referenced_images() {
   # `..image` is kubectl's documented all-images query: it reaches containers
   # and initContainers at any depth (a CronJob's sit under jobTemplate), and
@@ -70,6 +81,12 @@ referenced_images() {
   workloads_jsonpath '{..image}' || return 1
   # The Spark Connect image the agent spawns clusters from; see the header.
   workloads_jsonpath '{..env[?(@.name=="SPARK_IMAGE")].value}' || return 1
+  # The tool images the agent spawns sessions from, each catalog entry's
+  # "image" in the TOOL_CATALOG JSON; see the header. Only images pinned by
+  # digest are offered, and any other "image" key matched only keeps more.
+  local catalog
+  catalog=$(workloads_jsonpath '{..env[?(@.name=="TOOL_CATALOG")].value}') || return 1
+  grep -oE '"image":"[^"]+"' <<<"$catalog" | cut -d'"' -f4 || true
 }
 
 # Full SHAs, so a tag still matches after the repo grows and `git rev-parse
@@ -90,43 +107,66 @@ is_protected_tag() {
   grep -q "^$sha" <<<"$PROTECTED"
 }
 
+# The repository of repo:tag or repo@sha256:<digest>; empty for a bare
+# sha256:<id>, the name the node's runtime gives every image.
+repo_of() {
+  local ref=${1%%@*}
+  if [[ ${ref##*/} == *:* ]]; then ref=${ref%:*}; fi
+  if [[ $ref != sha256 ]]; then echo "$ref"; fi
+}
+
+is_managed() { [[ $(repo_of "$1") =~ $IMAGE_REPOS ]]; }
+
+# A digest name's "tag" is 64 hex digits, longer than any SHA, so only the
+# referenced set or a kept sibling name keeps it.
 is_kept() {
   grep -qxF "$1" <<<"$REFERENCED" || is_protected_tag "${1##*:}"
 }
 
-# "repo:tag image-id" rows on stdin; prints the refs no rule keeps. A ref that
-# shares its image ID with a kept one is skipped too: unchanged code rebuilds
-# to the same image under a new tag, and crictl rmi deletes an image with all
-# of its tags, not just the one named.
+# "name image-id" rows on stdin, every name in the store; prints the managed
+# names no rule keeps. A name whose image also has a kept name, or a name
+# outside the managed repositories, is skipped too: unchanged code rebuilds to
+# the same image under a new tag, and crictl rmi deletes an image with all of
+# its names, not just the one given.
 stale() {
   local rows ref id kept_ids
   rows=$(cat)
   kept_ids=$(while read -r ref id; do
-    if [[ -n $ref ]] && is_kept "$ref"; then echo "$id"; fi
+    [[ -n $ref && -n $(repo_of "$ref") ]] || continue
+    if ! is_managed "$ref" || is_kept "$ref"; then echo "$id"; fi
   done <<<"$rows")
   while read -r ref id; do
-    [[ -n $ref ]] || continue
+    if [[ -z $ref ]] || ! is_managed "$ref"; then continue; fi
     is_kept "$ref" || grep -qxF "$id" <<<"$kept_ids" || echo "$ref"
   done <<<"$rows"
 }
 
+# Every name on the node with its manifest digest, from ctr rather than
+# crictl: crictl lists an image once per tag and hides its digest names, so an
+# image whose tag moved to a newer build, left with only its digest name,
+# would never be listed.
 node_images() {
-  podman exec "$NODE" crictl images </dev/null |
-    awk -v re="$IMAGE_REPOS" 'NR > 1 && $1 ~ re && $2 != "<none>" { print $1 ":" $2, $3 }'
+  podman exec "$NODE" ctr -n k8s.io images ls </dev/null | awk 'NR > 1 { print $1, $3 }'
 }
 
+# The host only ever has tags: podman build and save name no digest.
 host_images() {
   podman images --format '{{.Repository}} {{.Tag}} {{.ID}}' </dev/null |
-    awk -v re="$IMAGE_REPOS" '$1 ~ re && $2 != "<none>" { print $1 ":" $2, $3 }'
+    awk '$2 != "<none>" { print $1 ":" $2, $3 }'
 }
 
-remove_from_node() { podman exec "$NODE" crictl rmi "$1" </dev/null >/dev/null 2>&1; }
+# Removed, or already gone with a sibling name the node removed before it.
+remove_from_node() {
+  podman exec "$NODE" crictl rmi "$1" </dev/null >/dev/null 2>&1 ||
+    ! podman exec "$NODE" ctr -n k8s.io images ls -q "name==$1" </dev/null 2>/dev/null | grep -q .
+}
 remove_from_host() { podman rmi "$1" </dev/null >/dev/null 2>&1; }
 
 # $1 names the store, $2 removes one ref; stale refs on stdin.
 prune() {
   local ref removed=0 refused=0
   while read -r ref; do
+    [[ -n $ref ]] || continue
     if [[ $DRY_RUN -eq 1 ]]; then
       echo "prune-dataplane-images: would remove $ref ($1)"
     elif "$2" "$ref"; then
@@ -145,5 +185,14 @@ if ! REFERENCED=$(referenced_images); then
 fi
 PROTECTED=$(protected_shas)
 
-node_images | stale | prune "kind node" remove_from_node
+NODE_IMAGES=$(node_images)
+NODE_STALE=$(stale <<<"$NODE_IMAGES")
+# The host has no digest names, so a build the cluster references only by its
+# digest would look unused there: the host also keeps every name the node
+# keeps.
+REFERENCED+=$'\n'$(while read -r ref _; do
+  if [[ -n $ref ]] && ! grep -qxF "$ref" <<<"$NODE_STALE"; then echo "$ref"; fi
+done <<<"$NODE_IMAGES")
+
+prune "kind node" remove_from_node <<<"$NODE_STALE"
 host_images | stale | prune "host" remove_from_host
