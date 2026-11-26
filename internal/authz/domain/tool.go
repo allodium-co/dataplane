@@ -1,0 +1,405 @@
+package domain
+
+import (
+	"regexp"
+	"strings"
+	"time"
+)
+
+// A tool host, t-<sid>.<domain>, is one user's notebook UI pod. The pod runs
+// with its own login off and holds its owner's token, so reaching the host is
+// holding the owner's identity: the checks here are the whole boundary.
+//
+// A tool host takes no DPoP credential. The browser arrives by a top-level
+// navigation carrying a single-use sign-in code, which the gateway exchanges
+// for a server-side session named by an opaque cookie. Every later request
+// presents the cookie, and the session must belong to the route's owner and
+// to the route's session ID.
+//
+// A session ends with its tool session without being deleted: once the
+// tool's route is gone Envoy never asks about that host again, and a session
+// is bound to its sid, which is never reused, so no later route accepts it.
+
+// ToolCookieName names the session cookie. The __Host- prefix makes the
+// browser refuse it unless it is Secure, has Path=/ and no Domain, so no
+// other host under the gateway's domain, another user's tool host included,
+// can set or overwrite it.
+const ToolCookieName = "__Host-allodium-tool"
+
+// toolCodeParam is the query parameter that carries a sign-in code.
+const toolCodeParam = "code"
+
+// Lifetimes of the sign-in code and the session. The idle expiry matches
+// the tool route's idle timeout, so a session outlives no silent websocket.
+const (
+	ToolCodeTTL       = 30 * time.Second
+	ToolSessionIdle   = time.Hour
+	ToolSessionMaxAge = 12 * time.Hour
+)
+
+// ToolTokenBytes is the number of random bytes in a sign-in code or a
+// session ID, which travel base64url-encoded without padding.
+const ToolTokenBytes = 32
+
+// toolTokenLen is the encoded length of ToolTokenBytes random bytes.
+const toolTokenLen = (ToolTokenBytes*8 + 5) / 6
+
+// toolHostPrefix starts the first label of every tool host, and of no
+// warehouse, catalog or other gateway host.
+const toolHostPrefix = "t-"
+
+// maxToolSessionIDLen keeps toolHostPrefix+sid within one 63-octet DNS label.
+const maxToolSessionIDLen = 63 - len(toolHostPrefix)
+
+// toolSessionIDPattern is an RFC 1123 label: the same rule the gateway's
+// route renderer applies before it routes a tool host.
+var toolSessionIDPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+
+// Causes behind ReasonToolAccessDenied, for the decision log only.
+const (
+	ReasonToolNotRouted       Reason = "tool_not_routed"
+	ReasonToolOwnerMissing    Reason = "tool_owner_missing"
+	ReasonToolSessionIDBad    Reason = "tool_session_id_invalid"
+	ReasonToolHostMismatch    Reason = "tool_host_mismatch"
+	ReasonToolOriginMismatch  Reason = "tool_origin_mismatch"
+	ReasonToolDisabled        Reason = "tool_sessions_disabled"
+	ReasonToolCodeMalformed   Reason = "tool_code_malformed"
+	ReasonToolCodeMethod      Reason = "tool_code_method"
+	ReasonToolCodeUnknown     Reason = "tool_code_unknown"
+	ReasonToolCodeSession     Reason = "tool_code_session_mismatch"
+	ReasonToolCodeOwner       Reason = "tool_code_owner_mismatch"
+	ReasonToolCookieMissing   Reason = "tool_cookie_missing"
+	ReasonToolCookieDuplicate Reason = "tool_cookie_duplicate"
+	ReasonToolCookieMalformed Reason = "tool_cookie_malformed"
+	ReasonToolSessionUnknown  Reason = "tool_session_unknown"
+	ReasonToolSessionMismatch Reason = "tool_session_mismatch"
+	ReasonToolOwnerMismatch   Reason = "tool_owner_mismatch"
+	ReasonToolSessionExpired  Reason = "tool_session_expired"
+	ReasonToolSessionIdle     Reason = "tool_session_idle"
+)
+
+// ToolRoute is what Envoy's route vouches for: the session the host serves
+// and the subject of the user who owns it.
+type ToolRoute struct {
+	SessionID string
+	OwnerSub  string
+}
+
+// ToolGrant is what a sign-in code was issued for: one session, one user.
+type ToolGrant struct {
+	SessionID string
+	Subject   string
+}
+
+// ToolSession is the server-side state a session cookie names.
+type ToolSession struct {
+	SessionID  string
+	Subject    string
+	CreatedAt  time.Time
+	LastUsedAt time.Time
+	// ExpiresAt is the absolute end, CreatedAt plus ToolSessionMaxAge.
+	ExpiresAt time.Time
+}
+
+// ValidToolSessionID reports whether id can name a tool host: an RFC 1123
+// label short enough that "t-"+id is still one label.
+func ValidToolSessionID(id string) bool {
+	return len(id) <= maxToolSessionIDLen && toolSessionIDPattern.MatchString(id)
+}
+
+// IsToolRequest reports whether req must be decided as a tool host request:
+// it carries either tool context extension, or its host's first label starts
+// with "t-". Matching generously is the safe direction: a tool-looking host
+// without a tool route is refused on the tool path instead of being let
+// through to DPoP, whose allow would forward a user token into the pod.
+func IsToolRequest(req Request) bool {
+	if req.ToolSessionID != "" || req.ToolOwnerSub != "" {
+		return true
+	}
+	label, _, _ := strings.Cut(strings.ToLower(req.Host), ".")
+	return strings.HasPrefix(label, toolHostPrefix)
+}
+
+// PrecheckTool runs the checks that need no store: the route's extensions,
+// the Host against the route, and the Origin a state-changing request must
+// carry.
+func PrecheckTool(req Request) (ToolRoute, error) {
+	route := ToolRoute{SessionID: req.ToolSessionID, OwnerSub: req.ToolOwnerSub}
+	if err := route.validate(); err != nil {
+		return ToolRoute{}, err
+	}
+	if !strings.HasPrefix(strings.ToLower(req.Host), toolHostPrefix+route.SessionID+".") {
+		return ToolRoute{}, NewError(ReasonToolHostMismatch, "host is not the route's tool host")
+	}
+	if needsOrigin(req) && req.Origin != "https://"+req.Host {
+		return ToolRoute{}, NewError(ReasonToolOriginMismatch, "origin is not the tool host")
+	}
+	return route, nil
+}
+
+func (r ToolRoute) validate() error {
+	switch {
+	case r.SessionID == "":
+		return NewError(ReasonToolNotRouted, "no tool route for this host")
+	case r.OwnerSub == "":
+		return NewError(ReasonToolOwnerMissing, "tool route names no owner")
+	case !ValidToolSessionID(r.SessionID):
+		return NewError(ReasonToolSessionIDBad, "tool route's session ID is not a host label")
+	}
+	return nil
+}
+
+// needsOrigin reports whether req could change state on the user's behalf,
+// so must come from the tool's own page. SameSite=Lax still sends the cookie
+// on a cross-site top-level GET, and a websocket handshake is a GET that
+// browsers send cross-site with cookies, so neither SameSite nor the method
+// alone protects them. Any Upgrade at all requires an Origin, which covers
+// every spelling of websocket.
+func needsOrigin(req Request) bool {
+	if req.Upgrade != "" {
+		return true
+	}
+	switch req.Method {
+	case "GET", "HEAD", "OPTIONS":
+		return false
+	}
+	return true
+}
+
+// ToolSignIn is a sign-in code found in a request's query, and the URL to
+// send the browser to once it is redeemed: the same URL without the code.
+type ToolSignIn struct {
+	Code     string
+	Location string
+}
+
+// ParseToolSignIn looks for a sign-in code in req's query. found is false
+// when there is none, and the request is decided by its cookie. A code is
+// redeemed only by a plain GET, and must appear once and be well formed.
+func ParseToolSignIn(req Request) (s ToolSignIn, found bool, err error) {
+	path, query, _ := strings.Cut(req.Path, "?")
+	codes, kept := splitQuery(query, toolCodeParam)
+	if len(codes) == 0 {
+		return ToolSignIn{}, false, nil
+	}
+	if req.Method != "GET" || req.Upgrade != "" {
+		return ToolSignIn{}, true, NewError(ReasonToolCodeMethod, "sign-in code on a request other than a plain GET")
+	}
+	if len(codes) > 1 || !validToolToken(codes[0]) || !strings.HasPrefix(path, "/") {
+		return ToolSignIn{}, true, NewError(ReasonToolCodeMalformed, "sign-in code or its URL is malformed")
+	}
+	return ToolSignIn{Code: codes[0], Location: toolLocation(req.Host, path, kept)}, true, nil
+}
+
+// splitQuery returns the values of every key parameter in a raw query and
+// the other parameters as they were, in order.
+func splitQuery(query, key string) (values, kept []string) {
+	if query == "" {
+		return nil, nil
+	}
+	for part := range strings.SplitSeq(query, "&") {
+		k, v, _ := strings.Cut(part, "=")
+		if k == key {
+			values = append(values, v)
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return values, kept
+}
+
+// toolLocation is the absolute URL of the tool host's path with the kept
+// query parameters. It is absolute so that no path, "//evil.example" say,
+// can turn it into a redirect to another host. The Host is trusted: Envoy
+// matched it to the tool's exact virtual host and PrecheckTool to the route.
+func toolLocation(host, path string, kept []string) string {
+	loc := "https://" + host + path
+	if len(kept) > 0 {
+		loc += "?" + strings.Join(kept, "&")
+	}
+	return loc
+}
+
+// ParseToolCookie finds the session cookie in a raw Cookie header. It
+// returns the session ID and the header with the session cookie removed,
+// for the request the pod receives.
+//
+// Cookies are split on ';' and on ',': a cookie value may contain neither
+// (RFC 6265 §4.1.1), and Envoy joins repeated headers with ','. The name is
+// matched exactly: a cookie that differs only in case is not ours, so it can
+// neither stand in for ours nor make ours look duplicated.
+func ParseToolCookie(header string) (sessionID, rest string, err error) {
+	var ours, others []string
+	for part := range strings.FieldsFuncSeq(header, isCookieSeparator) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if name, value, _ := strings.Cut(part, "="); strings.TrimSpace(name) == ToolCookieName {
+			ours = append(ours, value)
+			continue
+		}
+		others = append(others, part)
+	}
+	if err := oneToolCookie(ours); err != nil {
+		return "", "", err
+	}
+	return ours[0], strings.Join(others, "; "), nil
+}
+
+func isCookieSeparator(r rune) bool { return r == ';' || r == ',' }
+
+// oneToolCookie requires exactly one well-formed session cookie. Two or more
+// mean the browser holds cookies the gateway did not set the way it sets
+// them, and which one the pod or a later check would see is a guess.
+func oneToolCookie(values []string) error {
+	switch {
+	case len(values) == 0:
+		return NewError(ReasonToolCookieMissing, "no session cookie")
+	case len(values) > 1:
+		return NewError(ReasonToolCookieDuplicate, "more than one session cookie")
+	case !validToolToken(values[0]):
+		return NewError(ReasonToolCookieMalformed, "session cookie is malformed")
+	}
+	return nil
+}
+
+// validToolToken reports whether s is ToolTokenBytes random bytes encoded
+// as unpadded base64url, the only shape the gateway issues.
+func validToolToken(s string) bool {
+	if len(s) != toolTokenLen {
+		return false
+	}
+	return strings.Trim(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == ""
+}
+
+// ToolSetCookie is the Set-Cookie value that gives the browser sessionID.
+// SameSite is Lax, not Strict: the browser arrives by a cross-site top-level
+// navigation from the workspace and is redirected, and Strict would drop the
+// cookie from that redirected request. It carries no Max-Age, so it ends with
+// the browser session at the latest; the server enforces the real expiry.
+func ToolSetCookie(sessionID string) string {
+	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=Lax"
+}
+
+// CheckToolGrant requires a redeemed code to have been issued for this
+// route's session and this route's owner. The route is authoritative: the
+// code was issued to whoever asked for it, and only here is it tied to the
+// user the tool actually belongs to.
+func CheckToolGrant(g ToolGrant, route ToolRoute) error {
+	if g.SessionID != route.SessionID {
+		return NewError(ReasonToolCodeSession, "sign-in code is for another tool session")
+	}
+	if g.Subject != route.OwnerSub {
+		return NewError(ReasonToolCodeOwner, "sign-in code is for another user")
+	}
+	return nil
+}
+
+// NewToolSession is the session a grant redeemed at now starts.
+func NewToolSession(g ToolGrant, now time.Time) ToolSession {
+	return ToolSession{
+		SessionID:  g.SessionID,
+		Subject:    g.Subject,
+		CreatedAt:  now,
+		LastUsedAt: now,
+		ExpiresAt:  now.Add(ToolSessionMaxAge),
+	}
+}
+
+// CheckToolSession requires s to belong to the route's session and owner and
+// to be live at now. It returns how long from now the session may sit unused: the
+// idle expiry, cut short by the absolute one.
+func CheckToolSession(s ToolSession, route ToolRoute, now time.Time) (time.Duration, error) {
+	if s.SessionID != route.SessionID {
+		return 0, NewError(ReasonToolSessionMismatch, "session is for another tool session")
+	}
+	if s.Subject != route.OwnerSub {
+		return 0, NewError(ReasonToolOwnerMismatch, "session belongs to another user")
+	}
+	return s.remaining(now)
+}
+
+// remaining applies both expiries. The absolute end is never later than
+// CreatedAt plus ToolSessionMaxAge, whatever ExpiresAt says, and a session
+// with no times at all is long expired.
+func (s ToolSession) remaining(now time.Time) (time.Duration, error) {
+	end := s.CreatedAt.Add(ToolSessionMaxAge)
+	if s.ExpiresAt.Before(end) {
+		end = s.ExpiresAt
+	}
+	if !now.Before(end) {
+		return 0, NewError(ReasonToolSessionExpired, "session has reached its maximum age")
+	}
+	if !now.Before(s.LastUsedAt.Add(ToolSessionIdle)) {
+		return 0, NewError(ReasonToolSessionIdle, "session has been idle too long")
+	}
+	return min(ToolSessionIdle, end.Sub(now)), nil
+}
+
+// toolCredentialHeaders are the request headers a tool host never forwards.
+// The pod runs user code, so no user token may reach it: not the browser's
+// Authorization or DPoP, not a Trino extra credential, and no Trino identity
+// a client chose.
+var toolCredentialHeaders = []string{
+	"authorization",
+	"dpop",
+	trinoExtraCredentialHeader,
+	"x-trino-user",
+	"x-trino-original-user",
+}
+
+// ToolAllow is the Decision for a request whose session checked out. Unlike
+// Allow it sets no credential. It replaces the Cookie header with
+// otherCookies, the request's cookies without the session cookie, so the pod
+// never sees the session ID; with no other cookies the header is removed.
+// A header is either set or removed, never both, because the order Envoy
+// applies the two lists in could strip the gateway's own value.
+func ToolAllow(subject, otherCookies string) Decision {
+	d := Decision{
+		Allow:         true,
+		Subject:       subject,
+		RemoveHeaders: append([]string(nil), toolCredentialHeaders...),
+	}
+	if otherCookies == "" {
+		d.RemoveHeaders = append(d.RemoveHeaders, "cookie")
+	} else {
+		d.SetHeaders = map[string]string{"cookie": otherCookies}
+	}
+	return d
+}
+
+// ToolRedirect is the answer to a redeemed sign-in code: a 302 to the same
+// URL without the code, setting the session cookie. no-store keeps the
+// response, and its Set-Cookie, out of every cache.
+func ToolRedirect(subject string, s ToolSignIn, sessionID string) Decision {
+	return Decision{
+		Status:  statusFound,
+		Reason:  ReasonToolSignedIn,
+		Subject: subject,
+		ResponseHeaders: map[string]string{
+			"location":      s.Location,
+			"set-cookie":    ToolSetCookie(sessionID),
+			"cache-control": "no-store",
+		},
+	}
+}
+
+// ToolDeny is the Decision for a tool host request that failed with err. A
+// store outage is a 503, which says nothing about any session. Every other
+// failure is the same 403, whatever its cause, so a refusal reveals neither
+// whose host it is nor whether a session or code exists; the cause goes to
+// Cause for the log. An error without a Reason is still a 403 (fail closed).
+func ToolDeny(err error) Decision {
+	cause := ReasonOf(err)
+	reason := ReasonToolAccessDenied
+	if cause == ReasonToolStoreUnavailable {
+		reason = ReasonToolStoreUnavailable
+	}
+	return Decision{
+		Status:          reason.Status(),
+		Reason:          reason,
+		Cause:           cause,
+		ResponseHeaders: map[string]string{"cache-control": "no-store"},
+	}
+}

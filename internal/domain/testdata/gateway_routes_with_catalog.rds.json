@@ -1,5 +1,5 @@
 {
-  "version_info": "2dd73c51ed4e816344ca04f6d6da89c6b1565262cfdc41af95b78e81e56d2030",
+  "version_info": "12f5e8379cec5804b566b21319b2bbd3bf764a2c63f0c01904c9b333befcc9ab",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -141,6 +141,25 @@
                     "string_match": {
                       "safe_regex": {
                         "regex": "^(GET|POST|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/tool-sign-in-codes",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(POST|OPTIONS)$"
                       }
                     }
                   }

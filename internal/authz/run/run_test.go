@@ -313,7 +313,7 @@ func TestEnableIdentitySync(t *testing.T) {
 
 	t.Run("disabled when not configured", func(t *testing.T) {
 		target := &recordingTarget{}
-		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{}, noTokens{})
+		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{}, noTokens{}, http.NotFoundHandler())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -323,7 +323,7 @@ func TestEnableIdentitySync(t *testing.T) {
 	})
 	t.Run("enabled when configured, before the credential exists", func(t *testing.T) {
 		target := &recordingTarget{}
-		catalogs, err := enableIdentitySync(target, enabled, noTokens{})
+		catalogs, err := enableIdentitySync(target, enabled, noTokens{}, http.NotFoundHandler())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -347,7 +347,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := enableIdentitySync(checker, enabled, noTokens{}); err != nil {
+		if _, err := enableIdentitySync(checker, enabled, noTokens{}, http.NotFoundHandler()); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -366,7 +366,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := enabled
 			tc.edit(&cfg)
-			if _, err := enableIdentitySync(tc.target, cfg, noTokens{}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := enableIdentitySync(tc.target, cfg, noTokens{}, http.NotFoundHandler()); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want containing %q", err, tc.want)
 			}
 		})
@@ -503,14 +503,16 @@ func TestGatewayAPIRoutesEachPath(t *testing.T) {
 	answer := func(body string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
 	}
-	h := gatewayAPI(answer("catalogs"), answer("groups"))
+	h := gatewayAPI(answer("catalogs"), answer("groups"), answer("sign-in"))
 	tests := []struct {
 		path, want string
 		code       int
 	}{
 		{path: catalogapi.Path, want: "catalogs", code: http.StatusOK},
 		{path: catalogapi.GroupsPath, want: "groups", code: http.StatusOK},
+		{path: catalogapi.SignInPath, want: "sign-in", code: http.StatusOK},
 		{path: catalogapi.GroupsPath + "/x", code: http.StatusNotFound},
+		{path: catalogapi.SignInPath + "/x", code: http.StatusNotFound},
 		{path: "/api/allodium/v1/", code: http.StatusNotFound},
 		{path: "/healthz", code: http.StatusNotFound},
 	}
@@ -530,7 +532,8 @@ func TestEnableIdentitySyncServesGroups(t *testing.T) {
 		CredentialFile:    filepath.Join(t.TempDir(), "not-yet-written"),
 		CatalogAdminGroup: "lakehouse-admins",
 	}
-	h, err := enableIdentitySync(&recordingTarget{}, cfg, noTokens{})
+	signIn := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	h, err := enableIdentitySync(&recordingTarget{}, cfg, noTokens{}, signIn)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,5 +543,54 @@ func TestEnableIdentitySyncServesGroups(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("GET groups with a token that does not verify = %d, want 401", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, catalogapi.SignInPath, http.NoBody))
+	if rec.Code != http.StatusTeapot {
+		t.Fatalf("POST sign-in = %d, want the sign-in handler's answer", rec.Code)
+	}
+}
+
+// fakeToolStore stores sign-in codes in memory; nothing else is used here.
+type fakeToolStore struct {
+	app.ToolSessionStore
+	codes map[string]domain.ToolGrant
+}
+
+func (f *fakeToolStore) PutCode(_ context.Context, code string, g domain.ToolGrant, _ time.Duration) error {
+	f.codes[code] = g
+	return nil
+}
+
+// Tool sessions are enabled whatever else is configured: a tool host
+// depends on neither the identity sync nor the catalog.
+func TestNewCheckerEnablesToolSessions(t *testing.T) {
+	cfg, err := LoadConfig(getenvFrom(baseEnv()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := newKeySource(cfg, os.ReadFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := &fakeToolStore{codes: map[string]domain.ToolGrant{}}
+	checker, err := newChecker(cfg.Policy, keys, fakeReplay{}, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, err := checker.IssueSignInCode(t.Context(), "alice", "nb-7f3a")
+	if err != nil {
+		t.Fatalf("IssueSignInCode = %v", err)
+	}
+	if got := tools.codes[code]; got != (domain.ToolGrant{SessionID: "nb-7f3a", Subject: "alice"}) {
+		t.Fatalf("stored grant = %+v", got)
+	}
+
+	if _, err := newChecker(cfg.Policy, keys, fakeReplay{}, nil); err == nil {
+		t.Fatal("newChecker accepted no tool session store")
+	}
+	cfg.Policy.Issuer = ""
+	if _, err := newChecker(cfg.Policy, keys, fakeReplay{}, tools); err == nil {
+		t.Fatal("newChecker accepted an invalid policy")
 	}
 }

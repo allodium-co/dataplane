@@ -1,0 +1,186 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+)
+
+// ToolSessionStore holds tool host sign-in codes and sessions. Every method
+// takes the raw code or session ID; an implementation must store only a
+// one-way hash of it, so a dump of the store yields nothing a browser could
+// present. It is shared by every gateway replica.
+type ToolSessionStore interface {
+	// PutCode stores a sign-in code for ttl. A code that already exists is
+	// an error, never overwritten.
+	PutCode(ctx context.Context, code string, g domain.ToolGrant, ttl time.Duration) error
+	// SpendCode removes code and returns its grant, in one atomic step
+	// (GETDEL), so of two replicas racing on the same code at most one gets
+	// it. ok is false when the code is unknown, spent or expired.
+	SpendCode(ctx context.Context, code string) (g domain.ToolGrant, ok bool, err error)
+	// CreateSession stores a new session for ttl. A session ID that already
+	// exists is an error, never overwritten.
+	CreateSession(ctx context.Context, id string, s domain.ToolSession, ttl time.Duration) error
+	// LoadSession returns the session id names. ok is false when it is
+	// unknown or expired.
+	LoadSession(ctx context.Context, id string) (s domain.ToolSession, ok bool, err error)
+	// TouchSession replaces an existing session's state and resets its ttl.
+	// ok is false, and nothing is written, when the session no longer exists.
+	TouchSession(ctx context.Context, id string, s domain.ToolSession, ttl time.Duration) (ok bool, err error)
+}
+
+// Errors IssueSignInCode returns for a request it will not serve, so a
+// handler can tell a bad request from an outage with errors.Is.
+var (
+	ErrToolSessionsDisabled = errors.New("authz: tool sessions are not enabled")
+	ErrInvalidToolGrant     = errors.New("authz: a sign-in code needs a valid tool session ID and a subject")
+)
+
+// EnableToolSessions makes the checker decide tool host requests with store.
+// Without it every tool host request is refused. random is the source of
+// codes and session IDs; nil means crypto/rand. Call it before the checker
+// serves requests; it is not safe to call concurrently with Check.
+func (c *Checker) EnableToolSessions(store ToolSessionStore, random io.Reader) error {
+	if store == nil {
+		return errors.New("authz checker: tool session store is nil")
+	}
+	if random == nil {
+		random = rand.Reader
+	}
+	c.tools, c.toolRandom = store, random
+	return nil
+}
+
+// IssueSignInCode stores a single-use sign-in code that lets subject open
+// tool session sessionID for domain.ToolCodeTTL, and returns it. The caller
+// must already have verified that subject is the requester. An error is
+// ErrToolSessionsDisabled, ErrInvalidToolGrant, or an outage of the store or
+// the random source; it never contains the code.
+//
+// It does not check that subject owns the session: the gateway keeps no
+// registry of tool sessions. Ownership is enforced when the code is
+// redeemed, against the owner the tool's route names, which is
+// authoritative; a code issued for someone else's session is refused there.
+func (c *Checker) IssueSignInCode(ctx context.Context, subject, sessionID string) (string, error) {
+	if c.tools == nil {
+		return "", ErrToolSessionsDisabled
+	}
+	if subject == "" || !domain.ValidToolSessionID(sessionID) {
+		return "", ErrInvalidToolGrant
+	}
+	code, err := c.newToolToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	g := domain.ToolGrant{SessionID: sessionID, Subject: subject}
+	if err := c.tools.PutCode(ctx, code, g, domain.ToolCodeTTL); err != nil {
+		return "", fmt.Errorf("authz: store sign-in code: %w", err)
+	}
+	return code, nil
+}
+
+// checkTool decides a tool host request. It never looks at the request's
+// Authorization or DPoP headers, and its allow forwards no credential.
+func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Decision {
+	route, err := domain.PrecheckTool(req)
+	if err != nil {
+		return domain.ToolDeny(err)
+	}
+	if c.tools == nil {
+		return domain.ToolDeny(domain.NewError(domain.ReasonToolDisabled, "tool sessions are not enabled"))
+	}
+	signIn, found, err := domain.ParseToolSignIn(req)
+	switch {
+	case err != nil:
+		return domain.ToolDeny(err)
+	case found:
+		return c.redeemCode(ctx, route, signIn)
+	}
+	return c.resumeSession(ctx, req, route)
+}
+
+// redeemCode spends a sign-in code and starts a session. The code is spent
+// before it is checked, so a code tried on the wrong host is gone as well.
+func (c *Checker) redeemCode(ctx context.Context, route domain.ToolRoute, signIn domain.ToolSignIn) domain.Decision {
+	g, ok, err := c.tools.SpendCode(ctx, signIn.Code)
+	if err != nil {
+		return c.toolStoreFailed(ctx, err)
+	}
+	if !ok {
+		return domain.ToolDeny(domain.NewError(domain.ReasonToolCodeUnknown, "sign-in code is unknown, spent or expired"))
+	}
+	if err := domain.CheckToolGrant(g, route); err != nil {
+		return domain.ToolDeny(err)
+	}
+	id, err := c.newToolToken(ctx)
+	if err != nil {
+		return domain.ToolDeny(err)
+	}
+	if err := c.tools.CreateSession(ctx, id, domain.NewToolSession(g, c.now()), domain.ToolSessionIdle); err != nil {
+		return c.toolStoreFailed(ctx, err)
+	}
+	return domain.ToolRedirect(g.Subject, signIn, id)
+}
+
+// resumeSession allows a request whose cookie names a live session of this
+// route's owner and session, and extends the session's idle expiry.
+func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
+	id, otherCookies, err := domain.ParseToolCookie(req.Cookie)
+	if err != nil {
+		return domain.ToolDeny(err)
+	}
+	s, ok, err := c.tools.LoadSession(ctx, id)
+	if err != nil {
+		return c.toolStoreFailed(ctx, err)
+	}
+	if !ok {
+		return toolSessionUnknown()
+	}
+	now := c.now()
+	ttl, err := domain.CheckToolSession(s, route, now)
+	if err != nil {
+		return domain.ToolDeny(err)
+	}
+	return c.touchSession(ctx, id, s, now, ttl, otherCookies)
+}
+
+// touchSession records the use and resets the store's expiry to ttl. A
+// session that vanished between the load and the touch is refused.
+func (c *Checker) touchSession(ctx context.Context, id string, s domain.ToolSession, now time.Time, ttl time.Duration, otherCookies string) domain.Decision {
+	s.LastUsedAt = now
+	ok, err := c.tools.TouchSession(ctx, id, s, ttl)
+	if err != nil {
+		return c.toolStoreFailed(ctx, err)
+	}
+	if !ok {
+		return toolSessionUnknown()
+	}
+	return domain.ToolAllow(s.Subject, otherCookies)
+}
+
+func toolSessionUnknown() domain.Decision {
+	return domain.ToolDeny(domain.NewError(domain.ReasonToolSessionUnknown, "session is unknown or expired"))
+}
+
+// toolStoreFailed logs a store failure and returns the 503 for it. Store
+// errors carry no code or session ID: the store hashes them before use.
+func (c *Checker) toolStoreFailed(ctx context.Context, err error) domain.Decision {
+	return domain.ToolDeny(c.portFailed(ctx, domain.ReasonToolStoreUnavailable, "tool session store is unavailable", err))
+}
+
+// newToolToken returns domain.ToolTokenBytes random bytes, base64url without
+// padding. A random source that fails is reported like a store outage: the
+// request cannot be decided, which says nothing about any session.
+func (c *Checker) newToolToken(ctx context.Context) (string, error) {
+	b := make([]byte, domain.ToolTokenBytes)
+	if _, err := io.ReadFull(c.toolRandom, b); err != nil {
+		return "", c.portFailed(ctx, domain.ReasonToolStoreUnavailable, "random source failed", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}

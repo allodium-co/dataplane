@@ -13,19 +13,24 @@ import (
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
+	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
+	"github.com/allodium-co/dataplane/internal/authz/toolstore"
 )
 
 // The adapter cannot assert these itself without importing the use case, so
 // the composition root, which imports both, does.
 var (
-	_ app.IdentityStore         = (*polaris.Client)(nil)
-	_ app.CatalogDirectory      = catalogDirectory{}
-	_ catalogapi.GroupDirectory = groupDirectory{}
-	_ catalogapi.TokenGroups    = (*catalogapi.Verifier)(nil)
+	_ app.IdentityStore           = (*polaris.Client)(nil)
+	_ app.CatalogDirectory        = catalogDirectory{}
+	_ catalogapi.GroupDirectory   = groupDirectory{}
+	_ catalogapi.TokenGroups      = (*catalogapi.Verifier)(nil)
+	_ catalogapi.TokenSubject     = (*catalogapi.Verifier)(nil)
+	_ catalogapi.SignInCodeIssuer = (*app.Checker)(nil)
+	_ app.ToolSessionStore        = (*toolstore.Store)(nil)
 )
 
 // catalogDirectory is the Polaris client as an app.CatalogDirectory: the
@@ -61,8 +66,10 @@ func (d groupDirectory) CreateManagedRole(ctx context.Context, name string) (boo
 }
 
 const (
-	// replayPrefix namespaces the gateway's keys in Valkey.
+	// replayPrefix and toolPrefix namespace the gateway's keys in Valkey:
+	// spent DPoP proofs, and tool sign-in codes and sessions.
 	replayPrefix = "authz:dpop:"
+	toolPrefix   = "authz:tool:"
 	// readHeaderTimeout bounds how long the health server waits for request
 	// headers, so a slow client cannot hold connections open.
 	readHeaderTimeout = 5 * time.Second
@@ -94,8 +101,8 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // be reachable to start: until both are, /readyz reports 503 and checks
 // deny with 503. Polaris, when the identity sync is enabled, need not be
 // reachable either, and /readyz ignores it: its outage denies catalog
-// requests and fails the catalog list and groups only, and must not take
-// warehouse routes out of service.
+// requests and fails the catalog list, groups and tool sign-in codes only,
+// and must not take warehouse routes out of service.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -103,7 +110,9 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	store := replay.New(cfg.ValkeyAddr, cfg.ValkeyPassword, replayPrefix)
 	defer func() { _ = store.Close() }()
-	checker, err := app.NewChecker(cfg.Policy, keys, store, nil)
+	tools := toolstore.New(cfg.ValkeyAddr, cfg.ValkeyPassword, toolPrefix)
+	defer func() { _ = tools.Close() }()
+	checker, err := newChecker(cfg.Policy, keys, store, tools)
 	if err != nil {
 		return err
 	}
@@ -111,7 +120,8 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	catalogs, err := enableIdentitySync(checker, cfg.IdentitySync, tokens)
+	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
+	catalogs, err := enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn)
 	if err != nil {
 		return err
 	}
@@ -121,6 +131,21 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	keys.Start(ctx)
 	return serve(ctx, ls, checker, keys, store, catalogs)
+}
+
+// newChecker builds the checker on the replay store and lets it decide tool
+// hosts with tools. Tool sessions are always enabled: a tool host depends on
+// neither the identity sync nor the catalog. tools shares Valkey with the
+// replay store, so readiness, which pings the replay store, covers it.
+func newChecker(policy domain.Config, keys app.KeySource, replay app.ReplayStore, tools app.ToolSessionStore) (*app.Checker, error) {
+	checker, err := app.NewChecker(policy, keys, replay, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checker.EnableToolSessions(tools, nil); err != nil {
+		return nil, err
+	}
+	return checker, nil
 }
 
 // newKeySource builds the static or live key source cfg names.
@@ -158,11 +183,14 @@ type identitySyncTarget interface {
 
 // enableIdentitySync wires the Polaris identity store into target when cfg
 // is enabled, and returns the handler for the catalog list and the groups
-// endpoint, which use the same client; tokens reads the groups endpoint's
-// caller's groups. When cfg is not enabled it does nothing and returns no
-// handler. No call reaches Polaris here: the credential file is read on the
-// first request that needs a sync.
-func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, tokens catalogapi.TokenGroups) (http.Handler, error) {
+// endpoint, which use the same client, with signIn, the tool sign-in code
+// endpoint, beside them; tokens reads the groups endpoint's caller's groups.
+// signIn needs no Polaris, but it is served on the same listener, which
+// exists only with the sync, as does the catalog virtual host its route is
+// on. When cfg is not enabled it does nothing and returns no handler. No
+// call reaches Polaris here: the credential file is read on the first
+// request that needs a sync.
+func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, tokens catalogapi.TokenGroups, signIn http.Handler) (http.Handler, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
@@ -183,15 +211,16 @@ func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, token
 	}
 	slog.Info("authz: catalog identity sync enabled", "catalog_host", cfg.CatalogHost)
 	groups := catalogapi.NewGroupsHandler(groupDirectory{client}, tokens, cfg.CatalogAdminGroup, slog.Default())
-	return gatewayAPI(catalogapi.NewHandler(lister, slog.Default()), groups), nil
+	return gatewayAPI(catalogapi.NewHandler(lister, slog.Default()), groups, signIn), nil
 }
 
-// gatewayAPI serves the catalog list and the groups endpoint, each on its
-// own path, and 404 on any other.
-func gatewayAPI(catalogs, groups http.Handler) http.Handler {
+// gatewayAPI serves the catalog list, the groups endpoint and the tool
+// sign-in code endpoint, each on its own path, and 404 on any other.
+func gatewayAPI(catalogs, groups, signIn http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle(catalogapi.Path, catalogs)
 	mux.Handle(catalogapi.GroupsPath, groups)
+	mux.Handle(catalogapi.SignInPath, signIn)
 	return mux
 }
 

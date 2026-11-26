@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
@@ -60,6 +61,10 @@ type Checker struct {
 	// a warehouse; see reachesCatalog.
 	identity    *IdentitySync
 	catalogHost string
+	// tools, when set, decides tool host requests; toolRandom makes their
+	// sign-in codes and session IDs. See EnableToolSessions.
+	tools      ToolSessionStore
+	toolRandom io.Reader
 }
 
 // NewChecker returns a Checker for cfg, with defaults applied. It refuses an
@@ -82,7 +87,14 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 
 // Check decides req. It never returns an error: every failure, including an
 // unavailable dependency, is a deny.
+//
+// A tool host request is decided by its session cookie alone and never
+// reaches the DPoP checks: their allow forwards the user's token, and a tool
+// host is a pod that runs user code.
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
+	if domain.IsToolRequest(req) {
+		return c.checkTool(ctx, req)
+	}
 	token, err := c.verify(ctx, req)
 	if err == nil {
 		err = c.syncIdentity(ctx, req, token)

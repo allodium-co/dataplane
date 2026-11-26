@@ -1,0 +1,576 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+)
+
+// --- fake tool session store ---
+
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time { return c.t }
+
+type entry[T any] struct {
+	v       T
+	expires time.Time
+}
+
+// fakeToolStore behaves like the Valkey store on a test clock: entries
+// expire after their ttl, SpendCode is GETDEL, and err fails every call.
+type fakeToolStore struct {
+	clock    *clock
+	codes    map[string]entry[domain.ToolGrant]
+	sessions map[string]entry[domain.ToolSession]
+	err      error
+	calls    int
+	ttls     []time.Duration
+}
+
+func newFakeToolStore(c *clock) *fakeToolStore {
+	return &fakeToolStore{clock: c, codes: map[string]entry[domain.ToolGrant]{}, sessions: map[string]entry[domain.ToolSession]{}}
+}
+
+func live[T any](m map[string]entry[T], k string, now time.Time) (T, bool) {
+	e, ok := m[k]
+	if !ok || !now.Before(e.expires) {
+		var zero T
+		return zero, false
+	}
+	return e.v, true
+}
+
+func (f *fakeToolStore) PutCode(_ context.Context, code string, g domain.ToolGrant, ttl time.Duration) error {
+	f.calls++
+	if f.err != nil {
+		return f.err
+	}
+	if _, ok := live(f.codes, code, f.clock.t); ok {
+		return errors.New("code exists")
+	}
+	f.ttls = append(f.ttls, ttl)
+	f.codes[code] = entry[domain.ToolGrant]{g, f.clock.t.Add(ttl)}
+	return nil
+}
+
+func (f *fakeToolStore) SpendCode(_ context.Context, code string) (domain.ToolGrant, bool, error) {
+	f.calls++
+	if f.err != nil {
+		return domain.ToolGrant{}, false, f.err
+	}
+	g, ok := live(f.codes, code, f.clock.t)
+	delete(f.codes, code)
+	return g, ok, nil
+}
+
+func (f *fakeToolStore) CreateSession(_ context.Context, id string, s domain.ToolSession, ttl time.Duration) error {
+	f.calls++
+	if f.err != nil {
+		return f.err
+	}
+	f.ttls = append(f.ttls, ttl)
+	f.sessions[id] = entry[domain.ToolSession]{s, f.clock.t.Add(ttl)}
+	return nil
+}
+
+func (f *fakeToolStore) LoadSession(_ context.Context, id string) (domain.ToolSession, bool, error) {
+	f.calls++
+	if f.err != nil {
+		return domain.ToolSession{}, false, f.err
+	}
+	s, ok := live(f.sessions, id, f.clock.t)
+	return s, ok, nil
+}
+
+func (f *fakeToolStore) TouchSession(_ context.Context, id string, s domain.ToolSession, ttl time.Duration) (bool, error) {
+	f.calls++
+	if f.err != nil {
+		return false, f.err
+	}
+	if _, ok := live(f.sessions, id, f.clock.t); !ok {
+		return false, nil
+	}
+	f.ttls = append(f.ttls, ttl)
+	f.sessions[id] = entry[domain.ToolSession]{s, f.clock.t.Add(ttl)}
+	return true, nil
+}
+
+// vanishingStore loses a session between LoadSession and TouchSession.
+type vanishingStore struct{ *fakeToolStore }
+
+func (v vanishingStore) TouchSession(context.Context, string, domain.ToolSession, time.Duration) (bool, error) {
+	return false, nil
+}
+
+// --- fixtures ---
+
+const (
+	toolSID   = "s1"
+	toolOwner = "user-42"
+	toolHost  = "t-s1.dp.example.com"
+)
+
+type toolRig struct {
+	checker *Checker
+	store   *fakeToolStore
+	clock   *clock
+	keys    *fakeKeys
+	replay  *fakeReplay
+	logs    *bytes.Buffer
+}
+
+func newToolRig(t *testing.T) *toolRig {
+	t.Helper()
+	r := &toolRig{clock: &clock{t: now}, keys: &fakeKeys{set: keySet()}, replay: &fakeReplay{}, logs: &bytes.Buffer{}}
+	c, err := NewChecker(domain.Config{Issuer: issuer, Audience: audience, AllowedOrigin: origin}, r.keys, r.replay, r.clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.log = slog.New(slog.NewTextHandler(r.logs, nil))
+	r.store = newFakeToolStore(r.clock)
+	if err := c.EnableToolSessions(r.store, nil); err != nil {
+		t.Fatal(err)
+	}
+	r.checker = c
+	return r
+}
+
+func toolReq(mod func(r *domain.Request)) domain.Request {
+	r := domain.Request{Method: "GET", Host: toolHost, Path: "/", ToolSessionID: toolSID, ToolOwnerSub: toolOwner}
+	if mod != nil {
+		mod(&r)
+	}
+	return r
+}
+
+func (r *toolRig) issue(t *testing.T, subject, sid string) string {
+	t.Helper()
+	code, err := r.checker.IssueSignInCode(t.Context(), subject, sid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
+// signIn redeems a fresh code for the owner and returns the session cookie.
+func (r *toolRig) signIn(t *testing.T) string {
+	t.Helper()
+	code := r.issue(t, toolOwner, toolSID)
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/?code=" + code }))
+	if d.Status != 302 {
+		t.Fatalf("sign-in = %+v, want 302", d)
+	}
+	v, ok := strings.CutPrefix(d.ResponseHeaders["set-cookie"], domain.ToolCookieName+"=")
+	if !ok {
+		t.Fatalf("set-cookie = %q", d.ResponseHeaders["set-cookie"])
+	}
+	id, _, _ := strings.Cut(v, ";")
+	return id
+}
+
+func withCookie(id string) func(r *domain.Request) {
+	return func(r *domain.Request) { r.Cookie = domain.ToolCookieName + "=" + id }
+}
+
+func assertToolDenied(t *testing.T, d domain.Decision, cause domain.Reason) {
+	t.Helper()
+	if d.Allow || d.Status != 403 || d.Reason != domain.ReasonToolAccessDenied || d.Cause != cause {
+		t.Fatalf("decision = %+v, want the 403 caused by %s", d, cause)
+	}
+}
+
+// --- tests ---
+
+func TestToolRedirect(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/nb/x?a=1&code=" + code + "&b=2" }))
+
+	if d.Allow || d.Status != 302 || d.Reason != domain.ReasonToolSignedIn || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v", d)
+	}
+	if got := d.ResponseHeaders["location"]; got != "https://"+toolHost+"/nb/x?a=1&b=2" {
+		t.Fatalf("location = %q", got)
+	}
+	if got := d.ResponseHeaders["cache-control"]; got != "no-store" {
+		t.Fatalf("cache-control = %q", got)
+	}
+	setCookie := d.ResponseHeaders["set-cookie"]
+	value, attrs, _ := strings.Cut(setCookie, "; ")
+	if attrs != "Path=/; Secure; HttpOnly; SameSite=Lax" {
+		t.Fatalf("cookie attributes = %q", attrs)
+	}
+	id, ok := strings.CutPrefix(value, domain.ToolCookieName+"=")
+	if !ok {
+		t.Fatalf("cookie = %q", value)
+	}
+	if raw, err := base64.RawURLEncoding.DecodeString(id); err != nil || len(raw) != 32 {
+		t.Fatalf("session ID %q is not 32 bytes of base64url: %v", id, err)
+	}
+	if id == code {
+		t.Fatal("the session ID must not be the code")
+	}
+	s, ok := r.store.sessions[id]
+	if !ok {
+		t.Fatal("no session stored under the cookie's ID")
+	}
+	want := domain.ToolSession{SessionID: toolSID, Subject: toolOwner, CreatedAt: now, LastUsedAt: now, ExpiresAt: now.Add(12 * time.Hour)}
+	if s.v != want || s.expires != now.Add(time.Hour) {
+		t.Fatalf("stored session = %+v until %v", s.v, s.expires)
+	}
+}
+
+func TestToolCodeIsSpentOnce(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	req := toolReq(func(q *domain.Request) { q.Path = "/?code=" + code })
+	if d := r.checker.Check(t.Context(), req); d.Status != 302 {
+		t.Fatalf("first redemption = %+v", d)
+	}
+	assertToolDenied(t, r.checker.Check(t.Context(), req), domain.ReasonToolCodeUnknown)
+}
+
+func TestToolCodeExpires(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	if got := r.store.ttls; !slices.Equal(got, []time.Duration{30 * time.Second}) {
+		t.Fatalf("code ttl = %v, want 30s", got)
+	}
+	r.clock.t = r.clock.t.Add(30 * time.Second)
+	assertToolDenied(t, r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/?code=" + code })), domain.ReasonToolCodeUnknown)
+}
+
+func TestToolCodeForAnotherRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name, subject, sid string
+		cause              domain.Reason
+	}{
+		{name: "another session", subject: toolOwner, sid: "s2", cause: domain.ReasonToolCodeSession},
+		{name: "another user", subject: "user-7", sid: toolSID, cause: domain.ReasonToolCodeOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newToolRig(t)
+			code := r.issue(t, tc.subject, tc.sid)
+			assertToolDenied(t, r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/?code=" + code })), tc.cause)
+			if len(r.store.codes) != 0 {
+				t.Fatal("a code tried on the wrong route must be spent")
+			}
+			if len(r.store.sessions) != 0 {
+				t.Fatal("no session may start from a code for another route")
+			}
+		})
+	}
+}
+
+func TestToolAllow(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	r.clock.t = r.clock.t.Add(10 * time.Minute)
+
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		q.Cookie = "theme=dark; " + domain.ToolCookieName + "=" + id + "; lang=sv"
+		q.Authorization, q.DPoP = "DPoP a.b.c", "x.y.z"
+	}))
+
+	if !d.Allow || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v", d)
+	}
+	if !maps.Equal(d.SetHeaders, map[string]string{"cookie": "theme=dark; lang=sv"}) {
+		t.Fatalf("SetHeaders = %v, want only the other cookies", d.SetHeaders)
+	}
+	for _, h := range []string{"authorization", "dpop", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"} {
+		if !slices.Contains(d.RemoveHeaders, h) {
+			t.Errorf("RemoveHeaders = %v lacks %s", d.RemoveHeaders, h)
+		}
+	}
+	if slices.Contains(d.RemoveHeaders, "cookie") {
+		t.Fatal("the cookie header is overwritten, so it must not also be removed")
+	}
+	s := r.store.sessions[id]
+	if s.v.LastUsedAt != r.clock.t || s.expires != r.clock.t.Add(time.Hour) {
+		t.Fatalf("session not touched: %+v until %v", s.v, s.expires)
+	}
+	if r.keys.calls != 0 || len(r.replay.keys) != 0 {
+		t.Fatal("a tool request must never reach the DPoP checks")
+	}
+}
+
+func TestToolAllowRemovesALoneCookie(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	d := r.checker.Check(t.Context(), toolReq(withCookie(id)))
+	if !d.Allow || d.SetHeaders != nil || !slices.Contains(d.RemoveHeaders, "cookie") {
+		t.Fatalf("decision = %+v, want the cookie header removed", d)
+	}
+}
+
+func TestToolSessionExpiry(t *testing.T) {
+	t.Run("idle", func(t *testing.T) {
+		r := newToolRig(t)
+		id := r.signIn(t)
+		r.clock.t = r.clock.t.Add(time.Hour)
+		assertToolDenied(t, r.checker.Check(t.Context(), toolReq(withCookie(id))), domain.ReasonToolSessionUnknown)
+	})
+	t.Run("kept alive by use, until the absolute age", func(t *testing.T) {
+		r := newToolRig(t)
+		id := r.signIn(t)
+		for range 23 {
+			r.clock.t = r.clock.t.Add(30 * time.Minute)
+			if d := r.checker.Check(t.Context(), toolReq(withCookie(id))); !d.Allow {
+				t.Fatalf("at %v: %+v", r.clock.t.Sub(now), d)
+			}
+		}
+		// 11h30m in; the last touch may only reach 12h.
+		if got := r.store.ttls[len(r.store.ttls)-1]; got != 30*time.Minute {
+			t.Fatalf("ttl near the absolute age = %v, want 30m", got)
+		}
+		r.clock.t = r.clock.t.Add(30 * time.Minute)
+		d := r.checker.Check(t.Context(), toolReq(withCookie(id)))
+		if d.Allow || d.Cause != domain.ReasonToolSessionUnknown {
+			t.Fatalf("at 12h: %+v", d)
+		}
+	})
+	t.Run("absolute age enforced without the store's expiry", func(t *testing.T) {
+		r := newToolRig(t)
+		id := r.signIn(t)
+		e := r.store.sessions[id]
+		e.v.CreatedAt, e.v.ExpiresAt = now.Add(-12*time.Hour), now
+		r.store.sessions[id] = e
+		assertToolDenied(t, r.checker.Check(t.Context(), toolReq(withCookie(id))), domain.ReasonToolSessionExpired)
+	})
+}
+
+func TestToolSessionRefusals(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	unknown := strings.Repeat("u", 43)
+	cases := []struct {
+		name  string
+		req   func(q *domain.Request)
+		cause domain.Reason
+	}{
+		{name: "missing cookie", req: func(*domain.Request) {}, cause: domain.ReasonToolCookieMissing},
+		{name: "unknown cookie", req: withCookie(unknown), cause: domain.ReasonToolSessionUnknown},
+		{name: "duplicate cookie", req: func(q *domain.Request) {
+			q.Cookie = domain.ToolCookieName + "=" + id + "; " + domain.ToolCookieName + "=" + id
+		}, cause: domain.ReasonToolCookieDuplicate},
+		{name: "another owner's route", req: func(q *domain.Request) {
+			withCookie(id)(q)
+			q.ToolOwnerSub = "user-7"
+		}, cause: domain.ReasonToolOwnerMismatch},
+		{name: "another session's route", req: func(q *domain.Request) {
+			withCookie(id)(q)
+			q.ToolSessionID, q.Host = "s2", "t-s2.dp.example.com"
+		}, cause: domain.ReasonToolSessionMismatch},
+		{name: "POST without origin", req: func(q *domain.Request) {
+			withCookie(id)(q)
+			q.Method = "POST"
+		}, cause: domain.ReasonToolOriginMismatch},
+		{name: "websocket from the workspace", req: func(q *domain.Request) {
+			withCookie(id)(q)
+			q.Upgrade, q.Origin = "websocket", origin
+		}, cause: domain.ReasonToolOriginMismatch},
+		{name: "malformed code", req: func(q *domain.Request) { q.Path = "/?code=x" }, cause: domain.ReasonToolCodeMalformed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertToolDenied(t, r.checker.Check(t.Context(), toolReq(tc.req)), tc.cause)
+		})
+	}
+}
+
+func TestToolSessionVanishesBeforeTouch(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	if err := r.checker.EnableToolSessions(vanishingStore{r.store}, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertToolDenied(t, r.checker.Check(t.Context(), toolReq(withCookie(id))), domain.ReasonToolSessionUnknown)
+}
+
+func TestToolWebsocketFromItsOwnPage(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		withCookie(id)(q)
+		q.Upgrade, q.Origin = "websocket", "https://"+toolHost
+	}))
+	if !d.Allow {
+		t.Fatalf("decision = %+v", d)
+	}
+}
+
+func TestToolDispatch(t *testing.T) {
+	cases := []struct {
+		name  string
+		host  string
+		req   func(r *domain.Request)
+		cause domain.Reason
+	}{
+		{name: "t- host without extensions", host: toolHost, cause: domain.ReasonToolNotRouted},
+		{name: "tool extensions with an empty owner", host: toolHost, req: func(r *domain.Request) {
+			r.ToolSessionID = toolSID
+		}, cause: domain.ReasonToolOwnerMissing},
+		{name: "warehouse host with tool extensions", req: func(r *domain.Request) {
+			r.ToolSessionID, r.ToolOwnerSub = toolSID, "user-42"
+		}, cause: domain.ReasonToolHostMismatch},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newToolRig(t)
+			// A request with valid DPoP credentials for its host: on the
+			// DPoP path it would be allowed with the user's token forwarded.
+			req := scenario{host: tc.host, req: tc.req}.build(t)
+			assertToolDenied(t, r.checker.Check(t.Context(), req), tc.cause)
+			if r.keys.calls != 0 || len(r.replay.keys) != 0 || r.store.calls != 0 {
+				t.Fatal("a refused tool request must touch no key set, replay store or session store")
+			}
+		})
+	}
+}
+
+func TestWarehouseIgnoresToolCookie(t *testing.T) {
+	r := newToolRig(t)
+	req := scenario{req: func(q *domain.Request) { q.Cookie = domain.ToolCookieName + "=" + strings.Repeat("k", 43) }}.build(t)
+	d := r.checker.Check(t.Context(), req)
+	assertAllowed(t, d, req)
+	if r.store.calls != 0 {
+		t.Fatal("a warehouse request must not consult the tool session store")
+	}
+}
+
+func TestToolSessionsNotEnabled(t *testing.T) {
+	c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
+	assertToolDenied(t, c.Check(t.Context(), toolReq(withCookie(strings.Repeat("k", 43)))), domain.ReasonToolDisabled)
+	if _, err := c.IssueSignInCode(t.Context(), toolOwner, toolSID); !errors.Is(err, ErrToolSessionsDisabled) {
+		t.Fatalf("IssueSignInCode err = %v", err)
+	}
+}
+
+func TestToolStoreOutage(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	code := r.issue(t, toolOwner, toolSID)
+	r.store.err = errors.New("valkey: i/o timeout")
+	for name, req := range map[string]domain.Request{
+		"session": toolReq(withCookie(id)),
+		"code":    toolReq(func(q *domain.Request) { q.Path = "/?code=" + code }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r.logs.Reset()
+			d := r.checker.Check(t.Context(), req)
+			if d.Allow || d.Status != 503 || d.Reason != domain.ReasonToolStoreUnavailable {
+				t.Fatalf("decision = %+v, want 503", d)
+			}
+			if !strings.Contains(r.logs.String(), "valkey: i/o timeout") {
+				t.Fatalf("store error not logged: %s", r.logs.String())
+			}
+			for _, secret := range []string{id, code} {
+				if strings.Contains(r.logs.String(), secret) {
+					t.Fatal("log contains a session ID or code")
+				}
+			}
+		})
+	}
+	if _, err := r.checker.IssueSignInCode(t.Context(), toolOwner, toolSID); err == nil || errors.Is(err, ErrInvalidToolGrant) {
+		t.Fatalf("IssueSignInCode err = %v, want a store error", err)
+	}
+}
+
+// failingStore fails CreateSession alone, after a code was spent.
+type failingStore struct {
+	*fakeToolStore
+	createErr error
+}
+
+func (f failingStore) CreateSession(context.Context, string, domain.ToolSession, time.Duration) error {
+	return f.createErr
+}
+
+func TestToolCreateSessionOutage(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	if err := r.checker.EnableToolSessions(failingStore{r.store, errors.New("valkey: down")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/?code=" + code }))
+	if d.Status != 503 {
+		t.Fatalf("decision = %+v, want 503", d)
+	}
+}
+
+func TestToolRandomFailure(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	if err := r.checker.EnableToolSessions(r.store, iotestErrReader{}); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/?code=" + code })); d.Status != 503 {
+		t.Fatalf("redeem with a failed random source = %+v, want 503", d)
+	}
+	if _, err := r.checker.IssueSignInCode(t.Context(), toolOwner, toolSID); domain.ReasonOf(err) != domain.ReasonToolStoreUnavailable {
+		t.Fatalf("IssueSignInCode err = %v", err)
+	}
+}
+
+type iotestErrReader struct{}
+
+func (iotestErrReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestIssueSignInCode(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	if raw, err := base64.RawURLEncoding.DecodeString(code); err != nil || len(raw) != 32 {
+		t.Fatalf("code %q is not 32 bytes of base64url: %v", code, err)
+	}
+	e := r.store.codes[code]
+	if e.v != (domain.ToolGrant{SessionID: toolSID, Subject: toolOwner}) || e.expires != now.Add(30*time.Second) {
+		t.Fatalf("stored grant = %+v until %v", e.v, e.expires)
+	}
+	if other := r.issue(t, toolOwner, toolSID); other == code {
+		t.Fatal("two codes must differ")
+	}
+}
+
+func TestIssueSignInCodeRejectsBadInput(t *testing.T) {
+	r := newToolRig(t)
+	for _, tc := range []struct{ subject, sid string }{
+		{"", toolSID},
+		{toolOwner, ""},
+		{toolOwner, "S1"},
+		{toolOwner, "s1.evil"},
+		{toolOwner, strings.Repeat("a", 62)},
+	} {
+		if _, err := r.checker.IssueSignInCode(t.Context(), tc.subject, tc.sid); !errors.Is(err, ErrInvalidToolGrant) {
+			t.Errorf("IssueSignInCode(%q, %q) err = %v", tc.subject, tc.sid, err)
+		}
+	}
+	if r.store.calls != 0 {
+		t.Fatal("a refused grant must not reach the store")
+	}
+}
+
+func TestEnableToolSessions(t *testing.T) {
+	c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
+	if err := c.EnableToolSessions(nil, nil); err == nil {
+		t.Fatal("a nil store must be refused")
+	}
+	if c.tools != nil {
+		t.Fatal("a refused store must not be kept")
+	}
+	if err := c.EnableToolSessions(newFakeToolStore(&clock{t: now}), nil); err != nil || c.toolRandom == nil {
+		t.Fatalf("err = %v, random = %v; want crypto/rand by default", err, c.toolRandom)
+	}
+}

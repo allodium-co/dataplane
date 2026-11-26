@@ -141,6 +141,47 @@ restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
 assigns it to executors before the policy checks them, so list it in
 `allowedPriorityClasses`, or Spark can't start executors.
 
+### Tool hosts
+
+A tool, such as a user's notebook UI, runs as one pod per tool session and is
+reached at its own host, `t-<sid>.<domain>`. The pod runs that user's code
+with its own login turned off and holds the user's token, so **reaching its
+host is the same as holding the user's identity**. The gateway is the whole
+boundary in front of it, and it works differently from the warehouse and
+catalog hosts:
+
+- **Sign-in is by a single-use code.** The workspace asks the gateway for a
+  code with the user's DPoP-bound token, which the gateway verifies first.
+  The code is valid for 30 seconds, can be spent once, and is bound to the
+  session ID and to the user the token names. The workspace opens the tool
+  host with it. The gateway keeps no list of tool sessions, so it doesn't
+  check ownership when it issues a code. It checks when the code is spent:
+  the user must be the owner named on the tool's route, which the browser
+  can't influence.
+- **The browser then holds a session cookie** that carries only an opaque
+  random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. The
+  session itself lives in Valkey, under a hash of the ID, and expires after
+  1 hour idle or 12 hours at most. It is bound to one session ID. Session IDs
+  are never reused, and once a session's route is removed nothing reaches
+  its host, so a session can't outlive its tool or open another one.
+- **Every request is checked**, against the owner and session ID on the
+  route, not only the first one.
+- **Cross-site requests are refused.** Any request with an `Upgrade` header
+  (a websocket), and any method other than `GET`, `HEAD` or `OPTIONS`, must
+  carry an `Origin` equal to the tool host itself.
+- **Every refusal looks the same**: one 403, whatever the cause, so probing a
+  host reveals neither whose it is nor whether a code or session exists.
+- **No user credential reaches the pod.** A tool host accepts no
+  `Authorization` or DPoP credential and forwards none, and the gateway
+  strips its session cookie before the request reaches the pod.
+- **Codes, cookies and session IDs are never logged.**
+
+**`<domain>` must be a domain dedicated to the data plane.** Every host under
+it shares one site, so `SameSite` can't separate a tool host from a sibling
+host, and a sibling host under someone else's control could set cookies for
+the whole domain. The `__Host-` prefix stops such a cookie from overwriting
+the session cookie, but nothing else may be served under that domain.
+
 ## Honest framing (we will not overstate this)
 
 "The vendor sees only compute usage" would be **too strong**, and we won't say

@@ -143,12 +143,48 @@ func TestVerifierRefusesWhatExtAuthzWould(t *testing.T) {
 	}
 }
 
+func TestVerifierReadsSubject(t *testing.T) {
+	k := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	got, err := v.Subject(t.Context(), accessToken(t, k, func(map[string]any) {}))
+	if err != nil || got != "alice" {
+		t.Fatalf("Subject = %q, %v; want alice", got, err)
+	}
+}
+
+func TestVerifierRefusesASubjectItCannotVouchFor(t *testing.T) {
+	k := newIssuerKey(t)
+	other := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	tests := map[string]string{
+		"no subject":         accessToken(t, k, func(c map[string]any) { delete(c, "sub") }),
+		"empty subject":      accessToken(t, k, func(c map[string]any) { c["sub"] = "" }),
+		"other signer":       accessToken(t, other, func(map[string]any) {}),
+		"expired":            accessToken(t, k, func(c map[string]any) { c["exp"] = testNow.Add(-time.Hour).Unix() }),
+		"unbound":            accessToken(t, k, func(c map[string]any) { delete(c, "cnf") }),
+		"unsigned claims":    "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSJ9.",
+		"not a token at all": "user-token",
+	}
+	for name, token := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := v.Subject(t.Context(), token)
+			if !errors.Is(err, ErrInvalidToken) || got != "" {
+				t.Fatalf("Subject = %q, %v; want ErrInvalidToken", got, err)
+			}
+		})
+	}
+}
+
 func TestVerifierKeySetUnavailable(t *testing.T) {
 	k := newIssuerKey(t)
 	v := newTestVerifier(t, staticKeys{err: errors.New("jwks: fetch: HTTP 503")})
-	_, err := v.Groups(t.Context(), accessToken(t, k, func(map[string]any) {}))
-	if err == nil || errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), "HTTP 503") {
-		t.Fatalf("err = %v, want the key set failure", err)
+	token := accessToken(t, k, func(map[string]any) {})
+	_, groupsErr := v.Groups(t.Context(), token)
+	_, subjectErr := v.Subject(t.Context(), token)
+	for _, err := range []error{groupsErr, subjectErr} {
+		if err == nil || errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("err = %v, want the key set failure", err)
+		}
 	}
 }
 

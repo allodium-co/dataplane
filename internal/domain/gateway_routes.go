@@ -101,9 +101,17 @@ const (
 	gatewayCatalogGroupsPath = "/api/allodium/v1/groups"
 	// gatewayCatalogGroupsMethods must match the whole :method value.
 	gatewayCatalogGroupsMethods = "^(GET|POST|OPTIONS)$"
+	// gatewayToolSignInPath issues the single-use code that opens one of the
+	// caller's tool hosts, answered by the verifier, which holds the tool
+	// sessions. It sits on the catalog host because the workspace already
+	// calls that host with its DPoP-bound token, and the code is issued only
+	// after ext_authz has verified it. Matched exactly, like the catalog list.
+	gatewayToolSignInPath = "/api/allodium/v1/tool-sign-in-codes"
+	// gatewayToolSignInMethods must match the whole :method value.
+	gatewayToolSignInMethods = "^(POST|OPTIONS)$"
 	// gatewayCatalogListCluster is the verifier's listener for the catalog
-	// list and the groups, a static cluster in the gateway chart's Envoy
-	// bootstrap, not one the agent renders.
+	// list, the groups and the tool sign-in codes, a static cluster in the
+	// gateway chart's Envoy bootstrap, not one the agent renders.
 	gatewayCatalogListCluster = "authz-catalogs"
 	// gatewayCatalogAPIPrefix is the Iceberg REST catalog API.
 	gatewayCatalogAPIPrefix = "/api/catalog/"
@@ -493,12 +501,12 @@ func gatewayUnroutedCluster() cluster {
 }
 
 // gatewayCatalogVirtualHost routes Polaris's catalog and management APIs,
-// and the catalog list and the groups to the verifier, and nothing else. The token
-// endpoint, any path with a matrix parameter, and the endpoints that hand
-// out storage or principal credentials get a 404 from Envoy before the
-// forwarding routes are tried, and every other path gets Envoy's 404 for
-// matching no route, so Polaris's health and metrics endpoints are never
-// reachable from a browser.
+// and the catalog list, the groups and the tool sign-in codes to the
+// verifier, and nothing else. The token endpoint, any path with a matrix
+// parameter, and the endpoints that hand out storage or principal
+// credentials get a 404 from Envoy before the forwarding routes are tried,
+// and every other path gets Envoy's 404 for matching no route, so Polaris's
+// health and metrics endpoints are never reachable from a browser.
 func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 	notFound := &directResponse{Status: 404}
 	return virtualHost{
@@ -511,6 +519,7 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogPrincipalRotateRegex}}, DirectResponse: notFound},
 			gatewayVerifierRoute(gatewayCatalogListPath, gatewayCatalogListMethods),
 			gatewayVerifierRoute(gatewayCatalogGroupsPath, gatewayCatalogGroupsMethods),
+			gatewayVerifierRoute(gatewayToolSignInPath, gatewayToolSignInMethods),
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},

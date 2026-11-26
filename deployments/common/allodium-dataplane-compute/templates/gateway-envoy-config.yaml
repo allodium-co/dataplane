@@ -105,13 +105,24 @@ data:
                             code: ServiceUnavailable
                           # Only what the verifier reads; method, host and
                           # path travel as request attributes regardless.
-                          # Cookies and every other header stay out of the
-                          # verifier.
+                          # authorization and dpop are a warehouse or
+                          # catalog request's credentials. origin is checked
+                          # against the workspace, and on a tool host
+                          # against the tool host itself before any request
+                          # that could change state. cookie carries a tool
+                          # host's session; the verifier reads only its own
+                          # cookie, never logs the header, and strips its
+                          # cookie before the tool pod sees the request.
+                          # upgrade marks a websocket, which a tool host
+                          # treats like a state-changing request. Every
+                          # other header stays out of the verifier.
                           allowed_headers:
                             patterns:
                               - exact: authorization
                               - exact: dpop
                               - exact: origin
+                              - exact: cookie
+                              - exact: upgrade
                           grpc_service:
                             envoy_grpc:
                               cluster_name: authz

@@ -21,6 +21,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
 // Checker decides one request. *app.Checker satisfies it.
@@ -67,7 +68,7 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 		s.logDecision(ctx, d, domain.Request{})
 		return denied(d), nil
 	}
-	r := toDomain(httpReq)
+	r := toDomain(httpReq, req.GetAttributes().GetContextExtensions())
 	d := s.checker.Check(ctx, r)
 	s.logDecision(ctx, d, r)
 	if d.Allow {
@@ -76,9 +77,12 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 	return denied(d), nil
 }
 
-// toDomain copies what the checker needs. Envoy lower-cases header names, so
-// the lookups are exact.
-func toDomain(h *authv3.AttributeContext_HttpRequest) domain.Request {
+// toDomain copies what the checker needs: the request's method, host, path
+// and headers, and the context extensions its route set. Envoy lower-cases
+// header names, so the lookups are exact. The extensions come from Envoy's
+// route configuration, never from the client; their keys are the ones the
+// gateway's route renderer writes.
+func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) domain.Request {
 	headers := h.GetHeaders()
 	return domain.Request{
 		Method:        h.GetMethod(),
@@ -87,12 +91,18 @@ func toDomain(h *authv3.AttributeContext_HttpRequest) domain.Request {
 		Authorization: headers["authorization"],
 		DPoP:          headers["dpop"],
 		Origin:        headers["origin"],
+		Cookie:        headers["cookie"],
+		Upgrade:       headers["upgrade"],
+		ToolSessionID: ext[gateway.GatewayToolSessionIDKey],
+		ToolOwnerSub:  ext[gateway.GatewayToolOwnerSubKey],
 	}
 }
 
 // logDecision writes one line per decision. It names the request by method
-// and host only: the path can carry a query string with user data, and the
-// Authorization and DPoP headers are bearer credentials.
+// and host only: the path can carry a query string with user data or a
+// sign-in code, and the Authorization, DPoP and Cookie headers are bearer
+// credentials. cause is the specific reason behind a deliberately vague
+// public one; it never reaches the response.
 func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Request) {
 	verdict, status := "deny", d.Status
 	if d.Allow {
@@ -101,6 +111,7 @@ func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Re
 	s.log.InfoContext(ctx, "authz decision",
 		"decision", verdict,
 		"reason", string(d.Reason),
+		"cause", string(d.Cause),
 		"status", status,
 		"subject", d.Subject,
 		"method", r.Method,
@@ -110,7 +121,8 @@ func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Re
 
 // allowed forwards the request with the Decision's header changes. Set
 // headers overwrite, never append: the browser's DPoP Authorization header
-// must be replaced by the Bearer one, not joined to it.
+// must be replaced by the Bearer one, and a tool host's Cookie header by the
+// cookies without the session cookie, not joined to them.
 func allowed(d domain.Decision) *authv3.CheckResponse {
 	return &authv3.CheckResponse{
 		Status: &rpcstatus.Status{Code: int32(codes.OK)},
@@ -121,18 +133,24 @@ func allowed(d domain.Decision) *authv3.CheckResponse {
 	}
 }
 
-// denied answers the browser directly. The body is the reason code alone,
-// so a client can tell a retryable 503 from a credential problem without
-// learning anything about the token.
+// denied answers the browser directly. The body is the public reason code
+// alone, so a client can tell a retryable 503 from a credential problem
+// without learning anything about the token; Cause never goes in it. The
+// Decision's response headers carry a tool host's redirect and cookie; the
+// content type is always the gateway's own.
 func denied(d domain.Decision) *authv3.CheckResponse {
-	headers := map[string]string{"content-type": "text/plain"}
+	headers := maps.Clone(d.ResponseHeaders)
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	headers["content-type"] = "text/plain"
 	if d.WWWAuthenticate != "" {
 		headers["www-authenticate"] = d.WWWAuthenticate
 	}
 	return &authv3.CheckResponse{
 		Status: &rpcstatus.Status{Code: rpcCode(d.Status), Message: string(d.Reason)},
 		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
-			Status:  &typev3.HttpStatus{Code: typev3.StatusCode(d.Status)}, //nolint:gosec // an HTTP status code, 401..503
+			Status:  &typev3.HttpStatus{Code: typev3.StatusCode(d.Status)}, //nolint:gosec // an HTTP status code, 302..503
 			Headers: overwrite(headers),
 			Body:    string(d.Reason),
 		}},
@@ -141,7 +159,9 @@ func denied(d domain.Decision) *authv3.CheckResponse {
 
 // rpcCode is the gRPC status for a denial: UNAVAILABLE when a dependency is
 // down, PERMISSION_DENIED otherwise. Envoy denies on either; the code keeps
-// its own stats honest about which is which.
+// its own stats honest about which is which. A tool host's sign-in redirect
+// is PERMISSION_DENIED too: any status but OK makes Envoy answer with the
+// DeniedHttpResponse, whose 302 it sends as is, instead of forwarding.
 func rpcCode(httpStatus int) int32 {
 	if httpStatus == http.StatusServiceUnavailable {
 		return int32(codes.Unavailable)
