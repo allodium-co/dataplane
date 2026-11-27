@@ -177,7 +177,8 @@ catalog hosts:
   `Content-Security-Policy: frame-ancestors 'self'` and
   `X-Frame-Options: SAMEORIGIN` to every response on the tool host, and
   `frame-ancestors 'none'` with `X-Frame-Options: DENY` on the identity
-  host, its own redirects and refusals included. Every sibling tool host
+  host, including the redirects and refusals the gateway makes itself.
+  Every sibling tool host
   serves another user's code, so it is attacker-controllable. Anyone can be
   signed in to another user's tool host by a link carrying that user's own
   valid code, and `SameSite=Lax` sends the cookie on a same-site iframe, so
