@@ -1,17 +1,26 @@
 ---
-description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove it on the shared stack, run one reviewer pass over the integrated diff, and close out Linear — recording any proof only another repo can give.
+description: Open a PR for the work on this branch, run the gate, wait for PR CI on the pushed commit, prove the fix with an envtest symptom test (or, for a deploy-class change, on the shared stack), run one reviewer pass over the integrated diff, and close out Linear — recording any proof only another repo can give.
 argument-hint: "[issue ids, e.g. ALL-156 ALL-157] — defaults to whatever this branch's commits reference"
 ---
 
 Take the work accumulated on this branch by one or more `/work` runs, put it up
-as a pull request, prove it, and get it reviewed **once, as an integrated
-whole**. `/work` ends by running all of this; otherwise run it when I have
-asked you to push.
+as a pull request, **prove that it fixes what the issue describes** — by a
+symptom test, or on the shared stack when the change is deploy-class — and get
+it reviewed **once, as an integrated whole**. `/work` ends by running all of
+this; otherwise run it when I have asked you to push.
 
-The outcome is a PR that is tested, reviewed and ready for me to merge. Where
-only another repo can prove the whole change, it is still landed here on this
-repo's proof, with what the other repo owes listed as an open action (step
-3f) — never left implicit, never claimed as proven.
+The outcome is a PR that is tested, proven, reviewed and ready for me to
+merge. Where only another repo can prove the whole change, it is still landed
+here on this repo's proof, with what the other repo owes listed as an open
+action (step 3g) — never left implicit, never claimed as proven.
+
+Green tests and a PASS review are not proof the issue is solved. Both check
+the code against the author's own understanding of the bug. Step 3 is where
+the symptom from the issue gets reproduced and shown gone: by default in a
+symptom test, written from the issue and run through the agent's real wiring
+against a real API server and a fake control plane, and on the shared stack
+only for what that cannot see — what a deploy produces, and what needs real
+nodes, a real CNI or the other plane. A PR is not ready to merge without it.
 
 ## 1. Check the branch
 
@@ -46,43 +55,137 @@ gh pr checks --watch             # CI on the pushed commit, in the background
 If a CI job is red, stop and fix it (or report it). Do not hand a red PR to the
 reviewer.
 
-Step 3 does not depend on CI, so start it while CI runs — but never watch CI
-while holding the stack lock. Run `gh pr checks --watch` in the background, or
-come back to it once step 3 has released the lock.
+Step 3 does not depend on CI, so start it while CI runs — but for a stack
+proof, never watch CI while holding the stack lock. Run `gh pr checks --watch`
+in the background, or come back to it once step 3 has released the lock.
 
 Write the body yourself: every Linear issue it closes; what changed at the level
 of intent; a **Gate** line (`gate.sh green at <sha>`, CI result,
 and anything in `TF_SKIP`); **Human steps** still owed, as a checklist; what to look at hardest
 (start from the implementers' Flags). End with the attribution line this
-session was given. Step 3 adds its evidence to the same body.
+session was given. Step 3 adds a **Proof** section to the same body.
 
-## 3. Prove it on the shared stack
+## 3. Prove the fix
 
-**You** do this, not a subagent. The gate and CI prove the change renders,
-compiles and validates; this proves it does what the issue says on a running
-cluster, alongside the real control plane.
+The symptom test is written with the fix, by whoever writes the fix: `/work`
+puts it in the implementer's brief. **You** run it red and green here, because
+the author's own green run is not a proof. A stack proof is yours alone, never
+a subagent's: it drives the shared local cluster, alongside the real control
+plane, and two agents redeploying it at once would each test the other's
+build. The gate and CI prove the change renders, compiles and validates; this
+proves it does what the issue says.
 
-**a. Choose the proof by the symptom, not by the diff.** Take it from the
-issue text: who observes the problem, and where.
+**a. Choose the proof, and write it down before you prove anything.** The
+symptom decides what the proof checks; the diff decides only where it runs —
+on the stack when it is deploy-class (below), in a symptom test otherwise.
+When `/work` writes the brief, before any diff exists, decide from the files
+the plan will touch. Take the check from the issue text: who observes the
+problem, and where. Write down what "broken" and "fixed" each look like, plus
+one **control** that must keep working (the agent still connects, an existing
+warehouse still answers). If you can only phrase the check in terms of the
+code you changed, you haven't understood the issue yet.
 
 | The symptom is seen… | Proof |
 |---|---|
-| inside the tenant's namespaces — install, upgrade, RBAC, NetworkPolicy, a credential rendered where it shouldn't be | `make up-tenant` from this branch, then the matching `verify-*` target |
-| by a user or the control plane — agent reports, warehouse or Spark state, the gateway, SQL, usage samples | `make up-tenant` from this branch, then the e2e journey that exercises it, through controlplane's wrapper `make -C "$ALLODIUM_ROOT/controlplane" <target>` (it reads `$ALLODIUM_ROOT/e2e/.env.local-kind`, made from that checkout's `.env.local-kind.example`): `e2e-dataplane` (agent, warehouses, Spark, SQL), `e2e-metering` (usage samples), `e2e-browser` (UI paths), `e2e-provisioning` (tenant creation). Never `e2e-test`: it runs `down up` and destroys the shared stack |
-| nowhere at runtime — a module input's validation, CI config, docs | no live proof applies: show the issue's "Done when" with `helm template` / `terraform validate` output, and say why |
+| by the control plane over the agent stream — desired state applied, observed status and phases, what the agent reports after a reconnect | a symptom test in `test/symptom` that runs the agent's real connector against the contract's fake control plane (**b**) |
+| in what the agent writes to or reads from the API server — the ClusterSpec CR, what its schema accepts, prunes or rejects, the objects the agent creates | a symptom test in `test/symptom` against the envtest API server with the chart's CRDs installed (**b**) |
+| inside the tenant's namespaces, and the diff is deploy-class — install, upgrade, RBAC, NetworkPolicy, a credential rendered where it shouldn't be | `make up-tenant` from this branch, then the matching `verify-*` target (**c**–**f**) |
+| by a user or the control plane, and the diff is deploy-class or crosses planes — warehouse or Spark pods running, SQL, the gateway, usage measured from running workloads | `make up-tenant` from this branch, then the e2e journey that exercises it, through controlplane's wrapper `make -C "$ALLODIUM_ROOT/controlplane" <target>` (it reads `$ALLODIUM_ROOT/e2e/.env.local-kind`, made from that checkout's `.env.local-kind.example`): `e2e-dataplane` (agent, warehouses, Spark, SQL), `e2e-metering` (usage samples), `e2e-browser` (UI paths), `e2e-provisioning` (tenant creation). Never `e2e-test`: it runs `down up` and destroys the shared stack (**c**–**f**) |
+| nowhere at runtime — a module input's validation, CI config, docs, a test helper | no live proof applies: show the issue's "Done when" with `helm template` / `terraform validate` output, or the before/after text, say why, then go to **f** |
 
-This repo's own proof — the tenant install and its `verify-*` target, or the
-render and validate evidence — must pass here; it is what makes the PR
-landable. For a control-plane symptom with no `verify-*` target, it is the
-broken/fixed/control check below, run in the tenant's namespaces (agent and
-gateway logs, `kubectl` state). An `up-tenant` that succeeds is not a proof on
-its own. The control plane's journey is a second proof, of what a user or the
-control plane sees. Run it when it exists and covers the symptom; when it
-can't prove this change from this branch, see **f**.
+**Deploy-class: when the stack is required.** envtest is a kube-apiserver and
+etcd with no nodes, no kubelet, no CNI and no controller manager. A diff needs
+a stack proof only when it touches one of these, because each lives in what a
+deploy produces or needs a running node to show:
 
-Write the check down before deploying: what "broken" and "fixed" each look
-like, plus one **control** that must keep working (the agent still connects,
-an existing warehouse still answers).
+- charts and the umbrellas — `charts/`, `deployments/common/`: values,
+  templates, image refs, env from the chart, Helm hooks. The CRDs under
+  `charts/allodium-agent/crds` are the exception: envtest installs exactly
+  those files, so a schema change alone takes a symptom test; how the module
+  applies them on install and upgrade (`modules/crds`, `schema-revision`) is
+  deploy-class;
+- Terraform — the module and roots under `terraform/`, including the
+  `harness/e2e-local` root `make up-tenant` applies;
+- a tenant's install and upgrade — `make up-tenant`, and an upgrade over a
+  tenant already running;
+- Kubernetes RBAC — the agent's Role, bindings and ServiceAccount, proven by
+  `verify-agent-rbac`;
+- NetworkPolicy and default-deny egress — `verify-egress-lockdown`,
+  `verify-catalog-credentials-lockdown`. On kind's CNI (kindnet), traffic from
+  a pod to its own node escapes NetworkPolicy, so these show a policy that
+  blocks too much, not every one that blocks too little;
+- the catalog credentials as installed and their grants —
+  `verify-catalog-credentials`;
+- the images — `images/` and the agent's Dockerfile: what a pod actually runs;
+- anything that crosses planes — behaviour only the real control plane, its
+  TLS agent gateway, or a running warehouse or Spark pod can show.
+
+`verify-controlplane-egress` is a render guard (`helm template`, no cluster):
+run it for a change to the agent's control-plane egress policy, alongside the
+stack proof that chart change needs.
+
+Anything else — the connector, the reconciler and its ClusterSpec adapter,
+the API calls the agent makes — is proven by a symptom test, and the nightly
+e2e run is its backstop. A deploy-class diff that also changes what the agent
+does gets both: the symptom test for the agent's behaviour, the stack for the
+deployed part.
+
+**b. The symptom test — the default.** It lives in `test/symptom`, beside the
+tests for the same area or in a new file named for what the control plane or
+user sees, with a comment that states the symptom. `internal/k8stest` boots a
+real kube-apiserver and etcd from envtest, one per test binary, with the
+chart's CRDs installed; `k8stest.Client(t)` is the production
+`*k8sclient.Client` pointed at it, and `k8stest.Namespace(t)` a fresh
+namespace. The contract's `agentpbtest.NewFakeControlPlane(t)` is the other
+end of the agent's gRPC stream: it accepts the real connector's stream, sends
+desired frames and waits for the frames the agent sends back. Imitate
+`test/symptom/agent_test.go` for the agent stream and
+`test/symptom/clusterspec_test.go` for what the API server accepts, prunes and
+rejects. It needs the binaries `make envtest` fetches, not a container runtime
+and not the stack: no lock, no deploy, no images.
+
+Assert what the issue's observer sees — the frame, the CR's spec or status,
+the API server's rejection — and the control, never an internal of the
+change. Then show it red and green, both with `-count=1`:
+
+```bash
+assets="$(make -s envtest | tail -n 1)"   # the pinned kube-apiserver and etcd
+git worktree add <scratch>/main origin/main
+cp test/symptom/<file>_test.go <scratch>/main/test/symptom/
+KUBEBUILDER_ASSETS="$assets" ENVTEST_REQUIRED=1 \
+  go test -C <scratch>/main ./test/symptom -run '^<Test>$' -count=1 -v   # red on main
+KUBEBUILDER_ASSETS="$assets" ENVTEST_REQUIRED=1 \
+  go test ./test/symptom -run '^<Test>$' -count=1 -v                     # green on the branch
+git worktree remove --force <scratch>/main   # it holds only the copied test
+```
+
+The red run must fail the way the issue says: a `--- FAIL` on the assertion
+that names the symptom, and the green run a `--- PASS`. A compile error or a
+setup failure has not seen the bug. Without the binaries the harness skips
+rather than fails, unless `ENVTEST_REQUIRED=1`, so a `--- SKIP` on either run,
+or an `ok` with no PASS line, means fix the binaries lookup, never the test.
+When the test uses something the branch adds and cannot build on `main`,
+revert only the fix's production lines on the branch instead, run it red, and
+restore. Either way, the mutation that turns it red — the fix reversed, or the
+lines you reverted — goes in the evidence. A test that stays green without the
+fix proves nothing about it. Then go to **f**.
+
+If envtest and the fake control plane cannot reach the symptom, extending the
+harness is part of the issue. Fall back to a stack proof (**c**–**f**) for a
+change that is not deploy-class only when you say in the PR why the harness
+could not reach it, and file the harness gap as a follow-up issue.
+
+**The stack proof: c to f.** Only a deploy-class diff gets here, or a
+symptom the harness could not reach (**b**).
+
+This repo's own stack proof — the tenant install and its `verify-*` target —
+must pass here; it is what makes the PR landable. For a control-plane symptom
+with no `verify-*` target, it is the broken/fixed/control check from **a**,
+run in the tenant's namespaces (agent and gateway logs, `kubectl` state). An
+`up-tenant` that succeeds is not a proof on its own. The control plane's
+journey is a second proof, of what a user or the control plane sees. Run it
+when it exists and covers the symptom; when it can't prove this change from
+this branch, see **g**.
 
 A check that fails with `ExpiredToken` or `InvalidAccessKeyId` from the
 object store, after the host slept for more than half an hour, is Polaris
@@ -93,18 +196,18 @@ before you run it again.
 **The lock covers the stack, not the proof.** Every agent on this machine
 waits while you hold it. Deploying, checking and restoring a stack takes a few
 minutes; locks held for an hour or a night were held across CI waits, reviews,
-PR edits and debugging, none of which touch the cluster. So **b** happens
-before you take the lock, only **c** happens under it, and **d** and **e**
+PR edits and debugging, none of which touch the cluster. So **c** happens
+before you take the lock, only **d** happens under it, and **e** and **f**
 after you release it.
 
-**b. Prepare, without the lock.** Do everything that doesn't touch the
+**c. Prepare, without the lock.** Do everything that doesn't touch the
 cluster first, so the lock is held only for commands you've already written:
 
 - the branch worktree, never the main checkout, which other sessions and the
   user share: this session's worktree, or `git worktree add <scratch>/wt <branch>`;
 - the check from **a** as a script that saves its raw output (the `verify-*`
   or journey output, `kubectl` state, the control) to a file in your
-  scratchpad — including which journeys **f** has you run;
+  scratchpad — including which journeys **g** has you run;
 - the fixtures it needs, as commands to create them and commands to delete
   them;
 - the branch's images, built from its worktree with `make
@@ -124,9 +227,9 @@ cluster first, so the lock is held only for commands you've already written:
   you want "before" to run on it;
 - what you'll restore: `make up-tenant` from `main`'s checkout with the same
   `TENANT` and `TFVARS`, pinned to the image refs you record after taking the
-  lock (see **c**).
+  lock (see **d**).
 
-**c. Under the lock: deploy, check, save, restore, release.** Agents in every
+**d. Under the lock: deploy, check, save, restore, release.** Agents in every
 repo share this cluster, and the lock is what keeps one from testing another's
 build. Take it:
 
@@ -140,7 +243,7 @@ kubectl --context kind-allodium -n tenant-<t>-compute get deploy/agent -o jsonpa
 
 The last command prints the restore target: the agent image the tenant runs,
 then the Spark Connect image it spawns clusters from. Record both **now**, not
-in **b**: another holder may have switched them since, and a ref a workload
+in **c**: another holder may have switched them since, and a ref a workload
 uses is one `make prune-dataplane-images` never removes.
 
 `acquire` polls with `sleep`, which an agent harness may block in the
@@ -189,12 +292,12 @@ Then, in this order and nothing else:
 1. **Before.** A free stack runs `main`'s build, because every holder restores
    it before releasing. Run the check against it first and watch it fail the
    way the issue says. A check that never saw the bug proves nothing about the
-   fix. If you built a newer `main` in **b**, switch to it first with
+   fix. If you built a newer `main` in **c**, switch to it first with
    `make up-tenant` from that checkout. It is only for this check; restore
    still goes back to the refs you recorded.
 2. **Deploy the branch** from its worktree: `make up-tenant TENANT=<t>
    TFVARS=<path>`. It deploys the worktree's charts with the tag
-   `make build-dataplane-images` built there in **b**; pass `IMAGE_TAG=<tag>`
+   `make build-dataplane-images` built there in **c**; pass `IMAGE_TAG=<tag>`
    to deploy a build from another checkout. No build here.
 3. **After.** Run the check. Save its output, and the agent's and gateway's
    logs from the run, to files.
@@ -225,7 +328,7 @@ digest names, in the kind node and on the host. It keeps every image a
 workload uses, including the Spark image an agent's `SPARK_IMAGE` and the tool
 images its `TOOL_CATALOG` name before anything runs them, `latest`, and the HEAD of
 every worktree of this repo, so another agent's build that is waiting to be
-deployed survives; that is also why you remove your worktree in **e**, after
+deployed survives; that is also why you remove your worktree in **f**, after
 releasing. `podman-reclaim` lives in controlplane, since the podman store is
 shared by every repo's builds and the kind node. It frees the layers the prune
 left dangling and anonymous volumes no container references, and removes
@@ -240,24 +343,38 @@ task that doesn't touch the cluster, ask a question, or end your turn. A turn
 that ends, or a response that is cut off, leaves the lock held with nobody
 driving the stack until its lease runs out, and every agent waits that long.
 
-**d. When the check fails or surprises you, release first.** Save what you
+**e. When the check fails or surprises you, release first.** Save what you
 have — the output, the logs, `kubectl describe` of anything unhealthy — then
-restore and release as in **c** 4–5, and debug from the saved files. When a
+restore and release as in **d** 4–5, and debug from the saved files. When a
 question can only be answered by the live branch, write the commands that
 answer it and take the lock again for that one run. A failed check means the
 PR is not ready: treat it like a **BLOCK** in step 5.
 
-**e. Record the evidence, after releasing.** From the saved files, add a
-**Verified on the local stack** section to the PR body and the Linear issue:
-the commands, before and after results, and the control. Check the saved
-agent and gateway logs for new errors. Remove any worktree you added: one left
-behind keeps its images safe from `make prune-dataplane-images` for good.
+**f. Record the evidence** — after releasing, for a stack proof. Add a
+**Proof** section to the PR body and the Linear issue. It opens with which
+proof this is and why: the symptom from **a**, and for a stack proof the
+deploy-class path that required it. Then, by kind:
 
-If the issue cannot be reproduced locally, say so in the PR body and on the
-issue, and name what a human must verify. Never imply a live verification that
+- **Symptom test:** the test's file and name; the mutation that turns it red
+  (the fix reversed on `main`, or the production lines you reverted); the red
+  run's `--- FAIL` and failing assertion, verbatim; the green run's
+  `--- PASS`; and the control it asserts. The test itself stays in the PR as
+  the regression test.
+- **Stack proof:** the commands, before and after results, and the control,
+  from the saved files, with the agent and Spark images each ran on. Check the
+  saved agent and gateway logs for new errors.
+- **Nowhere at runtime:** the "Done when" shown directly — the `helm
+  template` / `terraform validate` output, the before/after text — and why no
+  live proof applies.
+
+Remove every worktree you added in **b** or **c**: one left behind keeps its
+images safe from `make prune-dataplane-images` for good.
+
+If the issue cannot be reproduced locally, by a symptom test or on the stack,
+say so in the PR body and on the issue, and name what a human must verify. Never imply a live verification that
 didn't happen.
 
-**f. Proof another repo owes.** When the symptom is seen by a user or the
+**g. Proof another repo owes.** When the symptom is seen by a user or the
 control plane and controlplane's journey can't prove this change yet — no
 journey covers the symptom, the journey needs controlplane code, or it can
 only run against a released data plane — land the PR on this repo's proof
@@ -283,8 +400,8 @@ Before recording proof as owed, list in the PR body each e2e journey
 you checked — every `Test*Journey` and `TestBrowser*` in the e2e checkout
 (`cd "$ALLODIUM_ROOT/e2e" && grep -nE '^func Test([A-Za-z0-9]*Journey|Browser)' *_test.go`;
 its other tests are unit tests) — with one line
-on why it does not exercise the symptom. Do this survey in **b**: a journey
-that covers the symptom is part of the check, and runs under the lock in **c**,
+on why it does not exercise the symptom. Do this survey in **c**: a journey
+that covers the symptom is part of the check, and runs under the lock in **d**,
 never after it. A journey that
 covers the symptom only in part is run, and the uncovered part recorded as
 owed — not skipped.
@@ -294,14 +411,16 @@ a **BLOCK** in step 5.
 
 ## 4. Review
 
-Spawn **one** `reviewer`, after step 3 has released the stack lock. Give it:
+Spawn **one** `reviewer`, after step 3, and after it has released the stack
+lock if it took it. Give it:
 
 - the PR number and the SHA the gate passed on;
 - the issues it closes and, a sentence each, what they were meant to do;
 - the briefs the implementers worked from;
 - the seams you know are shared — values that cross chart/umbrella/Terraform
   layers, versions that must move together;
-- the step 3 result, so it can judge whether the check covered the issue.
+- the step 3 result — which kind of proof and why, and the evidence — so it
+  can judge whether the check covered the issue.
 
 ## 5. Act on the verdict
 
@@ -315,9 +434,9 @@ Spawn **one** `reviewer`, after step 3 has released the stack lock. Give it:
 - **BLOCK, rework** → re-brief an `implementer` on that finding alone, then
   re-run the reviewer on the delta only.
 
-After any fix that changes behaviour, re-run step 3 on the new build before
-calling the PR ready, taking the lock afresh: prepare off the lock, hold it
-only for the run.
+After any fix that changes behaviour, re-run step 3 on the new commit before
+calling the PR ready: the symptom test red and green again, or for a stack
+proof, the lock taken afresh — prepare off the lock, hold it only for the run.
 
 No more than two rounds. A third means it was mis-scoped; bring it to me.
 

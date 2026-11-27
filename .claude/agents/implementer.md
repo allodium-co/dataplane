@@ -28,6 +28,13 @@ wrong list in one message far cheaper than you can rediscover it.
    - Chart behaviour → a `helm unittest` case under `charts/<chart>/tests/`
      (see `charts/allodium-agent/tests/deployment_test.yaml`).
    - Go → table tests next to the code, as the neighbours do.
+   - When the brief names a symptom test, write it in `test/symptom` from the
+     symptom as the brief states it, against the envtest API server
+     (`internal/k8stest`) and the contract's fake control plane where the
+     agent stream is involved, imitating the file the brief names. Assert
+     what the control plane or user sees and the control, not the internals
+     of your fix. It must fail without your fix; the orchestrator checks that
+     it does. The gate's `go` section runs it.
    - Terraform and workflows have no unit harness; `validate`/render is the
      test. Say so in the report instead of inventing one.
 3. **Iterate on the section you touched**: `.claude/scripts/gate.sh helm`,

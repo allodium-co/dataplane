@@ -86,12 +86,44 @@ drip.
 Questions about *how to do the work in this repo* — which helper, which test
 pattern — are not this protocol. Read the neighbouring code.
 
+## Proof
+
+The gate shows the code does what its author meant. A proof shows the issue's
+symptom is gone, and every PR carries one. **Proof is owned by scope, not by
+where the code lives:** a change is proven by the narrowest check that sees
+its symptom.
+
+- **By default, a symptom test.** Write it from the issue's symptom — who does
+  what, through which entry point, and what they see — not from the diff. It
+  runs through the repo's real wiring in that repo's own harness, needs no
+  shared stack, and is red on `main` and green on the branch: show the red
+  run, or the mutation of the fix that turns it red. It then stays in the
+  suite as the regression test. Each repo's `/land` names its harness.
+- **On the shared stack, only for deploy-class and cross-plane changes:**
+  what lives in the deployed configuration, which no in-process test sees, or
+  two planes talking over the real wire. Each repo's `/land` lists what counts
+  as deploy-class there. A tenant's install, upgrade or isolation is proven by
+  dataplane's `verify-*` targets; a journey a user or the control plane
+  observes by the e2e journeys, run against the stack with your branch
+  deployed into it. The journeys live in the e2e repo; controlplane's `e2e-*`
+  targets run them. Running a sibling's make target from your worktree is
+  expected — deploy yours, then `make -C "$ALLODIUM_ROOT/controlplane" <target>`.
+- **Nowhere at runtime** — docs, CI config, a test helper: show the issue's
+  "Done when" directly and say why no proof applies.
+
+**The nightly e2e run is the backstop.** The e2e repo runs its journeys
+against `origin/main` on the shared stack every night and files one Linear
+issue per new red, with the commit range. It catches what symptom tests
+cannot see, a day late instead of per PR: a red there is a regression to fix,
+never a reason to stack-prove a change that is not deploy-class.
+
 ## The shared kind stack
 
 Every repo deploys into one local kind cluster, `allodium`, owned by
-controlplane's `scripts/cluster.sh`. Only a top-level agent touches it — never
-a subagent. Hold the lock from your first deploy to your last cleanup, and
-release it even when the proof fails:
+controlplane's `scripts/cluster.sh`. It serves the stack proofs above and the
+nightly run. Only a top-level agent touches it — never a subagent. Hold the
+lock from your first deploy to your last cleanup, and release it even when the
+proof fails:
 
 ```bash
 ~/.claude/allodium/stack-lock status
@@ -126,18 +158,10 @@ worktree, never switching a shared checkout, applies the tenant's Terraform
 against the one shared state, skips a plane already at main, and prints the
 controlplane and agent images it leaves running. So:
 
-- Before a proof, run it. That is the baseline, not someone else's work, even
-  when another holder left the stack otherwise.
+- Before a stack proof, run it. That is the baseline, not someone else's
+  work, even when another holder left the stack otherwise.
 - When you are done, run it again before you release, not whatever you found.
   On a stack already at main it takes seconds.
 - Never deploy main by hand from the shared checkouts: they sit on branches.
   The script lives in controlplane, as scripts/stack-to-main; this path runs
   controlplane `origin/main`'s copy.
-
-**Proof is owned by scope, not by where the code lives.** A change is proven
-by the narrowest check that sees its symptom: a tenant's install, upgrade or
-isolation by dataplane's `verify-*` targets; anything a user or the control
-plane observes by the e2e journeys, run against the stack with your branch
-deployed into it. The journeys live in the e2e repo; controlplane's `e2e-*`
-targets run them. Running a sibling's make target from your worktree is
-expected — deploy yours, then `make -C "$ALLODIUM_ROOT/controlplane" <target>`.

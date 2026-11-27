@@ -137,10 +137,17 @@ What is specific to this repo:
 
 - Its `repo` label is `dataplane`: filter with `--labels dataplane` and set it
   on every issue you create here.
-- It owns the narrow proofs — a tenant's install, upgrade and isolation, via
-  `make up-tenant` and the `verify-*` targets. Anything a user or the control
-  plane observes is proven by controlplane's e2e journeys, run from here
-  against your deploy. Step 3 of `/land` is the procedure.
+- Its default proof is a symptom test in `test/symptom`: the agent's real
+  wiring against a real API server (envtest, via `internal/k8stest`, with the
+  chart's CRDs) and the contract's fake control plane, red on `main` and green
+  on the branch, kept as the regression test. No stack, no lock.
+- The shared stack is for deploy-class and cross-plane changes: charts and
+  Terraform, a tenant's install and upgrade (`make up-tenant`), and what needs
+  a real CNI and kubelet — agent RBAC, egress lockdown and catalog
+  credentials, via the `verify-*` targets. Anything a user or the control
+  plane observes across the planes is proven by controlplane's e2e journeys,
+  run from here against your deploy. Step 3 of `/land` is the procedure and
+  lists what counts as deploy-class.
 
 A correctly claimed issue reads "Unassigned", because agent-mode OAuth puts the
 claim in `delegate`. The bundled `linear` skill's examples use placeholder keys
@@ -166,8 +173,9 @@ subagents cannot spawn subagents.
 
 `.claude/commands/work.md` (`/work ALL-156`, once per issue) ends by running
 all of `.claude/commands/land.md` (`/land`, once per PR): the outcome of
-`/work` is a PR that passed the gate, PR CI, this repo's own proof (the stack,
-or render/validate where nothing runs) and one review — ready to merge. Proof
+`/work` is a PR that passed the gate, PR CI, this repo's own proof (an
+envtest symptom test by default, the stack for a deploy-class change, or
+render/validate where nothing runs) and one review — ready to merge. Proof
 only controlplane can give (its e2e journeys)
 is recorded on the PR and the issue as an open action, never assumed.
 
@@ -184,7 +192,7 @@ is recorded on the PR and the issue as an open action, never assumed.
   comment naming host and branch. The state is the lock; release to Todo if
   abandoned. Full check-then-set in step 2 of `/work`.
 - Commit or push only when the user asks. Asking for `/work` or `/land` is
-  asking to push that branch, open its PR, and deploy and test it on the
-  shared local kind stack through
+  asking to push that branch, open its PR, and, when its proof needs the
+  stack, deploy and test it on the shared local kind stack through
   the `/land` step 3 targets (`make up-tenant`, `make verify-*`, and
   controlplane's `e2e-*` journeys other than `e2e-test`), under the stack lock — never to push a tag, merge, or touch any other cluster.
