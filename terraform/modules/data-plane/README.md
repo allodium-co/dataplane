@@ -41,6 +41,10 @@ control-plane credential.
   and so does Trino in `catalog_only` mode; see "Storage credentials" below.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle.
+- Only when `tool_gateway_ca_bundle` is set: a ConfigMap `tool-gateway-ca`
+  (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
+  read-only into the tool containers only. A ConfigMap, not a Secret: it
+  holds public certificates only.
 - Not the cluster's CRDs (`clusterspecs.lakehouse.allodium.dev` and
   `tenantspecs.lakehouse.allodium.dev`) after the first install. They are
   shared by every tenant on the cluster; the `modules/crds` submodule applies
@@ -242,6 +246,8 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `agent_image` | `{}` (published image) | Image for the agent, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/allodium-agent` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/allodium-agent`), without a tag or digest, and `tag` to pin a different version. |
 | `spark_image` | `{}` (published image) | Image for the Spark Connect clusters the agent spawns, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/spark-connect` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/spark-connect`), without a tag or digest, and `tag` to pin a different version. |
 | `tool_images` | `{}` (published images) | Images for the per-user tool sessions the agent starts, keyed by tool (`marimo` is the one tool today), each pinned by digest: `{ marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }`. A tool left out uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/marimo`, pinned by the digest built from the same tag). Tags are refused: the agent's tool catalog accepts digests only. Keys are DNS labels. |
+| `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. Tool pods may reach only the `ingress-nginx` namespace, which this module does not change, so the Service must run there; set this when it has another name. Empty: the kernel resolves `*.<dataplane_domain>` itself. |
+| `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 
 None of these defaults embed a secret — every credential-shaped input has no

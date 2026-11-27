@@ -6,7 +6,11 @@
 # the bootstrap Job's admin-group block, and the storage credential mode,
 # which the module always passes to both Polaris and the agent, and the
 # workspace ID, which the module always passes and which turns on the
-# gateway's kernel IdP route. Placeholder values.
+# gateway's kernel IdP route. It sets the kernel's gateway address, which the
+# module always passes (a non-default one here), and the gateway CA ConfigMap
+# by the name the module gives it when tool_gateway_ca_bundle is set;
+# ci/agent-only-values.yaml renders the agent with both at the chart's
+# defaults (the in-cluster ingress address, no CA). Placeholder values.
 allodium-agent:
   enabled: true
   workspaceId: ws-render-check
@@ -21,6 +25,10 @@ allodium-agent:
       audience: dataplane-render-check
       jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
     vendedCredentials: true
+  tools:
+    kernel:
+      gatewayAddress: ingress.example.com:443
+      gatewayCAConfigMap: tool-gateway-ca
 
 polaris:
   s3:

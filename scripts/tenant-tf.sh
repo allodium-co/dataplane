@@ -33,7 +33,8 @@
 #
 # apply needs the controlplane's agent-gateway certificate
 # ($CONTROLPLANE_DIR/.tls/agent-gateway/tls.crt) and mkcert's root CA, which
-# make up the control-plane CA bundle, and issues the gateway's TLS certificate
+# make up the control-plane CA bundle; mkcert's root CA is also the CA the
+# notebook kernels trust for the gateway's TLS certificate, which apply issues
 # with scripts/local-dataplane-cert.sh once Terraform is done. Before
 # Terraform runs, it applies this checkout's CRDs (charts/allodium-agent/crds,
 # read with yq) to the cluster, unless the cluster's are newer. destroy never
@@ -172,6 +173,10 @@ if [ "$action" = apply ]; then
     || die "$mkcert_root not found: run 'make up' in the controlplane repo first, which issues its Keycloak certificate with mkcert"
   TF_VAR_control_plane_ca_bundle="$(cat "$gateway_cert" "$mkcert_root")"
   export TF_VAR_control_plane_ca_bundle
+  # The local *.<domain> certificate is issued by mkcert's root, which no
+  # system trust store in a tool pod holds, so the kernels trust it explicitly.
+  TF_VAR_tool_gateway_ca_bundle="$(cat "$mkcert_root")"
+  export TF_VAR_tool_gateway_ca_bundle
 
   # Locally built images are never pulled, so one missing from the kind node
   # would only surface as a rollout timing out on ErrImageNeverPull. This asks
