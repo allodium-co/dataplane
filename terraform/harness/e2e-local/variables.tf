@@ -144,6 +144,12 @@ variable "control_plane_ca_bundle" {
   default     = ""
 }
 
+variable "tool_gateway_ca_bundle" {
+  description = "PEM CA the notebook kernels in tool pods trust for the gateway's *.<dataplane_domain> certificate. Empty = system root CAs. scripts/tenant-tf.sh sets it to mkcert's rootCA.pem, which issues the local *.<dataplane_domain> certificate (scripts/local-dataplane-cert.sh)."
+  type        = string
+  default     = ""
+}
+
 # Tenant identity — from the tfvars the control plane issues --------------------
 
 variable "jwt_issuer" {

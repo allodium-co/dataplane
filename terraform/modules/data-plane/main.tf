@@ -31,11 +31,24 @@ locals {
   # the chart. Tool volumes use the same StorageClass as the module's other
   # PVCs: on a cluster with no default class, an unset one would leave every
   # tool session Pending.
-  tool_values = merge(
-    var.storage_class != "" ? { storageClassName = var.storage_class } : {},
-    length(var.tool_images) > 0 ? { catalog = { for tool, image in var.tool_images : tool => { image = image } } } : {},
+  #
+  # The kernel's gateway address is always passed, so an empty one reaches the
+  # chart and means the kernel resolves *.<dataplane_domain> itself. The CA
+  # ConfigMap is passed only when tool_gateway_ca_bundle is set; otherwise the
+  # chart's default (system roots) stays. Helm deep-merges these maps into
+  # the chart's defaults, so tokenURL keeps the chart's value.
+  tool_kernel_values = merge(
+    { gatewayAddress = var.tool_gateway_address },
+    local.tool_gateway_ca_name != "" ? { gatewayCAConfigMap = local.tool_gateway_ca_name } : {},
   )
-  tool_catalog_values = length(local.tool_values) > 0 ? { tools = local.tool_values } : {}
+  tool_gateway_ca_name = try(kubernetes_config_map.tool_gateway_ca[0].metadata[0].name, "")
+  tool_catalog_values = {
+    tools = merge(
+      { kernel = local.tool_kernel_values },
+      var.storage_class != "" ? { storageClassName = var.storage_class } : {},
+      length(var.tool_images) > 0 ? { catalog = { for tool, image in var.tool_images : tool => { image = image } } } : {},
+    )
+  }
 
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
 
@@ -154,6 +167,24 @@ resource "kubernetes_secret" "control_plane_ca" {
 
   data = {
     "ca.crt" = var.control_plane_ca_bundle
+  }
+}
+
+# The CA that signed the gateway's *.<dataplane_domain> certificate, when that
+# certificate is not publicly trusted, for the notebook kernels in tool pods.
+# Lives in the compute namespace because the tool pods run there. A ConfigMap,
+# not a Secret: it holds public certificates only (the variable refuses a
+# private key), and the agent chart mounts it as a ConfigMap volume.
+resource "kubernetes_config_map" "tool_gateway_ca" {
+  count = var.tool_gateway_ca_bundle != "" ? 1 : 0
+
+  metadata {
+    name      = "tool-gateway-ca"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    "ca.crt" = var.tool_gateway_ca_bundle
   }
 }
 
@@ -428,7 +459,13 @@ resource "helm_release" "pl_compute" {
     }
   }
 
-  # The agent pod mounts control_plane_ca when it is set; installing before
-  # the Secret exists would leave the pod stuck on a failed mount.
-  depends_on = [helm_release.pl_storage, kubernetes_secret.agent_token, kubernetes_secret.control_plane_ca]
+  # The agent pod mounts control_plane_ca, and every tool pod the agent starts
+  # mounts tool_gateway_ca, when each is set; installing before they exist
+  # would leave those pods stuck on a failed mount.
+  depends_on = [
+    helm_release.pl_storage,
+    kubernetes_secret.agent_token,
+    kubernetes_secret.control_plane_ca,
+    kubernetes_config_map.tool_gateway_ca,
+  ]
 }

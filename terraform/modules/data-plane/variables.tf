@@ -352,6 +352,42 @@ variable "tool_images" {
   }
 }
 
+variable "tool_gateway_address" {
+  description = "host:port a notebook kernel in a tool session dials for the gateway's public names (wh-<id>.<dataplane_domain>, catalog.<dataplane_domain>), sending the real name as SNI and Host. *.<dataplane_domain> usually does not resolve inside the cluster, so this is normally the ingress controller's in-cluster Service on 443. Tool pods may reach only the ingress controller's namespace, ingress-nginx (the compute chart's networkPolicy.ingressController.namespace, which this module does not change), so the Service must run in that namespace. Set it when your controller's Service has another name, e.g. \"my-ingress-controller.ingress-nginx.svc.cluster.local:443\". Empty: the kernel resolves *.<dataplane_domain> itself."
+  type        = string
+  default     = "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"
+  nullable    = false
+
+  validation {
+    # The shape the agent chart accepts: a DNS name or a bracketed IPv6
+    # address, then a port of 1-65535. try() keeps a malformed value from
+    # erroring inside the condition instead of failing it.
+    condition = var.tool_gateway_address == "" || (
+      can(regex("^(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?):[0-9]{1,5}$", var.tool_gateway_address)) &&
+      try(tonumber(regex(":([0-9]{1,5})$", var.tool_gateway_address)[0]) >= 1, false) &&
+      try(tonumber(regex(":([0-9]{1,5})$", var.tool_gateway_address)[0]) <= 65535, false)
+    )
+    error_message = "tool_gateway_address must be empty or host:port with a port of 1-65535 and no scheme or path, e.g. ingress-nginx-controller.ingress-nginx.svc.cluster.local:443 or [fd00::10]:443."
+  }
+}
+
+variable "tool_gateway_ca_bundle" {
+  description = "PEM CA certificate(s) that signed the certificate served for *.<dataplane_domain> (see tls), for a certificate that does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway; other connections are unaffected. Leave empty when that certificate is publicly trusted: the kernel then uses the system roots. Public certificates only, never a private key. When set, the module stores it in a ConfigMap in the compute namespace."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.tool_gateway_ca_bundle == "" || strcontains(var.tool_gateway_ca_bundle, "-----BEGIN CERTIFICATE-----")
+    error_message = "tool_gateway_ca_bundle must be empty or contain at least one PEM certificate (-----BEGIN CERTIFICATE-----)."
+  }
+
+  validation {
+    condition     = !strcontains(var.tool_gateway_ca_bundle, "PRIVATE KEY")
+    error_message = "tool_gateway_ca_bundle must hold public CA certificates only, never a private key: the module stores it in a ConfigMap readable in the compute namespace."
+  }
+}
+
 # Browser access. The browser reaches each data-plane service directly at
 # https://<name>.<dataplane_domain>, through an auth gateway that serves every
 # name under one wildcard certificate for *.<dataplane_domain>. These three
