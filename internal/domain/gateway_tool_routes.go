@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"maps"
 	"slices"
+	"strconv"
+	"time"
 )
 
 // A tool session is one user's notebook UI pod, served at its own exact host
@@ -19,12 +21,48 @@ const (
 	maxGatewayToolSessionIDLen = 63 - max(len(gatewayToolHostPrefix), len(ToolIdentityHostPrefix))
 	// gatewayToolRouteTimeout turns the request timeout off: a tool's UI holds
 	// one websocket open for the whole session.
-	gatewayToolRouteTimeout = "0s"
-	// gatewayToolIdleTimeout ends a stream, websocket included, that has been
-	// silent for an hour.
-	gatewayToolIdleTimeout         = "3600s"
+	gatewayToolRouteTimeout        = "0s"
 	gatewayToolUpgradeType         = "websocket"
 	gatewayExtAuthzPerRouteTypeURL = "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute"
+)
+
+// The limits on a stream to a tool. The verifier checks the session cookie
+// only when a stream opens, so these are what end a websocket the session no
+// longer covers. The verifier's session lifetimes are set to match them.
+const (
+	// GatewayToolIdleTimeout ends a stream, websocket included, that has been
+	// silent for an hour, the session's idle expiry.
+	GatewayToolIdleTimeout = time.Hour
+	// GatewayToolMaxStreamDuration ends any stream, websocket included, once
+	// it has been open for the session's maximum age, however busy it is, so
+	// no stream outlives a session by more than that age.
+	GatewayToolMaxStreamDuration = 12 * time.Hour
+)
+
+// Every tool session's hosts refuse to be framed by any other origin. Each
+// sibling tool host serves another user's code, and the session cookie is
+// SameSite=Lax, so it travels on a same-site iframe: without these headers a
+// sibling could frame a victim's host and clickjack it. The identity host
+// may not be framed at all, the tool host only by itself, since a tool's UI
+// may frame its own pages. Envoy adds them on the virtual host, so they
+// cover every route on it and the responses Envoy makes itself, its
+// ext_authz redirects and refusals among them.
+//
+// The Content-Security-Policy is appended to any the upstream sends: a
+// browser enforces every policy it receives, so the upstream can tighten
+// ours but never weaken it, and none of the upstream's is dropped.
+// X-Frame-Options, the fallback for browsers without frame-ancestors, is
+// overwritten instead: a response with two values of it is invalid, and a
+// browser may ignore it altogether.
+const (
+	gatewayCSPHeader                  = "Content-Security-Policy"
+	gatewayFrameOptionsHeader         = "X-Frame-Options"
+	gatewayToolFrameAncestors         = "frame-ancestors 'self'"
+	gatewayToolFrameOptions           = "SAMEORIGIN"
+	gatewayToolIdentityFrameAncestors = "frame-ancestors 'none'"
+	gatewayToolIdentityFrameOptions   = "DENY"
+	gatewayHeaderAppend               = "APPEND_IF_EXISTS_OR_ADD"
+	gatewayHeaderOverwrite            = "OVERWRITE_IF_EXISTS_OR_ADD"
 )
 
 // A tool session whose Service has a port named ToolIdentityPortName also
@@ -203,7 +241,8 @@ func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain string, to
 // gatewayToolVirtualHost answers exactly t-<id>.<domain>, never a wildcard,
 // and carries no CORS policy: a tool's UI is same-origin with itself, and
 // with no policy Envoy's CORS filter adds no Access-Control-Allow-* header,
-// so a browser lets no other origin read a response.
+// so a browser lets no other origin read a response. Nor may any other
+// origin frame it.
 //
 // Its one route matches prefix "/" because path_separated_prefix cannot be
 // "/" (Envoy requires it to end in a character other than "/"), and on a
@@ -218,14 +257,35 @@ func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 	toTool := route{
 		Match: routeMatch{Prefix: "/"},
 		Action: &routeAction{
-			Cluster:        name,
-			Timeout:        gatewayToolRouteTimeout,
-			IdleTimeout:    gatewayToolIdleTimeout,
-			UpgradeConfigs: []upgradeConfig{{UpgradeType: gatewayToolUpgradeType}},
+			Cluster:           name,
+			Timeout:           gatewayToolRouteTimeout,
+			IdleTimeout:       gatewayDuration(GatewayToolIdleTimeout),
+			UpgradeConfigs:    []upgradeConfig{{UpgradeType: gatewayToolUpgradeType}},
+			MaxStreamDuration: &maxStreamDuration{MaxStreamDuration: gatewayDuration(GatewayToolMaxStreamDuration)},
 		},
 		TypedPerFilterConfig: gatewayToolRouteFilters(t, landing),
 	}
-	return virtualHost{Name: name, Domains: []string{name + "." + domain}, Routes: []route{toTool}}
+	return virtualHost{
+		Name:                 name,
+		Domains:              []string{name + "." + domain},
+		Routes:               []route{toTool},
+		ResponseHeadersToAdd: gatewayFrameHeaders(gatewayToolFrameAncestors, gatewayToolFrameOptions),
+	}
+}
+
+// gatewayFrameHeaders is the pair of headers that limits who may frame a
+// host's responses.
+func gatewayFrameHeaders(frameAncestors, frameOptions string) []headerValueOption {
+	return []headerValueOption{
+		{Header: headerValue{Key: gatewayCSPHeader, Value: frameAncestors}, AppendAction: gatewayHeaderAppend},
+		{Header: headerValue{Key: gatewayFrameOptionsHeader, Value: frameOptions}, AppendAction: gatewayHeaderOverwrite},
+	}
+}
+
+// gatewayDuration renders d in whole seconds, the JSON form of a protobuf
+// Duration that Envoy reads.
+func gatewayDuration(d time.Duration) string {
+	return strconv.FormatInt(int64(d/time.Second), 10) + "s"
 }
 
 // gatewayToolLandingURL is the kernel's login on the session's identity
@@ -238,7 +298,12 @@ func gatewayToolLandingURL(domain, sessionID string) string {
 // all of it to the session's identity container. Like the tool host it
 // carries no CORS policy, and both its routes keep the same ext_authz check,
 // so only a request with the owner's cookie for this host reaches the
-// container.
+// container. No origin may frame it, not even its own: it only redirects
+// and answers short statuses. The container sends the same frame headers on
+// its own responses.
+//
+// Neither route caps how long a stream lasts: each has a request timeout,
+// and neither upgrades to a websocket.
 //
 // The kernel callback comes first and is cookie-only, so the IdP's "code"
 // passes through to the container. Every other path may redeem a sign-in
@@ -256,7 +321,12 @@ func gatewayToolIdentityVirtualHost(domain string, t ToolUpstream) virtualHost {
 		Action:               &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
 		TypedPerFilterConfig: gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelLoginPath}),
 	}
-	return virtualHost{Name: name, Domains: []string{name + "." + domain}, Routes: []route{callback, rest}}
+	return virtualHost{
+		Name:                 name,
+		Domains:              []string{name + "." + domain},
+		Routes:               []route{callback, rest},
+		ResponseHeadersToAdd: gatewayFrameHeaders(gatewayToolIdentityFrameAncestors, gatewayToolIdentityFrameOptions),
+	}
 }
 
 // gatewayToolRouteFilters names the session and its owner to the verifier,
@@ -280,7 +350,8 @@ func gatewayToolRouteFilters(t ToolUpstream, extra map[string]string) *routeFilt
 // callback to that session's own identity host. A path that names no live
 // session with a kernel identity matches no route, so Envoy answers 404: it
 // reaches no upstream and redirects nowhere. It carries no CORS policy,
-// since nothing on it is read cross-origin.
+// since nothing on it is read cross-origin, and no frame headers, since it
+// serves nothing to frame.
 func gatewayToolCallbackVirtualHost(domain string, routes []route) virtualHost {
 	return virtualHost{
 		Name:    ToolKernelCallbackHostLabel,

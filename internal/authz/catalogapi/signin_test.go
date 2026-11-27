@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
+	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
 const testCode = "s3cr3t-sign-in-code"
@@ -204,6 +205,14 @@ func TestSignInLogsNoSecret(t *testing.T) {
 		if strings.Contains(got, secret) {
 			t.Fatalf("log = %s; carries %q", got, secret)
 		}
+	}
+}
+
+// The agent renders the sign-in route onto the catalog host, and the
+// gateway forwards only that exact path here, so the two must agree.
+func TestSignInPathMatchesTheRouteRenderer(t *testing.T) {
+	if SignInPath != gateway.GatewayToolSignInPath {
+		t.Fatalf("SignInPath = %q, route renderer routes %q", SignInPath, gateway.GatewayToolSignInPath)
 	}
 }
 

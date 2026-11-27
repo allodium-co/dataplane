@@ -102,12 +102,13 @@ const (
 	gatewayCatalogGroupsPath = "/api/allodium/v1/groups"
 	// gatewayCatalogGroupsMethods must match the whole :method value.
 	gatewayCatalogGroupsMethods = "^(GET|POST|OPTIONS)$"
-	// gatewayToolSignInPath issues the single-use code that opens one of the
+	// GatewayToolSignInPath issues the single-use code that opens one of the
 	// caller's tool hosts, answered by the verifier, which holds the tool
-	// sessions. It sits on the catalog host because the workspace already
-	// calls that host with its DPoP-bound token, and the code is issued only
-	// after ext_authz has verified it. Matched exactly, like the catalog list.
-	gatewayToolSignInPath = "/api/allodium/v1/tool-sign-in-codes"
+	// sessions and serves the code on this exact path. It sits on the catalog
+	// host because the workspace already calls that host with its DPoP-bound
+	// token, and the code is issued only after ext_authz has verified it.
+	// Matched exactly, like the catalog list.
+	GatewayToolSignInPath = "/api/allodium/v1/tool-sign-in-codes"
 	// gatewayToolSignInMethods must match the whole :method value.
 	gatewayToolSignInMethods = "^(POST|OPTIONS)$"
 	// gatewayCatalogListCluster is the verifier's listener for the catalog
@@ -262,7 +263,21 @@ type virtualHost struct {
 	Name                 string                 `json:"name"`
 	Domains              []string               `json:"domains"`
 	Routes               []route                `json:"routes"`
+	ResponseHeadersToAdd []headerValueOption    `json:"response_headers_to_add,omitempty"`
 	TypedPerFilterConfig *typedPerFilterConfigs `json:"typed_per_filter_config,omitempty"`
+}
+
+// headerValueOption is one header Envoy adds to every response on a virtual
+// host, whether it came from an upstream or from Envoy itself, and what it
+// does when the response already carries a header of that name.
+type headerValueOption struct {
+	Header       headerValue `json:"header"`
+	AppendAction string      `json:"append_action"`
+}
+
+type headerValue struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
 }
 
 // typedPerFilterConfigs is keyed by the HTTP filter name the gateway's
@@ -340,10 +355,17 @@ type redirectAction struct {
 }
 
 type routeAction struct {
-	Cluster        string          `json:"cluster"`
-	Timeout        string          `json:"timeout"`
-	IdleTimeout    string          `json:"idle_timeout,omitempty"`
-	UpgradeConfigs []upgradeConfig `json:"upgrade_configs,omitempty"`
+	Cluster           string             `json:"cluster"`
+	Timeout           string             `json:"timeout"`
+	IdleTimeout       string             `json:"idle_timeout,omitempty"`
+	UpgradeConfigs    []upgradeConfig    `json:"upgrade_configs,omitempty"`
+	MaxStreamDuration *maxStreamDuration `json:"max_stream_duration,omitempty"`
+}
+
+// maxStreamDuration ends a stream on the route once it has been open this
+// long, however busy it is.
+type maxStreamDuration struct {
+	MaxStreamDuration string `json:"max_stream_duration"`
 }
 
 type cluster struct {
@@ -546,7 +568,7 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogPrincipalRotateRegex}}, DirectResponse: notFound},
 			gatewayVerifierRoute(gatewayCatalogListPath, gatewayCatalogListMethods),
 			gatewayVerifierRoute(gatewayCatalogGroupsPath, gatewayCatalogGroupsMethods),
-			gatewayVerifierRoute(gatewayToolSignInPath, gatewayToolSignInMethods),
+			gatewayVerifierRoute(GatewayToolSignInPath, gatewayToolSignInMethods),
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},

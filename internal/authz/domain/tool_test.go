@@ -92,6 +92,18 @@ func TestToolHostPrefixesMatchTheRouteRenderer(t *testing.T) {
 	}
 }
 
+// The verifier checks a session only when a stream opens, so the route's
+// stream limits are what end a websocket the session no longer covers: a
+// silent one at the idle expiry, any one at the maximum age.
+func TestToolSessionLifetimesMatchTheRouteRenderer(t *testing.T) {
+	if ToolSessionIdle != gateway.GatewayToolIdleTimeout {
+		t.Errorf("session idle expiry = %v, route renderer's idle timeout is %v", ToolSessionIdle, gateway.GatewayToolIdleTimeout)
+	}
+	if ToolSessionMaxAge != gateway.GatewayToolMaxStreamDuration {
+		t.Errorf("session maximum age = %v, route renderer's max stream duration is %v", ToolSessionMaxAge, gateway.GatewayToolMaxStreamDuration)
+	}
+}
+
 func TestPrecheckTool(t *testing.T) {
 	sameOrigin := "https://" + toolHost
 	identityOrigin := "https://" + toolIdentityHost

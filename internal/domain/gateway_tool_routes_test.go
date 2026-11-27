@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -32,8 +33,8 @@ func renderTools(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream
 }
 
 // wantToolVirtualHost is a tool session's virtual host written out in full,
-// so a change to its match, timeouts, upgrade, ext_authz settings or the
-// absence of a CORS policy shows up here.
+// so a change to its match, timeouts, upgrade, ext_authz settings, frame
+// headers or the absence of a CORS policy shows up here.
 func wantToolVirtualHost(u ToolUpstream) map[string]any {
 	name := "t-" + u.SessionID
 	return map[string]any{
@@ -41,12 +42,7 @@ func wantToolVirtualHost(u ToolUpstream) map[string]any {
 		"domains": []any{name + "." + testGatewayDomain},
 		"routes": []any{map[string]any{
 			"match": map[string]any{"prefix": "/"},
-			"route": map[string]any{
-				"cluster":         name,
-				"timeout":         "0s",
-				"idle_timeout":    "3600s",
-				"upgrade_configs": []any{map[string]any{"upgrade_type": "websocket"}},
-			},
+			"route": wantToolRouteAction(name),
 			"typed_per_filter_config": map[string]any{"envoy.filters.http.ext_authz": map[string]any{
 				"@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
 				"check_settings": map[string]any{"context_extensions": map[string]any{
@@ -55,7 +51,46 @@ func wantToolVirtualHost(u ToolUpstream) map[string]any {
 				}},
 			}},
 		}},
+		"response_headers_to_add": wantToolFrameHeaders(),
 	}
+}
+
+// wantToolRouteAction is the tool route's action: no request timeout, an
+// hour's idle timeout and a 12-hour cap on any stream, websockets upgraded.
+func wantToolRouteAction(cluster string) map[string]any {
+	return map[string]any{
+		"cluster":             cluster,
+		"timeout":             "0s",
+		"idle_timeout":        "3600s",
+		"upgrade_configs":     []any{map[string]any{"upgrade_type": "websocket"}},
+		"max_stream_duration": map[string]any{"max_stream_duration": "43200s"},
+	}
+}
+
+// wantFrameHeaders is a virtual host's response_headers_to_add for the given
+// frame-ancestors and X-Frame-Options values: the policy appended to any the
+// upstream sends, the X-Frame-Options value overwriting the upstream's.
+func wantFrameHeaders(frameAncestors, frameOptions string) []any {
+	return []any{
+		map[string]any{
+			"header":        map[string]any{"key": "Content-Security-Policy", "value": frameAncestors},
+			"append_action": "APPEND_IF_EXISTS_OR_ADD",
+		},
+		map[string]any{
+			"header":        map[string]any{"key": "X-Frame-Options", "value": frameOptions},
+			"append_action": "OVERWRITE_IF_EXISTS_OR_ADD",
+		},
+	}
+}
+
+// wantToolFrameHeaders lets a tool host be framed by itself alone.
+func wantToolFrameHeaders() []any {
+	return wantFrameHeaders("frame-ancestors 'self'", "SAMEORIGIN")
+}
+
+// wantIdentityFrameHeaders lets an identity host be framed by nothing.
+func wantIdentityFrameHeaders() []any {
+	return wantFrameHeaders("frame-ancestors 'none'", "DENY")
 }
 
 func wantToolCluster(u ToolUpstream) map[string]any {
@@ -500,23 +535,20 @@ func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 		"domains": []any{name + "." + testGatewayDomain},
 		"routes": []any{map[string]any{
 			"match": map[string]any{"prefix": "/"},
-			"route": map[string]any{
-				"cluster":         name,
-				"timeout":         "0s",
-				"idle_timeout":    "3600s",
-				"upgrade_configs": []any{map[string]any{"upgrade_type": "websocket"}},
-			},
+			"route": wantToolRouteAction(name),
 			"typed_per_filter_config": toolFilters(u, map[string]any{
 				"tool_landing_url": "https://k-" + u.SessionID + "." + testGatewayDomain + "/_allodium/kernel/login",
 			}),
 		}},
+		"response_headers_to_add": wantToolFrameHeaders(),
 	}
 }
 
 // wantIdentityVirtualHost is a kernel-identity session's identity host
 // written out in full: the cookie-only kernel callback first, then the rest
 // of the host with the login as its landing path, both to the identity
-// cluster and neither with a CORS policy.
+// cluster and neither with a CORS policy or a cap on stream duration, and
+// the host framed by nothing.
 func wantIdentityVirtualHost(u ToolUpstream) map[string]any {
 	name := "k-" + u.SessionID
 	action := map[string]any{"cluster": name, "timeout": "30s"}
@@ -535,6 +567,7 @@ func wantIdentityVirtualHost(u ToolUpstream) map[string]any {
 				"typed_per_filter_config": toolFilters(u, map[string]any{"tool_landing_path": "/_allodium/kernel/login"}),
 			},
 		},
+		"response_headers_to_add": wantIdentityFrameHeaders(),
 	}
 }
 
@@ -863,6 +896,83 @@ func TestRenderGatewayRoutes_IdentityHostRoutes(t *testing.T) {
 		}
 		if got := clusterFor(t, d, vh, tc.path); !reflect.DeepEqual(got, wantIdentityCluster(u)) {
 			t.Errorf("GET %s on the identity host reaches cluster %v, want the identity's", tc.path, got["name"])
+		}
+	}
+}
+
+// Every sibling tool host serves another user's code, so each tool session's
+// hosts refuse framing by any other origin: a tool host may frame only
+// itself, an identity host nothing. No other virtual host gains a frame
+// header: the warehouses, the catalog and the default keep their
+// behaviour, and the callback host only redirects.
+func TestRenderGatewayRoutes_ToolHostsRefuseFraming(t *testing.T) {
+	d, _ := renderTools(t,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB), identityTool(testToolC)})
+	framed := map[string]int{}
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		name := vh["name"].(string)
+		got, ok := vh["response_headers_to_add"]
+		var want any
+		switch {
+		case strings.HasPrefix(name, "t-"):
+			want = wantToolFrameHeaders()
+		case strings.HasPrefix(name, "k-"):
+			want = wantIdentityFrameHeaders()
+		default:
+			if ok {
+				t.Errorf("virtual host %s adds response headers %#v, want none", name, got)
+			}
+			continue
+		}
+		framed[name[:2]]++
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("virtual host %s response_headers_to_add =\n%#v\nwant\n%#v", name, got, want)
+		}
+	}
+	if want := map[string]int{"t-": 3, "k-": 2}; !reflect.DeepEqual(framed, want) {
+		t.Errorf("framed virtual hosts by prefix = %v, want %v", framed, want)
+	}
+}
+
+// Only the tool route holds a websocket open, so only it caps how long a
+// stream lasts, at the session's maximum age. The identity host's routes
+// have a request timeout instead.
+func TestRenderGatewayRoutes_MaxStreamDurationOnlyOnTheToolRoute(t *testing.T) {
+	d, _ := renderTools(t,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	var capped []string
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		for _, r := range vh["routes"].([]any) {
+			action, _ := r.(map[string]any)["route"].(map[string]any)
+			got, ok := action["max_stream_duration"]
+			if !ok {
+				continue
+			}
+			capped = append(capped, vh["name"].(string))
+			if want := map[string]any{"max_stream_duration": "43200s"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("virtual host %v max_stream_duration = %#v, want %#v", vh["name"], got, want)
+			}
+		}
+	}
+	if want := []string{"t-" + testToolA, "t-" + testToolB}; !slices.Equal(capped, want) {
+		t.Errorf("routes with max_stream_duration on %v, want only the tool routes %v", capped, want)
+	}
+}
+
+func TestGatewayDuration(t *testing.T) {
+	cases := map[time.Duration]string{
+		0:                            "0s",
+		30 * time.Second:             "30s",
+		GatewayToolIdleTimeout:       "3600s",
+		GatewayToolMaxStreamDuration: "43200s",
+	}
+	for d, want := range cases {
+		if got := gatewayDuration(d); got != want {
+			t.Errorf("gatewayDuration(%v) = %q, want %q", d, got, want)
 		}
 	}
 }
