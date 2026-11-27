@@ -33,6 +33,7 @@ terraform/
   examples/allodium-reference-tiers/     ← Allodium's own dev/uat reference-tier tfvars
   harness/e2e-local/                     ← repo-internal root for local installs (make up-tenant, e2e)
 test/integration/               ← Trino/Iceberg integration + CRD schema tests
+test/symptom/                   ← symptom tests against a real API server via envtest (`make envtest` fetches the binaries)
 ```
 
 ## Architecture & trust

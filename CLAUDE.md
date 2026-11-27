@@ -37,7 +37,9 @@ builds, which run only in CI.
 
 - **go** — build, vet, `golangci-lint --new-from-rev=main`, `go test`. Lint is
   diffed against `main` because the tree carries ~20 older findings; new code
-  must be clean, the backlog is not your task.
+  must be clean, the backlog is not your task. `go test` includes the
+  `test/symptom` suite against a real API server (envtest); gate and CI fetch
+  its binaries with `make envtest`.
 - **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
   chart has `tests/`, and a render of both umbrellas with their defaults, then
   with each `ci/*-values.yaml` an umbrella has (`render-values` is what the

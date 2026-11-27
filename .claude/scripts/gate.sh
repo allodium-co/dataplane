@@ -46,10 +46,22 @@ run_go() {
   go vet ./... || fail "go vet"
   step "golangci-lint (new issues vs $LINT_BASE)"
   golangci-lint run --new-from-rev="$LINT_BASE" ./... || fail "golangci-lint"
+  # The symptom tests boot a real kube-apiserver and etcd (internal/k8stest).
+  # KUBEBUILDER_ASSETS pins them to the Makefile's ENVTEST_K8S_VERSION, and
+  # ENVTEST_REQUIRED=1 makes them fail rather than skip if the binaries are
+  # missing, so the gate can never pass with the suite silently skipped. Same
+  # as the go job in ci.yml.
+  step "make envtest"
+  local assets
+  if ! assets="$(make -s envtest | tail -n 1)" || [ ! -d "$assets" ]; then
+    fail "make envtest"
+    return
+  fi
+  echo "$assets"
   step "go test"
   local cover
   cover="$(mktemp)"
-  if go test -count=1 -timeout 120s -coverprofile="$cover" ./...; then
+  if KUBEBUILDER_ASSETS="$assets" ENVTEST_REQUIRED=1 go test -count=1 -timeout 120s -coverprofile="$cover" ./...; then
     # CRAP reads the profile the test run just wrote instead of running the
     # tests again. Settings live in scripts/crap.json; the crap skill says how
     # to act on a failure.
