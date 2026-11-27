@@ -161,7 +161,11 @@ catalog hosts:
 - **The browser then holds a session cookie** that carries only an opaque
   random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. The
   session itself lives in Valkey, under a hash of the ID, and expires after
-  1 hour idle or 12 hours at most. It is bound to one session ID. Session IDs
+  1 hour idle or 12 hours at most. An open websocket ends too, not only
+  after an hour of silence: the gateway caps every stream on the tool route
+  at the 12-hour maximum age. The session is checked when a stream opens, so
+  a stream opened late in a session can outlive it, but by less than 12
+  hours, never indefinitely. It is bound to one session ID. Session IDs
   are never reused, and once a session's route is removed nothing reaches
   its host, so a session can't outlive its tool or open another one.
 - **Every request is checked**, against the owner and session ID on the
@@ -169,6 +173,17 @@ catalog hosts:
 - **Cross-site requests are refused.** Any request with an `Upgrade` header
   (a websocket), and any method other than `GET`, `HEAD` or `OPTIONS`, must
   carry an `Origin` equal to the tool host itself.
+- **No other origin may frame a tool.** The gateway adds
+  `Content-Security-Policy: frame-ancestors 'self'` and
+  `X-Frame-Options: SAMEORIGIN` to every response on the tool host, and
+  `frame-ancestors 'none'` with `X-Frame-Options: DENY` on the identity
+  host, its own redirects and refusals included. Every sibling tool host
+  serves another user's code, so it is attacker-controllable. Anyone can be
+  signed in to another user's tool host by a link carrying that user's own
+  valid code, and `SameSite=Lax` sends the cookie on a same-site iframe, so
+  without these headers a sibling could frame a victim's tool and clickjack
+  it. The gateway appends its policy to any the tool sends, and a browser
+  enforces every policy, so the tool can't weaken it.
 - **Every refusal looks the same**: one 403, whatever the cause, so probing a
   host reveals neither whose it is nor whether a code or session exists.
 - **No user credential reaches the pod.** A tool host accepts no
@@ -271,7 +286,10 @@ tool pod.
 it shares one site, so `SameSite` can't separate a tool host from a sibling
 host, and a sibling host under someone else's control could set cookies for
 the whole domain. The `__Host-` prefix stops such a cookie from overwriting
-the session cookie, but nothing else may be served under that domain.
+the session cookie, but nothing else may be served under that domain. Even
+within it, the sibling hosts are attacker-controllable: other users' tool
+hosts serve those users' code. That is why the tool hosts refuse framing by
+any other origin.
 
 ## Honest framing (we will not overstate this)
 
