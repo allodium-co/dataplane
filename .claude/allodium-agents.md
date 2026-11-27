@@ -114,16 +114,25 @@ to it.
 
 **Between holders, the stack runs `origin/main`** of controlplane and
 dataplane. A proof against a stack behind main tests code that has already
-been replaced, and fails or passes for the wrong reason. So:
+been replaced, and fails or passes for the wrong reason. One command, run
+while you hold the lock and named as the same holder, puts it there:
 
-- Before a proof, check what the stack runs: the agent image's tag is its
-  dataplane commit. If the stack is behind `origin/main`, bring it up to main
-  under the lock first. That is the baseline, not someone else's work, even
-  when another holder left it otherwise.
-- When you are done, deploy `origin/main` again before you release, not
-  whatever you found.
-- Build `origin/main` from a detached worktree; never switch a shared
-  checkout to get it.
+```bash
+~/.claude/allodium/stack-to-main "<repo> <branch> <issue>"   # --dry-run: plan only
+```
+
+It builds and deploys each plane that is behind from a detached `origin/main`
+worktree, never switching a shared checkout, applies the tenant's Terraform
+against the one shared state, skips a plane already at main, and prints the
+controlplane and agent images it leaves running. So:
+
+- Before a proof, run it. That is the baseline, not someone else's work, even
+  when another holder left the stack otherwise.
+- When you are done, run it again before you release, not whatever you found.
+  On a stack already at main it takes seconds.
+- Never deploy main by hand from the shared checkouts: they sit on branches.
+  The script lives in controlplane, as scripts/stack-to-main; this path runs
+  controlplane `origin/main`'s copy.
 
 **Proof is owned by scope, not by where the code lives.** A change is proven
 by the narrowest check that sees its symptom: a tenant's install, upgrade or
