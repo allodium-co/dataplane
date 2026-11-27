@@ -20,11 +20,14 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/agentpb"
+
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 // managedBySelector restricts the sample to pods this agent created — never
-// customer, system, or other-namespace pods. Both the Trino and Spark executors
-// stamp this label.
+// customer, system, or other-namespace pods. Every workload the agent spawns —
+// Trino warehouses, Spark clusters and tool sessions — stamps this label, so
+// one selector lists them all and classify decides which are billable.
 const managedBySelector = "managed-by=platform-agent"
 
 // DefaultInterval is the sampling cadence (~60s per the target architecture).
@@ -190,18 +193,51 @@ type groupAgg struct {
 	replicas int
 }
 
+// classifier recognises one billable workload kind from a pod's labels and
+// returns its (workloadID, kind, component); ok is false when the pod is not
+// of that kind.
+type classifier func(labels map[string]string) (id, kind, component string, ok bool)
+
+// classifiers are tried in order and the first match wins, so a new billable
+// kind is one classifier plus one entry here. Trino comes first because its
+// rule is the loosest: any pod with a warehouse-id is a warehouse pod.
+var classifiers = []classifier{classifyTrino, classifyTool}
+
 // classify maps a pod's labels to (workloadID, kind, component). Returns an
-// empty kind for pods that are not a billable workload. Trino warehouses carry
-// app=trino-warehouse + warehouse-id (+ role=worker for the worker pool).
+// empty kind for pods that are not a billable workload.
 func classify(labels map[string]string) (id, kind, component string) {
-	if labels["app"] == "trino-warehouse" || labels["warehouse-id"] != "" {
-		comp := "coordinator"
-		if labels["role"] == "worker" {
-			comp = "worker"
+	for _, c := range classifiers {
+		if id, kind, component, ok := c(labels); ok {
+			return id, kind, component
 		}
-		return labels["warehouse-id"], "trino", comp
 	}
 	return "", "", ""
+}
+
+// classifyTrino recognises Trino warehouse pods: app=trino-warehouse +
+// warehouse-id, with role=worker on the worker pool and none on the
+// coordinator.
+func classifyTrino(labels map[string]string) (id, kind, component string, ok bool) {
+	if labels["app"] != "trino-warehouse" && labels["warehouse-id"] == "" {
+		return "", "", "", false
+	}
+	comp := "coordinator"
+	if labels["role"] == "worker" {
+		comp = "worker"
+	}
+	return labels["warehouse-id"], "trino", comp, true
+}
+
+// classifyTool recognises tool session pods. The workload is the session and
+// the component is the catalog tool it runs (e.g. marimo), so sizes and prices
+// can differ per tool. A tool-session pod without a session ID cannot be
+// attributed to a session, so it is not billed.
+func classifyTool(labels map[string]string) (id, kind, component string, ok bool) {
+	sid := labels[domain.ToolSessionLabelID]
+	if labels[domain.ToolSessionLabelApp] != domain.ToolSessionAppValue || sid == "" {
+		return "", "", "", false
+	}
+	return sid, "tool", labels[domain.ToolSessionLabelTool], true
 }
 
 // podRunningReady reports whether a pod is both phase=Running and Ready=True —
@@ -220,7 +256,8 @@ func podRunningReady(p pod) bool {
 }
 
 // podRequests sums the CPU (vCPU) and memory (GiB) resource requests across all
-// containers in the pod.
+// containers in the pod — sidecars included, since their requests are capacity
+// reserved for the workload just the same.
 func podRequests(p pod) (cpuVCPU, memGiB float64) {
 	for _, c := range p.Spec.Containers {
 		if v := c.Resources.Requests.CPU; v != "" {

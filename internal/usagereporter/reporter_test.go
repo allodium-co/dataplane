@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/agentpb"
+
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 // fakeK8s returns a canned pod-list body (or error) for any Get.
@@ -50,6 +52,30 @@ func mkPod(labels map[string]string, phase, ready string, cpu, mem string) map[s
 			"phase":      phase,
 			"conditions": []map[string]any{{"type": "Ready", "status": ready}},
 		},
+	}
+}
+
+// mkMultiPod is mkPod with one container per {cpu, mem} request pair, for pods
+// that run sidecars.
+func mkMultiPod(labels map[string]string, phase, ready string, requests ...[2]string) map[string]any {
+	p := mkPod(labels, phase, ready, "", "")
+	containers := make([]map[string]any, 0, len(requests))
+	for _, r := range requests {
+		containers = append(containers,
+			map[string]any{"resources": map[string]any{"requests": map[string]any{"cpu": r[0], "memory": r[1]}}})
+	}
+	p["spec"] = map[string]any{"containers": containers}
+	return p
+}
+
+// toolLabels are the labels the executor stamps on a tool session pod.
+func toolLabels(sessionID, tool string) map[string]string {
+	return map[string]string{
+		domain.ToolSessionLabelApp:       domain.ToolSessionAppValue,
+		domain.ToolSessionLabelManagedBy: domain.ToolSessionManagedByValue,
+		domain.ToolSessionLabelID:        sessionID,
+		domain.ToolSessionLabelTool:      tool,
+		domain.ToolSessionLabelVolume:    "tool-" + tool + "-0123456789",
 	}
 }
 
@@ -165,6 +191,87 @@ func TestSample_IgnoresUnrecognisedPods(t *testing.T) {
 	}
 	if len(rep.Workloads) != 0 {
 		t.Errorf("expected no billable workloads, got %+v", rep.Workloads)
+	}
+}
+
+// A tool session pod is billed as one workload: the session, under the tool's
+// name, with the tool container's and the sidecar's requests summed.
+func TestSample_ToolSessionBilled(t *testing.T) {
+	pods := []map[string]any{
+		mkMultiPod(toolLabels("ts-1", "marimo"), "Running", "True",
+			[2]string{"1", "2Gi"}, [2]string{"250m", "512Mi"}),
+	}
+	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	if len(rep.Workloads) != 1 {
+		t.Fatalf("workloads = %+v, want exactly one", rep.Workloads)
+	}
+	wl := findWorkload(rep, "ts-1", "marimo")
+	if wl == nil || wl.WorkloadKind != "tool" {
+		t.Fatalf("tool workload missing/wrong: %+v", rep.Workloads)
+	}
+	if q, n, ok := resQty(wl, "CPU"); !ok || q != 1.25 || n != 1 {
+		t.Errorf("tool CPU = %v x %d, want 1.25 x 1", q, n)
+	}
+	if q, n, ok := resQty(wl, "MEMORY"); !ok || q != 2.5 || n != 1 {
+		t.Errorf("tool MEMORY = %v x %d, want 2.5 x 1", q, n)
+	}
+}
+
+// Only a Running/Ready tool pod reserves capacity we charge for, and a pod that
+// names no session cannot be attributed to one.
+func TestSample_ToolSessionNotBilled(t *testing.T) {
+	noID := toolLabels("", "marimo")
+	delete(noID, domain.ToolSessionLabelID)
+	cases := map[string]map[string]any{
+		"not ready":        mkPod(toolLabels("ts-1", "marimo"), "Running", "False", "1", "2Gi"),
+		"pending":          mkPod(toolLabels("ts-1", "marimo"), "Pending", "False", "1", "2Gi"),
+		"no session id":    mkPod(noID, "Running", "True", "1", "2Gi"),
+		"empty session id": mkPod(toolLabels("", "marimo"), "Running", "True", "1", "2Gi"),
+	}
+	for name, p := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newReporter(&fakeK8s{body: podListJSON(t, []map[string]any{p}), status: http.StatusOK})
+			rep, err := r.Sample(context.Background())
+			if err != nil {
+				t.Fatalf("Sample: %v", err)
+			}
+			if len(rep.Workloads) != 0 {
+				t.Errorf("expected no billable workloads, got %+v", rep.Workloads)
+			}
+		})
+	}
+}
+
+func TestClassify(t *testing.T) {
+	cases := []struct {
+		name               string
+		labels             map[string]string
+		id, kind, compWant string
+	}{
+		{"trino coordinator", map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1"}, "wh-1", "trino", "coordinator"},
+		{"trino worker", map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker"}, "wh-1", "trino", "worker"},
+		{"trino by warehouse-id alone", map[string]string{"warehouse-id": "wh-9"}, "wh-9", "trino", "coordinator"},
+		{"trino by app alone", map[string]string{"app": "trino-warehouse"}, "", "trino", "coordinator"},
+		{"tool session", toolLabels("ts-1", "marimo"), "ts-1", "tool", "marimo"},
+		{"component is whichever tool the session runs", toolLabels("ts-2", "some-other-tool"), "ts-2", "tool", "some-other-tool"},
+		{"tool session without id", map[string]string{"app": "tool-session", "tool": "marimo"}, "", "", ""},
+		{"session id without tool-session app", map[string]string{"app": "other", "tool-session-id": "ts-1"}, "", "", ""},
+		{"unrecognised", map[string]string{"app": "some-customer-thing"}, "", "", ""},
+		{"no labels", nil, "", "", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, kind, comp := classify(tc.labels)
+			if id != tc.id || kind != tc.kind || comp != tc.compWant {
+				t.Errorf("classify(%v) = (%q, %q, %q), want (%q, %q, %q)",
+					tc.labels, id, kind, comp, tc.id, tc.kind, tc.compWant)
+			}
+		})
 	}
 }
 
@@ -318,6 +425,11 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 		// billable but declares no requests — group formed, then dropped
 		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-2", "managed-by": "platform-agent"},
 			"Running", "True", "", ""),
+		// tool session: tool container + sidecar, requests summed
+		mkMultiPod(toolLabels("ts-1", "marimo"), "Running", "True",
+			[2]string{"1", "2Gi"}, [2]string{"250m", "512Mi"}),
+		// not-ready tool session — excluded
+		mkPod(toolLabels("ts-2", "marimo"), "Running", "False", "1", "2Gi"),
 	}
 	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
 
@@ -346,6 +458,13 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 				Resources: []agentpb.ResourceUsage{
 					{ResourceType: "CPU", Quantity: 0.5, Unit: "vcpu", ReplicaCount: 2},
 					{ResourceType: "MEMORY", Quantity: 1, Unit: "gib", ReplicaCount: 2},
+				},
+			},
+			{
+				WorkloadID: "ts-1", WorkloadKind: "tool", Component: "marimo",
+				Resources: []agentpb.ResourceUsage{
+					{ResourceType: "CPU", Quantity: 1.25, Unit: "vcpu", ReplicaCount: 1},
+					{ResourceType: "MEMORY", Quantity: 2.5, Unit: "gib", ReplicaCount: 1},
 				},
 			},
 		},
