@@ -17,7 +17,11 @@ import (
 
 type WorkloadManager interface {
 	RunningWarehouseIDs(ctx context.Context) []string
-	WarehousePhase(ctx context.Context, warehouseID string) (domain.Phase, error)
+	// WarehousePhase is the observed phase of a warehouse. PhaseError with no
+	// error means the warehouse cannot serve as it is, because its
+	// coordinator keeps crashing or never became ready, and the message says
+	// why; a failed lookup is an error.
+	WarehousePhase(ctx context.Context, warehouseID string) (domain.Phase, string, error)
 	EnsureWarehouseRunning(ctx context.Context, spec domain.WarehouseSpec) error
 	EnsureWarehouseStopped(ctx context.Context, warehouseID string) error
 	// WarehouseConfigStale reports whether a running warehouse was created from

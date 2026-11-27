@@ -324,22 +324,40 @@ func (r *Reconciler) reconcileWarehouses(ctx context.Context, desired []domain.W
 }
 
 func (r *Reconciler) reconcileWarehouse(ctx context.Context, w domain.WarehouseSpec) domain.WarehouseStatus {
-	phase, err := r.workload.WarehousePhase(ctx, w.ID)
+	phase, message, err := r.workload.WarehousePhase(ctx, w.ID)
 	if err != nil {
 		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
 	}
 	if phase == clusterspec.PhaseStopped {
-		slog.Info("reconciler: starting warehouse", "id", w.ID, "name", w.Name)
-		if err := r.workload.EnsureWarehouseRunning(ctx, w); err != nil {
-			return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
-		}
-		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
+		return r.startWarehouse(ctx, w)
 	}
+	// Checked for a warehouse in error too: a crash-looping warehouse whose
+	// config the agent has since changed is recreated with the new config,
+	// which is how a config fix reaches it.
 	if status, restarting := r.restartIfStale(ctx, w); restarting {
 		return status
 	}
-	if phase == clusterspec.PhaseRunning {
+	return r.existingWarehouseStatus(ctx, w, phase, message)
+}
+
+func (r *Reconciler) startWarehouse(ctx context.Context, w domain.WarehouseSpec) domain.WarehouseStatus {
+	slog.Info("reconciler: starting warehouse", "id", w.ID, "name", w.Name)
+	if err := r.workload.EnsureWarehouseRunning(ctx, w); err != nil {
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
+}
+
+// existingWarehouseStatus is the status of a warehouse that exists with a
+// current config. One in error is reported and left in place rather than
+// stopped: the kubelet keeps retrying it, so a cause outside the pod that
+// clears brings it back to running on its own, and the user can stop it.
+func (r *Reconciler) existingWarehouseStatus(ctx context.Context, w domain.WarehouseSpec, phase domain.Phase, message string) domain.WarehouseStatus {
+	switch phase {
+	case clusterspec.PhaseRunning:
 		return r.runningWarehouseStatus(ctx, w)
+	case clusterspec.PhaseError:
+		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: message}
 	}
 	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}
 }

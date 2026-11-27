@@ -41,6 +41,7 @@ func (m *mockSpecStore) Watch(_ context.Context, onChange func()) error {
 
 type mockWorkload struct {
 	warehousePhases        map[string]clusterspec.Phase
+	warehouseMessages      map[string]string
 	warehousePhaseErr      error
 	runningWarehouseIDs    []string
 	ensureWarehouseRunErr  error
@@ -72,14 +73,14 @@ type mockWorkload struct {
 func (m *mockWorkload) RunningWarehouseIDs(_ context.Context) []string {
 	return m.runningWarehouseIDs
 }
-func (m *mockWorkload) WarehousePhase(_ context.Context, id string) (clusterspec.Phase, error) {
+func (m *mockWorkload) WarehousePhase(_ context.Context, id string) (clusterspec.Phase, string, error) {
 	if m.warehousePhaseErr != nil {
-		return clusterspec.PhaseError, m.warehousePhaseErr
+		return clusterspec.PhaseError, "", m.warehousePhaseErr
 	}
 	if m.warehousePhases != nil {
-		return m.warehousePhases[id], nil
+		return m.warehousePhases[id], m.warehouseMessages[id], nil
 	}
-	return clusterspec.PhaseStopped, nil
+	return clusterspec.PhaseStopped, "", nil
 }
 func (m *mockWorkload) EnsureWarehouseRunning(_ context.Context, w domain.WarehouseSpec) error {
 	m.startedWarehouseIDs = append(m.startedWarehouseIDs, w.ID)
@@ -864,6 +865,56 @@ func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 			}
 			if len(wl.startedWarehouseIDs) != tc.wantStarted {
 				t.Errorf("started = %v, want %d", wl.startedWarehouseIDs, tc.wantStarted)
+			}
+		})
+	}
+}
+
+// TestReconcileWarehouse_ErrorPhase pins how a warehouse that cannot serve
+// is reported: in error with the executor's message, and left in place so the
+// kubelet's retries can still bring it back; unless its config is stale, in
+// which case it is restarted like any other, so a config fix reaches it.
+func TestReconcileWarehouse_ErrorPhase(t *testing.T) {
+	w := domain.WarehouseSpec{ID: "abc123", Name: "wh", Profile: "s"}
+	const crashing = "the Trino coordinator keeps crashing: restarted 4 times, last exit OOMKilled (exit code 137)"
+	cases := []struct {
+		name        string
+		stale       bool
+		staleErr    error
+		want        domain.WarehouseStatus
+		wantStopped int
+	}{
+		{name: "error is reported with its message and left in place",
+			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: crashing}},
+		{name: "a failed stale check still reports the error",
+			staleErr: errors.New("GET deployment: HTTP 500"),
+			want:     domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: crashing}},
+		{name: "error with a stale config is restarted", stale: true,
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
+			wantStopped: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wl := &mockWorkload{
+				warehousePhases:   map[string]clusterspec.Phase{w.ID: clusterspec.PhaseError},
+				warehouseMessages: map[string]string{w.ID: crashing},
+				staleWarehouseIDs: map[string]bool{w.ID: tc.stale},
+				warehouseStaleErr: tc.staleErr,
+			}
+			r := newReconciler(&mockSpecStore{}, wl)
+
+			got := r.reconcileWarehouse(context.Background(), w)
+			if got != tc.want {
+				t.Errorf("status = %+v, want %+v", got, tc.want)
+			}
+			if len(wl.staleCheckedIDs) != 1 {
+				t.Errorf("stale checks = %v, want 1", wl.staleCheckedIDs)
+			}
+			if len(wl.stoppedWarehouseIDs) != tc.wantStopped {
+				t.Errorf("stopped = %v, want %d", wl.stoppedWarehouseIDs, tc.wantStopped)
+			}
+			if len(wl.startedWarehouseIDs) != 0 {
+				t.Errorf("started = %v, want none", wl.startedWarehouseIDs)
 			}
 		})
 	}

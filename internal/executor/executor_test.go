@@ -142,42 +142,52 @@ func TestApplyResource(t *testing.T) {
 	})
 }
 
-// TestWarehousePhase covers every branch: k8s error, 404 → stopped, other
-// non-200 → error, unparseable body → error, readyReplicas>0 → running,
-// readyReplicas==0 → starting.
+// TestWarehousePhase covers the coordinator Deployment read: k8s error, 404
+// → stopped, other non-200 → error, unparseable body → error, a ready replica
+// → running without reading any pod, and no ready replica → the coordinator
+// pods are listed by the role label before it reads as starting. What the
+// pods say is covered by TestWarehousePhase_PodHealth.
 func TestWarehousePhase(t *testing.T) {
 	const id = "wh-abc12345"
-	wantPath := "/apis/apps/v1/namespaces/ns/deployments/" + whShortName(id)
+	depPath := "/apis/apps/v1/namespaces/ns/deployments/" + whShortName(id)
+	podsPath := "/api/v1/namespaces/ns/pods?labelSelector=app=trino-warehouse,warehouse-id=" + id + ",role=coordinator"
 
 	tests := []struct {
 		name      string
 		resp      fakeGetResp
 		wantPhase clusterspec.Phase
 		wantErr   bool
+		wantGets  []string
 	}{
-		{"k8s error", fakeGetResp{err: errors.New("boom")}, clusterspec.PhaseError, true},
-		{"not found", fakeGetResp{status: http.StatusNotFound}, clusterspec.PhaseStopped, false},
-		{"other non-200", fakeGetResp{status: http.StatusInternalServerError}, clusterspec.PhaseError, true},
-		{"unparseable body", fakeGetResp{status: http.StatusOK, body: []byte("not json")}, clusterspec.PhaseError, true},
-		{"ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":1}}`)}, clusterspec.PhaseRunning, false},
-		{"not yet ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":0}}`)}, clusterspec.PhaseStarting, false},
+		{"k8s error", fakeGetResp{err: errors.New("boom")}, clusterspec.PhaseError, true, []string{depPath}},
+		{"not found", fakeGetResp{status: http.StatusNotFound}, clusterspec.PhaseStopped, false, []string{depPath}},
+		{"other non-200", fakeGetResp{status: http.StatusInternalServerError}, clusterspec.PhaseError, true, []string{depPath}},
+		{"unparseable body", fakeGetResp{status: http.StatusOK, body: []byte("not json")}, clusterspec.PhaseError, true, []string{depPath}},
+		{"ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":1}}`)}, clusterspec.PhaseRunning, false, []string{depPath}},
+		{"not yet ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":0}}`)}, clusterspec.PhaseStarting, false, []string{depPath, podsPath}},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			fake := &fakeK8s{getDefault: tc.resp}
+			fake := &fakeK8s{
+				getByPath:  map[string]fakeGetResp{podsPath: {status: http.StatusOK, body: []byte(`{"items":[]}`)}},
+				getDefault: tc.resp,
+			}
 			e := newWithClient(Config{Namespace: "ns"}, fake)
 
-			phase, err := e.WarehousePhase(context.Background(), id)
+			phase, message, err := e.WarehousePhase(context.Background(), id)
 			if (err != nil) != tc.wantErr {
 				t.Errorf("err = %v, wantErr %v", err, tc.wantErr)
 			}
 			if phase != tc.wantPhase {
 				t.Errorf("phase = %v, want %v", phase, tc.wantPhase)
 			}
-			if len(fake.gets) != 1 || fake.gets[0] != wantPath {
-				t.Errorf("gets = %v, want exactly [%s]", fake.gets, wantPath)
+			if message != "" {
+				t.Errorf("message = %q, want none", message)
+			}
+			if !slices.Equal(fake.gets, tc.wantGets) {
+				t.Errorf("gets = %v, want exactly %v", fake.gets, tc.wantGets)
 			}
 		})
 	}

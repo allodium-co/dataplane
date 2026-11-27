@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/allodium-co/contract/clusterspec"
@@ -33,30 +35,61 @@ func (e *Executor) whCoordPath(warehouseID string) string {
 	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, whShortName(warehouseID))
 }
 
-func (e *Executor) WarehousePhase(ctx context.Context, warehouseID string) (clusterspec.Phase, error) {
-	name := whShortName(warehouseID)
-	body, status, err := e.k8s.Get(ctx, e.whCoordPath(warehouseID))
+// whCoordinator names a warehouse's coordinator pods in a status message.
+var whCoordinator = workloadRole{subject: "the Trino coordinator", mainContainer: "trino"}
+
+// WarehousePhase is the phase of a warehouse's coordinator: stopped when its
+// Deployment does not exist, running once a replica is ready, error when its
+// container keeps crashing or its rollout passed the Deployment's progress
+// deadline, and starting otherwise. A ready coordinator is running whatever
+// it went through before, so the pods are read only for one that is not.
+func (e *Executor) WarehousePhase(ctx context.Context, warehouseID string) (domain.Phase, string, error) {
+	dep, found, err := e.getWhCoordDeployment(ctx, warehouseID)
 	if err != nil {
-		return clusterspec.PhaseError, err
+		return clusterspec.PhaseError, "", err
 	}
-	if status == http.StatusNotFound {
-		return clusterspec.PhaseStopped, nil
-	}
-	if status != http.StatusOK {
-		return clusterspec.PhaseError, fmt.Errorf("GET warehouse deployment %s: HTTP %d", name, status)
-	}
-	var dep struct {
-		Status struct {
-			ReadyReplicas int `json:"readyReplicas"`
-		} `json:"status"`
-	}
-	if err := json.Unmarshal(body, &dep); err != nil {
-		return clusterspec.PhaseError, err
+	if !found {
+		return clusterspec.PhaseStopped, "", nil
 	}
 	if dep.Status.ReadyReplicas > 0 {
-		return clusterspec.PhaseRunning, nil
+		return clusterspec.PhaseRunning, "", nil
 	}
-	return clusterspec.PhaseStarting, nil
+	// A failed pod list only costs the diagnosis: the warehouse reads as
+	// starting, or as a deadline error without its reason. The control plane
+	// stops polling a warehouse in error, so a transient list failure must
+	// never be what puts it there.
+	pods, err := e.listWorkloadPods(ctx, whCoordPodSelector(warehouseID))
+	if err != nil {
+		slog.Warn("warehouse: cannot read coordinator pods", "warehouse_id", warehouseID, "err", err)
+	}
+	phase, message := unreadyWorkloadPhase(whCoordinator, dep, pods, e.clock())
+	return phase, message, nil
+}
+
+// getWhCoordDeployment reads the warehouse's coordinator Deployment, with
+// found=false when it does not exist.
+func (e *Executor) getWhCoordDeployment(ctx context.Context, warehouseID string) (workloadDeployment, bool, error) {
+	var dep workloadDeployment
+	body, status, err := e.k8s.Get(ctx, e.whCoordPath(warehouseID))
+	if err != nil {
+		return dep, false, err
+	}
+	if status == http.StatusNotFound {
+		return dep, false, nil
+	}
+	if status != http.StatusOK {
+		return dep, false, fmt.Errorf("GET warehouse deployment %s: HTTP %d", whShortName(warehouseID), status)
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		return dep, false, err
+	}
+	return dep, true, nil
+}
+
+// whCoordPodSelector selects the warehouse's coordinator pods by the role
+// label they carry, which the coordinator Deployment's own selector lacks.
+func whCoordPodSelector(warehouseID string) string {
+	return "app=" + appLabel + ",warehouse-id=" + url.QueryEscape(warehouseID) + ",role=coordinator"
 }
 
 func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.WarehouseSpec) error {
