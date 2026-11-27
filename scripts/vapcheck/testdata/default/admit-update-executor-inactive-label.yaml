@@ -1,12 +1,21 @@
 # Spark marks a decommissioned executor with spark-exec-inactive.
 operation: UPDATE
 username: system:serviceaccount:tenant-a:spark
+extra:
+  authentication.kubernetes.io/pod-name: [spark-connect-7f3a-6d9c8b7f5-x2k4q]
+  authentication.kubernetes.io/pod-uid: [0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5]
 object:
   apiVersion: v1
   kind: Pod
   metadata:
     name: spark-connect-7f3a-exec-1
     namespace: tenant-a
+    ownerReferences:
+      - apiVersion: v1
+        kind: Pod
+        name: spark-connect-7f3a-6d9c8b7f5-x2k4q
+        uid: 0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5
+        controller: true
     labels:
       spark-app-name: spark-connect-7f3a
       spark-app-selector: spark-4f1c2d9e8b7a4c3d
@@ -99,6 +108,12 @@ oldObject:
   metadata:
     name: spark-connect-7f3a-exec-1
     namespace: tenant-a
+    ownerReferences:
+      - apiVersion: v1
+        kind: Pod
+        name: spark-connect-7f3a-6d9c8b7f5-x2k4q
+        uid: 0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5
+        controller: true
     labels:
       spark-app-name: spark-connect-7f3a
       spark-app-selector: spark-4f1c2d9e8b7a4c3d

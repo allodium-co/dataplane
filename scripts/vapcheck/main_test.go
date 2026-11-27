@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -247,6 +248,19 @@ func TestRequestLeavesSubResourceAbsent(t *testing.T) {
 	c.SubResource = "eviction"
 	if got := c.request()["subResource"]; got != "eviction" {
 		t.Errorf("subResource = %v, want eviction", got)
+	}
+}
+
+func TestRequestUserInfoExtra(t *testing.T) {
+	c := testCase{Operation: "CREATE", Username: "u"}
+	if _, ok := c.request()["userInfo"].(map[string]any)["extra"]; ok {
+		t.Error("userInfo.extra is present on a case that doesn't set it")
+	}
+	c.Extra = map[string][]string{"authentication.kubernetes.io/pod-name": {"driver-0"}}
+	got := c.request()["userInfo"].(map[string]any)["extra"]
+	want := map[string]any{"authentication.kubernetes.io/pod-name": []any{"driver-0"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("userInfo.extra = %#v, want %#v", got, want)
 	}
 }
 

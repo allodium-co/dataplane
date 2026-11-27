@@ -117,7 +117,17 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.validations
-          count: 21
+          count: 23
+      - contains:
+          path: spec.validations
+          content:
+            message: Pods created by the Spark driver must have exactly one owner reference, to the driver pod creating them (kind Pod, with its name and UID).
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: The Spark driver may not change a pod's owner references.
+          any: true
       - contains:
           path: spec.validations
           content:

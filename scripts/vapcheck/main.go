@@ -15,10 +15,11 @@
 // What it mirrors from Kubernetes: object, oldObject and request are dynamic
 // maps, so a field the case leaves out is absent rather than empty and has()
 // answers as it does in the API server; request.subResource is absent on a
-// request for the pod itself; object is null on DELETE and oldObject on
-// CREATE; an expression that errors denies the request, as failurePolicy Fail
-// does; and the environment uses the CEL options the API server's base
-// environment sets.
+// request for the pod itself; request.userInfo.extra is absent unless the
+// case sets it, as for a token not bound to a pod; object is null on DELETE
+// and oldObject on CREATE; an expression that errors denies the request, as
+// failurePolicy Fail does; and the environment uses the CEL options the API
+// server's base environment sets.
 //
 // What it doesn't: Kubernetes compiles against the OpenAPI schema, so it
 // rejects a misspelled field at install time, where this sees only a missing
