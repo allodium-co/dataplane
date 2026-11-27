@@ -350,8 +350,14 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		driverMemGB = 2
 	}
 
+	// spark.kubernetes.driver.pod.name makes Spark put an owner reference to
+	// this pod on every executor it creates, so Kubernetes deletes the
+	// executors with the driver pod, even while the agent is down. POD_NAME
+	// comes from the downward API, not $(hostname): a pod's hostname can be
+	// overridden and isn't guaranteed to be its name.
 	startCmd := "cp -r " + sparkConfDir + " /tmp/spark-conf && " +
 		"echo \"spark.driver.host=$(hostname -i | awk '{print $1}')\" >> /tmp/spark-conf/spark-defaults.conf && " +
+		"echo \"spark.kubernetes.driver.pod.name=${POD_NAME}\" >> /tmp/spark-conf/spark-defaults.conf && " +
 		"echo 'spark.driver.bindAddress=0.0.0.0' >> /tmp/spark-conf/spark-defaults.conf && " +
 		"export SPARK_CONF_DIR=/tmp/spark-conf && " +
 		"/opt/spark/sbin/start-connect-server.sh --wait" + e.sparkS3CredentialConf()
@@ -385,6 +391,12 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 				"name": "MY_POD_IP",
 				"valueFrom": map[string]any{
 					"fieldRef": map[string]any{"fieldPath": "status.podIP"},
+				},
+			},
+			{
+				"name": "POD_NAME",
+				"valueFrom": map[string]any{
+					"fieldRef": map[string]any{"fieldPath": "metadata.name"},
 				},
 			},
 		}, e.s3CredentialEnv()...),

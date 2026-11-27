@@ -17,12 +17,13 @@ import (
 // leaves out is absent, not empty.
 type testCase struct {
 	file        string
-	Operation   string      `yaml:"operation"`
-	SubResource string      `yaml:"subResource"`
-	Username    string      `yaml:"username"`
-	Object      any         `yaml:"object"`
-	OldObject   any         `yaml:"oldObject"`
-	Expect      expectation `yaml:"expect"`
+	Operation   string              `yaml:"operation"`
+	SubResource string              `yaml:"subResource"`
+	Username    string              `yaml:"username"`
+	Extra       map[string][]string `yaml:"extra"`
+	Object      any                 `yaml:"object"`
+	OldObject   any                 `yaml:"oldObject"`
+	Expect      expectation         `yaml:"expect"`
 }
 
 // expectation is either admitted: true, or denied: a list of message
@@ -37,10 +38,25 @@ type expectation struct {
 // request builds the admission request the expressions see. Only the fields
 // the policy reads are set; subResource is left out entirely on a request for
 // the pod itself, because the API server leaves it absent, not empty.
+// userInfo.extra is left out unless the case sets it, as it is for a token
+// that isn't bound to a pod, and is built from the same plain maps and lists
+// as object, so CEL sees one shape for every input.
 func (c *testCase) request() map[string]any {
+	userInfo := map[string]any{"username": c.Username}
+	if c.Extra != nil {
+		extra := make(map[string]any, len(c.Extra))
+		for k, vs := range c.Extra {
+			list := make([]any, len(vs))
+			for i, v := range vs {
+				list[i] = v
+			}
+			extra[k] = list
+		}
+		userInfo["extra"] = extra
+	}
 	req := map[string]any{
 		"operation": c.Operation,
-		"userInfo":  map[string]any{"username": c.Username},
+		"userInfo":  userInfo,
 	}
 	if c.SubResource != "" {
 		req["subResource"] = c.SubResource

@@ -2,6 +2,9 @@
 operation: CREATE
 subResource: binding
 username: system:serviceaccount:tenant-a:spark
+extra:
+  authentication.kubernetes.io/pod-name: [spark-connect-7f3a-6d9c8b7f5-x2k4q]
+  authentication.kubernetes.io/pod-uid: [0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5]
 object:
   apiVersion: v1
   kind: Binding

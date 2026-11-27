@@ -180,6 +180,41 @@ func TestBuildScDeployment_MountsExecutorPodTemplate(t *testing.T) {
 	}
 }
 
+// TestBuildScDeployment_DriverPodName pins what gives executors an owner
+// reference to the driver pod: the pod's own name from the downward API,
+// written into the spark-defaults.conf Spark reads. The admission policy
+// denies any executor without that owner reference.
+func TestBuildScDeployment_DriverPodName(t *testing.T) {
+	e := isolationTestExecutor()
+	c := domain.SparkClusterSpec{ID: "abc12345"}
+	podSpec := scPodSpec(t, e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{}))
+	spark := podSpec["containers"].([]map[string]any)[0]
+
+	want := map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.name"}}
+	var found bool
+	for _, env := range spark["env"].([]map[string]any) {
+		if env["name"] != "POD_NAME" {
+			continue
+		}
+		found = true
+		if !reflect.DeepEqual(env["valueFrom"], want) {
+			t.Errorf("POD_NAME valueFrom = %v, want %v", env["valueFrom"], want)
+		}
+	}
+	if !found {
+		t.Fatal("spark container lacks the POD_NAME env")
+	}
+
+	args := spark["args"].([]string)
+	conf := `echo "spark.kubernetes.driver.pod.name=${POD_NAME}" >> /tmp/spark-conf/spark-defaults.conf`
+	if !strings.Contains(args[0], conf) {
+		t.Errorf("start command must write the driver pod name into the copied spark-defaults.conf, got: %s", args[0])
+	}
+	if strings.Index(args[0], conf) > strings.Index(args[0], "start-connect-server.sh") {
+		t.Errorf("driver pod name must be written before the server starts: %s", args[0])
+	}
+}
+
 // TestBuildScConfigMap_ExecutorPodTemplate parses the shipped template as a
 // Pod and allows only the fields the executor admission policy tolerates:
 // automount off and an unprivileged container. Labels, volumes, env sources,

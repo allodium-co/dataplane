@@ -1,0 +1,110 @@
+# The driver plus a second owner, which would keep the executor alive after the driver.
+operation: CREATE
+username: system:serviceaccount:tenant-a:spark
+extra:
+  authentication.kubernetes.io/pod-name: [spark-connect-7f3a-6d9c8b7f5-x2k4q]
+  authentication.kubernetes.io/pod-uid: [0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5]
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: spark-connect-7f3a-exec-1
+    namespace: tenant-a
+    ownerReferences:
+      - apiVersion: v1
+        kind: Pod
+        name: spark-connect-7f3a-6d9c8b7f5-x2k4q
+        uid: 0c1d2e3f-4a5b-4c6d-8e9f-a0b1c2d3e4f5
+        controller: true
+      - apiVersion: v1
+        kind: ConfigMap
+        name: spark-connect-7f3a-conf
+        uid: 9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a
+    labels:
+      spark-app-name: spark-connect-7f3a
+      spark-app-selector: spark-4f1c2d9e8b7a4c3d
+      spark-exec-id: "1"
+      spark-exec-resourceprofile-id: "0"
+      spark-role: executor
+      spark-version: "4.1.0"
+  spec:
+    automountServiceAccountToken: false
+    containers:
+      - name: spark-kubernetes-executor
+        image: ghcr.io/allodium-co/dataplane/spark-connect:0.1.2
+        imagePullPolicy: IfNotPresent
+        args: [executor]
+        env:
+          - name: SPARK_USER
+            value: spark
+          - name: SPARK_DRIVER_URL
+            value: spark://CoarseGrainedScheduler@10.42.0.17:7078
+          - name: SPARK_EXECUTOR_CORES
+            value: "1"
+          - name: SPARK_EXECUTOR_MEMORY
+            value: 1g
+          - name: SPARK_APPLICATION_ID
+            value: spark-4f1c2d9e8b7a4c3d
+          - name: SPARK_CONF_DIR
+            value: /opt/spark/conf
+          - name: SPARK_EXECUTOR_ID
+            value: "1"
+          - name: SPARK_RESOURCE_PROFILE_ID
+            value: "0"
+          - name: SPARK_EXECUTOR_POD_IP
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: status.podIP
+          - name: SPARK_EXECUTOR_POD_NAME
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: metadata.name
+          - name: SPARK_LOCAL_DIRS
+            value: /var/data/spark-0b5e6f1a
+        ports:
+          - containerPort: 7079
+            name: blockmanager
+            protocol: TCP
+        resources:
+          limits:
+            memory: 1408Mi
+          requests:
+            cpu: "1"
+            memory: 1408Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: [ALL]
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+        volumeMounts:
+          - mountPath: /var/data/spark-0b5e6f1a
+            name: spark-local-dir-1
+    dnsPolicy: ClusterFirst
+    enableServiceLinks: true
+    hostname: spark-connect-7f3a-exec-1
+    preemptionPolicy: PreemptLowerPriority
+    priority: 0
+    restartPolicy: Never
+    schedulerName: default-scheduler
+    securityContext: {}
+    serviceAccount: spark-executor
+    serviceAccountName: spark-executor
+    terminationGracePeriodSeconds: 30
+    tolerations:
+      - effect: NoExecute
+        key: node.kubernetes.io/not-ready
+        operator: Exists
+        tolerationSeconds: 300
+      - effect: NoExecute
+        key: node.kubernetes.io/unreachable
+        operator: Exists
+        tolerationSeconds: 300
+    volumes:
+      - name: spark-local-dir-1
+        emptyDir: {}
+expect:
+  denied:
+    - "must have exactly one owner reference"
