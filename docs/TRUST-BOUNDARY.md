@@ -136,10 +136,13 @@ update only executor pods, may delete only the executors it created, may
 not change owner references, and may not evict or bind any pod. So code
 running in Spark can't start a pod that passes for the gateway and slips
 past the NetworkPolicies above, and can't mount the namespace's Secrets
-(Polaris's credentials among them). It can't delete the gateway, Polaris or
-Trino either: not directly, and not through preemption, because the
-scheduler preempts only pods of lower priority, and by default executors get
-no higher priority than those pods. That holds as long as any class you allow
+(Polaris's credentials among them, the warehouses' and Spark's catalog
+credentials included: those reach Trino and the Spark driver only by
+reference to Polaris's Secret, never through a ConfigMap, and the agent
+names that Secret without holding either credential). It can't delete the
+gateway, Polaris or Trino either: not directly, and not through preemption,
+because the scheduler preempts only pods of lower priority, and by default
+executors get no higher priority than those pods. That holds as long as any class you allow
 ranks no higher than theirs. Node selectors, affinity and tolerations are not
 restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
 assigns it to executors before the policy checks them, so list it in

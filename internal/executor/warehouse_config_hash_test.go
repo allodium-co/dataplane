@@ -20,7 +20,7 @@ import (
 const hashTestCoordPath = "/apis/apps/v1/namespaces/ns/deployments/trino-wh-abc12"
 
 func hashTestCfg() Config {
-	return Config{Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds}
+	return Config{Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}
 }
 
 func hashTestSpec(workerMode string) domain.WarehouseSpec {
@@ -114,11 +114,35 @@ func TestWarehouseConfigHash(t *testing.T) {
 		}
 	})
 
-	t.Run("leaves the catalog credential out", func(t *testing.T) {
-		withCred := hashTestCfg()
-		withCred.TrinoIcebergCredential = "client:s3cr3t"
-		if got := mustConfigHash(t, withCred, hashTestSpec("")); got != base {
-			t.Errorf("hash depends on the catalog credential: %s vs %s", got, base)
+	// A rotated credential must not restart a warehouse by itself, and nothing
+	// derived from a credential belongs in an annotation. The agent holds no
+	// credential to hash: a value in its own env changes nothing.
+	t.Run("leaves the catalog credentials out", func(t *testing.T) {
+		for _, mode := range []string{"", "static", "keda"} {
+			for name, cfg := range map[string]Config{"auth off": hashTestCfg(), "auth on": authCfg()} {
+				t.Setenv("TRINO_ICEBERG_CREDENTIAL", "client:r0tated")
+				t.Setenv("SPARK_ICEBERG_CREDENTIAL", "spark:r0tated")
+				rotated := mustConfigHash(t, cfg, hashTestSpec(mode))
+				setAgentCatalogCredentialEnv(t)
+				if current := mustConfigHash(t, cfg, hashTestSpec(mode)); current != rotated {
+					t.Errorf("%s, mode %q: hash depends on the agent's env: %s vs %s", name, mode, current, rotated)
+				}
+				e := newTestExecutor(cfg)
+				auth, err := e.resolveWarehouseAuth()
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := e.renderWarehouse(hashTestSpec(mode), auth)
+				input, err := json.Marshal([]map[string]any{r.cm, r.svc, r.coord, r.worker, r.scaled})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, v := range []string{agentEnvTrinoCredential, agentEnvSparkCredential} {
+					if strings.Contains(string(input), v) {
+						t.Errorf("%s, mode %q: the hashed rendering carries the catalog credential %q", name, mode, v)
+					}
+				}
+			}
 		}
 	})
 
@@ -213,6 +237,10 @@ func TestWarehouseConfigStale(t *testing.T) {
 	noS3.S3CredentialsSecret = S3CredentialsSecret{}
 	vendedNoS3 := vended(noS3)
 	vendedCurrent := mustConfigHash(t, vendedNoS3, hashTestSpec(""))
+	renamedCatalogSecret := hashTestCfg()
+	renamedCatalogSecret.CatalogCredentialsSecret.Name = "other-catalog-credentials"
+	noCatalogSecret := hashTestCfg()
+	noCatalogSecret.CatalogCredentialsSecret = CatalogCredentialsSecret{}
 
 	cases := []struct {
 		name     string
@@ -234,6 +262,8 @@ func TestWarehouseConfigStale(t *testing.T) {
 		{name: "an invalid spec makes no k8s call", spec: invalid, wantErr: true},
 		{name: "another tenant's spec makes no k8s call", cfg: tenantCfg, spec: otherTenant, wantErr: true},
 		{name: "no object-store Secret makes no k8s call", cfg: noS3, wantErr: true},
+		{name: "no catalog credentials Secret makes no k8s call", cfg: noCatalogSecret, wantErr: true},
+		{name: "a coordinator referencing another catalog credentials Secret is stale", cfg: renamedCatalogSecret, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: current})}, want: true, wantGets: 1},
 		{name: "vended credentials need no object-store Secret", cfg: vendedNoS3, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: vendedCurrent})}, wantGets: 1},
 		{name: "a catalog-only coordinator is stale under vended credentials", cfg: vendedNoS3, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: current})}, want: true, wantGets: 1},
 	}

@@ -97,13 +97,23 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 	if err != nil {
 		return err
 	}
+	if err := e.checkSparkConfig(); err != nil {
+		return err
+	}
+	return e.createSparkClusterResources(ctx, c, auth)
+}
+
+// checkSparkConfig refuses agent config a Spark cluster cannot safely start
+// with: executors sharing the driver's ServiceAccount, no object-store key
+// Secret, or no catalog credentials Secret.
+func (e *Executor) checkSparkConfig() error {
 	if err := e.checkSparkExecutorServiceAccount(); err != nil {
 		return err
 	}
 	if err := e.checkS3CredentialsSecret(); err != nil {
 		return err
 	}
-	return e.createSparkClusterResources(ctx, c, auth)
+	return e.checkCatalogCredentialsSecret()
 }
 
 // checkSparkExecutorServiceAccount refuses a configuration that would run
@@ -235,7 +245,9 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 			"spark.sql.catalog.%s.type=rest\n"+
 			"spark.sql.catalog.%s.uri=%s\n"+
 			"spark.sql.catalog.%s.warehouse=%s\n"+
-			"spark.sql.catalog.%s.credential=%s\n"+
+			// No credential: sparkCredentialConf passes it on the command
+			// line from the driver's Secret-sourced env, so it is never
+			// written here.
 			"spark.sql.catalog.%s.scope=%s\n"+
 			"spark.sql.catalog.%s.io-impl=org.apache.iceberg.aws.s3.S3FileIO\n"+
 			"spark.sql.catalog.%s.s3.endpoint=%s\n"+
@@ -255,7 +267,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 		e.cfg.SparkImage, e.cfg.sparkImagePullPolicy(), e.cfg.SparkServiceAccount, e.cfg.Namespace,
 		instances, memory, cores,
 		cat, cat, cat, e.cfg.IcebergRestURL, cat, cat,
-		cat, e.cfg.SparkIcebergCredential, cat, e.cfg.IcebergScope,
+		cat, e.cfg.IcebergScope,
 		cat, cat, e.cfg.S3Endpoint, cat, cat, region,
 		e.cfg.S3Endpoint, region,
 		region,
@@ -301,15 +313,17 @@ func (e *Executor) sparkExecutorIsolationConf() string {
 		"spark.kubernetes.driver.ownPersistentVolumeClaim=false\n"
 }
 
-// sparkS3CredentialConf passes the object-store credentials to Spark as
-// --conf values the driver's shell expands from its secretKeyRef env. Spark
-// sends its conf to executors over its own RPC, so executors need neither the
-// Secret nor the keys in their pod spec, which the admission policy forbids,
-// and the keys are never written to the ConfigMap.
-func (e *Executor) sparkS3CredentialConf() string {
+// sparkCredentialConf passes the object-store keys and the Spark catalog
+// credential to Spark as --conf values the driver's shell expands from its
+// secretKeyRef env (sparkDriverSecretEnv). Spark sends its conf to executors
+// over its own RPC, so executors need neither the Secrets nor the values in
+// their pod spec, which the admission policy forbids, and no value is ever
+// written to the ConfigMap.
+func (e *Executor) sparkCredentialConf() string {
 	cat := e.cfg.CatalogName
 	conf := ""
 	for _, kv := range [][2]string{
+		{"spark.sql.catalog." + cat + ".credential", sparkCatalogCredentialEnv},
 		{"spark.sql.catalog." + cat + ".s3.access-key-id", awsAccessKeyIDEnv},
 		{"spark.sql.catalog." + cat + ".s3.secret-access-key", awsSecretAccessKeyEnv},
 		{"spark.hadoop.fs.s3a.access.key", awsAccessKeyIDEnv},
@@ -318,6 +332,14 @@ func (e *Executor) sparkS3CredentialConf() string {
 		conf += ` --conf "` + kv[0] + `=${` + kv[1] + `}"`
 	}
 	return conf
+}
+
+// sparkDriverSecretEnv is the driver's Secret-sourced env that
+// sparkCredentialConf expands: the object-store keys and the Spark catalog
+// credential, each by secretKeyRef to its Secret. The driver is the only
+// Spark pod that gets it.
+func (e *Executor) sparkDriverSecretEnv() []map[string]any {
+	return append(e.s3CredentialEnv(), e.sparkCatalogCredentialEnvVar())
 }
 
 func (e *Executor) buildScService(clusterID, pre string) map[string]any {
@@ -360,7 +382,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		"echo \"spark.kubernetes.driver.pod.name=${POD_NAME}\" >> /tmp/spark-conf/spark-defaults.conf && " +
 		"echo 'spark.driver.bindAddress=0.0.0.0' >> /tmp/spark-conf/spark-defaults.conf && " +
 		"export SPARK_CONF_DIR=/tmp/spark-conf && " +
-		"/opt/spark/sbin/start-connect-server.sh --wait" + e.sparkS3CredentialConf()
+		"/opt/spark/sbin/start-connect-server.sh --wait" + e.sparkCredentialConf()
 	if len(c.Packages) > 0 {
 		startCmd += " --packages " + strings.Join(c.Packages, ",")
 	}
@@ -399,7 +421,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 					"fieldRef": map[string]any{"fieldPath": "metadata.name"},
 				},
 			},
-		}, e.s3CredentialEnv()...),
+		}, e.sparkDriverSecretEnv()...),
 		"ports": []map[string]any{
 			{"name": sparkPortName, "containerPort": sparkPort, "protocol": "TCP"},
 		},

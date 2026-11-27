@@ -28,6 +28,7 @@ func sparkAuthCfg() Config {
 		TrinoJWTAudience:            "spark-tenant-a",
 		TrinoJWTJWKS:                `{"keys":[` + authTestJWK + `]}`,
 		S3CredentialsSecret:         testS3Creds,
+		CatalogCredentialsSecret:    testCatalogCreds,
 	}
 }
 

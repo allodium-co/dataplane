@@ -16,7 +16,7 @@ import (
 // empty file.
 func TestWarehouse_AccessControlOnCoordinator(t *testing.T) {
 	cfgs := map[string]Config{
-		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds},
+		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds},
 		"auth static": authCfg(),
 		"auth uri":    authURICfg(),
 	}
@@ -79,7 +79,7 @@ func assertConfigMountsExist(t *testing.T, node string, mounts []map[string]any,
 // so a catalog without the user session could read nothing at all.
 func TestWarehouse_CatalogRunsAsTheQueryingUser(t *testing.T) {
 	cfgs := map[string]Config{
-		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds},
+		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds},
 		"auth static": authCfg(),
 		"auth uri":    authURICfg(),
 	}

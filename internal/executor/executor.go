@@ -46,12 +46,15 @@ type Config struct {
 	// which holds no grants: each query reads the catalog as its user. Spark
 	// authenticates with the Spark principal, which holds Spark's grants. A
 	// single shared credential cannot be correct for both.
-	TrinoIcebergCredential string
-	SparkIcebergCredential string
-	IcebergScope           string
-	CatalogName            string
-	S3Endpoint             string
-	S3Region               string
+	// CatalogCredentialsSecret names the Secret in Namespace holding both. The
+	// agent never reads it: Trino pods and the Spark driver get their key
+	// through secretKeyRef env, so no credential is written into a ConfigMap
+	// and none ever passes through the agent.
+	CatalogCredentialsSecret CatalogCredentialsSecret
+	IcebergScope             string
+	CatalogName              string
+	S3Endpoint               string
+	S3Region                 string
 	// S3CredentialsSecret names the Secret in Namespace holding the object
 	// store's static credentials. The agent never reads it: Spark pods, and
 	// Trino pods when WarehouseVendedCredentials is off, get the keys through
@@ -164,6 +167,24 @@ const (
 	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY" //nolint:gosec // an env var name, not a credential value
 )
 
+// CatalogCredentialsSecret is a Secret name and the data keys of the Trino and
+// Spark catalog credentials in it. Empty keys default to trino-credential and
+// spark-credential.
+type CatalogCredentialsSecret struct {
+	Name     string
+	TrinoKey string
+	SparkKey string
+}
+
+// The env vars the catalog credentials reach Trino pods and the Spark driver
+// as. lakehouse.properties and the driver's --conf expand them, so the values
+// are never written into a ConfigMap: anyone who can read ConfigMaps in
+// Namespace must not get a catalog principal.
+const (
+	trinoCatalogCredentialEnv = "TRINO_CATALOG_CREDENTIAL" //nolint:gosec // an env var name, not a credential value
+	sparkCatalogCredentialEnv = "SPARK_CATALOG_CREDENTIAL" //nolint:gosec // an env var name, not a credential value
+)
+
 // k8sAPI is the k8s surface used by the executor. The concrete implementation
 // is *k8sclient.Client; tests inject a recording fake via newWithClient.
 type k8sAPI interface {
@@ -264,6 +285,30 @@ func (e *Executor) s3CredentialEnv() []map[string]any {
 		secretKeyEnv(awsAccessKeyIDEnv, ref.Name, orDef(ref.AccessKeyKey, "access-key")),
 		secretKeyEnv(awsSecretAccessKeyEnv, ref.Name, orDef(ref.SecretKeyKey, "secret-key")),
 	}
+}
+
+// checkCatalogCredentialsSecret refuses to start compute whose pods would
+// reference no catalog credentials Secret: their catalog config expands a
+// credential from the env, and Trino will not start on an undefined one.
+func (e *Executor) checkCatalogCredentialsSecret() error {
+	if e.cfg.CatalogCredentialsSecret.Name == "" {
+		return errors.New("catalog credentials Secret not configured (CATALOG_CREDENTIALS_SECRET)")
+	}
+	return nil
+}
+
+// trinoCatalogCredentialEnvVar is the Trino pod env that reads the Trino
+// principal's credential from CatalogCredentialsSecret.
+func (e *Executor) trinoCatalogCredentialEnvVar() map[string]any {
+	ref := e.cfg.CatalogCredentialsSecret
+	return secretKeyEnv(trinoCatalogCredentialEnv, ref.Name, orDef(ref.TrinoKey, "trino-credential"))
+}
+
+// sparkCatalogCredentialEnvVar is the Spark driver env that reads the Spark
+// principal's credential from CatalogCredentialsSecret.
+func (e *Executor) sparkCatalogCredentialEnvVar() map[string]any {
+	ref := e.cfg.CatalogCredentialsSecret
+	return secretKeyEnv(sparkCatalogCredentialEnv, ref.Name, orDef(ref.SparkKey, "spark-credential"))
 }
 
 func secretKeyEnv(envVar, secret, key string) map[string]any {
