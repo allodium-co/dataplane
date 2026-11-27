@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
@@ -403,8 +404,8 @@ func TestCheckMapsToolCookieOnly(t *testing.T) {
 
 func TestCheckToolAllowRewritesCookie(t *testing.T) {
 	for name, d := range map[string]domain.Decision{
-		"other cookies kept": domain.ToolAllow("user-42", "a=1"),
-		"lone cookie":        domain.ToolAllow("user-42", ""),
+		"other cookies kept": domain.ToolAllow("user-42", "a=1", time.Hour),
+		"lone cookie":        domain.ToolAllow("user-42", "", time.Hour),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, _, logs := newServer(d)
@@ -425,6 +426,10 @@ func TestCheckToolAllowRewritesCookie(t *testing.T) {
 			}
 			if _, ok := set["authorization"]; ok || !slices.Contains(removed, "authorization") {
 				t.Fatalf("a tool host must get no authorization: set %v, removed %v", set, removed)
+			}
+			// Overwritten, so a deadline the client sent cannot stand.
+			if got := set[domain.ToolStreamDeadlineHeader]; got != "3600000m" || slices.Contains(removed, domain.ToolStreamDeadlineHeader) {
+				t.Fatalf("stream deadline = %q, removed %v, want 3600000m set", got, removed)
 			}
 			assertNoToolSecrets(t, logs)
 		})

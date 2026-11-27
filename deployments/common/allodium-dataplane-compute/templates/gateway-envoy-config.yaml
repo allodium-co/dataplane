@@ -103,6 +103,15 @@ data:
                           failure_mode_allow: false
                           status_on_error:
                             code: ServiceUnavailable
+                          # The verifier names a tool stream's deadline in a
+                          # request header, and Envoy only recomputes a
+                          # stream's deadline when it resolves the route
+                          # again, which an allow that changes a header
+                          # makes it do. Routes match on host, path and
+                          # :method only, none of which the verifier
+                          # changes, so every request still lands on the
+                          # route it matched before.
+                          clear_route_cache: true
                           # Only what the verifier reads; method, host and
                           # path travel as request attributes regardless.
                           # authorization and dpop are a warehouse or

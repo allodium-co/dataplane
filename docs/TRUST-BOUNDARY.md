@@ -162,10 +162,14 @@ catalog hosts:
   random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. The
   session itself lives in Valkey, under a hash of the ID, and expires after
   1 hour idle or 12 hours at most. An open websocket ends too, not only
-  after an hour of silence: the gateway caps every stream on the tool route
-  at the 12-hour maximum age. The session is checked when a stream opens, so
-  a stream opened late in a session can outlive it, but by less than 12
-  hours, never indefinitely. It is bound to one session ID. Session IDs
+  after an hour of silence: every stream on the tool host ends at the
+  session's absolute expiry. The session is checked when a stream opens, so
+  on each request it allows, the gateway names the time the session has
+  left in a request header, and Envoy ends the stream then. A client can't
+  lengthen it: the gateway overwrites any value the client sent in that
+  header, and no stream lasts more than 12 hours regardless. Requests to the
+  identity host hold no stream open; each times out after 30 seconds. The
+  session is bound to one session ID. Session IDs
   are never reused, and once a session's route is removed nothing reaches
   its host, so a session can't outlive its tool or open another one.
 - **Every request is checked**, against the owner and session ID on the

@@ -547,8 +547,10 @@ func TestToolAllow(t *testing.T) {
 	if !d.Allow || d.Subject != toolOwner {
 		t.Fatalf("decision = %+v", d)
 	}
-	if !maps.Equal(d.SetHeaders, map[string]string{"cookie": "theme=dark; lang=sv"}) {
-		t.Fatalf("SetHeaders = %v, want only the other cookies", d.SetHeaders)
+	// Signed in at now, so 11h50m are left of the session's 12 hours.
+	want := map[string]string{"cookie": "theme=dark; lang=sv", "grpc-timeout": "42600000m"}
+	if !maps.Equal(d.SetHeaders, want) {
+		t.Fatalf("SetHeaders = %v, want %v", d.SetHeaders, want)
 	}
 	for _, h := range []string{"authorization", "dpop", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"} {
 		if !slices.Contains(d.RemoveHeaders, h) {
@@ -571,8 +573,37 @@ func TestToolAllowRemovesALoneCookie(t *testing.T) {
 	r := newToolRig(t)
 	id := r.signIn(t)
 	d := r.checker.Check(t.Context(), toolReq(withCookie(id)))
-	if !d.Allow || d.SetHeaders != nil || !slices.Contains(d.RemoveHeaders, "cookie") {
+	if !d.Allow || !slices.Contains(d.RemoveHeaders, "cookie") {
 		t.Fatalf("decision = %+v, want the cookie header removed", d)
+	}
+	if _, ok := d.SetHeaders["cookie"]; ok {
+		t.Fatalf("SetHeaders = %v, want no cookie", d.SetHeaders)
+	}
+}
+
+// The store keeps a session for its idle hour, but a stream the request
+// opens is told to end at the session's absolute age, which may be much
+// sooner.
+func TestToolAllowNamesTheSessionsAbsoluteEnd(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	e := r.store.sessions[id]
+	e.v.CreatedAt = now.Add(90*time.Second - domain.ToolSessionMaxAge)
+	e.v.ExpiresAt = now.Add(90 * time.Second)
+	r.store.sessions[id] = e
+
+	d := r.checker.Check(t.Context(), toolReq(withCookie(id)))
+	if !d.Allow {
+		t.Fatalf("decision = %+v", d)
+	}
+	if got := d.SetHeaders[domain.ToolStreamDeadlineHeader]; got != "90000m" {
+		t.Fatalf("%s = %q, want 90000m", domain.ToolStreamDeadlineHeader, got)
+	}
+	if slices.Contains(d.RemoveHeaders, domain.ToolStreamDeadlineHeader) {
+		t.Fatalf("RemoveHeaders = %v, want the deadline set, not removed", d.RemoveHeaders)
+	}
+	if got := r.store.ttls[len(r.store.ttls)-1]; got != 90*time.Second {
+		t.Fatalf("store ttl = %v, want the 90s left", got)
 	}
 }
 

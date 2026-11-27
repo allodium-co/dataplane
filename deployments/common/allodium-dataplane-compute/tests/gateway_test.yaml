@@ -1058,6 +1058,16 @@ tests:
           path: data["envoy.yaml"]
           pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\n"
 
+  - it: re-resolves the route after an allow so a tool stream gets its deadline
+    # The verifier names a tool stream's deadline in a request header;
+    # Envoy reads it only when it resolves the route again.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)- name: envoy\\.filters\\.http\\.ext_authz\\n.*\\n\\s+clear_route_cache: true\\n.*- name: envoy\\.filters\\.http\\.router\\n"
+
   - it: defines the catalog list cluster the agent's catalog route names
     # A static cluster: the agent's route points at it by name, and the
     # verifier serves it on loopback as plain HTTP/1.1.

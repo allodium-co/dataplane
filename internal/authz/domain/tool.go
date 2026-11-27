@@ -2,6 +2,7 @@ package domain
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -465,34 +466,71 @@ func NewToolSession(g ToolGrant, now time.Time) ToolSession {
 	}
 }
 
-// CheckToolSession requires s to belong to the route's session and owner and
-// to be live at now. It returns how long from now the session may sit unused: the
-// idle expiry, cut short by the absolute one.
-func CheckToolSession(s ToolSession, route ToolRoute, now time.Time) (time.Duration, error) {
-	if s.SessionID != route.SessionID {
-		return 0, NewError(ReasonToolSessionMismatch, "session is for another tool session")
-	}
-	if s.Subject != route.OwnerSub {
-		return 0, NewError(ReasonToolOwnerMismatch, "session belongs to another user")
-	}
-	return s.remaining(now)
+// ToolSessionLife is how long a session checked live at some instant lasts
+// from then.
+type ToolSessionLife struct {
+	// Idle is how long the session may sit unused: the idle expiry, cut
+	// short by the absolute one. It is the store's expiry for the session.
+	Idle time.Duration
+	// Left is how long until the session's absolute end, however busy it
+	// is. It is the deadline of every stream the request opens.
+	Left time.Duration
 }
 
-// remaining applies both expiries. The absolute end is never later than
-// CreatedAt plus ToolSessionMaxAge, whatever ExpiresAt says, and a session
-// with no times at all is long expired.
-func (s ToolSession) remaining(now time.Time) (time.Duration, error) {
-	end := s.CreatedAt.Add(ToolSessionMaxAge)
-	if s.ExpiresAt.Before(end) {
-		end = s.ExpiresAt
+// CheckToolSession requires s to belong to the route's session and owner and
+// to be live at now, and returns how long from now it lasts.
+func CheckToolSession(s ToolSession, route ToolRoute, now time.Time) (ToolSessionLife, error) {
+	if s.SessionID != route.SessionID {
+		return ToolSessionLife{}, NewError(ReasonToolSessionMismatch, "session is for another tool session")
 	}
+	if s.Subject != route.OwnerSub {
+		return ToolSessionLife{}, NewError(ReasonToolOwnerMismatch, "session belongs to another user")
+	}
+	return s.life(now)
+}
+
+// life applies both expiries. A session with no times at all is long
+// expired.
+func (s ToolSession) life(now time.Time) (ToolSessionLife, error) {
+	end := s.end()
 	if !now.Before(end) {
-		return 0, NewError(ReasonToolSessionExpired, "session has reached its maximum age")
+		return ToolSessionLife{}, NewError(ReasonToolSessionExpired, "session has reached its maximum age")
 	}
 	if !now.Before(s.LastUsedAt.Add(ToolSessionIdle)) {
-		return 0, NewError(ReasonToolSessionIdle, "session has been idle too long")
+		return ToolSessionLife{}, NewError(ReasonToolSessionIdle, "session has been idle too long")
 	}
-	return min(ToolSessionIdle, end.Sub(now)), nil
+	left := end.Sub(now)
+	return ToolSessionLife{Idle: min(ToolSessionIdle, left), Left: left}, nil
+}
+
+// end is the session's absolute end: never later than CreatedAt plus
+// ToolSessionMaxAge, whatever ExpiresAt says.
+func (s ToolSession) end() time.Time {
+	end := s.CreatedAt.Add(ToolSessionMaxAge)
+	if s.ExpiresAt.Before(end) {
+		return s.ExpiresAt
+	}
+	return end
+}
+
+// ToolStreamDeadlineHeader is the request header in which an allowed tool
+// request names how long any stream it opens may last. The verifier checks
+// a session only when a stream opens, so a websocket would otherwise outlive
+// the session that let it in. Envoy reads this header as the stream's
+// deadline on the tool route, capped at ToolSessionMaxAge, and the route
+// strips it before the request goes upstream.
+const ToolStreamDeadlineHeader = "grpc-timeout"
+
+// toolStreamDeadline renders left as a grpc-timeout value: whole
+// milliseconds with the unit "m", which Envoy parses only up to 8 digits.
+// It rounds up, so a live session never names 0, on which Envoy would end
+// the stream at once, and it is capped at ToolSessionMaxAge, 43200000m, so
+// a session whose CreatedAt lies ahead of this replica's clock still names
+// a value Envoy can parse.
+func toolStreamDeadline(left time.Duration) string {
+	left = min(max(left, 0), ToolSessionMaxAge)
+	ms := (left + time.Millisecond - 1) / time.Millisecond
+	return strconv.FormatInt(int64(ms), 10) + "m"
 }
 
 // toolCredentialHeaders are the request headers a tool host never forwards.
@@ -507,22 +545,26 @@ var toolCredentialHeaders = []string{
 	"x-trino-original-user",
 }
 
-// ToolAllow is the Decision for a request whose session checked out. Unlike
-// Allow it sets no credential. It replaces the Cookie header with
-// otherCookies, the request's cookies without the session cookie, so the pod
-// never sees the session ID; with no other cookies the header is removed.
-// A header is either set or removed, never both, because the order Envoy
-// applies the two lists in could strip the gateway's own value.
-func ToolAllow(subject, otherCookies string) Decision {
+// ToolAllow is the Decision for a request whose session checked out with
+// left until its absolute end. Unlike Allow it sets no credential. It
+// replaces the Cookie header with otherCookies, the request's cookies
+// without the session cookie, so the pod never sees the session ID; with no
+// other cookies the header is removed. It sets ToolStreamDeadlineHeader to
+// left, overwriting any value the client sent, so every stream the request
+// opens ends with the session. A header is either set or removed, never
+// both, because the order Envoy applies the two lists in could strip the
+// gateway's own value.
+func ToolAllow(subject, otherCookies string, left time.Duration) Decision {
 	d := Decision{
 		Allow:         true,
 		Subject:       subject,
+		SetHeaders:    map[string]string{ToolStreamDeadlineHeader: toolStreamDeadline(left)},
 		RemoveHeaders: append([]string(nil), toolCredentialHeaders...),
 	}
 	if otherCookies == "" {
 		d.RemoveHeaders = append(d.RemoveHeaders, "cookie")
 	} else {
-		d.SetHeaders = map[string]string{"cookie": otherCookies}
+		d.SetHeaders["cookie"] = otherCookies
 	}
 	return d
 }

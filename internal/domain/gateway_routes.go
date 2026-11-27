@@ -363,9 +363,12 @@ type routeAction struct {
 }
 
 // maxStreamDuration ends a stream on the route once it has been open this
-// long, however busy it is.
+// long, however busy it is. With GrpcTimeoutHeaderMax set, a request's
+// grpc-timeout header, capped at that value, takes the place of
+// MaxStreamDuration for the request's stream, whatever its content type.
 type maxStreamDuration struct {
-	MaxStreamDuration string `json:"max_stream_duration"`
+	MaxStreamDuration    string `json:"max_stream_duration"`
+	GrpcTimeoutHeaderMax string `json:"grpc_timeout_header_max,omitempty"`
 }
 
 type cluster struct {
