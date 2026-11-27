@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
@@ -177,6 +178,18 @@ type Executor struct {
 	k8s     k8sAPI
 	k8sRaw  *k8sclient.Client // kept so K8s() can return the concrete type for reconciler wiring
 	gateway GatewayRoutes
+	// now is the agent's clock, compared with the kubelet's container
+	// timestamps. The agent runs in the same cluster, so both read the same
+	// synced cluster clocks. Nil means time.Now; read it through clock.
+	now func() time.Time
+}
+
+// clock is the current time on the agent's clock.
+func (e *Executor) clock() time.Time {
+	if e.now == nil {
+		return time.Now()
+	}
+	return e.now()
 }
 
 // New builds an Executor. gateway may be nil when cfg.GatewayDomain is empty.
@@ -185,12 +198,12 @@ func New(cfg Config, gateway GatewayRoutes) (*Executor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("k8s client: %w", err)
 	}
-	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway}, nil
+	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway, now: time.Now}, nil
 }
 
 // newWithClient creates an Executor with an injected k8s client — for tests.
 func newWithClient(cfg Config, k8s k8sAPI) *Executor {
-	return &Executor{cfg: cfg, k8s: k8s}
+	return &Executor{cfg: cfg, k8s: k8s, now: time.Now}
 }
 
 func (e *Executor) K8s() *k8sclient.Client { return e.k8sRaw }

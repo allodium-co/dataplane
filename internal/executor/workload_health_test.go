@@ -3,9 +3,11 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
 )
@@ -15,16 +17,52 @@ import (
 // reach a status message.
 const plantedText = "SECRET-FROM-CONTAINER"
 
-// crashedTrino is a trino container status that restarted n times, last
-// killed for running out of memory, with text of its own in every message.
-func crashedTrino(n string) string {
-	return `{"name":"trino","restartCount":` + n + `,
-		"state":{"waiting":{"reason":"CrashLoopBackOff","message":"` + plantedText + `"}},
-		"lastState":{"terminated":{"reason":"OOMKilled","exitCode":137,"message":"` + plantedText + `"}}}`
+// testNow is the agent's clock in these tests; fixture timestamps are set
+// relative to it.
+var testNow = time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+func ago(d time.Duration) string { return testNow.Add(-d).Format(time.RFC3339) }
+
+// containerJSON is a container status; state and last are JSON objects, or
+// empty to leave the field out.
+func containerJSON(name string, restarts int, state, last string) string {
+	s := fmt.Sprintf(`{"name":%q,"restartCount":%d`, name, restarts)
+	if state != "" {
+		s += `,"state":` + state
+	}
+	if last != "" {
+		s += `,"lastState":` + last
+	}
+	return s + "}"
 }
 
-func podJSON(extra, containers string) string {
-	return `{"metadata":{` + extra + `},"status":{"containerStatuses":[` + containers + `]}}`
+func waitingJSON(reason string) string {
+	return `{"waiting":{"reason":"` + reason + `","message":"` + plantedText + `"}}`
+}
+
+func runningForJSON(d time.Duration) string {
+	return `{"running":{"startedAt":"` + ago(d) + `"}}`
+}
+
+// terminatedJSON is a last run that started startedAgo before testNow and
+// lasted ran, with text of its own in its message.
+func terminatedJSON(reason string, code int, startedAgo, ran time.Duration) string {
+	start := testNow.Add(-startedAgo)
+	return fmt.Sprintf(`{"terminated":{"reason":%q,"exitCode":%d,"message":%q,"startedAt":%q,"finishedAt":%q}}`,
+		reason, code, plantedText, start.Format(time.RFC3339), start.Add(ran).Format(time.RFC3339))
+}
+
+// shortOOM is a last run killed for memory 20s after it started, 2m ago.
+var shortOOM = terminatedJSON("OOMKilled", 137, 2*time.Minute, 20*time.Second)
+
+// crashedTrino is a trino container in back-off after n short runs, each
+// killed for running out of memory.
+func crashedTrino(n int) string {
+	return containerJSON("trino", n, waitingJSON("CrashLoopBackOff"), shortOOM)
+}
+
+func podJSON(extra string, containers ...string) string {
+	return `{"metadata":{` + extra + `},"status":{"containerStatuses":[` + strings.Join(containers, ",") + `]}}`
 }
 
 func podsJSON(pods ...string) []byte {
@@ -39,6 +77,8 @@ const (
 		{"type":"Progressing","status":"False","reason":"ProgressDeadlineExceeded","message":"` + plantedText + `"}]}}`
 )
 
+const day = 24 * time.Hour
+
 // TestWarehousePhase_PodHealth pins what an unready coordinator's pods and
 // Deployment conditions make of its phase and message, and that nothing a
 // container wrote reaches the message.
@@ -47,6 +87,7 @@ func TestWarehousePhase_PodHealth(t *testing.T) {
 	depPath := "/apis/apps/v1/namespaces/ns/deployments/" + whShortName(id)
 	podsPath := "/api/v1/namespaces/ns/pods?labelSelector=app=trino-warehouse,warehouse-id=" + id + ",role=coordinator"
 	ok := func(body []byte) fakeGetResp { return fakeGetResp{status: http.StatusOK, body: body} }
+	onePod := func(containers ...string) fakeGetResp { return ok(podsJSON(podJSON("", containers...))) }
 
 	tests := []struct {
 		name        string
@@ -56,42 +97,83 @@ func TestWarehousePhase_PodHealth(t *testing.T) {
 		wantMessage string
 	}{
 		{
-			name: "three restarts is a crash loop", dep: notReadyDep,
-			pods:        ok(podsJSON(podJSON("", crashedTrino("3")))),
+			name: "three short runs in back-off is a crash loop", dep: notReadyDep,
+			pods:        onePod(crashedTrino(3)),
 			wantPhase:   clusterspec.PhaseError,
 			wantMessage: "the Trino coordinator keeps crashing: restarted 3 times, last exit OOMKilled (exit code 137)",
 		},
 		{
 			name: "two restarts is still starting", dep: notReadyDep,
-			pods:      ok(podsJSON(podJSON("", crashedTrino("2")))),
+			pods:      onePod(crashedTrino(2)),
 			wantPhase: clusterspec.PhaseStarting,
 		},
 		{
-			name: "an init container's restarts count and it is named", dep: notReadyDep,
+			name: "a short run in progress is the running half of a crash loop", dep: notReadyDep,
+			pods:        onePod(containerJSON("trino", 4, runningForJSON(20*time.Second), shortOOM)),
+			wantPhase:   clusterspec.PhaseError,
+			wantMessage: "the Trino coordinator keeps crashing: restarted 4 times, last exit OOMKilled (exit code 137)",
+		},
+		{
+			name: "a container that never started is a crash loop", dep: notReadyDep,
+			pods: onePod(containerJSON("trino", 3, waitingJSON("CrashLoopBackOff"),
+				`{"terminated":{"reason":"StartError","exitCode":128,"message":"`+plantedText+`",
+				"startedAt":"1970-01-01T00:00:00Z","finishedAt":"`+ago(time.Minute)+`"}}`)),
+			wantPhase:   clusterspec.PhaseError,
+			wantMessage: "the Trino coordinator keeps crashing: restarted 3 times, last exit StartError (exit code 128)",
+		},
+		{
+			name: "restarts after a long last run, now in back-off, are starting", dep: notReadyDep,
+			pods:      onePod(containerJSON("trino", 4, waitingJSON("CrashLoopBackOff"), terminatedJSON("OOMKilled", 137, 3*day, 3*day-time.Minute))),
+			wantPhase: clusterspec.PhaseStarting,
+		},
+		{
+			name: "restarts after a long last run, now restarting, are starting", dep: notReadyDep,
+			pods:      onePod(containerJSON("trino", 4, runningForJSON(20*time.Second), terminatedJSON("OOMKilled", 137, 3*day, 3*day-time.Minute))),
+			wantPhase: clusterspec.PhaseStarting,
+		},
+		{
+			name: "a readiness blip after days of running is starting", dep: notReadyDep,
+			pods:      onePod(containerJSON("trino", 4, runningForJSON(2*day), terminatedJSON("Error", 1, 2*day+time.Minute, 20*time.Second))),
+			wantPhase: clusterspec.PhaseStarting,
+		},
+		{
+			name: "restarts with no recorded termination are starting", dep: notReadyDep,
+			pods:      onePod(containerJSON("trino", 3, waitingJSON("CrashLoopBackOff"), "")),
+			wantPhase: clusterspec.PhaseStarting,
+		},
+		{
+			name: "an init container's crash loop counts and it is named", dep: notReadyDep,
 			pods: ok(podsJSON(`{"status":{
-				"initContainerStatuses":[{"name":"wait-for-catalog","restartCount":4,"lastState":{"terminated":{"reason":"Error","exitCode":1,"message":"` + plantedText + `"}}}],
-				"containerStatuses":[{"name":"trino","restartCount":0,"state":{"waiting":{"reason":"PodInitializing"}}}]}}`)),
+				"initContainerStatuses":[` + containerJSON("wait-for-catalog", 4, waitingJSON("CrashLoopBackOff"), terminatedJSON("Error", 1, time.Minute, 5*time.Second)) + `],
+				"containerStatuses":[` + containerJSON("trino", 0, waitingJSON("PodInitializing"), "") + `]}}`)),
 			wantPhase:   clusterspec.PhaseError,
 			wantMessage: "the Trino coordinator keeps crashing: container wait-for-catalog restarted 4 times, last exit Error (exit code 1)",
 		},
 		{
+			name: "a crash-looping init container is not hidden by older, long-run restarts", dep: notReadyDep,
+			pods: ok(podsJSON(`{"status":{
+				"initContainerStatuses":[` + containerJSON("wait-for-catalog", 3, waitingJSON("CrashLoopBackOff"), terminatedJSON("Error", 1, time.Minute, 5*time.Second)) + `],
+				"containerStatuses":[` + containerJSON("trino", 40, waitingJSON("PodInitializing"), terminatedJSON("OOMKilled", 137, 3*day, 3*day-time.Hour)) + `]}}`)),
+			wantPhase:   clusterspec.PhaseError,
+			wantMessage: "the Trino coordinator keeps crashing: container wait-for-catalog restarted 3 times, last exit Error (exit code 1)",
+		},
+		{
 			name: "a terminating pod is ignored", dep: notReadyDep,
 			pods: ok(podsJSON(
-				podJSON(`"deletionTimestamp":"2026-11-27T10:00:00Z"`, crashedTrino("9")),
-				podJSON("", `{"name":"trino","restartCount":0}`),
+				podJSON(`"deletionTimestamp":"2026-11-27T10:00:00Z"`, crashedTrino(9)),
+				podJSON("", containerJSON("trino", 0, "", "")),
 			)),
 			wantPhase: clusterspec.PhaseStarting,
 		},
 		{
-			name: "the most restarted container across pods is reported", dep: notReadyDep,
-			pods:        ok(podsJSON(podJSON("", crashedTrino("3")), podJSON("", crashedTrino("7")))),
+			name: "the most restarted crash loop across pods is reported", dep: notReadyDep,
+			pods:        ok(podsJSON(podJSON("", crashedTrino(3)), podJSON("", crashedTrino(7)))),
 			wantPhase:   clusterspec.PhaseError,
 			wantMessage: "the Trino coordinator keeps crashing: restarted 7 times, last exit OOMKilled (exit code 137)",
 		},
 		{
 			name: "deadline exceeded quotes a waiting reason", dep: deadlineDep,
-			pods: ok(podsJSON(podJSON("", `{"name":"trino","restartCount":0,
-				"state":{"waiting":{"reason":"ImagePullBackOff","message":"`+plantedText+`"}}}`))),
+			pods:        onePod(containerJSON("trino", 0, waitingJSON("ImagePullBackOff"), "")),
 			wantPhase:   clusterspec.PhaseError,
 			wantMessage: "the Trino coordinator did not become ready within its 600s progress deadline (ImagePullBackOff)",
 		},
@@ -104,7 +186,7 @@ func TestWarehousePhase_PodHealth(t *testing.T) {
 		},
 		{
 			name: "deadline exceeded with no reason from the pods", dep: deadlineDep,
-			pods:        ok(podsJSON(podJSON("", `{"name":"trino","restartCount":0,"state":{"running":{}}}`))),
+			pods:        onePod(containerJSON("trino", 0, runningForJSON(time.Minute), "")),
 			wantPhase:   clusterspec.PhaseError,
 			wantMessage: "the Trino coordinator did not become ready within its 600s progress deadline",
 		},
@@ -123,7 +205,7 @@ func TestWarehousePhase_PodHealth(t *testing.T) {
 		},
 		{
 			name: "a crash loop is reported over the deadline it also ran into", dep: deadlineDep,
-			pods:        ok(podsJSON(podJSON("", crashedTrino("12")))),
+			pods:        onePod(crashedTrino(12)),
 			wantPhase:   clusterspec.PhaseError,
 			wantMessage: "the Trino coordinator keeps crashing: restarted 12 times, last exit OOMKilled (exit code 137)",
 		},
@@ -158,6 +240,7 @@ func TestWarehousePhase_PodHealth(t *testing.T) {
 				podsPath: tc.pods,
 			}}
 			e := newWithClient(Config{Namespace: "ns"}, fake)
+			e.now = func() time.Time { return testNow }
 
 			phase, message, err := e.WarehousePhase(context.Background(), id)
 			if err != nil {
@@ -192,6 +275,34 @@ func TestWarehousePhase_ReadyIgnoresPastCrashes(t *testing.T) {
 	}
 }
 
+// TestShortRun pins which last runs count towards a crash loop: one shorter
+// than the window, and one that never started, whether its start reads as
+// the epoch or was not recorded at all.
+func TestShortRun(t *testing.T) {
+	run := func(start time.Time, ran time.Duration) *containerTerminated {
+		return &containerTerminated{StartedAt: start, FinishedAt: start.Add(ran)}
+	}
+	tests := []struct {
+		name string
+		t    *containerTerminated
+		want bool
+	}{
+		{"no termination recorded", nil, false},
+		{"never started, epoch start", run(neverStarted, 0), true},
+		{"never started, no start", &containerTerminated{FinishedAt: testNow}, true},
+		{"just under the window", run(testNow, crashLoopWindow-time.Second), true},
+		{"the whole window", run(testNow, crashLoopWindow), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := shortRun(tc.t); got != tc.want {
+				t.Errorf("shortRun = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestContainerLabel pins when a crash-loop message names the container: not
 // for the role's main container alone in its pod, and otherwise always.
 func TestContainerLabel(t *testing.T) {
@@ -223,26 +334,20 @@ func TestContainerLabel(t *testing.T) {
 	}
 }
 
-// TestCrashLoopMessage_NoLastState pins the message of a container that
-// restarted without a recorded termination, or one with no reason.
-func TestCrashLoopMessage_NoLastState(t *testing.T) {
+// TestCrashLoopMessage_ExitWithoutReason pins the message of a crash loop
+// whose last run ended with no reason recorded, and that no pods is no crash
+// loop.
+func TestCrashLoopMessage_ExitWithoutReason(t *testing.T) {
 	role := workloadRole{subject: "the engine", mainContainer: "main"}
+	c := workloadContainerStatus{Name: "main", RestartCount: 5}
+	c.LastState.Terminated = &containerTerminated{ExitCode: 2, StartedAt: testNow.Add(-time.Minute), FinishedAt: testNow.Add(-50 * time.Second)}
 	var p workloadPod
-	p.Status.ContainerStatuses = []workloadContainerStatus{{Name: "main", RestartCount: 5}}
-	if got, ok := crashLoopMessage(role, []workloadPod{p}); !ok || got != "the engine keeps crashing: restarted 5 times" {
-		t.Errorf("got (%q, %v), want the message without a last exit", got, ok)
-	}
+	p.Status.ContainerStatuses = []workloadContainerStatus{c}
 
-	c := &p.Status.ContainerStatuses[0]
-	c.LastState.Terminated = &struct {
-		Reason   string `json:"reason"`
-		ExitCode int    `json:"exitCode"`
-	}{ExitCode: 2}
-	if got, _ := crashLoopMessage(role, []workloadPod{p}); got != "the engine keeps crashing: restarted 5 times, last exit code 2" {
-		t.Errorf("got %q, want the exit code alone", got)
+	if got, ok := crashLoopMessage(role, []workloadPod{p}, testNow); !ok || got != "the engine keeps crashing: restarted 5 times, last exit code 2" {
+		t.Errorf("got (%q, %v), want the exit code alone", got, ok)
 	}
-
-	if got, ok := crashLoopMessage(role, nil); ok || got != "" {
+	if got, ok := crashLoopMessage(role, nil, testNow); ok || got != "" {
 		t.Errorf("no pods: got (%q, %v), want no crash loop", got, ok)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -15,18 +16,34 @@ import (
 // any engine; the caller names the pods it reads through a workloadRole.
 //
 // Every message is built only from fields Kubernetes itself sets: restart
-// counts, exit codes, and the kubelet's and scheduler's reasons. The structs
-// below deliberately decode no message field of a container state or pod
-// condition, since those can carry text the container wrote, and a status
-// crosses to the control plane, which only ever receives observed state.
+// counts, exit codes, and the kubelet's and scheduler's reasons. Telling a
+// crash loop apart also reads the kubelet's container start and finish times.
+// The structs below deliberately decode no message field of a container state
+// or pod condition, since those can carry text the container wrote, and a
+// status crosses to the control plane, which only ever receives observed
+// state.
 
-// crashLoopRestarts is how many restarts of one container make a workload an
-// error rather than starting. restartCount only grows for the life of a pod,
-// so once reached the status stays error while the container makes its next
-// attempt instead of flapping back to starting; and three lets a one-off
-// crash at startup, such as a dependency not yet reachable, recover on its
-// own first.
-const crashLoopRestarts = 3
+// A container is crash-looping when it has restarted crashLoopRestarts times,
+// its last run ended within crashLoopWindow of starting, and it is not
+// running now for longer than crashLoopWindow. restartCount only grows for
+// the life of a pod, so on its own it would count a coordinator killed three
+// times over weeks as crashing the moment it is briefly unready; the window
+// tells those apart.
+const (
+	// crashLoopRestarts lets a one-off crash at startup, such as a dependency
+	// not yet reachable, recover on its own before it is reported.
+	crashLoopRestarts = 3
+	// crashLoopWindow is the kubelet's own: a container that ran this long
+	// has its restart back-off reset, so the kubelet itself stops treating it
+	// as crash-looping. In a real crash loop every attempt is shorter, whether
+	// the container is waiting or running at the moment, so the status stays
+	// error between attempts instead of flapping back to starting.
+	crashLoopWindow = 10 * time.Minute
+)
+
+// neverStarted is the start time the kubelet records for a container that
+// failed to start at all (StartError): the Unix epoch.
+var neverStarted = time.Unix(0, 0)
 
 // workloadRole names the pods of one role in a workload, for messages.
 type workloadRole struct {
@@ -63,13 +80,26 @@ type workloadContainerStatus struct {
 		Waiting *struct {
 			Reason string `json:"reason"`
 		} `json:"waiting"`
+		Running *containerRunning `json:"running"`
 	} `json:"state"`
 	LastState struct {
-		Terminated *struct {
-			Reason   string `json:"reason"`
-			ExitCode int    `json:"exitCode"`
-		} `json:"terminated"`
+		Terminated *containerTerminated `json:"terminated"`
 	} `json:"lastState"`
+}
+
+// containerRunning is a running container's state; the kubelet sets its start
+// time.
+type containerRunning struct {
+	StartedAt time.Time `json:"startedAt"`
+}
+
+// containerTerminated is how a container's run ended, without its message;
+// the kubelet sets every field.
+type containerTerminated struct {
+	Reason     string    `json:"reason"`
+	ExitCode   int       `json:"exitCode"`
+	StartedAt  time.Time `json:"startedAt"`
+	FinishedAt time.Time `json:"finishedAt"`
 }
 
 // workloadPod is the part of a pod its health is read from.
@@ -120,9 +150,10 @@ func (e *Executor) listWorkloadPods(ctx context.Context, selector string) ([]wor
 // ready replica: error when a container keeps crashing or the rollout passed
 // its progress deadline, with a message saying which, and starting otherwise.
 // A crash loop is reported first, because its exit reason says more than the
-// deadline does once a crash-looping rollout has also run out of time.
-func unreadyWorkloadPhase(role workloadRole, dep workloadDeployment, pods []workloadPod) (domain.Phase, string) {
-	if msg, ok := crashLoopMessage(role, pods); ok {
+// deadline does once a crash-looping rollout has also run out of time. now is
+// compared with the kubelet's container timestamps.
+func unreadyWorkloadPhase(role workloadRole, dep workloadDeployment, pods []workloadPod, now time.Time) (domain.Phase, string) {
+	if msg, ok := crashLoopMessage(role, pods, now); ok {
 		return clusterspec.PhaseError, msg
 	}
 	if progressDeadlineExceeded(dep) {
@@ -131,20 +162,22 @@ func unreadyWorkloadPhase(role workloadRole, dep workloadDeployment, pods []work
 	return clusterspec.PhaseStarting, ""
 }
 
-// crashLoopMessage describes the container with the most restarts, and
-// reports false when none has reached crashLoopRestarts.
-func crashLoopMessage(role workloadRole, pods []workloadPod) (string, bool) {
-	p, c, ok := mostRestarted(pods)
-	if !ok || c.RestartCount < crashLoopRestarts {
+// crashLoopMessage describes the crash-looping container with the most
+// restarts, and reports false when no container is crash-looping.
+func crashLoopMessage(role workloadRole, pods []workloadPod, now time.Time) (string, bool) {
+	p, c, ok := worstCrashLoop(pods, now)
+	if !ok {
 		return "", false
 	}
 	return role.subject + " keeps crashing: " + containerLabel(role, p, c.Name) +
-		fmt.Sprintf("restarted %d times", c.RestartCount) + lastExit(c), true
+		fmt.Sprintf("restarted %d times", c.RestartCount) + lastExit(*c.LastState.Terminated), true
 }
 
-// mostRestarted is the container with the highest restart count across pods,
-// and its pod; false when the pods report no container at all.
-func mostRestarted(pods []workloadPod) (workloadPod, workloadContainerStatus, bool) {
+// worstCrashLoop is the crash-looping container with the highest restart
+// count across pods, and its pod. Only crash-looping containers compete, so a
+// long-healthy container with many old restarts cannot hide one that is
+// crash-looping beside it.
+func worstCrashLoop(pods []workloadPod, now time.Time) (workloadPod, workloadContainerStatus, bool) {
 	var (
 		bestPod workloadPod
 		best    workloadContainerStatus
@@ -152,12 +185,39 @@ func mostRestarted(pods []workloadPod) (workloadPod, workloadContainerStatus, bo
 	)
 	for _, p := range pods {
 		for _, c := range p.containers() {
-			if !found || c.RestartCount > best.RestartCount {
+			if crashLooping(c, now) && (!found || c.RestartCount > best.RestartCount) {
 				bestPod, best, found = p, c, true
 			}
 		}
 	}
 	return bestPod, best, found
+}
+
+// crashLooping reports whether the container has restarted often enough, its
+// last run was short, and it is not in a long run now. A container with no
+// recorded termination is not, whatever its restart count.
+func crashLooping(c workloadContainerStatus, now time.Time) bool {
+	return c.RestartCount >= crashLoopRestarts &&
+		shortRun(c.LastState.Terminated) &&
+		!longRunning(c.State.Running, now)
+}
+
+// shortRun reports whether a run ended within crashLoopWindow of starting. A
+// run that never started, recorded with a start at the epoch, is short.
+func shortRun(t *containerTerminated) bool {
+	if t == nil {
+		return false
+	}
+	if !t.StartedAt.After(neverStarted) {
+		return true
+	}
+	return t.FinishedAt.Sub(t.StartedAt) < crashLoopWindow
+}
+
+// longRunning reports whether the container has been running for at least
+// crashLoopWindow.
+func longRunning(r *containerRunning, now time.Time) bool {
+	return r != nil && now.Sub(r.StartedAt) >= crashLoopWindow
 }
 
 // containerLabel is "container <name> " when the message must name the
@@ -169,13 +229,8 @@ func containerLabel(role workloadRole, p workloadPod, name string) string {
 	return "container " + name + " "
 }
 
-// lastExit describes how the container's previous run ended, or is empty
-// when the kubelet recorded no termination.
-func lastExit(c workloadContainerStatus) string {
-	t := c.LastState.Terminated
-	if t == nil {
-		return ""
-	}
+// lastExit describes how the container's previous run ended.
+func lastExit(t containerTerminated) string {
 	if t.Reason == "" {
 		return fmt.Sprintf(", last exit code %d", t.ExitCode)
 	}

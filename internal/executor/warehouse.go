@@ -62,7 +62,7 @@ func (e *Executor) WarehousePhase(ctx context.Context, warehouseID string) (doma
 	if err != nil {
 		slog.Warn("warehouse: cannot read coordinator pods", "warehouse_id", warehouseID, "err", err)
 	}
-	phase, message := unreadyWorkloadPhase(whCoordinator, dep, pods)
+	phase, message := unreadyWorkloadPhase(whCoordinator, dep, pods, e.clock())
 	return phase, message, nil
 }
 
