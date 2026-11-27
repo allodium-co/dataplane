@@ -56,9 +56,13 @@ func TestAgentAppliesDesiredStateAndReportsObservedStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Accept the reconnect: %v", err)
 	}
-	frame, err := second.WaitFor(ctx, agentpbtest.HasObserved)
+	// Well inside the connector's 15s status interval, so only the report it
+	// sends on connect can arrive in time, not the next tick's.
+	soon, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	frame, err := second.WaitFor(soon, agentpbtest.HasObserved)
 	if err != nil {
-		t.Fatalf("no observed status on the new stream: %v", err)
+		t.Fatalf("no observed status on the new stream within 5s of connecting: %v", err)
 	}
 	requireSameJSON(t, "first observed status after the reconnect", observed, frame.Observed)
 }

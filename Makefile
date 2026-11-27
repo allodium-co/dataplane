@@ -363,10 +363,12 @@ crap:
 # bin/envtest/k8s/<version>-<os>-<arch> (gitignored), where k8stest finds
 # them without KUBEBUILDER_ASSETS. Tests using k8stest skip without them,
 # unless ENVTEST_REQUIRED=1, as .claude/scripts/gate.sh and CI set it.
-# Re-running is a no-op once the version is installed. With several versions
-# installed, k8stest uses the newest; point KUBEBUILDER_ASSETS at another.
+# Re-running is a no-op once the version is installed. It prints the
+# version's absolute directory, which gate.sh and CI pass to go test as
+# KUBEBUILDER_ASSETS, so both test against ENVTEST_K8S_VERSION even when
+# other versions are installed (without it, k8stest uses the newest).
 # ---------------------------------------------------------------------------
 ENVTEST_K8S_VERSION ?= 1.36.2
 
 envtest:
-	@go tool setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir bin/envtest
+	@go tool setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir $(CURDIR)/bin/envtest -p path

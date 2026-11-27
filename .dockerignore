@@ -1,0 +1,2 @@
+# Local test binaries (make envtest) are never part of an image build.
+/bin/

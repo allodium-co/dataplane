@@ -27,6 +27,8 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
+      - "Makefile"
+      - ".dockerignore"
       - "scripts/**"
       - "images/**"
       - "charts/**"
@@ -41,6 +43,8 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
+      - "Makefile"
+      - ".dockerignore"
       - "scripts/**"
       - "images/**"
       - "charts/**"
@@ -75,12 +79,16 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       # The symptom tests boot a real kube-apiserver and etcd
-      # (internal/k8stest) fetched by setup-envtest. ENVTEST_REQUIRED=1 makes
-      # them fail rather than skip if the binaries are missing, so CI can
-      # never pass with the suite silently skipped. Same as the go section of
-      # gate.sh.
+      # (internal/k8stest) fetched by setup-envtest. KUBEBUILDER_ASSETS pins
+      # them to the Makefile's ENVTEST_K8S_VERSION, and ENVTEST_REQUIRED=1
+      # makes them fail rather than skip if the binaries are missing, so CI
+      # can never pass with the suite silently skipped. Same as the go
+      # section of gate.sh.
       - name: Fetch envtest binaries
-        run: make envtest
+        run: |
+          assets="$(make -s envtest | tail -n 1)"
+          test -d "$assets"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
       - name: go test
         env:

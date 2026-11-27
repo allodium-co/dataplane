@@ -17,6 +17,10 @@
 // so a broken lookup fails instead of silently skipping the suite. Binaries
 // that are present but fail to start are always a failure.
 //
+// A test binary that panics, or hits go test's -timeout, exits without
+// reaching Main's stop, and leaves its kube-apiserver and etcd running; kill
+// them by hand (pgrep -fl 'kube-apiserver|etcd').
+//
 // The package name ends in "test" so scripts/crap.json leaves it out of the
 // CRAP gate. It is imported only by tests, so envtest never reaches the agent
 // binary.
