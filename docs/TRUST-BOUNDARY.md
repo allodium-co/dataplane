@@ -128,8 +128,12 @@ network, PID or IPC, host ports, `nodeName`), runs no container privileged
 or with added capabilities, sets `allowPrivilegeEscalation: false` and drops
 `ALL` capabilities on every container, and carries no priority class unless
 you allow it (`compute.sparkAdmissionPolicy.allowedPriorityClasses`, empty by
-default) and no priority above 0 without one. The driver may update and
-delete only executor pods, and may not evict or bind any pod. So code
+default) and no priority above 0 without one. Every executor must have
+exactly one owner reference, to the driver pod that creates it (matched by
+name and UID from that pod's ServiceAccount token), so Kubernetes deletes
+executors with their driver even when the agent is down. The driver may
+update only executor pods, may delete only the executors it created, may
+not change owner references, and may not evict or bind any pod. So code
 running in Spark can't start a pod that passes for the gateway and slips
 past the NetworkPolicies above, and can't mount the namespace's Secrets
 (Polaris's credentials among them). It can't delete the gateway, Polaris or
