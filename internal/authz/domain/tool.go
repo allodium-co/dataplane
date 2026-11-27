@@ -46,6 +46,14 @@ const (
 	ToolSessionMaxAge = 12 * time.Hour
 )
 
+// ToolSessionTouchInterval is how long a session's recorded last use may
+// lag behind its real one. A page load sends a burst of asset requests,
+// and writing the last use for each would double what the burst costs the
+// store for no gain on an idle expiry of ToolSessionIdle. The price is that
+// the idle expiry runs from the last recorded use, so a session can expire
+// up to this much before ToolSessionIdle has passed since it was last used.
+const ToolSessionTouchInterval = time.Minute
+
 // ToolTokenBytes is the number of random bytes in a sign-in code or a
 // session ID, which travel base64url-encoded without padding.
 const ToolTokenBytes = 32
@@ -501,6 +509,16 @@ func (s ToolSession) life(now time.Time) (ToolSessionLife, error) {
 	}
 	left := end.Sub(now)
 	return ToolSessionLife{Idle: min(ToolSessionIdle, left), Left: left}, nil
+}
+
+// NeedsTouch reports whether a request at now must record its use: when
+// the recorded last use is ToolSessionTouchInterval old or more. A last use
+// later than now, written by a replica whose clock runs ahead, is recorded
+// again as well, so the lag stays bounded by the interval however far the
+// clocks differ.
+func (s ToolSession) NeedsTouch(now time.Time) bool {
+	since := now.Sub(s.LastUsedAt)
+	return since < 0 || since >= ToolSessionTouchInterval
 }
 
 // end is the session's absolute end: never later than CreatedAt plus

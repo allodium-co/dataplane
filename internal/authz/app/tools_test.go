@@ -587,9 +587,10 @@ func TestToolAllowRemovesALoneCookie(t *testing.T) {
 func TestToolAllowNamesTheSessionsAbsoluteEnd(t *testing.T) {
 	r := newToolRig(t)
 	id := r.signIn(t)
+	r.clock.t = r.clock.t.Add(domain.ToolSessionTouchInterval)
 	e := r.store.sessions[id]
-	e.v.CreatedAt = now.Add(90*time.Second - domain.ToolSessionMaxAge)
-	e.v.ExpiresAt = now.Add(90 * time.Second)
+	e.v.CreatedAt = r.clock.t.Add(90*time.Second - domain.ToolSessionMaxAge)
+	e.v.ExpiresAt = r.clock.t.Add(90 * time.Second)
 	r.store.sessions[id] = e
 
 	d := r.checker.Check(t.Context(), toolReq(withCookie(id)))
@@ -685,10 +686,39 @@ func TestToolSessionRefusals(t *testing.T) {
 func TestToolSessionVanishesBeforeTouch(t *testing.T) {
 	r := newToolRig(t)
 	id := r.signIn(t)
+	r.clock.t = r.clock.t.Add(domain.ToolSessionTouchInterval)
 	if err := r.checker.EnableToolSessions(vanishingStore{r.store}, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertToolDenied(t, r.checker.Check(t.Context(), toolReq(withCookie(id))), domain.ReasonToolSessionUnknown)
+}
+
+// A resume writes the session's use at most once per touch interval: one
+// sooner is allowed on the load alone and leaves the stored session and
+// its expiry as they were.
+func TestToolResumeTouchesOncePerInterval(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	signedIn := r.store.sessions[id]
+
+	r.clock.t = now.Add(domain.ToolSessionTouchInterval - time.Second)
+	calls, writes := r.store.calls, len(r.store.ttls)
+	d := r.checker.Check(t.Context(), toolReq(withCookie(id)))
+	if !d.Allow || d.SetHeaders[domain.ToolStreamDeadlineHeader] != "43141000m" {
+		t.Fatalf("within the interval: %+v, want allowed until the absolute end", d)
+	}
+	if r.store.calls != calls+1 || len(r.store.ttls) != writes || r.store.sessions[id] != signedIn {
+		t.Fatalf("within the interval: %d store calls, session %+v; want the load alone", r.store.calls-calls, r.store.sessions[id])
+	}
+
+	r.clock.t = now.Add(domain.ToolSessionTouchInterval)
+	if d := r.checker.Check(t.Context(), toolReq(withCookie(id))); !d.Allow {
+		t.Fatalf("at the interval: %+v", d)
+	}
+	s := r.store.sessions[id]
+	if !s.v.LastUsedAt.Equal(r.clock.t) || !s.expires.Equal(r.clock.t.Add(domain.ToolSessionIdle)) {
+		t.Fatalf("at the interval: session %+v until %v, want touched", s.v, s.expires)
+	}
 }
 
 func TestToolWebsocketFromItsOwnPage(t *testing.T) {
