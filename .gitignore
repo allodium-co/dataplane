@@ -35,3 +35,6 @@ platform/ui/tmp/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# envtest binaries (kube-apiserver, etcd) fetched by make envtest
+/bin/envtest/
