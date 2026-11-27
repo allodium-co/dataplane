@@ -610,6 +610,30 @@ func TestCheckToolSession(t *testing.T) {
 	}
 }
 
+func TestToolSessionNeedsTouch(t *testing.T) {
+	cases := []struct {
+		name     string
+		lastUsed time.Time
+		want     bool
+	}{
+		{name: "just used", lastUsed: testNow},
+		{name: "just under the interval", lastUsed: testNow.Add(-ToolSessionTouchInterval + time.Nanosecond)},
+		{name: "at the interval", lastUsed: testNow.Add(-ToolSessionTouchInterval), want: true},
+		{name: "over the interval", lastUsed: testNow.Add(-ToolSessionTouchInterval - time.Second), want: true},
+		{name: "never used", lastUsed: time.Time{}, want: true},
+		{name: "used later than now", lastUsed: testNow.Add(time.Second), want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewToolSession(ToolGrant{SessionID: toolSID, Subject: toolOwner}, testNow.Add(-time.Hour))
+			s.LastUsedAt = tc.lastUsed
+			if got := s.NeedsTouch(testNow); got != tc.want {
+				t.Fatalf("NeedsTouch = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestToolAllow(t *testing.T) {
 	credentials := []string{"authorization", "dpop", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"}
 

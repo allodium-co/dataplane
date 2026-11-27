@@ -1,10 +1,18 @@
 package toolstore
 
 import (
+	"bytes"
+	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,4 +249,291 @@ func TestWrongPassword(t *testing.T) {
 	if err := s.Ping(t.Context()); err == nil {
 		t.Fatal("ping must fail with the wrong password")
 	}
+}
+
+// slowDial is what the proxy makes a new connection cost: longer than the
+// 250 ms a single store call gets, as a cold dial and handshake can take on
+// a busy node.
+const slowDial = 300 * time.Millisecond
+
+// A browser opening a tool fires a burst of asset requests at once, each a
+// session read, at a gateway whose pool may be brand new. Every read must
+// be served even though each new connection is slower than a store call's
+// own budget. Nothing waits for the pool to warm, so the test passes or
+// fails the same however far its background dials have got.
+func TestLoadSessionBurstOnAColdPool(t *testing.T) {
+	mr := seeded(t)
+	p := newProxy(t, mr.Addr(), slowDial, "")
+	s := New(p.addr(), "s3cret", "authz:tool:")
+	t.Cleanup(func() { _ = s.Close() })
+
+	start := time.Now()
+	failed, first := concurrently(100, func() error {
+		got, ok, err := s.LoadSession(t.Context(), sid)
+		if err == nil && (!ok || got.SessionID != session.SessionID) {
+			return errors.New("session not found")
+		}
+		return err
+	})
+	if failed > 0 {
+		t.Fatalf("%d of 100 session reads failed in %v, first: %v", failed, time.Since(start), first)
+	}
+}
+
+// The store opens its idle connections before anything calls it, so the
+// first burst on a new gateway does not start by dialling.
+func TestPoolDialsAheadOfTheFirstCall(t *testing.T) {
+	mr := miniredis.RunT(t)
+	p := newProxy(t, mr.Addr(), 0, "")
+	s := New(p.addr(), "", "authz:tool:")
+	t.Cleanup(func() { _ = s.Close() })
+	waitFor(t, "idle connections", func() bool {
+		return s.client.PoolStats().TotalConns >= minIdleConns && p.accepted.Load() >= minIdleConns
+	})
+}
+
+// A reply lost after Valkey ran the command is the one failure a second try
+// could turn into a wrong answer. The session read, a plain GET, is tried
+// again and succeeds. Every write and the code's GETDEL fail with an error,
+// a 503, and are never sent a second time: the command did run, as the key
+// shows, so a second GETDEL would refuse the sign-in as unknown and a second
+// SET NX would report its own write as a collision.
+func TestOnlyTheSessionReadIsTriedAgain(t *testing.T) {
+	const otherCode, otherSID = "code-CCCC", "sess-DDDD"
+	cases := []struct {
+		name    string
+		op      func(ctx context.Context, s *Store) error
+		wantErr bool
+		ran     func(mr *miniredis.Miniredis) bool
+	}{
+		{name: "load session", op: func(ctx context.Context, s *Store) error {
+			if _, ok, err := s.LoadSession(ctx, sid); err != nil || !ok {
+				return fmt.Errorf("load = %v, %v", ok, err)
+			}
+			return nil
+		}},
+		{name: "spend code", wantErr: true, op: func(ctx context.Context, s *Store) error {
+			_, _, err := s.SpendCode(ctx, code)
+			return err
+		}, ran: func(mr *miniredis.Miniredis) bool { return !mr.Exists("authz:tool:code:" + sha(code)) }},
+		{name: "put code", wantErr: true, op: func(ctx context.Context, s *Store) error {
+			return s.PutCode(ctx, otherCode, grant, time.Minute)
+		}, ran: func(mr *miniredis.Miniredis) bool { return mr.Exists("authz:tool:code:" + sha(otherCode)) }},
+		{name: "create session", wantErr: true, op: func(ctx context.Context, s *Store) error {
+			return s.CreateSession(ctx, otherSID, session, time.Hour)
+		}, ran: func(mr *miniredis.Miniredis) bool { return mr.Exists("authz:tool:session:" + sha(otherSID)) }},
+		{name: "touch session", wantErr: true, op: func(ctx context.Context, s *Store) error {
+			_, err := s.TouchSession(ctx, sid, session, time.Hour)
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := seeded(t)
+			p := newProxy(t, mr.Addr(), 0, "authz:tool:")
+			s := New(p.addr(), "s3cret", "authz:tool:")
+			t.Cleanup(func() { _ = s.Close() })
+
+			err := tc.op(t.Context(), s)
+			select {
+			case <-p.faultDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no reply was lost")
+			}
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Fatalf("err = %v, want an error: %v", err, tc.wantErr)
+			}
+			if tc.ran != nil && !tc.ran(mr) {
+				t.Fatal("the command whose reply was lost did not run")
+			}
+		})
+	}
+}
+
+// seeded returns a Valkey holding code and the session sid.
+func seeded(t *testing.T) *miniredis.Miniredis {
+	t.Helper()
+	s, mr := newStore(t)
+	if err := s.PutCode(t.Context(), code, grant, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateSession(t.Context(), sid, session, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	return mr
+}
+
+// concurrently runs n calls of op at once and returns how many failed and
+// the first error.
+func concurrently(n int, op func() error) (failed int, first error) {
+	errs := make(chan error, n)
+	var wg sync.WaitGroup
+	for range n {
+		wg.Go(func() { errs <- op() })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			failed++
+			first = cmp.Or(first, err)
+		}
+	}
+	return failed, first
+}
+
+// waitFor polls cond until it holds, failing the test after a deadline far
+// beyond what cond needs.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// proxy relays TCP to a Valkey and stands in for the network between the
+// gateway and it. Each new connection is held for delay before a byte is
+// relayed, which is what a cold connection costs on a busy node: the dial
+// and the handshake before the first command is served. With a marker, it
+// swallows the reply to the first command that contains it and drops that
+// connection, as when a reply is lost after Valkey ran the command.
+type proxy struct {
+	ln     net.Listener
+	target string
+	delay  time.Duration
+	marker []byte
+
+	// accepted counts the connections made to the proxy.
+	accepted atomic.Int32
+	// armed is true until the marker's command is swallowed, and faultDone
+	// closes once it has been: Valkey has run it, the client has no reply.
+	armed     atomic.Bool
+	faultDone chan struct{}
+
+	mu     sync.Mutex
+	conns  []net.Conn
+	closed chan struct{}
+	wg     sync.WaitGroup
+}
+
+func newProxy(t *testing.T, target string, delay time.Duration, marker string) *proxy {
+	t.Helper()
+	ln, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &proxy{ln: ln, target: target, delay: delay, faultDone: make(chan struct{}), closed: make(chan struct{})}
+	if marker != "" {
+		p.marker = []byte(marker)
+		p.armed.Store(true)
+	}
+	p.wg.Add(1)
+	go p.accept(t.Context())
+	t.Cleanup(p.close)
+	return p
+}
+
+func (p *proxy) addr() string { return p.ln.Addr().String() }
+
+func (p *proxy) accept(ctx context.Context) {
+	defer p.wg.Done()
+	for {
+		c, err := p.ln.Accept()
+		if err != nil || !p.track(c) {
+			return
+		}
+		p.accepted.Add(1)
+		p.wg.Add(1)
+		go p.serve(ctx, c)
+	}
+}
+
+// track remembers c so close can end it; it is false, and c closed, once
+// the proxy is closed.
+func (p *proxy) track(c net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	select {
+	case <-p.closed:
+		_ = c.Close()
+		return false
+	default:
+		p.conns = append(p.conns, c)
+		return true
+	}
+}
+
+func (p *proxy) serve(ctx context.Context, client net.Conn) {
+	defer p.wg.Done()
+	select {
+	case <-time.After(p.delay):
+	case <-p.closed:
+		return
+	}
+	server, err := new(net.Dialer).DialContext(ctx, "tcp", p.target)
+	if err != nil {
+		_ = client.Close()
+		return
+	}
+	if !p.track(server) {
+		return
+	}
+	var doomed atomic.Bool
+	p.wg.Go(func() { p.up(client, server, &doomed) })
+	p.down(server, client, &doomed)
+}
+
+// up relays commands to Valkey. A command carrying the armed marker dooms
+// its connection before it is sent, so its reply is the one swallowed; the
+// command itself still reaches Valkey and runs.
+func (p *proxy) up(client, server net.Conn, doomed *atomic.Bool) {
+	defer func() { _ = server.Close() }()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := client.Read(buf)
+		if err != nil {
+			return
+		}
+		if p.marker != nil && bytes.Contains(buf[:n], p.marker) && p.armed.CompareAndSwap(true, false) {
+			doomed.Store(true)
+		}
+		if _, err := server.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+// down relays replies to the client, but swallows a doomed connection's
+// reply and drops the connection instead.
+func (p *proxy) down(server, client net.Conn, doomed *atomic.Bool) {
+	defer func() { _ = client.Close() }()
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := server.Read(buf)
+		if err != nil {
+			return
+		}
+		if doomed.Load() {
+			close(p.faultDone)
+			return
+		}
+		if _, err := client.Write(buf[:n]); err != nil {
+			return
+		}
+	}
+}
+
+func (p *proxy) close() {
+	p.mu.Lock()
+	close(p.closed)
+	_ = p.ln.Close()
+	for _, c := range p.conns {
+		_ = c.Close()
+	}
+	p.mu.Unlock()
+	p.wg.Wait()
 }

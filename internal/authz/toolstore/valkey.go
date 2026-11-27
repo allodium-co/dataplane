@@ -23,10 +23,38 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// opTimeout bounds every Valkey call. The store sits on the path of every
-// tool host request, so a slow Valkey must turn into a fast 503, not a hung
-// request.
+// opTimeout bounds every Valkey call but a session read. The store sits on
+// the path of every tool host request, so a slow Valkey must turn into a
+// fast 503, not a hung request.
 const opTimeout = 250 * time.Millisecond
+
+// A session read is what every asset request of a tool page costs, and a
+// page load sends a burst of them at once, so it is the call that meets a
+// cold pool. It gets two tries of sessionReadTimeout each: a try that timed
+// out waiting for a connection gets a second chance at a pool its own
+// background dial has filled meanwhile. A session read is a plain GET, so a
+// second try changes nothing in Valkey. Both tries together stay well inside
+// the time Envoy gives the verifier for a decision.
+const (
+	sessionReadTimeout = 500 * time.Millisecond
+	sessionReadTries   = 2
+)
+
+// The connection pool. A call holds a connection for one round trip, so a
+// page load's burst is served by far fewer connections than it has
+// requests; poolSize bounds how many it opens, and a call beyond it waits
+// for one rather than opening more. minIdleConns are dialled in the
+// background as soon as the store is made, and again after every burst, so
+// the first burst on a new gateway finds connections open; go-redis still
+// sends each its handshake on first use. Dials run in the background whether or not a
+// call is waiting, bounded by dialTimeout alone: it is longer than a call's
+// budget so that a dial slower than one call still completes and serves the
+// next.
+const (
+	poolSize     = 64
+	minIdleConns = 16
+	dialTimeout  = time.Second
+)
 
 // Key namespaces under the store's prefix.
 const (
@@ -43,7 +71,8 @@ type Store struct {
 // New returns a Store on the Valkey at addr (host:port), authenticating with
 // password. Codes are written under prefix+"code:" and sessions under
 // prefix+"session:", so the gateway can share a Valkey without colliding
-// with anything else in it. No connection is made until the first call.
+// with anything else in it. It starts dialling Valkey in the background and
+// never waits for it.
 func New(addr, password, prefix string) *Store {
 	client := redis.NewClient(&redis.Options{
 		Addr:     addr,
@@ -51,11 +80,14 @@ func New(addr, password, prefix string) *Store {
 		// Without this go-redis ignores the per-call deadline and waits out
 		// its own socket timeouts.
 		ContextTimeoutEnabled: true,
-		DialTimeout:           opTimeout,
-		// No retries: if a GETDEL reached Valkey but its reply was lost, a
-		// retry would find the code gone and refuse a legitimate sign-in, and
-		// a retried SET NX would report its own write as a collision. An
-		// error is a 503 and the browser asks again.
+		DialTimeout:           dialTimeout,
+		PoolSize:              poolSize,
+		MinIdleConns:          minIdleConns,
+		// The client never retries: if a GETDEL reached Valkey but its reply
+		// was lost, a retry would find the code gone and refuse a legitimate
+		// sign-in, and a retried SET NX would report its own write as a
+		// collision. An error is a 503 and the browser asks again. Only
+		// LoadSession, a plain GET, tries again, on its own.
 		MaxRetries: -1,
 	})
 	return &Store{client: client, prefix: prefix}
@@ -85,10 +117,11 @@ func (s *Store) PutCode(ctx context.Context, code string, g domain.ToolGrant, tt
 }
 
 // SpendCode reads and deletes a code's grant in one GETDEL, so two replicas
-// racing on the same code cannot both redeem it.
+// racing on the same code cannot both redeem it. It is tried once.
 func (s *Store) SpendCode(ctx context.Context, code string) (domain.ToolGrant, bool, error) {
 	var g grantJSON
-	ok, err := s.read(ctx, s.client.GetDel, s.codeKey(code), &g, "code")
+	b, err := fetch(ctx, s.client.GetDel, s.codeKey(code), opTimeout)
+	ok, err := decode(b, err, &g, "code")
 	return domain.ToolGrant(g), ok, err
 }
 
@@ -97,11 +130,25 @@ func (s *Store) CreateSession(ctx context.Context, id string, sess domain.ToolSe
 	return s.create(ctx, s.sessionKey(id), sessionJSON(sess), ttl, "session")
 }
 
-// LoadSession returns the session id names, if it has not expired.
+// LoadSession returns the session id names, if it has not expired. It tries
+// a second time when the first try fails, but not when the session is
+// missing or the caller has given up.
 func (s *Store) LoadSession(ctx context.Context, id string) (domain.ToolSession, bool, error) {
 	var sess sessionJSON
-	ok, err := s.read(ctx, s.client.Get, s.sessionKey(id), &sess, "session")
+	b, err := s.getSession(ctx, s.sessionKey(id))
+	ok, err := decode(b, err, &sess, "session")
 	return domain.ToolSession(sess), ok, err
+}
+
+// getSession GETs key in up to sessionReadTries tries.
+func (s *Store) getSession(ctx context.Context, key string) (b []byte, err error) {
+	for range sessionReadTries {
+		b, err = fetch(ctx, s.client.Get, key, sessionReadTimeout)
+		if err == nil || errors.Is(err, redis.Nil) || ctx.Err() != nil {
+			return b, err
+		}
+	}
+	return b, err
 }
 
 // TouchSession replaces a session's state and resets its ttl with SET XX,
@@ -147,12 +194,17 @@ func (s *Store) create(ctx context.Context, key string, v any, ttl time.Duration
 	return nil
 }
 
-// read fetches key with get (GET or GETDEL) and decodes it into v. ok is
-// false when the key does not exist.
-func (s *Store) read(ctx context.Context, get func(context.Context, string) *redis.StringCmd, key string, v any, what string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+// fetch runs get (GET or GETDEL) on key within timeout. The error is
+// redis.Nil when the key does not exist.
+func fetch(ctx context.Context, get func(context.Context, string) *redis.StringCmd, key string, timeout time.Duration) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	b, err := get(ctx, key).Bytes()
+	return get(ctx, key).Bytes()
+}
+
+// decode turns fetch's result into v. ok is false when the key does not
+// exist.
+func decode(b []byte, err error, v any, what string) (bool, error) {
 	if errors.Is(err, redis.Nil) {
 		return false, nil
 	}

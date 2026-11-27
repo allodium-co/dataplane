@@ -153,7 +153,8 @@ func (c *Checker) chainSignIn(ctx context.Context, g domain.ToolGrant, signIn do
 }
 
 // resumeSession allows a request whose cookie names a live session of this
-// route's owner and session, and extends the session's idle expiry.
+// route's owner and session, and extends the session's idle expiry when its
+// recorded use is due for a touch.
 func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
 	id, otherCookies, err := domain.ParseToolCookie(req.Cookie)
 	if err != nil {
@@ -174,11 +175,16 @@ func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route d
 	return c.touchSession(ctx, id, s, now, life, otherCookies)
 }
 
-// touchSession records the use, resets the store's expiry to the session's
-// idle lifetime, and allows the request with its streams ending at the
-// session's absolute end. A session that vanished between the load and the
-// touch is refused.
+// touchSession allows the request with its streams ending at the session's
+// absolute end. When the session needs a touch it first records the use and
+// resets the store's expiry to the session's idle lifetime, and refuses a
+// session that vanished between the load and the touch. Otherwise it writes
+// nothing: the load has just found the session, so one that was removed is
+// refused there.
 func (c *Checker) touchSession(ctx context.Context, id string, s domain.ToolSession, now time.Time, life domain.ToolSessionLife, otherCookies string) domain.Decision {
+	if !s.NeedsTouch(now) {
+		return domain.ToolAllow(s.Subject, otherCookies, life.Left)
+	}
 	s.LastUsedAt = now
 	ok, err := c.tools.TouchSession(ctx, id, s, life.Idle)
 	if err != nil {
