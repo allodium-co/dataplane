@@ -34,6 +34,8 @@ func authCfg() Config {
 		TrinoJWTJWKS:     `{"keys":[` + authTestJWK + `]}`,
 
 		S3CredentialsSecret: testS3Creds,
+
+		CatalogCredentialsSecret: testCatalogCreds,
 	}
 }
 
@@ -50,6 +52,8 @@ func authURICfg() Config {
 		TrinoJWTJWKSURI:  authTestJWKSURI,
 
 		S3CredentialsSecret: testS3Creds,
+
+		CatalogCredentialsSecret: testCatalogCreds,
 	}
 }
 

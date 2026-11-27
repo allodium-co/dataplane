@@ -204,17 +204,23 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	}
 
 	return executor.Config{
-		SparkImage:             getenv("SPARK_IMAGE"),
-		SparkImagePullPolicy:   sparkPullPolicy,
-		SparkServiceAccount:    getenv("SPARK_SERVICE_ACCOUNT"),
-		TrinoImage:             getenv("TRINO_IMAGE"),
-		IcebergRestURL:         getenv("ICEBERG_REST_URL"),
-		TrinoIcebergCredential: getenv("TRINO_ICEBERG_CREDENTIAL"),
-		SparkIcebergCredential: getenv("SPARK_ICEBERG_CREDENTIAL"),
-		IcebergScope:           getenv("ICEBERG_SCOPE"),
-		CatalogName:            getenv("CATALOG_NAME"),
-		S3Endpoint:             getenv("S3_ENDPOINT"),
-		S3Region:               getenv("S3_REGION"),
+		SparkImage:           getenv("SPARK_IMAGE"),
+		SparkImagePullPolicy: sparkPullPolicy,
+		SparkServiceAccount:  getenv("SPARK_SERVICE_ACCOUNT"),
+		TrinoImage:           getenv("TRINO_IMAGE"),
+		IcebergRestURL:       getenv("ICEBERG_REST_URL"),
+		// The agent gets only the name and keys of the catalog credentials
+		// Secret and puts secretKeyRefs to them into the compute pods; it
+		// never holds a credential value.
+		CatalogCredentialsSecret: executor.CatalogCredentialsSecret{
+			Name:     getenv("CATALOG_CREDENTIALS_SECRET"),
+			TrinoKey: getenv("CATALOG_CREDENTIALS_TRINO_KEY"),
+			SparkKey: getenv("CATALOG_CREDENTIALS_SPARK_KEY"),
+		},
+		IcebergScope: getenv("ICEBERG_SCOPE"),
+		CatalogName:  getenv("CATALOG_NAME"),
+		S3Endpoint:   getenv("S3_ENDPOINT"),
+		S3Region:     getenv("S3_REGION"),
 		S3CredentialsSecret: executor.S3CredentialsSecret{
 			Name:         getenv("S3_CREDENTIALS_SECRET"),
 			AccessKeyKey: getenv("S3_CREDENTIALS_ACCESS_KEY_KEY"),

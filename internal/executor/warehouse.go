@@ -118,6 +118,9 @@ func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, er
 	if err != nil {
 		return warehouseAuth{}, err
 	}
+	if err := e.checkCatalogCredentialsSecret(); err != nil {
+		return warehouseAuth{}, err
+	}
 	if err := e.checkWarehouseStorage(); err != nil {
 		return warehouseAuth{}, err
 	}
@@ -141,6 +144,19 @@ func (e *Executor) whStorageEnv() []map[string]any {
 		return nil
 	}
 	return e.s3CredentialEnv()
+}
+
+// whPodEnv is the Secret-sourced env every Trino pod of the warehouse needs.
+// Coordinator and workers alike load lakehouse.properties, which expands the
+// catalog credential from the env, and Trino refuses to start on an undefined
+// ${ENV:...}; with auth on, both also expand the internal shared secret in
+// config.properties.
+func (e *Executor) whPodEnv(pre string, auth warehouseAuth) []map[string]any {
+	env := append(e.whStorageEnv(), e.trinoCatalogCredentialEnvVar())
+	if auth.enabled {
+		env = append(env, internalSecretEnv(pre)...)
+	}
+	return env
 }
 
 func (e *Executor) EnsureWarehouseStopped(ctx context.Context, warehouseID string) error {
@@ -230,14 +246,12 @@ func (e *Executor) renderWarehouse(w domain.WarehouseSpec, auth warehouseAuth) w
 // cannot disagree.
 //
 // It renders its own copy, so the annotation it is stamped as is never part of
-// its input. The catalog OAuth credential is blanked in that copy: it is the
-// one secret value rendered in plain text (into the ConfigMap), and nothing
-// derived from it belongs in an annotation. A rotated credential therefore
-// does not by itself restart a warehouse.
+// its input. No secret value is in that input either: every credential reaches
+// the pods by Secret reference, so the rendering names Secrets and keys, never
+// their contents. A rotated credential therefore does not by itself restart a
+// warehouse.
 func (e *Executor) warehouseConfigHash(w domain.WarehouseSpec, auth warehouseAuth) (string, error) {
-	view := Executor{cfg: e.cfg}
-	view.cfg.TrinoIcebergCredential = ""
-	r := view.renderWarehouse(w, auth)
+	r := e.renderWarehouse(w, auth)
 	b, err := json.Marshal([]map[string]any{r.cm, r.svc, r.coord, r.worker, r.scaled})
 	if err != nil {
 		return "", err
@@ -399,7 +413,9 @@ const whAccessControlProperties = "access-control.name=default\n"
 // grants decide what they read. oauth2.credential is the Trino principal,
 // which holds no grants: Trino uses it only to initialise the catalog. A query
 // without the user's token reaches Polaris with an unsigned token Polaris
-// refuses, so it fails rather than falling back to a shared identity.
+// refuses, so it fails rather than falling back to a shared identity. The
+// credential's value is never written here: Trino substitutes it from the pod
+// env, which whPodEnv sources from the catalog credentials Secret.
 //
 // With vended credentials the warehouse holds no storage key. Polaris vends a
 // credential scoped to each table it loads for the user, read-only with
@@ -412,9 +428,9 @@ const whAccessControlProperties = "access-control.name=default\n"
 func (e *Executor) whLakehouseProperties() string {
 	catalog := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
-		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=%s\niceberg.rest-catalog.oauth2.scope=%s\n"+
+		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=${ENV:%s}\niceberg.rest-catalog.oauth2.scope=%s\n"+
 		"iceberg.rest-catalog.session=USER\n",
-		e.cfg.IcebergRestURL, e.cfg.CatalogName, e.cfg.TrinoIcebergCredential, e.cfg.IcebergScope)
+		e.cfg.IcebergRestURL, e.cfg.CatalogName, trinoCatalogCredentialEnv, e.cfg.IcebergScope)
 	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
 	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
 	if e.cfg.WarehouseVendedCredentials {
@@ -528,7 +544,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 		{"name": "config", "mountPath": "/etc/trino/access-control.properties", "subPath": "access-control.properties"},
 	}
-	env := e.whStorageEnv()
+	env := e.whPodEnv(pre, auth)
 	if auth.enabled {
 		// Static JWKS mode: mount every `<kid>.pem` into KeyDir, where key-file's
 		// ${KID} placeholder resolves it (ALL-170). KeyFiles is sorted, so the
@@ -539,9 +555,6 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 				"name": "config", "mountPath": auth.trino.KeyDir + "/" + f.Name, "subPath": f.Name,
 			})
 		}
-		// Inject the internal shared secret referenced by config.properties.
-		// Required on every auth-enabled node (both URI and static JWKS modes).
-		env = append(env, internalSecretEnv(pre)...)
 	}
 	mount, volume, ok := jwksCAMount(auth)
 	var volumes []map[string]any
@@ -608,11 +621,7 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	env := e.whStorageEnv()
-	if auth.enabled {
-		env = append(env, internalSecretEnv(pre)...)
-	}
-	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, nil, env)
+	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, nil, e.whPodEnv(pre, auth))
 }
 
 // buildWhPodDeployment renders a Trino Deployment. volumes are appended after

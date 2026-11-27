@@ -315,8 +315,9 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_EXECUTOR_SERVICE_ACCOUNT"] = "spark-executor-sa"
 	env["TRINO_IMAGE"] = "trino:1"
 	env["ICEBERG_REST_URL"] = "https://rest.example"
-	env["TRINO_ICEBERG_CREDENTIAL"] = "trino-cred"
-	env["SPARK_ICEBERG_CREDENTIAL"] = "spark-cred"
+	env["CATALOG_CREDENTIALS_SECRET"] = "polaris-catalog-credentials"
+	env["CATALOG_CREDENTIALS_TRINO_KEY"] = "trino-key"
+	env["CATALOG_CREDENTIALS_SPARK_KEY"] = "spark-key"
 	env["ICEBERG_SCOPE"] = "scope"
 	env["CATALOG_NAME"] = "catalog"
 	env["S3_ENDPOINT"] = "https://s3.example"
@@ -409,11 +410,13 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	if cfg.Executor.IcebergRestURL != env["ICEBERG_REST_URL"] {
 		t.Errorf("Executor.IcebergRestURL = %q, want %q", cfg.Executor.IcebergRestURL, env["ICEBERG_REST_URL"])
 	}
-	if cfg.Executor.TrinoIcebergCredential != env["TRINO_ICEBERG_CREDENTIAL"] {
-		t.Errorf("Executor.TrinoIcebergCredential = %q, want %q", cfg.Executor.TrinoIcebergCredential, env["TRINO_ICEBERG_CREDENTIAL"])
+	wantCatalogCreds := executor.CatalogCredentialsSecret{
+		Name:     env["CATALOG_CREDENTIALS_SECRET"],
+		TrinoKey: env["CATALOG_CREDENTIALS_TRINO_KEY"],
+		SparkKey: env["CATALOG_CREDENTIALS_SPARK_KEY"],
 	}
-	if cfg.Executor.SparkIcebergCredential != env["SPARK_ICEBERG_CREDENTIAL"] {
-		t.Errorf("Executor.SparkIcebergCredential = %q, want %q", cfg.Executor.SparkIcebergCredential, env["SPARK_ICEBERG_CREDENTIAL"])
+	if cfg.Executor.CatalogCredentialsSecret != wantCatalogCreds {
+		t.Errorf("Executor.CatalogCredentialsSecret = %+v, want %+v", cfg.Executor.CatalogCredentialsSecret, wantCatalogCreds)
 	}
 	if cfg.Executor.IcebergScope != env["ICEBERG_SCOPE"] {
 		t.Errorf("Executor.IcebergScope = %q, want %q", cfg.Executor.IcebergScope, env["ICEBERG_SCOPE"])

@@ -26,6 +26,7 @@ func tenantCfg(tenantID string) Config {
 		SparkImage:                  "spark:test",
 		SparkExecutorServiceAccount: "spark-executor",
 		S3CredentialsSecret:         testS3Creds,
+		CatalogCredentialsSecret:    testCatalogCreds,
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 // no networkpolicies access, so any such call would fail with 403.
 func TestSparkCluster_NoNetworkPolicyCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", S3CredentialsSecret: testS3Creds}, fake)
+	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}, fake)
 
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"}); err != nil {
 		t.Fatalf("EnsureSparkClusterRunning: %v", err)
@@ -115,6 +115,7 @@ func isolationTestExecutor() *Executor {
 		SparkServiceAccount:         "spark-sa",
 		SparkExecutorServiceAccount: "spark-executor",
 		S3CredentialsSecret:         testS3Creds,
+		CatalogCredentialsSecret:    testCatalogCreds,
 		CatalogName:                 "lakehouse",
 	})
 }
@@ -337,6 +338,45 @@ func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
 	}
 }
 
+// TestSparkCluster_CatalogCredentialOnlyBySecretRef pins that the Spark
+// catalog credential reaches a cluster only by reference to the catalog
+// credentials Secret: no object the agent posts carries it or writes that
+// Secret, the driver alone reads the configured Spark key by secretKeyRef and
+// passes it to Spark in the ${...} form its shell expands, and neither the
+// auth proxy nor the executor pod template references it.
+func TestSparkCluster_CatalogCredentialOnlyBySecretRef(t *testing.T) {
+	for name, cfg := range map[string]Config{"auth off": isolationTestExecutor().cfg, "auth on": sparkAuthCfg()} {
+		t.Run(name, func(t *testing.T) {
+			cfg.CatalogName = "lakehouse"
+			f := &fakeK8s{postDefault: http.StatusCreated}
+			if err := newWithClient(cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+				t.Fatal(err)
+			}
+			var sawDriver bool
+			for i, body := range f.postBodies {
+				assertNoCatalogCredential(t, f.posts[i], body)
+				if !strings.HasSuffix(f.posts[i], "/deployments") {
+					continue
+				}
+				for _, c := range deploymentContainers(t, body) {
+					if c.Name != "spark-sc-12345" {
+						assertOnlyCatalogCredentialRef(t, c, "", "")
+						continue
+					}
+					sawDriver = true
+					assertOnlyCatalogCredentialRef(t, c, "SPARK_CATALOG_CREDENTIAL", testCatalogCreds.SparkKey)
+					if want := `--conf "spark.sql.catalog.lakehouse.credential=${SPARK_CATALOG_CREDENTIAL}"`; !strings.Contains(strings.Join(c.Args, " "), want) {
+						t.Errorf("driver command lacks %s; got %v", want, c.Args)
+					}
+				}
+			}
+			if !sawDriver {
+				t.Error("no driver container posted")
+			}
+		})
+	}
+}
+
 // TestSparkCluster_DriverPullsMissingImage pins that a driver can start from
 // a registry: with Never, any image not preloaded on the node fails with
 // ErrImageNeverPull.
@@ -410,7 +450,7 @@ func assertSparkConfigMapHasNoCredentials(t *testing.T, body []byte) {
 	if err := json.Unmarshal(body, &cm); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"access-key", "secret-access-key", "access.key", "secret.key", "accessKeyId", "secretAccessKey", "AWS_", "spark.executorEnv."} {
+	for _, s := range []string{"access-key", "secret-access-key", "access.key", "secret.key", "accessKeyId", "secretAccessKey", "AWS_", "spark.executorEnv.", ".credential=", "CATALOG_CREDENTIAL"} {
 		if strings.Contains(cm.Data["spark-defaults.conf"], s) {
 			t.Errorf("spark-defaults.conf contains %q", s)
 		}

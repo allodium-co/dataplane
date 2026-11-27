@@ -139,13 +139,22 @@ compute:
     allowedPriorityClasses: []
   icebergRestUrl: ""
   icebergScope: ""
-  # Catalog credentials for agent-spawned compute are read from the Polaris
+  # Catalog credentials for agent-spawned compute come from the Polaris
   # catalog-credentials Secret (least-privilege service principals), never a
   # plaintext root credential. Trino spawns authenticate with trinoKey, Spark
   # spawns with sparkKey. The Secret is owned by the polaris chart; both keys
-  # are Polaris-generated and written by its bootstrap job. When set, an
-  # initContainer blocks agent startup until both credentials authenticate, so
-  # the env-injected values are never the empty first-install placeholder.
+  # are Polaris-generated and written by its bootstrap job. The agent gets
+  # only the name and keys and puts secretKeyRefs to them into the Trino pods
+  # and Spark drivers it creates. The agent container never holds the values
+  # (only the wait initContainer below reads them, to check them against
+  # Polaris), the credentials are never written into a ConfigMap, and Spark
+  # executors reference no Secret. A secretKeyRef resolves only in its pod's
+  # namespace, so the Secret must exist in k8sNamespace; the Terraform module
+  # always installs it there.
+  # With name empty, warehouses and Spark clusters refuse to start. When set,
+  # an initContainer blocks agent startup until both credentials authenticate,
+  # so the agent never starts compute that would read the empty first-install
+  # placeholder.
   catalogCredentialSecret:
     name: polaris-catalog-credentials
     trinoKey: trino-credential

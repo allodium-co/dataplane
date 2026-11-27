@@ -289,6 +289,44 @@ tests:
       - failedTemplate:
           errorPattern: "compute.s3CredentialsSecret.name must name the object-store credentials Secret"
 
+  - it: passes the catalog credentials Secret by name and keys, never the credentials
+    # The agent puts secretKeyRefs to this Secret into the Trino pods and
+    # Spark drivers it creates; no credential value reaches its own env.
+    set:
+      compute.catalogCredentialSecret:
+        name: cat-creds
+        trinoKey: t-cred
+        sparkKey: s-cred
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_CREDENTIALS_SECRET
+            value: "cat-creds"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_CREDENTIALS_TRINO_KEY
+            value: "t-cred"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_CREDENTIALS_SPARK_KEY
+            value: "s-cred"
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.valueFrom.secretKeyRef.name == "cat-creds")]
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name =~ /ICEBERG_CREDENTIAL$/)]
+
+  - it: renders no catalog credentials env without a Secret name
+    set:
+      compute.catalogCredentialSecret.name: ""
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name =~ /^CATALOG_CREDENTIALS_/)]
+      - notExists:
+          path: spec.template.spec.initContainers
+
   - it: mounts only the Trino and Spark keys of the catalog-credentials Secret
     # The Secret also holds the Polaris root credential.
     set:

@@ -23,6 +23,10 @@ func newTestExecutor(cfg Config) *Executor {
 
 var testS3Creds = S3CredentialsSecret{Name: "object-store-credentials", AccessKeyKey: "access-key", SecretKeyKey: "secret-key"}
 
+// testCatalogCreds uses keys other than the defaults, so a test that finds
+// them in a pod spec knows they came from the config.
+var testCatalogCreds = CatalogCredentialsSecret{Name: "polaris-catalog-credentials", TrinoKey: "trino-key", SparkKey: "spark-key"}
+
 // TestRunningWarehouseIDs covers every branch of the read path: a k8s-level
 // error, a non-200 status, an unparseable body, and a mixed items list where
 // entries missing the warehouse-id label or sitting at 0 readyReplicas are
@@ -383,5 +387,135 @@ func TestEnsureRunning_S3CredentialsSecretRequired(t *testing.T) {
 				t.Errorf("rejected config made k8s calls: %+v", fake)
 			}
 		})
+	}
+}
+
+// TestEnsureRunning_CatalogCredentialsSecretRequired pins that neither engine
+// starts, and a warehouse never reads as stale, without the catalog
+// credentials Secret's name, and that nothing reaches the API server.
+func TestEnsureRunning_CatalogCredentialsSecretRequired(t *testing.T) {
+	cfg := testCfg()
+	cfg.CatalogCredentialsSecret = CatalogCredentialsSecret{}
+	spec := domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2}
+	cases := map[string]func(e *Executor) error{
+		"warehouse": func(e *Executor) error { return e.EnsureWarehouseRunning(context.Background(), spec) },
+		"staleness check": func(e *Executor) error {
+			_, err := e.WarehouseConfigStale(context.Background(), spec)
+			return err
+		},
+		"spark cluster": func(e *Executor) error {
+			return e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+		},
+	}
+	for name, run := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := &recordingK8s{}
+			err := run(newWithClient(cfg, fake))
+			if err == nil || !strings.Contains(err.Error(), "CATALOG_CREDENTIALS_SECRET") {
+				t.Fatalf("want error naming CATALOG_CREDENTIALS_SECRET, got %v", err)
+			}
+			if len(fake.posts)+len(fake.deletes)+len(fake.patches)+len(fake.gets) != 0 {
+				t.Errorf("rejected config made k8s calls: %+v", fake)
+			}
+		})
+	}
+}
+
+func TestCatalogCredentialEnv_DefaultKeys(t *testing.T) {
+	cases := []struct {
+		name                 string
+		ref                  CatalogCredentialsSecret
+		wantTrino, wantSpark string
+	}{
+		{"explicit keys", CatalogCredentialsSecret{Name: "cat", TrinoKey: "tk", SparkKey: "sk"}, "tk", "sk"},
+		{"default keys", CatalogCredentialsSecret{Name: "cat"}, "trino-credential", "spark-credential"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestExecutor(Config{CatalogCredentialsSecret: tc.ref})
+			if got, want := e.trinoCatalogCredentialEnvVar(), secretKeyEnv("TRINO_CATALOG_CREDENTIAL", "cat", tc.wantTrino); !reflect.DeepEqual(got, want) {
+				t.Errorf("trino env = %v, want %v", got, want)
+			}
+			if got, want := e.sparkCatalogCredentialEnvVar(), secretKeyEnv("SPARK_CATALOG_CREDENTIAL", "cat", tc.wantSpark); !reflect.DeepEqual(got, want) {
+				t.Errorf("spark env = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// catalogCredentialLiteral matches a catalog credential property set to
+// anything other than a ${...} reference, in Trino catalog or Spark conf
+// syntax.
+var catalogCredentialLiteral = regexp.MustCompile(`\.credential=([^$]|\$[^{]|$)`)
+
+// postedName is the metadata.name of a posted object.
+func postedName(t *testing.T, body []byte) string {
+	t.Helper()
+	var obj struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(body, &obj); err != nil {
+		t.Fatal(err)
+	}
+	return obj.Metadata.Name
+}
+
+// assertNoCatalogCredential checks that a posted object sets no credential
+// property to a literal and is not the catalog credentials Secret: the agent
+// holds no credential value, references that Secret and never writes it.
+func assertNoCatalogCredential(t *testing.T, path string, body []byte) {
+	t.Helper()
+	if postedName(t, body) == testCatalogCreds.Name {
+		t.Errorf("POST %s writes the catalog credentials Secret", path)
+	}
+	if m := catalogCredentialLiteral.Find(body); m != nil {
+		t.Errorf("POST %s sets a catalog credential to a literal: %q", path, m)
+	}
+}
+
+type podContainer struct {
+	Name string           `json:"name"`
+	Args []string         `json:"args"`
+	Env  []map[string]any `json:"env"`
+}
+
+// deploymentContainers decodes the pod template containers of a posted
+// Deployment.
+func deploymentContainers(t *testing.T, body []byte) []podContainer {
+	t.Helper()
+	var dep struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []podContainer `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		t.Fatal(err)
+	}
+	return dep.Spec.Template.Spec.Containers
+}
+
+// assertOnlyCatalogCredentialRef checks that a container references exactly
+// one key of testCatalogCreds, as envVar, or none when envVar is empty.
+func assertOnlyCatalogCredentialRef(t *testing.T, c podContainer, envVar, key string) {
+	t.Helper()
+	var got, want []map[string]any
+	for _, e := range c.Env {
+		vf, _ := e["valueFrom"].(map[string]any)
+		ref, _ := vf["secretKeyRef"].(map[string]any)
+		if ref["name"] == testCatalogCreds.Name {
+			got = append(got, e)
+		}
+	}
+	if envVar != "" {
+		want = []map[string]any{{"name": envVar, "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": testCatalogCreds.Name, "key": key}}}}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("container %s references the catalog credentials Secret as %v, want %v", c.Name, got, want)
 	}
 }

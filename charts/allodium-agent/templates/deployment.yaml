@@ -49,10 +49,10 @@ spec:
         # Block startup until BOTH least-privilege catalog credentials
         # authenticate against Polaris. Both keys exist but are empty on first
         # install (the bootstrap job populates them after the principals are
-        # created); the credential env vars above are snapshotted at container
-        # start, so this wait guarantees the agent never captures the empty
-        # placeholder. The Secret is mounted (not env) so each poll re-reads the
-        # live value.
+        # created), and a pod reads a secretKeyRef only when it starts, so this
+        # wait keeps the agent from starting any Trino pod or Spark driver that
+        # would read the empty placeholder. The Secret is mounted (not env) so
+        # each poll re-reads the live value.
         - name: wait-for-catalog-credentials
           image: {{ .Values.compute.catalogCredentialSecret.waitImage | quote }}
           command:
@@ -144,19 +144,16 @@ spec:
             - name: ICEBERG_REST_URL
               value: {{ .Values.compute.icebergRestUrl | quote }}
             {{- if .Values.compute.catalogCredentialSecret.name }}
-            # Least-privilege catalog credentials from the Polaris-owned Secret,
-            # never a plaintext root credential. Trino spawns use the Trino
-            # principal, Spark spawns the Spark principal.
-            - name: TRINO_ICEBERG_CREDENTIAL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.compute.catalogCredentialSecret.name }}
-                  key: {{ .Values.compute.catalogCredentialSecret.trinoKey }}
-            - name: SPARK_ICEBERG_CREDENTIAL
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.compute.catalogCredentialSecret.name }}
-                  key: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
+            # The Polaris-owned catalog credentials Secret by name and keys
+            # only. The agent puts secretKeyRefs to it into the Trino pods
+            # (trinoKey) and Spark drivers (sparkKey) it creates; it never
+            # holds a credential value itself.
+            - name: CATALOG_CREDENTIALS_SECRET
+              value: {{ .Values.compute.catalogCredentialSecret.name | quote }}
+            - name: CATALOG_CREDENTIALS_TRINO_KEY
+              value: {{ .Values.compute.catalogCredentialSecret.trinoKey | quote }}
+            - name: CATALOG_CREDENTIALS_SPARK_KEY
+              value: {{ .Values.compute.catalogCredentialSecret.sparkKey | quote }}
             {{- end }}
             - name: ICEBERG_SCOPE
               value: {{ .Values.compute.icebergScope | quote }}
