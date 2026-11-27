@@ -12,10 +12,13 @@ import (
 // holding the owner's identity: the checks here are the whole boundary.
 //
 // A tool host takes no DPoP credential. The browser arrives by a top-level
-// navigation carrying a single-use sign-in code, which the gateway exchanges
-// for a server-side session named by an opaque cookie. Every later request
+// navigation carrying a single-use sign-in code in the namespaced
+// toolCodeParam query parameter, which the gateway exchanges for a
+// server-side session named by an opaque cookie. Every later request
 // presents the cookie, and the session must belong to the route's owner and
-// to the route's session ID.
+// to the route's session ID. Every other query parameter belongs to the
+// tool, with one exception for a browser that holds no live session here:
+// see legacyToolCodeParam.
 //
 // A session with a kernel identity also has an identity host,
 // k-<sid>.<domain>, which serves only the identity container, so that the
@@ -35,8 +38,17 @@ import (
 // can set or overwrite it.
 const ToolCookieName = "__Host-allodium-tool"
 
-// toolCodeParam is the query parameter that carries a sign-in code.
-const toolCodeParam = "code"
+// toolCodeParam is the query parameter that carries a sign-in code. It is
+// namespaced so that every ordinary name, an OAuth callback's code
+// included, belongs to the tool and reaches the pod.
+const toolCodeParam = "__allodium_code"
+
+// legacyToolCodeParam is the ordinary name a sign-in code may also arrive
+// in, because the workspace's sign-in URL may still carry it there. It is a
+// sign-in code only on a request from a browser with no live session for
+// the route; with a live session it is the tool's own parameter, an OAuth
+// callback's code say, and reaches the pod untouched.
+const legacyToolCodeParam = "code"
 
 // Lifetimes of the sign-in code and the session. The idle expiry matches
 // the tool route's idle timeout, so a session outlives no silent websocket.
@@ -318,19 +330,33 @@ type ToolSignIn struct {
 
 // ChainToolSignIn is s with the new single-use code appended to its
 // Location, the landing URL, which PrecheckTool has checked carries no
-// query of its own.
+// query of its own. The code travels in toolCodeParam, so the identity
+// host redeems it whatever cookie the browser already holds there.
 func ChainToolSignIn(s ToolSignIn, code string) ToolSignIn {
 	s.Location += "?" + toolCodeParam + "=" + code
 	return s
 }
 
-// ParseToolSignIn looks for a sign-in code in req's query, for route, which
-// PrecheckTool returned for req. found is false when there is none, and the
-// request is decided by its cookie. A code is redeemed only by a plain GET,
-// and must appear once and be well formed.
+// ParseToolSignIn looks for a sign-in code in toolCodeParam of req's query,
+// for route, which PrecheckTool returned for req. found is false when there
+// is none. A code is redeemed only by a plain GET, and must appear once and
+// be well formed. Its redirect drops toolCodeParam alone, so every other
+// parameter, legacyToolCodeParam included, reaches the tool.
 func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
+	return parseToolSignIn(req, route, toolCodeParam)
+}
+
+// ParseLegacyToolSignIn is ParseToolSignIn for a code in
+// legacyToolCodeParam. Call it only for a request whose cookie names no
+// live session of route: with one, that parameter is the tool's own.
+func ParseLegacyToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
+	return parseToolSignIn(req, route, legacyToolCodeParam)
+}
+
+// parseToolSignIn looks for a sign-in code in the query parameter param.
+func parseToolSignIn(req Request, route ToolRoute, param string) (s ToolSignIn, found bool, err error) {
 	path, query, _ := strings.Cut(req.Path, "?")
-	codes, kept := splitQuery(query, toolCodeParam)
+	codes, kept := splitQuery(query, param)
 	if len(codes) == 0 {
 		return ToolSignIn{}, false, nil
 	}

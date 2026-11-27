@@ -1,0 +1,178 @@
+package symptom
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	jose "github.com/go-jose/go-jose/v4"
+	"google.golang.org/grpc/codes"
+
+	"github.com/allodium-co/dataplane/internal/authz/app"
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/authz/extauthz"
+	"github.com/allodium-co/dataplane/internal/authz/toolstore"
+	gateway "github.com/allodium-co/dataplane/internal/domain"
+)
+
+// The tool host of one user's notebook session, as the gateway routes it.
+const (
+	toolSessionID = "nb1"
+	toolOwnerSub  = "user-42"
+	toolHostName  = "t-" + toolSessionID + ".dp.example.com"
+)
+
+// toolGateway is the auth gateway's verifier wired as production wires it:
+// the checker with tool sessions on a Valkey store, behind the Envoy
+// ext_authz server. Valkey is miniredis, so the test needs no API server.
+type toolGateway struct {
+	checker *app.Checker
+	server  *extauthz.Server
+}
+
+func newToolGateway(t *testing.T) *toolGateway {
+	t.Helper()
+	mr := miniredis.RunT(t)
+	store := toolstore.New(mr.Addr(), "", "authz:tool:")
+	t.Cleanup(func() { _ = store.Close() })
+	checker, err := app.NewChecker(domain.Config{
+		Issuer:        "https://idp.example.com/realms/acme",
+		Audience:      "allodium-data-plane",
+		AllowedOrigin: "https://acme.app.allodium.io",
+	}, noKeys{}, noReplay{}, nil)
+	if err != nil {
+		t.Fatalf("NewChecker: %v", err)
+	}
+	if err := checker.EnableToolSessions(store, nil); err != nil {
+		t.Fatalf("EnableToolSessions: %v", err)
+	}
+	return &toolGateway{checker: checker, server: extauthz.New(checker, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))}
+}
+
+// noKeys and noReplay stand in for the DPoP path's ports, which no tool
+// host request reaches.
+type noKeys struct{}
+
+func (noKeys) KeySet(context.Context) (jose.JSONWebKeySet, error) { return jose.JSONWebKeySet{}, nil }
+
+type noReplay struct{}
+
+func (noReplay) FirstUse(context.Context, string, time.Duration) (bool, error) { return true, nil }
+
+// issue is a sign-in code for the session's owner, as the workspace gets one.
+func (g *toolGateway) issue(t *testing.T) string {
+	t.Helper()
+	code, err := g.checker.IssueSignInCode(t.Context(), toolOwnerSub, toolSessionID)
+	if err != nil {
+		t.Fatalf("IssueSignInCode: %v", err)
+	}
+	return code
+}
+
+// get asks the gateway about a browser's GET of path on the tool host, with
+// the context extensions the tool's route sets and cookie, if any.
+func (g *toolGateway) get(t *testing.T, path, cookie string) *authv3.CheckResponse {
+	t.Helper()
+	headers := map[string]string{}
+	if cookie != "" {
+		headers["cookie"] = cookie
+	}
+	resp, err := g.server.Check(t.Context(), &authv3.CheckRequest{Attributes: &authv3.AttributeContext{
+		Request: &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{
+			Method: "GET", Host: toolHostName, Path: path, Headers: headers,
+		}},
+		ContextExtensions: map[string]string{
+			gateway.GatewayToolSessionIDKey: toolSessionID,
+			gateway.GatewayToolOwnerSubKey:  toolOwnerSub,
+		},
+	}})
+	if err != nil {
+		t.Fatalf("Check(%s): %v", path, err)
+	}
+	return resp
+}
+
+// signIn follows a sign-in URL and returns the session cookie the 302 sets,
+// as the browser will send it back.
+func (g *toolGateway) signIn(t *testing.T, path string) string {
+	t.Helper()
+	resp := g.get(t, path, "")
+	denied := resp.GetDeniedResponse()
+	if denied.GetStatus().GetCode() != 302 {
+		t.Fatalf("sign-in by %s: status %d (%s), want the sign-in's 302", redact(path), denied.GetStatus().GetCode(), denied.GetBody())
+	}
+	for _, h := range denied.GetHeaders() {
+		if h.GetHeader().GetKey() != "set-cookie" {
+			continue
+		}
+		if pair, _, _ := strings.Cut(h.GetHeader().GetValue(), ";"); strings.HasPrefix(pair, domain.ToolCookieName+"=") {
+			return pair
+		}
+	}
+	t.Fatalf("sign-in by %s: 302 without the session cookie: %v", redact(path), denied.GetHeaders())
+	return ""
+}
+
+// redact names a sign-in URL without its code.
+func redact(path string) string {
+	p, _, _ := strings.Cut(path, "=")
+	return p + "=…"
+}
+
+// Symptom: a notebook app's own "?code=", an OAuth callback say, on a tool
+// host the user is signed in to is refused by the gateway with a 403
+// instead of reaching the pod. A signed-in browser's request carrying the
+// app's code must be allowed upstream with its query exactly as sent,
+// whichever URL the user signed in by: the workspace's current one, which
+// carries the sign-in code as "code", or the namespaced one.
+func TestToolHostPassesTheToolsOwnCodeToThePod(t *testing.T) {
+	for _, tc := range []struct{ name, param string }{
+		{name: "signed in by the workspace's current URL", param: "code"},
+		{name: "signed in by the namespaced URL", param: "__allodium_code"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newToolGateway(t)
+			cookie := g.signIn(t, "/?"+tc.param+"="+g.issue(t))
+
+			resp := g.get(t, "/oauth/callback?code=an-oauth-code&state=xyz", cookie)
+
+			if code := resp.GetStatus().GetCode(); code != int32(codes.OK) {
+				denied := resp.GetDeniedResponse()
+				t.Fatalf("the app's OAuth callback with the session cookie: status %d (%s), want it allowed to the pod",
+					denied.GetStatus().GetCode(), denied.GetBody())
+			}
+			ok := resp.GetOkResponse()
+			if len(ok.GetQueryParametersToRemove()) != 0 || len(ok.GetQueryParametersToSet()) != 0 {
+				t.Fatalf("the gateway rewrites the app's query: remove %v, set %v", ok.GetQueryParametersToRemove(), ok.GetQueryParametersToSet())
+			}
+			for _, h := range ok.GetHeaders() {
+				if h.GetHeader().GetKey() == ":path" {
+					t.Fatalf("the gateway rewrites the path to %q", h.GetHeader().GetValue())
+				}
+			}
+		})
+	}
+}
+
+// Controls: the namespaced sign-in code is single-use, and the URL the
+// workspace sends today, carrying the sign-in code as "code", still signs a
+// browser with no session in.
+func TestToolHostSignInStillWorks(t *testing.T) {
+	t.Run("a namespaced code is spent on first use", func(t *testing.T) {
+		g := newToolGateway(t)
+		path := "/?__allodium_code=" + g.issue(t)
+		g.signIn(t, path)
+		if status := g.get(t, path, "").GetDeniedResponse().GetStatus().GetCode(); status != 403 {
+			t.Fatalf("the same code a second time: status %d, want 403", status)
+		}
+	})
+	t.Run("the workspace's current URL signs in a browser with no session", func(t *testing.T) {
+		g := newToolGateway(t)
+		g.signIn(t, "/?code="+g.issue(t))
+	})
+}

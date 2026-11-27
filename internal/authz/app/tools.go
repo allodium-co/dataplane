@@ -96,16 +96,48 @@ func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Deci
 		return domain.ToolDeny(domain.NewError(domain.ReasonToolDisabled, "tool sessions are not enabled"))
 	}
 	if route.CookieOnly {
-		return c.resumeSession(ctx, req, route)
+		d, _ := c.resumeSession(ctx, req, route)
+		return d
 	}
-	signIn, found, err := domain.ParseToolSignIn(req, route)
+	return c.signInOrResume(ctx, req, route)
+}
+
+// signInOrResume decides a request on a route that redeems sign-in codes.
+// A code in the namespaced parameter is a sign-in whatever cookie comes
+// with it. Otherwise a live session decides, and the query, a "code"
+// parameter included, is the tool's own. Only a browser with no live
+// session here has its "code" redeemed as a sign-in code, since the
+// workspace's sign-in URL may still carry one there; with no such code it
+// gets the cookie's refusal. A store outage on the way is a 503 and spends
+// nothing.
+func (c *Checker) signInOrResume(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
+	if d, found := c.signIn(ctx, req, route, domain.ParseToolSignIn); found {
+		return d
+	}
+	d, outcome := c.resumeSession(ctx, req, route)
+	if outcome != noLiveSession {
+		return d
+	}
+	if legacy, found := c.signIn(ctx, req, route, domain.ParseLegacyToolSignIn); found {
+		return legacy
+	}
+	return d
+}
+
+// toolSignInParser finds a sign-in code in one query parameter.
+type toolSignInParser func(domain.Request, domain.ToolRoute) (domain.ToolSignIn, bool, error)
+
+// signIn decides req by the sign-in code parse finds in it. found is false
+// when there is none, and req is still to be decided.
+func (c *Checker) signIn(ctx context.Context, req domain.Request, route domain.ToolRoute, parse toolSignInParser) (d domain.Decision, found bool) {
+	signIn, found, err := parse(req, route)
 	switch {
 	case err != nil:
-		return domain.ToolDeny(err)
+		return domain.ToolDeny(err), true
 	case found:
-		return c.redeemCode(ctx, route, signIn)
+		return c.redeemCode(ctx, route, signIn), true
 	}
-	return c.resumeSession(ctx, req, route)
+	return domain.Decision{}, false
 }
 
 // redeemCode spends a sign-in code, starts a session and redirects to the
@@ -152,25 +184,40 @@ func (c *Checker) chainSignIn(ctx context.Context, g domain.ToolGrant, signIn do
 	return domain.ToolRedirect(g.Subject, domain.ChainToolSignIn(signIn, code), sessionID)
 }
 
+// resumeOutcome is what a request's session cookie established.
+type resumeOutcome int
+
+const (
+	// liveSession: the cookie names a live session of the route, and the
+	// request is allowed.
+	liveSession resumeOutcome = iota
+	// noLiveSession: the cookie is missing, malformed, duplicated, unknown,
+	// expired or another route's, and the Decision is its refusal.
+	noLiveSession
+	// storeUnavailable: the store failed, and the Decision is the 503,
+	// which says nothing about any session.
+	storeUnavailable
+)
+
 // resumeSession allows a request whose cookie names a live session of this
 // route's owner and session, and extends the session's idle expiry when its
 // recorded use is due for a touch.
-func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
+func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route domain.ToolRoute) (domain.Decision, resumeOutcome) {
 	id, otherCookies, err := domain.ParseToolCookie(req.Cookie)
 	if err != nil {
-		return domain.ToolDeny(err)
+		return domain.ToolDeny(err), noLiveSession
 	}
 	s, ok, err := c.tools.LoadSession(ctx, id)
 	if err != nil {
-		return c.toolStoreFailed(ctx, err)
+		return c.toolStoreFailed(ctx, err), storeUnavailable
 	}
 	if !ok {
-		return toolSessionUnknown()
+		return toolSessionUnknown(), noLiveSession
 	}
 	now := c.now()
 	life, err := domain.CheckToolSession(s, route, now)
 	if err != nil {
-		return domain.ToolDeny(err)
+		return domain.ToolDeny(err), noLiveSession
 	}
 	return c.touchSession(ctx, id, s, now, life, otherCookies)
 }
@@ -181,19 +228,19 @@ func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route d
 // session that vanished between the load and the touch. Otherwise it writes
 // nothing: the load has just found the session, so one that was removed is
 // refused there.
-func (c *Checker) touchSession(ctx context.Context, id string, s domain.ToolSession, now time.Time, life domain.ToolSessionLife, otherCookies string) domain.Decision {
+func (c *Checker) touchSession(ctx context.Context, id string, s domain.ToolSession, now time.Time, life domain.ToolSessionLife, otherCookies string) (domain.Decision, resumeOutcome) {
 	if !s.NeedsTouch(now) {
-		return domain.ToolAllow(s.Subject, otherCookies, life.Left)
+		return domain.ToolAllow(s.Subject, otherCookies, life.Left), liveSession
 	}
 	s.LastUsedAt = now
 	ok, err := c.tools.TouchSession(ctx, id, s, life.Idle)
 	if err != nil {
-		return c.toolStoreFailed(ctx, err)
+		return c.toolStoreFailed(ctx, err), storeUnavailable
 	}
 	if !ok {
-		return toolSessionUnknown()
+		return toolSessionUnknown(), noLiveSession
 	}
-	return domain.ToolAllow(s.Subject, otherCookies, life.Left)
+	return domain.ToolAllow(s.Subject, otherCookies, life.Left), liveSession
 }
 
 func toolSessionUnknown() domain.Decision {

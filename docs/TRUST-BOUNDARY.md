@@ -179,7 +179,13 @@ catalog hosts:
   host with it. The gateway keeps no list of tool sessions, so it doesn't
   check ownership when it issues a code. It checks when the code is spent:
   the user must be the owner named on the tool's route, which the browser
-  can't influence.
+  can't influence. The code travels in the `__allodium_code` query
+  parameter, so every other parameter, `code` included, belongs to the tool
+  and reaches the pod. Because the workspace's sign-in URL may still carry
+  the code as `code`, the gateway also accepts `code` as a sign-in code, but
+  only from a browser with no live session on that host. With a live
+  session, `code` is the tool's own, an OAuth callback's say. If the session
+  store is down, the gateway answers 503 and spends nothing.
 - **The browser then holds a session cookie** that carries only an opaque
   random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. The
   session itself lives in Valkey, under a hash of the ID, and expires after
