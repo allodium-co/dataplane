@@ -74,6 +74,16 @@ func TestDecode_EveryRouteShape(t *testing.T) {
 	if got := toolRoute.GetRoute().GetUpgradeConfigs(); len(got) != 1 || got[0].GetUpgradeType() != "websocket" {
 		t.Errorf("tool route upgrade configs = %v, want websocket", got)
 	}
+	msd := toolRoute.GetRoute().GetMaxStreamDuration()
+	if got := msd.GetMaxStreamDuration().AsDuration(); got != domain.GatewayToolMaxStreamDuration {
+		t.Errorf("tool route max_stream_duration = %v, want %v", got, domain.GatewayToolMaxStreamDuration)
+	}
+	if got := msd.GetGrpcTimeoutHeaderMax().AsDuration(); got != domain.GatewayToolMaxStreamDuration {
+		t.Errorf("tool route grpc_timeout_header_max = %v, want %v", got, domain.GatewayToolMaxStreamDuration)
+	}
+	if got, want := toolRoute.GetRequestHeadersToRemove(), []string{domain.GatewayToolStreamDeadlineHeader}; !slices.Equal(got, want) {
+		t.Errorf("tool route request_headers_to_remove = %v, want %v", got, want)
+	}
 	authz, ok := toolRoute.GetTypedPerFilterConfig()["envoy.filters.http.ext_authz"]
 	if !ok {
 		t.Fatalf("tool route has no ext_authz per-filter config: %v", toolRoute.GetTypedPerFilterConfig())
@@ -213,6 +223,9 @@ func assertDecodedIdentityHost(t *testing.T, vh *routev3.VirtualHost, name strin
 		}
 		if got := r.GetRoute().GetUpgradeConfigs(); len(got) != 0 {
 			t.Errorf("identity route %d upgrade configs = %v, want none", i, got)
+		}
+		if got, want := r.GetRequestHeadersToRemove(), []string{domain.GatewayToolStreamDeadlineHeader}; !slices.Equal(got, want) {
+			t.Errorf("identity route %d request_headers_to_remove = %v, want %v", i, got, want)
 		}
 		js := compactJSON(t, r)
 		for _, want := range []string{

@@ -41,8 +41,9 @@ func wantToolVirtualHost(u ToolUpstream) map[string]any {
 		"name":    name,
 		"domains": []any{name + "." + testGatewayDomain},
 		"routes": []any{map[string]any{
-			"match": map[string]any{"prefix": "/"},
-			"route": wantToolRouteAction(name),
+			"match":                     map[string]any{"prefix": "/"},
+			"route":                     wantToolRouteAction(name),
+			"request_headers_to_remove": []any{"grpc-timeout"},
 			"typed_per_filter_config": map[string]any{"envoy.filters.http.ext_authz": map[string]any{
 				"@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
 				"check_settings": map[string]any{"context_extensions": map[string]any{
@@ -56,15 +57,21 @@ func wantToolVirtualHost(u ToolUpstream) map[string]any {
 }
 
 // wantToolRouteAction is the tool route's action: no request timeout, an
-// hour's idle timeout and a 12-hour cap on any stream, websockets upgraded.
+// hour's idle timeout, websockets upgraded, and any stream ended at the
+// deadline the verifier names, at most 12 hours, or at 12 hours when it
+// names none.
 func wantToolRouteAction(cluster string) map[string]any {
 	return map[string]any{
 		"cluster":             cluster,
 		"timeout":             "0s",
 		"idle_timeout":        "3600s",
 		"upgrade_configs":     []any{map[string]any{"upgrade_type": "websocket"}},
-		"max_stream_duration": map[string]any{"max_stream_duration": "43200s"},
+		"max_stream_duration": wantToolMaxStreamDuration(),
 	}
+}
+
+func wantToolMaxStreamDuration() map[string]any {
+	return map[string]any{"max_stream_duration": "43200s", "grpc_timeout_header_max": "43200s"}
 }
 
 // wantFrameHeaders is a virtual host's response_headers_to_add for the given
@@ -534,8 +541,9 @@ func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 		"name":    name,
 		"domains": []any{name + "." + testGatewayDomain},
 		"routes": []any{map[string]any{
-			"match": map[string]any{"prefix": "/"},
-			"route": wantToolRouteAction(name),
+			"match":                     map[string]any{"prefix": "/"},
+			"route":                     wantToolRouteAction(name),
+			"request_headers_to_remove": []any{"grpc-timeout"},
 			"typed_per_filter_config": toolFilters(u, map[string]any{
 				"tool_landing_url": "https://k-" + u.SessionID + "." + testGatewayDomain + "/_allodium/kernel/login",
 			}),
@@ -557,14 +565,16 @@ func wantIdentityVirtualHost(u ToolUpstream) map[string]any {
 		"domains": []any{name + "." + testGatewayDomain},
 		"routes": []any{
 			map[string]any{
-				"match":                   map[string]any{"path": "/_allodium/kernel/callback"},
-				"route":                   action,
-				"typed_per_filter_config": toolFilters(u, map[string]any{"tool_cookie_only": "true"}),
+				"match":                     map[string]any{"path": "/_allodium/kernel/callback"},
+				"route":                     action,
+				"request_headers_to_remove": []any{"grpc-timeout"},
+				"typed_per_filter_config":   toolFilters(u, map[string]any{"tool_cookie_only": "true"}),
 			},
 			map[string]any{
-				"match":                   map[string]any{"prefix": "/"},
-				"route":                   action,
-				"typed_per_filter_config": toolFilters(u, map[string]any{"tool_landing_path": "/_allodium/kernel/login"}),
+				"match":                     map[string]any{"prefix": "/"},
+				"route":                     action,
+				"request_headers_to_remove": []any{"grpc-timeout"},
+				"typed_per_filter_config":   toolFilters(u, map[string]any{"tool_landing_path": "/_allodium/kernel/login"}),
 			},
 		},
 		"response_headers_to_add": wantIdentityFrameHeaders(),
@@ -937,8 +947,9 @@ func TestRenderGatewayRoutes_ToolHostsRefuseFraming(t *testing.T) {
 }
 
 // Only the tool route holds a websocket open, so only it caps how long a
-// stream lasts, at the session's maximum age. The identity host's routes
-// have a request timeout instead.
+// stream lasts: at the deadline the verifier names, never more than the
+// session's maximum age. The identity host's routes have a request timeout
+// instead.
 func TestRenderGatewayRoutes_MaxStreamDurationOnlyOnTheToolRoute(t *testing.T) {
 	d, _ := renderTools(t,
 		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
@@ -953,13 +964,76 @@ func TestRenderGatewayRoutes_MaxStreamDurationOnlyOnTheToolRoute(t *testing.T) {
 				continue
 			}
 			capped = append(capped, vh["name"].(string))
-			if want := map[string]any{"max_stream_duration": "43200s"}; !reflect.DeepEqual(got, want) {
+			if want := wantToolMaxStreamDuration(); !reflect.DeepEqual(got, want) {
 				t.Errorf("virtual host %v max_stream_duration = %#v, want %#v", vh["name"], got, want)
 			}
 		}
 	}
 	if want := []string{"t-" + testToolA, "t-" + testToolB}; !slices.Equal(capped, want) {
 		t.Errorf("routes with max_stream_duration on %v, want only the tool routes %v", capped, want)
+	}
+}
+
+// The verifier names a stream's deadline in a header that is Envoy's alone:
+// every ext_authz-checked route of a tool session strips it before the
+// upstream sees it, and no other route does. The callback host's redirects
+// reach no upstream and run no check, and the warehouse, catalog and
+// default routes are untouched.
+func TestRenderGatewayRoutes_StreamDeadlineStrippedOnToolSessionRoutes(t *testing.T) {
+	if GatewayToolStreamDeadlineHeader != "grpc-timeout" {
+		t.Fatalf("stream deadline header = %q, Envoy reads grpc-timeout", GatewayToolStreamDeadlineHeader)
+	}
+	d, _ := renderTools(t,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	stripped := map[string]int{}
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		name := vh["name"].(string)
+		for _, r := range vh["routes"].([]any) {
+			got, ok := r.(map[string]any)["request_headers_to_remove"]
+			if !ok || !slices.Contains(got.([]any), any(GatewayToolStreamDeadlineHeader)) {
+				continue
+			}
+			stripped[name]++
+			if want := []any{GatewayToolStreamDeadlineHeader}; !reflect.DeepEqual(got, want) {
+				t.Errorf("virtual host %s request_headers_to_remove = %#v, want %#v", name, got, want)
+			}
+		}
+	}
+	want := map[string]int{"t-" + testToolA: 1, "k-" + testToolA: 2, "t-" + testToolB: 1}
+	if !reflect.DeepEqual(stripped, want) {
+		t.Errorf("routes stripping %s by virtual host = %v, want %v", GatewayToolStreamDeadlineHeader, stripped, want)
+	}
+}
+
+// The gateway's ext_authz filter clears the route cache after an allow that
+// changes a header, so the route is resolved again with the verifier's
+// headers in place. That leaves every request on the route it first matched
+// only while no route matches on a header the verifier can set or remove:
+// matching on :method alone is safe, since the verifier never changes it.
+func TestRenderGatewayRoutes_RoutesMatchOnNoHeaderButMethod(t *testing.T) {
+	d, _ := renderTools(t,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	methodMatchers := 0
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		for _, r := range vh["routes"].([]any) {
+			match, _ := r.(map[string]any)["match"].(map[string]any)
+			headers, _ := match["headers"].([]any)
+			for _, h := range headers {
+				name := h.(map[string]any)["name"]
+				if name != ":method" {
+					t.Errorf("virtual host %s has a route matching on header %v", vh["name"], name)
+					continue
+				}
+				methodMatchers++
+			}
+		}
+	}
+	if methodMatchers == 0 {
+		t.Fatal("no route matches on :method; the walk saw no header matchers at all")
 	}
 }
 

@@ -167,25 +167,27 @@ func (c *Checker) resumeSession(ctx context.Context, req domain.Request, route d
 		return toolSessionUnknown()
 	}
 	now := c.now()
-	ttl, err := domain.CheckToolSession(s, route, now)
+	life, err := domain.CheckToolSession(s, route, now)
 	if err != nil {
 		return domain.ToolDeny(err)
 	}
-	return c.touchSession(ctx, id, s, now, ttl, otherCookies)
+	return c.touchSession(ctx, id, s, now, life, otherCookies)
 }
 
-// touchSession records the use and resets the store's expiry to ttl. A
-// session that vanished between the load and the touch is refused.
-func (c *Checker) touchSession(ctx context.Context, id string, s domain.ToolSession, now time.Time, ttl time.Duration, otherCookies string) domain.Decision {
+// touchSession records the use, resets the store's expiry to the session's
+// idle lifetime, and allows the request with its streams ending at the
+// session's absolute end. A session that vanished between the load and the
+// touch is refused.
+func (c *Checker) touchSession(ctx context.Context, id string, s domain.ToolSession, now time.Time, life domain.ToolSessionLife, otherCookies string) domain.Decision {
 	s.LastUsedAt = now
-	ok, err := c.tools.TouchSession(ctx, id, s, ttl)
+	ok, err := c.tools.TouchSession(ctx, id, s, life.Idle)
 	if err != nil {
 		return c.toolStoreFailed(ctx, err)
 	}
 	if !ok {
 		return toolSessionUnknown()
 	}
-	return domain.ToolAllow(s.Subject, otherCookies)
+	return domain.ToolAllow(s.Subject, otherCookies, life.Left)
 }
 
 func toolSessionUnknown() domain.Decision {

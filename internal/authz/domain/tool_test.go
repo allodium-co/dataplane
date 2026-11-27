@@ -4,6 +4,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -94,13 +95,32 @@ func TestToolHostPrefixesMatchTheRouteRenderer(t *testing.T) {
 
 // The verifier checks a session only when a stream opens, so the route's
 // stream limits are what end a websocket the session no longer covers: a
-// silent one at the idle expiry, any one at the maximum age.
+// silent one at the idle expiry, any one at the maximum age at the latest.
 func TestToolSessionLifetimesMatchTheRouteRenderer(t *testing.T) {
 	if ToolSessionIdle != gateway.GatewayToolIdleTimeout {
 		t.Errorf("session idle expiry = %v, route renderer's idle timeout is %v", ToolSessionIdle, gateway.GatewayToolIdleTimeout)
 	}
 	if ToolSessionMaxAge != gateway.GatewayToolMaxStreamDuration {
 		t.Errorf("session maximum age = %v, route renderer's max stream duration is %v", ToolSessionMaxAge, gateway.GatewayToolMaxStreamDuration)
+	}
+}
+
+// The verifier names each allowed stream's deadline in a header the tool
+// route reads as one, capped at the route's grpc_timeout_header_max: the
+// name must be the one the route renderer strips, and the cap the session's
+// maximum age, the most the verifier ever names.
+func TestToolStreamDeadlineMatchesTheRouteRenderer(t *testing.T) {
+	if ToolStreamDeadlineHeader != gateway.GatewayToolStreamDeadlineHeader {
+		t.Errorf("stream deadline header = %q, route renderer uses %q", ToolStreamDeadlineHeader, gateway.GatewayToolStreamDeadlineHeader)
+	}
+	out, err := gateway.RenderGatewayRoutes("dp.example.com", "https://app.example.com", nil, nil,
+		[]gateway.ToolUpstream{{SessionID: toolSID, OwnerSub: toolOwner, Host: "nb.tools.svc.cluster.local", Port: 8888}})
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	want := `"grpc_timeout_header_max":"` + strconv.FormatInt(int64(ToolSessionMaxAge/time.Second), 10) + `s"`
+	if !strings.Contains(strings.Join(strings.Fields(string(out.RDS)), ""), want) {
+		t.Errorf("rendered routes do not carry %s:\n%s", want, out.RDS)
 	}
 }
 
@@ -545,13 +565,23 @@ func TestCheckToolSession(t *testing.T) {
 	cases := []struct {
 		name    string
 		session ToolSession
-		ttl     time.Duration
+		life    ToolSessionLife
 		want    Reason
 	}{
-		{name: "just created", session: fresh, ttl: time.Hour},
-		{name: "used a minute ago", session: at(3*time.Hour, time.Minute), ttl: time.Hour},
-		{name: "idle just under an hour", session: at(time.Hour, time.Hour-time.Second), ttl: time.Hour},
-		{name: "absolute expiry cuts the ttl short", session: at(11*time.Hour+50*time.Minute, time.Minute), ttl: 10 * time.Minute},
+		{name: "just created", session: fresh, life: ToolSessionLife{Idle: time.Hour, Left: 12 * time.Hour}},
+		{name: "used a minute ago", session: at(3*time.Hour, time.Minute), life: ToolSessionLife{Idle: time.Hour, Left: 9 * time.Hour}},
+		{name: "idle just under an hour", session: at(time.Hour, time.Hour-time.Second), life: ToolSessionLife{Idle: time.Hour, Left: 11 * time.Hour}},
+		{name: "absolute expiry cuts the idle lifetime short", session: at(11*time.Hour+50*time.Minute, time.Minute), life: ToolSessionLife{Idle: 10 * time.Minute, Left: 10 * time.Minute}},
+		{name: "ExpiresAt earlier than the maximum age ends it sooner", session: func() ToolSession {
+			s := at(time.Hour, 0)
+			s.ExpiresAt = testNow.Add(2 * time.Hour)
+			return s
+		}(), life: ToolSessionLife{Idle: time.Hour, Left: 2 * time.Hour}},
+		{name: "ExpiresAt later than the maximum age is ignored", session: func() ToolSession {
+			s := at(time.Hour, 0)
+			s.ExpiresAt = testNow.Add(48 * time.Hour)
+			return s
+		}(), life: ToolSessionLife{Idle: time.Hour, Left: 11 * time.Hour}},
 
 		{name: "another user's session", session: ToolSession{SessionID: toolSID, Subject: "user-7", CreatedAt: testNow, LastUsedAt: testNow, ExpiresAt: testNow.Add(time.Hour)}, want: ReasonToolOwnerMismatch},
 		{name: "another tool session's session", session: ToolSession{SessionID: "s2", Subject: toolOwner, CreatedAt: testNow, LastUsedAt: testNow, ExpiresAt: testNow.Add(time.Hour)}, want: ReasonToolSessionMismatch},
@@ -571,10 +601,10 @@ func TestCheckToolSession(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ttl, err := CheckToolSession(tc.session, route, testNow)
+			life, err := CheckToolSession(tc.session, route, testNow)
 			wantReason(t, err, tc.want)
-			if ttl != tc.ttl {
-				t.Fatalf("ttl = %v, want %v", ttl, tc.ttl)
+			if life != tc.life {
+				t.Fatalf("life = %+v, want %+v", life, tc.life)
 			}
 		})
 	}
@@ -583,20 +613,20 @@ func TestCheckToolSession(t *testing.T) {
 func TestToolAllow(t *testing.T) {
 	credentials := []string{"authorization", "dpop", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"}
 
-	d := ToolAllow(toolOwner, "a=1; b=2")
+	d := ToolAllow(toolOwner, "a=1; b=2", time.Hour)
 	if !d.Allow || d.Status != 0 || d.Reason != "" || d.Subject != toolOwner || d.ResponseHeaders != nil {
 		t.Fatalf("decision = %+v", d)
 	}
-	if len(d.SetHeaders) != 1 || d.SetHeaders["cookie"] != "a=1; b=2" {
-		t.Fatalf("SetHeaders = %v, want only the other cookies", d.SetHeaders)
+	if want := map[string]string{"cookie": "a=1; b=2", "grpc-timeout": "3600000m"}; !reflect.DeepEqual(d.SetHeaders, want) {
+		t.Fatalf("SetHeaders = %v, want %v", d.SetHeaders, want)
 	}
 	if !slices.Equal(d.RemoveHeaders, credentials) {
 		t.Fatalf("RemoveHeaders = %v, want %v", d.RemoveHeaders, credentials)
 	}
 
-	d = ToolAllow(toolOwner, "")
-	if d.SetHeaders != nil {
-		t.Fatalf("SetHeaders = %v, want none", d.SetHeaders)
+	d = ToolAllow(toolOwner, "", time.Hour)
+	if want := map[string]string{"grpc-timeout": "3600000m"}; !reflect.DeepEqual(d.SetHeaders, want) {
+		t.Fatalf("SetHeaders = %v, want %v", d.SetHeaders, want)
 	}
 	if want := append(slices.Clone(credentials), "cookie"); !slices.Equal(d.RemoveHeaders, want) {
 		t.Fatalf("RemoveHeaders = %v, want %v", d.RemoveHeaders, want)
@@ -604,8 +634,70 @@ func TestToolAllow(t *testing.T) {
 
 	// Each decision owns its slice: appending to one must not reach another.
 	d.RemoveHeaders[0] = "mutated"
-	if ToolAllow(toolOwner, "").RemoveHeaders[0] != "authorization" {
+	if ToolAllow(toolOwner, "", time.Hour).RemoveHeaders[0] != "authorization" {
 		t.Fatal("ToolAllow shares its header list between decisions")
+	}
+}
+
+// Envoy ends every stream a tool request opens after the deadline the
+// verifier names: whole milliseconds, never 0 for a live session, since 0
+// ends the stream at once, and never more than 8 digits, which Envoy would
+// fail to parse and replace with the route's 12 hours.
+func TestToolAllowStreamDeadline(t *testing.T) {
+	cases := []struct {
+		name string
+		left time.Duration
+		want string
+	}{
+		{name: "fresh session", left: ToolSessionMaxAge, want: "43200000m"},
+		{name: "near its end", left: 90 * time.Second, want: "90000m"},
+		{name: "rounds a part millisecond up", left: 90*time.Second + time.Microsecond, want: "90001m"},
+		{name: "under a millisecond left", left: time.Nanosecond, want: "1m"},
+		{name: "CreatedAt ahead of this replica's clock", left: ToolSessionMaxAge + time.Minute, want: "43200000m"},
+		{name: "nothing left", left: 0, want: "0m"},
+		{name: "past its end", left: -time.Second, want: "0m"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, cookies := range []string{"", "a=1"} {
+				d := ToolAllow(toolOwner, cookies, tc.left)
+				if got := d.SetHeaders[ToolStreamDeadlineHeader]; got != tc.want {
+					t.Errorf("cookies %q: %s = %q, want %q", cookies, ToolStreamDeadlineHeader, got, tc.want)
+				}
+				if slices.Contains(d.RemoveHeaders, ToolStreamDeadlineHeader) {
+					t.Errorf("cookies %q: %s is both set and removed: %v", cookies, ToolStreamDeadlineHeader, d.RemoveHeaders)
+				}
+			}
+		})
+	}
+}
+
+// The deadline the verifier names for a session is the time to its
+// absolute end, not the idle lifetime the store keeps it for.
+func TestToolAllowStreamDeadlineFromCheckToolSession(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner}
+	cases := []struct {
+		name    string
+		created time.Time
+		expires time.Time
+		want    string
+	}{
+		{name: "fresh session", created: testNow, expires: testNow.Add(ToolSessionMaxAge), want: "43200000m"},
+		{name: "90s before the maximum age", created: testNow.Add(90*time.Second - ToolSessionMaxAge), expires: testNow.Add(90 * time.Second), want: "90000m"},
+		{name: "ExpiresAt earlier than the maximum age", created: testNow, expires: testNow.Add(5 * time.Minute), want: "300000m"},
+		{name: "CreatedAt ahead of this replica's clock", created: testNow.Add(time.Minute), expires: testNow.Add(time.Minute + ToolSessionMaxAge), want: "43200000m"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := ToolSession{SessionID: toolSID, Subject: toolOwner, CreatedAt: tc.created, LastUsedAt: testNow, ExpiresAt: tc.expires}
+			life, err := CheckToolSession(s, route, testNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ToolAllow(toolOwner, "", life.Left).SetHeaders[ToolStreamDeadlineHeader]; got != tc.want {
+				t.Fatalf("%s = %q, want %q", ToolStreamDeadlineHeader, got, tc.want)
+			}
+		})
 	}
 }
 

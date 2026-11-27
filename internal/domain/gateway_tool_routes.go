@@ -33,10 +33,20 @@ const (
 	// GatewayToolIdleTimeout ends a stream, websocket included, that has been
 	// silent for an hour, the session's idle expiry.
 	GatewayToolIdleTimeout = time.Hour
-	// GatewayToolMaxStreamDuration ends any stream, websocket included, once
-	// it has been open for the session's maximum age, however busy it is, so
-	// no stream outlives a session by more than that age.
+	// GatewayToolMaxStreamDuration is the session's maximum age, and the
+	// most any stream on the tool route may last, however busy it is. On
+	// each request it allows, the verifier names the session's remaining
+	// lifetime in GatewayToolStreamDeadlineHeader, and Envoy ends the
+	// stream, websocket included, when that runs out: so a stream ends with
+	// the session that let it in. Envoy caps the header's value at this
+	// age, and a request without the header gets this age.
 	GatewayToolMaxStreamDuration = 12 * time.Hour
+	// GatewayToolStreamDeadlineHeader is the request header the verifier
+	// names a stream's deadline in. Envoy reads it as one on the tool route
+	// only, and every ext_authz-checked route of a tool session strips it
+	// before the request goes upstream, so neither the tool pod nor the
+	// identity container receives it.
+	GatewayToolStreamDeadlineHeader = "grpc-timeout"
 )
 
 // Every tool session's hosts refuse to be framed by any other origin. Each
@@ -257,13 +267,17 @@ func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 	toTool := route{
 		Match: routeMatch{Prefix: "/"},
 		Action: &routeAction{
-			Cluster:           name,
-			Timeout:           gatewayToolRouteTimeout,
-			IdleTimeout:       gatewayDuration(GatewayToolIdleTimeout),
-			UpgradeConfigs:    []upgradeConfig{{UpgradeType: gatewayToolUpgradeType}},
-			MaxStreamDuration: &maxStreamDuration{MaxStreamDuration: gatewayDuration(GatewayToolMaxStreamDuration)},
+			Cluster:        name,
+			Timeout:        gatewayToolRouteTimeout,
+			IdleTimeout:    gatewayDuration(GatewayToolIdleTimeout),
+			UpgradeConfigs: []upgradeConfig{{UpgradeType: gatewayToolUpgradeType}},
+			MaxStreamDuration: &maxStreamDuration{
+				MaxStreamDuration:    gatewayDuration(GatewayToolMaxStreamDuration),
+				GrpcTimeoutHeaderMax: gatewayDuration(GatewayToolMaxStreamDuration),
+			},
 		},
-		TypedPerFilterConfig: gatewayToolRouteFilters(t, landing),
+		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
+		TypedPerFilterConfig:   gatewayToolRouteFilters(t, landing),
 	}
 	return virtualHost{
 		Name:                 name,
@@ -303,7 +317,8 @@ func gatewayToolLandingURL(domain, sessionID string) string {
 // its own responses.
 //
 // Neither route caps how long a stream lasts: each has a request timeout,
-// and neither upgrades to a websocket.
+// and neither upgrades to a websocket. Both strip the stream deadline the
+// verifier sets, which only the tool route reads.
 //
 // The kernel callback comes first and is cookie-only, so the IdP's "code"
 // passes through to the container. Every other path may redeem a sign-in
@@ -312,14 +327,16 @@ func gatewayToolLandingURL(domain, sessionID string) string {
 func gatewayToolIdentityVirtualHost(domain string, t ToolUpstream) virtualHost {
 	name := ToolIdentityHostPrefix + t.SessionID
 	callback := route{
-		Match:                routeMatch{Path: ToolKernelCallbackPath},
-		Action:               &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
-		TypedPerFilterConfig: gatewayToolRouteFilters(t, map[string]string{GatewayToolCookieOnlyKey: "true"}),
+		Match:                  routeMatch{Path: ToolKernelCallbackPath},
+		Action:                 &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
+		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
+		TypedPerFilterConfig:   gatewayToolRouteFilters(t, map[string]string{GatewayToolCookieOnlyKey: "true"}),
 	}
 	rest := route{
-		Match:                routeMatch{Prefix: "/"},
-		Action:               &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
-		TypedPerFilterConfig: gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelLoginPath}),
+		Match:                  routeMatch{Prefix: "/"},
+		Action:                 &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
+		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
+		TypedPerFilterConfig:   gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelLoginPath}),
 	}
 	return virtualHost{
 		Name:                 name,
@@ -327,6 +344,15 @@ func gatewayToolIdentityVirtualHost(domain string, t ToolUpstream) virtualHost {
 		Routes:               []route{callback, rest},
 		ResponseHeadersToAdd: gatewayFrameHeaders(gatewayToolIdentityFrameAncestors, gatewayToolIdentityFrameOptions),
 	}
+}
+
+// gatewayToolRequestHeadersToRemove is what every ext_authz-checked route of
+// a tool session strips before forwarding: the stream deadline the verifier
+// set for Envoy, which is no business of the upstream's. The router removes
+// it as it forwards, after Envoy has set the stream's deadline from it.
+// Each route gets its own slice.
+func gatewayToolRequestHeadersToRemove() []string {
+	return []string{GatewayToolStreamDeadlineHeader}
 }
 
 // gatewayToolRouteFilters names the session and its owner to the verifier,
