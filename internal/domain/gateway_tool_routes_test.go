@@ -1007,6 +1007,36 @@ func TestRenderGatewayRoutes_StreamDeadlineStrippedOnToolSessionRoutes(t *testin
 	}
 }
 
+// The gateway's ext_authz filter clears the route cache after an allow that
+// changes a header, so the route is resolved again with the verifier's
+// headers in place. That leaves every request on the route it first matched
+// only while no route matches on a header the verifier can set or remove:
+// matching on :method alone is safe, since the verifier never changes it.
+func TestRenderGatewayRoutes_RoutesMatchOnNoHeaderButMethod(t *testing.T) {
+	d, _ := renderTools(t,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	methodMatchers := 0
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		for _, r := range vh["routes"].([]any) {
+			match, _ := r.(map[string]any)["match"].(map[string]any)
+			headers, _ := match["headers"].([]any)
+			for _, h := range headers {
+				name := h.(map[string]any)["name"]
+				if name != ":method" {
+					t.Errorf("virtual host %s has a route matching on header %v", vh["name"], name)
+					continue
+				}
+				methodMatchers++
+			}
+		}
+	}
+	if methodMatchers == 0 {
+		t.Fatal("no route matches on :method; the walk saw no header matchers at all")
+	}
+}
+
 func TestGatewayDuration(t *testing.T) {
 	cases := map[time.Duration]string{
 		0:                            "0s",
