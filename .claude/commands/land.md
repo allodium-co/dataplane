@@ -101,9 +101,11 @@ deploy produces or needs a running node to show:
 - charts and the umbrellas — `charts/`, `deployments/common/`: values,
   templates, image refs, env from the chart, Helm hooks. The CRDs under
   `charts/allodium-agent/crds` are the exception: envtest installs exactly
-  those files, so a schema change alone takes a symptom test; how the module
-  applies them on install and upgrade (`modules/crds`, `schema-revision`) is
-  deploy-class;
+  those files, so a schema change alone takes a symptom test. The mirrored
+  copy under `terraform/modules/data-plane/modules/crds/crds` and the
+  `schema-revision` bump that `scripts/check-crds.sh` requires with it don't
+  make it deploy-class; a change to how `modules/crds` applies them on
+  install and upgrade, its `.tf`, does;
 - Terraform — the module and roots under `terraform/`, including the
   `harness/e2e-local` root `make up-tenant` applies;
 - a tenant's install and upgrade — `make up-tenant`, and an upgrade over a
@@ -111,12 +113,20 @@ deploy produces or needs a running node to show:
 - Kubernetes RBAC — the agent's Role, bindings and ServiceAccount, proven by
   `verify-agent-rbac`;
 - NetworkPolicy and default-deny egress — `verify-egress-lockdown`,
-  `verify-catalog-credentials-lockdown`. On kind's CNI (kindnet), traffic from
-  a pod to its own node escapes NetworkPolicy, so these show a policy that
-  blocks too much, not every one that blocks too little;
+  `verify-catalog-credentials-lockdown`. On kind's CNI (kindnet), a pod's
+  traffic to its own node — the API server, the kubelet — is never evaluated
+  by NetworkPolicy, so on kind these targets prove neither that such traffic
+  is blocked nor that a missing allow rule for it would break anything. They
+  are real evidence only for traffic that leaves the node;
 - the catalog credentials as installed and their grants —
   `verify-catalog-credentials`;
 - the images — `images/` and the agent's Dockerfile: what a pod actually runs;
+- the cluster scripts and the Makefile's cluster targets — `up-tenant`,
+  `verify-*`, `build-dataplane-images`, `prune-dataplane-images`, and the
+  scripts they run (`scripts/tenant-tf.sh`, `scripts/verify-*.sh`,
+  `scripts/prune-dataplane-images.sh`, `scripts/kind-image-digest.sh`,
+  `scripts/local-chart-registry.sh`, `scripts/local-dataplane-cert.sh`): they
+  can only be shown working by running them on the stack;
 - anything that crosses planes — behaviour only the real control plane, its
   TLS agent gateway, or a running warehouse or Spark pod can show.
 
@@ -350,7 +360,7 @@ question can only be answered by the live branch, write the commands that
 answer it and take the lock again for that one run. A failed check means the
 PR is not ready: treat it like a **BLOCK** in step 5.
 
-**f. Record the evidence** — after releasing, for a stack proof. Add a
+**f. Record the evidence** — after releasing, when it was a stack proof. Add a
 **Proof** section to the PR body and the Linear issue. It opens with which
 proof this is and why: the symptom from **a**, and for a stack proof the
 deploy-class path that required it. Then, by kind:
