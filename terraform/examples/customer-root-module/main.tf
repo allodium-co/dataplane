@@ -22,6 +22,16 @@ provider "helm" {
   }
 }
 
+# The cluster's CRDs, shared by every tenant on it. This example puts one
+# tenant on its cluster, so it applies them too. With several tenants on one
+# cluster, move this block to a cluster-level root applied before them, and
+# never into a root applied once per tenant: destroying it deletes every
+# tenant's ClusterSpecs. Keep its version equal to data_plane's.
+module "crds" {
+  source  = "allodium-co/allodium-dataplane/kubernetes//modules/crds"
+  version = "0.1.0"
+}
+
 module "data_plane" {
   # TODO(ALL-159): resolves once the module is listed on the public Terraform
   # Registry. source/version can't reference a variable (Terraform requires
@@ -62,4 +72,8 @@ module "data_plane" {
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls
+
+  # The module refuses to upgrade over CRDs older than it needs, and reads
+  # them only after module.crds has applied them.
+  depends_on = [module.crds]
 }

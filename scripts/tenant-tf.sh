@@ -34,7 +34,10 @@
 # apply needs the controlplane's agent-gateway certificate
 # ($CONTROLPLANE_DIR/.tls/agent-gateway/tls.crt) and mkcert's root CA, which
 # make up the control-plane CA bundle, and issues the gateway's TLS certificate
-# with scripts/local-dataplane-cert.sh once Terraform is done.
+# with scripts/local-dataplane-cert.sh once Terraform is done. Before
+# Terraform runs, it applies this checkout's CRDs (charts/allodium-agent/crds,
+# read with yq) to the cluster, unless the cluster's are newer. destroy never
+# touches the CRDs.
 set -euo pipefail
 
 usage="usage: scripts/tenant-tf.sh apply|destroy"
@@ -217,6 +220,41 @@ fi
 
 tf() { terraform -chdir="$TF_ROOT" "$@"; }
 
+# The CRDs are cluster-scoped and shared by every tenant in the cluster, so the
+# harness owns them, not a tenant's Terraform state, which a down-tenant would
+# destroy along with every other tenant's ClusterSpecs. Helm installs a chart's
+# crds/ on a first install only, and the module refuses to upgrade over an older
+# schema, so they are applied here before every apply. They come from
+# REPO_ROOT, the checkout whose charts are deployed, never from TF_ROOT, which
+# may be another checkout's harness. A CRD whose revision in the cluster is
+# higher than this checkout's is left alone: other checkouts deploy into the
+# same cluster, and applying an older schema would prune fields from their
+# tenants' ClusterSpecs.
+CRD_REVISION_ANNOTATION="lakehouse.allodium.dev/schema-revision"
+apply_crds() {
+  local f name want have
+  command -v yq >/dev/null 2>&1 \
+    || die "yq not found (https://github.com/mikefarah/yq); it reads the CRDs' schema revisions"
+  for f in "$REPO_ROOT"/charts/allodium-agent/crds/*.yaml; do
+    [ -f "$f" ] || die "no CRDs found in $REPO_ROOT/charts/allodium-agent/crds"
+    name="$(yq '.metadata.name' "$f")"
+    want="$(yq ".metadata.annotations.\"$CRD_REVISION_ANNOTATION\" // \"\"" "$f")"
+    [[ "$want" =~ ^[1-9][0-9]*$ ]] \
+      || die "$f: metadata.annotations.\"$CRD_REVISION_ANNOTATION\" must be a positive integer, got '$want'"
+    # jsonpath needs the dots in the annotation key escaped. Missing or not a
+    # number means a CRD from before revisions, or none yet: revision 0.
+    have="$(kubectl --context "$KUBE_CONTEXT" get crd "$name" --ignore-not-found \
+      -o jsonpath="{.metadata.annotations.${CRD_REVISION_ANNOTATION//./\\.}}")"
+    [[ "$have" =~ ^[0-9]+$ ]] || have=0
+    if [ "$have" -gt "$want" ]; then
+      echo "==> CRD $name is at schema revision $have in $KUBE_CONTEXT, newer than this checkout's $want; leaving it"
+      continue
+    fi
+    kubectl --context "$KUBE_CONTEXT" apply --server-side --force-conflicts \
+      --field-manager=allodium-dataplane-crds -f "$f"
+  done
+}
+
 unset TF_WORKSPACE
 tf init -input=false >/dev/null
 
@@ -233,6 +271,7 @@ case "$action" in
       live_agent_image="$(kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" get deployment/agent \
         --ignore-not-found -o jsonpath='{.spec.template.spec.containers[?(@.name=="agent")].image}')"
     fi
+    apply_crds
     # TF_WORKSPACE pins this run to the tenant's state even if another run
     # selects a different workspace meanwhile.
     TF_WORKSPACE="$TENANT" tf apply "${args[@]}"
@@ -256,6 +295,7 @@ case "$action" in
     echo "==> Tenant $TENANT is up. Namespaces: $storage_ns, $compute_ns"
     ;;
   destroy)
+    # Never the CRDs: deleting them deletes every tenant's ClusterSpecs.
     tf workspace select "$TENANT" || die "no Terraform workspace for tenant $TENANT"
     TF_WORKSPACE="$TENANT" tf destroy "${args[@]}"
     tf workspace select default

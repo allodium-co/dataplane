@@ -32,7 +32,8 @@ if touched '\.go$|(^|/)go\.(mod|sum)$'; then
   run golangci-lint run --new-from-rev="${LINT_BASE:-main}" ./...
 fi
 touched '^(charts|deployments)/' && run .claude/scripts/gate.sh helm
-touched '^terraform/' && run .claude/scripts/gate.sh tf
+# The chart's CRDs are checked against the module's copy in the tf section.
+touched '^terraform/|^charts/allodium-agent/crds/' && run .claude/scripts/gate.sh tf
 touched '^images/marimo/' && run .claude/scripts/gate.sh py
 touched '\.sh$|^\.github/' && run .claude/scripts/gate.sh lint
 
