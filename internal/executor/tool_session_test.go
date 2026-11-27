@@ -173,7 +173,7 @@ func TestEnsureToolSessionRunning_CreatesVolumePodAndService(t *testing.T) {
 	s, tool := validToolSpec(), mustResolve(t, validToolSpec())
 	for name, pair := range map[string][2]any{
 		"claim":   {claim, roundTripJSON(t, domain.RenderToolVolumeClaim(s, tool, toolNamespace))},
-		"pod":     {pod, roundTripJSON(t, domain.RenderToolPod(s, tool, toolNamespace, "dp.example.com"))},
+		"pod":     {pod, roundTripJSON(t, domain.RenderToolPod(s, tool, domain.ToolPodContext{Namespace: toolNamespace, GatewayDomain: "dp.example.com"}))},
 		"service": {svc, roundTripJSON(t, domain.RenderToolService(s, tool, toolNamespace))},
 	} {
 		if !reflect.DeepEqual(pair[0], pair[1]) {
@@ -189,6 +189,113 @@ func mustResolve(t *testing.T, s domain.ToolSessionSpec) domain.ResolvedTool {
 		t.Fatalf("Resolve: %v", err)
 	}
 	return r
+}
+
+// toolIdentityCfg is toolCfg with an identity on the marimo tool, the
+// kernel settings it needs, and the agent settings its kernel signs in
+// with.
+func toolIdentityCfg() Config {
+	cfg := toolCfg()
+	cfg.WorkspaceID = "ws-1"
+	cfg.TrinoJWTIssuer = "https://idp.example.com/realms/acme"
+	cfg.TrinoJWTAudience = "allodium-dataplane"
+	cfg.ToolCatalog.Kernel = domain.ToolKernel{TokenURL: "http://gateway-idp:9194/token"}
+	e := cfg.ToolCatalog.Catalog["marimo"]
+	e.Identity = &domain.ToolIdentity{Command: []string{"identity"}, Port: 8091, SignerPort: 8092, RunAsUser: 1001}
+	cfg.ToolCatalog.Catalog["marimo"] = e
+	return cfg
+}
+
+// A tool with an identity gets a pod with its identity container, rendered
+// from the agent's workspace, issuer and audience, and a Service that
+// exposes the identity's port.
+func TestEnsureToolSessionRunning_Identity(t *testing.T) {
+	cfg := toolIdentityCfg()
+	f := startFake(http.StatusOK)
+	if err := newWithClient(cfg, f).EnsureToolSessionRunning(context.Background(), validToolSpec()); err != nil {
+		t.Fatalf("EnsureToolSessionRunning: %v", err)
+	}
+	if want := []string{toolPodsPath, toolServicesPath}; !reflect.DeepEqual(f.posts, want) {
+		t.Fatalf("posts = %v, want %v", f.posts, want)
+	}
+	s := validToolSpec()
+	tool, err := cfg.ToolCatalog.Resolve(s)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	podCtx := domain.ToolPodContext{
+		Namespace: toolNamespace, GatewayDomain: "dp.example.com",
+		WorkspaceID: "ws-1", Issuer: "https://idp.example.com/realms/acme", Audience: "allodium-dataplane",
+	}
+	var pod, svc map[string]any
+	for i, v := range []*map[string]any{&pod, &svc} {
+		if err := json.Unmarshal(f.postBodies[i], v); err != nil {
+			t.Fatalf("decode POST %d: %v", i, err)
+		}
+	}
+	if want := roundTripJSON(t, domain.RenderToolPod(s, tool, podCtx)); !reflect.DeepEqual(pod, want) {
+		t.Errorf("pod body = %v\nwant the domain render %v", pod, want)
+	}
+	if want := roundTripJSON(t, domain.RenderToolService(s, tool, toolNamespace)); !reflect.DeepEqual(svc, want) {
+		t.Errorf("service body = %v\nwant the domain render %v", svc, want)
+	}
+	containers, _ := pod["spec"].(map[string]any)["containers"].([]any)
+	if len(containers) != 2 {
+		t.Errorf("pod has %d containers, want the tool and its identity", len(containers))
+	}
+	if !strings.Contains(string(f.postBodies[0]), `"dataplane-kernel-ws-1"`) {
+		t.Errorf("pod does not name the workspace's kernel client: %s", f.postBodies[0])
+	}
+}
+
+// A tool with an identity is refused, before any Kubernetes call, while the
+// agent lacks a setting its kernel signs in with. A tool without one needs
+// none of them (toolCfg sets none).
+func TestEnsureToolSessionRunning_IdentityNeedsAgentSettings(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(*Config)
+		wantErr string
+	}{
+		{name: "no workspace", mutate: func(c *Config) { c.WorkspaceID = "" }, wantErr: "needs WORKSPACE_ID set"},
+		{name: "no issuer", mutate: func(c *Config) { c.TrinoJWTIssuer = "" }, wantErr: "needs TRINO_JWT_ISSUER set"},
+		{name: "no audience", mutate: func(c *Config) { c.TrinoJWTAudience = "" }, wantErr: "needs TRINO_JWT_AUDIENCE set"},
+		{
+			name:    "none of them",
+			mutate:  func(c *Config) { c.WorkspaceID, c.TrinoJWTIssuer, c.TrinoJWTAudience = "", "", "" },
+			wantErr: `tool "marimo" signs its kernel in, which needs WORKSPACE_ID, TRINO_JWT_ISSUER, TRINO_JWT_AUDIENCE set on the agent`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := toolIdentityCfg()
+			tc.mutate(&cfg)
+			f := &fakeK8s{}
+			err := newWithClient(cfg, f).EnsureToolSessionRunning(context.Background(), validToolSpec())
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want one containing %q", err, tc.wantErr)
+			}
+			if len(f.gets)+len(f.posts) != 0 {
+				t.Errorf("gets = %v, posts = %v; want no Kubernetes call", f.gets, f.posts)
+			}
+		})
+	}
+}
+
+// A broken identity in the catalog is refused by Resolve, so the session
+// gets an error and nothing is created.
+func TestEnsureToolSessionRunning_BrokenIdentityCreatesNothing(t *testing.T) {
+	cfg := toolIdentityCfg()
+	e := cfg.ToolCatalog.Catalog["marimo"]
+	e.Identity.RunAsUser = e.RunAsUser
+	f := &fakeK8s{}
+	err := newWithClient(cfg, f).EnsureToolSessionRunning(context.Background(), validToolSpec())
+	if err == nil || !strings.Contains(err.Error(), "identity: runAsUser") {
+		t.Fatalf("err = %v, want the identity's runAsUser refused", err)
+	}
+	if len(f.gets)+len(f.posts) != 0 {
+		t.Errorf("gets = %v, posts = %v; want no Kubernetes call", f.gets, f.posts)
+	}
 }
 
 func roundTripJSON(t *testing.T, v any) map[string]any {

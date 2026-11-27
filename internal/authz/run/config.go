@@ -1,8 +1,9 @@
 // Package run is the auth gateway's composition root: it reads the
 // environment, wires the key source, the replay store and the checker
 // behind the ext_authz gRPC server, serves health probes and, with the
-// catalog identity sync, the catalog list and the IdP groups. It is the testable body of
-// cmd/authz, which go test never executes.
+// catalog identity sync, the catalog list and the IdP groups, and, when
+// configured, the tool pods' route to the IdP's token endpoint. It is the
+// testable body of cmd/authz, which go test never executes.
 package run
 
 import (
@@ -16,6 +17,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
+	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 )
 
@@ -29,6 +31,9 @@ const (
 	// list and the groups endpoint trust that Envoy in this pod already
 	// verified the request.
 	defaultCatalogsAddr = "127.0.0.1:9193"
+	// defaultKernelIdPAddr listens on the pod network: its clients are tool
+	// pods, and the NetworkPolicy admits nothing else to it.
+	defaultKernelIdPAddr = ":9194"
 )
 
 // Config is everything the gateway reads from its environment.
@@ -40,7 +45,8 @@ type Config struct {
 	JWKSURI  string
 	JWKSJSON string
 	// JWKSCAFile is an optional PEM bundle that replaces the system roots
-	// for the JWKSURI fetch.
+	// for the JWKSURI fetch and, the IdP being the same, for the kernel IdP
+	// route's token requests.
 	JWKSCAFile string
 
 	ValkeyAddr     string
@@ -51,6 +57,31 @@ type Config struct {
 
 	// IdentitySync is the catalog identity sync; its zero value disables it.
 	IdentitySync IdentitySyncConfig
+
+	// KernelIdP is the tool pods' route to the IdP's token endpoint; its
+	// zero value disables it.
+	KernelIdP KernelIdPConfig
+}
+
+// kernelIdPVars must be set together to enable the kernel IdP route.
+var kernelIdPVars = []string{"AUTHZ_KERNEL_CLIENT_ID", "AUTHZ_KERNEL_TOKEN_ENDPOINT"}
+
+// KernelIdPConfig enables the route through which a tool pod's identity
+// container redeems its authorization code and refreshes its access token
+// at the IdP. Set both ClientID and TokenEndpoint, or neither.
+type KernelIdPConfig struct {
+	// ClientID is the workspace's public kernel client, the only client the
+	// route relays for.
+	ClientID string
+	// TokenEndpoint is the IdP's https token endpoint.
+	TokenEndpoint string
+	// Addr is the address the route listens on.
+	Addr string
+}
+
+// Enabled reports whether the route is configured.
+func (c KernelIdPConfig) Enabled() bool {
+	return c.ClientID != "" && c.TokenEndpoint != ""
 }
 
 // identitySyncVars must be set together to enable the catalog identity sync.
@@ -110,6 +141,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		GRPCAddr:       l.hostPort("AUTHZ_GRPC_ADDR", defaultGRPCAddr),
 		HealthAddr:     l.hostPort("AUTHZ_HEALTH_ADDR", defaultHealthAddr),
 		IdentitySync:   l.identitySync(),
+		KernelIdP:      l.kernelIdP(),
 	}
 	l.check(validateKeySource(cfg))
 	if len(l.errs) == 0 {
@@ -124,20 +156,27 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 }
 
 // validateKeySource requires exactly one key source, an https jwks_uri, and
-// a CA bundle only where it is used.
+// a CA bundle only where it is used: the jwks_uri fetch or the kernel IdP
+// route.
 func validateKeySource(cfg Config) error {
 	switch {
 	case cfg.JWKSURI != "" && cfg.JWKSJSON != "":
 		return errors.New("set only one of AUTHZ_JWKS_URI and AUTHZ_JWKS_JSON")
 	case cfg.JWKSURI == "" && cfg.JWKSJSON == "":
 		return errors.New("one of AUTHZ_JWKS_URI and AUTHZ_JWKS_JSON is required")
-	case cfg.JWKSCAFile != "" && cfg.JWKSURI == "":
-		return errors.New("AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI")
+	case caFileUnused(cfg):
+		return errors.New("AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI or AUTHZ_KERNEL_TOKEN_ENDPOINT")
 	case cfg.JWKSURI != "":
 		return wrap("AUTHZ_JWKS_URI", jwks.ValidateURI(cfg.JWKSURI))
 	default:
 		return nil
 	}
+}
+
+// caFileUnused reports whether a CA bundle is set that nothing fetches
+// through.
+func caFileUnused(cfg Config) bool {
+	return cfg.JWKSCAFile != "" && cfg.JWKSURI == "" && !cfg.KernelIdP.Enabled()
 }
 
 // identitySync reads the catalog identity sync settings: all of
@@ -162,6 +201,31 @@ func (l *loader) identitySync() IdentitySyncConfig {
 		c.CatalogsAddr = l.loopbackAddr("AUTHZ_CATALOGS_ADDR", defaultCatalogsAddr)
 		c.CatalogAdminGroup = l.groupName("AUTHZ_CATALOG_ADMIN_GROUP")
 	}
+	return c
+}
+
+// kernelIdP reads the kernel IdP route's settings: both of kernelIdPVars,
+// or neither and no listen address.
+func (l *loader) kernelIdP() KernelIdPConfig {
+	missing := l.missing(kernelIdPVars)
+	switch {
+	case len(missing) == len(kernelIdPVars):
+		if l.get("AUTHZ_KERNEL_IDP_ADDR") != "" {
+			l.check(errors.New("AUTHZ_KERNEL_IDP_ADDR is only used with the kernel IdP route (AUTHZ_KERNEL_CLIENT_ID)"))
+		}
+		return KernelIdPConfig{}
+	case len(missing) > 0:
+		l.check(fmt.Errorf("the kernel IdP route needs %s together; missing %s",
+			strings.Join(kernelIdPVars, ", "), strings.Join(missing, ", ")))
+		return KernelIdPConfig{}
+	}
+	c := KernelIdPConfig{
+		ClientID:      l.get("AUTHZ_KERNEL_CLIENT_ID"),
+		TokenEndpoint: l.get("AUTHZ_KERNEL_TOKEN_ENDPOINT"),
+		Addr:          l.hostPort("AUTHZ_KERNEL_IDP_ADDR", defaultKernelIdPAddr),
+	}
+	l.check(wrap("AUTHZ_KERNEL_CLIENT_ID", kernelidp.ValidateClientID(c.ClientID)))
+	l.check(wrap("AUTHZ_KERNEL_TOKEN_ENDPOINT", kernelidp.ValidateTokenEndpoint(c.TokenEndpoint)))
 	return c
 }
 

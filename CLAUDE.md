@@ -31,7 +31,7 @@ the same things.** A check added to one goes into the other, except the docker
 builds, which run only in CI.
 
 ```bash
-.claude/scripts/gate.sh             # all: go, helm, tf, lint (~25s)
+.claude/scripts/gate.sh             # all: go, helm, tf, py, lint (~30s)
 .claude/scripts/gate.sh helm tf     # just the sections you touched
 ```
 
@@ -49,6 +49,9 @@ builds, which run only in CI.
   `examples/customer-root-module` is skipped until ALL-156/ALL-159 give it a
   resolvable module source — remove it from `TF_SKIP` (and the `skip` in
   `ci.yml`) when they do.
+- **py** — `pytest` on `images/marimo/tests` (the tool image's identity
+  sidecar and kernel helper), run by `uv` against
+  `images/marimo/requirements-test.txt`, so nothing is installed globally.
 - **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
   `scripts/*.sh`.
 - **crap** (inside **go**) — [allodium-co/crap](https://github.com/allodium-co/crap),
@@ -71,7 +74,7 @@ gate. On **SessionStart** it runs `~/.claude/allodium/worktree-setup`, which
 copies the vendored subcharts a fresh worktree lacks; it is a no-op in the main
 checkout and on a machine without the script. On **Stop**,
 `.claude/hooks/stop-gate.sh` runs the `gate.sh` sections whose files are
-uncommitted (Go without its tests, Helm, Terraform, lint) and refuses the stop
+uncommitted (Go without its tests, Helm, Terraform, Python, lint) and refuses the stop
 while one is red. A second stop in the same turn goes through, so stopping on
 purpose to ask a question still works — say that you are.
 

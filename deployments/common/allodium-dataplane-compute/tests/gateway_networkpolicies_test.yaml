@@ -132,6 +132,7 @@ tests:
 
   - it: admits only the ingress controller's namespace to the gateway, on Envoy's request port
     # Envoy's health port and the verifier's ports are not for other pods.
+    # The base has no workspaceId, so no kernel IdP route either.
     set: *base
     documentSelector:
       path: metadata.name
@@ -157,6 +158,46 @@ tests:
               ports:
                 - protocol: TCP
                   port: 8080
+
+  - it: admits tool pods to the gateway on the kernel IdP route's port only
+    # A kernel signs in and refreshes its token through the verifier's IdP
+    # route. Tool pods must not reach Envoy's request port directly, and the
+    # ingress controller must not reach the IdP route.
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-ingress
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 8080
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app: tool-session
+              ports:
+                - protocol: TCP
+                  port: 9194
+
+  - it: renders no gateway allow with the lockdown off, IdP route or not
+    # Without default-deny-ingress nothing isolates the gateway, as before.
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+      networkPolicy.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-ingress
 
   - it: follows the configured ingress controller namespace
     set:

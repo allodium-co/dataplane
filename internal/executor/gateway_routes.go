@@ -223,10 +223,11 @@ func (e *Executor) toolUpstreams(ctx context.Context) ([]domain.ToolUpstream, er
 	for _, svc := range list.Items {
 		if id := svc.Metadata.Labels[domain.ToolSessionLabelID]; id != "" {
 			tools = append(tools, domain.ToolUpstream{
-				SessionID: id,
-				OwnerSub:  svc.Metadata.Annotations[domain.ToolSessionOwnerAnnotation],
-				Host:      fmt.Sprintf("%s.%s.svc.cluster.local", domain.ToolSessionName(id), e.cfg.Namespace),
-				Port:      svc.firstPort(),
+				SessionID:    id,
+				OwnerSub:     svc.Metadata.Annotations[domain.ToolSessionOwnerAnnotation],
+				Host:         fmt.Sprintf("%s.%s.svc.cluster.local", domain.ToolSessionName(id), e.cfg.Namespace),
+				Port:         svc.toolPort(),
+				IdentityPort: svc.identityPort(),
 			})
 		}
 	}
@@ -240,17 +241,33 @@ type toolService struct {
 	} `json:"metadata"`
 	Spec struct {
 		Ports []struct {
-			Port int `json:"port"`
+			Name string `json:"name"`
+			Port int    `json:"port"`
 		} `json:"ports"`
 	} `json:"spec"`
 }
 
-// firstPort is the Service's first port, or 0 when it has none.
-func (s toolService) firstPort() int {
-	if len(s.Spec.Ports) == 0 {
-		return 0
+// toolPort is the Service's first port not named for the identity
+// container, or 0 when it has none, so the tool's own routes never reach
+// the identity container whatever order the ports are listed in.
+func (s toolService) toolPort() int {
+	for _, p := range s.Spec.Ports {
+		if p.Name != domain.ToolIdentityPortName {
+			return p.Port
+		}
 	}
-	return s.Spec.Ports[0].Port
+	return 0
+}
+
+// identityPort is the port named for the session's identity container, or
+// 0 when the session has no kernel identity.
+func (s toolService) identityPort() int {
+	for _, p := range s.Spec.Ports {
+		if p.Name == domain.ToolIdentityPortName {
+			return p.Port
+		}
+	}
+	return 0
 }
 
 // gatewayCatalogUpstream is the Polaris address the catalog route forwards

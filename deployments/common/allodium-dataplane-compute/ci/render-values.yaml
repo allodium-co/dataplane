@@ -4,10 +4,12 @@
 # identity the gateway and Polaris verify tokens against. It also sets the
 # catalog admin group, which the module always passes, so the render covers
 # the bootstrap Job's admin-group block, and the storage credential mode,
-# which the module always passes to both Polaris and the agent. Placeholder
-# values.
+# which the module always passes to both Polaris and the agent, and the
+# workspace ID, which the module always passes and which turns on the
+# gateway's kernel IdP route. Placeholder values.
 allodium-agent:
   enabled: true
+  workspaceId: ws-render-check
   gatewayDomain: lakehouse.example.com
   gatewayWorkspaceOrigin: https://acme.app.example.com
   controlPlaneTlsCaBundleSecretRef:

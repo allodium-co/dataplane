@@ -85,16 +85,19 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) domain.Request {
 	headers := h.GetHeaders()
 	return domain.Request{
-		Method:        h.GetMethod(),
-		Host:          h.GetHost(),
-		Path:          h.GetPath(),
-		Authorization: headers["authorization"],
-		DPoP:          headers["dpop"],
-		Origin:        headers["origin"],
-		Cookie:        headers["cookie"],
-		Upgrade:       headers["upgrade"],
-		ToolSessionID: ext[gateway.GatewayToolSessionIDKey],
-		ToolOwnerSub:  ext[gateway.GatewayToolOwnerSubKey],
+		Method:          h.GetMethod(),
+		Host:            h.GetHost(),
+		Path:            h.GetPath(),
+		Authorization:   headers["authorization"],
+		DPoP:            headers["dpop"],
+		Origin:          headers["origin"],
+		Cookie:          headers["cookie"],
+		Upgrade:         headers["upgrade"],
+		ToolSessionID:   ext[gateway.GatewayToolSessionIDKey],
+		ToolOwnerSub:    ext[gateway.GatewayToolOwnerSubKey],
+		ToolLandingPath: ext[gateway.GatewayToolLandingPathKey],
+		ToolLandingURL:  ext[gateway.GatewayToolLandingURLKey],
+		ToolCookieOnly:  ext[gateway.GatewayToolCookieOnlyKey] != "",
 	}
 }
 

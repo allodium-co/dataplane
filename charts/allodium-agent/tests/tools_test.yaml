@@ -3,15 +3,16 @@ templates:
   - templates/deployment.yaml
 tests:
   - it: passes the default catalog to the agent as TOOL_CATALOG JSON
-    # The agent parses exactly these keys. marimo is listed with its port and
-    # sizes but no image, so it is not offered until the release pipeline
-    # stamps a digest.
+    # The agent parses exactly these keys. marimo is listed with its port,
+    # sizes and identity sidecar but no image, so it is not offered until the
+    # release pipeline stamps a digest. kernel tells the sidecar where the
+    # gateway's IdP route is and the kernel where the gateway is.
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: TOOL_CATALOG
-            value: '{"catalog":{"marimo":{"env":{},"healthPath":"/health","image":"","imagePullPolicy":"IfNotPresent","originFlag":"--allow-origins","port":2718,"readOnlyRootFilesystem":true,"runAsUser":1000,"sizes":{"medium":{"limits":{"memory":"4Gi"},"requests":{"cpu":"1","memory":"2Gi"}},"small":{"limits":{"memory":"2Gi"},"requests":{"cpu":"250m","memory":"512Mi"}}},"storage":"5Gi","trustedProxies":{"env":"FORWARDED_ALLOW_IPS","value":"*"},"workDir":"/home/user/work"}},"storageClassName":""}'
+            value: '{"catalog":{"marimo":{"env":{},"healthPath":"/health","identity":{"command":["python","-m","allodium_kernel.identity"],"port":8091,"resources":{"limits":{"memory":"96Mi"},"requests":{"cpu":"10m","memory":"48Mi"}},"runAsUser":1001,"signerPort":8092},"image":"","imagePullPolicy":"IfNotPresent","originFlag":"--allow-origins","port":2718,"readOnlyRootFilesystem":true,"runAsUser":1000,"sizes":{"medium":{"limits":{"memory":"4Gi"},"requests":{"cpu":"1","memory":"2Gi"}},"small":{"limits":{"memory":"2Gi"},"requests":{"cpu":"250m","memory":"512Mi"}}},"storage":"5Gi","trustedProxies":{"env":"FORWARDED_ALLOW_IPS","value":"*"},"workDir":"/home/user/work"}},"kernel":{"gatewayAddress":"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443","gatewayCAConfigMap":"","tokenURL":"http://gateway-idp:9194/token"},"storageClassName":""}'
 
   - it: renders a digest-pinned image into the catalog
     set:
@@ -81,6 +82,167 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: 'tools\.catalog\.marimo\.sizes\.large\.requests must be set'
+
+  # --- Identity sidecar --------------------------------------------------------
+  # The sidecar holds the session's refresh token and DPoP key; the chart
+  # refuses what the agent would refuse, at install time.
+
+  - it: carries the marimo identity sidecar and the kernel block in TOOL_CATALOG
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
+          pattern: '"identity":\{"command":\["python","-m","allodium_kernel\.identity"\],"port":8091,"resources":\{"limits":\{"memory":"96Mi"\},"requests":\{"cpu":"10m","memory":"48Mi"\}\},"runAsUser":1001,"signerPort":8092\}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
+          pattern: '"kernel":\{"gatewayAddress":"ingress-nginx-controller\.ingress-nginx\.svc\.cluster\.local:443","gatewayCAConfigMap":"","tokenURL":"http://gateway-idp:9194/token"\}'
+
+  - it: accepts a tool without an identity block
+    set:
+      tools.catalog.marimo.identity: null
+    asserts:
+      - notFailedTemplate: {}
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
+          pattern: '"identity"'
+
+  - it: refuses an identity block that is not a map
+    set:
+      tools.catalog.marimo.identity: true
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity must be a map'
+
+  - it: refuses an identity without a command
+    set:
+      tools.catalog.marimo.identity.command: []
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.command must be a non-empty list'
+
+  - it: refuses an identity command that is not a list
+    set:
+      tools.catalog.marimo.identity.command: python -m allodium_kernel.identity
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.command must be a non-empty list'
+
+  - it: refuses an identity port out of range
+    set:
+      tools.catalog.marimo.identity.port: 70000
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.port 70000 must be a port number, 1 to 65535'
+
+  - it: refuses a missing identity port
+    set:
+      tools.catalog.marimo.identity.port: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.port .* must be a port number'
+
+  - it: refuses a quoted signer port
+    # The agent decodes the ports as JSON numbers.
+    set:
+      tools.catalog.marimo.identity.signerPort: "8092"
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.signerPort 8092 must be a port number'
+
+  - it: refuses a signer port of zero
+    set:
+      tools.catalog.marimo.identity.signerPort: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.signerPort 0 must be a port number'
+
+  - it: refuses an identity port equal to the signer port
+    set:
+      tools.catalog.marimo.identity.signerPort: 8091
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.port and signerPort must differ'
+
+  - it: refuses an identity port equal to the tool's port
+    set:
+      tools.catalog.marimo.identity.port: 2718
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.port must differ from tools\.catalog\.marimo\.port 2718'
+
+  - it: refuses a signer port equal to the tool's port
+    set:
+      tools.catalog.marimo.identity.signerPort: 2718
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.signerPort must differ from tools\.catalog\.marimo\.port 2718'
+
+  - it: refuses an identity sidecar running as root
+    set:
+      tools.catalog.marimo.identity.runAsUser: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.runAsUser 0 must be a uid of 1 or more'
+
+  - it: refuses an identity sidecar without a uid
+    set:
+      tools.catalog.marimo.identity.runAsUser: null
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.runAsUser .* must be a uid of 1 or more'
+
+  - it: refuses an identity sidecar sharing the tool's uid
+    # User code runs as the tool's uid; it must not read the sidecar's state.
+    set:
+      tools.catalog.marimo.identity.runAsUser: 1000
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.catalog\.marimo\.identity\.runAsUser must differ from tools\.catalog\.marimo\.runAsUser 1000'
+
+  # --- Kernel ------------------------------------------------------------------
+
+  - it: accepts an empty gateway address and a CA ConfigMap name
+    set:
+      tools.kernel.gatewayAddress: ""
+      tools.kernel.gatewayCAConfigMap: gateway-ca.acme
+    asserts:
+      - notFailedTemplate: {}
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
+          pattern: '"gatewayAddress":"","gatewayCAConfigMap":"gateway-ca\.acme"'
+
+  - it: accepts a bracketed IPv6 gateway address
+    set:
+      tools.kernel.gatewayAddress: "[fd00::10]:443"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses a gateway address without a port
+    set:
+      tools.kernel.gatewayAddress: ingress-nginx-controller.ingress-nginx.svc.cluster.local
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.kernel\.gatewayAddress "ingress-nginx-controller\.ingress-nginx\.svc\.cluster\.local" must be host:port'
+
+  - it: refuses a gateway address given as a URL
+    set:
+      tools.kernel.gatewayAddress: https://ingress.example.com:443
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.kernel\.gatewayAddress .* must be host:port'
+
+  - it: refuses a gateway address with a port out of range
+    set:
+      tools.kernel.gatewayAddress: ingress.example.com:65536
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.kernel\.gatewayAddress .* must be host:port'
+
+  - it: refuses a CA ConfigMap name that is not DNS-1123
+    set:
+      tools.kernel.gatewayCAConfigMap: Gateway_CA
+    asserts:
+      - failedTemplate:
+          errorPattern: 'tools\.kernel\.gatewayCAConfigMap "Gateway_CA" must be a ConfigMap name'
 
   - it: passes an empty catalog when tools are cleared
     set:

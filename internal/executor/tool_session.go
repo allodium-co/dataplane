@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/allodium-co/contract/clusterspec"
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -89,8 +90,8 @@ func toolPodPhase(p pod) (domain.Phase, string) {
 
 // EnsureToolSessionRunning creates a session's volume if the user has none,
 // then its pod and Service. The spec is validated and resolved against the
-// catalog, and the gateway checked for, before any Kubernetes call, so a
-// session that cannot run leaves nothing behind.
+// catalog, and the gateway and any identity settings checked for, before any
+// Kubernetes call, so a session that cannot run leaves nothing behind.
 func (e *Executor) EnsureToolSessionRunning(ctx context.Context, s domain.ToolSessionSpec) error {
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("invalid tool session spec: %w", err)
@@ -102,7 +103,44 @@ func (e *Executor) EnsureToolSessionRunning(ctx context.Context, s domain.ToolSe
 	if e.cfg.GatewayDomain == "" {
 		return errors.New("tool sessions need the gateway, which is off (GATEWAY_DOMAIN is not set)")
 	}
+	if err := e.cfg.checkToolIdentity(tool); err != nil {
+		return err
+	}
 	return e.createToolSessionResources(ctx, s, tool)
+}
+
+// checkToolIdentity refuses a tool with an identity when the agent lacks any
+// setting its kernel signs in with: without them the identity container
+// would start and never sign anyone in.
+func (c Config) checkToolIdentity(tool domain.ResolvedTool) error {
+	if tool.Entry.Identity == nil {
+		return nil
+	}
+	var missing []string
+	for _, v := range []struct{ env, value string }{
+		{"WORKSPACE_ID", c.WorkspaceID},
+		{"TRINO_JWT_ISSUER", c.TrinoJWTIssuer},
+		{"TRINO_JWT_AUDIENCE", c.TrinoJWTAudience},
+	} {
+		if v.value == "" {
+			missing = append(missing, v.env)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("tool %q signs its kernel in, which needs %s set on the agent", tool.Key, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// toolPodContext is what a tool pod takes from the agent's configuration.
+func (c Config) toolPodContext() domain.ToolPodContext {
+	return domain.ToolPodContext{
+		Namespace:     c.Namespace,
+		GatewayDomain: c.GatewayDomain,
+		WorkspaceID:   c.WorkspaceID,
+		Issuer:        c.TrinoJWTIssuer,
+		Audience:      c.TrinoJWTAudience,
+	}
 }
 
 // createToolSessionResources creates the pod before the Service, and
@@ -118,7 +156,7 @@ func (e *Executor) createToolSessionResources(ctx context.Context, s domain.Tool
 		return fmt.Errorf("volume: %w", err)
 	}
 	name := domain.ToolSessionName(s.ID)
-	toolPod := domain.RenderToolPod(s, tool, e.cfg.Namespace, e.cfg.GatewayDomain)
+	toolPod := domain.RenderToolPod(s, tool, e.cfg.toolPodContext())
 	if err := e.applyResource(ctx, e.namespacePath("pods"), name, toolPod); err != nil {
 		return fmt.Errorf("pod: %w", err)
 	}

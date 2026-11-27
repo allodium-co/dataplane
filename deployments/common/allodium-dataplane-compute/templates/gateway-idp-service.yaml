@@ -1,0 +1,29 @@
+{{- /*
+  Rendered with the verifier's kernel IdP route: whenever the gateway renders
+  and the agent has a workspaceId (see gateway-deployment.yaml). The agent's
+  values are read defensively, as in _gateway.tpl.
+*/}}
+{{- $workspaceId := (index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim }}
+{{- if and (include "allodium-dataplane-compute.gateway.enabled" .) $workspaceId }}
+# The kernel IdP route on the gateway pods, where a tool pod's identity
+# sidecar sends its token requests (the agent's tools.kernel.tokenURL names
+# this Service and port). A Service of its own, so the Ingress, whose backend
+# is the gateway Service, can never route browser traffic to it. Only tool
+# session pods may reach the port (networkpolicies.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-idp
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+  ports:
+    - name: idp
+      port: 9194
+      targetPort: idp
+      protocol: TCP
+{{- end }}

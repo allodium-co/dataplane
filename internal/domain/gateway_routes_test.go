@@ -957,6 +957,48 @@ func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
 	}
 }
 
+// Envoy rejects a whole RouteConfiguration over a route with no action or
+// more than one, so every route of every kind carries exactly one of a
+// route, a direct response or a redirect, and every route that reaches an
+// upstream names a rendered cluster or the verifier's static one.
+func TestRenderGatewayRoutes_EveryRouteHasExactlyOneAction(t *testing.T) {
+	identity := ToolUpstream{SessionID: "kernel", OwnerSub: "user-k", Host: "t-kernel.tools.svc.cluster.local", Port: 2718, IdentityPort: 8091}
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identity, {SessionID: "plain", OwnerSub: "user-p", Host: "t-plain.tools.svc.cluster.local", Port: 2718}})
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	d := decodeRender(t, out)
+	clusters := map[string]bool{"authz-catalogs": true}
+	for _, name := range names(d.cds["resources"].([]any)) {
+		clusters[name] = true
+	}
+	actions := map[string]int{}
+	for _, vh := range d.allVirtualHosts(t) {
+		for _, r := range vh.(map[string]any)["routes"].([]any) {
+			r := r.(map[string]any)
+			var kinds []string
+			for _, k := range []string{"route", "direct_response", "redirect"} {
+				if _, ok := r[k]; ok {
+					kinds = append(kinds, k)
+				}
+			}
+			if len(kinds) != 1 {
+				t.Errorf("virtual host %v route %v has actions %v, want exactly one", vh.(map[string]any)["name"], r["match"], kinds)
+				continue
+			}
+			actions[kinds[0]]++
+			if a, ok := r["route"].(map[string]any); ok && !clusters[a["cluster"].(string)] {
+				t.Errorf("route %v reaches cluster %v, which is not rendered", r["match"], a["cluster"])
+			}
+		}
+	}
+	if actions["route"] == 0 || actions["direct_response"] == 0 || actions["redirect"] != 1 {
+		t.Errorf("route actions = %v, want every kind, one redirect", actions)
+	}
+}
+
 func TestCatalogUpstream_Valid(t *testing.T) {
 	cases := []struct {
 		name string

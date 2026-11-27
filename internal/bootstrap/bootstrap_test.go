@@ -382,14 +382,17 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 		t.Errorf("HealthPort = %q, want %q", cfg.HealthPort, env["HEALTH_PORT"])
 	}
 
-	// executor.Config mapping, including the Namespace/TenantID values
-	// LoadConfig carries over from K8sNamespace/WorkspaceID rather than
-	// re-reading.
+	// executor.Config mapping, including the Namespace/TenantID/WorkspaceID
+	// values LoadConfig carries over from K8sNamespace/WorkspaceID rather
+	// than re-reading.
 	if cfg.Executor.Namespace != cfg.K8sNamespace {
 		t.Errorf("Executor.Namespace = %q, want %q", cfg.Executor.Namespace, cfg.K8sNamespace)
 	}
 	if cfg.Executor.TenantID != cfg.WorkspaceID {
 		t.Errorf("Executor.TenantID = %q, want %q", cfg.Executor.TenantID, cfg.WorkspaceID)
+	}
+	if cfg.Executor.WorkspaceID != env["WORKSPACE_ID"] {
+		t.Errorf("Executor.WorkspaceID = %q, want %q", cfg.Executor.WorkspaceID, env["WORKSPACE_ID"])
 	}
 	if cfg.Executor.SparkImage != env["SPARK_IMAGE"] {
 		t.Errorf("Executor.SparkImage = %q, want %q", cfg.Executor.SparkImage, env["SPARK_IMAGE"])

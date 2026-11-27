@@ -533,3 +533,49 @@ func TestToolUpstreams_PassesUnroutableServicesOn(t *testing.T) {
 		t.Errorf("toolUpstreams = %+v, want %+v", got, want)
 	}
 }
+
+// The port named identity is the identity container's, and the tool's port
+// is the first other one, whichever order the Service lists them in.
+func TestToolUpstreams_IdentityPort(t *testing.T) {
+	type port = map[string]any
+	cases := []struct {
+		name         string
+		ports        []port
+		wantPort     int
+		wantIdentity int
+	}{
+		{name: "no identity port", ports: []port{{"name": "http", "port": 2718}}, wantPort: 2718},
+		{name: "identity after the tool", ports: []port{{"name": "http", "port": 2718}, {"name": "identity", "port": 8091}}, wantPort: 2718, wantIdentity: 8091},
+		{name: "identity before the tool", ports: []port{{"name": "identity", "port": 8091}, {"name": "http", "port": 2718}}, wantPort: 2718, wantIdentity: 8091},
+		{name: "an unnamed tool port", ports: []port{{"port": 2718}, {"name": "identity", "port": 8091}}, wantPort: 2718, wantIdentity: 8091},
+		{name: "a port named otherwise is not the identity's", ports: []port{{"name": "http", "port": 2718}, {"name": "Identity", "port": 8091}}, wantPort: 2718},
+		{name: "only an identity port", ports: []port{{"name": "identity", "port": 8091}}, wantIdentity: 8091},
+		{name: "no ports", ports: nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, _ := json.Marshal(map[string]any{"items": []map[string]any{{
+				"metadata": map[string]any{
+					"labels":      map[string]string{"tool-session-id": gwToolA},
+					"annotations": map[string]string{"allodium.dev/tool-owner-sub": "owner-a"},
+				},
+				"spec": map[string]any{"ports": tc.ports},
+			}}})
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{gwToolServicesPath: {body: body, status: http.StatusOK}}}
+			got, err := newGatewayExecutor(f, &fakeGateway{}).toolUpstreams(context.Background())
+			if err != nil {
+				t.Fatalf("toolUpstreams: %v", err)
+			}
+			want := []domain.ToolUpstream{{
+				SessionID:    gwToolA,
+				OwnerSub:     "owner-a",
+				Host:         "t-" + gwToolA + ".compute.svc.cluster.local",
+				Port:         tc.wantPort,
+				IdentityPort: tc.wantIdentity,
+			}}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("toolUpstreams = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
