@@ -8,11 +8,14 @@ delegate and decide. You do not write the change yourself unless it is a few
 lines.
 
 This ends with **a pull request that has been through all of `/land`**: gate
-green, PR CI green on the pushed commit, proved on the shared stack as far as
-this repo can prove it, reviewed once, Linear at In Review. Proof that only
-another repo can give is listed on the PR and the issue as an open action.
-Asking for `/work` is asking for that PR, so it pushes the branch and opens the
-PR without asking again. It never pushes a tag and never merges.
+green, PR CI green on the pushed commit, the issue's symptom shown red on
+`main` and green on the branch — by an envtest symptom test in `test/symptom`,
+or on the shared kind stack as far as this repo can prove it when the change
+is deploy-class — reviewed once, Linear at In Review. Proof that only another
+repo can give is listed on the PR and the issue as an open action. Asking for
+`/work` is asking for that PR, so it pushes the branch, opens the PR and, when
+the proof needs the stack, deploys to it without asking again. It never pushes
+a tag and never merges.
 
 Stop at the local commit (step 6) only when I say so — "local only", "don't
 push", or that this branch is collecting several issues into one PR.
@@ -94,6 +97,12 @@ Spawn `implementer` with a self-contained brief:
 - **an explicit file list** — to change, and to read as examples. It is a
   boundary; the implementer stops rather than explores;
 - every layer the change must stay consistent across;
+- the symptom test, when step 3 of `/land` says the proof is one: the
+  symptom in the issue's terms — who observes what, through which entry point
+  (the agent stream, the ClusterSpec CR), and what they see — the control
+  that must keep working, and the `test/symptom` file to imitate. The
+  implementer writes it with the fix; you run it red on `main` and green on
+  the branch in `/land`;
 - the definition of done — usually the issue's own "Done when", plus the gate;
 - what is out of scope, including the human steps.
 
@@ -130,8 +139,9 @@ and stop.
 
 ## 7. Land
 
-Run `/land` for this branch, all of it: gate, push and PR, CI, proof on the
-shared stack, one reviewer pass, Linear. `/land` owns the rules for each step;
+Run `/land` for this branch, all of it: gate, push and PR, CI, proof (an
+envtest symptom test, or the shared stack for a deploy-class change), one
+reviewer pass, Linear. `/land` owns the rules for each step;
 follow them there, including stopping on a red gate, a red CI job, a failed
 proof or a review BLOCK it can't resolve — a red PR is not a finished
 `/work`.
