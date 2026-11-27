@@ -29,3 +29,9 @@ platform/ui/tmp/
 /terraform/harness/e2e-local/terraform.tfstate*
 /terraform/harness/e2e-local/.terraform*
 /.local-tenants/
+
+# Python bytecode and test caches (the marimo image's identity sidecar and
+# kernel helper, and their tests)
+__pycache__/
+*.py[cod]
+.pytest_cache/

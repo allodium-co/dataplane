@@ -1,0 +1,5 @@
+# Bytecode and test caches from running the tests locally; the image compiles
+# its own on first import.
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
