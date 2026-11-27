@@ -148,14 +148,13 @@ adds no Kubernetes permission: what the driver can do is still exactly its
 Role and the admission policy above. A NetworkPolicy grants it to pods
 labelled as drivers by the agent, and since the driver may create only pods
 whose labels all start with `spark-`, nothing it starts can carry those
-labels. The risks this accepts, all inside your data plane: code running on
+labels (the admission policy is what holds this, so it must stay enabled). The risks this accepts, all inside your data plane: code running on
 a driver can read the spec of every pod in the namespace (its Role can get
 and list pods), can create executor-shaped pods within the admission policy,
 and can use whatever your cluster grants every authenticated identity
 (`system:authenticated`). Because that code can reach every address in
 `api_server_cidrs`, those must be the API server's own addresses, not a
-subnet. A later design removes the driver's Kubernetes credential. Nothing
-new crosses to the control plane: the API server is your cluster's.
+subnet. Nothing new crosses to the control plane: the API server is your cluster's.
 
 ### Tool hosts
 

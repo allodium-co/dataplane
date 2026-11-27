@@ -60,9 +60,10 @@ networkPolicy:
   # a subnet. Tenant code runs in the driver, so a node or VPC subnet here would
   # let user code reach anything listening on these ports anywhere in it: an
   # ingress controller's hostPort on a node, another cluster's API server, a
-  # load balancer. On a managed cluster list the API endpoint's own address(es),
-  # or the control-plane endpoint range the provider documents, as narrow as
-  # the provider allows.
+  # load balancer. On a managed cluster whose endpoint addresses can change,
+  # list the narrowest range that holds only the API endpoint (GKE's
+  # control-plane range, or subnets dedicated to EKS's control-plane network
+  # interfaces), never one shared with nodes or other workloads.
   # On Cilium with the API server on the cluster's nodes, set Cilium's
   # policy-cidr-match-mode to include nodes, or its CIDR rules skip node
   # addresses and all three are denied the API server (see the module
