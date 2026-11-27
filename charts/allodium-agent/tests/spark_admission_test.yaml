@@ -108,7 +108,7 @@ tests:
             message: Pods created by the Spark driver must run as ServiceAccount custom-executor.
           any: true
       - matchRegex:
-          path: spec.validations[3].expression
+          path: spec.validations[4].expression
           pattern: "object.spec.serviceAccountName == 'custom-executor'"
 
   - it: carries one validation per rule
@@ -117,7 +117,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.validations
-          count: 23
+          count: 24
       - contains:
           path: spec.validations
           content:
@@ -132,6 +132,11 @@ tests:
           path: spec.validations
           content:
             message: The Spark driver may delete only Spark executor pods (label spark-role=executor).
+          any: true
+      - contains:
+          path: spec.validations
+          content:
+            message: The Spark driver may delete only the executor pods it created (owned by the requesting driver pod, by name and UID).
           any: true
       - contains:
           path: spec.validations

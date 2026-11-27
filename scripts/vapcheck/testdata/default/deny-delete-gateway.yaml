@@ -20,3 +20,4 @@ oldObject:
 expect:
   denied:
     - "may delete only Spark executor pods"
+    - "may delete only the executor pods it created"

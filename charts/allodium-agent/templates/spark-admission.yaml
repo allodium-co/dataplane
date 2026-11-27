@@ -19,8 +19,8 @@ escalate privilege. They carry no priority class beyond
 compute.sparkAdmissionPolicy.allowedPriorityClasses and no priority above 0
 without one. Unless an allowed class outranks them, they therefore can't
 preempt the gateway, Polaris or Trino, which carry no class. The driver may
-update and delete only executor pods, may not change their owner references,
-and may not evict or bind any pod.
+update only executor pods, may delete only the executors it created itself,
+may not change their owner references, and may not evict or bind any pod.
 
 The owner reference is what lets Kubernetes delete executors with their
 driver, whether or not the agent is running. The garbage collector deletes an
@@ -161,6 +161,15 @@ spec:
     - name: oldOwnerReferences
       expression: >-
         has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : []
+    # The same owner check as ownedByRequester, on the pod being deleted.
+    - name: oldOwnedByRequester
+      expression: >-
+        variables.requesterPodName != '' && variables.requesterPodUID != '' &&
+        size(variables.oldOwnerReferences) == 1 &&
+        variables.oldOwnerReferences[0].apiVersion == 'v1' &&
+        variables.oldOwnerReferences[0].kind == 'Pod' &&
+        variables.oldOwnerReferences[0].name == variables.requesterPodName &&
+        variables.oldOwnerReferences[0].uid == variables.requesterPodUID
     # A JSON list is also a CEL list literal, so the names can't break out of
     # the expression.
     - name: allowedPriorityClasses
@@ -178,6 +187,12 @@ spec:
     # is judged the same way.
     - expression: "request.operation != 'DELETE' || variables.oldIsExecutor"
       message: The Spark driver may delete only Spark executor pods (label spark-role=executor).
+    # Every executor's owner reference names the driver pod that created it
+    # (enforced on CREATE below), so a driver deletes its own executors and no
+    # other cluster's. Spark's shutdown cleanup is a label-selected
+    # deletecollection, and each pod in it is judged here on its own owner.
+    - expression: "request.operation != 'DELETE' || variables.oldOwnedByRequester"
+      message: The Spark driver may delete only the executor pods it created (owned by the requesting driver pod, by name and UID).
     - expression: "request.operation != 'UPDATE' || variables.oldIsExecutor"
       message: The Spark driver may modify only Spark executor pods (label spark-role=executor).
     # Executors run tenant code, so they run as a ServiceAccount with no RBAC,
