@@ -112,6 +112,19 @@ and when its lease expires (`status` says); never `steal` a live lease. The
 script itself lives in controlplane, as scripts/stack-lock; this path forwards
 to it.
 
+**Between holders, the stack runs `origin/main`** of controlplane and
+dataplane. A proof against a stack behind main tests code that has already
+been replaced, and fails or passes for the wrong reason. So:
+
+- Before a proof, check what the stack runs: the agent image's tag is its
+  dataplane commit. If the stack is behind `origin/main`, bring it up to main
+  under the lock first. That is the baseline, not someone else's work, even
+  when another holder left it otherwise.
+- When you are done, deploy `origin/main` again before you release, not
+  whatever you found.
+- Build `origin/main` from a detached worktree; never switch a shared
+  checkout to get it.
+
 **Proof is owned by scope, not by where the code lives.** A change is proven
 by the narrowest check that sees its symptom: a tenant's install, upgrade or
 isolation by dataplane's `verify-*` targets; anything a user or the control
