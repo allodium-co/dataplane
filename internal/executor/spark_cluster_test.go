@@ -345,7 +345,6 @@ func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
 // passes it to Spark in the ${...} form its shell expands, and neither the
 // auth proxy nor the executor pod template references it.
 func TestSparkCluster_CatalogCredentialOnlyBySecretRef(t *testing.T) {
-	setAgentCatalogCredentialEnv(t)
 	for name, cfg := range map[string]Config{"auth off": isolationTestExecutor().cfg, "auth on": sparkAuthCfg()} {
 		t.Run(name, func(t *testing.T) {
 			cfg.CatalogName = "lakehouse"

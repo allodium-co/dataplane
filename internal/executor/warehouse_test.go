@@ -414,7 +414,6 @@ func TestWarehouse_S3CredentialsOnlyBySecretRef(t *testing.T) {
 // reads the configured Trino key by secretKeyRef. No Trino pod references the
 // Spark key.
 func TestWarehouse_CatalogCredentialOnlyBySecretRef(t *testing.T) {
-	setAgentCatalogCredentialEnv(t)
 	noAuth := Config{Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}
 	cfgs := map[string]Config{"auth off": noAuth, "auth on": authCfg(), "vended": vended(noAuth)}
 	modes := map[string]int{"": 1, "static": 2, "keda": 2} // worker mode: Trino Deployments

@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -284,20 +283,7 @@ func TestSparkClusterPhase(t *testing.T) {
 const (
 	agentEnvAccessKey = "agent-env-access-key-leak-0001"
 	agentEnvSecretKey = "agent-env-secret-leak-0001"
-	// Catalog credentials as the agent's env once carried them, set by the
-	// catalog credential tests under those env vars.
-	agentEnvTrinoCredential = "trino-client:catalog-cred-leak-0001" //nolint:gosec // a test marker, not a credential
-	agentEnvSparkCredential = "spark-client:catalog-cred-leak-0002" //nolint:gosec // a test marker, not a credential
 )
-
-// setAgentCatalogCredentialEnv puts catalog credentials into the agent's own
-// process env, under the names it used to read them from, so a test can show
-// none of them reaches anything the agent sends.
-func setAgentCatalogCredentialEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("TRINO_ICEBERG_CREDENTIAL", agentEnvTrinoCredential)
-	t.Setenv("SPARK_ICEBERG_CREDENTIAL", agentEnvSparkCredential)
-}
 
 // s3KeyLiteral matches an object-store key property set to anything other
 // than a ${...} reference, in Trino catalog, Spark conf or JVM option syntax.
@@ -476,19 +462,13 @@ func postedName(t *testing.T, body []byte) string {
 	return obj.Metadata.Name
 }
 
-// assertNoCatalogCredential checks that a posted object carries no catalog
-// credential from the agent's own env, in plain text or in the base64 Secret
-// data uses, sets no credential property to a literal, and is not the
-// catalog credentials Secret: the agent references it and never writes it.
+// assertNoCatalogCredential checks that a posted object sets no credential
+// property to a literal and is not the catalog credentials Secret: the agent
+// holds no credential value, references that Secret and never writes it.
 func assertNoCatalogCredential(t *testing.T, path string, body []byte) {
 	t.Helper()
 	if postedName(t, body) == testCatalogCreds.Name {
 		t.Errorf("POST %s writes the catalog credentials Secret", path)
-	}
-	for _, v := range []string{agentEnvTrinoCredential, agentEnvSparkCredential} {
-		if strings.Contains(string(body), v) || strings.Contains(string(body), base64.StdEncoding.EncodeToString([]byte(v))) {
-			t.Errorf("POST %s carries the catalog credential %q", path, v)
-		}
 	}
 	if m := catalogCredentialLiteral.Find(body); m != nil {
 		t.Errorf("POST %s sets a catalog credential to a literal: %q", path, m)

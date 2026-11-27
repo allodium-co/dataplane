@@ -139,12 +139,12 @@ past the NetworkPolicies above, and can't mount the namespace's Secrets
 (Polaris's credentials among them, the warehouses' and Spark's catalog
 credentials included: those reach Trino and the Spark driver only by
 reference to Polaris's Secret, never through a ConfigMap, and the agent
-names that Secret without holding either credential). It can't delete the
-gateway, Polaris or Trino either: not directly, and not through preemption,
-because the scheduler preempts only pods of lower priority, and by default
-executors get no higher priority than those pods. That holds as long as any class you allow
-ranks no higher than theirs. Node selectors, affinity and tolerations are not
-restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
+container names that Secret without holding either credential). It can't
+delete the gateway, Polaris or Trino either: not directly, and not through
+preemption, because the scheduler preempts only pods of lower priority, and
+by default executors get no higher priority than those pods. That holds as
+long as any class you allow ranks no higher than theirs. Node selectors,
+affinity and tolerations are not restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
 assigns it to executors before the policy checks them, so list it in
 `allowedPriorityClasses`, or Spark can't start executors.
 

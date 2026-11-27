@@ -115,18 +115,11 @@ func TestWarehouseConfigHash(t *testing.T) {
 	})
 
 	// A rotated credential must not restart a warehouse by itself, and nothing
-	// derived from a credential belongs in an annotation. The agent holds no
-	// credential to hash: a value in its own env changes nothing.
+	// derived from a credential belongs in an annotation. The hashed rendering
+	// names the credential only as an env reference, so neither can happen.
 	t.Run("leaves the catalog credentials out", func(t *testing.T) {
 		for _, mode := range []string{"", "static", "keda"} {
 			for name, cfg := range map[string]Config{"auth off": hashTestCfg(), "auth on": authCfg()} {
-				t.Setenv("TRINO_ICEBERG_CREDENTIAL", "client:r0tated")
-				t.Setenv("SPARK_ICEBERG_CREDENTIAL", "spark:r0tated")
-				rotated := mustConfigHash(t, cfg, hashTestSpec(mode))
-				setAgentCatalogCredentialEnv(t)
-				if current := mustConfigHash(t, cfg, hashTestSpec(mode)); current != rotated {
-					t.Errorf("%s, mode %q: hash depends on the agent's env: %s vs %s", name, mode, current, rotated)
-				}
 				e := newTestExecutor(cfg)
 				auth, err := e.resolveWarehouseAuth()
 				if err != nil {
@@ -137,10 +130,11 @@ func TestWarehouseConfigHash(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, v := range []string{agentEnvTrinoCredential, agentEnvSparkCredential} {
-					if strings.Contains(string(input), v) {
-						t.Errorf("%s, mode %q: the hashed rendering carries the catalog credential %q", name, mode, v)
-					}
+				if m := catalogCredentialLiteral.Find(input); m != nil {
+					t.Errorf("%s, mode %q: the hashed rendering sets a catalog credential to a literal: %q", name, mode, m)
+				}
+				if !strings.Contains(string(input), "oauth2.credential=${ENV:"+trinoCatalogCredentialEnv+"}") {
+					t.Errorf("%s, mode %q: the hashed rendering does not take the catalog credential from the env", name, mode)
 				}
 			}
 		}
