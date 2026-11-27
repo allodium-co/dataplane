@@ -10,6 +10,18 @@ from dataclasses import dataclass, field
 # sign-in; none of it may be cached by the browser or anything in between.
 NO_STORE = {"Cache-Control": "no-store"}
 
+# Sent on every answer of the browser-facing listener. Its pages start and
+# finish a sign-in, so no other site may frame them to steer the user through
+# one (frame-ancestors, and X-Frame-Options for browsers without CSP), no
+# outbound request may carry the callback URL and its code in a Referer, and
+# no page that opened this one keeps a handle on its window.
+BROWSER_HEADERS = {
+    "Content-Security-Policy": "frame-ancestors 'none'",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cross-Origin-Opener-Policy": "same-origin",
+}
+
 
 @dataclass(frozen=True)
 class Response:

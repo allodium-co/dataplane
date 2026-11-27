@@ -322,8 +322,8 @@ tools:
       identity:
         command: ["python", "-m", "allodium_kernel.identity"]
         # Browser-facing. The container port is named "identity"; the gateway
-        # routes /_allodium/kernel/ on the tool's host here, and the tool
-        # NetworkPolicy admits only the gateway to it.
+        # routes the session's own identity host, k-<session id>.<domain>,
+        # here, and the tool NetworkPolicy admits only the gateway to it.
         port: 8091
         # The signer the kernel asks for Authorization and DPoP header values.
         # Bound to loopback and never a container port, so only containers in

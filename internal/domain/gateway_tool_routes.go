@@ -2,6 +2,7 @@ package domain
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 )
 
@@ -12,9 +13,10 @@ import (
 // the bootstrap's static clusters: none of those starts with "t-".
 const (
 	gatewayToolHostPrefix = "t-"
-	// maxGatewayToolSessionIDLen keeps gatewayToolHostPrefix+id within the
-	// 63-octet limit of a single DNS label.
-	maxGatewayToolSessionIDLen = 63 - len(gatewayToolHostPrefix)
+	// maxGatewayToolSessionIDLen keeps both gatewayToolHostPrefix+id and
+	// ToolIdentityHostPrefix+id within the 63-octet limit of a single DNS
+	// label.
+	maxGatewayToolSessionIDLen = 63 - max(len(gatewayToolHostPrefix), len(ToolIdentityHostPrefix))
 	// gatewayToolRouteTimeout turns the request timeout off: a tool's UI holds
 	// one websocket open for the whole session.
 	gatewayToolRouteTimeout = "0s"
@@ -26,12 +28,11 @@ const (
 )
 
 // A tool session whose Service has a port named ToolIdentityPortName also
-// routes ToolKernelPathPrefix on its tool host to that port, the pod's
-// identity container. That cluster is named gatewayToolHostPrefix+id plus
-// gatewayToolIdentitySuffix, which no other cluster can be: a session ID has
-// no dot.
+// gets an identity host, k-<id>.<domain>, routed to that port, the pod's
+// identity container. Its virtual host and cluster are both named
+// ToolIdentityHostPrefix+id, which no other virtual host or cluster can be:
+// none of the others starts with "k-".
 const (
-	gatewayToolIdentitySuffix = ".identity"
 	// gatewayToolIdentityTimeout bounds one request to the identity
 	// container, which answers each with a redirect or a short status and
 	// holds no stream open.
@@ -47,15 +48,22 @@ const (
 const (
 	GatewayToolSessionIDKey = "tool_session_id"
 	GatewayToolOwnerSubKey  = "tool_owner_sub"
-	// GatewayToolLandingPathKey names the path on the tool host that a
-	// redeemed sign-in code sends the browser to, in place of the URL the
-	// code arrived on. Only a session with a kernel identity carries it, so
-	// that every sign-in from the workspace also signs the kernel in.
+	// GatewayToolLandingURLKey names the absolute URL on the session's
+	// identity host that a sign-in code redeemed on the tool host is chained
+	// to: the verifier sends the browser there with a new single-use code,
+	// in place of the URL the code arrived on, so that every sign-in from
+	// the workspace also signs the kernel in. Only the tool route of a
+	// session with a kernel identity carries it.
+	GatewayToolLandingURLKey = "tool_landing_url"
+	// GatewayToolLandingPathKey names the path on the identity host that a
+	// sign-in code redeemed there sends the browser to, in place of the URL
+	// the code arrived on. Only the identity host's catch-all route carries
+	// it.
 	GatewayToolLandingPathKey = "tool_landing_path"
 	// GatewayToolCookieOnlyKey, set to "true", tells the verifier that the
 	// route admits a request by its session cookie alone and never redeems
-	// a sign-in code on it. The identity container's route carries it: the
-	// IdP's authorization code reaches the kernel callback in a "code"
+	// a sign-in code on it. The identity host's kernel callback route
+	// carries it: the IdP's authorization code arrives there in a "code"
 	// query parameter, the same name a sign-in code travels under, and must
 	// pass through to the container rather than be spent as one.
 	GatewayToolCookieOnlyKey = "tool_cookie_only"
@@ -99,10 +107,10 @@ func (*callbackRouteFilters) isRouteFilterConfig() {}
 // extAuthzDisabled switches the ext_authz check off for one route. Only the
 // callback host's redirect routes carry it, and they need it: the browser
 // arrives there from the IdP without a tool cookie, since the cookie is
-// bound to the tool host. Disabling the check there is safe because a
+// bound to the identity host. Disabling the check there is safe because a
 // redirect never reaches an upstream, the authorization code it carries is
 // useless without the PKCE verifier and DPoP key held in the session's pod,
-// and the tool host it bounces the browser to checks the owner's cookie
+// and the identity host it bounces the browser to checks the owner's cookie
 // before the code reaches the pod.
 type extAuthzDisabled struct {
 	Type     string `json:"@type"`
@@ -118,8 +126,8 @@ type upgradeConfig struct {
 }
 
 // ValidGatewayToolSessionID reports whether id can name a tool session's
-// gateway hostname: an RFC 1123 label short enough that "t-"+id is still one
-// label.
+// gateway hostnames: an RFC 1123 label short enough that "t-"+id and
+// "k-"+id are each still one label.
 func ValidGatewayToolSessionID(id string) bool {
 	return len(id) <= maxGatewayToolSessionIDLen && gatewayWarehouseIDPattern.MatchString(id)
 }
@@ -173,15 +181,16 @@ func toolSessionRuns(tools []ToolUpstream) [][]ToolUpstream {
 }
 
 // appendGatewayTools adds one virtual host and one cluster per tool session,
-// a second cluster per session with a kernel identity, and then the callback
-// host when any session has one.
+// each followed by the identity host and its cluster for a session with a
+// kernel identity, and then the callback host when any session has one.
 func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain string, tools []ToolUpstream) ([]virtualHost, []cluster) {
 	var callbacks []route
 	for _, t := range tools {
 		vhs = append(vhs, gatewayToolVirtualHost(domain, t))
 		clusters = append(clusters, gatewayCluster(gatewayToolHostPrefix+t.SessionID, t.Host, t.Port))
 		if t.hasIdentity() {
-			clusters = append(clusters, gatewayCluster(gatewayToolIdentityCluster(t.SessionID), t.Host, t.IdentityPort))
+			vhs = append(vhs, gatewayToolIdentityVirtualHost(domain, t))
+			clusters = append(clusters, gatewayCluster(ToolIdentityHostPrefix+t.SessionID, t.Host, t.IdentityPort))
 			callbacks = append(callbacks, gatewayToolCallbackRoute(domain, t.SessionID))
 		}
 	}
@@ -191,24 +200,21 @@ func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain string, to
 	return vhs, clusters
 }
 
-func gatewayToolIdentityCluster(sessionID string) string {
-	return gatewayToolHostPrefix + sessionID + gatewayToolIdentitySuffix
-}
-
 // gatewayToolVirtualHost answers exactly t-<id>.<domain>, never a wildcard,
 // and carries no CORS policy: a tool's UI is same-origin with itself, and
 // with no policy Envoy's CORS filter adds no Access-Control-Allow-* header,
 // so a browser lets no other origin read a response.
 //
-// The route to the tool matches prefix "/" because path_separated_prefix
-// cannot be "/" (Envoy requires it to end in a character other than "/"),
-// and on a host that serves one session alone "/" is the whole host. A
-// session with a kernel identity routes ToolKernelPathPrefix to its identity
-// container ahead of it. Both routes carry the same ext_authz check, so only
-// a request with the owner's cookie reaches either container.
+// Its one route matches prefix "/" because path_separated_prefix cannot be
+// "/" (Envoy requires it to end in a character other than "/"), and on a
+// host that serves one session alone "/" is the whole host. Nothing on it
+// reaches the identity container, which has a host of its own.
 func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 	name := gatewayToolHostPrefix + t.SessionID
-	filters := gatewayToolRouteFilters(t, false)
+	var landing map[string]string
+	if t.hasIdentity() {
+		landing = map[string]string{GatewayToolLandingURLKey: gatewayToolLandingURL(domain, t.SessionID)}
+	}
 	toTool := route{
 		Match: routeMatch{Prefix: "/"},
 		Action: &routeAction{
@@ -217,35 +223,51 @@ func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 			IdleTimeout:    gatewayToolIdleTimeout,
 			UpgradeConfigs: []upgradeConfig{{UpgradeType: gatewayToolUpgradeType}},
 		},
-		TypedPerFilterConfig: filters,
+		TypedPerFilterConfig: gatewayToolRouteFilters(t, landing),
 	}
-	routes := []route{toTool}
-	if t.hasIdentity() {
-		toIdentity := route{
-			Match:                routeMatch{Prefix: ToolKernelPathPrefix},
-			Action:               &routeAction{Cluster: gatewayToolIdentityCluster(t.SessionID), Timeout: gatewayToolIdentityTimeout},
-			TypedPerFilterConfig: gatewayToolRouteFilters(t, true),
-		}
-		routes = []route{toIdentity, toTool}
-	}
-	return virtualHost{Name: name, Domains: []string{name + "." + domain}, Routes: routes}
+	return virtualHost{Name: name, Domains: []string{name + "." + domain}, Routes: []route{toTool}}
 }
 
-// gatewayToolRouteFilters names the session and its owner to the verifier
-// and, for a session with a kernel identity, the path a redeemed sign-in
-// code lands on. cookieOnly marks a route on which no sign-in code is
-// redeemed.
-func gatewayToolRouteFilters(t ToolUpstream, cookieOnly bool) *routeFilters {
+// gatewayToolLandingURL is the kernel's login on the session's identity
+// host, which a sign-in code redeemed on the tool host is chained to.
+func gatewayToolLandingURL(domain, sessionID string) string {
+	return "https://" + ToolIdentityHostPrefix + sessionID + "." + domain + ToolKernelLoginPath
+}
+
+// gatewayToolIdentityVirtualHost answers exactly k-<id>.<domain> and routes
+// all of it to the session's identity container. Like the tool host it
+// carries no CORS policy, and both its routes keep the same ext_authz check,
+// so only a request with the owner's cookie for this host reaches the
+// container.
+//
+// The kernel callback comes first and is cookie-only, so the IdP's "code"
+// passes through to the container. Every other path may redeem a sign-in
+// code, the one chained from the tool host among them, and lands it on the
+// kernel's login on this same host.
+func gatewayToolIdentityVirtualHost(domain string, t ToolUpstream) virtualHost {
+	name := ToolIdentityHostPrefix + t.SessionID
+	callback := route{
+		Match:                routeMatch{Path: ToolKernelCallbackPath},
+		Action:               &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
+		TypedPerFilterConfig: gatewayToolRouteFilters(t, map[string]string{GatewayToolCookieOnlyKey: "true"}),
+	}
+	rest := route{
+		Match:                routeMatch{Prefix: "/"},
+		Action:               &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
+		TypedPerFilterConfig: gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelLoginPath}),
+	}
+	return virtualHost{Name: name, Domains: []string{name + "." + domain}, Routes: []route{callback, rest}}
+}
+
+// gatewayToolRouteFilters names the session and its owner to the verifier,
+// plus the extra extensions that tell it what the route does with a sign-in
+// code.
+func gatewayToolRouteFilters(t ToolUpstream, extra map[string]string) *routeFilters {
 	ext := map[string]string{
 		GatewayToolSessionIDKey: t.SessionID,
 		GatewayToolOwnerSubKey:  t.OwnerSub,
 	}
-	if t.hasIdentity() {
-		ext[GatewayToolLandingPathKey] = ToolKernelLoginPath
-	}
-	if cookieOnly {
-		ext[GatewayToolCookieOnlyKey] = "true"
-	}
+	maps.Copy(ext, extra)
 	return &routeFilters{ExtAuthz: extAuthzPerRoute{
 		Type:          gatewayExtAuthzPerRouteTypeURL,
 		CheckSettings: checkSettings{ContextExtensions: ext},
@@ -255,7 +277,7 @@ func gatewayToolRouteFilters(t ToolUpstream, cookieOnly bool) *routeFilters {
 // gatewayToolCallbackVirtualHost answers exactly
 // ToolKernelCallbackHostLabel.<domain>, the one redirect URI host the IdP
 // accepts for a workspace's kernels, and bounces each live session's
-// callback to that session's own tool host. A path that names no live
+// callback to that session's own identity host. A path that names no live
 // session with a kernel identity matches no route, so Envoy answers 404: it
 // reaches no upstream and redirects nowhere. It carries no CORS policy,
 // since nothing on it is read cross-origin.
@@ -267,15 +289,16 @@ func gatewayToolCallbackVirtualHost(domain string, routes []route) virtualHost {
 	}
 }
 
-// gatewayToolCallbackRoute redirects exactly /<id> to the session's
-// ToolKernelCallbackPath on its tool host. The new path carries no query, so
-// Envoy keeps the request's, which holds the IdP's code and state.
+// gatewayToolCallbackRoute redirects exactly /<id> to ToolKernelCallbackPath
+// on the session's identity host, never on its tool host, whose origin the
+// notebook's script shares. The new path carries no query, so Envoy keeps
+// the request's, which holds the IdP's code and state.
 func gatewayToolCallbackRoute(domain, sessionID string) route {
 	return route{
 		Match: routeMatch{Path: "/" + sessionID},
 		Redirect: &redirectAction{
 			HTTPSRedirect: true,
-			HostRedirect:  gatewayToolHostPrefix + sessionID + "." + domain,
+			HostRedirect:  ToolIdentityHostPrefix + sessionID + "." + domain,
 			PathRedirect:  ToolKernelCallbackPath,
 			ResponseCode:  gatewayToolCallbackResponseCode,
 		},

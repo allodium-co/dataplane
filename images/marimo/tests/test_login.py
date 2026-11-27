@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from allodium_kernel.dpop import ProofKey
-from allodium_kernel.login import EXPIRED, STATE_CAP, STATE_TTL, WRONG_USER, LoginConfig, LoginFlow
+from allodium_kernel.login import STATE_CAP, STATE_TTL, LoginConfig, LoginFlow
 from allodium_kernel.oauth import TokenClient
 from allodium_kernel.pkce import s256_challenge
 from allodium_kernel.responses import Response
@@ -63,6 +63,21 @@ class Harness:
         return self.flow.callback({k: [v] for k, v in params.items()})
 
 
+def assert_back_to_tool(resp: Response) -> None:
+    """The callback ended by sending the browser to the tool's absolute
+    origin, uncached and with nothing for the user to read on the way."""
+    assert resp.status == 302
+    assert resp.headers["Location"] == ORIGIN + "/"
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert resp.body == b""
+
+
+def assert_signed_out(h: Harness, state_dir: Path) -> None:
+    assert h.session.access_token() is None
+    assert h.session.tick() is None
+    assert not (state_dir / "refresh_token").exists()
+
+
 def auth_params(resp: Response) -> dict[str, list[str]]:
     location = resp.headers["Location"]
     assert location.startswith(AUTH + "?")
@@ -95,9 +110,7 @@ def test_callback_redeems_code_and_redirects_to_tool(h: Harness) -> None:
     params = h.start()
     h.poster.script.append(token_response(refresh="rt-1"))
     resp = h.callback(state=params["state"][0], code="the-code")
-    assert resp.status == 302
-    assert resp.headers["Location"] == ORIGIN + "/"
-    assert resp.headers["Cache-Control"] == "no-store"
+    assert_back_to_tool(resp)
     assert h.session.access_token() is not None
 
     call = h.poster.calls[0]
@@ -119,32 +132,40 @@ def test_state_is_single_use(h: Harness) -> None:
     state = h.start()["state"][0]
     h.poster.script.append(token_response())
     assert h.callback(state=state, code="c").status == 302
-    resp = h.callback(state=state, code="c")
-    assert resp.status == 400
-    assert resp.body.decode().strip() == EXPIRED
+    assert_back_to_tool(h.callback(state=state, code="c"))
     assert len(h.poster.calls) == 1
 
 
-def test_state_expires(h: Harness, clock: Clock) -> None:
+def test_state_expires(h: Harness, clock: Clock, tmp_path: Path) -> None:
     state = h.start()["state"][0]
     clock.advance(STATE_TTL + 1)
-    resp = h.callback(state=state, code="c")
-    assert resp.status == 400
-    assert resp.body.decode().strip() == EXPIRED
+    assert_back_to_tool(h.callback(state=state, code="c"))
     assert h.poster.calls == []
+    assert_signed_out(h, tmp_path)
 
 
-def test_unknown_state(h: Harness) -> None:
+@pytest.mark.parametrize(
+    "query",
+    [
+        {"state": ["forged"], "code": ["c"]},
+        {"code": ["c"]},
+        {"state": [""], "code": ["c"]},
+        {"state": ["a", "b"], "code": ["c"]},
+    ],
+)
+def test_unknown_state(h: Harness, tmp_path: Path, query: dict[str, list[str]]) -> None:
     h.start()
-    assert h.callback(state="forged", code="c").status == 400
-    assert h.flow.callback({"code": ["c"]}).status == 400
+    assert_back_to_tool(h.flow.callback(query))
+    assert h.poster.calls == []
+    assert_signed_out(h, tmp_path)
 
 
 def test_pending_states_are_capped(h: Harness) -> None:
     first = h.start()["state"][0]
     for _ in range(STATE_CAP):
         h.start()
-    assert h.callback(state=first, code="c").status == 400
+    assert_back_to_tool(h.callback(state=first, code="c"))
+    assert h.poster.calls == []
 
 
 @pytest.mark.parametrize("error", ["login_required", "interaction_required", "consent_required"])
@@ -162,26 +183,31 @@ def test_silent_failure_reauthenticates_with_prompt(h: Harness, error: str) -> N
     assert h.callback(state=again["state"][0], code="c").status == 302
 
 
-def test_other_error_is_refused(h: Harness) -> None:
-    resp = h.callback(state=h.start()["state"][0], error="access_denied")
-    assert resp.status == 400
+@pytest.mark.parametrize("error", ["access_denied", "server_error", "temporarily_unavailable"])
+def test_other_error_is_refused(h: Harness, tmp_path: Path, error: str) -> None:
+    assert_back_to_tool(h.callback(state=h.start()["state"][0], error=error, code="c"))
     assert h.poster.calls == []
+    assert_signed_out(h, tmp_path)
+
+
+@pytest.mark.parametrize("query", [{}, {"code": [""]}, {"code": ["a", "b"]}])
+def test_missing_code_is_refused(h: Harness, tmp_path: Path, query: dict[str, list[str]]) -> None:
+    state = h.start()["state"][0]
+    assert_back_to_tool(h.flow.callback({"state": [state], **query}))
+    assert h.poster.calls == []
+    assert_signed_out(h, tmp_path)
 
 
 def test_sub_mismatch_discards_tokens(h: Harness, tmp_path: Path) -> None:
     h.poster.script.append(token_response(jwt(sub="someone-else"), refresh="theirs"))
-    resp = h.callback(state=h.start()["state"][0], code="pushed")
-    assert resp.status == 403
-    assert resp.body.decode().strip() == WRONG_USER
-    assert h.session.access_token() is None
-    assert h.session.tick() is None
-    assert not (tmp_path / "refresh_token").exists()
+    assert_back_to_tool(h.callback(state=h.start()["state"][0], code="pushed"))
+    assert_signed_out(h, tmp_path)
 
 
-def test_non_dpop_token_type_is_discarded(h: Harness) -> None:
+def test_non_dpop_token_type_is_discarded(h: Harness, tmp_path: Path) -> None:
     h.poster.script.append(token_response(token_type="Bearer"))
-    assert h.callback(state=h.start()["state"][0], code="c").status == 403
-    assert h.session.access_token() is None
+    assert_back_to_tool(h.callback(state=h.start()["state"][0], code="c"))
+    assert_signed_out(h, tmp_path)
 
 
 def test_token_type_is_case_insensitive(h: Harness) -> None:
@@ -210,19 +236,25 @@ def test_nonce_is_remembered_for_later_requests(h: Harness) -> None:
     assert verify_proof(h.poster.calls[2].headers["DPoP"])[1]["nonce"] == "n-1"
 
 
-def test_nonce_demanded_twice_fails(h: Harness) -> None:
+def test_nonce_demanded_twice_fails(h: Harness, tmp_path: Path) -> None:
     h.poster.script += [error_response(400, "use_dpop_nonce", {"dpop-nonce": f"n-{i}"}) for i in range(2)]
-    assert h.callback(state=h.start()["state"][0], code="c").status == 400
+    assert_back_to_tool(h.callback(state=h.start()["state"][0], code="c"))
     assert len(h.poster.calls) == 2
+    assert_signed_out(h, tmp_path)
 
 
-def test_expired_code(h: Harness) -> None:
-    h.poster.script.append(error_response(400, "invalid_grant"))
-    resp = h.callback(state=h.start()["state"][0], code="old")
-    assert resp.status == 400
-    assert resp.body.decode().strip() == EXPIRED
+@pytest.mark.parametrize("error", ["invalid_grant", "invalid_client", "unauthorized_client"])
+def test_redemption_refused(h: Harness, tmp_path: Path, error: str) -> None:
+    h.poster.script.append(error_response(400, error))
+    assert_back_to_tool(h.callback(state=h.start()["state"][0], code="old"))
+    assert_signed_out(h, tmp_path)
 
 
-def test_idp_unreachable_during_redemption(h: Harness) -> None:
-    h.poster.script.append(TimeoutError())
-    assert h.callback(state=h.start()["state"][0], code="c").status == 502
+@pytest.mark.parametrize(
+    "step",
+    [TimeoutError(), ConnectionRefusedError(), error_response(503, "temporarily_unavailable")],
+)
+def test_idp_unreachable_during_redemption(h: Harness, tmp_path: Path, step: object) -> None:
+    h.poster.script.append(step)  # type: ignore[arg-type]
+    assert_back_to_tool(h.callback(state=h.start()["state"][0], code="c"))
+    assert_signed_out(h, tmp_path)

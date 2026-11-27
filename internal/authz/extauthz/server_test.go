@@ -358,6 +358,29 @@ func TestCheckMapsToolLandingPath(t *testing.T) {
 	}
 }
 
+// The landing URL comes from the route's context extension alone, never
+// from anything the client sends.
+func TestCheckMapsToolLandingURL(t *testing.T) {
+	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonToolAccessDenied})
+	req := toolCheckRequest()
+	req.Attributes.Request.Http.Headers[gateway.GatewayToolLandingURLKey] = "https://evil.example.com/"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ToolLandingURL != "" {
+		t.Fatalf("landing URL without the extension = %q, want none", fc.got.ToolLandingURL)
+	}
+
+	landing := "https://k-s1.example.com" + gateway.ToolKernelLoginPath
+	req.Attributes.ContextExtensions[gateway.GatewayToolLandingURLKey] = landing
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ToolLandingURL != landing || fc.got.ToolLandingPath != "" || fc.got.ToolSessionID != "s1" || fc.got.ToolOwnerSub != "user-42" {
+		t.Fatalf("request = %+v, want the route's landing URL, session and owner", fc.got)
+	}
+}
+
 // The cookie-only mark comes from the route's context extension alone.
 func TestCheckMapsToolCookieOnly(t *testing.T) {
 	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonToolAccessDenied})

@@ -117,9 +117,13 @@ func (v vanishingStore) TouchSession(context.Context, string, domain.ToolSession
 // --- fixtures ---
 
 const (
-	toolSID   = "s1"
-	toolOwner = "user-42"
-	toolHost  = "t-s1.dp.example.com"
+	toolSID          = "s1"
+	toolOwner        = "user-42"
+	toolHost         = "t-s1.dp.example.com"
+	toolIdentityHost = "k-s1.dp.example.com"
+	// toolLandingURL is what the route renderer sends on the tool route of
+	// a session with a kernel identity.
+	toolLandingURL = "https://" + toolIdentityHost + gateway.ToolKernelLoginPath
 )
 
 type toolRig struct {
@@ -233,13 +237,13 @@ func TestToolRedirect(t *testing.T) {
 	}
 }
 
-// A session with a kernel identity lands every sign-in on the kernel's
-// login path, dropping the URL the code arrived on, and the session works
-// as any other afterwards.
+// The identity host's catch-all route lands every sign-in on the kernel's
+// login path on that host, dropping the URL the code arrived on, and the
+// session works as any other afterwards.
 func TestToolRedirectToTheLandingPath(t *testing.T) {
 	r := newToolRig(t)
 	code := r.issue(t, toolOwner, toolSID)
-	landing := func(q *domain.Request) { q.ToolLandingPath = gateway.ToolKernelLoginPath }
+	landing := func(q *domain.Request) { q.Host, q.ToolLandingPath = toolIdentityHost, gateway.ToolKernelLoginPath }
 
 	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
 		landing(q)
@@ -249,7 +253,7 @@ func TestToolRedirectToTheLandingPath(t *testing.T) {
 	if d.Allow || d.Status != 302 || d.Reason != domain.ReasonToolSignedIn || d.Subject != toolOwner {
 		t.Fatalf("decision = %+v", d)
 	}
-	if got, want := d.ResponseHeaders["location"], "https://"+toolHost+gateway.ToolKernelLoginPath; got != want {
+	if got, want := d.ResponseHeaders["location"], "https://"+toolIdentityHost+gateway.ToolKernelLoginPath; got != want {
 		t.Fatalf("location = %q, want %q", got, want)
 	}
 	id, ok := strings.CutPrefix(strings.SplitN(d.ResponseHeaders["set-cookie"], ";", 2)[0], domain.ToolCookieName+"=")
@@ -266,17 +270,18 @@ func TestToolRedirectToTheLandingPath(t *testing.T) {
 	}
 }
 
-// On a cookie-only route, the identity container's, a "code" query
-// parameter is the IdP's authorization code on its way to the kernel
-// callback: the request is decided by the session cookie alone, passed on
-// with its query intact, and no sign-in code is looked up or spent.
+// On a cookie-only route, the identity host's kernel callback, a "code"
+// query parameter is the IdP's authorization code on its way to the
+// identity container: the request is decided by the session cookie alone,
+// passed on with its query intact, and no sign-in code is looked up or
+// spent.
 func TestToolCookieOnlyRouteDecidesByCookie(t *testing.T) {
 	r := newToolRig(t)
 	id := r.signIn(t)
 	signInCode := r.issue(t, toolOwner, toolSID)
 	cookieOnly := func(path string) func(q *domain.Request) {
 		return func(q *domain.Request) {
-			q.ToolLandingPath = gateway.ToolKernelLoginPath
+			q.Host = toolIdentityHost
 			q.ToolCookieOnly = true
 			q.Path = path
 		}
@@ -296,10 +301,176 @@ func TestToolCookieOnlyRouteDecidesByCookie(t *testing.T) {
 
 	// A well-formed sign-in code on a cookie-only route is not redeemed:
 	// without the cookie it is refused, and it stays unspent.
-	d = r.checker.Check(t.Context(), toolReq(cookieOnly(gateway.ToolKernelLoginPath+"?code="+signInCode)))
+	d = r.checker.Check(t.Context(), toolReq(cookieOnly(gateway.ToolKernelCallbackPath+"?code="+signInCode)))
 	assertToolDenied(t, d, domain.ReasonToolCookieMissing)
 	if _, ok := r.store.codes[signInCode]; !ok {
 		t.Fatal("the sign-in code was spent on a cookie-only route")
+	}
+}
+
+// identityRoute is the identity host's catch-all route: it redeems a
+// sign-in code onto the kernel's login on that host.
+func identityRoute(path string) func(q *domain.Request) {
+	return func(q *domain.Request) {
+		q.Host, q.ToolLandingPath, q.Path = toolIdentityHost, gateway.ToolKernelLoginPath, path
+	}
+}
+
+// landingURLRoute is the tool route of a session with a kernel identity.
+func landingURLRoute(path string) func(q *domain.Request) {
+	return func(q *domain.Request) { q.ToolLandingURL, q.Path = toolLandingURL, path }
+}
+
+// sessionCookie is the session ID a sign-in's Set-Cookie gives the browser.
+func sessionCookie(t *testing.T, d domain.Decision) string {
+	t.Helper()
+	first, attrs, _ := strings.Cut(d.ResponseHeaders["set-cookie"], "; ")
+	id, ok := strings.CutPrefix(first, domain.ToolCookieName+"=")
+	if !ok || attrs != "Path=/; Secure; HttpOnly; SameSite=Lax" {
+		t.Fatalf("set-cookie = %q", d.ResponseHeaders["set-cookie"])
+	}
+	return id
+}
+
+// A sign-in code redeemed on the tool host of a session with a kernel
+// identity sets the tool host's cookie and chains the browser to the
+// identity host's login with a new code for the same grant. That code is
+// redeemable once, on the identity host, for that host's own cookie, and
+// lands on the login there.
+func TestToolChainedSignIn(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+
+	d := r.checker.Check(t.Context(), toolReq(landingURLRoute("/nb/x?a=1&code="+code)))
+	if d.Allow || d.Status != 302 || d.Reason != domain.ReasonToolSignedIn || d.Subject != toolOwner {
+		t.Fatalf("tool host sign-in = %+v", d)
+	}
+	next, ok := strings.CutPrefix(d.ResponseHeaders["location"], toolLandingURL+"?code=")
+	if !ok {
+		t.Fatalf("location = %q, want the landing URL with a code", d.ResponseHeaders["location"])
+	}
+	if raw, err := base64.RawURLEncoding.DecodeString(next); err != nil || len(raw) != 32 || next == code {
+		t.Fatalf("chained code %q is not a new 32-byte base64url token: %v", next, err)
+	}
+	if got := d.ResponseHeaders["cache-control"]; got != "no-store" {
+		t.Fatalf("cache-control = %q", got)
+	}
+	toolSession := sessionCookie(t, d)
+	if s, ok := r.store.sessions[toolSession]; !ok || s.v.SessionID != toolSID || s.v.Subject != toolOwner {
+		t.Fatalf("tool host session = %+v, %v", s, ok)
+	}
+	e, ok := r.store.codes[next]
+	if !ok || e.v != (domain.ToolGrant{SessionID: toolSID, Subject: toolOwner}) || e.expires != now.Add(domain.ToolCodeTTL) {
+		t.Fatalf("chained code stored as %+v until %v (%v), want the same grant for the code TTL", e.v, e.expires, ok)
+	}
+	if _, ok := r.store.codes[code]; ok {
+		t.Fatal("the redeemed code is still stored")
+	}
+
+	follow := toolReq(identityRoute(gateway.ToolKernelLoginPath + "?code=" + next))
+	d = r.checker.Check(t.Context(), follow)
+	if d.Status != 302 || d.Subject != toolOwner {
+		t.Fatalf("identity host sign-in = %+v", d)
+	}
+	if got, want := d.ResponseHeaders["location"], "https://"+toolIdentityHost+gateway.ToolKernelLoginPath; got != want {
+		t.Fatalf("identity host location = %q, want %q", got, want)
+	}
+	identitySession := sessionCookie(t, d)
+	if identitySession == toolSession {
+		t.Fatal("the identity host got the tool host's session")
+	}
+	if len(r.store.codes) != 0 {
+		t.Fatalf("store holds %d codes after the identity host's sign-in, want none", len(r.store.codes))
+	}
+
+	assertToolDenied(t, r.checker.Check(t.Context(), follow), domain.ReasonToolCodeUnknown)
+
+	callback := toolReq(func(q *domain.Request) {
+		q.Host, q.ToolCookieOnly, q.Path = toolIdentityHost, true, gateway.ToolKernelCallbackPath+"?code=idp&state=s"
+		withCookie(identitySession)(q)
+	})
+	if d := r.checker.Check(t.Context(), callback); !d.Allow || d.Subject != toolOwner {
+		t.Fatalf("kernel callback with the identity host's cookie = %+v, want allowed", d)
+	}
+	for _, secret := range []string{code, next, toolSession, identitySession} {
+		if strings.Contains(r.logs.String(), secret) {
+			t.Fatal("log contains a code or session ID")
+		}
+	}
+}
+
+// putFailingStore fails PutCode alone, so a sign-in code can be spent and
+// a session created before minting the chained code fails.
+type putFailingStore struct {
+	*fakeToolStore
+	putErr error
+}
+
+func (f putFailingStore) PutCode(context.Context, string, domain.ToolGrant, time.Duration) error {
+	return f.putErr
+}
+
+func TestToolChainedSignInStoreOutage(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	if err := r.checker.EnableToolSessions(putFailingStore{r.store, errors.New("valkey: put timeout")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := r.checker.Check(t.Context(), toolReq(landingURLRoute("/?code="+code)))
+	if d.Allow || d.Status != 503 || d.Reason != domain.ReasonToolStoreUnavailable {
+		t.Fatalf("decision = %+v, want 503", d)
+	}
+	if _, ok := d.ResponseHeaders["location"]; ok {
+		t.Fatalf("a failed chain still redirects: %+v", d)
+	}
+	if _, ok := d.ResponseHeaders["set-cookie"]; ok {
+		t.Fatalf("a failed chain still sets a cookie: %+v", d)
+	}
+	if !strings.Contains(r.logs.String(), "valkey: put timeout") || strings.Contains(r.logs.String(), code) {
+		t.Fatalf("log = %s, want the store error and no code", r.logs.String())
+	}
+}
+
+// randomFor yields n good reads of random bytes, then fails.
+type randomFor struct{ n int }
+
+func (r *randomFor) Read(b []byte) (int, error) {
+	if r.n == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	r.n--
+	for i := range b {
+		b[i] = byte(i)
+	}
+	return len(b), nil
+}
+
+func TestToolChainedSignInRandomFailure(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	// One read for the session ID; the chained code's fails.
+	if err := r.checker.EnableToolSessions(r.store, &randomFor{n: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.checker.Check(t.Context(), toolReq(landingURLRoute("/?code="+code))); d.Status != 503 || d.Reason != domain.ReasonToolStoreUnavailable {
+		t.Fatalf("decision = %+v, want 503", d)
+	}
+	if len(r.store.codes) != 0 {
+		t.Fatalf("store holds %d codes, want none", len(r.store.codes))
+	}
+}
+
+// A landing URL that names anything but the session's own identity host
+// fails the route closed before any code is spent.
+func TestToolBadLandingURLFailsClosed(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		q.ToolLandingURL, q.Path = "https://k-s2.dp.example.com"+gateway.ToolKernelLoginPath, "/?code="+code
+	}))
+	assertToolDenied(t, d, domain.ReasonToolLandingURLBad)
+	if len(r.store.codes) != 1 || len(r.store.sessions) != 0 {
+		t.Fatalf("store holds %d codes and %d sessions, want the code unspent and no session", len(r.store.codes), len(r.store.sessions))
 	}
 }
 

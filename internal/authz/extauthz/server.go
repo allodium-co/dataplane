@@ -96,6 +96,7 @@ func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) dom
 		ToolSessionID:   ext[gateway.GatewayToolSessionIDKey],
 		ToolOwnerSub:    ext[gateway.GatewayToolOwnerSubKey],
 		ToolLandingPath: ext[gateway.GatewayToolLandingPathKey],
+		ToolLandingURL:  ext[gateway.GatewayToolLandingURLKey],
 		ToolCookieOnly:  ext[gateway.GatewayToolCookieOnlyKey] != "",
 	}
 }

@@ -879,8 +879,9 @@ spec:
 #       - Ingress: only from the gateway pods, on the container port named
 #         http, where the gateway proxies t-<id>.<gateway.domain> to the
 #         session, and, with the kernel IdP route served, on the port named
-#         identity, where it proxies /_allodium/kernel/ on that host to the
-#         pod's identity sidecar for the kernel's sign-in.
+#         identity, where it proxies the session's identity host,
+#         k-<id>.<gateway.domain>, to the pod's identity sidecar for the
+#         kernel's sign-in.
 #       - Egress: only to the ingress controller's namespace
 #         (networkPolicy.ingressController.namespace) on 443, the gateway's
 #         public address, and to kube-dns to resolve it. With the kernel IdP

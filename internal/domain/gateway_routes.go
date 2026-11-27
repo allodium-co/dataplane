@@ -33,8 +33,9 @@ const (
 	maxGatewayWarehouseIDLen = 63 - len(gatewayHostPrefix)
 	// maxGatewayDomainLen leaves room for the "wh-<id>." label in front of the
 	// domain within the 253-octet limit of a whole DNS name. The shorter
-	// "catalog." label fits whenever that one does, and so does a tool
-	// session's "t-<id>.", which is held to the same 63-octet label.
+	// "catalog." label fits whenever that one does, and so do a tool
+	// session's "t-<id>." and "k-<id>.", which are held to the same 63-octet
+	// label.
 	maxGatewayDomainLen = 253 - 64
 	// maxGatewayUpstreamHostLen is the 253-octet limit of a whole DNS name.
 	maxGatewayUpstreamHostLen = 253
@@ -396,25 +397,28 @@ func ValidGatewayWarehouseID(id string) bool {
 // RenderGatewayRoutes renders the gateway's routes (RDS) and clusters (CDS)
 // for ups, one virtual host and one cluster per warehouse, plus one of each
 // for the catalog when catalog is non-nil and one of each per tool session.
-// A tool session with a kernel identity adds a cluster for its identity
-// container, and when any session has one, the kernel callback host follows
-// the tool sessions. Both are Envoy DiscoveryResponses as JSON.
+// A tool session with a kernel identity adds a virtual host and a cluster
+// for its identity container, and when any session has one, the kernel
+// callback host follows the tool sessions. Both are Envoy
+// DiscoveryResponses as JSON.
 //
 // The last virtual host is a default that never reaches an upstream: it
 // routes to a cluster with no endpoints, so a Host that names no known
-// warehouse gets Envoy's 503. Every virtual host but a tool session's and
-// the callback host's carries a CORS policy that admits workspaceOrigin and
-// no other origin, so a browser can read that 503 too. Those two have none:
-// a tool's UI is same-origin with itself and admits no cross-origin read,
-// and the callback host only redirects.
+// warehouse gets Envoy's 503. Every virtual host but a tool session's, its
+// identity host's and the callback host's carries a CORS policy that admits
+// workspaceOrigin and no other origin, so a browser can read that 503 too.
+// Those have none: a tool's UI and its identity container are each
+// same-origin with themselves and admit no cross-origin read, and the
+// callback host only redirects.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
 // SkippedWarehouses, so one bad ID never takes down every other warehouse's
 // route; tool sessions that cannot be routed are left out the same way and
 // returned in SkippedTools. A catalog that is not Valid is an error. The
 // warehouses are sorted by ID, the catalog comes after them, the tool
-// sessions, sorted by ID, after it, then the callback host with its routes
-// in the same order, and the version is a hash of the content,
+// sessions, sorted by ID, after it, each followed by its identity host, then
+// the callback host with its routes in the same order, and the version is a
+// hash of the content,
 // so the same input always renders byte-identical output and an unchanged one
 // never makes Envoy reload.
 func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream, tools []ToolUpstream) (GatewayRoutes, error) {

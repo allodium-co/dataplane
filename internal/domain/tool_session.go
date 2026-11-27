@@ -166,8 +166,8 @@ type ToolEntry struct {
 // agent knows what the tool is.
 type ToolIdentity struct {
 	Command []string `json:"command"`
-	// Port is the browser-facing port the gateway routes the kernel's
-	// sign-in paths on the tool host to.
+	// Port is the browser-facing port the gateway routes the session's
+	// identity host, k-<session id>.<gateway domain>, to.
 	Port int `json:"port"`
 	// SignerPort is the loopback port the kernel asks for request
 	// credentials on. It is never a container port: only the pod's own

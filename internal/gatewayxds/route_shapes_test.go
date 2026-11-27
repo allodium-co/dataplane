@@ -27,8 +27,8 @@ const (
 )
 
 // renderEveryShape renders one virtual host of every kind: a warehouse, the
-// catalog, a tool session, a tool session with a kernel identity, the
-// kernel callback host and the default.
+// catalog, a tool session, a tool session with a kernel identity and its
+// identity host, the kernel callback host and the default.
 func renderEveryShape(t *testing.T) domain.GatewayRoutes {
 	t.Helper()
 	out, err := domain.RenderGatewayRoutes(testDomain, testOrigin,
@@ -65,7 +65,8 @@ func TestDecode_EveryRouteShape(t *testing.T) {
 		}
 	}
 	kernelName := "t-" + shapesKernelSID
-	if want := []string{"wh-" + whA, "catalog", toolName, kernelName, "tools-callback", "default"}; !slices.Equal(vhosts, want) {
+	identityName := "k-" + shapesKernelSID
+	if want := []string{"wh-" + whA, "catalog", toolName, kernelName, identityName, "tools-callback", "default"}; !slices.Equal(vhosts, want) {
 		t.Fatalf("virtual hosts = %v, want %v", vhosts, want)
 	}
 
@@ -102,7 +103,7 @@ func TestDecode_EveryRouteShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode cds: %v", err)
 	}
-	if want := []string{"wh-" + whA, "catalog", toolName, kernelName, kernelName + ".identity", "unrouted"}; !slices.Equal(resourceNames(clusters), want) {
+	if want := []string{"wh-" + whA, "catalog", toolName, kernelName, identityName, "unrouted"}; !slices.Equal(resourceNames(clusters), want) {
 		t.Errorf("clusters = %v, want %v", resourceNames(clusters), want)
 	}
 }
@@ -130,10 +131,11 @@ func compactJSON(t *testing.T, m proto.Message) string {
 	return strings.ReplaceAll(string(js), " ", "")
 }
 
-// A kernel-identity session's identity route and the callback host's
-// redirect decode into the Envoy types they are meant to be: the identity
-// route keeps the check with the landing path among its extensions, and the
-// redirect disables the check, which decodes only through server.go's
+// A kernel-identity session's tool host, identity host and the callback
+// host's redirect decode into the Envoy types they are meant to be: the
+// tool host keeps its one route with the landing URL, the identity host's
+// routes keep the check with their own extensions, and the redirect
+// disables the check, which decodes only through server.go's
 // ExtAuthzPerRoute registration.
 func TestDecode_KernelIdentityShapes(t *testing.T) {
 	out := renderEveryShape(t)
@@ -143,41 +145,95 @@ func TestDecode_KernelIdentityShapes(t *testing.T) {
 	}
 	rc := routes[0].(*routev3.RouteConfiguration)
 	kernelName := "t-" + shapesKernelSID
+	identityName := domain.ToolIdentityHostPrefix + shapesKernelSID
 
-	kernel := decodedVirtualHost(t, rc, kernelName).GetRoutes()
-	if len(kernel) != 2 {
-		t.Fatalf("kernel tool host has %d routes, want 2", len(kernel))
+	assertDecodedKernelToolHost(t, decodedVirtualHost(t, rc, kernelName), kernelName)
+	assertDecodedIdentityHost(t, decodedVirtualHost(t, rc, identityName), identityName)
+	assertDecodedCallbackHost(t, decodedVirtualHost(t, rc, domain.ToolKernelCallbackHostLabel), identityName)
+}
+
+func assertDecodedKernelToolHost(t *testing.T, vh *routev3.VirtualHost, name string) {
+	t.Helper()
+	if got, want := vh.GetDomains(), []string{name + "." + testDomain}; !slices.Equal(got, want) {
+		t.Errorf("kernel tool host domains = %v, want %v", got, want)
 	}
-	identity := kernel[0]
-	if got := identity.GetMatch().GetPrefix(); got != domain.ToolKernelPathPrefix {
-		t.Errorf("identity route prefix = %q, want %q", got, domain.ToolKernelPathPrefix)
+	if len(vh.GetRoutes()) != 1 {
+		t.Fatalf("kernel tool host has %d routes, want 1", len(vh.GetRoutes()))
 	}
-	if got := identity.GetRoute().GetCluster(); got != kernelName+".identity" {
-		t.Errorf("identity route cluster = %q", got)
+	r := vh.GetRoutes()[0]
+	if r.GetMatch().GetPrefix() != "/" || r.GetRoute().GetCluster() != name {
+		t.Errorf("kernel tool host route = %v, want / to its own cluster", r)
 	}
-	if got := identity.GetRoute().GetTimeout().AsDuration(); got != 30*time.Second {
-		t.Errorf("identity route timeout = %v, want 30s", got)
+	js := compactJSON(t, r)
+	landingURL := "https://" + domain.ToolIdentityHostPrefix + shapesKernelSID + "." + testDomain + domain.ToolKernelLoginPath
+	for _, want := range []string{
+		`"` + domain.GatewayToolSessionIDKey + `":"` + shapesKernelSID + `"`,
+		`"` + domain.GatewayToolOwnerSubKey + `":"` + shapesKernelSub + `"`,
+		`"` + domain.GatewayToolLandingURLKey + `":"` + landingURL + `"`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("kernel tool route does not carry %s:\n%s", want, js)
+		}
 	}
-	if got := identity.GetRoute().GetUpgradeConfigs(); len(got) != 0 {
-		t.Errorf("identity route upgrade configs = %v, want none", got)
+	for _, absent := range []string{domain.GatewayToolLandingPathKey, domain.GatewayToolCookieOnlyKey, `"disabled"`} {
+		if strings.Contains(js, absent) {
+			t.Errorf("kernel tool route carries %s:\n%s", absent, js)
+		}
 	}
-	for i, r := range kernel {
+}
+
+func assertDecodedIdentityHost(t *testing.T, vh *routev3.VirtualHost, name string) {
+	t.Helper()
+	if got, want := vh.GetDomains(), []string{name + "." + testDomain}; !slices.Equal(got, want) {
+		t.Errorf("identity host domains = %v, want %v", got, want)
+	}
+	if len(vh.GetTypedPerFilterConfig()) != 0 {
+		t.Errorf("identity host carries per-filter config %v, want no CORS policy", vh.GetTypedPerFilterConfig())
+	}
+	rs := vh.GetRoutes()
+	if len(rs) != 2 {
+		t.Fatalf("identity host has %d routes, want 2", len(rs))
+	}
+	if got := rs[0].GetMatch().GetPath(); got != domain.ToolKernelCallbackPath {
+		t.Errorf("identity callback route path = %q, want %q", got, domain.ToolKernelCallbackPath)
+	}
+	if got := rs[1].GetMatch().GetPrefix(); got != "/" {
+		t.Errorf("identity catch-all route prefix = %q, want /", got)
+	}
+	extra := []string{
+		`"` + domain.GatewayToolCookieOnlyKey + `":"true"`,
+		`"` + domain.GatewayToolLandingPathKey + `":"` + domain.ToolKernelLoginPath + `"`,
+	}
+	for i, r := range rs {
+		if got := r.GetRoute().GetCluster(); got != name {
+			t.Errorf("identity route %d cluster = %q, want %q", i, got, name)
+		}
+		if got := r.GetRoute().GetTimeout().AsDuration(); got != 30*time.Second {
+			t.Errorf("identity route %d timeout = %v, want 30s", i, got)
+		}
+		if got := r.GetRoute().GetUpgradeConfigs(); len(got) != 0 {
+			t.Errorf("identity route %d upgrade configs = %v, want none", i, got)
+		}
 		js := compactJSON(t, r)
 		for _, want := range []string{
 			`"` + domain.GatewayToolSessionIDKey + `":"` + shapesKernelSID + `"`,
 			`"` + domain.GatewayToolOwnerSubKey + `":"` + shapesKernelSub + `"`,
-			`"` + domain.GatewayToolLandingPathKey + `":"` + domain.ToolKernelLoginPath + `"`,
+			extra[i],
 		} {
 			if !strings.Contains(js, want) {
-				t.Errorf("kernel tool route %d does not carry %s:\n%s", i, want, js)
+				t.Errorf("identity route %d does not carry %s:\n%s", i, want, js)
 			}
 		}
-		if strings.Contains(js, `"disabled"`) {
-			t.Errorf("kernel tool route %d disables a filter:\n%s", i, js)
+		for _, absent := range []string{extra[1-i], domain.GatewayToolLandingURLKey, `"disabled"`} {
+			if strings.Contains(js, absent) {
+				t.Errorf("identity route %d carries %s:\n%s", i, absent, js)
+			}
 		}
 	}
+}
 
-	callback := decodedVirtualHost(t, rc, domain.ToolKernelCallbackHostLabel)
+func assertDecodedCallbackHost(t *testing.T, callback *routev3.VirtualHost, identityName string) {
+	t.Helper()
 	if got, want := callback.GetDomains(), []string{domain.ToolKernelCallbackHostLabel + "." + testDomain}; !slices.Equal(got, want) {
 		t.Errorf("callback host domains = %v, want %v", got, want)
 	}
@@ -195,10 +251,10 @@ func TestDecode_KernelIdentityShapes(t *testing.T) {
 		t.Errorf("callback route has another action besides its redirect: %v", bounce)
 	}
 	redirect := bounce.GetRedirect()
-	if !redirect.GetHttpsRedirect() || redirect.GetHostRedirect() != kernelName+"."+testDomain ||
+	if !redirect.GetHttpsRedirect() || redirect.GetHostRedirect() != identityName+"."+testDomain ||
 		redirect.GetPathRedirect() != domain.ToolKernelCallbackPath || redirect.GetResponseCode() != routev3.RedirectAction_FOUND ||
 		redirect.GetStripQuery() {
-		t.Errorf("callback redirect = %v", redirect)
+		t.Errorf("callback redirect = %v, want a bounce to the identity host's callback", redirect)
 	}
 	authz, ok := bounce.GetTypedPerFilterConfig()["envoy.filters.http.ext_authz"]
 	if !ok || authz.GetTypeUrl() != "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute" {

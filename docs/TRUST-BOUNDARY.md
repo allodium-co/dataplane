@@ -189,24 +189,38 @@ tool pod.
   key on a memory-backed volume that only it mounts, never on the user's
   volume. The key never leaves the pod.
 - **Its owner's refresh token, bound to that key.** Opening the tool from
-  the workspace also signs the kernel in. After the gateway redeems the
-  sign-in code, it sends the browser to `/_allodium/kernel/login` on the tool
-  host. The gateway routes that path to the identity container, after the
-  same owner check as every other request. The identity container redirects
-  the browser to the tenant's IdP: an authorization code request with PKCE
-  and `dpop_jkt` set to its own key, as the workspace's public kernel client
-  `dataplane-kernel-<workspace id>`. The browser's IdP session cookie stays
-  on the IdP's origin. The IdP redirects to the one callback host,
-  `tools-callback.<domain>/<sid>`. The gateway bounces that to the session's
-  own host, but only while the session is live, and passes the code to the
-  identity container behind the owner's cookie check. On the identity
-  container's paths the gateway admits by that cookie alone and never
-  redeems a sign-in code, so the IdP's `code` parameter passes through. The container redeems
-  the code with its PKCE verifier and a proof from its key. It keeps the
-  tokens only if their `sub` is the session owner's, so nobody can push their
-  own code into someone else's pod. A copied code is useless without both the
-  verifier and the key, and a copied refresh token is useless without the
-  key.
+  the workspace also signs the kernel in. The identity container is served
+  only at its own host, `k-<sid>.<domain>`, which carries no user content.
+  - **Two cookies.** When the gateway redeems the workspace's sign-in code on
+    the tool host, it sets that host's cookie and mints a second single-use
+    code for the same session and owner. It redirects the browser to
+    `k-<sid>/_allodium/kernel/login` with that code, and redeeming it there
+    sets the identity host's own `__Host-` cookie. Every request to the
+    identity host gets the same owner and Origin checks as the tool host.
+  - **The code request.** The identity container redirects the browser to
+    the tenant's IdP: an authorization code request with PKCE and `dpop_jkt`
+    set to its own key, as the workspace's public kernel client
+    `dataplane-kernel-<workspace id>`. The browser's IdP session cookie stays
+    on the IdP's origin.
+  - **The callback.** The IdP redirects to the one callback host,
+    `tools-callback.<domain>/<sid>`. While the session is live, the gateway
+    bounces that to `k-<sid>/_allodium/kernel/callback`. On that path the
+    gateway admits by cookie alone and never redeems a sign-in code, so the
+    IdP's `code` parameter reaches the container.
+  - **Why a separate origin.** Notebook output runs script on the tool host,
+    and script can't read a cross-origin page's URL. So code in the tool
+    can't intercept an authorization code: not the identity container's,
+    and not one from a flow it started itself with its own key. The identity
+    container's responses also refuse framing, send no referrer and isolate
+    their opener.
+  - **The redemption.** The container redeems the code with its PKCE
+    verifier and a proof from its key. It keeps the tokens only if their
+    `sub` is the session owner's, so nobody can push their own code into
+    someone else's pod. A copied code is useless without both the verifier
+    and the key, and a copied refresh token is useless without the key.
+  - **When sign-in fails.** If the kernel's sign-in fails for any reason
+    other than needing an interactive login, the browser still goes on to
+    the tool, with the kernel signed out.
 - **The kernel never holds the key or the refresh token.** The identity
   container renews the access token itself, well before its 300-second
   expiry. Code in the tool container asks it, over the pod's loopback, for an
@@ -240,13 +254,13 @@ tool pod.
   gateway's own hop to Trino. Everything on them is either bound to the pod's
   key or spent on first use.
 - **The callback host is the one host without the cookie check.** The
-  browser arrives there from the IdP. The tool cookie is bound to the tool
-  host, so the browser can't present it there. That host only redirects: it
+  browser arrives there from the IdP. Cookies are bound to their own host,
+  so the browser has none to present there. That host only redirects: it
   reaches no upstream, and an unknown session ID matches no route. Its one
   difference from the "every refusal looks the same" rule above is that a
   live session's ID gets a redirect rather than a 404. Learning that requires
   already knowing the 128-bit random session ID, and the redirect leads only
-  to the owner-checked tool host.
+  to the owner-checked identity host.
 - **`X-Forwarded-Proto` stays trustworthy.** A tool pod reaches Envoy's
   router only through the ingress controller, which sets the header itself.
   The IdP port is the verifier, not Envoy.

@@ -12,9 +12,13 @@ import (
 )
 
 const (
-	toolSID   = "s1"
-	toolOwner = "user-42"
-	toolHost  = "t-s1.dp.example.com"
+	toolSID          = "s1"
+	toolOwner        = "user-42"
+	toolHost         = "t-s1.dp.example.com"
+	toolIdentityHost = "k-s1.dp.example.com"
+	// toolLandingURL is the landing URL the route renderer sends on the tool
+	// route of session s1 under dp.example.com.
+	toolLandingURL = "https://" + toolIdentityHost + "/_allodium/kernel/login"
 )
 
 // Valid-shaped tokens: 43 base64url characters, as 32 random bytes encode.
@@ -62,9 +66,16 @@ func TestIsToolRequest(t *testing.T) {
 		{name: "owner extension alone", req: Request{Host: testHost, ToolOwnerSub: "u"}, want: true},
 		{name: "session extension alone", req: Request{Host: testHost, ToolSessionID: "s"}, want: true},
 		{name: "landing path extension alone", req: Request{Host: testHost, ToolLandingPath: "/x"}, want: true},
+		{name: "landing URL extension alone", req: Request{Host: testHost, ToolLandingURL: "https://x"}, want: true},
+		{name: "cookie-only extension alone", req: Request{Host: testHost, ToolCookieOnly: true}, want: true},
+		{name: "k- host without extensions", req: Request{Host: "k-s1.dp.example.com"}, want: true},
+		{name: "upper-case K- host", req: Request{Host: "K-S1.dp.example.com"}, want: true},
+		{name: "k- host with port", req: Request{Host: "k-s1:443"}, want: true},
 		{name: "warehouse", req: Request{Host: testHost}},
 		{name: "t- deeper in the host", req: Request{Host: "catalog.t-corp.example.com"}},
+		{name: "k- deeper in the host", req: Request{Host: "catalog.k-corp.example.com"}},
 		{name: "first label ends in t-", req: Request{Host: "at-1.example.com"}},
+		{name: "first label ends in k-", req: Request{Host: "ak-1.example.com"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -75,8 +86,15 @@ func TestIsToolRequest(t *testing.T) {
 	}
 }
 
+func TestToolHostPrefixesMatchTheRouteRenderer(t *testing.T) {
+	if toolIdentityHostPrefix != gateway.ToolIdentityHostPrefix {
+		t.Fatalf("identity host prefix = %q, route renderer uses %q", toolIdentityHostPrefix, gateway.ToolIdentityHostPrefix)
+	}
+}
+
 func TestPrecheckTool(t *testing.T) {
 	sameOrigin := "https://" + toolHost
+	identityOrigin := "https://" + toolIdentityHost
 	cases := []struct {
 		name string
 		req  func(r *Request)
@@ -110,6 +128,15 @@ func TestPrecheckTool(t *testing.T) {
 		{name: "warehouse host", req: func(r *Request) { r.Host = testHost }, want: ReasonToolHostMismatch},
 		{name: "landing path on a route without a session", req: func(r *Request) { r.ToolSessionID, r.ToolLandingPath = "", toolLanding }, want: ReasonToolNotRouted},
 		{name: "bad landing path", req: func(r *Request) { r.ToolLandingPath = "//evil.example.com/" }, want: ReasonToolLandingPathBad},
+
+		{name: "the session's identity host", req: func(r *Request) { r.Host = toolIdentityHost }},
+		{name: "upper-case identity host", req: func(r *Request) { r.Host = "K-S1.dp.example.com" }},
+		{name: "POST on the identity host from its origin", req: func(r *Request) { r.Host, r.Method, r.Origin = toolIdentityHost, "POST", identityOrigin }},
+		{name: "POST on the identity host from the tool's origin", req: func(r *Request) { r.Host, r.Method, r.Origin = toolIdentityHost, "POST", sameOrigin }, want: ReasonToolOriginMismatch},
+		{name: "POST on the tool host from the identity host's origin", req: func(r *Request) { r.Method, r.Origin = "POST", identityOrigin }, want: ReasonToolOriginMismatch},
+		{name: "identity host of another session", req: func(r *Request) { r.Host = "k-s2.dp.example.com" }, want: ReasonToolHostMismatch},
+		{name: "identity host whose sid only starts the same", req: func(r *Request) { r.Host = "k-s12.dp.example.com" }, want: ReasonToolHostMismatch},
+		{name: "another prefix before the sid", req: func(r *Request) { r.Host = "x-s1.dp.example.com" }, want: ReasonToolHostMismatch},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -184,6 +211,158 @@ func TestPrecheckTool_LandingPath(t *testing.T) {
 				t.Errorf("ToolDeny = status %d reason %q cause %q, want the generic 403 with the landing path cause", d.Status, d.Reason, d.Cause)
 			}
 		})
+	}
+}
+
+func TestPrecheckTool_CarriesTheLandingURL(t *testing.T) {
+	if want := "https://" + gateway.ToolIdentityHostPrefix + toolSID + ".dp.example.com" + gateway.ToolKernelLoginPath; toolLandingURL != want {
+		t.Fatalf("test landing URL %q is not the one the route renderer sends, %q", toolLandingURL, want)
+	}
+	route, err := PrecheckTool(toolRequest(func(r *Request) { r.ToolLandingURL = toolLandingURL }))
+	if err != nil {
+		t.Fatalf("PrecheckTool: %v", err)
+	}
+	if want := (ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingURL: toolLandingURL}); route != want {
+		t.Fatalf("route = %+v, want %+v", route, want)
+	}
+}
+
+// A landing URL ends up as a Location header with a fresh sign-in code
+// appended, so it must name exactly a page on the route's own session's
+// identity host under the request's domain. Anything else fails the route
+// closed, with the generic 403.
+func TestPrecheckTool_LandingURL(t *testing.T) {
+	cases := []struct {
+		name string
+		host string // the request's Host, toolHost when empty
+		url  string
+		ok   bool
+	}{
+		{name: "the session's identity host login", url: toolLandingURL, ok: true},
+		{name: "another path on the identity host", url: "https://" + toolIdentityHost + "/a/b", ok: true},
+		{name: "the identity host's root", url: "https://" + toolIdentityHost + "/", ok: true},
+		{name: "upper-case request host", host: "T-S1.DP.EXAMPLE.COM", url: toolLandingURL, ok: true},
+
+		{name: "http", url: "http://" + toolIdentityHost + toolLanding},
+		{name: "upper-case scheme", url: "HTTPS://" + toolIdentityHost + toolLanding},
+		{name: "scheme-relative", url: "//" + toolIdentityHost + toolLanding},
+		{name: "a path alone", url: toolLanding},
+		{name: "another session's identity host", url: "https://k-s2.dp.example.com" + toolLanding},
+		{name: "a sid that only starts the same", url: "https://k-s12.dp.example.com" + toolLanding},
+		{name: "the tool host itself", url: "https://" + toolHost + toolLanding},
+		{name: "another domain", url: "https://k-s1.evil.example.com" + toolLanding},
+		{name: "the domain as a prefix of another", url: "https://k-s1.dp.example.com.evil.example" + toolLanding},
+		{name: "a parent of the domain", url: "https://k-s1.example.com" + toolLanding},
+		{name: "upper-case identity host", url: "https://K-S1.dp.example.com" + toolLanding},
+		{name: "a port", url: "https://" + toolIdentityHost + ":443" + toolLanding},
+		{name: "user info", url: "https://u@" + toolIdentityHost + toolLanding},
+		{name: "user info naming the identity host", url: "https://" + toolIdentityHost + "@evil.example.com" + toolLanding},
+		{name: "a query", url: toolLandingURL + "?next=https://evil.example.com"},
+		{name: "an empty query", url: toolLandingURL + "?"},
+		{name: "a fragment", url: toolLandingURL + "#x"},
+		{name: "no path", url: "https://" + toolIdentityHost},
+		{name: "a protocol-relative path", url: "https://" + toolIdentityHost + "//evil.example.com/"},
+		{name: "a dot segment", url: "https://" + toolIdentityHost + "/a/../b"},
+		{name: "percent-encoding", url: "https://" + toolIdentityHost + "/%2e%2e/x"},
+		{name: "a header split", url: toolLandingURL + "\r\nset-cookie: x=y"},
+		{name: "a backslash", url: "https://" + toolIdentityHost + "\\evil.example.com/"},
+		{name: "a request host with a port", host: toolHost + ":443", url: toolLandingURL},
+		{name: "a request host with an empty domain", host: "t-s1.", url: "https://k-s1." + toolLanding},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PrecheckTool(toolRequest(func(r *Request) {
+				r.ToolLandingURL = tc.url
+				if tc.host != "" {
+					r.Host = tc.host
+				}
+			}))
+			if tc.ok {
+				wantReason(t, err, "")
+				return
+			}
+			wantReason(t, err, ReasonToolLandingURLBad)
+			if d := ToolDeny(err); d.Status != 403 || d.Reason != ReasonToolAccessDenied || d.Cause != ReasonToolLandingURLBad {
+				t.Errorf("ToolDeny = status %d reason %q cause %q, want the generic 403 with the landing URL cause", d.Status, d.Reason, d.Cause)
+			}
+		})
+	}
+}
+
+// A route carries at most one landing: the path for the host it serves, or
+// the URL of another. Both at once is a route the renderer never writes.
+func TestPrecheckTool_BothLandingKeysFailClosed(t *testing.T) {
+	_, err := PrecheckTool(toolRequest(func(r *Request) {
+		r.ToolLandingPath, r.ToolLandingURL = toolLanding, toolLandingURL
+	}))
+	wantReason(t, err, ReasonToolLandingURLBad)
+	if d := ToolDeny(err); d.Status != 403 || d.Reason != ReasonToolAccessDenied {
+		t.Errorf("ToolDeny = %+v, want the generic 403", d)
+	}
+}
+
+// On a route with a landing URL a redeemed code goes to that URL, chained,
+// whatever path and query it arrived with. The checks on the code and its
+// request are the same as without one.
+func TestParseToolSignIn_LandingURL(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingURL: toolLandingURL}
+	cases := []struct {
+		name   string
+		path   string
+		method string
+		found  bool
+		want   Reason
+	}{
+		{name: "no code", path: "/nb?file=a.py"},
+		{name: "code at the root", path: "/?code=" + toolCode, found: true},
+		{name: "original path and query dropped", path: "/nb/x?a=1&code=" + toolCode + "&b=2", found: true},
+		{name: "protocol-relative path dropped", path: "//evil.example.com/?code=" + toolCode, found: true},
+		{name: "malformed code", path: "/?code=abc", found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", path: "/?code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := toolRequest(func(r *Request) {
+				r.Path, r.ToolLandingURL = tc.path, toolLandingURL
+				if tc.method != "" {
+					r.Method = tc.method
+				}
+			})
+			s, found, err := ParseToolSignIn(req, route)
+			wantReason(t, err, tc.want)
+			if found != tc.found {
+				t.Fatalf("found = %v, want %v", found, tc.found)
+			}
+			if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true}); tc.want == "" && tc.found && s != want {
+				t.Fatalf("sign-in = %+v, want %+v", s, want)
+			}
+		})
+	}
+}
+
+// Only a landing URL chains: a landing path or none leaves the sign-in on
+// the request's own host, where the cookie being set is enough.
+func TestParseToolSignIn_ChainsOnlyToALandingURL(t *testing.T) {
+	for name, route := range map[string]ToolRoute{
+		"no landing":   {SessionID: toolSID, OwnerSub: toolOwner},
+		"landing path": {SessionID: toolSID, OwnerSub: toolOwner, LandingPath: toolLanding},
+	} {
+		s, found, err := ParseToolSignIn(toolRequest(func(r *Request) { r.Path = "/?code=" + toolCode }), route)
+		if err != nil || !found || s.Chain {
+			t.Errorf("%s: sign-in = %+v, found %v, err %v; want found and not chained", name, s, found, err)
+		}
+	}
+}
+
+func TestChainToolSignIn(t *testing.T) {
+	next := strings.Repeat("n", 42) + "_"
+	s := ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true}
+	got := ChainToolSignIn(s, next)
+	if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL + "?code=" + next, Chain: true}); got != want {
+		t.Fatalf("chained sign-in = %+v, want %+v", got, want)
+	}
+	if s.Location != toolLandingURL {
+		t.Fatalf("ChainToolSignIn changed its argument: %+v", s)
 	}
 }
 
@@ -450,6 +629,7 @@ func TestToolDenyIsIdentical(t *testing.T) {
 		ReasonToolCodeUnknown, ReasonToolCodeSession, ReasonToolCodeOwner, ReasonToolCookieMissing,
 		ReasonToolCookieDuplicate, ReasonToolCookieMalformed, ReasonToolSessionUnknown,
 		ReasonToolSessionMismatch, ReasonToolOwnerMismatch, ReasonToolSessionExpired, ReasonToolSessionIdle,
+		ReasonToolLandingPathBad, ReasonToolLandingURLBad,
 	}
 	want := Decision{Status: 403, Reason: ReasonToolAccessDenied, ResponseHeaders: map[string]string{"cache-control": "no-store"}}
 	for _, cause := range causes {

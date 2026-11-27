@@ -12,14 +12,17 @@ import pytest
 from allodium_kernel import identity
 from allodium_kernel.dpop import access_token_hash
 from allodium_kernel.oauth import Tokens
+from allodium_kernel.responses import BROWSER_HEADERS
 from allodium_kernel.statefiles import load_or_create_key
 from conftest import DOMAIN, OWNER, TOKEN_ENDPOINT, Clock, jwt, verify_proof
+
+TOOL_ORIGIN = "https://t-s1.dp.test.example"
 
 ENV = {
     "ALLODIUM_IDENTITY_PORT": "0",
     "ALLODIUM_SIGNER_PORT": "0",
     "ALLODIUM_OWNER_SUB": OWNER,
-    "ALLODIUM_TOOL_ORIGIN": "https://t-s1.dp.test.example",
+    "ALLODIUM_TOOL_ORIGIN": TOOL_ORIGIN,
     "ALLODIUM_GATEWAY_DOMAIN": DOMAIN,
     "ALLODIUM_KERNEL_CLIENT_ID": "dataplane-kernel-ws1",
     "ALLODIUM_KERNEL_SCOPE": "dataplane",
@@ -152,11 +155,61 @@ def test_browser_routes(running: Running) -> None:
     assert login.status == 302
     assert login.getheader("Location", "").startswith("https://idp.test.example/auth?")
     expired = running.request(running.browser, "GET", "/_allodium/kernel/callback?state=nope&code=c")
-    assert expired.status == 400
+    assert expired.status == 302
+    assert expired.getheader("Location") == TOOL_ORIGIN + "/"
     missing = running.request(running.browser, "GET", "/_allodium/kernel/other")
     assert missing.status == 404
     for resp in (health, login, expired, missing):
         assert resp.getheader("Cache-Control") == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("GET", "/_allodium/kernel/login"),
+        ("GET", "/_allodium/kernel/callback?state=nope&code=c"),
+        ("GET", "/_allodium/kernel/callback?state=nope&error=access_denied"),
+        ("GET", "/_allodium/kernel/healthz"),
+        ("GET", "/_allodium/kernel/other"),
+        # The server's own error page, which never reaches a handler method.
+        ("POST", "/_allodium/kernel/callback"),
+    ],
+)
+def test_browser_responses_refuse_framing_and_referrers(running: Running, method: str, path: str) -> None:
+    resp = running.request(running.browser, method, path)
+    assert BROWSER_HEADERS == {
+        "Content-Security-Policy": "frame-ancestors 'none'",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Cross-Origin-Opener-Policy": "same-origin",
+    }
+    for name, value in BROWSER_HEADERS.items():
+        assert resp.getheader(name) == value, name
+        assert len(resp.headers.get_all(name) or []) == 1, name
+
+
+def test_signer_needs_no_browser_headers(running: Running) -> None:
+    resp = running.request(running.signer, "GET", "/v1/status")
+    assert resp.getheader("Cache-Control") == "no-store"
+    for name in BROWSER_HEADERS:
+        assert resp.getheader(name) is None, name
+
+
+def test_failed_callback_leaves_the_signer_signed_out(running: Running) -> None:
+    login = running.request(running.browser, "GET", "/_allodium/kernel/login")
+    state = parse_qs(urlsplit(login.getheader("Location", "")).query)["state"][0]
+    # The token URL points at a closed loopback port, so redemption fails.
+    for path in (
+        "/_allodium/kernel/callback?state=forged&code=c",
+        f"/_allodium/kernel/callback?state={state}&code=c",
+    ):
+        resp = running.request(running.browser, "GET", path)
+        assert resp.status == 302
+        assert resp.getheader("Location") == TOOL_ORIGIN + "/"
+    signed = running.sign()
+    assert signed.status == 401
+    assert body(signed)["error"] == "not_signed_in"
+    assert body(running.request(running.signer, "GET", "/v1/status")) == {"signed_in": False, "expires_in": 0}
 
 
 def test_logs_never_carry_the_query(running: Running, caplog: pytest.LogCaptureFixture) -> None:

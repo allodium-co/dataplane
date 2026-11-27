@@ -381,6 +381,8 @@ func TestRenderGatewayRoutes_UnknownHostsReachNothing(t *testing.T) {
 		{name: "a session's host under another domain", d: before, host: "t-" + live.SessionID + "." + testGatewayDomain + ".evil.example"},
 		{name: "a session's host with a subdomain in front", d: before, host: "x.t-" + live.SessionID + "." + testGatewayDomain},
 		{name: "a session that has ended", d: after, host: "t-" + ended.SessionID + "." + testGatewayDomain},
+		{name: "the identity host of a session that does not exist", d: before, host: "k-nosuch." + testGatewayDomain},
+		{name: "the identity host of a session without an identity", d: before, host: "k-" + live.SessionID + "." + testGatewayDomain},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -407,9 +409,9 @@ func TestRenderGatewayRoutes_UnknownHostsReachNothing(t *testing.T) {
 }
 
 // The callback host only ever redirects a live identity session's exact
-// callback path to that session's own tool host. Anything else on it, an
-// unknown or ended session, a session without an identity, or another path,
-// matches no route: it reaches no upstream and is redirected nowhere.
+// callback path to that session's own identity host. Anything else on it,
+// an unknown or ended session, a session without an identity, or another
+// path, matches no route: it reaches no upstream and is redirected nowhere.
 func TestRenderGatewayRoutes_CallbackHostReachesNothingElse(t *testing.T) {
 	live, ended, plain := identityTool(testToolA), identityTool(testToolB), tool(testToolC)
 	before, _ := renderTools(t, nil, nil, []ToolUpstream{live, ended, plain})
@@ -471,45 +473,66 @@ func identityTool(sid string) ToolUpstream {
 	return u
 }
 
-// wantIdentityToolVirtualHost is a kernel-identity session's virtual host
-// written out in full: the identity route first, then the tool's, both
-// carrying the landing path, and the identity route also marked cookie-only.
+// toolFilters is the ext_authz per-route config naming u's session and
+// owner, plus extra extensions.
+func toolFilters(u ToolUpstream, extra map[string]any) map[string]any {
+	ext := map[string]any{
+		"tool_session_id": u.SessionID,
+		"tool_owner_sub":  u.OwnerSub,
+	}
+	for k, v := range extra {
+		ext[k] = v
+	}
+	return map[string]any{"envoy.filters.http.ext_authz": map[string]any{
+		"@type":          "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
+		"check_settings": map[string]any{"context_extensions": ext},
+	}}
+}
+
+// wantIdentityToolVirtualHost is a kernel-identity session's tool host
+// written out in full: the one route to the tool, carrying the landing URL
+// on the identity host instead of any landing path, and nothing routed to
+// the identity container.
 func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 	name := "t-" + u.SessionID
-	filtersWith := func(extra map[string]any) map[string]any {
-		ext := map[string]any{
-			"tool_session_id":   u.SessionID,
-			"tool_owner_sub":    u.OwnerSub,
-			"tool_landing_path": "/_allodium/kernel/login",
-		}
-		for k, v := range extra {
-			ext[k] = v
-		}
-		return map[string]any{"envoy.filters.http.ext_authz": map[string]any{
-			"@type":          "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
-			"check_settings": map[string]any{"context_extensions": ext},
-		}}
+	return map[string]any{
+		"name":    name,
+		"domains": []any{name + "." + testGatewayDomain},
+		"routes": []any{map[string]any{
+			"match": map[string]any{"prefix": "/"},
+			"route": map[string]any{
+				"cluster":         name,
+				"timeout":         "0s",
+				"idle_timeout":    "3600s",
+				"upgrade_configs": []any{map[string]any{"upgrade_type": "websocket"}},
+			},
+			"typed_per_filter_config": toolFilters(u, map[string]any{
+				"tool_landing_url": "https://k-" + u.SessionID + "." + testGatewayDomain + "/_allodium/kernel/login",
+			}),
+		}},
 	}
-	filters := filtersWith(nil)
-	identityFilters := filtersWith(map[string]any{"tool_cookie_only": "true"})
+}
+
+// wantIdentityVirtualHost is a kernel-identity session's identity host
+// written out in full: the cookie-only kernel callback first, then the rest
+// of the host with the login as its landing path, both to the identity
+// cluster and neither with a CORS policy.
+func wantIdentityVirtualHost(u ToolUpstream) map[string]any {
+	name := "k-" + u.SessionID
+	action := map[string]any{"cluster": name, "timeout": "30s"}
 	return map[string]any{
 		"name":    name,
 		"domains": []any{name + "." + testGatewayDomain},
 		"routes": []any{
 			map[string]any{
-				"match":                   map[string]any{"prefix": "/_allodium/kernel/"},
-				"route":                   map[string]any{"cluster": name + ".identity", "timeout": "30s"},
-				"typed_per_filter_config": identityFilters,
+				"match":                   map[string]any{"path": "/_allodium/kernel/callback"},
+				"route":                   action,
+				"typed_per_filter_config": toolFilters(u, map[string]any{"tool_cookie_only": "true"}),
 			},
 			map[string]any{
-				"match": map[string]any{"prefix": "/"},
-				"route": map[string]any{
-					"cluster":         name,
-					"timeout":         "0s",
-					"idle_timeout":    "3600s",
-					"upgrade_configs": []any{map[string]any{"upgrade_type": "websocket"}},
-				},
-				"typed_per_filter_config": filters,
+				"match":                   map[string]any{"prefix": "/"},
+				"route":                   action,
+				"typed_per_filter_config": toolFilters(u, map[string]any{"tool_landing_path": "/_allodium/kernel/login"}),
 			},
 		},
 	}
@@ -518,7 +541,7 @@ func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 // wantIdentityCluster is the tool's cluster renamed and pointed at the
 // identity port: the same Service, another port.
 func wantIdentityCluster(u ToolUpstream) map[string]any {
-	name := "t-" + u.SessionID + ".identity"
+	name := "k-" + u.SessionID
 	c := wantToolCluster(ToolUpstream{SessionID: u.SessionID, Host: u.Host, Port: u.IdentityPort})
 	c["name"] = name
 	c["load_assignment"].(map[string]any)["cluster_name"] = name
@@ -530,7 +553,7 @@ func wantCallbackRoute(sid string) map[string]any {
 		"match": map[string]any{"path": "/" + sid},
 		"redirect": map[string]any{
 			"https_redirect": true,
-			"host_redirect":  "t-" + sid + "." + testGatewayDomain,
+			"host_redirect":  "k-" + sid + "." + testGatewayDomain,
 			"path_redirect":  "/_allodium/kernel/callback",
 			"response_code":  "FOUND",
 		},
@@ -559,7 +582,8 @@ func TestRenderGatewayRoutes_OneIdentityToolExactShape(t *testing.T) {
 	if out.SkippedTools != nil {
 		t.Errorf("SkippedTools = %q, want none", out.SkippedTools)
 	}
-	if got, want := d.virtualHosts(t), []any{wantIdentityToolVirtualHost(u), wantCallbackVirtualHost(u.SessionID)}; !reflect.DeepEqual(got, want) {
+	want := []any{wantIdentityToolVirtualHost(u), wantIdentityVirtualHost(u), wantCallbackVirtualHost(u.SessionID)}
+	if got := d.virtualHosts(t); !reflect.DeepEqual(got, want) {
 		t.Errorf("virtual hosts =\n%#v\nwant\n%#v", got, want)
 	}
 	if got, want := d.clusters(t), []any{wantToolCluster(u), wantIdentityCluster(u)}; !reflect.DeepEqual(got, want) {
@@ -567,52 +591,77 @@ func TestRenderGatewayRoutes_OneIdentityToolExactShape(t *testing.T) {
 	}
 }
 
-// The verifier reads the landing path under this exact key, and only a
-// session with a kernel identity may send one: on any other the verifier
-// would send a sign-in to a path no container serves.
-func TestRenderGatewayRoutes_ToolLandingPathOnlyWithIdentity(t *testing.T) {
-	if GatewayToolLandingPathKey != "tool_landing_path" {
-		t.Fatalf("landing path key = %q", GatewayToolLandingPathKey)
+// The verifier reads the landing URL and path under these exact keys. Only
+// an identity session's tool route carries the URL, naming that session's
+// own identity host, and only its identity host's catch-all route carries
+// the path: on any other route the verifier would send a sign-in somewhere
+// no container serves.
+func TestRenderGatewayRoutes_LandingOnlyWithIdentity(t *testing.T) {
+	if GatewayToolLandingURLKey != "tool_landing_url" || GatewayToolLandingPathKey != "tool_landing_path" {
+		t.Fatalf("landing keys = %q, %q", GatewayToolLandingURLKey, GatewayToolLandingPathKey)
 	}
 	d, _ := renderTools(t, nil, nil, []ToolUpstream{identityTool(testToolA), tool(testToolB)})
 	vhs := d.virtualHosts(t)
-	if got, want := names(vhs), []string{"t-" + testToolA, "t-" + testToolB, "tools-callback"}; !reflect.DeepEqual(got, want) {
+	if got, want := names(vhs), []string{"t-" + testToolA, "k-" + testToolA, "t-" + testToolB, "tools-callback"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("virtual hosts = %v, want %v", got, want)
 	}
-	for _, r := range vhs[0].(map[string]any)["routes"].([]any) {
-		if got := routeContextExtensions(t, r)[GatewayToolLandingPathKey]; got != ToolKernelLoginPath {
-			t.Errorf("identity session route %v landing path = %v, want %s", r.(map[string]any)["match"], got, ToolKernelLoginPath)
+	toolExt := routeContextExtensions(t, vhs[0].(map[string]any)["routes"].([]any)[0])
+	if got, want := toolExt[GatewayToolLandingURLKey], "https://k-"+testToolA+"."+testGatewayDomain+ToolKernelLoginPath; got != want {
+		t.Errorf("identity session's tool route landing URL = %v, want %s", got, want)
+	}
+	if got, ok := toolExt[GatewayToolLandingPathKey]; ok {
+		t.Errorf("identity session's tool route landing path = %v, want absent", got)
+	}
+	identityRoutes := vhs[1].(map[string]any)["routes"].([]any)
+	for i, wantPath := range []any{nil, ToolKernelLoginPath} {
+		ext := routeContextExtensions(t, identityRoutes[i])
+		if got := ext[GatewayToolLandingPathKey]; got != wantPath {
+			t.Errorf("identity host route %d landing path = %v, want %v", i, got, wantPath)
+		}
+		if got, ok := ext[GatewayToolLandingURLKey]; ok {
+			t.Errorf("identity host route %d landing URL = %v, want absent", i, got)
 		}
 	}
-	if !reflect.DeepEqual(vhs[1], wantToolVirtualHost(tool(testToolB))) {
-		t.Errorf("a session without an identity changed shape:\n%#v", vhs[1])
+	if !reflect.DeepEqual(vhs[2], wantToolVirtualHost(tool(testToolB))) {
+		t.Errorf("a session without an identity changed shape:\n%#v", vhs[2])
 	}
-	if !reflect.DeepEqual(vhs[2], wantCallbackVirtualHost(testToolA)) {
-		t.Errorf("callback host =\n%#v\nwant only the identity session's route", vhs[2])
+	if !reflect.DeepEqual(vhs[3], wantCallbackVirtualHost(testToolA)) {
+		t.Errorf("callback host =\n%#v\nwant only the identity session's route", vhs[3])
 	}
 }
 
 // The verifier reads the cookie-only mark under this exact key. Only the
-// identity container's route carries it: there the IdP's code arrives in a
-// "code" parameter that must not be taken for a sign-in code, while on the
-// tool's route a sign-in code must still be redeemed.
-func TestRenderGatewayRoutes_CookieOnlyOnlyOnTheIdentityRoute(t *testing.T) {
+// identity host's kernel callback route carries it: there the IdP's code
+// arrives in a "code" parameter that must not be taken for a sign-in code,
+// while on every other route a sign-in code must still be redeemed.
+func TestRenderGatewayRoutes_CookieOnlyOnlyOnTheIdentityCallbackRoute(t *testing.T) {
 	if GatewayToolCookieOnlyKey != "tool_cookie_only" {
 		t.Fatalf("cookie-only key = %q", GatewayToolCookieOnlyKey)
 	}
-	d, _ := renderTools(t, nil, nil, []ToolUpstream{identityTool(testToolA), tool(testToolB)})
-	vhs := d.virtualHosts(t)
-	routes := vhs[0].(map[string]any)["routes"].([]any)
-	if got := routeContextExtensions(t, routes[0])[GatewayToolCookieOnlyKey]; got != "true" {
-		t.Errorf("identity route cookie-only = %v, want true", got)
-	}
-	if got, ok := routeContextExtensions(t, routes[1])[GatewayToolCookieOnlyKey]; ok {
-		t.Errorf("tool route cookie-only = %v, want absent", got)
-	}
-	for _, r := range vhs[1].(map[string]any)["routes"].([]any) {
-		if got, ok := routeContextExtensions(t, r)[GatewayToolCookieOnlyKey]; ok {
-			t.Errorf("session without an identity: cookie-only = %v, want absent", got)
+	d, _ := renderTools(t,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB), identityTool(testToolC)})
+	var marked []string
+	for _, vh := range d.virtualHosts(t) {
+		vh := vh.(map[string]any)
+		for _, r := range vh["routes"].([]any) {
+			filters, _ := r.(map[string]any)["typed_per_filter_config"].(map[string]any)
+			authz, _ := filters["envoy.filters.http.ext_authz"].(map[string]any)
+			settings, _ := authz["check_settings"].(map[string]any)
+			ext, _ := settings["context_extensions"].(map[string]any)
+			v, ok := ext[GatewayToolCookieOnlyKey]
+			if !ok {
+				continue
+			}
+			match := r.(map[string]any)["match"].(map[string]any)
+			if v != "true" || match["path"] != ToolKernelCallbackPath {
+				t.Errorf("virtual host %v route %v cookie-only = %v, want it only on the kernel callback path", vh["name"], match, v)
+			}
+			marked = append(marked, vh["name"].(string))
 		}
+	}
+	if want := []string{"k-" + testToolA, "k-" + testToolC}; !slices.Equal(marked, want) {
+		t.Errorf("cookie-only routes on %v, want one on each identity host %v", marked, want)
 	}
 }
 
@@ -626,16 +675,33 @@ func routeContextExtensions(t *testing.T, r any) map[string]any {
 	return authz["check_settings"].(map[string]any)["context_extensions"].(map[string]any)
 }
 
-func TestRenderGatewayRoutes_NoCallbackHostWithoutIdentity(t *testing.T) {
-	_, out := renderTools(t, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), []ToolUpstream{tool(testToolA), tool(testToolB)})
-	if bytes.Contains(out.RDS, []byte("tools-callback")) || bytes.Contains(out.CDS, []byte(".identity")) {
-		t.Errorf("a render without identity sessions has the callback host or an identity cluster:\n%s\n%s", out.RDS, out.CDS)
+// Only a session with a kernel identity gets an identity host and cluster,
+// and a session without one has none to fall back on: its k- name reaches
+// nothing, like any other unknown host.
+func TestRenderGatewayRoutes_IdentityHostOnlyForIdentitySessions(t *testing.T) {
+	d, out := renderTools(t, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), []ToolUpstream{tool(testToolA), tool(testToolB)})
+	for _, n := range append(names(d.virtualHosts(t)), names(d.clusters(t))...) {
+		if strings.HasPrefix(n, "k-") || n == "tools-callback" {
+			t.Errorf("a render without identity sessions has %s", n)
+		}
+	}
+	if bytes.Contains(out.RDS, []byte("tool_landing")) || bytes.Contains(out.RDS, []byte("tool_cookie_only")) {
+		t.Errorf("a render without identity sessions carries a landing or cookie-only extension:\n%s", out.RDS)
+	}
+
+	mixed, _ := renderTools(t, nil, nil, []ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	vh := resolveHost(t, mixed, "k-"+testToolB+"."+testGatewayDomain)
+	if vh["name"] != "default" {
+		t.Fatalf("a plain session's identity host resolves to %v, want the default", vh["name"])
+	}
+	if c := clusterFor(t, mixed, vh, ToolKernelLoginPath); c["name"] != "unrouted" || endpointCount(c) != 0 {
+		t.Errorf("a plain session's identity host reaches cluster %v, want unrouted with no endpoints", c["name"])
 	}
 }
 
 // The callback host's redirect routes are the only routes anywhere that
-// switch ext_authz off, and they never reach an upstream. Every other route
-// on a tool host keeps the check with its context extensions.
+// switch ext_authz off, and they never reach an upstream. Every route on a
+// tool or identity host keeps the check with its context extensions.
 func TestRenderGatewayRoutes_ExtAuthzDisabledOnlyOnCallbackRedirects(t *testing.T) {
 	d, _ := renderTools(t,
 		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
@@ -648,7 +714,8 @@ func TestRenderGatewayRoutes_ExtAuthzDisabledOnlyOnCallbackRedirects(t *testing.
 			filters, _ := r["typed_per_filter_config"].(map[string]any)
 			authz, _ := filters["envoy.filters.http.ext_authz"].(map[string]any)
 			if _, off := authz["disabled"]; !off {
-				if strings.HasPrefix(vh["name"].(string), "t-") && authz["check_settings"] == nil {
+				name := vh["name"].(string)
+				if (strings.HasPrefix(name, "t-") || strings.HasPrefix(name, "k-")) && authz["check_settings"] == nil {
 					t.Errorf("tool host %v route %v has no ext_authz check settings", vh["name"], r["match"])
 				}
 				continue
@@ -682,14 +749,14 @@ func TestRenderGatewayRoutes_IdentityToolOrder(t *testing.T) {
 		t.Error("RenderGatewayRoutes reordered the caller's tool slice")
 	}
 	vhs := d.virtualHosts(t)
-	wantVH := []string{"wh-" + testWarehouseA, "catalog", "t-" + testToolA, "t-" + testToolB, "t-" + testToolC, "tools-callback"}
+	wantVH := []string{"wh-" + testWarehouseA, "catalog", "t-" + testToolA, "k-" + testToolA, "t-" + testToolB, "t-" + testToolC, "k-" + testToolC, "tools-callback"}
 	if got := names(vhs); !reflect.DeepEqual(got, wantVH) {
 		t.Fatalf("virtual hosts = %v, want %v", got, wantVH)
 	}
-	if got, want := vhs[5], wantCallbackVirtualHost(testToolA, testToolC); !reflect.DeepEqual(got, want) {
+	if got, want := vhs[7], wantCallbackVirtualHost(testToolA, testToolC); !reflect.DeepEqual(got, want) {
 		t.Errorf("callback host =\n%#v\nwant\n%#v", got, want)
 	}
-	wantClusters := []string{"wh-" + testWarehouseA, "catalog", "t-" + testToolA, "t-" + testToolA + ".identity", "t-" + testToolB, "t-" + testToolC, "t-" + testToolC + ".identity"}
+	wantClusters := []string{"wh-" + testWarehouseA, "catalog", "t-" + testToolA, "k-" + testToolA, "t-" + testToolB, "t-" + testToolC, "k-" + testToolC}
 	if got := names(d.clusters(t)); !reflect.DeepEqual(got, wantClusters) {
 		t.Errorf("clusters = %v, want %v", got, wantClusters)
 	}
@@ -714,6 +781,7 @@ func TestRenderGatewayRoutes_IdentityToolSkips(t *testing.T) {
 		{name: "a negative identity port", bad: withPorts(tool("negid"), 8888, -1)},
 		{name: "a valid identity port on a session without an owner", bad: withSub(identityTool("nosub"), "")},
 		{name: "a valid identity port on a session without a tool port", bad: withPorts(tool("noport"), 0, testIdentityPort)},
+		{name: "a session ID too long for k- to fit one label", bad: identityTool(strings.Repeat("b", 62))},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -721,38 +789,80 @@ func TestRenderGatewayRoutes_IdentityToolSkips(t *testing.T) {
 			if want := []string{tc.bad.SessionID}; !reflect.DeepEqual(out.SkippedTools, want) {
 				t.Errorf("SkippedTools = %q, want %q", out.SkippedTools, want)
 			}
-			if got, want := d.virtualHosts(t), []any{wantIdentityToolVirtualHost(identityTool(testToolA)), wantCallbackVirtualHost(testToolA)}; !reflect.DeepEqual(got, want) {
-				t.Errorf("virtual hosts =\n%#v\nwant only the valid session and its callback", got)
+			u := identityTool(testToolA)
+			want := []any{wantIdentityToolVirtualHost(u), wantIdentityVirtualHost(u), wantCallbackVirtualHost(testToolA)}
+			if got := d.virtualHosts(t); !reflect.DeepEqual(got, want) {
+				t.Errorf("virtual hosts =\n%#v\nwant only the valid session, its identity host and its callback", got)
 			}
-			if got, want := names(d.clusters(t)), []string{"t-" + testToolA, "t-" + testToolA + ".identity"}; !reflect.DeepEqual(got, want) {
+			if got, want := names(d.clusters(t)), []string{"t-" + testToolA, "k-" + testToolA}; !reflect.DeepEqual(got, want) {
 				t.Errorf("clusters = %v, want %v", got, want)
 			}
 		})
 	}
 }
 
-// On an identity session's tool host the kernel prefix, and only it, goes to
-// the identity container; everything else still reaches the tool.
-func TestRenderGatewayRoutes_IdentityToolHostRoutes(t *testing.T) {
+func TestRenderGatewayRoutes_IdentitySessionIDOfSixtyOneCharactersFits(t *testing.T) {
+	sid := strings.Repeat("a", 61)
+	d, out := renderTools(t, nil, nil, []ToolUpstream{identityTool(sid)})
+	if out.SkippedTools != nil {
+		t.Errorf("SkippedTools = %q, want none", out.SkippedTools)
+	}
+	if got, want := names(d.virtualHosts(t)), []string{"t-" + sid, "k-" + sid, "tools-callback"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("virtual hosts = %v, want %v", got, want)
+	}
+}
+
+// On an identity session's tool host every path reaches the tool, the
+// kernel's paths included: the identity container is reachable on its own
+// host alone, whose origin no user content shares.
+func TestRenderGatewayRoutes_NoKernelRouteOnTheToolHost(t *testing.T) {
 	u := identityTool(testToolA)
 	d, _ := renderTools(t, nil, nil, []ToolUpstream{u})
 	vh := resolveHost(t, d, "t-"+u.SessionID+"."+testGatewayDomain)
+	routes := vh["routes"].([]any)
+	if len(routes) != 1 {
+		t.Fatalf("identity session's tool host has %d routes, want 1", len(routes))
+	}
+	if got := routes[0].(map[string]any)["match"]; !reflect.DeepEqual(got, map[string]any{"prefix": "/"}) {
+		t.Errorf("tool host route match = %v, want prefix /", got)
+	}
+	for _, path := range []string{ToolKernelLoginPath, ToolKernelCallbackPath, ToolKernelPathPrefix + "healthz", "/", "/ws/kernel"} {
+		if got := clusterFor(t, d, vh, path); !reflect.DeepEqual(got, wantToolCluster(u)) {
+			t.Errorf("GET %s on the tool host reaches cluster %v, want the tool's", path, got["name"])
+		}
+	}
+}
+
+// On an identity host every path reaches the identity container. The exact
+// kernel callback is the cookie-only route; everything else, the callback
+// with anything after it included, is the route that redeems a sign-in
+// code onto the login.
+func TestRenderGatewayRoutes_IdentityHostRoutes(t *testing.T) {
+	u := identityTool(testToolA)
+	d, _ := renderTools(t, nil, nil, []ToolUpstream{u})
+	vh := resolveHost(t, d, "k-"+u.SessionID+"."+testGatewayDomain)
+	if vh["name"] != "k-"+u.SessionID {
+		t.Fatalf("identity host resolves to %v", vh["name"])
+	}
+	want := wantIdentityVirtualHost(u)["routes"].([]any)
 	cases := []struct {
-		path string
-		want map[string]any
+		path  string
+		route any
 	}{
-		{path: ToolKernelLoginPath, want: wantIdentityCluster(u)},
-		{path: ToolKernelCallbackPath, want: wantIdentityCluster(u)},
-		{path: "/_allodium/kernel/healthz", want: wantIdentityCluster(u)},
-		{path: "/", want: wantToolCluster(u)},
-		{path: "/ws/kernel", want: wantToolCluster(u)},
-		{path: "/_allodium/kernel", want: wantToolCluster(u)},
-		{path: "/_allodium/kernelx/login", want: wantToolCluster(u)},
-		{path: "/x/_allodium/kernel/login", want: wantToolCluster(u)},
+		{path: ToolKernelCallbackPath, route: want[0]},
+		{path: ToolKernelLoginPath, route: want[1]},
+		{path: ToolKernelCallbackPath + "/", route: want[1]},
+		{path: ToolKernelCallbackPath + "x", route: want[1]},
+		{path: ToolKernelPathPrefix + "healthz", route: want[1]},
+		{path: "/", route: want[1]},
+		{path: "/ws/kernel", route: want[1]},
 	}
 	for _, tc := range cases {
-		if got := clusterFor(t, d, vh, tc.path); !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("GET %s reaches cluster %v, want %v", tc.path, got["name"], tc.want["name"])
+		if got := routeFor(vh["routes"].([]any), "GET", tc.path); !reflect.DeepEqual(got, tc.route) {
+			t.Errorf("GET %s on the identity host matches\n%#v\nwant\n%#v", tc.path, got, tc.route)
+		}
+		if got := clusterFor(t, d, vh, tc.path); !reflect.DeepEqual(got, wantIdentityCluster(u)) {
+			t.Errorf("GET %s on the identity host reaches cluster %v, want the identity's", tc.path, got["name"])
 		}
 	}
 }

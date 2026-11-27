@@ -5,7 +5,9 @@ but under its own uid, with a state directory no other container mounts. It
 serves two listeners:
 
 * ``0.0.0.0:$ALLODIUM_IDENTITY_PORT``, reached only through the gateway on the
-  tool's host: /_allodium/kernel/login, /callback and /healthz.
+  identity host, k-<sid>.<domain>, which serves no user content:
+  /_allodium/kernel/login, /callback and /healthz. Every answer carries the
+  anti-framing and no-referrer headers in responses.BROWSER_HEADERS.
 * ``127.0.0.1:$ALLODIUM_SIGNER_PORT``, for the kernel in the tool container
   (same network namespace): POST /v1/sign and GET /v1/status.
 
@@ -29,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from allodium_kernel.login import LoginConfig, LoginFlow
 from allodium_kernel.oauth import TokenClient
-from allodium_kernel.responses import Response, json_response, text
+from allodium_kernel.responses import BROWSER_HEADERS, Response, json_response, text
 from allodium_kernel.session import KernelSession, Refresher
 from allodium_kernel.signer import MAX_BODY_BYTES, Signer
 from allodium_kernel.statefiles import load_or_create_key
@@ -79,7 +81,7 @@ class Config:
 
 
 class Browser:
-    """The routes the gateway forwards from the tool's host."""
+    """The routes the gateway forwards from the identity host."""
 
     def __init__(self, login: LoginFlow) -> None:
         self._login = login
@@ -125,6 +127,13 @@ class BrowserHandler(_Handler):
     def do_GET(self) -> None:
         path, query = self._path()
         self._send(self.browser.get(path, query))
+
+    def end_headers(self) -> None:
+        # Here rather than in _send, so the server's own error pages (a
+        # malformed request, an unsupported method) carry them too.
+        for name, value in BROWSER_HEADERS.items():
+            self.send_header(name, value)
+        super().end_headers()
 
 
 class SignerHandler(_Handler):

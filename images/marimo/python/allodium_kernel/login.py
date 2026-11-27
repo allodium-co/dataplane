@@ -1,9 +1,17 @@
 """Signing the session's owner in: the authorization-code flow with PKCE and
-a DPoP-bound code (dpop_jkt), started and finished on the tool's own host.
+a DPoP-bound code (dpop_jkt), started and finished on the identity host,
+k-<sid>.<domain>. That host serves no user content, so script running on the
+tool's own origin (t-<sid>) cannot read the authorization code.
 
 The gateway admits only the session owner's browser to these paths, and the
 callback keeps tokens only for the owner's sub, so a code pushed into the pod
 by anyone else is discarded.
+
+Every way a callback ends, other than the one interactive retry, sends the
+browser back to the tool at its absolute origin: these paths are on another
+host, so a relative redirect or an error page here would strand the user on a
+host with nothing to show. A failed sign-in leaves the kernel signed out, and
+the signer's not_signed_in answer tells the user to reopen from the workspace.
 """
 
 from __future__ import annotations
@@ -17,7 +25,7 @@ from urllib.parse import urlencode
 
 from allodium_kernel.oauth import TokenClient, TokenRejected, TransientTokenError
 from allodium_kernel.pkce import new_state, new_verifier, s256_challenge
-from allodium_kernel.responses import Response, redirect, text
+from allodium_kernel.responses import Response, redirect
 from allodium_kernel.session import KernelSession
 
 log = logging.getLogger(__name__)
@@ -30,10 +38,6 @@ STATE_CAP = 16
 # Errors meaning the silent (prompt=none) attempt needs the user: retried
 # once with the IdP's own sign-in page.
 REAUTH_ERRORS = frozenset({"login_required", "interaction_required", "consent_required"})
-
-EXPIRED = "this sign-in link has expired; reopen the notebook from the workspace"
-FAILED = "sign-in failed; reopen the notebook from the workspace"
-WRONG_USER = "this notebook belongs to another user; sign in as its owner"
 
 
 @dataclass(frozen=True)
@@ -71,16 +75,18 @@ class LoginFlow:
     def callback(self, query: Mapping[str, Sequence[str]]) -> Response:
         verifier = self._take(_one(query, "state"))
         if verifier is None:
-            return text(400, EXPIRED)
+            log.warning("sign-in callback with an unknown or expired state")
+            return self._to_tool()
         error = _one(query, "error")
         if error in REAUTH_ERRORS:
             return redirect(self._authorization_url(silent=False))
         if error is not None:
             log.warning("sign-in refused by the IdP")
-            return text(400, FAILED)
+            return self._to_tool()
         code = _one(query, "code")
         if code is None:
-            return text(400, FAILED)
+            log.warning("sign-in callback without a code")
+            return self._to_tool()
         return self._redeem(code, verifier)
 
     def _redeem(self, code: str, verifier: str) -> Response:
@@ -89,14 +95,18 @@ class LoginFlow:
             tokens = self._client.redeem(code, verifier, self._config.redirect_uri)
         except TokenRejected as err:
             log.warning("code redemption refused: %s", err.error)
-            return text(400, EXPIRED if err.error == "invalid_grant" else FAILED)
+            return self._to_tool()
         except TransientTokenError as err:
             log.warning("code redemption failed: %s", err)
-            return text(502, FAILED)
+            return self._to_tool()
         problem = self._session.sign_in(tokens, requested_at)
         if problem is not None:
             log.warning("tokens discarded: %s", problem)
-            return text(403, WRONG_USER)
+        return self._to_tool()
+
+    def _to_tool(self) -> Response:
+        """Back to the tool, signed in or not. Absolute, because the callback
+        is on the identity host and not the tool's."""
         return redirect(self._config.tool_origin.rstrip("/") + "/")
 
     def _authorization_url(self, *, silent: bool) -> str:
