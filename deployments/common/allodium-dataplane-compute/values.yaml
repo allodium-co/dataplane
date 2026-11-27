@@ -50,10 +50,25 @@ networkPolicy:
   # The agent's reconciler (create/watch workloads, read the ClusterSpec CRD) and
   # its usage reporter (list pods for billing) need namespace-scoped Kubernetes
   # API access — this is by design (T4: namespace-scoped Role, no ClusterRole).
+  # The Polaris bootstrap Job and Spark Connect drivers get the same reach: a
+  # driver runs in client mode and starts its own executor pods, within its
+  # Role and the Spark admission policy (templates/networkpolicies.yaml #7,
+  # #8, #8b).
   # Calico enforces egress against the POST-DNAT apiserver endpoint, so this must
-  # list the apiserver endpoint CIDR(s) — the node network in kind, or the
-  # control-plane / API load-balancer CIDR in production — reached on 6443.
-  # Leave cidrs empty to disable the rule (agent API access will be blocked).
+  # list the API server endpoint's own addresses, each as /32 (IPv4) or /128
+  # (IPv6) — the control-plane node in kind — not the Service ClusterIP and not
+  # a subnet. Tenant code runs in the driver, so a node or VPC subnet here would
+  # let user code reach anything listening on these ports anywhere in it: an
+  # ingress controller's hostPort on a node, another cluster's API server, a
+  # load balancer. On a managed cluster list the API endpoint's own address(es),
+  # or the control-plane endpoint range the provider documents, as narrow as
+  # the provider allows.
+  # On Cilium with the API server on the cluster's nodes, set Cilium's
+  # policy-cidr-match-mode to include nodes, or its CIDR rules skip node
+  # addresses and all three are denied the API server (see the module
+  # README's "Network policies").
+  # Leave cidrs empty to disable the rules (the agent, the bootstrap Job and
+  # Spark drivers are then blocked from the API).
   apiServer:
     cidrs: []
     ports:

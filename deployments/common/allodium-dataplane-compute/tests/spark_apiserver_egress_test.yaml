@@ -1,0 +1,131 @@
+suite: spark driver apiserver egress
+templates:
+  - templates/networkpolicies.yaml
+tests:
+  - it: renders no Spark driver API server egress when no API server CIDRs are set
+    asserts:
+      # Checked against every rendered policy: none may be the driver rule.
+      - notEqual:
+          path: metadata.name
+          value: allow-spark-driver-apiserver-egress
+
+  - it: renders no Spark driver API server egress when NetworkPolicy is disabled
+    # Like the agent and bootstrap Job rules, it only opens a hole in
+    # default-deny egress, so without the lockdown there is nothing to open.
+    set:
+      networkPolicy.enabled: false
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-spark-driver-apiserver-egress
+      - notEqual:
+          path: metadata.name
+          value: allow-agent-apiserver-egress
+      - notEqual:
+          path: metadata.name
+          value: allow-polaris-bootstrap-apiserver-egress
+
+  - it: selects Spark Connect drivers only, for egress
+    # The same selector as the driver JWKS and internal-port policies: the
+    # labels the agent sets on the driver Deployment.
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-apiserver-egress
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: spark-cluster
+            matchExpressions:
+              - key: cluster-id
+                operator: Exists
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+
+  - it: does not select executors or any other pod a driver can create
+    # helm-unittest can't match a selector against a pod, so this pins the
+    # selector's shape. The Spark admission policy admits only label keys that
+    # start with spark- on pods the driver creates (executors carry
+    # spark-role, spark-app-selector and the like). A selector on keys outside
+    # spark- therefore can never match such a pod: tenant code can't start a
+    # pod that poses as a driver to get API server reach. A spark- key here,
+    # or a selector with no keys at all, would break that.
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-apiserver-egress
+    asserts:
+      - notExists:
+          path: spec.podSelector.matchLabels.spark-role
+      - notExists:
+          path: spec.podSelector.matchLabels.spark-app-selector
+      - notExists:
+          path: spec.podSelector.matchLabels.managed-by
+      # The whole map, so no other key can join app unnoticed.
+      - equal:
+          path: spec.podSelector.matchLabels
+          value:
+            app: spark-cluster
+      - lengthEqual:
+          path: spec.podSelector.matchExpressions
+          count: 1
+      - equal:
+          path: spec.podSelector.matchExpressions[0].key
+          value: cluster-id
+
+  - it: allows only the API server CIDRs on the configured ports
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+        - fd00::2/128
+      networkPolicy.apiServer.ports:
+        - 8443
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-apiserver-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 172.18.0.2/32
+                - ipBlock:
+                    cidr: fd00::2/128
+              ports:
+                - protocol: TCP
+                  port: 8443
+
+  - it: uses the API server ports the agent uses by default
+    # Drivers reach the API server at the agent's addresses and ports, no
+    # others: both rules read networkPolicy.apiServer.
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+    documentSelector:
+      path: metadata.name
+      value: allow-spark-driver-apiserver-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 172.18.0.2/32
+              ports:
+                - protocol: TCP
+                  port: 6443
+                - protocol: TCP
+                  port: 443
