@@ -141,6 +141,21 @@ restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
 assigns it to executors before the policy checks them, so list it in
 `allowedPriorityClasses`, or Spark can't start executors.
 
+To start those executors the driver needs the Kubernetes API over the
+network, so it may reach the API server, but only at the endpoint addresses
+and ports the agent uses (`api_server_cidrs`); executors may not. That reach
+adds no Kubernetes permission: what the driver can do is still exactly its
+Role and the admission policy above. A NetworkPolicy grants it to pods
+labelled as drivers by the agent, and since the driver may create only pods
+whose labels all start with `spark-`, nothing it starts can carry those
+labels (the admission policy is what holds this, so it must stay enabled). The risks this accepts, all inside your data plane: code running on
+a driver can read the spec of every pod in the namespace (its Role can get
+and list pods), can create executor-shaped pods within the admission policy,
+and can use whatever your cluster grants every authenticated identity
+(`system:authenticated`). Because that code can reach every address in
+`api_server_cidrs`, those must be the API server's own addresses, not a
+subnet. Nothing new crosses to the control plane: the API server is your cluster's.
+
 ### Tool hosts
 
 A tool, such as a user's notebook UI, runs as one pod per tool session and is

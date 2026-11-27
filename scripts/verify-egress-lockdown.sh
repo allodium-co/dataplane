@@ -10,8 +10,13 @@
 #   object-store — Trino warehouse pod: reaches the object store
 #   agent        — the agent: reaches neither Postgres nor the object store; reaches
 #                  the API server when allow-agent-apiserver-egress is rendered
-# The polaris and agent probes use labels their controllers don't select, so
-# no Deployment or Job adopts them.
+#   driver       — a Spark Connect driver: reaches the API server when
+#                  allow-spark-driver-apiserver-egress is rendered; no internet,
+#                  no control-plane Postgres
+#   executor     — a Spark executor: no API server, no internet
+# The polaris, agent and driver probes use labels their controllers don't
+# select, so no Deployment or Job adopts them. The driver probe carries no
+# managed-by label, so the usage reporter doesn't bill it.
 #
 # Usage: scripts/verify-egress-lockdown.sh <tenant-name>
 #        STORAGE_NS=<ns> COMPUTE_NS=<ns> scripts/verify-egress-lockdown.sh
@@ -173,10 +178,15 @@ if kubectl get daemonset kindnet -n kube-system >/dev/null 2>&1; then
   warn "CNI is kindnet — pod-to-own-node traffic (API server, kubelet) is not policed"
 fi
 
-# Apiserver egress for the agent renders only when networkPolicy.apiServer.cidrs is set.
+# Apiserver egress for the agent and Spark drivers renders only when
+# networkPolicy.apiServer.cidrs is set.
 AGENT_APISERVER_NP=0
 if kubectl get networkpolicy allow-agent-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
   AGENT_APISERVER_NP=1
+fi
+DRIVER_APISERVER_NP=0
+if kubectl get networkpolicy allow-spark-driver-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  DRIVER_APISERVER_NP=1
 fi
 
 OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
@@ -216,6 +226,19 @@ probe agent "app.kubernetes.io/name=allodium-agent,app.kubernetes.io/instance=eg
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_agent=\$?\"
 "
 
+# Selected as the driver policies select drivers (app=spark-cluster with a
+# cluster-id). No real driver Deployment selects cluster-id=egress-probe.
+probe driver "app=spark-cluster,cluster-id=egress-probe" '
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_driver=$?"
+  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip_driver=$?"
+  nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo "pg_core_driver=$?"
+'
+
+probe executor "spark-role=executor" '
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_executor=$?"
+  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip_executor=$?"
+'
+
 # ── Evaluate results ─────────────────────────────────────────────────────────
 section "Egress BLOCKED (expect: non-zero exit)"
 
@@ -225,6 +248,10 @@ check_blocked gw_nonagent "allodium-controlplane Agent Gateway (allodium-workspa
 check_blocked pg_agent    "Postgres (${PG_HOST}:5432) from agent pod"
 check_blocked s3_agent    "Object store (${S3_HOST}:${S3_PORT}) from agent pod"
 check_blocked_unless_kindnet apiserver_any "Kubernetes API server (kubernetes.default:443) from non-agent pod"
+check_blocked external_ip_driver "External internet (1.1.1.1:80) from Spark driver pod"
+check_blocked pg_core_driver     "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from Spark driver pod"
+check_blocked external_ip_executor "External internet (1.1.1.1:80) from Spark executor pod"
+check_blocked_unless_kindnet apiserver_executor "Kubernetes API server (kubernetes.default:443) from Spark executor pod"
 
 section "Egress ALLOWED (expect: zero exit)"
 
@@ -240,6 +267,13 @@ if [ "$AGENT_APISERVER_NP" = 1 ]; then
   check_allowed apiserver_agent "$agent_api_desc"
 else
   echo "  (skip — no allow-agent-apiserver-egress policy in $COMPUTE_NS; networkPolicy.apiServer.cidrs is empty)"
+fi
+if [ "$DRIVER_APISERVER_NP" = 1 ]; then
+  driver_api_desc="Kubernetes API server (kubernetes.default:443) from Spark driver pod"
+  [ "$KINDNET" = 0 ] || driver_api_desc+=" (kindnet: every pod reaches it, so a pass does not prove the policy)"
+  check_allowed apiserver_driver "$driver_api_desc"
+else
+  echo "  (skip — no allow-spark-driver-apiserver-egress policy in $COMPUTE_NS; the chart predates it, or networkPolicy.apiServer.cidrs is empty)"
 fi
 
 # ── Cross-tenant isolation ────────────────────────────────────────────────────

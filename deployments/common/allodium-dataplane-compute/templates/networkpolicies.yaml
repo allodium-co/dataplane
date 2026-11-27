@@ -351,10 +351,13 @@ spec:
 # 7. Allow the Agent to reach the Kubernetes API server. The agent's reconciler
 #    and usage reporter (billing) use namespace-scoped API access by design (T4).
 #    Calico evaluates egress against the post-DNAT apiserver endpoint, so the
-#    values list the endpoint CIDR(s) (node network in kind; control-plane/LB CIDR
-#    in production), not the service ClusterIP. Only the agent pod gets this — all
-#    other data-plane pods stay denied, where the CNI polices pod-to-own-node
-#    traffic (see the note at the top of this file).
+#    values list the endpoint's own addresses (the control-plane node in kind;
+#    the control-plane endpoint in production), not the service ClusterIP, and
+#    not a subnet around them: #8b opens the same CIDRs to tenant code.
+#    Only the agent (#7), the Polaris bootstrap Job (#8) and Spark Connect
+#    drivers (#8b) get this — all other data-plane pods stay denied, where the
+#    CNI polices pod-to-own-node traffic (see the note at the top of this
+#    file).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -393,6 +396,53 @@ spec:
     matchLabels:
       app.kubernetes.io/name: polaris
       app.kubernetes.io/component: bootstrap
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $.Values.networkPolicy.apiServer.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+---
+# 8b. Allow Spark Connect DRIVERS to reach the Kubernetes API server. A driver
+#     runs in client mode against the in-cluster API server and creates,
+#     watches and deletes its own executor pods, so without this it never
+#     gets an executor where the CNI polices pod-to-own-node traffic.
+#     It widens nothing at the Kubernetes layer: what the driver may do there
+#     is decided by its Role (allodium-agent spark-rbac.yaml: pods only) and
+#     the Spark admission policy (spark-admission.yaml: executor-shaped pods
+#     only). This adds network reach for rights it already holds.
+#     Drivers are selected exactly as #9b and #10 select them (app:
+#     spark-cluster with a cluster-id), labels the agent sets on the driver
+#     Deployment. The admission policy admits only label keys starting with
+#     spark- on the pods a driver creates, so an executor, or any pod tenant
+#     code starts through the driver, can never carry app or cluster-id and
+#     cannot pose as a driver to get this rule. Keep the selector on
+#     non-spark- keys for that reason. That holds only while
+#     allodium-agent.compute.sparkAdmissionPolicy is enabled, as it is by
+#     default.
+#     Tenant code runs in the driver, so this rule hands it every address in
+#     networkPolicy.apiServer.cidrs on these ports: the CIDRs must be the API
+#     server endpoint's own addresses (/32, /128), not a node or VPC subnet,
+#     where anything else listening on those ports would become reachable.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-spark-driver-apiserver-egress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: spark-cluster
+    matchExpressions:
+      - key: cluster-id
+        operator: Exists
   policyTypes:
     - Egress
   egress:

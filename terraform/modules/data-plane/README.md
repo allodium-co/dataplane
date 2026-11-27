@@ -69,7 +69,8 @@ filesystem dependency on anything outside itself.
   a pod to its own node. Without that, every pod in the data plane can reach
   any service listening on its node's address, such as the kubelet, and the
   Kubernetes API server and etcd on a control-plane node. Calico and Cilium
-  enforce it; check your CNI's documentation otherwise. kind's default CNI (kindnet) does not, so a kind cluster is fine
+  enforce it (Cilium with a self-managed control plane needs one setting; see
+  "Network policies" below); check your CNI's documentation otherwise. kind's default CNI (kindnet) does not, so a kind cluster is fine
   for development but does not hold this boundary.
 - An S3-compatible object store reachable from the cluster at fixed
   addresses (`object_store_cidrs`), an existing bucket in it, and an access
@@ -216,7 +217,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name and the `jwks_uri` (Keycloak) host resolve to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
-| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent and the Polaris bootstrap Job may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6), or the control-plane / API load-balancer CIDR on a managed cluster. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
+| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job and Spark Connect drivers may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
@@ -333,12 +334,26 @@ with, fails the apply and names the bootstrap Job.
 ## Network policies
 
 The compute chart locks its namespace down with NetworkPolicies: default-deny
-egress and ingress, with narrow allows. The agent and the Polaris bootstrap
-Job may reach the Kubernetes API, and only at `api_server_cidrs`: the agent
-to run your workloads and report usage, the bootstrap Job to store the
-catalog's credentials in a Secret. NetworkPolicy sees the API server's
-endpoint address, not the `kubernetes` Service ClusterIP, so a CIDR that
-misses the endpoints blocks the agent.
+egress and ingress, with narrow allows. The agent, the Polaris bootstrap Job
+and Spark Connect drivers may reach the Kubernetes API, and only at
+`api_server_cidrs`: the agent to run your workloads and report usage, the
+bootstrap Job to store the catalog's credentials in a Secret, and a driver to
+start its executors, which it may do only within the Spark admission policy.
+NetworkPolicy sees the API server's endpoint address, not the `kubernetes`
+Service ClusterIP, so a CIDR that misses the endpoints blocks the agent.
+
+A driver runs your users' code, so whatever `api_server_cidrs` covers on
+6443 and 443 is reachable from that code. List the API server endpoint's own
+addresses (`/32`, `/128`), not a node or VPC subnet, where an ingress
+controller's host port, another cluster's API server or a load balancer could
+be listening on the same ports.
+
+On Cilium, CIDR rules by default don't match addresses that belong to cluster
+nodes unless its `policy-cidr-match-mode` includes `nodes`. If your API server
+runs on the cluster's own nodes (a self-managed control plane), set it to
+include `nodes`, or the agent, the bootstrap Job and the drivers are denied
+the API server. A managed control plane, whose API server runs off your
+nodes, is not affected.
 
 Only the pods that read and write table data may reach the object store
 (see "Egress" above).
