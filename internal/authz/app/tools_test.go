@@ -266,6 +266,43 @@ func TestToolRedirectToTheLandingPath(t *testing.T) {
 	}
 }
 
+// On a cookie-only route, the identity container's, a "code" query
+// parameter is the IdP's authorization code on its way to the kernel
+// callback: the request is decided by the session cookie alone, passed on
+// with its query intact, and no sign-in code is looked up or spent.
+func TestToolCookieOnlyRouteDecidesByCookie(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	signInCode := r.issue(t, toolOwner, toolSID)
+	cookieOnly := func(path string) func(q *domain.Request) {
+		return func(q *domain.Request) {
+			q.ToolLandingPath = gateway.ToolKernelLoginPath
+			q.ToolCookieOnly = true
+			q.Path = path
+		}
+	}
+	callback := gateway.ToolKernelCallbackPath + "?state=s1&code=an-idp-authorization-code"
+
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		cookieOnly(callback)(q)
+		withCookie(id)(q)
+	}))
+	if !d.Allow || d.Subject != toolOwner {
+		t.Fatalf("callback with the owner's cookie = %+v, want allowed", d)
+	}
+
+	d = r.checker.Check(t.Context(), toolReq(cookieOnly(callback)))
+	assertToolDenied(t, d, domain.ReasonToolCookieMissing)
+
+	// A well-formed sign-in code on a cookie-only route is not redeemed:
+	// without the cookie it is refused, and it stays unspent.
+	d = r.checker.Check(t.Context(), toolReq(cookieOnly(gateway.ToolKernelLoginPath+"?code="+signInCode)))
+	assertToolDenied(t, d, domain.ReasonToolCookieMissing)
+	if _, ok := r.store.codes[signInCode]; !ok {
+		t.Fatal("the sign-in code was spent on a cookie-only route")
+	}
+}
+
 // A route whose landing path could send the browser anywhere but a plain
 // path on the tool host is refused outright, before any code is spent.
 func TestToolBadLandingPathFailsClosed(t *testing.T) {

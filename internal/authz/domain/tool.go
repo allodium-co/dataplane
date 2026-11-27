@@ -95,6 +95,9 @@ type ToolRoute struct {
 	SessionID   string
 	OwnerSub    string
 	LandingPath string
+	// CookieOnly marks a route that admits by session cookie alone: a
+	// sign-in code is never looked for, let alone spent, on it.
+	CookieOnly bool
 }
 
 // ToolGrant is what a sign-in code was issued for: one session, one user.
@@ -125,7 +128,7 @@ func ValidToolSessionID(id string) bool {
 // without a tool route is refused on the tool path instead of being let
 // through to DPoP, whose allow would forward a user token into the pod.
 func IsToolRequest(req Request) bool {
-	if req.ToolSessionID != "" || req.ToolOwnerSub != "" || req.ToolLandingPath != "" {
+	if req.ToolSessionID != "" || req.ToolOwnerSub != "" || req.ToolLandingPath != "" || req.ToolCookieOnly {
 		return true
 	}
 	label, _, _ := strings.Cut(strings.ToLower(req.Host), ".")
@@ -136,7 +139,7 @@ func IsToolRequest(req Request) bool {
 // the Host against the route, and the Origin a state-changing request must
 // carry.
 func PrecheckTool(req Request) (ToolRoute, error) {
-	route := ToolRoute{SessionID: req.ToolSessionID, OwnerSub: req.ToolOwnerSub, LandingPath: req.ToolLandingPath}
+	route := ToolRoute{SessionID: req.ToolSessionID, OwnerSub: req.ToolOwnerSub, LandingPath: req.ToolLandingPath, CookieOnly: req.ToolCookieOnly}
 	if err := route.validate(); err != nil {
 		return ToolRoute{}, err
 	}

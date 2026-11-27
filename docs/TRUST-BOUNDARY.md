@@ -199,7 +199,9 @@ tool pod.
   on the IdP's origin. The IdP redirects to the one callback host,
   `tools-callback.<domain>/<sid>`. The gateway bounces that to the session's
   own host, but only while the session is live, and passes the code to the
-  identity container behind the owner's cookie check. The container redeems
+  identity container behind the owner's cookie check. On the identity
+  container's paths the gateway admits by that cookie alone and never
+  redeems a sign-in code, so the IdP's `code` parameter passes through. The container redeems
   the code with its PKCE verifier and a proof from its key. It keeps the
   tokens only if their `sub` is the session owner's, so nobody can push their
   own code into someone else's pod. A copied code is useless without both the

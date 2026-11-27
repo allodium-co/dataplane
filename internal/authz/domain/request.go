@@ -46,6 +46,10 @@ type Request struct {
 	// identity adds: the path on the tool host a redeemed sign-in code
 	// sends the browser to. It is "" on every other route.
 	ToolLandingPath string
+	// ToolCookieOnly is set by the context extension of a tool route that
+	// admits by session cookie alone and never redeems a sign-in code, so a
+	// "code" query parameter on it is the upstream's, not the gateway's.
+	ToolCookieOnly bool
 }
 
 // Reason is a stable machine-readable code for why a request was denied. It

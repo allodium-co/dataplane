@@ -473,17 +473,25 @@ func identityTool(sid string) ToolUpstream {
 
 // wantIdentityToolVirtualHost is a kernel-identity session's virtual host
 // written out in full: the identity route first, then the tool's, both
-// carrying the landing path.
+// carrying the landing path, and the identity route also marked cookie-only.
 func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 	name := "t-" + u.SessionID
-	filters := map[string]any{"envoy.filters.http.ext_authz": map[string]any{
-		"@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
-		"check_settings": map[string]any{"context_extensions": map[string]any{
+	filtersWith := func(extra map[string]any) map[string]any {
+		ext := map[string]any{
 			"tool_session_id":   u.SessionID,
 			"tool_owner_sub":    u.OwnerSub,
 			"tool_landing_path": "/_allodium/kernel/login",
-		}},
-	}}
+		}
+		for k, v := range extra {
+			ext[k] = v
+		}
+		return map[string]any{"envoy.filters.http.ext_authz": map[string]any{
+			"@type":          "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
+			"check_settings": map[string]any{"context_extensions": ext},
+		}}
+	}
+	filters := filtersWith(nil)
+	identityFilters := filtersWith(map[string]any{"tool_cookie_only": "true"})
 	return map[string]any{
 		"name":    name,
 		"domains": []any{name + "." + testGatewayDomain},
@@ -491,7 +499,7 @@ func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 			map[string]any{
 				"match":                   map[string]any{"prefix": "/_allodium/kernel/"},
 				"route":                   map[string]any{"cluster": name + ".identity", "timeout": "30s"},
-				"typed_per_filter_config": filters,
+				"typed_per_filter_config": identityFilters,
 			},
 			map[string]any{
 				"match": map[string]any{"prefix": "/"},
@@ -581,6 +589,30 @@ func TestRenderGatewayRoutes_ToolLandingPathOnlyWithIdentity(t *testing.T) {
 	}
 	if !reflect.DeepEqual(vhs[2], wantCallbackVirtualHost(testToolA)) {
 		t.Errorf("callback host =\n%#v\nwant only the identity session's route", vhs[2])
+	}
+}
+
+// The verifier reads the cookie-only mark under this exact key. Only the
+// identity container's route carries it: there the IdP's code arrives in a
+// "code" parameter that must not be taken for a sign-in code, while on the
+// tool's route a sign-in code must still be redeemed.
+func TestRenderGatewayRoutes_CookieOnlyOnlyOnTheIdentityRoute(t *testing.T) {
+	if GatewayToolCookieOnlyKey != "tool_cookie_only" {
+		t.Fatalf("cookie-only key = %q", GatewayToolCookieOnlyKey)
+	}
+	d, _ := renderTools(t, nil, nil, []ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	vhs := d.virtualHosts(t)
+	routes := vhs[0].(map[string]any)["routes"].([]any)
+	if got := routeContextExtensions(t, routes[0])[GatewayToolCookieOnlyKey]; got != "true" {
+		t.Errorf("identity route cookie-only = %v, want true", got)
+	}
+	if got, ok := routeContextExtensions(t, routes[1])[GatewayToolCookieOnlyKey]; ok {
+		t.Errorf("tool route cookie-only = %v, want absent", got)
+	}
+	for _, r := range vhs[1].(map[string]any)["routes"].([]any) {
+		if got, ok := routeContextExtensions(t, r)[GatewayToolCookieOnlyKey]; ok {
+			t.Errorf("session without an identity: cookie-only = %v, want absent", got)
+		}
 	}
 }
 

@@ -52,6 +52,13 @@ const (
 	// code arrived on. Only a session with a kernel identity carries it, so
 	// that every sign-in from the workspace also signs the kernel in.
 	GatewayToolLandingPathKey = "tool_landing_path"
+	// GatewayToolCookieOnlyKey, set to "true", tells the verifier that the
+	// route admits a request by its session cookie alone and never redeems
+	// a sign-in code on it. The identity container's route carries it: the
+	// IdP's authorization code reaches the kernel callback in a "code"
+	// query parameter, the same name a sign-in code travels under, and must
+	// pass through to the container rather than be spent as one.
+	GatewayToolCookieOnlyKey = "tool_cookie_only"
 )
 
 // ToolUpstream is one tool session the gateway routes to: the session ID that
@@ -201,7 +208,7 @@ func gatewayToolIdentityCluster(sessionID string) string {
 // a request with the owner's cookie reaches either container.
 func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 	name := gatewayToolHostPrefix + t.SessionID
-	filters := gatewayToolRouteFilters(t)
+	filters := gatewayToolRouteFilters(t, false)
 	toTool := route{
 		Match: routeMatch{Prefix: "/"},
 		Action: &routeAction{
@@ -217,7 +224,7 @@ func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 		toIdentity := route{
 			Match:                routeMatch{Prefix: ToolKernelPathPrefix},
 			Action:               &routeAction{Cluster: gatewayToolIdentityCluster(t.SessionID), Timeout: gatewayToolIdentityTimeout},
-			TypedPerFilterConfig: filters,
+			TypedPerFilterConfig: gatewayToolRouteFilters(t, true),
 		}
 		routes = []route{toIdentity, toTool}
 	}
@@ -226,14 +233,18 @@ func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 
 // gatewayToolRouteFilters names the session and its owner to the verifier
 // and, for a session with a kernel identity, the path a redeemed sign-in
-// code lands on.
-func gatewayToolRouteFilters(t ToolUpstream) *routeFilters {
+// code lands on. cookieOnly marks a route on which no sign-in code is
+// redeemed.
+func gatewayToolRouteFilters(t ToolUpstream, cookieOnly bool) *routeFilters {
 	ext := map[string]string{
 		GatewayToolSessionIDKey: t.SessionID,
 		GatewayToolOwnerSubKey:  t.OwnerSub,
 	}
 	if t.hasIdentity() {
 		ext[GatewayToolLandingPathKey] = ToolKernelLoginPath
+	}
+	if cookieOnly {
+		ext[GatewayToolCookieOnlyKey] = "true"
 	}
 	return &routeFilters{ExtAuthz: extAuthzPerRoute{
 		Type:          gatewayExtAuthzPerRouteTypeURL,

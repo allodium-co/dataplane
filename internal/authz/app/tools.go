@@ -95,6 +95,9 @@ func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Deci
 	if c.tools == nil {
 		return domain.ToolDeny(domain.NewError(domain.ReasonToolDisabled, "tool sessions are not enabled"))
 	}
+	if route.CookieOnly {
+		return c.resumeSession(ctx, req, route)
+	}
 	signIn, found, err := domain.ParseToolSignIn(req, route)
 	switch {
 	case err != nil:

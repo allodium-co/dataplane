@@ -358,6 +358,26 @@ func TestCheckMapsToolLandingPath(t *testing.T) {
 	}
 }
 
+// The cookie-only mark comes from the route's context extension alone.
+func TestCheckMapsToolCookieOnly(t *testing.T) {
+	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonToolAccessDenied})
+	req := toolCheckRequest()
+	req.Attributes.Request.Http.Headers[gateway.GatewayToolCookieOnlyKey] = "true"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ToolCookieOnly {
+		t.Fatal("cookie-only from a request header, want only from the route")
+	}
+	req.Attributes.ContextExtensions[gateway.GatewayToolCookieOnlyKey] = "true"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if !fc.got.ToolCookieOnly {
+		t.Fatal("cookie-only extension not mapped")
+	}
+}
+
 func TestCheckToolAllowRewritesCookie(t *testing.T) {
 	for name, d := range map[string]domain.Decision{
 		"other cookies kept": domain.ToolAllow("user-42", "a=1"),
