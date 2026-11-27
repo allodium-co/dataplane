@@ -212,7 +212,9 @@ tool pod.
     can't intercept an authorization code: not the identity container's,
     and not one from a flow it started itself with its own key. The identity
     container's responses also refuse framing, send no referrer and isolate
-    their opener.
+    their opener. Its redirects back to the tool end in an empty fragment of
+    their own, so a code a flow returned in the URL fragment
+    (`response_mode=fragment`) isn't carried over to the tool's origin.
   - **The redemption.** The container redeems the code with its PKCE
     verifier and a proof from its key. It keeps the tokens only if their
     `sub` is the session owner's, so nobody can push their own code into

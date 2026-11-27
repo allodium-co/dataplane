@@ -67,7 +67,9 @@ def assert_back_to_tool(resp: Response) -> None:
     """The callback ended by sending the browser to the tool's absolute
     origin, uncached and with nothing for the user to read on the way."""
     assert resp.status == 302
-    assert resp.headers["Location"] == ORIGIN + "/"
+    # The empty fragment keeps a code that arrived in the request's fragment
+    # from being carried over to the tool's origin.
+    assert resp.headers["Location"] == ORIGIN + "/#"
     assert resp.headers["Cache-Control"] == "no-store"
     assert resp.body == b""
 

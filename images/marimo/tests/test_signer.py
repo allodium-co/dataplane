@@ -156,7 +156,7 @@ def test_browser_routes(running: Running) -> None:
     assert login.getheader("Location", "").startswith("https://idp.test.example/auth?")
     expired = running.request(running.browser, "GET", "/_allodium/kernel/callback?state=nope&code=c")
     assert expired.status == 302
-    assert expired.getheader("Location") == TOOL_ORIGIN + "/"
+    assert expired.getheader("Location") == TOOL_ORIGIN + "/#"
     missing = running.request(running.browser, "GET", "/_allodium/kernel/other")
     assert missing.status == 404
     for resp in (health, login, expired, missing):
@@ -205,7 +205,7 @@ def test_failed_callback_leaves_the_signer_signed_out(running: Running) -> None:
     ):
         resp = running.request(running.browser, "GET", path)
         assert resp.status == 302
-        assert resp.getheader("Location") == TOOL_ORIGIN + "/"
+        assert resp.getheader("Location") == TOOL_ORIGIN + "/#"
     signed = running.sign()
     assert signed.status == 401
     assert body(signed)["error"] == "not_signed_in"

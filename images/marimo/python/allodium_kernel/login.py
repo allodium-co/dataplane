@@ -106,8 +106,14 @@ class LoginFlow:
 
     def _to_tool(self) -> Response:
         """Back to the tool, signed in or not. Absolute, because the callback
-        is on the identity host and not the tool's."""
-        return redirect(self._config.tool_origin.rstrip("/") + "/")
+        is on the identity host and not the tool's.
+
+        The Location ends in an empty fragment. A redirect whose Location has
+        no fragment inherits the request's, and a flow started with
+        response_mode=fragment brings its authorization code in the fragment:
+        without one of our own, a code from a flow that script on the tool's
+        origin started would land in that origin's location.hash."""
+        return redirect(self._config.tool_origin.rstrip("/") + "/#")
 
     def _authorization_url(self, *, silent: bool) -> str:
         state, verifier = new_state(), new_verifier()
