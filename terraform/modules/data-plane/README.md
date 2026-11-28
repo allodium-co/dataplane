@@ -68,18 +68,24 @@ filesystem dependency on anything outside itself.
 - A CNI that enforces NetworkPolicy, including egress policy on traffic from
   a pod to its own node. Without that, every pod in the data plane can reach
   any service listening on its node's address, such as the kubelet, and the
-  Kubernetes API server and etcd on a control-plane node. The CNI must also
-  apply policy from a new pod's first packet: a tool session or Spark pod
-  runs your users' code as soon as it starts, and one connection that gets
-  out before its policy applies is enough to send data away. Calico and
-  Cilium enforce both (Cilium with a self-managed control plane needs one
-  setting; see "Network policies" below). With their defaults, Calico 3.30
-  and Cilium 1.18 blocked egress from a fresh pod under default-deny from its
-  first packet, for pods started one at a time and twelve at once. Check
-  your CNI's documentation otherwise. kind's default CNI (kindnet) does
-  neither: it lets a new pod's connections out for up to about a second
-  before policing it, so a kind cluster is fine for development but does
-  not hold this boundary.
+  Kubernetes API server and etcd on a control-plane node. Calico and Cilium
+  enforce it (Cilium with a self-managed control plane needs one setting; see
+  "Network policies" below); check your CNI's documentation otherwise.
+- A CNI that applies policy from a new pod's first packet. A tool session or
+  Spark pod runs your users' code as soon as it starts, and one connection
+  that gets out before its policy applies is enough to send data away. In
+  our tests, the default installs of Calico 3.30 (iptables dataplane, through
+  the Tigera operator) and Cilium 1.18 blocked egress from a fresh pod under
+  default-deny from its first packet, for pods started one at a time and
+  twelve at once. Other versions, dataplanes (such as Calico's eBPF
+  dataplane) and managed variants (such as GKE Dataplane V2) were not
+  tested: check them. The Amazon VPC CNI's own network policy lets a new
+  pod's traffic through until its policies are configured, unless the
+  `aws-node` container runs with `NETWORK_POLICY_ENFORCING_MODE=strict`.
+  kind's default CNI (kindnet) holds neither requirement: it doesn't police
+  pod-to-own-node traffic, and it let new pods' connections out for about a
+  second in our tests. A kind cluster is fine for development but does not
+  hold this boundary.
 - An S3-compatible object store reachable from the cluster at fixed
   addresses (`object_store_cidrs`), an existing bucket in it, and an access
   key that can read and write that bucket. Clients use path-style addressing.
