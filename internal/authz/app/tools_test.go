@@ -507,6 +507,48 @@ func TestToolCodeIsSpentOnce(t *testing.T) {
 	assertToolDenied(t, r.checker.Check(t.Context(), req), domain.ReasonToolCodeUnknown)
 }
 
+// A sign-in code is redeemed only by a plain GET: on any other request from
+// the tool's own origin it is refused, with or without a live session, and
+// stays unspent.
+func TestToolCodeOnlyOnAPlainGet(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	cases := []struct {
+		name string
+		req  func(code string) func(q *domain.Request)
+	}{
+		{name: "POST", req: func(code string) func(q *domain.Request) {
+			return func(q *domain.Request) {
+				q.Method, q.Origin, q.Path = "POST", "https://"+toolHost, "/?__allodium_code="+code
+			}
+		}},
+		{name: "websocket", req: func(code string) func(q *domain.Request) {
+			return func(q *domain.Request) {
+				q.Upgrade, q.Origin, q.Path = "websocket", "https://"+toolHost, "/?__allodium_code="+code
+			}
+		}},
+		{name: "POST with a live session", req: func(code string) func(q *domain.Request) {
+			return func(q *domain.Request) {
+				withCookie(id)(q)
+				q.Method, q.Origin, q.Path = "POST", "https://"+toolHost, "/?__allodium_code="+code
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code := r.issue(t, toolOwner, toolSID)
+			spends := r.store.spends
+			assertToolDenied(t, r.checker.Check(t.Context(), toolReq(tc.req(code))), domain.ReasonToolCodeMethod)
+			if r.store.spends != spends {
+				t.Fatal("a refused sign-in code was looked up")
+			}
+			if _, ok := r.store.codes[code]; !ok {
+				t.Fatal("a refused sign-in code was spent")
+			}
+		})
+	}
+}
+
 func TestToolCodeExpires(t *testing.T) {
 	r := newToolRig(t)
 	code := r.issue(t, toolOwner, toolSID)

@@ -180,16 +180,12 @@ catalog hosts:
   check ownership when it issues a code. It checks when the code is spent:
   the user must be the owner named on the tool's route, which the browser
   can't influence. The code travels in the `__allodium_code` query
-  parameter, so every other parameter belongs to the tool and reaches the
-  pod, with one exception. Because the workspace's sign-in URL may still
-  carry the code as `code`, the gateway also accepts `code` as a sign-in
-  code. From a browser with no live session on that host, `code` is
-  redeemed by the same rules. With a live session, `code` is redeemed only
-  when it is a live sign-in code the gateway issued, so reopening the tool
-  from the workspace signs in again; otherwise it is the tool's own, an
-  OAuth callback's say, and reaches the pod. If the session store can't be
-  read while the cookie is checked, the gateway answers 503 and spends
-  nothing.
+  parameter, so every other parameter, an OAuth callback's `code`
+  included, belongs to the tool and reaches the pod: the gateway never
+  reads it as a sign-in code. A code in `__allodium_code` signs in even
+  over a live session, so reopening the tool from the workspace signs in
+  again. If the session store can't be read while the cookie is checked,
+  the gateway answers 503 and spends nothing.
 - **The browser then holds a session cookie** that carries only an opaque
   random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. The
   session itself lives in Valkey, under a hash of the ID, and expires after
