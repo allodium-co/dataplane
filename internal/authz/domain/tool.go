@@ -462,7 +462,9 @@ func cutToolCookie(segment string) (ours []string, left string) {
 		others = append(others, part)
 	}
 	if len(ours) == 0 && strings.TrimFunc(segment, isCommaOrSpace) != "" {
-		return nil, strings.TrimSpace(segment)
+		// A leading ',' is an Envoy join after an empty cookie and can
+		// never start a cookie name; a trailing one may end a value.
+		return nil, strings.TrimRightFunc(strings.TrimLeftFunc(segment, isCommaOrSpace), unicode.IsSpace)
 	}
 	return ours, strings.TrimFunc(strings.Join(others, ","), isCommaOrSpace)
 }

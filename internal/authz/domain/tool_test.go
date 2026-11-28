@@ -569,6 +569,8 @@ func TestParseToolCookie(t *testing.T) {
 		{name: "joined to a pod cookie with a comma after ours", header: ours + ",prefs=a,b", rest: "prefs=a,b"},
 		{name: "joined to a pod cookie with a comma before ours", header: "prefs=a,b, " + ours, rest: "prefs=a,b"},
 		{name: "joined with empty pieces", header: "a=1,, " + ours + " ,; b=2", rest: "a=1; b=2"},
+		{name: "joined after an empty cookie header", header: "a=1;,b=2; " + ours, rest: "a=1; b=2"},
+		{name: "pod value ending in a comma", header: "a=1,; " + ours, rest: "a=1,"},
 
 		{name: "missing header", header: "", want: ReasonToolCookieMissing},
 		{name: "only others", header: "a=1; b=2", want: ReasonToolCookieMissing},
