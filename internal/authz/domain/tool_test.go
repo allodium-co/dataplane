@@ -346,11 +346,11 @@ func TestParseToolSignIn_LandingURL(t *testing.T) {
 		want   Reason
 	}{
 		{name: "no code", path: "/nb?file=a.py"},
-		{name: "code at the root", path: "/?code=" + toolCode, found: true},
-		{name: "original path and query dropped", path: "/nb/x?a=1&code=" + toolCode + "&b=2", found: true},
-		{name: "protocol-relative path dropped", path: "//evil.example.com/?code=" + toolCode, found: true},
-		{name: "malformed code", path: "/?code=abc", found: true, want: ReasonToolCodeMalformed},
-		{name: "POST", path: "/?code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
+		{name: "code at the root", path: "/?__allodium_code=" + toolCode, found: true},
+		{name: "original path and query dropped", path: "/nb/x?a=1&__allodium_code=" + toolCode + "&b=2", found: true},
+		{name: "protocol-relative path dropped", path: "//evil.example.com/?__allodium_code=" + toolCode, found: true},
+		{name: "malformed code", path: "/?__allodium_code=abc", found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", path: "/?__allodium_code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -379,7 +379,7 @@ func TestParseToolSignIn_ChainsOnlyToALandingURL(t *testing.T) {
 		"no landing":   {SessionID: toolSID, OwnerSub: toolOwner},
 		"landing path": {SessionID: toolSID, OwnerSub: toolOwner, LandingPath: toolLanding},
 	} {
-		s, found, err := ParseToolSignIn(toolRequest(func(r *Request) { r.Path = "/?code=" + toolCode }), route)
+		s, found, err := ParseToolSignIn(toolRequest(func(r *Request) { r.Path = "/?__allodium_code=" + toolCode }), route)
 		if err != nil || !found || s.Chain {
 			t.Errorf("%s: sign-in = %+v, found %v, err %v; want found and not chained", name, s, found, err)
 		}
@@ -390,7 +390,7 @@ func TestChainToolSignIn(t *testing.T) {
 	next := strings.Repeat("n", 42) + "_"
 	s := ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true}
 	got := ChainToolSignIn(s, next)
-	if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL + "?code=" + next, Chain: true}); got != want {
+	if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL + "?__allodium_code=" + next, Chain: true}); got != want {
 		t.Fatalf("chained sign-in = %+v, want %+v", got, want)
 	}
 	if s.Location != toolLandingURL {
@@ -409,20 +409,24 @@ func TestParseToolSignIn(t *testing.T) {
 		{name: "no query"},
 		{name: "query without code", req: func(r *Request) { r.Path = "/nb?file=a.py" }},
 		{name: "code-like key", req: func(r *Request) { r.Path = "/?codes=" + toolCode }},
-		{name: "code alone", req: func(r *Request) { r.Path = "/?code=" + toolCode }, found: true, location: "https://" + toolHost + "/"},
-		{name: "other params kept in order", req: func(r *Request) { r.Path = "/nb/x?a=1&code=" + toolCode + "&b=2&a=3" },
+		{name: "the tool's own code is not a sign-in", req: func(r *Request) { r.Path = "/oauth/callback?code=" + toolCode + "&state=s" }},
+		{name: "the tool's own code on a POST is not a sign-in", req: func(r *Request) { r.Method, r.Path = "POST", "/?code=x" }},
+		{name: "code alone", req: func(r *Request) { r.Path = "/?__allodium_code=" + toolCode }, found: true, location: "https://" + toolHost + "/"},
+		{name: "the tool's own code is kept", req: func(r *Request) { r.Path = "/cb?code=abc&__allodium_code=" + toolCode + "&state=s" },
+			found: true, location: "https://" + toolHost + "/cb?code=abc&state=s"},
+		{name: "other params kept in order", req: func(r *Request) { r.Path = "/nb/x?a=1&__allodium_code=" + toolCode + "&b=2&a=3" },
 			found: true, location: "https://" + toolHost + "/nb/x?a=1&b=2&a=3"},
-		{name: "protocol-relative path stays on the host", req: func(r *Request) { r.Path = "//evil.example.com/?code=" + toolCode },
+		{name: "protocol-relative path stays on the host", req: func(r *Request) { r.Path = "//evil.example.com/?__allodium_code=" + toolCode },
 			found: true, location: "https://" + toolHost + "//evil.example.com/"},
 
-		{name: "two codes", req: func(r *Request) { r.Path = "/?code=" + toolCode + "&code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
-		{name: "short code", req: func(r *Request) { r.Path = "/?code=abc" }, found: true, want: ReasonToolCodeMalformed},
-		{name: "empty code", req: func(r *Request) { r.Path = "/?code" }, found: true, want: ReasonToolCodeMalformed},
-		{name: "padded code", req: func(r *Request) { r.Path = "/?code=" + toolCode[:42] + "=" }, found: true, want: ReasonToolCodeMalformed},
-		{name: "path not absolute", req: func(r *Request) { r.Path = "?code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
-		{name: "POST", req: func(r *Request) { r.Method, r.Path = "POST", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
-		{name: "HEAD", req: func(r *Request) { r.Method, r.Path = "HEAD", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
-		{name: "websocket", req: func(r *Request) { r.Upgrade, r.Path = "websocket", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+		{name: "two codes", req: func(r *Request) { r.Path = "/?__allodium_code=" + toolCode + "&__allodium_code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
+		{name: "short code", req: func(r *Request) { r.Path = "/?__allodium_code=abc" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "empty code", req: func(r *Request) { r.Path = "/?__allodium_code" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "padded code", req: func(r *Request) { r.Path = "/?__allodium_code=" + toolCode[:42] + "=" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "path not absolute", req: func(r *Request) { r.Path = "?__allodium_code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", req: func(r *Request) { r.Method, r.Path = "POST", "/?__allodium_code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+		{name: "HEAD", req: func(r *Request) { r.Method, r.Path = "HEAD", "/?__allodium_code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+		{name: "websocket", req: func(r *Request) { r.Upgrade, r.Path = "websocket", "/?__allodium_code="+toolCode }, found: true, want: ReasonToolCodeMethod},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -435,6 +439,60 @@ func TestParseToolSignIn(t *testing.T) {
 				t.Fatalf("sign-in = %+v, want code and location %q", s, tc.location)
 			}
 		})
+	}
+}
+
+// A code in the legacy parameter is checked by the same rules as one in the
+// namespaced parameter, and its redirect drops the legacy parameter alone.
+// The namespaced parameter is never its business: the caller looks for that
+// one first.
+func TestParseLegacyToolSignIn(t *testing.T) {
+	cases := []struct {
+		name     string
+		req      func(r *Request)
+		found    bool
+		location string
+		want     Reason
+	}{
+		{name: "no query"},
+		{name: "namespaced code only", req: func(r *Request) { r.Path = "/?__allodium_code=" + toolCode }},
+		{name: "code alone", req: func(r *Request) { r.Path = "/?code=" + toolCode }, found: true, location: "https://" + toolHost + "/"},
+		{name: "other params kept in order", req: func(r *Request) { r.Path = "/nb/x?a=1&code=" + toolCode + "&b=2" },
+			found: true, location: "https://" + toolHost + "/nb/x?a=1&b=2"},
+
+		{name: "two codes", req: func(r *Request) { r.Path = "/?code=" + toolCode + "&code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
+		{name: "short code", req: func(r *Request) { r.Path = "/?code=abc" }, found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", req: func(r *Request) { r.Method, r.Path = "POST", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+		{name: "websocket", req: func(r *Request) { r.Upgrade, r.Path = "websocket", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, found, err := ParseLegacyToolSignIn(toolRequest(tc.req), ToolRoute{SessionID: toolSID, OwnerSub: toolOwner})
+			wantReason(t, err, tc.want)
+			if found != tc.found {
+				t.Fatalf("found = %v, want %v", found, tc.found)
+			}
+			if tc.want == "" && tc.found && (s.Code != toolCode || s.Location != tc.location) {
+				t.Fatalf("sign-in = %+v, want code and location %q", s, tc.location)
+			}
+		})
+	}
+}
+
+// A legacy code on a route with a landing URL chains like any other, and
+// the chained code travels in the namespaced parameter.
+func TestParseLegacyToolSignIn_Chains(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingURL: toolLandingURL}
+	s, found, err := ParseLegacyToolSignIn(toolRequest(func(r *Request) { r.Path = "/?code=" + toolCode }), route)
+	if err != nil || !found {
+		t.Fatalf("found %v, err %v; want found", found, err)
+	}
+	if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true}); s != want {
+		t.Fatalf("sign-in = %+v, want %+v", s, want)
+	}
+	next := strings.Repeat("n", 42) + "_"
+	if got := ChainToolSignIn(s, next).Location; got != toolLandingURL+"?__allodium_code="+next {
+		t.Fatalf("chained location = %q", got)
 	}
 }
 
@@ -453,11 +511,11 @@ func TestParseToolSignIn_LandingPath(t *testing.T) {
 		want     Reason
 	}{
 		{name: "no code", path: "/nb?file=a.py"},
-		{name: "code at the root", path: "/?code=" + toolCode, found: true, location: landing},
-		{name: "original path and query dropped", path: "/nb/x?a=1&code=" + toolCode + "&b=2", found: true, location: landing},
-		{name: "protocol-relative path dropped", path: "//evil.example.com/?code=" + toolCode, found: true, location: landing},
-		{name: "malformed code", path: "/?code=abc", found: true, want: ReasonToolCodeMalformed},
-		{name: "POST", path: "/?code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
+		{name: "code at the root", path: "/?__allodium_code=" + toolCode, found: true, location: landing},
+		{name: "original path and query dropped", path: "/nb/x?a=1&__allodium_code=" + toolCode + "&b=2", found: true, location: landing},
+		{name: "protocol-relative path dropped", path: "//evil.example.com/?__allodium_code=" + toolCode, found: true, location: landing},
+		{name: "malformed code", path: "/?__allodium_code=abc", found: true, want: ReasonToolCodeMalformed},
+		{name: "POST", path: "/?__allodium_code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -493,6 +551,26 @@ func TestParseToolCookie(t *testing.T) {
 		{name: "joined repeated headers", header: "a=1, " + ours, rest: "a=1"},
 		{name: "same name in another case is not ours", header: "__host-allodium-tool=x; " + ours, rest: "__host-allodium-tool=x"},
 		{name: "empty segments dropped", header: ";; " + ours + " ;", rest: ""},
+		{name: "ours first", header: ours + "; a=1", rest: "a=1"},
+		{name: "ours last", header: "a=1; " + ours, rest: "a=1"},
+		{name: "spaces around every cookie", header: "  a=1 ;  " + ours + "  ; b=2  ", rest: "a=1; b=2"},
+		{name: "separator-only segments dropped", header: ours + "; , ;,", rest: ""},
+
+		// The pod's own cookies reach it as sent, a ',' in a value included.
+		{name: "pod cookie with a comma before ours", header: "prefs=a,b; " + ours + "; theme=dark", rest: "prefs=a,b; theme=dark"},
+		{name: "pod cookie with a comma after ours", header: ours + "; prefs=a,b", rest: "prefs=a,b"},
+		{name: "pod cookie with a comma and a space", header: "list=1, 2; " + ours, rest: "list=1, 2"},
+		{name: "pod cookie with a comma next to joined ours", header: "prefs=a,b; " + ours + ", theme=dark", rest: "prefs=a,b; theme=dark"},
+
+		// Envoy joins repeated headers with ',': ours goes, both sides stay.
+		{name: "joined without a space", header: "a=1," + ours, rest: "a=1"},
+		{name: "joined with ours first", header: ours + ", b=2; c=3", rest: "b=2; c=3"},
+		{name: "joined with ours in the middle", header: "a=1, " + ours + ", b=2", rest: "a=1, b=2"},
+		{name: "joined to a pod cookie with a comma after ours", header: ours + ",prefs=a,b", rest: "prefs=a,b"},
+		{name: "joined to a pod cookie with a comma before ours", header: "prefs=a,b, " + ours, rest: "prefs=a,b"},
+		{name: "joined with empty pieces", header: "a=1,, " + ours + " ,; b=2", rest: "a=1; b=2"},
+		{name: "joined after an empty cookie header", header: "a=1;,b=2; " + ours, rest: "a=1; b=2"},
+		{name: "pod value ending in a comma", header: "a=1,; " + ours, rest: "a=1,"},
 
 		{name: "missing header", header: "", want: ReasonToolCookieMissing},
 		{name: "only others", header: "a=1; b=2", want: ReasonToolCookieMissing},
@@ -512,8 +590,39 @@ func TestParseToolCookie(t *testing.T) {
 			if tc.want == "" && (id != toolCookie || rest != tc.rest) {
 				t.Fatalf("id, rest = %q, %q; want %q, %q", id, rest, toolCookie, tc.rest)
 			}
+			if strings.Contains(rest, ToolCookieName) || strings.Contains(rest, toolCookie) {
+				t.Fatalf("rest %q carries the session cookie", rest)
+			}
 		})
 	}
+}
+
+// FuzzParseToolCookie holds the property the pod's isolation rests on:
+// whatever the header, the cookies forwarded to the pod hold no session
+// cookie, so parsing them again finds none.
+func FuzzParseToolCookie(f *testing.F) {
+	ours := ToolCookieName + "=" + toolCookie
+	for _, seed := range []string{
+		"",
+		ours,
+		"prefs=a,b; " + ours + "; theme=dark",
+		"a=1, " + ours,
+		ours + ", b=2; c=3",
+		ours + ",prefs=a,b",
+		" " + ToolCookieName + " =" + toolCookie + " ,;",
+		"a=1,, " + ours + " ,; b=2",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, header string) {
+		_, rest, err := ParseToolCookie(header)
+		if err != nil {
+			return
+		}
+		if _, _, err := ParseToolCookie(rest); ReasonOf(err) != ReasonToolCookieMissing {
+			t.Fatalf("ParseToolCookie(%q) forwards %q, which still holds a session cookie (%v)", header, rest, err)
+		}
+	})
 }
 
 func TestToolSetCookie(t *testing.T) {

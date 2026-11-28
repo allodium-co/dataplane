@@ -109,11 +109,14 @@ const (
 	// it.
 	GatewayToolLandingPathKey = "tool_landing_path"
 	// GatewayToolCookieOnlyKey, set to "true", tells the verifier that the
-	// route admits a request by its session cookie alone and never redeems
-	// a sign-in code on it. The identity host's kernel callback route
-	// carries it: the IdP's authorization code arrives there in a "code"
-	// query parameter, the same name a sign-in code travels under, and must
-	// pass through to the container rather than be spent as one.
+	// route admits a request by its session cookie alone and never looks
+	// for a sign-in code on it, under either name. The identity host's
+	// kernel callback route carries it: the IdP's authorization code
+	// arrives there in a "code" query parameter, a name the verifier also
+	// accepts a sign-in code under, since the workspace's sign-in URL may
+	// carry one there, and it must always reach the container rather than
+	// be looked up or spent as one. Sign-in codes otherwise travel as
+	// "__allodium_code".
 	GatewayToolCookieOnlyKey = "tool_cookie_only"
 )
 

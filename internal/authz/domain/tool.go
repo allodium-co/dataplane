@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // A tool host, t-<sid>.<domain>, is one user's notebook UI pod. The pod runs
@@ -12,10 +13,12 @@ import (
 // holding the owner's identity: the checks here are the whole boundary.
 //
 // A tool host takes no DPoP credential. The browser arrives by a top-level
-// navigation carrying a single-use sign-in code, which the gateway exchanges
-// for a server-side session named by an opaque cookie. Every later request
+// navigation carrying a single-use sign-in code in the namespaced
+// toolCodeParam query parameter, which the gateway exchanges for a
+// server-side session named by an opaque cookie. Every later request
 // presents the cookie, and the session must belong to the route's owner and
-// to the route's session ID.
+// to the route's session ID. Every other query parameter belongs to the
+// tool, with one exception: see legacyToolCodeParam.
 //
 // A session with a kernel identity also has an identity host,
 // k-<sid>.<domain>, which serves only the identity container, so that the
@@ -35,8 +38,19 @@ import (
 // can set or overwrite it.
 const ToolCookieName = "__Host-allodium-tool"
 
-// toolCodeParam is the query parameter that carries a sign-in code.
-const toolCodeParam = "code"
+// toolCodeParam is the query parameter that carries a sign-in code. It is
+// namespaced so that every ordinary name, an OAuth callback's code
+// included, belongs to the tool and reaches the pod.
+const toolCodeParam = "__allodium_code"
+
+// legacyToolCodeParam is the ordinary name a sign-in code may also arrive
+// in, because the workspace's sign-in URL may still carry it there. From a
+// browser with no live session for the route it is read as a sign-in code.
+// With a live session it is one only when the store knows it as a live
+// sign-in code, which is how reopening the tool signs in again; any other
+// value is the tool's own, an OAuth callback's code say, and reaches the
+// pod untouched.
+const legacyToolCodeParam = "code"
 
 // Lifetimes of the sign-in code and the session. The idle expiry matches
 // the tool route's idle timeout, so a session outlives no silent websocket.
@@ -318,19 +332,34 @@ type ToolSignIn struct {
 
 // ChainToolSignIn is s with the new single-use code appended to its
 // Location, the landing URL, which PrecheckTool has checked carries no
-// query of its own.
+// query of its own. The code travels in toolCodeParam, so the identity
+// host redeems it whatever cookie the browser already holds there.
 func ChainToolSignIn(s ToolSignIn, code string) ToolSignIn {
 	s.Location += "?" + toolCodeParam + "=" + code
 	return s
 }
 
-// ParseToolSignIn looks for a sign-in code in req's query, for route, which
-// PrecheckTool returned for req. found is false when there is none, and the
-// request is decided by its cookie. A code is redeemed only by a plain GET,
-// and must appear once and be well formed.
+// ParseToolSignIn looks for a sign-in code in toolCodeParam of req's query,
+// for route, which PrecheckTool returned for req. found is false when there
+// is none. A code is redeemed only by a plain GET, and must appear once and
+// be well formed. Its redirect drops toolCodeParam alone, so every other
+// parameter, legacyToolCodeParam included, reaches the tool.
 func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
+	return parseToolSignIn(req, route, toolCodeParam)
+}
+
+// ParseLegacyToolSignIn is ParseToolSignIn for a code in
+// legacyToolCodeParam. With a live session for route, a value it finds is
+// still the tool's own unless the store knows it as a live sign-in code,
+// and one it refuses is the tool's own outright.
+func ParseLegacyToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
+	return parseToolSignIn(req, route, legacyToolCodeParam)
+}
+
+// parseToolSignIn looks for a sign-in code in the query parameter param.
+func parseToolSignIn(req Request, route ToolRoute, param string) (s ToolSignIn, found bool, err error) {
 	path, query, _ := strings.Cut(req.Path, "?")
-	codes, kept := splitQuery(query, toolCodeParam)
+	codes, kept := splitQuery(query, param)
 	if len(codes) == 0 {
 		return ToolSignIn{}, false, nil
 	}
@@ -391,30 +420,56 @@ func toolLocation(host, path string, kept []string, landingPath string) string {
 // returns the session ID and the header with the session cookie removed,
 // for the request the pod receives.
 //
-// Cookies are split on ';' and on ',': a cookie value may contain neither
-// (RFC 6265 §4.1.1), and Envoy joins repeated headers with ','. The name is
-// matched exactly: a cookie that differs only in case is not ours, so it can
-// neither stand in for ours nor make ours look duplicated.
+// Finding the session cookie splits on ';' and on ',': a value of ours
+// contains neither, and Envoy joins repeated headers with ',', so ours may
+// share a ';' segment with another cookie. The name is matched exactly: a
+// cookie that differs only in case is not ours, so it can neither stand in
+// for ours nor make ours look duplicated.
+//
+// Forwarding does not rebuild the header from those pieces. The pod's own
+// cookies may carry ',' in their values, which RFC 6265 §4.1.1 forbids but
+// apps set anyway, and splitting there would hand the pod two cookies for
+// one. So only ours is cut out: a ';' segment without it is forwarded as
+// sent, and one with it keeps the rest of its text as sent.
 func ParseToolCookie(header string) (sessionID, rest string, err error) {
-	var ours, others []string
-	for part := range strings.FieldsFuncSeq(header, isCookieSeparator) {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+	var ours, kept []string
+	for segment := range strings.SplitSeq(header, ";") {
+		found, left := cutToolCookie(segment)
+		ours = append(ours, found...)
+		if left != "" {
+			kept = append(kept, left)
 		}
-		if name, value, _ := strings.Cut(part, "="); strings.TrimSpace(name) == ToolCookieName {
+	}
+	if err := oneToolCookie(ours); err != nil {
+		return "", "", err
+	}
+	return ours[0], strings.Join(kept, "; "), nil
+}
+
+// cutToolCookie splits one ';' segment of a Cookie header into the values
+// of the session cookies in it and the text left for the pod. A segment
+// without one is left whole, trimmed, unless it holds nothing but
+// separators. A segment with one keeps the text around it, ',' and all,
+// as Envoy joined it, so a pod cookie whose value has a ',' stays whole
+// even next to ours; the ',' that joined ours to it goes with ours.
+func cutToolCookie(segment string) (ours []string, left string) {
+	var others []string
+	for part := range strings.SplitSeq(segment, ",") {
+		if name, value, _ := strings.Cut(strings.TrimSpace(part), "="); strings.TrimSpace(name) == ToolCookieName {
 			ours = append(ours, value)
 			continue
 		}
 		others = append(others, part)
 	}
-	if err := oneToolCookie(ours); err != nil {
-		return "", "", err
+	if len(ours) == 0 && strings.TrimFunc(segment, isCommaOrSpace) != "" {
+		// A leading ',' is an Envoy join after an empty cookie and can
+		// never start a cookie name; a trailing one may end a value.
+		return nil, strings.TrimRightFunc(strings.TrimLeftFunc(segment, isCommaOrSpace), unicode.IsSpace)
 	}
-	return ours[0], strings.Join(others, "; "), nil
+	return ours, strings.TrimFunc(strings.Join(others, ","), isCommaOrSpace)
 }
 
-func isCookieSeparator(r rune) bool { return r == ';' || r == ',' }
+func isCommaOrSpace(r rune) bool { return r == ',' || unicode.IsSpace(r) }
 
 // oneToolCookie requires exactly one well-formed session cookie. Two or more
 // mean the browser holds cookies the gateway did not set the way it sets
