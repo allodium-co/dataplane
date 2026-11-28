@@ -442,60 +442,6 @@ func TestParseToolSignIn(t *testing.T) {
 	}
 }
 
-// A code in the legacy parameter is checked by the same rules as one in the
-// namespaced parameter, and its redirect drops the legacy parameter alone.
-// The namespaced parameter is never its business: the caller looks for that
-// one first.
-func TestParseLegacyToolSignIn(t *testing.T) {
-	cases := []struct {
-		name     string
-		req      func(r *Request)
-		found    bool
-		location string
-		want     Reason
-	}{
-		{name: "no query"},
-		{name: "namespaced code only", req: func(r *Request) { r.Path = "/?__allodium_code=" + toolCode }},
-		{name: "code alone", req: func(r *Request) { r.Path = "/?code=" + toolCode }, found: true, location: "https://" + toolHost + "/"},
-		{name: "other params kept in order", req: func(r *Request) { r.Path = "/nb/x?a=1&code=" + toolCode + "&b=2" },
-			found: true, location: "https://" + toolHost + "/nb/x?a=1&b=2"},
-
-		{name: "two codes", req: func(r *Request) { r.Path = "/?code=" + toolCode + "&code=" + toolCode }, found: true, want: ReasonToolCodeMalformed},
-		{name: "short code", req: func(r *Request) { r.Path = "/?code=abc" }, found: true, want: ReasonToolCodeMalformed},
-		{name: "POST", req: func(r *Request) { r.Method, r.Path = "POST", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
-		{name: "websocket", req: func(r *Request) { r.Upgrade, r.Path = "websocket", "/?code="+toolCode }, found: true, want: ReasonToolCodeMethod},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, found, err := ParseLegacyToolSignIn(toolRequest(tc.req), ToolRoute{SessionID: toolSID, OwnerSub: toolOwner})
-			wantReason(t, err, tc.want)
-			if found != tc.found {
-				t.Fatalf("found = %v, want %v", found, tc.found)
-			}
-			if tc.want == "" && tc.found && (s.Code != toolCode || s.Location != tc.location) {
-				t.Fatalf("sign-in = %+v, want code and location %q", s, tc.location)
-			}
-		})
-	}
-}
-
-// A legacy code on a route with a landing URL chains like any other, and
-// the chained code travels in the namespaced parameter.
-func TestParseLegacyToolSignIn_Chains(t *testing.T) {
-	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingURL: toolLandingURL}
-	s, found, err := ParseLegacyToolSignIn(toolRequest(func(r *Request) { r.Path = "/?code=" + toolCode }), route)
-	if err != nil || !found {
-		t.Fatalf("found %v, err %v; want found", found, err)
-	}
-	if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true}); s != want {
-		t.Fatalf("sign-in = %+v, want %+v", s, want)
-	}
-	next := strings.Repeat("n", 42) + "_"
-	if got := ChainToolSignIn(s, next).Location; got != toolLandingURL+"?__allodium_code="+next {
-		t.Fatalf("chained location = %q", got)
-	}
-}
-
 // On a route with a landing path a redeemed code goes to that path on the
 // tool host, whatever path and query it arrived with. The checks on the code
 // and its request are the same as without one.

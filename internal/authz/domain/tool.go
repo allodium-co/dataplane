@@ -18,7 +18,7 @@ import (
 // server-side session named by an opaque cookie. Every later request
 // presents the cookie, and the session must belong to the route's owner and
 // to the route's session ID. Every other query parameter belongs to the
-// tool, with one exception: see legacyToolCodeParam.
+// tool.
 //
 // A session with a kernel identity also has an identity host,
 // k-<sid>.<domain>, which serves only the identity container, so that the
@@ -42,15 +42,6 @@ const ToolCookieName = "__Host-allodium-tool"
 // namespaced so that every ordinary name, an OAuth callback's code
 // included, belongs to the tool and reaches the pod.
 const toolCodeParam = "__allodium_code"
-
-// legacyToolCodeParam is the ordinary name a sign-in code may also arrive
-// in, because the workspace's sign-in URL may still carry it there. From a
-// browser with no live session for the route it is read as a sign-in code.
-// With a live session it is one only when the store knows it as a live
-// sign-in code, which is how reopening the tool signs in again; any other
-// value is the tool's own, an OAuth callback's code say, and reaches the
-// pod untouched.
-const legacyToolCodeParam = "code"
 
 // Lifetimes of the sign-in code and the session. The idle expiry matches
 // the tool route's idle timeout, so a session outlives no silent websocket.
@@ -343,23 +334,10 @@ func ChainToolSignIn(s ToolSignIn, code string) ToolSignIn {
 // for route, which PrecheckTool returned for req. found is false when there
 // is none. A code is redeemed only by a plain GET, and must appear once and
 // be well formed. Its redirect drops toolCodeParam alone, so every other
-// parameter, legacyToolCodeParam included, reaches the tool.
+// parameter reaches the tool.
 func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
-	return parseToolSignIn(req, route, toolCodeParam)
-}
-
-// ParseLegacyToolSignIn is ParseToolSignIn for a code in
-// legacyToolCodeParam. With a live session for route, a value it finds is
-// still the tool's own unless the store knows it as a live sign-in code,
-// and one it refuses is the tool's own outright.
-func ParseLegacyToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
-	return parseToolSignIn(req, route, legacyToolCodeParam)
-}
-
-// parseToolSignIn looks for a sign-in code in the query parameter param.
-func parseToolSignIn(req Request, route ToolRoute, param string) (s ToolSignIn, found bool, err error) {
 	path, query, _ := strings.Cut(req.Path, "?")
-	codes, kept := splitQuery(query, param)
+	codes, kept := splitQuery(query, toolCodeParam)
 	if len(codes) == 0 {
 		return ToolSignIn{}, false, nil
 	}
