@@ -17,8 +17,7 @@ import (
 // server-side session named by an opaque cookie. Every later request
 // presents the cookie, and the session must belong to the route's owner and
 // to the route's session ID. Every other query parameter belongs to the
-// tool, with one exception for a browser that holds no live session here:
-// see legacyToolCodeParam.
+// tool, with one exception: see legacyToolCodeParam.
 //
 // A session with a kernel identity also has an identity host,
 // k-<sid>.<domain>, which serves only the identity container, so that the
@@ -44,10 +43,12 @@ const ToolCookieName = "__Host-allodium-tool"
 const toolCodeParam = "__allodium_code"
 
 // legacyToolCodeParam is the ordinary name a sign-in code may also arrive
-// in, because the workspace's sign-in URL may still carry it there. It is a
-// sign-in code only on a request from a browser with no live session for
-// the route; with a live session it is the tool's own parameter, an OAuth
-// callback's code say, and reaches the pod untouched.
+// in, because the workspace's sign-in URL may still carry it there. From a
+// browser with no live session for the route it is read as a sign-in code.
+// With a live session it is one only when the store knows it as a live
+// sign-in code, which is how reopening the tool signs in again; any other
+// value is the tool's own, an OAuth callback's code say, and reaches the
+// pod untouched.
 const legacyToolCodeParam = "code"
 
 // Lifetimes of the sign-in code and the session. The idle expiry matches
@@ -347,8 +348,9 @@ func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, er
 }
 
 // ParseLegacyToolSignIn is ParseToolSignIn for a code in
-// legacyToolCodeParam. Call it only for a request whose cookie names no
-// live session of route: with one, that parameter is the tool's own.
+// legacyToolCodeParam. With a live session for route, a value it finds is
+// still the tool's own unless the store knows it as a live sign-in code,
+// and one it refuses is the tool's own outright.
 func ParseLegacyToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, err error) {
 	return parseToolSignIn(req, route, legacyToolCodeParam)
 }

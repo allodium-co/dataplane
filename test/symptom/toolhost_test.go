@@ -97,11 +97,11 @@ func (g *toolGateway) get(t *testing.T, path, cookie string) *authv3.CheckRespon
 	return resp
 }
 
-// signIn follows a sign-in URL and returns the session cookie the 302 sets,
-// as the browser will send it back.
-func (g *toolGateway) signIn(t *testing.T, path string) string {
+// signIn follows a sign-in URL from a browser holding cookie, if any, and
+// returns the session cookie the 302 sets, as the browser will send it back.
+func (g *toolGateway) signIn(t *testing.T, path, cookie string) string {
 	t.Helper()
-	resp := g.get(t, path, "")
+	resp := g.get(t, path, cookie)
 	denied := resp.GetDeniedResponse()
 	if denied.GetStatus().GetCode() != 302 {
 		t.Fatalf("sign-in by %s: status %d (%s), want the sign-in's 302", redact(path), denied.GetStatus().GetCode(), denied.GetBody())
@@ -128,16 +128,16 @@ func redact(path string) string {
 // host the user is signed in to is refused by the gateway with a 403
 // instead of reaching the pod. A signed-in browser's request carrying the
 // app's code must be allowed upstream with its query exactly as sent,
-// whichever URL the user signed in by: the workspace's current one, which
-// carries the sign-in code as "code", or the namespaced one.
+// whichever parameter the sign-in URL carried the sign-in code in: "code",
+// where the workspace's sign-in URL may carry it, or the namespaced one.
 func TestToolHostPassesTheToolsOwnCodeToThePod(t *testing.T) {
 	for _, tc := range []struct{ name, param string }{
-		{name: "signed in by the workspace's current URL", param: "code"},
+		{name: "signed in by a URL carrying the code as code", param: "code"},
 		{name: "signed in by the namespaced URL", param: "__allodium_code"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newToolGateway(t)
-			cookie := g.signIn(t, "/?"+tc.param+"="+g.issue(t))
+			cookie := g.signIn(t, "/?"+tc.param+"="+g.issue(t), "")
 
 			resp := g.get(t, "/oauth/callback?code=an-oauth-code&state=xyz", cookie)
 
@@ -159,20 +159,28 @@ func TestToolHostPassesTheToolsOwnCodeToThePod(t *testing.T) {
 	}
 }
 
-// Controls: the namespaced sign-in code is single-use, and the URL the
-// workspace sends today, carrying the sign-in code as "code", still signs a
-// browser with no session in.
+// Controls: the namespaced sign-in code is single-use, and a sign-in URL
+// carrying the code as "code" signs a browser in, both one with no session
+// and one reopening the tool with a live session, which must sign in again
+// so that a signed-out kernel is signed back in.
 func TestToolHostSignInStillWorks(t *testing.T) {
 	t.Run("a namespaced code is spent on first use", func(t *testing.T) {
 		g := newToolGateway(t)
 		path := "/?__allodium_code=" + g.issue(t)
-		g.signIn(t, path)
+		g.signIn(t, path, "")
 		if status := g.get(t, path, "").GetDeniedResponse().GetStatus().GetCode(); status != 403 {
 			t.Fatalf("the same code a second time: status %d, want 403", status)
 		}
 	})
-	t.Run("the workspace's current URL signs in a browser with no session", func(t *testing.T) {
+	t.Run("a URL carrying the code as code signs in a browser with no session", func(t *testing.T) {
 		g := newToolGateway(t)
-		g.signIn(t, "/?code="+g.issue(t))
+		g.signIn(t, "/?code="+g.issue(t), "")
+	})
+	t.Run("a URL carrying the code as code signs in again over a live session", func(t *testing.T) {
+		g := newToolGateway(t)
+		first := g.signIn(t, "/?code="+g.issue(t), "")
+		if again := g.signIn(t, "/?code="+g.issue(t), first); again == first {
+			t.Fatal("the reopen kept the old session cookie")
+		}
 	})
 }

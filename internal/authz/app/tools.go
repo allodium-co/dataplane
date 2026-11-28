@@ -104,24 +104,53 @@ func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Deci
 
 // signInOrResume decides a request on a route that redeems sign-in codes.
 // A code in the namespaced parameter is a sign-in whatever cookie comes
-// with it. Otherwise a live session decides, and the query, a "code"
-// parameter included, is the tool's own. Only a browser with no live
-// session here has its "code" redeemed as a sign-in code, since the
-// workspace's sign-in URL may still carry one there; with no such code it
-// gets the cookie's refusal. A store outage on the way is a 503 and spends
-// nothing.
+// with it. Otherwise the cookie decides. The workspace's sign-in URL may
+// still carry the code as "code", so that parameter is read as a sign-in
+// code too, but only as far as the cookie leaves room: from a browser with
+// no live session here it is redeemed by the usual rules, and with a live
+// session only when it is a live sign-in code (reopenSession). A browser
+// with neither gets the cookie's refusal. A store outage while the cookie
+// is checked is a 503 and spends nothing.
 func (c *Checker) signInOrResume(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
 	if d, found := c.signIn(ctx, req, route, domain.ParseToolSignIn); found {
 		return d
 	}
 	d, outcome := c.resumeSession(ctx, req, route)
-	if outcome != noLiveSession {
+	switch outcome {
+	case liveSession:
+		return c.reopenSession(ctx, req, route, d)
+	case storeUnavailable:
 		return d
 	}
 	if legacy, found := c.signIn(ctx, req, route, domain.ParseLegacyToolSignIn); found {
 		return legacy
 	}
 	return d
+}
+
+// reopenSession decides a request whose cookie names a live session, and
+// which allow, the session's own Decision, admits. Opening the tool from
+// the workspace again must sign in again, so that a signed-out kernel is
+// signed back in by the chain, and the workspace's sign-in URL may still
+// carry the code as "code". So a "code" on a plain GET is redeemed when the
+// store knows it as a live sign-in code. Any other "code" belongs to the
+// tool, an OAuth callback's say, and the request is allowed with its query
+// untouched: one that is not a plain GET, duplicated or not token-shaped is
+// never looked up, and one the store does not know is gone from the store
+// either way.
+func (c *Checker) reopenSession(ctx context.Context, req domain.Request, route domain.ToolRoute, allow domain.Decision) domain.Decision {
+	signIn, found, err := domain.ParseLegacyToolSignIn(req, route)
+	if err != nil || !found {
+		return allow
+	}
+	g, ok, err := c.tools.SpendCode(ctx, signIn.Code)
+	switch {
+	case err != nil:
+		return c.toolStoreFailed(ctx, err)
+	case !ok:
+		return allow
+	}
+	return c.startSession(ctx, route, signIn, g)
 }
 
 // toolSignInParser finds a sign-in code in one query parameter.
@@ -140,10 +169,9 @@ func (c *Checker) signIn(ctx context.Context, req domain.Request, route domain.T
 	return domain.Decision{}, false
 }
 
-// redeemCode spends a sign-in code, starts a session and redirects to the
-// sign-in's location, the route's landing URL or path when it names one.
-// The code is spent before it is checked, so a code tried on the wrong host
-// is gone as well.
+// redeemCode spends a sign-in code and starts the session it grants. The
+// code is spent before it is checked, so a code tried on the wrong host is
+// gone as well.
 func (c *Checker) redeemCode(ctx context.Context, route domain.ToolRoute, signIn domain.ToolSignIn) domain.Decision {
 	g, ok, err := c.tools.SpendCode(ctx, signIn.Code)
 	if err != nil {
@@ -152,6 +180,14 @@ func (c *Checker) redeemCode(ctx context.Context, route domain.ToolRoute, signIn
 	if !ok {
 		return domain.ToolDeny(domain.NewError(domain.ReasonToolCodeUnknown, "sign-in code is unknown, spent or expired"))
 	}
+	return c.startSession(ctx, route, signIn, g)
+}
+
+// startSession finishes a sign-in whose code was just spent for g: it
+// refuses a grant for another session or owner, starts a session and
+// redirects to the sign-in's location, the route's landing URL, chained, or
+// its landing path when it names one.
+func (c *Checker) startSession(ctx context.Context, route domain.ToolRoute, signIn domain.ToolSignIn, g domain.ToolGrant) domain.Decision {
 	if err := domain.CheckToolGrant(g, route); err != nil {
 		return domain.ToolDeny(err)
 	}

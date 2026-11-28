@@ -739,29 +739,35 @@ func TestToolNamespacedCodeKeepsTheToolsCode(t *testing.T) {
 	}
 }
 
-// With a live session every "code" in the query is the tool's own: an
-// OAuth callback's, of any shape, on any method. The request is allowed
-// with its query untouched, and no sign-in code is spent, even one that
-// happens to be live.
+// With a live session a "code" that is not a live sign-in code is the
+// tool's own: an OAuth callback's, a duplicated one, one on a POST or a
+// websocket, or a token-shaped one the store does not know. The request is
+// allowed with its query untouched, and no sign-in code is spent, not even
+// a live one that is not on a plain GET or not alone.
 func TestToolLiveSessionKeepsTheToolsCode(t *testing.T) {
 	r := newToolRig(t)
 	id := r.signIn(t)
 	live := r.issue(t, toolOwner, toolSID)
+	unknown := strings.Repeat("u", 43)
+	// lookup marks a token-shaped code alone on a plain GET, the only
+	// kind the store is asked about.
 	cases := []struct {
-		name string
-		req  func(q *domain.Request)
+		name   string
+		req    func(q *domain.Request)
+		lookup bool
 	}{
-		{name: "a live sign-in code", req: func(q *domain.Request) { q.Path = "/oauth/callback?code=" + live + "&state=s" }},
 		{name: "an OAuth code", req: func(q *domain.Request) { q.Path = "/oauth/callback?code=an-oauth-code&state=xyz" }},
+		{name: "an unknown token-shaped code", req: func(q *domain.Request) { q.Path = "/oauth/callback?code=" + unknown + "&state=xyz" }, lookup: true},
 		{name: "two codes", req: func(q *domain.Request) { q.Path = "/?code=a&code=b" }},
+		{name: "a live sign-in code twice", req: func(q *domain.Request) { q.Path = "/?code=" + live + "&code=" + live }},
 		{name: "a POST from the tool's page", req: func(q *domain.Request) {
 			q.Method, q.Origin, q.Path = "POST", "https://"+toolHost, "/api?code="+live
 		}},
 		{name: "a websocket from the tool's page", req: func(q *domain.Request) {
 			q.Upgrade, q.Origin, q.Path = "websocket", "https://"+toolHost, "/ws?code="+live
 		}},
-		{name: "the tool route of a session with a kernel identity", req: landingURLRoute("/cb?code=" + live)},
-		{name: "the identity host's login", req: identityRoute(gateway.ToolKernelLoginPath + "?code=" + live)},
+		{name: "an unknown code on the tool route of a session with a kernel identity", req: landingURLRoute("/cb?code=" + unknown), lookup: true},
+		{name: "an unknown code on the identity host's login", req: identityRoute(gateway.ToolKernelLoginPath + "?code=" + unknown), lookup: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -773,14 +779,136 @@ func TestToolLiveSessionKeepsTheToolsCode(t *testing.T) {
 				}
 				withCookie(id)(q)
 			})
+			calls := r.store.calls
 			d := r.checker.Check(t.Context(), req)
 			if !d.Allow || d.Subject != toolOwner {
 				t.Fatalf("decision = %+v, want allowed", d)
+			}
+			// The session was used just now, so it needs no touch: the
+			// load, and the lookup if any, are the only store calls.
+			if want := 1 + btoi(tc.lookup); r.store.calls-calls != want {
+				t.Fatalf("%d store calls, want %d", r.store.calls-calls, want)
 			}
 			if _, ok := r.store.codes[live]; !ok {
 				t.Fatal("the tool's code was spent as a sign-in code")
 			}
 		})
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Reopening the tool from the workspace with a live session signs in
+// again: a live sign-in code in "code" on a plain GET is redeemed for a new
+// session, and the redirect drops "code" alone.
+func TestToolLiveSessionRedeemsALiveLegacyCode(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	code := r.issue(t, toolOwner, toolSID)
+
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		withCookie(id)(q)
+		q.Path = "/cb?code=" + code + "&state=s"
+	}))
+	if d.Status != 302 || d.Reason != domain.ReasonToolSignedIn || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v, want the sign-in's 302", d)
+	}
+	if got, want := d.ResponseHeaders["location"], "https://"+toolHost+"/cb?state=s"; got != want {
+		t.Fatalf("location = %q, want %q", got, want)
+	}
+	if fresh := sessionCookie(t, d); fresh == id {
+		t.Fatal("the reopen kept the old session")
+	}
+	if _, ok := r.store.codes[code]; ok {
+		t.Fatal("the sign-in code was not spent")
+	}
+}
+
+// A reopen on the tool route of a session with a kernel identity chains to
+// the identity host with a new namespaced code, so a signed-out kernel is
+// signed back in.
+func TestToolLiveSessionReopenChainsToTheIdentityHost(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signInOn(t, landingURLRoute("/"))
+	code := r.issue(t, toolOwner, toolSID)
+
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		landingURLRoute("/?code=" + code)(q)
+		withCookie(id)(q)
+	}))
+	next, ok := strings.CutPrefix(d.ResponseHeaders["location"], toolLandingURL+"?__allodium_code=")
+	if d.Status != 302 || !ok {
+		t.Fatalf("decision = %+v, want a 302 to the landing URL with a namespaced code", d)
+	}
+	if e, ok := r.store.codes[next]; !ok || e.v != (domain.ToolGrant{SessionID: toolSID, Subject: toolOwner}) {
+		t.Fatalf("chained code stored as %+v (%v), want the same grant", e.v, ok)
+	}
+	if _, ok := r.store.codes[code]; ok {
+		t.Fatal("the reopen's code was not spent")
+	}
+}
+
+// A live sign-in code for another session or user is refused even from a
+// browser with a live session here, and is spent like any code tried on
+// the wrong host.
+func TestToolLiveSessionRefusesALegacyCodeForAnotherRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name, subject, sid string
+		cause              domain.Reason
+	}{
+		{name: "another session", subject: toolOwner, sid: "s2", cause: domain.ReasonToolCodeSession},
+		{name: "another user", subject: "user-7", sid: toolSID, cause: domain.ReasonToolCodeOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newToolRig(t)
+			id := r.signIn(t)
+			code := r.issue(t, tc.subject, tc.sid)
+			d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+				withCookie(id)(q)
+				q.Path = "/?code=" + code
+			}))
+			assertToolDenied(t, d, tc.cause)
+			if _, ok := r.store.codes[code]; ok {
+				t.Fatal("a code tried on the wrong route must be spent")
+			}
+		})
+	}
+}
+
+// spendFailingStore fails SpendCode alone, so a live session loads and the
+// store fails only when a "code" is looked up.
+type spendFailingStore struct {
+	*fakeToolStore
+	spendErr error
+}
+
+func (f spendFailingStore) SpendCode(context.Context, string) (domain.ToolGrant, bool, error) {
+	return domain.ToolGrant{}, false, f.spendErr
+}
+
+// Whether a token-shaped "code" on a live session is a sign-in code is
+// what the store says; when it cannot say, the request is a 503, neither
+// allowed nor redeemed.
+func TestToolLiveSessionSpendOutage(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signIn(t)
+	if err := r.checker.EnableToolSessions(spendFailingStore{r.store, errors.New("valkey: i/o timeout")}, nil); err != nil {
+		t.Fatal(err)
+	}
+	d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		withCookie(id)(q)
+		q.Path = "/?code=" + strings.Repeat("u", 43)
+	}))
+	if d.Allow || d.Status != 503 || d.Reason != domain.ReasonToolStoreUnavailable {
+		t.Fatalf("decision = %+v, want 503", d)
+	}
+	if !strings.Contains(r.logs.String(), "valkey: i/o timeout") {
+		t.Fatalf("store error not logged: %s", r.logs.String())
 	}
 }
 
