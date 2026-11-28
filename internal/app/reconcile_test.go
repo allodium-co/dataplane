@@ -59,6 +59,9 @@ type mockWorkload struct {
 	ensureScStopErr error
 	startedScIDs    []string
 	stoppedScIDs    []string
+	staleScIDs      map[string]bool
+	scStaleErr      error
+	scStaleChecked  []string
 
 	toolIDs           []string
 	toolPhases        map[string]clusterspec.Phase
@@ -116,6 +119,13 @@ func (m *mockWorkload) EnsureSparkClusterRunning(_ context.Context, c domain.Spa
 func (m *mockWorkload) EnsureSparkClusterStopped(_ context.Context, id string) error {
 	m.stoppedScIDs = append(m.stoppedScIDs, id)
 	return m.ensureScStopErr
+}
+func (m *mockWorkload) SparkClusterConfigStale(_ context.Context, c domain.SparkClusterSpec) (bool, error) {
+	m.scStaleChecked = append(m.scStaleChecked, c.ID)
+	if m.scStaleErr != nil {
+		return false, m.scStaleErr
+	}
+	return m.staleScIDs[c.ID], nil
 }
 
 func (m *mockWorkload) ToolSessionIDs(_ context.Context) []string {
@@ -865,6 +875,68 @@ func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 			}
 			if len(wl.startedWarehouseIDs) != tc.wantStarted {
 				t.Errorf("started = %v, want %d", wl.startedWarehouseIDs, tc.wantStarted)
+			}
+		})
+	}
+}
+
+// TestReconcileSparkCluster_RestartsStaleConfig pins how a Spark cluster
+// created from an older rendering converges: it is stopped in one pass and
+// left for the next pass's normal start, while a current one, a stopped one,
+// or one whose check fails is handled exactly as before.
+func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
+	c := domain.SparkClusterSpec{ID: "sc-001", Name: "etl"}
+	cases := []struct {
+		name        string
+		phase       clusterspec.Phase
+		stale       bool
+		staleErr    error
+		stopErr     error
+		want        domain.SparkClusterStatus
+		wantChecked int
+		wantStopped int
+		wantStarted int
+	}{
+		{name: "running and current is left running", phase: clusterspec.PhaseRunning,
+			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}, wantChecked: 1},
+		{name: "starting and current is left starting", phase: clusterspec.PhaseStarting,
+			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}, wantChecked: 1},
+		{name: "running and stale is stopped and reported starting", phase: clusterspec.PhaseRunning, stale: true,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
+			wantChecked: 1, wantStopped: 1},
+		{name: "starting and stale is stopped too", phase: clusterspec.PhaseStarting, stale: true,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
+			wantChecked: 1, wantStopped: 1},
+		{name: "a failed check leaves a running cluster alone", phase: clusterspec.PhaseRunning, staleErr: errors.New("GET deployment: HTTP 500"),
+			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}, wantChecked: 1},
+		{name: "a failed stop is an error", phase: clusterspec.PhaseRunning, stale: true, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: "DELETE deployment returned 403"},
+			wantChecked: 1, wantStopped: 1},
+		{name: "stopped is started without a check", phase: clusterspec.PhaseStopped, stale: true,
+			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}, wantStarted: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wl := &mockWorkload{
+				scPhases:        map[string]clusterspec.Phase{c.ID: tc.phase},
+				staleScIDs:      map[string]bool{c.ID: tc.stale},
+				scStaleErr:      tc.staleErr,
+				ensureScStopErr: tc.stopErr,
+			}
+			r := newReconciler(&mockSpecStore{}, wl)
+
+			got := r.reconcileSparkCluster(context.Background(), c)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("status = %+v, want %+v", got, tc.want)
+			}
+			if len(wl.scStaleChecked) != tc.wantChecked {
+				t.Errorf("stale checks = %v, want %d", wl.scStaleChecked, tc.wantChecked)
+			}
+			if len(wl.stoppedScIDs) != tc.wantStopped {
+				t.Errorf("stopped = %v, want %d", wl.stoppedScIDs, tc.wantStopped)
+			}
+			if len(wl.startedScIDs) != tc.wantStarted {
+				t.Errorf("started = %v, want %d", wl.startedScIDs, tc.wantStarted)
 			}
 		})
 	}

@@ -83,24 +83,62 @@ func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (clu
 }
 
 func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {
-	if err := c.Validate(); err != nil {
-		return fmt.Errorf("invalid spark cluster spec: %w", err)
-	}
-	if e.cfg.TenantID != "" && c.TenantID != "" && c.TenantID != e.cfg.TenantID {
-		return fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", c.TenantID, e.cfg.TenantID)
-	}
-	// Resolve gRPC-path auth before any k8s call so a fail-closed policy
-	// (RequireSparkClusterAuth with no identity) never leaves a half-created,
-	// unauthenticated Spark Connect endpoint behind — same discipline as the
-	// Validate and tenant-isolation guards above (T2/T9).
-	auth, err := e.resolveSparkClusterAuth()
+	auth, err := e.preflightSparkCluster(c)
 	if err != nil {
 		return err
 	}
-	if err := e.checkSparkConfig(); err != nil {
-		return err
-	}
 	return e.createSparkClusterResources(ctx, c, auth)
+}
+
+// preflightSparkCluster runs every check that needs no k8s call and resolves
+// the cluster's gRPC-path auth. Auth is resolved before any k8s call so a
+// fail-closed policy (RequireSparkClusterAuth with no identity) never leaves a
+// half-created, unauthenticated Spark Connect endpoint behind, the same
+// discipline as the Validate and tenant-isolation guards. SparkClusterConfigStale
+// shares it, so a spec or agent config that could not start a cluster never
+// reads as stale and never takes a running one down.
+func (e *Executor) preflightSparkCluster(c domain.SparkClusterSpec) (sparkClusterAuth, error) {
+	if err := c.Validate(); err != nil {
+		return sparkClusterAuth{}, fmt.Errorf("invalid spark cluster spec: %w", err)
+	}
+	if e.cfg.TenantID != "" && c.TenantID != "" && c.TenantID != e.cfg.TenantID {
+		return sparkClusterAuth{}, fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", c.TenantID, e.cfg.TenantID)
+	}
+	auth, err := e.resolveSparkClusterAuth()
+	if err != nil {
+		return sparkClusterAuth{}, err
+	}
+	if err := e.checkSparkConfig(); err != nil {
+		return sparkClusterAuth{}, err
+	}
+	return auth, nil
+}
+
+// SparkClusterConfigStale reports whether a Spark cluster's driver was created
+// from a rendering other than the one this agent produces now. Spark reads
+// spark-defaults.conf only at startup, and the auth-proxy sidecar's Envoy
+// bootstrap, static JWKS keys included, is fixed when its pod starts, so such
+// a cluster keeps running the old config until it is recreated. One GET and no
+// writes, so it is safe on every reconcile. A cluster with no driver
+// Deployment is not stale: nothing is running. A Deployment without the
+// annotation was created before the hash existed, and its config is unknown,
+// so it is stale.
+func (e *Executor) SparkClusterConfigStale(ctx context.Context, c domain.SparkClusterSpec) (bool, error) {
+	auth, err := e.preflightSparkCluster(c)
+	if err != nil {
+		return false, err
+	}
+	want, err := e.sparkClusterConfigHash(c, auth)
+	if err != nil {
+		return false, fmt.Errorf("config hash: %w", err)
+	}
+	name := scShortName(c.ID)
+	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, name)
+	got, found, err := e.readConfigHash(ctx, path, "spark cluster deployment "+name)
+	if err != nil || !found {
+		return false, err
+	}
+	return got != want, nil
 }
 
 // checkSparkConfig refuses agent config a Spark cluster cannot safely start
@@ -168,18 +206,56 @@ func (e *Executor) RunningSparkClusterIDs(ctx context.Context) []string {
 	return ids
 }
 
+// scResources is every object a Spark cluster is created from, rendered and
+// not yet sent.
+type scResources struct {
+	cm, svc, dep map[string]any
+}
+
+func (e *Executor) renderSparkCluster(c domain.SparkClusterSpec, auth sparkClusterAuth) scResources {
+	pre := scShortName(c.ID)
+	cmName := pre + "-conf"
+	return scResources{
+		cm:  e.buildScConfigMap(c, cmName, auth),
+		svc: e.buildScService(c.ID, pre),
+		dep: e.buildScDeployment(c, pre, cmName, auth),
+	}
+}
+
+// sparkClusterConfigHash is the configHash of every resource the cluster is
+// created from, in a fixed order: ConfigMap, Service, Deployment.
+// createSparkClusterResources stamps it and SparkClusterConfigStale compares
+// against it, and both go through here so they cannot disagree.
+//
+// It renders its own copy, so the annotation it is stamped as is never part of
+// its input. No secret value is in that input either: the object-store keys
+// and the catalog credential reach the driver by Secret reference and are
+// expanded by its shell at startup, so the rendering names Secrets and keys,
+// never their contents. The static JWKS the Envoy bootstrap embeds holds
+// public keys only. A rotated credential therefore does not by itself restart
+// a cluster, while rotated signing keys do.
+func (e *Executor) sparkClusterConfigHash(c domain.SparkClusterSpec, auth sparkClusterAuth) (string, error) {
+	r := e.renderSparkCluster(c, auth)
+	return configHash(r.cm, r.svc, r.dep)
+}
+
 func (e *Executor) createSparkClusterResources(ctx context.Context, c domain.SparkClusterSpec, auth sparkClusterAuth) error {
+	hash, err := e.sparkClusterConfigHash(c, auth)
+	if err != nil {
+		return fmt.Errorf("config hash: %w", err)
+	}
+	r := e.renderSparkCluster(c, auth)
+	r.dep = withConfigHash(r.dep, hash)
+
 	pre := scShortName(c.ID)
 	ns := e.cfg.Namespace
-	cmName := pre + "-conf"
-
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", cmName, e.buildScConfigMap(c, cmName, auth)); err != nil {
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/configmaps", pre+"-conf", r.cm); err != nil {
 		return fmt.Errorf("configmap: %w", err)
 	}
-	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, e.buildScService(c.ID, pre)); err != nil {
+	if err := e.applyResource(ctx, "/api/v1/namespaces/"+ns+"/services", pre, r.svc); err != nil {
 		return fmt.Errorf("service: %w", err)
 	}
-	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, e.buildScDeployment(c, pre, cmName, auth)); err != nil {
+	if err := e.applyResource(ctx, "/apis/apps/v1/namespaces/"+ns+"/deployments", pre, r.dep); err != nil {
 		return fmt.Errorf("deployment: %w", err)
 	}
 	return nil

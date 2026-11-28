@@ -206,10 +206,39 @@ func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkCl
 		}
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
 	}
+	if status, restarting := r.restartSparkClusterIfStale(ctx, c); restarting {
+		return status
+	}
 	if phase == clusterspec.PhaseRunning {
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
 	}
 	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
+}
+
+// restartSparkClusterIfStale stops a Spark cluster that exists but was created
+// from a different rendering than the agent produces now, and reports true
+// when it decided the cluster's status. Spark reads spark-defaults.conf and
+// the auth-proxy reads its Envoy bootstrap only at startup, so a running
+// cluster never picks up a changed config on its own. It is only stopped
+// here: the next pass reads it as stopped and the normal start path recreates
+// it with the current config, where starting it in this pass would race the
+// create against the delete still in progress. A failed check leaves the
+// cluster alone, because a check that cannot run must never take a healthy
+// cluster down.
+func (r *Reconciler) restartSparkClusterIfStale(ctx context.Context, c domain.SparkClusterSpec) (domain.SparkClusterStatus, bool) {
+	stale, err := r.workload.SparkClusterConfigStale(ctx, c)
+	if err != nil {
+		slog.Warn("reconciler: spark cluster config check failed, leaving it as it is", "id", c.ID, "name", c.Name, "err", err)
+		return domain.SparkClusterStatus{}, false
+	}
+	if !stale {
+		return domain.SparkClusterStatus{}, false
+	}
+	slog.Info("reconciler: restarting spark cluster to apply its current config", "id", c.ID, "name", c.Name)
+	if err := r.workload.EnsureSparkClusterStopped(ctx, c.ID); err != nil {
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}, true
+	}
+	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage}, true
 }
 
 // reconcileToolSessions stops every session that has a pod but is no longer

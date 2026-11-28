@@ -33,6 +33,10 @@ type WorkloadManager interface {
 	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, error)
 	EnsureSparkClusterRunning(ctx context.Context, spec domain.SparkClusterSpec) error
 	EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
+	// SparkClusterConfigStale reports whether a running Spark cluster was
+	// created from a different rendering than the agent would produce for spec
+	// now. False, with no error, when the cluster does not exist.
+	SparkClusterConfigStale(ctx context.Context, spec domain.SparkClusterSpec) (bool, error)
 
 	// ToolSessionIDs is every tool session that has a pod, ready or not.
 	ToolSessionIDs(ctx context.Context) []string

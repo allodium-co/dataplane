@@ -219,7 +219,15 @@ func New(cfg Config, gateway GatewayRoutes) (*Executor, error) {
 	if err != nil {
 		return nil, fmt.Errorf("k8s client: %w", err)
 	}
-	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway, now: time.Now}, nil
+	return NewWithClient(cfg, k8s, gateway), nil
+}
+
+// NewWithClient builds an Executor on a k8s client the caller made, which New
+// makes from the pod's in-cluster config. It lets a test run the agent's real
+// wiring against an API server outside a cluster. gateway may be nil when
+// cfg.GatewayDomain is empty.
+func NewWithClient(cfg Config, k8s *k8sclient.Client, gateway GatewayRoutes) *Executor {
+	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway, now: time.Now}
 }
 
 // newWithClient creates an Executor with an injected k8s client — for tests.

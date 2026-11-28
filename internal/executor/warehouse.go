@@ -21,11 +21,13 @@ const (
 	appLabel  = "trino-warehouse"
 	managedBy = "platform-agent"
 
-	// configHashAnnotation on the coordinator Deployment records the hash of
-	// every resource the warehouse was created from (warehouseConfigHash). It
-	// lets WarehouseConfigStale tell a warehouse running an older rendering
-	// apart from a current one with one GET of the coordinator Deployment, the
-	// same object WarehousePhase reads.
+	// configHashAnnotation records the hash of every resource a workload was
+	// created from, on the one Deployment whose existence and readiness stand
+	// for the workload: a warehouse's coordinator (warehouseConfigHash) and a
+	// Spark cluster's driver (sparkClusterConfigHash). It lets
+	// WarehouseConfigStale and SparkClusterConfigStale tell a workload running
+	// an older rendering apart from a current one with one GET of the object
+	// the phase check already reads.
 	configHashAnnotation = "allodium.io/config-hash"
 )
 
@@ -179,18 +181,18 @@ func (e *Executor) WarehouseConfigStale(ctx context.Context, w domain.WarehouseS
 	if err != nil {
 		return false, fmt.Errorf("config hash: %w", err)
 	}
-	got, found, err := e.coordConfigHash(ctx, w.ID)
+	got, found, err := e.readConfigHash(ctx, e.whCoordPath(w.ID), "warehouse deployment "+whShortName(w.ID))
 	if err != nil || !found {
 		return false, err
 	}
 	return got != want, nil
 }
 
-// coordConfigHash reads the config-hash annotation off the warehouse's
-// coordinator Deployment: "" when the annotation is absent, found=false when
-// the Deployment is.
-func (e *Executor) coordConfigHash(ctx context.Context, warehouseID string) (hash string, found bool, err error) {
-	body, status, err := e.k8s.Get(ctx, e.whCoordPath(warehouseID))
+// readConfigHash reads the config-hash annotation off the Deployment at path:
+// "" when the annotation is absent, found=false when the Deployment is. what
+// names the Deployment in an error.
+func (e *Executor) readConfigHash(ctx context.Context, path, what string) (hash string, found bool, err error) {
+	body, status, err := e.k8s.Get(ctx, path)
 	if err != nil {
 		return "", false, err
 	}
@@ -198,7 +200,7 @@ func (e *Executor) coordConfigHash(ctx context.Context, warehouseID string) (has
 		return "", false, nil
 	}
 	if status != http.StatusOK {
-		return "", false, fmt.Errorf("GET warehouse deployment %s: HTTP %d", whShortName(warehouseID), status)
+		return "", false, fmt.Errorf("GET %s: HTTP %d", what, status)
 	}
 	var dep struct {
 		Metadata struct {
@@ -236,14 +238,11 @@ func (e *Executor) renderWarehouse(w domain.WarehouseSpec, auth warehouseAuth) w
 	return r
 }
 
-// warehouseConfigHash is the hex sha256 of the JSON of every resource the
-// warehouse is created from, in a fixed order: ConfigMap, Service,
-// coordinator Deployment, worker Deployment, ScaledObject, with null for one
-// the worker mode does not render. The objects are map[string]any, which
-// json.Marshal encodes with sorted keys, so the same spec and agent config
-// always give the same hash. createWarehouseResources stamps it and
-// WarehouseConfigStale compares against it, and both go through here so they
-// cannot disagree.
+// warehouseConfigHash is the configHash of every resource the warehouse is
+// created from, in a fixed order: ConfigMap, Service, coordinator Deployment,
+// worker Deployment, ScaledObject, with null for one the worker mode does not
+// render. createWarehouseResources stamps it and WarehouseConfigStale compares
+// against it, and both go through here so they cannot disagree.
 //
 // It renders its own copy, so the annotation it is stamped as is never part of
 // its input. No secret value is in that input either: every credential reaches
@@ -252,7 +251,18 @@ func (e *Executor) renderWarehouse(w domain.WarehouseSpec, auth warehouseAuth) w
 // warehouse.
 func (e *Executor) warehouseConfigHash(w domain.WarehouseSpec, auth warehouseAuth) (string, error) {
 	r := e.renderWarehouse(w, auth)
-	b, err := json.Marshal([]map[string]any{r.cm, r.svc, r.coord, r.worker, r.scaled})
+	return configHash(r.cm, r.svc, r.coord, r.worker, r.scaled)
+}
+
+// configHash is the hex sha256 of the JSON array of objs, in the order given,
+// with null for a nil object. The objects are map[string]any, which
+// json.Marshal encodes with sorted keys, so the same rendering always gives
+// the same hash. Warehouses and Spark clusters both hash through here. The
+// encoding is what every running workload's annotation was computed with, so
+// changing it, the order of a caller's objects, or a nil into an omitted entry
+// would read every workload as stale and restart it.
+func configHash(objs ...map[string]any) (string, error) {
+	b, err := json.Marshal(objs)
 	if err != nil {
 		return "", err
 	}
@@ -261,7 +271,8 @@ func (e *Executor) warehouseConfigHash(w domain.WarehouseSpec, auth warehouseAut
 }
 
 // withConfigHash returns a copy of a Deployment carrying hash as its
-// config-hash annotation, leaving dep itself untouched.
+// config-hash annotation, leaving dep itself untouched. Both engines stamp
+// through it.
 func withConfigHash(dep map[string]any, hash string) map[string]any {
 	md := map[string]any{}
 	src, _ := dep["metadata"].(map[string]any)
