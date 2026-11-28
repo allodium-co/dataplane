@@ -95,3 +95,60 @@ func TestDesiredFrameRoundTripsThroughTheCRD(t *testing.T) {
 	}
 	requireSameJSON(t, "ClusterSpec .status", observed, gotStatus)
 }
+
+// unnamedSparkSpec is desired state holding a Spark cluster the user never
+// named. The contract makes a Spark cluster's name optional, so this is a
+// spec the control plane may legitimately send.
+func unnamedSparkSpec(t *testing.T) *clusterspec.ClusterSpec {
+	t.Helper()
+	spec := agentpbtest.DesiredFrame().Desired
+	if len(spec.SparkClusters) == 0 {
+		spec.SparkClusters = append(spec.SparkClusters, clusterspec.SparkClusterSpec{ID: "spark-unnamed"})
+	}
+	spec.SparkClusters[0].Name = ""
+	if err := spec.SparkClusters[0].Validate(); err != nil {
+		t.Fatalf("contract rejects an unnamed Spark cluster: %v", err)
+	}
+	return spec
+}
+
+// Symptom: the control plane sends desired state with a Spark cluster that has
+// no name, which the contract allows, and the API server refuses the whole
+// ClusterSpec, so none of the tenant's compute changes and the agent reports
+// a failed apply. Against the real API server, ApplySpec of
+// such a spec must succeed and the CR must hold it unchanged, on the create
+// path (no CR yet) and on the patch path (a CR already holds named state).
+func TestUnnamedSparkClusterIsApplied(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		store, _ := newSpecStore(t)
+		ctx := timeout(t, 30*time.Second)
+
+		spec := unnamedSparkSpec(t)
+		if err := store.ApplySpec(ctx, spec); err != nil {
+			t.Fatalf("ApplySpec of a contract-valid spec with an unnamed Spark cluster: %v", err)
+		}
+		got, err := store.Get(ctx)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		requireSameJSON(t, "ClusterSpec after creating an unnamed Spark cluster", spec, got)
+	})
+
+	t.Run("patch", func(t *testing.T) {
+		store, _ := newSpecStore(t)
+		ctx := timeout(t, 30*time.Second)
+
+		if err := store.ApplySpec(ctx, agentpbtest.DesiredFrame().Desired); err != nil {
+			t.Fatalf("ApplySpec(named): %v", err)
+		}
+		spec := unnamedSparkSpec(t)
+		if err := store.ApplySpec(ctx, spec); err != nil {
+			t.Fatalf("ApplySpec of a contract-valid spec with an unnamed Spark cluster: %v", err)
+		}
+		got, err := store.Get(ctx)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		requireSameJSON(t, "ClusterSpec after patching in an unnamed Spark cluster", spec, got)
+	})
+}

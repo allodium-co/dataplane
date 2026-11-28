@@ -11,8 +11,8 @@ import (
 )
 
 // crdPath is the chart CRD the API server validates status writes against.
-// ALL-169: its phase enums once drifted from the contract (capitalised, no
-// "starting"), so every status PATCH was rejected with 422.
+// Its phase enums can drift from the contract (capitalised, no "starting"),
+// and when they do every status PATCH is rejected with 422.
 const crdPath = "../../charts/allodium-agent/crds/clusterspec.yaml"
 
 var (
@@ -21,8 +21,8 @@ var (
 )
 
 // crdPhaseEnums returns the phase enum under each status list key, found by
-// scanning for an `enum:` line directly after a `phase:` line. The module has
-// no YAML dependency and the CRD layout is flat enough not to need one.
+// scanning for an `enum:` line directly after a `phase:` line. A line scan is
+// enough for this flat layout; it needs no YAML parser.
 func crdPhaseEnums(lines []string) map[string][]string {
 	out := map[string][]string{}
 	key := ""
