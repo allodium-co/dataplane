@@ -371,9 +371,9 @@ variable "tool_gateway_address" {
   }
 
   validation {
-    # The data plane is served on 443 only: the gateway checks a tool
-    # host's Origin as exactly https://<host> and redirects to https://<host>,
-    # and tool pods may reach the ingress controller on 443 alone.
+    # The data plane is served on 443 only, and the tool pods' egress
+    # policy opens the ingress controller's namespace on 443 alone, which
+    # a controller's Service normally maps 443 to 443.
     condition     = var.tool_gateway_address == "" || try(tonumber(regex(":([0-9]{1,5})$", var.tool_gateway_address)[0]) == 443, false)
     error_message = "tool_gateway_address must use port 443, e.g. ingress-nginx-controller.ingress-nginx.svc.cluster.local:443: the data plane is served over HTTPS on 443 only, and tool pods may reach the ingress controller on no other port."
   }

@@ -409,9 +409,9 @@ certificate. `workspace_origin` is the only origin it accepts cross-origin
 browser requests from.
 
 **The domain is served on port 443 only.** Point it at an ingress that
-listens on 443, not on 8443 or a NodePort. The workspace and the gateway
-build every data-plane URL as `https://<name>.<dataplane_domain>` with no
-port: the workspace's links into notebooks, its Content-Security-Policy,
+listens on 443, not on 8443 or a NodePort. The workspace and the data
+plane build every data-plane URL as `https://<name>.<dataplane_domain>` with
+no port: the workspace's links into notebooks, its Content-Security-Policy,
 the IdP redirect URI for a notebook kernel's sign-in, and the DPoP proofs
 that bind a token to a URL. The gateway ignores the port a request arrives
 on, and on a notebook's host it requires a state-changing request's or a

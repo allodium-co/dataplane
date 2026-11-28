@@ -325,11 +325,13 @@ Origin check keeps it from sending a state-changing request or opening a
 websocket. So the gateway takes no port from the request: Envoy strips any
 port from the Host, the Origin a tool host accepts is exactly
 `https://<host>`, and the redirect after a sign-in goes to `https://<host>`.
-An ingress on another port fails closed, never open. The control plane
-builds every data-plane URL on 443 too: the workspace's tool sign-in URL,
-its CSP `connect-src`, the kernel client's IdP redirect URI and DPoP `htu`.
-Serving the data plane on another port would need a port configured on the
-workspace and carried through all of those, never one taken from a request.
+An ingress on another port fails closed, never open. Both planes build
+every data-plane URL on 443 too. The control plane builds the workspace's
+tool sign-in URL, its CSP `connect-src` and the kernel client's registered
+redirect URI pattern. The agent builds a tool's origin and its kernel's
+redirect URI, and the kernel builds its DPoP `htu`. Serving the data plane
+on another port would need a configured port carried through all of those,
+in both planes, never one taken from a request.
 
 ## Honest framing (we will not overstate this)
 
