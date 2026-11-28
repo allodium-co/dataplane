@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -183,4 +184,62 @@ func TestToolHostSignInStillWorks(t *testing.T) {
 			t.Fatal("the reopen kept the old session cookie")
 		}
 	})
+}
+
+// Symptom: a cookie the notebook app set itself, whose value contains a
+// comma, reaches the app split into two cookies. A signed-in browser's
+// request must reach the pod with the app's own cookies exactly as sent and
+// without the session cookie; with no cookie of the app's, with no Cookie
+// header at all; and the session ID in no header the pod receives, also
+// when Envoy has joined repeated Cookie headers with ','.
+func TestToolHostForwardsThePodsOwnCookiesUnchanged(t *testing.T) {
+	g := newToolGateway(t)
+	session := g.signIn(t, "/?__allodium_code="+g.issue(t), "")
+
+	for _, tc := range []struct {
+		name, cookie, upstream string
+	}{
+		{name: "the app's cookie with a comma", cookie: "prefs=a,b; " + session + "; theme=dark", upstream: "prefs=a,b; theme=dark"},
+		{name: "only the session cookie", cookie: session, upstream: ""},
+		{name: "repeated headers joined by Envoy", cookie: "a=1, " + session, upstream: "a=1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok := allowedUpstream(t, g.get(t, "/", tc.cookie))
+			got, set := upstreamHeader(ok, "cookie")
+			if tc.upstream == "" {
+				if set || !slices.Contains(ok.GetHeadersToRemove(), "cookie") {
+					t.Fatalf("the pod's Cookie header: set %t to %q, removed %v; want it removed", set, got, ok.GetHeadersToRemove())
+				}
+			} else if got != tc.upstream {
+				t.Fatalf("the pod receives cookie %q, want %q", got, tc.upstream)
+			}
+			_, id, _ := strings.Cut(session, "=")
+			for _, h := range ok.GetHeaders() {
+				if strings.Contains(h.GetHeader().GetValue(), id) {
+					t.Fatalf("the pod receives the session ID in %s", h.GetHeader().GetKey())
+				}
+			}
+		})
+	}
+}
+
+// allowedUpstream is the OK response of an allowed request, failing the test
+// on any other.
+func allowedUpstream(t *testing.T, resp *authv3.CheckResponse) *authv3.OkHttpResponse {
+	t.Helper()
+	if code := resp.GetStatus().GetCode(); code != int32(codes.OK) {
+		denied := resp.GetDeniedResponse()
+		t.Fatalf("status %d (%s), want the request allowed to the pod", denied.GetStatus().GetCode(), denied.GetBody())
+	}
+	return resp.GetOkResponse()
+}
+
+// upstreamHeader is the value an OK response sets key to for the pod.
+func upstreamHeader(ok *authv3.OkHttpResponse, key string) (string, bool) {
+	for _, h := range ok.GetHeaders() {
+		if h.GetHeader().GetKey() == key {
+			return h.GetHeader().GetValue(), true
+		}
+	}
+	return "", false
 }
