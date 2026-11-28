@@ -353,7 +353,7 @@ variable "tool_images" {
 }
 
 variable "tool_gateway_address" {
-  description = "host:port a notebook kernel in a tool session dials for the gateway's public names (wh-<id>.<dataplane_domain>, catalog.<dataplane_domain>), sending the real name as SNI and Host. *.<dataplane_domain> usually does not resolve inside the cluster, so this is normally the ingress controller's in-cluster Service on 443. Tool pods may reach only the ingress controller's namespace, ingress-nginx (the compute chart's networkPolicy.ingressController.namespace, which this module does not change), so the Service must run in that namespace. Set it when your controller's Service has another name, e.g. \"my-ingress-controller.ingress-nginx.svc.cluster.local:443\". Empty: the kernel resolves *.<dataplane_domain> itself."
+  description = "host:port a notebook kernel in a tool session dials for the gateway's public names (wh-<id>.<dataplane_domain>, catalog.<dataplane_domain>), sending the real name as SNI and Host. *.<dataplane_domain> usually does not resolve inside the cluster, so this is normally the ingress controller's in-cluster Service on 443. The port must be 443: the data plane is served on 443 only, and tool pods may reach the ingress controller on no other port. Tool pods may reach only the ingress controller's namespace, ingress-nginx (the compute chart's networkPolicy.ingressController.namespace, which this module does not change), so the Service must run in that namespace. Set it when your controller's Service has another name, e.g. \"my-ingress-controller.ingress-nginx.svc.cluster.local:443\". Empty: the kernel resolves *.<dataplane_domain> itself."
   type        = string
   default     = "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"
   nullable    = false
@@ -368,6 +368,14 @@ variable "tool_gateway_address" {
       try(tonumber(regex(":([0-9]{1,5})$", var.tool_gateway_address)[0]) <= 65535, false)
     )
     error_message = "tool_gateway_address must be empty or host:port with a port of 1-65535 and no scheme or path, e.g. ingress-nginx-controller.ingress-nginx.svc.cluster.local:443 or [fd00::10]:443."
+  }
+
+  validation {
+    # The data plane is served on 443 only, and the tool pods' egress
+    # policy opens the ingress controller's namespace on 443 alone, which
+    # a controller's Service normally maps 443 to 443.
+    condition     = var.tool_gateway_address == "" || try(tonumber(regex(":([0-9]{1,5})$", var.tool_gateway_address)[0]) == 443, false)
+    error_message = "tool_gateway_address must use port 443, e.g. ingress-nginx-controller.ingress-nginx.svc.cluster.local:443: the data plane is served over HTTPS on 443 only, and tool pods may reach the ingress controller on no other port."
   }
 }
 
@@ -396,7 +404,7 @@ variable "tool_gateway_ca_bundle" {
 # workspace_origin also go to the agent, which serves the gateway its routes.
 
 variable "dataplane_domain" {
-  description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at <name>.<dataplane_domain> under one wildcard certificate for *.<dataplane_domain> (see tls). A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."
+  description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at https://<name>.<dataplane_domain>, over HTTPS on port 443 only, under one wildcard certificate for *.<dataplane_domain> (see tls). A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."
   type        = string
   nullable    = false
 
