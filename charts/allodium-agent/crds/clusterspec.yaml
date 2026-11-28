@@ -38,8 +38,8 @@ spec:
         # EXACTLY, since the agent marshals/unmarshals those structs straight
         # to/from this CR. Any field not listed here is PRUNED on write, so a
         # mismatched name silently drops data. Each object's `required` list is
-        # exactly the fields its contract struct tags without `omitempty`, and a
-        # test enforces this. Sizing is data the control plane owns: profile
+        # exactly the fields the agent always writes: no `omitempty` or
+        # `omitzero` and not nil-able. A test enforces this. Sizing is data the control plane owns: profile
         # labels are free-form (no enum) — the CP resolves a t-shirt size to the
         # concrete heap/memory numbers below before it ever reaches this CR.
         openAPIV3Schema:

@@ -19,7 +19,7 @@ import (
 // contract always writes but the CRD does not require lets the schema accept
 // objects the agent could never have produced. The contract is the source of
 // truth, so each object schema's `required` list must be exactly the JSON
-// fields its contract struct tags without `omitempty`.
+// fields the agent always writes with a value.
 
 // crdSchema is the part of an OpenAPI v3 schema this guard reads.
 type crdSchema struct {
@@ -49,21 +49,42 @@ type objectSchema struct {
 	path   string
 }
 
-// jsonTag reads a struct field's JSON name and whether it is omitempty, with
-// encoding/json semantics. ok is false for fields encoding/json never writes.
-func jsonTag(f reflect.StructField) (name string, omitempty, ok bool) {
+// jsonTag reads a struct field's JSON name, with encoding/json semantics, and
+// whether the agent may leave it out of the CR. ok is false for fields
+// encoding/json never writes.
+func jsonTag(f reflect.StructField) (name string, optional, ok bool) {
 	tag := f.Tag.Get("json")
+	name, opts, _ := strings.Cut(tag, ",")
+	if f.Anonymous && name == "" {
+		// encoding/json flattens an embedded struct's fields into the parent;
+		// this guard does not, so it would check them under the wrong object.
+		panic("crd guard: " + f.Type.String() + " is embedded; flatten it here before relying on the guard")
+	}
 	if !f.IsExported() || tag == "-" {
 		return "", false, false
 	}
-	name, opts, _ := strings.Cut(tag, ",")
 	if name == "" {
 		name = f.Name
 	}
-	return name, slices.Contains(strings.Split(opts, ","), "omitempty"), true
+	return name, mayBeOmitted(f.Type, strings.Split(opts, ",")), true
 }
 
-// jsonFields maps each JSON field of struct t to whether it is omitempty.
+// mayBeOmitted is whether a field can be absent from the stored object:
+// omitempty and omitzero leave it out when empty, and a nil slice, map,
+// pointer or interface marshals as null, which the API server drops from a
+// non-nullable field before it checks `required`.
+func mayBeOmitted(t reflect.Type, opts []string) bool {
+	if slices.Contains(opts, "omitempty") || slices.Contains(opts, "omitzero") {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface:
+		return true
+	}
+	return false
+}
+
+// jsonFields maps each JSON field of struct t to whether it may be omitted.
 func jsonFields(t reflect.Type) map[string]bool {
 	out := map[string]bool{}
 	for f := range t.Fields() {
@@ -112,13 +133,13 @@ func objectSchemas(o objectSchema) []objectSchema {
 }
 
 // diffRequired reports every disagreement between o's `required` list and
-// the omitempty tags of its contract struct.
+// the fields its contract struct always writes.
 func diffRequired(o objectSchema) []string {
 	fields := jsonFields(o.goType)
 	var errs []string
 	for _, name := range slices.Sorted(maps.Keys(fields)) {
 		if !fields[name] && !slices.Contains(o.schema.Required, name) {
-			errs = append(errs, o.goType.String()+"."+name+": tagged without omitempty, but "+o.path+"."+name+" is not in the CRD's required")
+			errs = append(errs, o.goType.String()+"."+name+": always written, but "+o.path+"."+name+" is not in the CRD's required")
 		}
 	}
 	for _, name := range o.schema.Required {
@@ -127,7 +148,7 @@ func diffRequired(o objectSchema) []string {
 		case !ok:
 			errs = append(errs, o.goType.String()+": "+o.path+"."+name+" is in the CRD's required, but "+name+" is not a JSON field of the struct")
 		case omit:
-			errs = append(errs, o.goType.String()+"."+name+": tagged omitempty, but "+o.path+"."+name+" is in the CRD's required")
+			errs = append(errs, o.goType.String()+"."+name+": may be omitted (omitempty, omitzero or nil-able), but "+o.path+"."+name+" is in the CRD's required")
 		}
 	}
 	return errs
@@ -202,19 +223,23 @@ type requiredFixture struct {
 	Optional string `json:"optional,omitempty"`
 	Skipped  string `json:"-"`
 	Listed   string `json:"listed"`
+	Zero     int    `json:"zero,omitzero"`
+	Nilable  []int  `json:"nilable"`
 	_        string // unexported: encoding/json never writes it
 }
 
 func TestDiffRequiredReportsEachMismatchKind(t *testing.T) {
 	o := objectSchema{
 		goType: reflect.TypeFor[requiredFixture](),
-		schema: &crdSchema{Required: []string{"listed", "optional", "ghost"}},
+		schema: &crdSchema{Required: []string{"listed", "optional", "zero", "nilable", "ghost"}},
 		path:   ".spec.things[]",
 	}
 	got := diffRequired(o)
 	want := []string{
-		"reconciler.requiredFixture.always: tagged without omitempty, but .spec.things[].always is not in the CRD's required",
-		"reconciler.requiredFixture.optional: tagged omitempty, but .spec.things[].optional is in the CRD's required",
+		"reconciler.requiredFixture.always: always written, but .spec.things[].always is not in the CRD's required",
+		"reconciler.requiredFixture.optional: may be omitted (omitempty, omitzero or nil-able), but .spec.things[].optional is in the CRD's required",
+		"reconciler.requiredFixture.zero: may be omitted (omitempty, omitzero or nil-able), but .spec.things[].zero is in the CRD's required",
+		"reconciler.requiredFixture.nilable: may be omitted (omitempty, omitzero or nil-able), but .spec.things[].nilable is in the CRD's required",
 		"reconciler.requiredFixture: .spec.things[].ghost is in the CRD's required, but ghost is not a JSON field of the struct",
 	}
 	if !slices.Equal(got, want) {
