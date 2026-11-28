@@ -10,7 +10,7 @@ metadata:
     # this CRD changes; a tenant's install refuses a cluster whose revision is
     # older than the one it ships.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "1"
+    lakehouse.allodium.dev/schema-revision: "2"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -34,10 +34,12 @@ spec:
           jsonPath: .status.agentVersion
       schema:
         # This is a STRUCTURAL schema: property names must match the JSON tags on
-        # the control-plane contract (platform/contract/clusterspec) EXACTLY, since
-        # the agent marshals/unmarshals those structs straight to/from this CR. Any
-        # field not listed here is PRUNED on write, so a mismatched name silently
-        # drops data (see bug ak0m). Sizing is data the control plane owns: profile
+        # the contract's clusterspec package (github.com/allodium-co/contract/clusterspec)
+        # EXACTLY, since the agent marshals/unmarshals those structs straight
+        # to/from this CR. Any field not listed here is PRUNED on write, so a
+        # mismatched name silently drops data. Each object's `required` list is
+        # exactly the fields the agent always writes: no `omitempty` or
+        # `omitzero` and not nil-able. A test enforces this. Sizing is data the control plane owns: profile
         # labels are free-form (no enum) — the CP resolves a t-shirt size to the
         # concrete heap/memory numbers below before it ever reaches this CR.
         openAPIV3Schema:
@@ -113,7 +115,7 @@ spec:
                   description: Named Spark clusters the agent should ensure are running.
                   items:
                     type: object
-                    required: [id, name]
+                    required: [id]
                     properties:
                       id:
                         type: string
