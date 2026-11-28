@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // A tool host, t-<sid>.<domain>, is one user's notebook UI pod. The pod runs
@@ -419,30 +420,56 @@ func toolLocation(host, path string, kept []string, landingPath string) string {
 // returns the session ID and the header with the session cookie removed,
 // for the request the pod receives.
 //
-// Cookies are split on ';' and on ',': a cookie value may contain neither
-// (RFC 6265 §4.1.1), and Envoy joins repeated headers with ','. The name is
-// matched exactly: a cookie that differs only in case is not ours, so it can
-// neither stand in for ours nor make ours look duplicated.
+// Finding the session cookie splits on ';' and on ',': a value of ours
+// contains neither, and Envoy joins repeated headers with ',', so ours may
+// share a ';' segment with another cookie. The name is matched exactly: a
+// cookie that differs only in case is not ours, so it can neither stand in
+// for ours nor make ours look duplicated.
+//
+// Forwarding does not rebuild the header from those pieces. The pod's own
+// cookies may carry ',' in their values, which RFC 6265 §4.1.1 forbids but
+// apps set anyway, and splitting there would hand the pod two cookies for
+// one. So only ours is cut out: a ';' segment without it is forwarded as
+// sent, and one with it keeps the rest of its text as sent.
 func ParseToolCookie(header string) (sessionID, rest string, err error) {
-	var ours, others []string
-	for part := range strings.FieldsFuncSeq(header, isCookieSeparator) {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
+	var ours, kept []string
+	for segment := range strings.SplitSeq(header, ";") {
+		found, left := cutToolCookie(segment)
+		ours = append(ours, found...)
+		if left != "" {
+			kept = append(kept, left)
 		}
-		if name, value, _ := strings.Cut(part, "="); strings.TrimSpace(name) == ToolCookieName {
+	}
+	if err := oneToolCookie(ours); err != nil {
+		return "", "", err
+	}
+	return ours[0], strings.Join(kept, "; "), nil
+}
+
+// cutToolCookie splits one ';' segment of a Cookie header into the values
+// of the session cookies in it and the text left for the pod. A segment
+// without one is left whole, trimmed, unless it holds nothing but
+// separators. A segment with one keeps the text around it, ',' and all,
+// as Envoy joined it, so a pod cookie whose value has a ',' stays whole
+// even next to ours; the ',' that joined ours to it goes with ours.
+func cutToolCookie(segment string) (ours []string, left string) {
+	var others []string
+	for part := range strings.SplitSeq(segment, ",") {
+		if name, value, _ := strings.Cut(strings.TrimSpace(part), "="); strings.TrimSpace(name) == ToolCookieName {
 			ours = append(ours, value)
 			continue
 		}
 		others = append(others, part)
 	}
-	if err := oneToolCookie(ours); err != nil {
-		return "", "", err
+	if len(ours) == 0 && strings.TrimFunc(segment, isCommaOrSpace) != "" {
+		// A leading ',' is an Envoy join after an empty cookie and can
+		// never start a cookie name; a trailing one may end a value.
+		return nil, strings.TrimRightFunc(strings.TrimLeftFunc(segment, isCommaOrSpace), unicode.IsSpace)
 	}
-	return ours[0], strings.Join(others, "; "), nil
+	return ours, strings.TrimFunc(strings.Join(others, ","), isCommaOrSpace)
 }
 
-func isCookieSeparator(r rune) bool { return r == ';' || r == ',' }
+func isCommaOrSpace(r rune) bool { return r == ',' || unicode.IsSpace(r) }
 
 // oneToolCookie requires exactly one well-formed session cookie. Two or more
 // mean the browser holds cookies the gateway did not set the way it sets

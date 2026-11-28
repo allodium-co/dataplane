@@ -551,6 +551,26 @@ func TestParseToolCookie(t *testing.T) {
 		{name: "joined repeated headers", header: "a=1, " + ours, rest: "a=1"},
 		{name: "same name in another case is not ours", header: "__host-allodium-tool=x; " + ours, rest: "__host-allodium-tool=x"},
 		{name: "empty segments dropped", header: ";; " + ours + " ;", rest: ""},
+		{name: "ours first", header: ours + "; a=1", rest: "a=1"},
+		{name: "ours last", header: "a=1; " + ours, rest: "a=1"},
+		{name: "spaces around every cookie", header: "  a=1 ;  " + ours + "  ; b=2  ", rest: "a=1; b=2"},
+		{name: "separator-only segments dropped", header: ours + "; , ;,", rest: ""},
+
+		// The pod's own cookies reach it as sent, a ',' in a value included.
+		{name: "pod cookie with a comma before ours", header: "prefs=a,b; " + ours + "; theme=dark", rest: "prefs=a,b; theme=dark"},
+		{name: "pod cookie with a comma after ours", header: ours + "; prefs=a,b", rest: "prefs=a,b"},
+		{name: "pod cookie with a comma and a space", header: "list=1, 2; " + ours, rest: "list=1, 2"},
+		{name: "pod cookie with a comma next to joined ours", header: "prefs=a,b; " + ours + ", theme=dark", rest: "prefs=a,b; theme=dark"},
+
+		// Envoy joins repeated headers with ',': ours goes, both sides stay.
+		{name: "joined without a space", header: "a=1," + ours, rest: "a=1"},
+		{name: "joined with ours first", header: ours + ", b=2; c=3", rest: "b=2; c=3"},
+		{name: "joined with ours in the middle", header: "a=1, " + ours + ", b=2", rest: "a=1, b=2"},
+		{name: "joined to a pod cookie with a comma after ours", header: ours + ",prefs=a,b", rest: "prefs=a,b"},
+		{name: "joined to a pod cookie with a comma before ours", header: "prefs=a,b, " + ours, rest: "prefs=a,b"},
+		{name: "joined with empty pieces", header: "a=1,, " + ours + " ,; b=2", rest: "a=1; b=2"},
+		{name: "joined after an empty cookie header", header: "a=1;,b=2; " + ours, rest: "a=1; b=2"},
+		{name: "pod value ending in a comma", header: "a=1,; " + ours, rest: "a=1,"},
 
 		{name: "missing header", header: "", want: ReasonToolCookieMissing},
 		{name: "only others", header: "a=1; b=2", want: ReasonToolCookieMissing},
@@ -570,8 +590,39 @@ func TestParseToolCookie(t *testing.T) {
 			if tc.want == "" && (id != toolCookie || rest != tc.rest) {
 				t.Fatalf("id, rest = %q, %q; want %q, %q", id, rest, toolCookie, tc.rest)
 			}
+			if strings.Contains(rest, ToolCookieName) || strings.Contains(rest, toolCookie) {
+				t.Fatalf("rest %q carries the session cookie", rest)
+			}
 		})
 	}
+}
+
+// FuzzParseToolCookie holds the property the pod's isolation rests on:
+// whatever the header, the cookies forwarded to the pod hold no session
+// cookie, so parsing them again finds none.
+func FuzzParseToolCookie(f *testing.F) {
+	ours := ToolCookieName + "=" + toolCookie
+	for _, seed := range []string{
+		"",
+		ours,
+		"prefs=a,b; " + ours + "; theme=dark",
+		"a=1, " + ours,
+		ours + ", b=2; c=3",
+		ours + ",prefs=a,b",
+		" " + ToolCookieName + " =" + toolCookie + " ,;",
+		"a=1,, " + ours + " ,; b=2",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, header string) {
+		_, rest, err := ParseToolCookie(header)
+		if err != nil {
+			return
+		}
+		if _, _, err := ParseToolCookie(rest); ReasonOf(err) != ReasonToolCookieMissing {
+			t.Fatalf("ParseToolCookie(%q) forwards %q, which still holds a session cookie (%v)", header, rest, err)
+		}
+	})
 }
 
 func TestToolSetCookie(t *testing.T) {
