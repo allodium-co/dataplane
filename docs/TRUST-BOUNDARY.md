@@ -318,6 +318,19 @@ within it, the sibling hosts are attacker-controllable: other users' tool
 hosts serve those users' code. That is why the tool hosts refuse framing by
 any other origin.
 
+**`<domain>` is served over HTTPS on port 443 only.** Cookies aren't isolated
+by port, and neither is `SameSite`. A page served from another port on a tool
+host would carry that host's `__Host-` session cookie, and only the exact
+Origin check keeps it from sending a state-changing request or opening a
+websocket. So the gateway takes no port from the request: Envoy strips any
+port from the Host, the Origin a tool host accepts is exactly
+`https://<host>`, and the redirect after a sign-in goes to `https://<host>`.
+An ingress on another port fails closed, never open. The control plane
+builds every data-plane URL on 443 too: the workspace's tool sign-in URL,
+its CSP `connect-src`, the kernel client's IdP redirect URI and DPoP `htu`.
+Serving the data plane on another port would need a port configured on the
+workspace and carried through all of those, never one taken from a request.
+
 ## Honest framing (we will not overstate this)
 
 "The vendor sees only compute usage" would be **too strong**, and we won't say

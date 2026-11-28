@@ -77,6 +77,8 @@ filesystem dependency on anything outside itself.
   key that can read and write that bucket. Clients use path-style addressing.
   By default (`storage_credential_mode = "vended"`) the store must also
   support STS AssumeRole for that key; see "Storage credentials" below.
+- An ingress that serves `*.<dataplane_domain>` over HTTPS on port 443.
+  No other port is supported; see "Domain and TLS" below.
 - No service-mesh sidecar injection into the compute namespace. Istio and
   Linkerd add labels and volumes to every pod, and the Spark admission policy
   admits only plain executor pods, so injected executors are denied and Spark
@@ -224,7 +226,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
 | `jwks_uri` | The HTTPS JWKS endpoint the access tokens are signed with, fetched live so key rotation needs no redeploy (see "Egress"). Required: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. `jwks_json`, a static JWKS document (RFC 7517, PUBLIC keys only), may be set alongside it but cannot replace it. |
 | `catalog_admin_group` | The IdP group that administers the catalog from day one, like a Databricks metastore admin (e.g. `lakehouse-admins`). Your own choice, set in your `terraform.tfvars`: the control plane neither stores nor issues it. 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
-| `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `<name>.<dataplane_domain>`. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
+| `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `https://<name>.<dataplane_domain>`, on port 443 only. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
 | `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
 
@@ -247,7 +249,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `agent_image` | `{}` (published image) | Image for the agent, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/allodium-agent` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/allodium-agent`), without a tag or digest, and `tag` to pin a different version. |
 | `spark_image` | `{}` (published image) | Image for the Spark Connect clusters the agent spawns, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/spark-connect` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/spark-connect`), without a tag or digest, and `tag` to pin a different version. |
 | `tool_images` | `{}` (published images) | Images for the per-user tool sessions the agent starts, keyed by tool (`marimo` is the one tool today), each pinned by digest: `{ marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }`. A tool left out uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/marimo`, pinned by the digest built from the same tag). Tags are refused: the agent's tool catalog accepts digests only. Keys are DNS labels. |
-| `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. Tool pods may reach only the `ingress-nginx` namespace, which this module does not change, so the Service must run there; set this when it has another name. Empty: the kernel resolves `*.<dataplane_domain>` itself. |
+| `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. The port must be 443; the module rejects any other (see "Domain and TLS"). Tool pods may reach only the `ingress-nginx` namespace, which this module does not change, so the Service must run there; set this when it has another name. Empty: the kernel resolves `*.<dataplane_domain>` itself. |
 | `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 
@@ -405,6 +407,21 @@ Point DNS for `*.<dataplane_domain>` at your cluster's ingress. The
 gateway's wildcard Ingress serves every name under the domain with this
 certificate. `workspace_origin` is the only origin it accepts cross-origin
 browser requests from.
+
+**The domain is served on port 443 only.** Point it at an ingress that
+listens on 443, not on 8443 or a NodePort. The workspace and the gateway
+build every data-plane URL as `https://<name>.<dataplane_domain>` with no
+port: the workspace's links into notebooks, its Content-Security-Policy,
+the IdP redirect URI for a notebook kernel's sign-in, and the DPoP proofs
+that bind a token to a URL. The gateway ignores the port a request arrives
+on, and on a notebook's host it requires a state-changing request's or a
+websocket's `Origin` to be exactly `https://<host>`, and redirects there
+after sign-in. An ingress on another port fails closed: such requests get a
+403 and the sign-in redirect lands on 443. The port is never taken from the
+request, because cookies are not isolated by port: a page on another port of
+a notebook's host would carry its session cookie. `tool_gateway_address`, the
+in-cluster address notebook kernels dial for the gateway, must use 443 as
+well, and the module rejects any other port.
 
 ## Catalog administrator
 
