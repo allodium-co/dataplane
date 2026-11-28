@@ -128,26 +128,28 @@ func redact(path string) string {
 // Symptom: a notebook app's own "?code=", an OAuth callback say, on a tool
 // host the user is signed in to is refused by the gateway with a 403
 // instead of reaching the pod. A signed-in browser's request carrying the
-// app's code must be allowed upstream with its query exactly as sent,
-// whichever parameter the sign-in URL carried the sign-in code in: "code",
-// where the workspace's sign-in URL may carry it, or the namespaced one.
+// app's code must be allowed upstream with its query exactly as sent, and
+// the gateway must not spend it, even when its value happens to be a live
+// sign-in code: that code signs in afterwards.
 func TestToolHostPassesTheToolsOwnCodeToThePod(t *testing.T) {
-	for _, tc := range []struct{ name, param string }{
-		{name: "signed in by a URL carrying the code as code", param: "code"},
-		{name: "signed in by the namespaced URL", param: "__allodium_code"},
+	for _, tc := range []struct {
+		name       string
+		liveSignIn bool
+	}{
+		{name: "an OAuth code"},
+		{name: "a value that is a live sign-in code", liveSignIn: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newToolGateway(t)
-			cookie := g.signIn(t, "/?"+tc.param+"="+g.issue(t), "")
-
-			resp := g.get(t, "/oauth/callback?code=an-oauth-code&state=xyz", cookie)
-
-			if code := resp.GetStatus().GetCode(); code != int32(codes.OK) {
-				denied := resp.GetDeniedResponse()
-				t.Fatalf("the app's OAuth callback with the session cookie: status %d (%s), want it allowed to the pod",
-					denied.GetStatus().GetCode(), denied.GetBody())
+			cookie := g.signIn(t, "/?__allodium_code="+g.issue(t), "")
+			appCode := "an-oauth-code"
+			if tc.liveSignIn {
+				appCode = g.issue(t)
 			}
-			ok := resp.GetOkResponse()
+
+			resp := g.get(t, "/oauth/callback?code="+appCode+"&state=xyz", cookie)
+
+			ok := allowedUpstream(t, resp)
 			if len(ok.GetQueryParametersToRemove()) != 0 || len(ok.GetQueryParametersToSet()) != 0 {
 				t.Fatalf("the gateway rewrites the app's query: remove %v, set %v", ok.GetQueryParametersToRemove(), ok.GetQueryParametersToSet())
 			}
@@ -156,15 +158,19 @@ func TestToolHostPassesTheToolsOwnCodeToThePod(t *testing.T) {
 					t.Fatalf("the gateway rewrites the path to %q", h.GetHeader().GetValue())
 				}
 			}
+			if tc.liveSignIn {
+				g.signIn(t, "/?__allodium_code="+appCode, "")
+			}
 		})
 	}
 }
 
-// Controls: the namespaced sign-in code is single-use, and a sign-in URL
-// carrying the code as "code" signs a browser in, both one with no session
-// and one reopening the tool with a live session, which must sign in again
-// so that a signed-out kernel is signed back in.
-func TestToolHostSignInStillWorks(t *testing.T) {
+// Controls: the namespaced sign-in code is single-use and signs in again
+// over a live session, so that reopening the tool from the workspace signs
+// a signed-out kernel back in. A "code" is never a sign-in: a browser with
+// no session that carries a live sign-in code in it gets the cookie's
+// refusal, and the code is left for its real sign-in.
+func TestToolHostSignIn(t *testing.T) {
 	t.Run("a namespaced code is spent on first use", func(t *testing.T) {
 		g := newToolGateway(t)
 		path := "/?__allodium_code=" + g.issue(t)
@@ -173,16 +179,20 @@ func TestToolHostSignInStillWorks(t *testing.T) {
 			t.Fatalf("the same code a second time: status %d, want 403", status)
 		}
 	})
-	t.Run("a URL carrying the code as code signs in a browser with no session", func(t *testing.T) {
+	t.Run("a namespaced code signs in again over a live session", func(t *testing.T) {
 		g := newToolGateway(t)
-		g.signIn(t, "/?code="+g.issue(t), "")
-	})
-	t.Run("a URL carrying the code as code signs in again over a live session", func(t *testing.T) {
-		g := newToolGateway(t)
-		first := g.signIn(t, "/?code="+g.issue(t), "")
-		if again := g.signIn(t, "/?code="+g.issue(t), first); again == first {
+		first := g.signIn(t, "/?__allodium_code="+g.issue(t), "")
+		if again := g.signIn(t, "/?__allodium_code="+g.issue(t), first); again == first {
 			t.Fatal("the reopen kept the old session cookie")
 		}
+	})
+	t.Run("a live sign-in code as code is refused without a session and left unspent", func(t *testing.T) {
+		g := newToolGateway(t)
+		code := g.issue(t)
+		if status := g.get(t, "/?code="+code, "").GetDeniedResponse().GetStatus().GetCode(); status != 403 {
+			t.Fatalf("a live sign-in code as code without a cookie: status %d, want 403", status)
+		}
+		g.signIn(t, "/?__allodium_code="+code, "")
 	})
 }
 

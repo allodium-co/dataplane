@@ -293,7 +293,7 @@ func toolCheckRequest() *authv3.CheckRequest {
 		Request: &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{
 			Method: "GET",
 			Host:   "t-s1.example.com",
-			Path:   "/?code=secret-sign-in-code",
+			Path:   "/?__allodium_code=secret-sign-in-code",
 			Headers: map[string]string{
 				"cookie":  "a=1; __Host-allodium-tool=" + toolCookieValue,
 				"upgrade": "websocket",
@@ -325,7 +325,7 @@ func TestCheckMapsToolRequest(t *testing.T) {
 	want := domain.Request{
 		Method:        "GET",
 		Host:          "t-s1.example.com",
-		Path:          "/?code=secret-sign-in-code",
+		Path:          "/?__allodium_code=secret-sign-in-code",
 		Origin:        "https://t-s1.example.com",
 		Cookie:        "a=1; __Host-allodium-tool=" + toolCookieValue,
 		Upgrade:       "websocket",
