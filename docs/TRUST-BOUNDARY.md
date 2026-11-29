@@ -20,6 +20,10 @@ holds:
   workspace/warehouse **names**.
 - Warehouse desired state — **compute shape only** (size, KEDA autoscaling
   bounds, replica counts). **No table references.**
+- Tool session desired and observed state: the owner, the tool, its size,
+  its idle timeout, its phase, and the fixed code `idle` when the agent
+  stopped it for idleness. **No notebook content, cell code, outputs, or
+  activity times.**
 - Compute usage telemetry, for metering and billing.
 - **Customer user identities** (usernames / emails, via the broker login flow)
   and **management actions** (who started / stopped / scaled what — the audit
@@ -500,7 +504,8 @@ tool pod.
   tool runs. The session's maximum lifetime still bounds them, and logging
   out at the IdP ends them.
 - **What it can reach.** A tool pod admits only the gateway, on the tool's
-  port and the identity container's port. It may connect to only three
+  port and the identity container's port, and the agent, on the identity
+  container's activity port (see below). It may connect to only three
   places:
   - the ingress controller on 443, the same way a browser reaches the
     gateway, with TLS and the same token and proof checks, so a kernel's
@@ -532,6 +537,38 @@ tool pod.
 - **`X-Forwarded-Proto` stays trustworthy.** A tool pod reaches Envoy's
   router only through the ingress controller, which sets the header itself.
   The IdP port is the verifier, not Envoy.
+
+#### When a tool session stops on its own
+
+The agent stops a tool session that has been idle for its idle timeout, which
+the control plane sends with the session (15 to 480 minutes, 60 when unset),
+and reports it `stopped` with the reason `idle`. The decision is made in the
+data plane, from two readings that never leave it:
+
+- **The gateway's last request.** The gateway's verifier keeps, in memory,
+  the time of the last request it let through to each session's tool host
+  or identity host. Websocket frames never reach it, only the request that
+  opens the websocket, so traffic on an open websocket doesn't count as use. It
+  serves those times on a port only the agent may reach, as session IDs and
+  Unix times and nothing else: no user, no path, no request content.
+- **Whether a cell is running.** The identity container asks the tool, over
+  the pod's loopback, whether its kernel is running a cell, and serves only
+  that bit and the last time it saw one running, on its activity port. Only
+  the agent may connect to that port, and the Service doesn't expose it, so
+  the gateway has no route to it. Asking the tool returns the open
+  notebooks' file names too. The identity container drops them unread and
+  never logs, keeps or serves them.
+
+A session is idle once its timeout has passed since the latest of the two
+readings and the session's start. The agent then deletes the session's pod
+and Service and keeps the user's volume. It never starts that session again:
+the session ID is spent. The timestamps stay in the agent. Only the phase
+and the fixed reason cross to the control plane.
+
+The busy reading comes from a pod that runs the user's code, so the user can
+fake it. Faking it keeps only that user's own session running, still metered
+and still counted against the workspace's caps. The agent caps the size of
+both answers, follows no redirect, and treats a time in the future as now.
 
 **`<domain>` must be a domain dedicated to the data plane.** Every host under
 it shares one site, so `SameSite` can't separate a tool host from a sibling

@@ -20,6 +20,9 @@ const (
 
 type ReconcilerConfig struct {
 	AgentVersion string
+	// Now is the clock tool session idleness is judged by. Nil means
+	// time.Now.
+	Now func() time.Time
 }
 
 type Reconciler struct {
@@ -28,12 +31,21 @@ type Reconciler struct {
 	workload WorkloadManager
 	routes   RouteTable
 	trigger  chan struct{}
+	now      func() time.Time
+	idle     toolIdleState
 }
 
 // NewReconciler builds a Reconciler. routes may be nil, which skips the
 // gateway route sync.
 func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManager, routes RouteTable) *Reconciler {
-	return &Reconciler{cfg: cfg, store: store, workload: workload, routes: routes, trigger: make(chan struct{}, 1)}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Reconciler{
+		cfg: cfg, store: store, workload: workload, routes: routes,
+		trigger: make(chan struct{}, 1), now: now, idle: newToolIdleState(),
+	}
 }
 
 func (r *Reconciler) Trigger() {
@@ -123,6 +135,9 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	spec, err := r.store.Get(ctx)
 	if err != nil {
 		slog.Warn("reconciler: get ClusterSpec failed", "err", err)
+		return
+	}
+	if !r.seedIdleToolSessions(ctx) {
 		return
 	}
 
@@ -242,14 +257,26 @@ func (r *Reconciler) restartSparkClusterIfStale(ctx context.Context, c domain.Sp
 }
 
 // reconcileToolSessions stops every session that has a pod but is no longer
-// in the spec, then converges each desired session. It reports false when
-// there was nothing to do: no session desired and none running.
+// in the spec, then converges each desired session, stopping any that has
+// been idle for its timeout. It reports false when there was nothing to do:
+// no session desired and none running.
 func (r *Reconciler) reconcileToolSessions(ctx context.Context, desired []domain.ToolSessionSpec) ([]domain.ToolSessionStatus, bool) {
+	r.pruneIdleToolSessions(desired)
 	existing := r.workload.ToolSessionIDs(ctx)
 	if len(desired) == 0 && len(existing) == 0 {
 		return nil, false
 	}
+	r.stopRemovedToolSessions(ctx, desired, existing)
 
+	activity := r.readToolActivity(ctx, desired, existing)
+	statuses := make([]domain.ToolSessionStatus, 0, len(desired))
+	for _, s := range desired {
+		statuses = append(statuses, r.reconcileToolSession(ctx, s, activity))
+	}
+	return statuses, true
+}
+
+func (r *Reconciler) stopRemovedToolSessions(ctx context.Context, desired []domain.ToolSessionSpec, existing []string) {
 	desiredIDs := make(map[string]struct{}, len(desired))
 	for _, s := range desired {
 		desiredIDs[s.ID] = struct{}{}
@@ -262,22 +289,20 @@ func (r *Reconciler) reconcileToolSessions(ctx context.Context, desired []domain
 			}
 		}
 	}
-
-	statuses := make([]domain.ToolSessionStatus, 0, len(desired))
-	for _, s := range desired {
-		statuses = append(statuses, r.reconcileToolSession(ctx, s))
-	}
-	return statuses, true
 }
 
-// reconcileToolSession stops a session the spec wants stopped, and converges
-// any other towards running; a desired phase the contract does not allow is
+// reconcileToolSession keeps a session stopped as idle stopped whatever the
+// spec wants, stops a session the spec wants stopped, and converges any
+// other towards running; a desired phase the contract does not allow is
 // refused when the session is started.
-func (r *Reconciler) reconcileToolSession(ctx context.Context, s domain.ToolSessionSpec) domain.ToolSessionStatus {
+func (r *Reconciler) reconcileToolSession(ctx context.Context, s domain.ToolSessionSpec, activity toolActivity) domain.ToolSessionStatus {
+	if r.idleToolSessionSpent(s.ID) {
+		return r.keepIdleToolSessionStopped(ctx, s)
+	}
 	if s.DesiredPhase == clusterspec.PhaseStopped {
 		return r.stopToolSession(ctx, s.ID)
 	}
-	return r.runToolSession(ctx, s)
+	return r.runToolSession(ctx, s, activity)
 }
 
 // stopToolSession stops the session on every pass rather than only when it
@@ -289,7 +314,7 @@ func (r *Reconciler) stopToolSession(ctx context.Context, id string) domain.Tool
 	return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseStopped}
 }
 
-func (r *Reconciler) runToolSession(ctx context.Context, s domain.ToolSessionSpec) domain.ToolSessionStatus {
+func (r *Reconciler) runToolSession(ctx context.Context, s domain.ToolSessionSpec, activity toolActivity) domain.ToolSessionStatus {
 	phase, message, err := r.workload.ToolSessionPhase(ctx, s.ID)
 	if err != nil {
 		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseError, Message: err.Error()}
@@ -302,11 +327,20 @@ func (r *Reconciler) runToolSession(ctx context.Context, s domain.ToolSessionSpe
 		}
 		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseStarting}
 	case clusterspec.PhaseRunning:
-		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseRunning}
+		return r.runningToolSession(ctx, s, activity)
 	case clusterspec.PhaseError:
 		return r.restartEndedToolSession(ctx, s.ID, message)
 	}
 	return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseStarting}
+}
+
+// runningToolSession stops a running session that has been idle for its
+// timeout, and reports any other running.
+func (r *Reconciler) runningToolSession(ctx context.Context, s domain.ToolSessionSpec, activity toolActivity) domain.ToolSessionStatus {
+	if r.toolSessionIdle(s, activity) {
+		return r.stopIdleToolSession(ctx, s)
+	}
+	return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseRunning}
 }
 
 // restartEndedToolSession stops a session that cannot serve as it is: its pod

@@ -1,8 +1,9 @@
 // Package run is the auth gateway's composition root: it reads the
 // environment, wires the key source, the replay store and the checker
 // behind the ext_authz gRPC server, serves health probes and, with the
-// catalog identity sync, the catalog list and the IdP groups, and, when
-// configured, the tool pods' route to the IdP's token endpoint. It is the
+// catalog identity sync, the catalog list and the IdP groups, the tool
+// session activity the agent reads and, when configured, the tool pods'
+// route to the IdP's token endpoint. It is the
 // testable body of cmd/authz, which go test never executes.
 package run
 
@@ -34,6 +35,9 @@ const (
 	// defaultKernelIdPAddr listens on the pod network: its clients are tool
 	// pods, and the NetworkPolicy admits nothing else to it.
 	defaultKernelIdPAddr = ":9194"
+	// defaultActivityAddr listens on the pod network: its client is the
+	// agent, and the NetworkPolicy admits nothing else to it.
+	defaultActivityAddr = ":9195"
 )
 
 // Config is everything the gateway reads from its environment.
@@ -54,6 +58,9 @@ type Config struct {
 
 	GRPCAddr   string
 	HealthAddr string
+	// ActivityAddr serves the tool session activity to the agent. It is
+	// always served, since tool sessions always are.
+	ActivityAddr string
 
 	// IdentitySync is the catalog identity sync; its zero value disables it.
 	IdentitySync IdentitySyncConfig
@@ -140,6 +147,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ValkeyPassword: l.secret("AUTHZ_VALKEY_PASSWORD"),
 		GRPCAddr:       l.hostPort("AUTHZ_GRPC_ADDR", defaultGRPCAddr),
 		HealthAddr:     l.hostPort("AUTHZ_HEALTH_ADDR", defaultHealthAddr),
+		ActivityAddr:   l.hostPort("AUTHZ_ACTIVITY_ADDR", defaultActivityAddr),
 		IdentitySync:   l.identitySync(),
 		KernelIdP:      l.kernelIdP(),
 	}

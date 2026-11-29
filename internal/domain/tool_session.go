@@ -54,6 +54,12 @@ const (
 	// targets and the readiness probe checks, and which the static
 	// NetworkPolicy admits the gateway to.
 	ToolSessionPortName = "http"
+
+	// ToolActivityPortName names the identity container's activity port on
+	// the pod, which the tool NetworkPolicy admits the agent alone to. It is
+	// never a Service port: the gateway routes from Services, and the
+	// browser must not reach it.
+	ToolActivityPortName = "activity"
 )
 
 const (
@@ -173,6 +179,11 @@ type ToolIdentity struct {
 	// credentials on. It is never a container port: only the pod's own
 	// containers reach it.
 	SignerPort int `json:"signerPort"`
+	// ActivityPort is where the identity container tells the agent, which
+	// reads it by pod IP, whether the kernel is busy and when the session was
+	// last active, so the agent can stop an idle session. Those two values
+	// are all it serves: no notebook content leaves the pod through it.
+	ActivityPort int `json:"activityPort"`
 	// RunAsUser must differ from the tool's, so code in the tool cannot read
 	// the identity's files or processes.
 	RunAsUser int64    `json:"runAsUser"`
@@ -332,15 +343,29 @@ func (id ToolIdentity) checkPorts(toolPort int) error {
 	if !toolValidPort(id.SignerPort) {
 		return fmt.Errorf("signerPort %d is out of range", id.SignerPort)
 	}
-	if !toolDistinctPorts(id.Port, id.SignerPort, toolPort) {
-		return fmt.Errorf("port %d, signerPort %d and the tool's port %d must all differ", id.Port, id.SignerPort, toolPort)
+	if !toolValidPort(id.ActivityPort) {
+		return fmt.Errorf("activityPort %d is out of range", id.ActivityPort)
+	}
+	if !toolDistinctPorts(id.Port, id.SignerPort, id.ActivityPort, toolPort) {
+		return fmt.Errorf("port %d, signerPort %d, activityPort %d and the tool's port %d must all differ",
+			id.Port, id.SignerPort, id.ActivityPort, toolPort)
 	}
 	return nil
 }
 
 func toolValidPort(p int) bool { return p >= 1 && p <= maxPort }
 
-func toolDistinctPorts(a, b, c int) bool { return a != b && a != c && b != c }
+// toolDistinctPorts reports whether no two of ports are the same.
+func toolDistinctPorts(ports ...int) bool {
+	seen := make(map[int]bool, len(ports))
+	for _, p := range ports {
+		if seen[p] {
+			return false
+		}
+		seen[p] = true
+	}
+	return true
+}
 
 // check refuses kernel settings an identity container could not use: no
 // absolute token URL, a gateway address that is not host:port, or a CA
@@ -642,8 +667,12 @@ func toolIdentityContainer(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) 
 		"imagePullPolicy": orDefault(e.ImagePullPolicy, "IfNotPresent"),
 		"command":         id.Command,
 		"env":             toolIdentityEnv(s, t, c),
+		// The activity port is a container port so the tool NetworkPolicy can
+		// admit the agent to it by name; RenderToolService leaves it off the
+		// Service, so the gateway never routes the browser to it.
 		"ports": []map[string]any{
 			{"name": ToolIdentityPortName, "containerPort": id.Port, "protocol": "TCP"},
+			{"name": ToolActivityPortName, "containerPort": id.ActivityPort, "protocol": "TCP"},
 		},
 		// Pod readiness waits on every container, so the session reports
 		// running only once the kernel can sign in; a one-second period keeps
@@ -670,7 +699,9 @@ func toolIdentityContainer(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) 
 }
 
 // toolIdentityEnv is everything the identity container needs to sign the
-// session's owner in and keep them signed in, in a fixed order.
+// session's owner in and keep them signed in, then what it needs to tell the
+// agent the session's activity: the port to serve it on and the tool's port,
+// in a fixed order.
 func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[string]any {
 	id := t.Entry.Identity
 	return []map[string]any{
@@ -686,6 +717,8 @@ func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[
 		toolEnvVar("ALLODIUM_IDP_AUTH_ENDPOINT", toolOIDCEndpoint(c.Issuer, "auth")),
 		toolEnvVar("ALLODIUM_IDP_TOKEN_ENDPOINT", toolOIDCEndpoint(c.Issuer, "token")),
 		toolEnvVar("ALLODIUM_IDP_TOKEN_URL", t.Kernel.TokenURL),
+		toolEnvVar("ALLODIUM_ACTIVITY_PORT", strconv.Itoa(id.ActivityPort)),
+		toolEnvVar("ALLODIUM_TOOL_PORT", strconv.Itoa(t.Entry.Port)),
 	}
 }
 
@@ -721,7 +754,7 @@ func (r ToolResources) render() map[string]any {
 // t-<id>.<domain> to. It carries the owner's subject so the routes can be
 // rendered from the Services alone. A tool with an identity also exposes the
 // identity container's port, which the gateway routes the kernel's sign-in
-// paths to.
+// paths to, and never its activity port, which only the agent reads.
 func RenderToolService(s ToolSessionSpec, t ResolvedTool, namespace string) map[string]any {
 	ports := []map[string]any{
 		{"name": ToolSessionPortName, "port": t.Entry.Port, "targetPort": ToolSessionPortName, "protocol": "TCP"},

@@ -65,6 +65,9 @@ type Checker struct {
 	// sign-in codes and session IDs. See EnableToolSessions.
 	tools      ToolSessionStore
 	toolRandom io.Reader
+	// activity records the requests the tool path admits; see
+	// recordToolActivity.
+	activity *ActivityRecorder
 }
 
 // NewChecker returns a Checker for cfg, with defaults applied. It refuses an
@@ -82,7 +85,10 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 	if now == nil {
 		now = time.Now
 	}
-	return &Checker{cfg: cfg, keys: keys, replay: replay, now: now, log: slog.Default()}, nil
+	return &Checker{
+		cfg: cfg, keys: keys, replay: replay, now: now, log: slog.Default(),
+		activity: NewActivityRecorder(ToolActivityRetention, toolActivityMaxEntries),
+	}, nil
 }
 
 // Check decides req. It never returns an error: every failure, including an

@@ -165,6 +165,11 @@ type Config struct {
 	// Namespace. Required once GatewayDomain is set.
 	// Corresponds to the GATEWAY_POD_SELECTOR environment variable.
 	GatewayPodSelector string
+	// GatewayActivityPort is the port the gateway's verifier publishes tool
+	// session activity on, reached at the gateway's pods (GatewayPodSelector)
+	// in Namespace. Required once GatewayDomain is set.
+	// Corresponds to the GATEWAY_ACTIVITY_PORT environment variable.
+	GatewayActivityPort int
 	// GatewayQueryLogURL is the in-cluster URL of the query-log reader, such
 	// as http://query-log-reader:8080, which the gateway serves as
 	// query-log.<GatewayDomain>. Its host and port become the query-log
@@ -243,6 +248,11 @@ type Executor struct {
 	// timestamps. The agent runs in the same cluster, so both read the same
 	// synced cluster clocks. Nil means time.Now; read it through clock.
 	now func() time.Time
+	// activity is the client tool session activity is read with, from the
+	// gateway's verifier and from each session's identity container. The
+	// latter runs in a pod the tenant's code runs in, so the client is
+	// newActivityClient's hardened one.
+	activity *http.Client
 }
 
 // clock is the current time on the agent's clock.
@@ -267,12 +277,12 @@ func New(cfg Config, gateway GatewayRoutes) (*Executor, error) {
 // wiring against an API server outside a cluster. gateway may be nil when
 // cfg.GatewayDomain is empty.
 func NewWithClient(cfg Config, k8s *k8sclient.Client, gateway GatewayRoutes) *Executor {
-	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway, now: time.Now}
+	return &Executor{cfg: cfg, k8s: k8s, k8sRaw: k8s, gateway: gateway, now: time.Now, activity: newActivityClient()}
 }
 
 // newWithClient creates an Executor with an injected k8s client — for tests.
 func newWithClient(cfg Config, k8s k8sAPI) *Executor {
-	return &Executor{cfg: cfg, k8s: k8s, now: time.Now}
+	return &Executor{cfg: cfg, k8s: k8s, now: time.Now, activity: newActivityClient()}
 }
 
 func (e *Executor) K8s() *k8sclient.Client { return e.k8sRaw }

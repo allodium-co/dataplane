@@ -474,6 +474,7 @@ const testIdentityCatalogJSON = `{
         "command": ["python", "-m", "allodium_kernel.identity"],
         "port": 8091,
         "signerPort": 8092,
+        "activityPort": 8093,
         "runAsUser": 1001,
         "resources": {"requests": {"cpu": "10m", "memory": "48Mi"}, "limits": {"memory": 96}}
       }
@@ -496,7 +497,7 @@ func TestParseToolCatalog_Identity(t *testing.T) {
 	}
 	want := &ToolIdentity{
 		Command: []string{"python", "-m", "allodium_kernel.identity"},
-		Port:    8091, SignerPort: 8092, RunAsUser: 1001,
+		Port:    8091, SignerPort: 8092, ActivityPort: 8093, RunAsUser: 1001,
 		Resources: ToolSize{Requests: ToolResources{CPU: "10m", Memory: "48Mi"}, Limits: ToolResources{Memory: "96"}},
 	}
 	if got := c.Catalog["marimo"].Identity; !reflect.DeepEqual(got, want) {
@@ -558,6 +559,11 @@ func TestToolCatalogResolve_IdentityErrors(t *testing.T) {
 		{name: "port is the signer port", identity: func(i *ToolIdentity) { i.SignerPort = i.Port }, wantErr: "must all differ"},
 		{name: "port is the tool's", identity: func(i *ToolIdentity) { i.Port = 2718 }, wantErr: "must all differ"},
 		{name: "signer port is the tool's", identity: func(i *ToolIdentity) { i.SignerPort = 2718 }, wantErr: "must all differ"},
+		{name: "no activity port", identity: func(i *ToolIdentity) { i.ActivityPort = 0 }, wantErr: "identity: activityPort 0 is out of range"},
+		{name: "activity port too large", identity: func(i *ToolIdentity) { i.ActivityPort = 65536 }, wantErr: "identity: activityPort 65536 is out of range"},
+		{name: "activity port is the port", identity: func(i *ToolIdentity) { i.ActivityPort = i.Port }, wantErr: "must all differ"},
+		{name: "activity port is the signer port", identity: func(i *ToolIdentity) { i.ActivityPort = i.SignerPort }, wantErr: "must all differ"},
+		{name: "activity port is the tool's", identity: func(i *ToolIdentity) { i.ActivityPort = 2718 }, wantErr: "must all differ"},
 		{name: "root user", identity: func(i *ToolIdentity) { i.RunAsUser = 0 }, wantErr: "identity: runAsUser must be a non-root UID"},
 		{name: "the tool's user", identity: func(i *ToolIdentity) { i.RunAsUser = 1000 }, wantErr: "identity: runAsUser 1000 is the tool's"},
 		{name: "no token URL", kernel: func(k *ToolKernel) { k.TokenURL = "" }, wantErr: `kernel: tokenURL ""`},
@@ -674,8 +680,13 @@ func TestRenderToolPod_Identity(t *testing.T) {
 			map[string]any{"name": "ALLODIUM_IDP_AUTH_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/auth"},
 			map[string]any{"name": "ALLODIUM_IDP_TOKEN_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/token"},
 			map[string]any{"name": "ALLODIUM_IDP_TOKEN_URL", "value": "http://gateway-idp:9194/token"},
+			map[string]any{"name": "ALLODIUM_ACTIVITY_PORT", "value": "8093"},
+			map[string]any{"name": "ALLODIUM_TOOL_PORT", "value": "2718"},
 		},
-		"ports": []any{map[string]any{"name": "identity", "containerPort": float64(8091), "protocol": "TCP"}},
+		"ports": []any{
+			map[string]any{"name": "identity", "containerPort": float64(8091), "protocol": "TCP"},
+			map[string]any{"name": "activity", "containerPort": float64(8093), "protocol": "TCP"},
+		},
 		"readinessProbe": map[string]any{
 			"httpGet":       map[string]any{"path": "/_allodium/kernel/healthz", "port": "identity"},
 			"periodSeconds": float64(1),
@@ -791,5 +802,24 @@ func TestRenderToolService_Identity(t *testing.T) {
 	}
 	if got := at(t, svc, "spec", "ports"); !reflect.DeepEqual(got, want) {
 		t.Errorf("service ports = %v\nwant %v", got, want)
+	}
+}
+
+// The activity port is on the pod and never on the Service, by name or by
+// number: the gateway routes the browser from Services, and only the agent
+// may read a session's activity.
+func TestRenderToolService_NoActivityPort(t *testing.T) {
+	s := testToolSession()
+	r := resolveTest(t, testIdentityCatalog(t), s)
+	pod := asJSON(t, RenderToolPod(s, r, testToolPodContext))
+	if got := at(t, pod, "spec", "containers", 1, "ports", 1, "name"); got != ToolActivityPortName {
+		t.Fatalf("identity container's second port = %v, want %q", got, ToolActivityPortName)
+	}
+	svc := asJSON(t, RenderToolService(s, r, testToolNamespace))
+	for _, p := range at(t, svc, "spec", "ports").([]any) {
+		if at(t, p, "name") == ToolActivityPortName || at(t, p, "targetPort") == ToolActivityPortName ||
+			at(t, p, "port") == float64(r.Entry.Identity.ActivityPort) {
+			t.Errorf("service exposes the activity port: %v", p)
+		}
 	}
 }

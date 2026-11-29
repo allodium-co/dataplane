@@ -51,10 +51,19 @@ type WorkloadManager interface {
 	// EnsureToolSessionStopped removes the session's pod and Service and
 	// keeps the owner's volume.
 	EnsureToolSessionStopped(ctx context.Context, sessionID string) error
+	// ToolSessionActivity is what the data plane observed of each running
+	// tool session's use, by session ID. A session missing from the map has
+	// no reading this pass and is not stopped for idleness. An error means
+	// the gateway's activity could not be read, and no session is stopped
+	// for idleness this pass.
+	ToolSessionActivity(ctx context.Context) (map[string]domain.ToolSessionActivity, error)
 }
 
 type SpecStore interface {
 	Get(ctx context.Context) (*domain.ClusterSpec, error)
+	// ObservedStatus is the status the last PatchStatus wrote, which is how
+	// what one agent decided outlives it into the next.
+	ObservedStatus(ctx context.Context) (*domain.ClusterStatus, error)
 	PatchStatus(ctx context.Context, status domain.ClusterStatus) error
 	// Watch calls onChange whenever the ClusterSpec changes; caller should re-read via Get.
 	Watch(ctx context.Context, onChange func()) error

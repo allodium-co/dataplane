@@ -10,7 +10,7 @@ metadata:
     # this CRD changes; a tenant's install refuses a cluster whose revision is
     # older than the one it ships.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "2"
+    lakehouse.allodium.dev/schema-revision: "3"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -173,6 +173,10 @@ spec:
                         type: string
                         description: Whether the session's pod should run. Stopping keeps the user's volume.
                         enum: [running, stopped]
+                      idleTimeoutMins:
+                        type: integer
+                        format: int32
+                        description: Minutes the session may go without activity before the agent stops it. The agent clamps it to 15-480 and reads 0 or unset as the default, 60, so no session runs forever.
             status:
               type: object
               description: Observed state written by the agent after each reconcile cycle.
@@ -223,6 +227,9 @@ spec:
                         enum: [starting, running, stopped, error]
                       message:
                         type: string
+                      reason:
+                        type: string
+                        description: Why the agent stopped the session on its own. Empty, or idle when the session went without activity for its timeout. A fixed code, never notebook content or tool output.
                 lastReconcileTime:
                   type: string
                   format: date-time

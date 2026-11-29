@@ -121,7 +121,25 @@ func loadGateway(cfg *Config, getenv func(string) string) error {
 	if cfg.Executor.GatewayPodSelector, err = requireEnv(getenv, "GATEWAY_POD_SELECTOR"); err != nil {
 		return err
 	}
+	if cfg.Executor.GatewayActivityPort, err = requirePort(getenv, "GATEWAY_ACTIVITY_PORT"); err != nil {
+		return err
+	}
 	return nil
+}
+
+// requirePort reads a required env var holding a TCP port, 1-65535. A value
+// out of range or not a number fails startup naming the variable, rather
+// than leaving the agent to dial a port that cannot exist.
+func requirePort(getenv func(string) string, key string) (int, error) {
+	v, err := requireEnv(getenv, key)
+	if err != nil {
+		return 0, err
+	}
+	p, err := strconv.Atoi(v)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("invalid env var %s=%q: want a port, 1-65535", key, v)
+	}
+	return p, nil
 }
 
 // loadCore reads the four env vars with no default and no fallback: an agent

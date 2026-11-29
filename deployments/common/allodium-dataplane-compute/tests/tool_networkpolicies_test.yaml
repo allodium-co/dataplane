@@ -222,6 +222,84 @@ tests:
       - notEqual:
           path: metadata.name
           value: tool-session-isolation
+      - notEqual:
+          path: metadata.name
+          value: allow-agent-tool-activity
+
+  # --- The agent's read of a tool pod's activity -------------------------------
+  # The agent stops idle tool sessions and asks each pod's activity sidecar
+  # whether its kernel is busy. A second policy admits it, on that one named
+  # port, so #16 above stays exactly as pinned.
+
+  - it: admits only the agent to a tool pod, on its activity port only, for ingress only
+    # Ingress only, so it opens no egress for the pods; the agent reaches no
+    # other tool port, and the gateway is not admitted to this one.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-tool-activity
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app: tool-session
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-agent
+              ports:
+                - protocol: TCP
+                  port: activity
+      - notExists:
+          path: spec.egress
+
+  - it: admits the agent the same way with the kernel IdP route
+    # The identity port stays the gateway's alone.
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-tool-activity
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-agent
+              ports:
+                - protocol: TCP
+                  port: activity
+
+  - it: keeps the agent's read of tool pods with the lockdown off
+    # #16 isolates tool pods whatever the lockdown, so without this the
+    # agent could never read their activity.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: allow-agent-tool-activity
+    asserts:
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: activity
 
   - it: excludes tool pods from intra-tenant egress
     # Policies are additive: if #2 selected tool pods, they could reach

@@ -21,6 +21,14 @@
 {{- $workspaceId := (index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim }}
 {{- $kernelIdPPort := 9194 }}
 {{- /*
+  The tool session activity: per tool session ID, the last time the verifier
+  admitted a request to the session's hosts, which the agent reads to stop a
+  session left idle. Always served, since tool sessions always are. The agent
+  dials each gateway pod on this port, so it must equal the agent chart's
+  gatewayActivityPort and $activityPort in networkpolicies.yaml.
+*/}}
+{{- $activityPort := 9195 }}
+{{- /*
   Both containers sleep in preStop so that, after the pod leaves the Service
   endpoints, the ingress stops sending to it before Envoy gets SIGTERM; Envoy
   exits on SIGTERM without draining. The verifier sleeps longer, so it still
@@ -30,8 +38,10 @@
 {{- $authzDrainSeconds := 20 }}
 # The browser gateway: Envoy in front of every warehouse, with the authz
 # verifier as a sidecar. Envoy asks the verifier about every request over
-# loopback. The verifier's one port on the pod network is the kernel IdP
-# route, which only tool session pods may reach (networkpolicies.yaml).
+# loopback. Besides the kubelet's health port, the verifier's ports on the
+# pod network are the tool session activity, which only the agent may
+# reach, and the kernel IdP route, which only tool session pods may reach
+# (networkpolicies.yaml).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -175,6 +185,12 @@ spec:
               value: "127.0.0.1:9191"
             - name: AUTHZ_HEALTH_ADDR
               value: ":9192"
+            # Session IDs and last-use times only, for the agent's idle
+            # timeout. It has no authentication of its own: with the
+            # lockdown on, the NetworkPolicy admits the agent alone
+            # (allow-gateway-ingress).
+            - name: AUTHZ_ACTIVITY_ADDR
+              value: {{ printf ":%d" $activityPort | quote }}
             {{- if $sync.catalogHost }}
             # Polaris identity sync for catalog.<domain> and warehouse
             # statements. All three or none:
@@ -213,6 +229,9 @@ spec:
           ports:
             - name: authz-health
               containerPort: 9192
+              protocol: TCP
+            - name: tool-activity
+              containerPort: {{ $activityPort }}
               protocol: TCP
             {{- if $workspaceId }}
             - name: idp
@@ -311,8 +330,10 @@ spec:
       {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
 ---
 # The ingress's backend. Only Envoy's request port: the health port is for
-# the kubelet, and the verifier's kernel IdP route has its own Service,
-# gateway-idp, which the Ingress never routes to.
+# the kubelet, the verifier's kernel IdP route has its own Service,
+# gateway-idp, which the Ingress never routes to, and the agent reads the
+# tool session activity from each pod, since each replica sees only the
+# requests sent to it.
 apiVersion: v1
 kind: Service
 metadata:
