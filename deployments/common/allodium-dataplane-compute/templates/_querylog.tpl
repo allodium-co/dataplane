@@ -11,6 +11,14 @@ the data plane's own Postgres. Query text is customer data, so the record
 never leaves the cluster unless the customer adds an exporter, and the agent
 never sees an event: the coordinators post straight to the Collector.
 
+Browsers read the history back through the gateway from the query-log
+reader, which the storage chart runs beside Postgres, in the storage
+namespace (allodium-dataplane-postgres, queryHistory.reader). It holds the
+role that may only SELECT, so this namespace, where the agent's Role reaches
+and users' code runs, holds only the writer's INSERT-only credential. The
+agent only names the reader's Service in the gateway's routes; the history
+never passes through the agent.
+
 Audit records and operations telemetry never share a pipeline. The Collector
 has exactly one, logs/audit; its own health metrics are its internal
 telemetry, scraped from :8888, not a second pipeline.
@@ -78,6 +86,35 @@ app.kubernetes.io/component: service
 {{- end -}}
 
 {{- /*
+"true" when the gateway serves query-history reads, "" otherwise: with the
+query log and the gateway both. The gateway is the reader's only client.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.gatewayReads" -}}
+{{- if and (include "allodium-dataplane-compute.queryLog.enabled" .) (include "allodium-dataplane-compute.gateway.enabled" .) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Where the gateway sends query-history reads: the storage chart's
+query-log-reader Service, in networkPolicy.storageNamespace, on the port its
+pods listen on. allodium-agent.gatewayQueryLogUrl must equal it; see
+queryLog.check.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.readerUrl" -}}
+http://query-log-reader.{{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}.svc.cluster.local:8080
+{{- end -}}
+
+{{- /*
+The labels of the storage chart's reader pods that #2d selects. Part of both
+charts' contract: the storage chart's reader pods must carry exactly these.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.readerLabels" -}}
+app.kubernetes.io/name: query-log
+app.kubernetes.io/component: reader
+{{- end -}}
+
+{{- /*
 The query-log service's image, one full reference. Empty falls back to the
 published image at this chart's appVersion, which a release sets to its own
 version, so the published chart runs the service built from the same tag; a
@@ -110,6 +147,15 @@ equal serviceUrl. Without it, the agent's URL must be empty, which turns the
 warehouses' event listener off. With the agent disabled there are no
 warehouses and nothing to agree on.
 
+allodium-agent.gatewayQueryLogUrl, where the agent routes the gateway's
+history reads, follows the same terms against readerUrl: while the gateway
+serves those reads (gatewayReads) it must equal readerUrl, so the route
+never points at a Service nothing answers on; with the query log disabled
+it must be empty, so the agent serves no such route. With the query log on
+and the gateway off it may be empty or readerUrl: the agent serves gateway
+routes only with a gateway domain, so it ignores the value, and this
+chart's default stays valid for an install without the gateway.
+
 Also fails when an extra exporter reuses a name the chart renders itself, so
 the config never carries the same key twice.
 */ -}}
@@ -118,6 +164,8 @@ the config never carries the same key twice.
 {{- if $agent.enabled -}}
 {{- $agentUrl := ($agent.compute | default dict).queryLogCollectorUrl | default "" | toString -}}
 {{- $want := include "allodium-dataplane-compute.queryLog.serviceUrl" . -}}
+{{- $readerUrl := $agent.gatewayQueryLogUrl | default "" | toString -}}
+{{- $wantReader := include "allodium-dataplane-compute.queryLog.readerUrl" . -}}
 {{- if include "allodium-dataplane-compute.queryLog.enabled" . -}}
 {{- if ne $agentUrl $want -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.queryLogCollectorUrl %q must equal %q, the query-log Collector's Service. Warehouses post every finished query's event to the agent's URL, so any other value sends them where nothing answers and every event is dropped. Set it to %q, or set queryLog.enabled to false and the agent's URL to empty." $agentUrl $want $want) -}}
@@ -128,8 +176,20 @@ the config never carries the same key twice.
 {{- fail (printf "allodium-dataplane-compute: queryLog.collector.extraExporters has an exporter named %q, a name the chart renders itself. Give it another name, such as %q." $name (printf "%s/custom" (splitList "/" $name | first))) -}}
 {{- end -}}
 {{- end -}}
-{{- else if $agentUrl -}}
+{{- if include "allodium-dataplane-compute.queryLog.gatewayReads" . -}}
+{{- if ne $readerUrl $wantReader -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayQueryLogUrl %q must equal %q, the query-log reader's Service in networkPolicy.storageNamespace. The agent routes the gateway's query-history reads to this URL, so any other value sends them where nothing answers and the history never loads. Set it to %q." $readerUrl $wantReader $wantReader) -}}
+{{- end -}}
+{{- else if not (has $readerUrl (list "" $wantReader)) -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayQueryLogUrl %q must be empty or %q, the query-log reader's Service in networkPolicy.storageNamespace. No gateway renders, so the agent serves no route with it yet, but any other value would send the history reads where nothing answers once the gateway is on. Set it to %q, or to empty." $readerUrl $wantReader $wantReader) -}}
+{{- end -}}
+{{- else -}}
+{{- if $agentUrl -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.queryLogCollectorUrl is %q but queryLog.enabled is false, so no Collector renders. Warehouses would post every finished query's event to a Service that does not exist and drop it. Set allodium-agent.compute.queryLogCollectorUrl to empty, or queryLog.enabled to true." $agentUrl) -}}
+{{- end -}}
+{{- if $readerUrl -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayQueryLogUrl is %q but queryLog.enabled is false, so there is no query history to read. The agent would route the gateway's query-history reads to a reader with nothing to serve. Set allodium-agent.gatewayQueryLogUrl to empty, or queryLog.enabled to true." $readerUrl) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

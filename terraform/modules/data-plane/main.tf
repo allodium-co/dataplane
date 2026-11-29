@@ -14,6 +14,12 @@ locals {
     name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
     key  = "ca.crt"
   }
+  # The same CA, as the storage chart's reference to its copy in the storage
+  # namespace, for the query-log reader's JWKS fetch.
+  storage_control_plane_ca_ref = {
+    name = try(kubernetes_secret.storage_control_plane_ca[0].metadata[0].name, "")
+    key  = "ca.crt"
+  }
 
   # Only non-empty overrides are passed, so an empty field keeps the chart's
   # default instead of overriding it with "".
@@ -53,7 +59,8 @@ locals {
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
 
   # The query-log image runs in both namespaces: the storage chart's setup
-  # and retention Jobs, and the compute chart's query-log service. Passed
+  # and retention Jobs and its query-log reader, and the compute chart's
+  # query-log service. Passed
   # only when set, so an empty query_log_image keeps the image each chart was
   # published with instead of overriding it with "".
   query_log_setup_values   = var.query_log_image != "" ? { setup = { image = var.query_log_image } } : {}
@@ -218,8 +225,8 @@ resource "kubernetes_secret" "query_log_writer" {
 }
 
 # The storage chart's copies of the role passwords: its setup hook sets each
-# role's password from them, and its retention CronJob connects with the
-# maintainer's. The chart references these names and never creates them.
+# role's password from them, its retention CronJob connects with the
+# maintainer's, and its query-log reader with the reader's. The chart references these names and never creates them.
 # They live in the storage namespace so the Jobs read no Secret across
 # namespaces. The reader and maintainer passwords have no copy in the
 # compute namespace: nothing there connects as either.
@@ -283,17 +290,34 @@ resource "kubernetes_secret" "object_store_credentials" {
 }
 
 # The control plane's CA bundle, when it uses certificates that are not
-# publicly trusted. Lives in the compute namespace because every consumer
-# does: the agent mounts it for its gRPC connection, and the Trino warehouse
-# coordinators the agent spawns, the auth gateway's verifier and Polaris mount
-# it to trust Keycloak for the live JWKS fetch. Only public certificates go in
-# here, never a private key.
+# publicly trusted. Lives in the compute namespace because nearly every
+# consumer does: the agent mounts it for its gRPC connection, and the Trino
+# warehouse coordinators the agent spawns, the auth gateway's verifier and
+# Polaris mount it to trust Keycloak for the live JWKS fetch. The query-log
+# reader, in the storage namespace, gets the copy below. Only public
+# certificates go in here, never a private key.
 resource "kubernetes_secret" "control_plane_ca" {
   count = var.control_plane_ca_bundle != "" ? 1 : 0
 
   metadata {
     name      = "control-plane-ca"
     namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    "ca.crt" = var.control_plane_ca_bundle
+  }
+}
+
+# The same CA bundle in the storage namespace, for the storage chart's
+# query-log reader, which fetches the same JWKS as the gateway. A copy, so no
+# pod reads a Secret across namespaces.
+resource "kubernetes_secret" "storage_control_plane_ca" {
+  count = var.control_plane_ca_bundle != "" ? 1 : 0
+
+  metadata {
+    name      = "control-plane-ca"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
   }
 
   data = {
@@ -345,27 +369,49 @@ resource "helm_release" "pl_storage" {
           adminPassword = var.postgres_password
           createSecret  = true
         }
+        # The query-log reader's JWKS fetch goes to the control plane's
+        # public endpoint, like the compute namespace's (see the compute
+        # release's networkPolicy.controlPlane).
         networkPolicy = {
           clientNamespace = kubernetes_namespace.pl_compute.metadata[0].name
+          controlPlane = {
+            cidrs = var.control_plane_cidrs
+          }
         }
         # The query history's partitions are monthly, and the chart's
         # retention CronJob drops a month only once all of it is older than
         # this; nothing else deletes rows.
+        #
+        # The query-log reader serves the history to browsers through the
+        # gateway, which module installs always run, so it is always on. It
+        # runs here, beside Postgres, so the compute namespace never holds
+        # its SELECT credential. It verifies tokens against the gateway's
+        # identity and CA, trimmed as the compute chart trims them.
         queryHistory = {
           retentionMonths = var.query_history_retention_months
+          reader = {
+            enabled     = true
+            issuer      = trimspace(var.jwt_issuer)
+            audience    = trimspace(var.jwt_audience)
+            jwksUri     = trimspace(var.jwks_uri)
+            caSecretRef = local.storage_control_plane_ca_ref
+          }
         }
       }, local.query_log_setup_values)
     })
   ]
 
   # The setup hook reads every role's password from these Secrets, and a
-  # missing one fails the hook and with it the install.
+  # missing one fails the hook and with it the install. The query-log
+  # reader mounts storage_control_plane_ca when it is set; installing before
+  # it exists would leave the pod stuck on a failed mount.
   depends_on = [
     kubernetes_namespace.pl_storage,
     kubernetes_secret.storage_polaris_db,
     kubernetes_secret.storage_query_log_writer,
     kubernetes_secret.storage_query_log_reader,
     kubernetes_secret.storage_query_log_maintainer,
+    kubernetes_secret.storage_control_plane_ca,
   ]
 }
 
@@ -497,6 +543,10 @@ resource "helm_release" "pl_compute" {
         # to render when the two differ.
         gatewayDomain          = var.dataplane_domain
         gatewayWorkspaceOrigin = var.workspace_origin
+        # The storage release's query-log reader, where the gateway routes
+        # query-history reads. The chart refuses to render unless it names
+        # the reader in networkPolicy.storageNamespace below.
+        gatewayQueryLogUrl = "http://query-log-reader.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local:8080"
         # The tenant identity, shared by the auth gateway, which verifies
         # every browser request's token against it, and by the agent-spawned
         # Trino warehouses. Always complete here: the gateway always renders
@@ -600,7 +650,9 @@ resource "helm_release" "pl_compute" {
       # query_history database of this module's Postgres, connecting as the
       # INSERT-only role whose password is in the query-log-writer Secret
       # (the chart's default name). Its image is passed only when
-      # query_log_image is set.
+      # query_log_image is set. Reading the history back is the storage
+      # release's query-log reader (see pl_storage), so this namespace holds
+      # no credential that can read it.
       #
       # The queue's PVC takes the module's storage_class unless overridden:
       # on a cluster with no default class an unset one would leave the

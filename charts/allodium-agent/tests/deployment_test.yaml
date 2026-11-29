@@ -197,6 +197,27 @@ tests:
             name: GATEWAY_WORKSPACE_ORIGIN
             value: ""
 
+  - it: GATEWAY_QUERY_LOG_URL carries gatewayQueryLogUrl
+    # The agent routes the gateway's query-history reads to it.
+    set:
+      gatewayDomain: dp.example.com
+      gatewayQueryLogUrl: http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_QUERY_LOG_URL
+            value: "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080"
+
+  - it: GATEWAY_QUERY_LOG_URL is empty by default
+    # Empty serves no query-history route.
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_QUERY_LOG_URL
+            value: ""
+
   - it: serves the gateway's xDS only when gatewayDomain is set
     asserts:
       - notContains:

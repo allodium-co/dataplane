@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -22,6 +23,9 @@ type AccessToken struct {
 	// becomes one group. The catalog maps these to principal roles; nothing
 	// else in the gateway reads them.
 	Groups []string
+	// Roles is the token's allodium_roles claim: nil when absent. Only
+	// WorkspaceAdmin reads it.
+	Roles []string
 	// raw is the compact token, kept for the proof's ath check and for the
 	// Bearer header Trino receives. Unexported so it is not logged by
 	// accident when the struct is.
@@ -43,6 +47,8 @@ type tokenClaims struct {
 	Confirmation map[string]any `json:"cnf"`
 	// Groups accepts the shapes IdPs emit for a multi-valued claim.
 	Groups groupsClaim `json:"groups"`
+	// Roles is the data plane's own role claim, decoded strictly.
+	Roles rolesClaim `json:"allodium_roles"`
 }
 
 // groupsClaim is the groups claim decoded strictly: a JSON array of strings,
@@ -64,6 +70,33 @@ func (g *groupsClaim) UnmarshalJSON(b []byte) error {
 	}
 	*g = many
 	return nil
+}
+
+// rolesClaim is the allodium_roles claim decoded strictly: only a JSON array
+// of strings. Unlike groups, no IdP emits it in another shape, so a single
+// string, null or any other value is a malformed token. A role claim the
+// data plane cannot read is refused rather than read as "no roles", so a
+// broken claim is seen at once instead of silently demoting an admin.
+type rolesClaim []string
+
+func (r *rolesClaim) UnmarshalJSON(b []byte) error {
+	var many []string
+	if err := json.Unmarshal(b, &many); err != nil || many == nil {
+		return errors.New("allodium_roles claim is not an array of strings")
+	}
+	*r = many
+	return nil
+}
+
+// WorkspaceAdminRole is the allodium_roles value that makes the caller an
+// admin of the workspace.
+const WorkspaceAdminRole = "workspace_admin"
+
+// WorkspaceAdmin reports whether the token's allodium_roles claim names
+// WorkspaceAdminRole. It is the only thing that does: realm_access, groups
+// and anything else a request carries never make the caller an admin.
+func (t AccessToken) WorkspaceAdmin() bool {
+	return slices.Contains(t.Roles, WorkspaceAdminRole)
 }
 
 // accessTokenType is the typ claim Keycloak gives an access token issued with
@@ -101,7 +134,7 @@ func VerifyAccessToken(raw string, keys jose.JSONWebKeySet, cfg Config, now time
 	if err := claims.validate(cfg, now); err != nil {
 		return AccessToken{}, err
 	}
-	return AccessToken{Subject: claims.Subject, JKT: claims.jkt(), Groups: claims.Groups, raw: raw}, nil
+	return AccessToken{Subject: claims.Subject, JKT: claims.jkt(), Groups: claims.Groups, Roles: claims.Roles, raw: raw}, nil
 }
 
 // verifyWithKeySet tries every key carrying the token's kid; RFC 7517 allows

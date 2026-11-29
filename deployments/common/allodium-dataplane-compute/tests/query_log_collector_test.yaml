@@ -409,6 +409,7 @@ tests:
       <<: *base
       queryLog.enabled: false
       allodium-agent.compute.queryLogCollectorUrl: ""
+      allodium-agent.gatewayQueryLogUrl: ""
     template: templates/query-log-collector.yaml
     asserts:
       - hasDocuments:
@@ -448,6 +449,118 @@ tests:
     set:
       allodium-agent.enabled: false
       allodium-agent.compute.queryLogCollectorUrl: http://elsewhere:8088/v1/trino/events
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  # --- Agent gateway query-log URL check ---------------------------------------
+
+  - it: accepts the chart's default gateway URL with the gateway and the query log
+    # The reader runs in the storage namespace; the default names the
+    # default one.
+    set: &gatewayBase
+      allodium-agent.enabled: true
+      allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+      allodium-agent.compute.jwt.audience: dataplane-acme
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails when the gateway URL does not follow a custom storage namespace
+    set:
+      <<: *gatewayBase
+      networkPolicy.storageNamespace: tenant-a-storage
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.gatewayQueryLogUrl "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080" must equal "http://query-log-reader.tenant-a-storage.svc.cluster.local:8080"'
+
+  - it: accepts the gateway URL built from a custom storage namespace
+    set:
+      <<: *gatewayBase
+      networkPolicy.storageNamespace: tenant-a-storage
+      allodium-agent.gatewayQueryLogUrl: http://query-log-reader.tenant-a-storage.svc.cluster.local:8080
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails when the gateway URL is not the reader's
+    set:
+      <<: *gatewayBase
+      allodium-agent.gatewayQueryLogUrl: http://query-log-reader:8080
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.gatewayQueryLogUrl "http://query-log-reader:8080" must equal "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080"'
+
+  - it: fails when the gateway serves history reads but the agent's gateway URL is empty
+    set:
+      <<: *gatewayBase
+      allodium-agent.gatewayQueryLogUrl: ""
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.gatewayQueryLogUrl "" must equal'
+
+  - it: fails when queryLog is disabled but the agent still has a gateway URL
+    set:
+      <<: *gatewayBase
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'gatewayQueryLogUrl is "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080" but queryLog.enabled is false'
+
+  - it: accepts an empty gateway URL with queryLog disabled
+    set:
+      <<: *gatewayBase
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+      allodium-agent.gatewayQueryLogUrl: ""
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: accepts the reader's URL with the query log on and no gateway
+    # The agent serves gateway routes only with a gateway domain, so it
+    # ignores the URL; the chart's default stays valid.
+    set: *base
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: accepts an empty gateway URL with the query log on and no gateway
+    set:
+      <<: *base
+      allodium-agent.gatewayQueryLogUrl: ""
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails on any other gateway URL with the query log on and no gateway
+    set:
+      <<: *base
+      allodium-agent.gatewayQueryLogUrl: http://elsewhere:8080
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.gatewayQueryLogUrl "http://elsewhere:8080" must be empty or "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080"'
+
+  - it: does not check the agent's gateway URL without the agent
+    set:
+      allodium-agent.enabled: false
+      allodium-agent.gatewayQueryLogUrl: http://elsewhere:8080
     template: templates/query-log-validate.yaml
     asserts:
       - notFailedTemplate: {}

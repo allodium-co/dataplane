@@ -25,7 +25,7 @@ func tool(sid string) ToolUpstream {
 
 func renderTools(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream, tools []ToolUpstream) (decoded, GatewayRoutes) {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog, tools)
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, tools)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -1094,7 +1094,7 @@ func TestRenderGatewayRoutes_ToolHostsRefuseFraming(t *testing.T) {
 func TestRenderGatewayRoutes_ToolHostFramedByTheConfiguredWorkspaceOrigin(t *testing.T) {
 	const origin = "http://ws-7.localhost"
 	out, err := RenderGatewayRoutes(testGatewayDomain, origin,
-		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), []ToolUpstream{identityTool(testToolA)})
+		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, []ToolUpstream{identityTool(testToolA)})
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}

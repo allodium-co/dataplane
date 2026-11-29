@@ -147,11 +147,12 @@ type Config struct {
 	RequireSparkClusterAuth bool
 
 	// GatewayDomain is the data-plane domain the browser gateway serves under:
-	// warehouses as wh-<warehouse-id>.<GatewayDomain>, and the catalog at
-	// IcebergRestURL as catalog.<GatewayDomain>. When set, the agent serves
-	// the gateway's routes over xDS in step with the warehouse Services in
-	// Namespace. Empty means no gateway: the agent serves and touches nothing
-	// for it.
+	// warehouses as wh-<warehouse-id>.<GatewayDomain>, the catalog at
+	// IcebergRestURL as catalog.<GatewayDomain>, and the query-log reader at
+	// GatewayQueryLogURL as query-log.<GatewayDomain>. When set, the agent
+	// serves the gateway's routes over xDS in step with the warehouse
+	// Services in Namespace. Empty means no gateway: the agent serves and
+	// touches nothing for it.
 	// Corresponds to the GATEWAY_DOMAIN environment variable.
 	GatewayDomain string
 	// GatewayWorkspaceOrigin is the exact origin of the workspace UI, the only
@@ -164,6 +165,17 @@ type Config struct {
 	// Namespace. Required once GatewayDomain is set.
 	// Corresponds to the GATEWAY_POD_SELECTOR environment variable.
 	GatewayPodSelector string
+	// GatewayQueryLogURL is the in-cluster URL of the query-log reader, such
+	// as http://query-log-reader:8080, which the gateway serves as
+	// query-log.<GatewayDomain>. Its host and port become the query-log
+	// route's cluster endpoint, and a host without a dot is a Service in
+	// Namespace; the path is ignored. The agent only writes that route and
+	// never calls the reader or sees a query record. Empty means no
+	// query-log route, and a URL with no usable host or port drops only that
+	// route, with a warning. The agent refuses to start on a value that is
+	// not an absolute http or https URL.
+	// Corresponds to the GATEWAY_QUERY_LOG_URL environment variable.
+	GatewayQueryLogURL string
 
 	// ToolCatalog is the tools users may start sessions of, each with its
 	// image pinned by digest, as the agent chart renders them. Empty offers

@@ -45,3 +45,74 @@ capabilities:
   drop:
     - ALL
 {{- end -}}
+
+{{/*
+The query-log reader's pod labels. The compute chart's gateway egress policy
+selects the reader in this namespace on the name and component, and this
+chart's Postgres ingress and reader policies on all three, so they are part
+of both charts' contract, not decoration. The compute namespace's writer
+carries the same name; the component tells them apart.
+*/}}
+{{- define "allodium-dataplane-postgres.readerLabels" -}}
+app.kubernetes.io/name: query-log
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: reader
+{{- end -}}
+
+{{/*
+queryHistory.reader's token settings, checked, as YAML (issuer, audience,
+jwksUri, caName, caKey). The reader accepts only tokens from this issuer for
+this audience, signed by a key it fetches from jwksUri, so a reader missing
+any of them could only refuse every request, and a key set fetched over
+plain HTTP could be swapped in transit; failing the render says so at
+install time instead of as a reader that never answers.
+*/}}
+{{- define "allodium-dataplane-postgres.readerSettings" -}}
+{{- $r := .Values.queryHistory.reader | default dict -}}
+{{- $issuer := $r.issuer | default "" | toString | trim -}}
+{{- $audience := $r.audience | default "" | toString | trim -}}
+{{- $jwksUri := $r.jwksUri | default "" | toString | trim -}}
+{{- if not $issuer -}}
+{{- fail "allodium-dataplane-postgres: queryHistory.reader.enabled is true but queryHistory.reader.issuer is empty. The query-log reader verifies every request's access token, so it needs the tenant identity: set it to the token issuer the gateway verifies against (allodium-agent.compute.jwt.issuer in the compute install)." -}}
+{{- end -}}
+{{- if not $audience -}}
+{{- fail "allodium-dataplane-postgres: queryHistory.reader.enabled is true but queryHistory.reader.audience is empty. The query-log reader verifies every request's access token, so it needs the tenant identity: set it to the data-plane audience the gateway verifies against (allodium-agent.compute.jwt.audience in the compute install)." -}}
+{{- end -}}
+{{- if not $jwksUri -}}
+{{- fail "allodium-dataplane-postgres: queryHistory.reader.enabled is true but queryHistory.reader.jwksUri is empty. The query-log reader fetches the token signing keys from it: set it to the tenant's live JWKS endpoint, the one the gateway uses (allodium-agent.compute.jwt.jwksUri in the compute install)." -}}
+{{- end -}}
+{{- if not (hasPrefix "https://" $jwksUri) -}}
+{{- fail (printf "allodium-dataplane-postgres: queryHistory.reader.jwksUri %q must be an https:// URL. The reader trusts whatever keys it fetches there, so over plain HTTP anyone on the path could sign tokens it accepts. Set it to the tenant's https JWKS endpoint." $jwksUri) -}}
+{{- end -}}
+{{- $ca := $r.caSecretRef | default dict -}}
+issuer: {{ $issuer | quote }}
+audience: {{ $audience | quote }}
+jwksUri: {{ $jwksUri | quote }}
+caName: {{ $ca.name | default "" | quote }}
+caKey: {{ $ca.key | default "ca.crt" | quote }}
+{{- end -}}
+
+{{/*
+One egress rule to the control plane's public endpoint, where the reader
+fetches the JWKS, at networkPolicy.controlPlane, with the compute chart's
+semantics so both namespaces agree on where the control plane is: cidrs set
+renders ipBlocks (cross-cluster); cidrs empty renders a namespaceSelector on
+controlPlane.namespace (co-located harness).
+*/}}
+{{- define "allodium-dataplane-postgres.controlPlaneEgress" -}}
+{{- $cp := .Values.networkPolicy.controlPlane | default dict -}}
+- to:
+    {{- with $cp.cidrs }}
+    {{- range . }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+    {{- else }}
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $cp.namespace | default "ingress-nginx" }}
+    {{- end }}
+  ports:
+    - protocol: TCP
+      port: {{ $cp.port | default 443 }}
+{{- end -}}

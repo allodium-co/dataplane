@@ -25,19 +25,39 @@ service:
 
 # --- Network Policy ---
 # Postgres admits only the Polaris server and schema bootstrap Job, the
-# query-log service, and this chart's own setup and retention Jobs
-# (templates/networkpolicy.yaml).
+# query-log service, this chart's own setup and retention Jobs, and the
+# query-log reader while it is enabled (templates/networkpolicy.yaml). The
+# reader admits only the compute namespace's gateway and reaches only DNS,
+# Postgres and the control plane's JWKS endpoint.
 networkPolicy:
-  # Namespace Polaris and the query-log service run in: the
+  # Namespace Polaris, the query-log service and the gateway run in: the
   # allodium-dataplane-compute install.
   clientNamespace: allodium-dataplane-compute
   # app.kubernetes.io/name of the Polaris pods. Set it to polaris.nameOverride
   # when the compute install sets one.
   clientName: polaris
   # app.kubernetes.io/name of the query-log service pods in clientNamespace,
-  # which write each finished Trino query into query_history. Empty: no
-  # query-log peer, for an install without the query-log store.
+  # which write each finished Trino query into query_history; Postgres
+  # admits them by this name with app.kubernetes.io/component: service only.
+  # The reader, which runs in this namespace, has its own peer. Empty: no
+  # query-log service peer, for an install without the query-log store.
   queryLogClientName: query-log
+  # Pod labels of the auth gateway in clientNamespace, the only pods the
+  # query-log reader admits. They must equal the labels the compute chart's
+  # gateway pods carry; never empty, which would admit every pod there.
+  gatewayPodLabels:
+    app.kubernetes.io/name: allodium-gateway
+    app.kubernetes.io/component: gateway
+  # Where the query-log reader fetches the token signing keys: the control
+  # plane's public endpoint, as in the compute chart's
+  # networkPolicy.controlPlane, and set the same way. cidrs set allows those
+  # CIDRs on port (cross-cluster); NetworkPolicy is CIDR-only, so they must
+  # cover what the JWKS host resolves to. Empty allows the namespace
+  # namespace on port instead, for a control plane in the same cluster.
+  controlPlane:
+    cidrs: []
+    port: 443
+    namespace: ingress-nginx
 
 # --- Database Specifics ---
 database:
@@ -117,3 +137,29 @@ queryHistory:
   writerPasswordSecret: query-log-writer
   readerPasswordSecret: query-log-reader
   maintainerPasswordSecret: query-log-maintainer
+  # The query-log reader (templates/query-log-reader.yaml): Deployment and
+  # Service query-log-reader, on 8080, which serves the history back to
+  # browsers through the compute namespace's gateway. It runs the setup
+  # Job's image (setup.image, setup.imagePullPolicy, setup.imagePullSecrets)
+  # with the read subcommand and connects as the reader role, with
+  # readerPasswordSecret; it runs here so the compute namespace never holds
+  # that credential. Off by default; the Terraform module turns it on.
+  reader:
+    enabled: false
+    # The tenant identity it checks every request's token against: the
+    # gateway's own (allodium-agent.compute.jwt in the compute install).
+    # Required while enabled; jwksUri must be https://.
+    issuer: ""
+    audience: ""
+    jwksUri: ""
+    # Optional Secret in this namespace holding the CA that signed the JWKS
+    # endpoint's certificate, under key. Empty name: the system roots.
+    caSecretRef:
+      name: ""
+      key: ca.crt
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi

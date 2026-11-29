@@ -37,6 +37,16 @@ allodium-agent:
     # http://query-log-collector:8088/v1/trino/events while queryLog.enabled
     # is true, and is empty while it is false.
     queryLogCollectorUrl: "http://query-log-collector:8088/v1/trino/events"
+  # Where the gateway routes browsers' query-history reads: the query-log
+  # reader the storage chart runs beside Postgres, in
+  # networkPolicy.storageNamespace. Helm can't build the URL for the agent,
+  # so the render fails unless this equals
+  # http://query-log-reader.<networkPolicy.storageNamespace>.svc.cluster.local:8080
+  # while the gateway and the query log both render, and is empty while
+  # queryLog.enabled is false. With the query log on and no gateway, empty
+  # or that URL are both accepted: the agent serves gateway routes only with
+  # gatewayDomain set. Change it together with storageNamespace.
+  gatewayQueryLogUrl: "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080"
 
 # NetworkPolicy: enforce the cp/dp boundary. Requires a CNI that enforces it,
 # including on pod-to-own-node traffic (e.g. Calico or Cilium); kind's kindnet
@@ -121,7 +131,8 @@ networkPolicy:
   # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
   # lockdown on, only the Polaris server and schema bootstrap Job
   # (templates/networkpolicies.yaml #2b) and the query-log service (#2c) may
-  # reach Postgres there. The query-log service's Postgres host defaults to
+  # reach Postgres there, and only the gateway the query-log reader there
+  # (#2d). The query-log service's Postgres host defaults to
   # this namespace (queryLog.service.postgres.host). Storage and compute must
   # be separate namespaces.
   storageNamespace: allodium-dataplane-storage
@@ -292,6 +303,13 @@ gateway:
 # http://query-log-collector:8088/v1/trino/events while enabled is true and
 # be empty while it is false; the render fails otherwise
 # (templates/query-log-validate.yaml).
+#
+# Browsers read the history back through the gateway from the query-log
+# reader, which the storage chart runs in networkPolicy.storageNamespace, so
+# this namespace holds only the writer's credential. With the lockdown on,
+# the gateway may reach the reader there and nothing else
+# (templates/networkpolicies.yaml #2d). allodium-agent.gatewayQueryLogUrl
+# names it to the agent.
 queryLog:
   enabled: true
   collector:

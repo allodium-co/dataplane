@@ -28,13 +28,17 @@ const (
 )
 
 // renderEveryShape renders one virtual host of every kind: a warehouse, the
-// catalog, a tool session, a tool session with a kernel identity and its
-// identity host, the kernel callback host and the default.
+// catalog, the query-log reader, a tool session, a tool session with a
+// kernel identity and its identity host, the kernel callback host and the
+// default.
 func renderEveryShape(t *testing.T) domain.GatewayRoutes {
 	t.Helper()
 	out, err := domain.RenderGatewayRoutes(testDomain, testOrigin,
 		[]domain.WarehouseUpstream{{ID: whA, Host: "trino-0a1b2c3d.compute.svc.cluster.local", Port: 8080}},
-		&domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},
+		domain.GatewayServices{
+			Catalog:  &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},
+			QueryLog: &domain.QueryLogUpstream{Host: "query-log-reader.compute.svc.cluster.local", Port: 8080},
+		},
 		[]domain.ToolUpstream{
 			{SessionID: shapesToolSID, OwnerSub: shapesToolSub, Host: "nb-5e6f7a8b.tools.svc.cluster.local", Port: 8888},
 			{SessionID: shapesKernelSID, OwnerSub: shapesKernelSub, Host: "nb-6f7a8b9c.tools.svc.cluster.local", Port: 8888, IdentityPort: 8091},
@@ -67,7 +71,7 @@ func TestDecode_EveryRouteShape(t *testing.T) {
 	}
 	kernelName := "t-" + shapesKernelSID
 	identityName := "k-" + shapesKernelSID
-	if want := []string{"wh-" + whA, "catalog", toolName, kernelName, identityName, "tools-callback", "default"}; !slices.Equal(vhosts, want) {
+	if want := []string{"wh-" + whA, "catalog", "query-log", toolName, kernelName, identityName, "tools-callback", "default"}; !slices.Equal(vhosts, want) {
 		t.Fatalf("virtual hosts = %v, want %v", vhosts, want)
 	}
 
@@ -114,8 +118,56 @@ func TestDecode_EveryRouteShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode cds: %v", err)
 	}
-	if want := []string{"wh-" + whA, "catalog", toolName, kernelName, identityName, "unrouted"}; !slices.Equal(resourceNames(clusters), want) {
+	if want := []string{"wh-" + whA, "catalog", "query-log", toolName, kernelName, identityName, "unrouted"}; !slices.Equal(resourceNames(clusters), want) {
 		t.Errorf("clusters = %v, want %v", resourceNames(clusters), want)
+	}
+}
+
+// The query-log host decodes into the Envoy types it is meant to be: one
+// route, exactly the read API for GET and the preflight, to its own cluster
+// with no per-route config, so ext_authz checks it, and a CORS policy for
+// the workspace origin alone, without credentials.
+func TestDecode_QueryLogShape(t *testing.T) {
+	out := renderEveryShape(t)
+	_, routes, err := decode(out.RDS, func() *routev3.RouteConfiguration { return &routev3.RouteConfiguration{} })
+	if err != nil {
+		t.Fatalf("decode rds: %v", err)
+	}
+	vh := decodedVirtualHost(t, routes[0].(*routev3.RouteConfiguration), "query-log")
+	if got, want := vh.GetDomains(), []string{"query-log." + testDomain}; !slices.Equal(got, want) {
+		t.Errorf("query-log host domains = %v, want %v", got, want)
+	}
+	if len(vh.GetRoutes()) != 1 {
+		t.Fatalf("query-log host has %d routes, want 1", len(vh.GetRoutes()))
+	}
+	r := vh.GetRoutes()[0]
+	if got := r.GetMatch().GetPath(); got != "/api/query-log/v1/queries" {
+		t.Errorf("query-log route path = %q, want /api/query-log/v1/queries", got)
+	}
+	hs := r.GetMatch().GetHeaders()
+	if len(hs) != 1 || hs[0].GetName() != ":method" || hs[0].GetStringMatch().GetSafeRegex().GetRegex() != "^(GET|OPTIONS)$" {
+		t.Errorf("query-log route header matchers = %v, want :method GET or OPTIONS", hs)
+	}
+	if got := r.GetRoute().GetCluster(); got != "query-log" {
+		t.Errorf("query-log route cluster = %q, want query-log", got)
+	}
+	if got := r.GetRoute().GetTimeout().AsDuration(); got != 60*time.Second {
+		t.Errorf("query-log route timeout = %v, want 60s", got)
+	}
+	if len(r.GetTypedPerFilterConfig()) != 0 {
+		t.Errorf("query-log route carries per-filter config %v, want none", r.GetTypedPerFilterConfig())
+	}
+	var cors corsv3.CorsPolicy
+	if err := vh.GetTypedPerFilterConfig()["envoy.filters.http.cors"].UnmarshalTo(&cors); err != nil {
+		t.Fatalf("query-log host CORS policy: %v", err)
+	}
+	origins := cors.GetAllowOriginStringMatch()
+	if len(origins) != 1 || origins[0].GetExact() != testOrigin {
+		t.Errorf("query-log host CORS origins = %v, want exactly %s", origins, testOrigin)
+	}
+	if cors.GetAllowMethods() != "GET, OPTIONS" || cors.GetAllowHeaders() != "authorization, dpop" ||
+		cors.GetExposeHeaders() != "www-authenticate" || cors.GetMaxAge() != "600" || cors.GetAllowCredentials().GetValue() {
+		t.Errorf("query-log host CORS policy = %v, want GET with the token and its proof, www-authenticate exposed, no credentials", &cors)
 	}
 }
 

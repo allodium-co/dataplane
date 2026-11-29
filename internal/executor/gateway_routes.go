@@ -24,17 +24,18 @@ type GatewayRoutes interface {
 var errNoGatewayXDS = errors.New("the gateway is on but no xDS server is configured")
 
 // SyncWarehouseRoutes renders the gateway's routes from the warehouse and
-// tool session Services that exist, plus the catalog route to Polaris, and
-// publishes them to the gateway's xDS server. Every created warehouse and
-// session gets a route whether or not its pod is ready yet: Envoy answers 503
-// for an unready one, which tells a browser more than a 404.
+// tool session Services that exist, plus the catalog route to Polaris and
+// the query-log route to its reader, and publishes them to the gateway's xDS
+// server. Every created warehouse and session gets a route whether or not
+// its pod is ready yet: Envoy answers 503 for an unready one, which tells a
+// browser more than a 404.
 //
 // It is a no-op when no gateway domain is configured. With a domain but no
 // valid workspace origin it publishes nothing and returns the render error,
 // so the routes Envoy already has stay in place until the config is fixed. An
-// unusable catalog URL only drops the catalog route, and a failed tool
-// session listing only the tool routes, each with a warning: the warehouse
-// routes depend on neither.
+// unusable catalog or query-log URL only drops that one route, and a failed
+// tool session listing only the tool routes, each with a warning: the
+// warehouse routes depend on none of them.
 func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if e.cfg.GatewayDomain == "" {
 		return nil
@@ -46,7 +47,7 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	routes, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayCatalogUpstream(), e.gatewayToolUpstreams(ctx))
+	routes, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayServices(), e.gatewayToolUpstreams(ctx))
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
@@ -270,11 +271,20 @@ func (s toolService) identityPort() int {
 	return 0
 }
 
+// gatewayServices is the data plane's own services the gateway routes a
+// fixed hostname to, each left out when its URL gives no usable address.
+func (e *Executor) gatewayServices() domain.GatewayServices {
+	return domain.GatewayServices{
+		Catalog:  e.gatewayCatalogUpstream(),
+		QueryLog: e.gatewayQueryLogUpstream(),
+	}
+}
+
 // gatewayCatalogUpstream is the Polaris address the catalog route forwards
 // to, taken from the same Iceberg REST URL the warehouses use, or nil (with
 // a warning) when that URL gives no usable address.
 func (e *Executor) gatewayCatalogUpstream() *domain.CatalogUpstream {
-	up, err := parseCatalogUpstream(e.cfg.IcebergRestURL, e.cfg.Namespace)
+	up, err := parseServiceUpstream(e.cfg.IcebergRestURL, e.cfg.Namespace)
 	if err != nil {
 		slog.Warn("gateway routes: no catalog route", "iceberg_rest_url", e.cfg.IcebergRestURL, "error", err)
 		return nil
@@ -282,21 +292,37 @@ func (e *Executor) gatewayCatalogUpstream() *domain.CatalogUpstream {
 	return up
 }
 
-// parseCatalogUpstream takes the host and port from an Iceberg REST URL such
-// as http://polaris:8181/api/catalog; the path is ignored, since the gateway
-// routes Polaris's API prefixes itself. A port left out defaults by scheme. A
-// host without a dot is a Service name in namespace and is qualified to its
-// cluster FQDN, as the warehouse coordinators are, so Envoy's resolution does
-// not depend on the pod's DNS search domains.
-func parseCatalogUpstream(rawURL, namespace string) (*domain.CatalogUpstream, error) {
+// gatewayQueryLogUpstream is the query-log reader's address, or nil when no
+// reader URL is configured, which leaves the query log out of the gateway,
+// and nil with a warning when the URL gives no usable address.
+func (e *Executor) gatewayQueryLogUpstream() *domain.QueryLogUpstream {
+	if e.cfg.GatewayQueryLogURL == "" {
+		return nil
+	}
+	up, err := parseServiceUpstream(e.cfg.GatewayQueryLogURL, e.cfg.Namespace)
+	if err != nil {
+		slog.Warn("gateway routes: no query-log route", "gateway_query_log_url", e.cfg.GatewayQueryLogURL, "error", err)
+		return nil
+	}
+	return up
+}
+
+// parseServiceUpstream takes the host and port from the URL of one of the
+// data plane's services, such as http://polaris:8181/api/catalog; the path
+// is ignored, since the gateway routes each service's API paths itself. A
+// port left out defaults by scheme. A host without a dot is a Service name
+// in namespace and is qualified to its cluster FQDN, as the warehouse
+// coordinators are, so Envoy's resolution does not depend on the pod's DNS
+// search domains.
+func parseServiceUpstream(rawURL, namespace string) (*domain.ServiceUpstream, error) {
 	if rawURL == "" {
-		return nil, errors.New("the Iceberg REST URL is not set")
+		return nil, errors.New("the URL is not set")
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse the Iceberg REST URL: %w", err)
+		return nil, fmt.Errorf("parse the URL: %w", err)
 	}
-	port, err := catalogPort(u)
+	port, err := servicePort(u)
 	if err != nil {
 		return nil, err
 	}
@@ -304,15 +330,15 @@ func parseCatalogUpstream(rawURL, namespace string) (*domain.CatalogUpstream, er
 	if host != "" && !strings.Contains(host, ".") {
 		host = fmt.Sprintf("%s.%s.svc.cluster.local", host, namespace)
 	}
-	up := domain.CatalogUpstream{Host: host, Port: port}
+	up := domain.ServiceUpstream{Host: host, Port: port}
 	if !up.Valid() {
-		return nil, fmt.Errorf("the Iceberg REST URL has no usable host and port (got %q, %d)", host, port)
+		return nil, fmt.Errorf("the URL has no usable host and port (got %q, %d)", host, port)
 	}
 	return &up, nil
 }
 
-// catalogPort is the URL's explicit port, or the scheme's default.
-func catalogPort(u *url.URL) (int, error) {
+// servicePort is the URL's explicit port, or the scheme's default.
+func servicePort(u *url.URL) (int, error) {
 	if p := u.Port(); p != "" {
 		return strconv.Atoi(p)
 	}
@@ -322,5 +348,5 @@ func catalogPort(u *url.URL) (int, error) {
 	case "https":
 		return 443, nil
 	}
-	return 0, fmt.Errorf("the Iceberg REST URL scheme %q has no default port", u.Scheme)
+	return 0, fmt.Errorf("the URL scheme %q has no default port", u.Scheme)
 }

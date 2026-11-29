@@ -270,6 +270,14 @@ gatewayDomain: ""
 # no routes and logs a warning on every reconcile.
 gatewayWorkspaceOrigin: ""
 
+# In-cluster URL of the data plane's query-log reader, which serves the query
+# history back to browsers. With gatewayDomain set, the agent serves the
+# gateway a route to it, so the history is read only through the gateway; the
+# agent itself never reads it. Set by the compute umbrella to the reader's
+# Service, which runs in the storage namespace. Empty means no such route.
+# Ignored without gatewayDomain.
+gatewayQueryLogUrl: ""
+
 # Port the agent serves the gateway's xDS on when gatewayDomain is set.
 xdsPort: 18000
 
