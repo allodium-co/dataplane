@@ -125,6 +125,12 @@ const (
 	// be looked up or spent as one. Sign-in codes otherwise travel as
 	// "__allodium_code".
 	GatewayToolCookieOnlyKey = "tool_cookie_only"
+	// GatewayToolKernelStatusKey, set to "true", tells the verifier that the
+	// route is the identity host's kernel status: it admits a request by
+	// the owner's verified DPoP-bound token alone, never by a cookie or a
+	// sign-in code, and forwards no credential. Only that one route carries
+	// it.
+	GatewayToolKernelStatusKey = "tool_kernel_status"
 )
 
 // ToolUpstream is one tool session the gateway routes to: the session ID that
