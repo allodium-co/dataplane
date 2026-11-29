@@ -45,6 +45,8 @@ func TestConfigValidate(t *testing.T) {
 		{name: "origin other scheme", mutate: func(c *Config) { c.AllowedOrigin = "ftp://acme.app.allodium.io" }, wantErr: "allowed origin"},
 		{name: "origin unparseable", mutate: func(c *Config) { c.AllowedOrigin = "https://acme\x7f.io" }, wantErr: "allowed origin"},
 		{name: "origin with userinfo", mutate: func(c *Config) { c.AllowedOrigin = "https://u@acme.app.allodium.io" }, wantErr: "allowed origin"},
+		{name: "origin with a CSP separator", mutate: func(c *Config) { c.AllowedOrigin = "https://acme.io;script-src" }, wantErr: "allowed origin"},
+		{name: "origin with a quote", mutate: func(c *Config) { c.AllowedOrigin = "https://acme.io'unsafe-inline'" }, wantErr: "allowed origin"},
 		{name: "no token algs", mutate: func(c *Config) { c.TokenAlgs = nil }, wantErr: "token algorithms are required"},
 		{name: "token alg none", mutate: func(c *Config) { c.TokenAlgs = []string{"RS256", "none"} }, wantErr: `token algorithm "none"`},
 		{name: "token alg HS256", mutate: func(c *Config) { c.TokenAlgs = []string{"HS256"} }, wantErr: `token algorithm "HS256"`},
