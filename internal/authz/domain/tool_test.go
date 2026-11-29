@@ -573,7 +573,7 @@ func FuzzParseToolCookie(f *testing.F) {
 
 func TestToolSetCookie(t *testing.T) {
 	got := ToolSetCookie(toolCookie)
-	want := "__Host-allodium-tool=" + toolCookie + "; Path=/; Secure; HttpOnly; SameSite=Lax"
+	want := "__Host-allodium-tool=" + toolCookie + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
 	if got != want {
 		t.Fatalf("Set-Cookie = %q, want %q", got, want)
 	}

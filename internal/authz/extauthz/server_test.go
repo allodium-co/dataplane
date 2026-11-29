@@ -454,7 +454,7 @@ func TestCheckToolRedirect(t *testing.T) {
 	want := map[string]string{
 		"content-type":  "text/plain",
 		"location":      "https://t-s1.example.com/",
-		"set-cookie":    "__Host-allodium-tool=" + toolCookieValue + "; Path=/; Secure; HttpOnly; SameSite=Lax",
+		"set-cookie":    "__Host-allodium-tool=" + toolCookieValue + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned",
 		"cache-control": "no-store",
 	}
 	if got := headerMap(den.GetHeaders()); !maps.Equal(got, want) {
@@ -478,7 +478,7 @@ func TestCheckToolDenyLogsCauseOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	den := resp.GetDeniedResponse()
-	if den.GetStatus().GetCode() != 403 || den.GetBody() != string(domain.ReasonToolAccessDenied) {
+	if den.GetStatus().GetCode() != 403 || !strings.Contains(den.GetBody(), string(domain.ReasonToolAccessDenied)) {
 		t.Fatalf("response = %v", den)
 	}
 	if strings.Contains(resp.String(), string(domain.ReasonToolOwnerMismatch)) {

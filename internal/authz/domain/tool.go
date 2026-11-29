@@ -2,6 +2,7 @@ package domain
 
 import (
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,11 @@ const ToolCookieName = "__Host-allodium-tool"
 // namespaced so that every ordinary name, an OAuth callback's code
 // included, belongs to the tool and reaches the pod.
 const toolCodeParam = "__allodium_code"
+
+// spikeFrameParam=1 on a sign-in URL marks a sign-in inside the workspace's
+// frame: it is not chained to the identity host, which refuses framing; the
+// kernel signs in in a top-level popup instead. Spike only.
+const spikeFrameParam = "__allodium_frame"
 
 // Lifetimes of the sign-in code and the session. The idle expiry matches
 // the tool route's idle timeout, so a session outlives no silent websocket.
@@ -353,7 +359,9 @@ func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, er
 // newToolSignIn pairs code with where its redemption sends the browser: the
 // route's landing URL, chained, when it names one, else toolLocation.
 func newToolSignIn(code, host, path string, kept []string, route ToolRoute) ToolSignIn {
-	if route.LandingURL != "" {
+	framed := slices.Contains(kept, spikeFrameParam+"=1")
+	kept = slices.DeleteFunc(kept, func(p string) bool { return strings.HasPrefix(p, spikeFrameParam+"=") })
+	if route.LandingURL != "" && !framed {
 		return ToolSignIn{Code: code, Location: route.LandingURL, Chain: true}
 	}
 	return ToolSignIn{Code: code, Location: toolLocation(host, path, kept, route.LandingPath)}
@@ -479,7 +487,7 @@ func validToolToken(s string) bool {
 // cookie from that redirected request. It carries no Max-Age, so it ends with
 // the browser session at the latest; the server enforces the real expiry.
 func ToolSetCookie(sessionID string) string {
-	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=Lax"
+	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
 }
 
 // CheckToolGrant requires a redeemed code to have been issued for this

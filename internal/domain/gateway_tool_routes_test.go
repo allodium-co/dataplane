@@ -92,7 +92,7 @@ func wantFrameHeaders(frameAncestors, frameOptions string) []any {
 
 // wantToolFrameHeaders lets a tool host be framed by itself alone.
 func wantToolFrameHeaders() []any {
-	return wantFrameHeaders("frame-ancestors 'self'", "SAMEORIGIN")
+	return wantFrameHeaders("frame-ancestors 'self' "+SpikeStandinOrigin, "SAMEORIGIN")
 }
 
 // wantIdentityFrameHeaders lets an identity host be framed by nothing.

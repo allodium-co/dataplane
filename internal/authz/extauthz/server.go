@@ -147,6 +147,11 @@ func denied(d domain.Decision) *authv3.CheckResponse {
 		headers = map[string]string{}
 	}
 	headers["content-type"] = "text/plain"
+	body := string(d.Reason)
+	if d.Reason == domain.ReasonToolAccessDenied {
+		headers["content-type"] = "text/html; charset=utf-8"
+		body = spikeNoSessionPage
+	}
 	if d.WWWAuthenticate != "" {
 		headers["www-authenticate"] = d.WWWAuthenticate
 	}
@@ -155,7 +160,7 @@ func denied(d domain.Decision) *authv3.CheckResponse {
 		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
 			Status:  &typev3.HttpStatus{Code: typev3.StatusCode(d.Status)}, //nolint:gosec // an HTTP status code, 302..503
 			Headers: overwrite(headers),
-			Body:    string(d.Reason),
+			Body:    body,
 		}},
 	}
 }
@@ -185,3 +190,25 @@ func overwrite(headers map[string]string) []*corev3.HeaderValueOption {
 	}
 	return out
 }
+
+// spikeNoSessionPage is the throwaway spike's tool-host refusal: framed by
+// the stand-in workspace, it tells the parent there is no session, and
+// offers the Storage Access API. Spike only.
+const spikeNoSessionPage = `<!doctype html><meta charset="utf-8"><title>No session</title>
+<body style="font:14px system-ui;margin:2em">
+<p id="msg">ext_authz: tool_access_denied (no session in this frame)</p>
+<button id="sa">Allow access to the tool's session</button>
+<pre id="out"></pre>
+<script>
+const parentOrigin = "` + gateway.SpikeStandinOrigin + `";
+const out = (m) => { document.getElementById("out").textContent += m + "\n"; };
+const tell = (m) => { if (window.top !== window) window.parent.postMessage(Object.assign({allodium: "spike"}, m), parentOrigin); };
+const has = document.hasStorageAccess ? document.hasStorageAccess() : Promise.resolve("unsupported");
+has.then((h) => { out("hasStorageAccess=" + h); tell({kind: "no-session", hasStorageAccess: String(h)}); },
+         (e) => { out("hasStorageAccess error " + e); tell({kind: "no-session", hasStorageAccess: "error " + e}); });
+document.getElementById("sa").onclick = () => {
+  if (!document.requestStorageAccess) { out("requestStorageAccess unsupported"); tell({kind: "storage-access", result: "unsupported"}); return; }
+  document.requestStorageAccess().then(() => { out("granted"); tell({kind: "storage-access", result: "granted"}); },
+                                       (e) => { out("denied " + e); tell({kind: "storage-access", result: "denied " + e}); });
+};
+</script>`

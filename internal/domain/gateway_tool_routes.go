@@ -67,7 +67,7 @@ const (
 const (
 	gatewayCSPHeader                  = "Content-Security-Policy"
 	gatewayFrameOptionsHeader         = "X-Frame-Options"
-	gatewayToolFrameAncestors         = "frame-ancestors 'self'"
+	gatewayToolFrameAncestors         = "frame-ancestors 'self' " + SpikeStandinOrigin
 	gatewayToolFrameOptions           = "SAMEORIGIN"
 	gatewayToolIdentityFrameAncestors = "frame-ancestors 'none'"
 	gatewayToolIdentityFrameOptions   = "DENY"
@@ -119,6 +119,10 @@ const (
 	// "__allodium_code".
 	GatewayToolCookieOnlyKey = "tool_cookie_only"
 )
+
+// SpikeStandinOrigin is the throwaway spike's stand-in for the workspace,
+// on a different site from the data-plane domain. Spike only.
+const SpikeStandinOrigin = "https://ws-standin.localhost:8443"
 
 // ToolUpstream is one tool session the gateway routes to: the session ID that
 // names its public hostname, the subject of the user who owns it, and the
