@@ -375,10 +375,10 @@ Only the pods that read and write table data may reach the object store
 (see "Egress" above).
 
 Storage and compute are separate namespaces by design: the compute namespace
-runs your users' code and an agent that can read Secrets there, so Postgres
-lives elsewhere. Postgres admits connections only from the Polaris server and
-its schema bootstrap Job in the compute namespace, on 5432, and those are the
-only compute pods allowed egress to it.
+runs your users' code, so Postgres lives elsewhere. Postgres admits
+connections only from the Polaris server and its schema bootstrap Job in the
+compute namespace, on 5432, and those are the only compute pods allowed egress
+to it.
 
 The allows around the auth gateway:
 

@@ -56,13 +56,17 @@ fi
 # ── Live: ops that SHOULD be allowed (in own namespace) ─────────────────────
 section "Live: allowed in-namespace ops (expect: yes)"
 
+# An optional fourth argument names a subresource, passed as --subresource:
+# kubectl reads "resource/name" as an object name, not a subresource.
 check_allowed() {
-  local verb="$1" resource="$2" ns="${3:-$NS}"
-  if kubectl auth can-i "$verb" "$resource" \
-       --as="system:serviceaccount:${NS}:${SA}" -n "$ns" >/dev/null 2>&1; then
-    pass "can-i $verb $resource -n $ns"
+  local verb="$1" resource="$2" ns="${3:-$NS}" sub="${4:-}"
+  local args=("$verb" "$resource" -n "$ns")
+  [ -n "$sub" ] && args+=(--subresource="$sub")
+  if kubectl auth can-i "${args[@]}" \
+       --as="system:serviceaccount:${NS}:${SA}" >/dev/null 2>&1; then
+    pass "can-i $verb $resource${sub:+/$sub} -n $ns"
   else
-    fail "can-i $verb $resource -n $ns  (expected: yes)"
+    fail "can-i $verb $resource${sub:+/$sub} -n $ns  (expected: yes)"
   fi
 }
 
@@ -81,7 +85,7 @@ check_allowed delete pods
 check_allowed get    persistentvolumeclaims
 check_allowed create persistentvolumeclaims
 check_allowed get    "clusterspecs.lakehouse.allodium.dev"
-check_allowed patch  "clusterspecs/status.lakehouse.allodium.dev"
+check_allowed patch  "clusterspecs.lakehouse.allodium.dev" "$NS" status
 # can-i on an API group the cluster doesn't serve is not meaningful, so the
 # ScaledObject checks run only where KEDA is installed.
 if kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1; then
