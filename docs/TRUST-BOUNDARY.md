@@ -217,7 +217,10 @@ already let any warehouse pod reach any coordinator, and those warehouses
 serve the same users with the same catalog principal. One limit RBAC can't
 close: the agent can create pods and Deployments, so it could still start a
 pod that mounts a Secret by name. RBAC can't tell that pod apart from a
-warehouse.
+warehouse. The same Role would let it change the query-log Collector's
+ConfigMap and Deployment, or start a pod that mounts its queue; that the
+agent never receives or reads a query event is held by its code, which does
+none of this, not by RBAC.
 
 ### Tool hosts
 

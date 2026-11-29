@@ -480,8 +480,10 @@ module "data_plane" {
   disk, up to `queue_size` bytes, and holds back new events rather than
   dropping them when full, like the chart's own exporters. Leave it out and
   records waiting for the destination are held in memory and lost when the
-  Collector restarts. Every queue shares the one PVC, so raise
-  `query_log_queue_size_gib` by what you add here.
+  Collector restarts. Keep `sizer = "bytes"`: without it the queue counts
+  requests, and its disk use has no bound. Every queue shares the one PVC,
+  and the chart's own two exporters may fill three quarters of it, so your
+  exporters' `queue_size` together must fit in the remaining quarter.
 
 ### The disk queue
 
@@ -493,8 +495,19 @@ own exporters each queue up to three eighths of it, measured in bytes, so
 long queries fill it only as fast as their size. A full queue
 doesn't drop a record: the Collector stops answering Trino until there is
 room, and Trino retries, for about five minutes, then drops the event (see
-below). Size the PVC for the outage you want to ride out. The PVC belongs to the compute release, so destroying
-the module deletes it, and any record still in it.
+below). Size the PVC for the outage you want to ride out. The PVC belongs to
+the compute release, so destroying the module deletes it, and any record
+still in it. Its StorageClass and size are fixed once it exists: changing
+`query_log_storage_class` or `storage_class`, or shrinking
+`query_log_queue_size_gib`, fails the next apply, and growing it needs a
+StorageClass with `allowVolumeExpansion`.
+
+The first upgrade to a version with the query log restarts every running
+warehouse once, onto a coordinator that sends its queries to the Collector,
+and ends the queries running on it.
+
+An event still waiting in a coordinator's retries is lost when that
+coordinator stops, with its warehouse or on a restart; nothing counts it.
 
 When one destination refuses a record that another already took, Trino gets
 an error and posts the event again, so a destination can see the same query

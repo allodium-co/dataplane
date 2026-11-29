@@ -328,8 +328,11 @@ queryLog:
     # Extra exporters, as {name: config}, added to the audit pipeline beside
     # the chart's own (debug, otlp_http/query-log); a name must not be one of
     # those. Their config is used as given: add
-    #   sending_queue: {enabled: true, storage: file_storage/queue}
-    # to queue on disk like the chart's exporters do. Their destinations need
+    #   sending_queue: {enabled: true, storage: file_storage/queue,
+    #                   sizer: bytes, queue_size: <bytes>, block_on_overflow: true}
+    # to queue on disk like the chart's exporters do; without sizer: bytes the
+    # queue counts requests and its disk use has no bound. All queues share
+    # the one volume (queue.size), of which the chart's own take 2 x maxBytes. Their destinations need
     # queryLog.networkPolicy.extraEgress while networkPolicy.enabled is true.
     # Credentials never go here (this lands in a ConfigMap): reference an
     # environment variable from extraEnv as ${env:NAME}.
