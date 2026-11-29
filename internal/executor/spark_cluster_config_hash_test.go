@@ -100,7 +100,8 @@ func TestSparkClusterConfigHash(t *testing.T) {
 
 	// A rotated credential must not restart a cluster by itself, and nothing
 	// derived from a credential belongs in an annotation. The hashed rendering
-	// names the credentials only as env references the driver's shell expands.
+	// names the credentials only as env references the driver's shell expands
+	// (with its backslashes doubled, see sparkCredentialConf).
 	t.Run("leaves the credentials out", func(t *testing.T) {
 		for name, cfg := range map[string]Config{"auth off": scHashTestCfg(), "auth on": sparkAuthCfg()} {
 			e := newTestExecutor(cfg)
@@ -117,7 +118,7 @@ func TestSparkClusterConfigHash(t *testing.T) {
 				t.Errorf("%s: the hashed rendering sets a catalog credential to a literal: %q", name, m)
 			}
 			for _, env := range []string{sparkCatalogCredentialEnv, awsAccessKeyIDEnv, awsSecretAccessKeyEnv} {
-				if !strings.Contains(string(input), "${"+env+"}") {
+				if !strings.Contains(string(input), `"${`+env+`//`) {
 					t.Errorf("%s: the hashed rendering does not take %s from the env", name, env)
 				}
 			}

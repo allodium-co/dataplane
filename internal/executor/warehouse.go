@@ -120,13 +120,24 @@ func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, er
 	if err != nil {
 		return warehouseAuth{}, err
 	}
-	if err := e.checkCatalogCredentialsSecret(); err != nil {
-		return warehouseAuth{}, err
-	}
-	if err := e.checkWarehouseStorage(); err != nil {
+	if err := e.checkWarehouseSecrets(auth); err != nil {
 		return warehouseAuth{}, err
 	}
 	return auth, nil
+}
+
+// checkWarehouseSecrets refuses agent config whose warehouse pods would
+// reference a Secret it does not name: the catalog credentials always, the
+// internal shared secret with auth on, and the static object-store key when
+// the warehouse reads files with it.
+func (e *Executor) checkWarehouseSecrets(auth warehouseAuth) error {
+	if err := e.checkCatalogCredentialsSecret(); err != nil {
+		return err
+	}
+	if err := e.checkTrinoInternalSecret(auth); err != nil {
+		return err
+	}
+	return e.checkWarehouseStorage()
 }
 
 // checkWarehouseStorage requires the static-key Secret only where a warehouse
@@ -152,11 +163,13 @@ func (e *Executor) whStorageEnv() []map[string]any {
 // Coordinator and workers alike load lakehouse.properties, which expands the
 // catalog credential from the env, and Trino refuses to start on an undefined
 // ${ENV:...}; with auth on, both also expand the internal shared secret in
-// config.properties.
-func (e *Executor) whPodEnv(pre string, auth warehouseAuth) []map[string]any {
+// config.properties. Every warehouse of the tenant shares that one Secret,
+// which the chart generates: the agent names it here and never creates,
+// reads or deletes it.
+func (e *Executor) whPodEnv(auth warehouseAuth) []map[string]any {
 	env := append(e.whStorageEnv(), e.trinoCatalogCredentialEnvVar())
 	if auth.enabled {
-		env = append(env, internalSecretEnv(pre)...)
+		env = append(env, e.internalSecretEnv()...)
 	}
 	return env
 }
@@ -248,7 +261,7 @@ func (e *Executor) renderWarehouse(w domain.WarehouseSpec, auth warehouseAuth) w
 // its input. No secret value is in that input either: every credential reaches
 // the pods by Secret reference, so the rendering names Secrets and keys, never
 // their contents. A rotated credential therefore does not by itself restart a
-// warehouse.
+// warehouse, while pointing the pods at a different Secret or key does.
 func (e *Executor) warehouseConfigHash(w domain.WarehouseSpec, auth warehouseAuth) (string, error) {
 	r := e.renderWarehouse(w, auth)
 	return configHash(r.cm, r.svc, r.coord, r.worker, r.scaled)
@@ -290,16 +303,6 @@ func (e *Executor) createWarehouseResources(ctx context.Context, w domain.Wareho
 	}
 	r := e.renderWarehouse(w, auth)
 	r.coord = withConfigHash(r.coord, hash)
-
-	// Provision the internal shared secret before the pods that consume it. This
-	// generates real entropy once and reuses it on every later reconcile, so the
-	// coordinator and workers agree on internal-communication.shared-secret without
-	// it being derivable from public IDs.
-	if auth.enabled {
-		if err := e.ensureInternalSecret(ctx, w.ID, whShortName(w.ID)); err != nil {
-			return fmt.Errorf("internal secret: %w", err)
-		}
-	}
 	return e.applyWarehouseResources(ctx, w.ID, r)
 }
 
@@ -343,7 +346,6 @@ func (e *Executor) deleteWarehouseResources(ctx context.Context, warehouseID str
 		"/apis/apps/v1/namespaces/" + ns + "/deployments/" + pre,
 		"/api/v1/namespaces/" + ns + "/services/" + pre,
 		"/api/v1/namespaces/" + ns + "/configmaps/" + pre + "-config",
-		"/api/v1/namespaces/" + ns + "/secrets/" + whSecretName(pre),
 	} {
 		if err := e.k8s.Delete(ctx, path); err != nil {
 			errs = append(errs, err.Error())
@@ -555,7 +557,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 		{"name": "config", "mountPath": "/etc/trino/access-control.properties", "subPath": "access-control.properties"},
 	}
-	env := e.whPodEnv(pre, auth)
+	env := e.whPodEnv(auth)
 	if auth.enabled {
 		// Static JWKS mode: mount every `<kid>.pem` into KeyDir, where key-file's
 		// ${KID} placeholder resolves it (ALL-170). KeyFiles is sorted, so the
@@ -632,7 +634,7 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, nil, e.whPodEnv(pre, auth))
+	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, nil, e.whPodEnv(auth))
 }
 
 // buildWhPodDeployment renders a Trino Deployment. volumes are appended after

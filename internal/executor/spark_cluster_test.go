@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -304,8 +308,8 @@ func TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired(t *testing.T) 
 }
 
 // TestSparkCluster_S3CredentialsOnlyBySecretRef pins that the object-store
-// keys reach Spark only through the driver's secretKeyRef env, expanded into
-// --conf values by its shell. Neither the ConfigMap nor the executor pod
+// keys reach Spark only through the driver's secretKeyRef env, expanded by its
+// shell into its own copy of spark-defaults.conf. Neither the ConfigMap nor the executor pod
 // template may carry them or reference a Secret: the admission policy rejects
 // executors that do.
 func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
@@ -342,8 +346,8 @@ func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
 // catalog credential reaches a cluster only by reference to the catalog
 // credentials Secret: no object the agent posts carries it or writes that
 // Secret, the driver alone reads the configured Spark key by secretKeyRef and
-// passes it to Spark in the ${...} form its shell expands, and neither the
-// auth proxy nor the executor pod template references it.
+// writes it into its spark-defaults.conf in the ${...} form its shell expands,
+// and neither the auth proxy nor the executor pod template references it.
 func TestSparkCluster_CatalogCredentialOnlyBySecretRef(t *testing.T) {
 	for name, cfg := range map[string]Config{"auth off": isolationTestExecutor().cfg, "auth on": sparkAuthCfg()} {
 		t.Run(name, func(t *testing.T) {
@@ -365,7 +369,7 @@ func TestSparkCluster_CatalogCredentialOnlyBySecretRef(t *testing.T) {
 					}
 					sawDriver = true
 					assertOnlyCatalogCredentialRef(t, c, "SPARK_CATALOG_CREDENTIAL", testCatalogCreds.SparkKey)
-					if want := `--conf "spark.sql.catalog.lakehouse.credential=${SPARK_CATALOG_CREDENTIAL}"`; !strings.Contains(strings.Join(c.Args, " "), want) {
+					if want := sparkCredentialLine("spark.sql.catalog.lakehouse.credential", "SPARK_CATALOG_CREDENTIAL"); !strings.Contains(strings.Join(c.Args, " "), want) {
 						t.Errorf("driver command lacks %s; got %v", want, c.Args)
 					}
 				}
@@ -478,15 +482,176 @@ func assertSparkCredentialConf(t *testing.T, body []byte) {
 	if err := json.Unmarshal(body, &dep); err != nil {
 		t.Fatal(err)
 	}
-	cmd := strings.Join(dep.Spec.Template.Spec.Containers[0].Args, " ")
+	assertCredentialsInDefaultsFile(t, strings.Join(dep.Spec.Template.Spec.Containers[0].Args, " "))
+}
+
+// sparkCredentialKeysFor is every credential property of a cluster on catalog
+// "lakehouse", with the driver env var its value comes from.
+var sparkCredentialKeysFor = [][2]string{
+	{"spark.sql.catalog.lakehouse.credential", "SPARK_CATALOG_CREDENTIAL"},
+	{"spark.sql.catalog.lakehouse.s3.access-key-id", "AWS_ACCESS_KEY_ID"},
+	{"spark.sql.catalog.lakehouse.s3.secret-access-key", "AWS_SECRET_ACCESS_KEY"},
+	{"spark.hadoop.fs.s3a.access.key", "AWS_ACCESS_KEY_ID"},
+	{"spark.hadoop.fs.s3a.secret.key", "AWS_SECRET_ACCESS_KEY"},
+}
+
+// sparkCredentialLine is the start-command step that appends key, expanded
+// from envVar, to the driver's writable spark-defaults.conf.
+func sparkCredentialLine(key, envVar string) string {
+	return `printf '%s=%s\n' '` + key + `' "${` + envVar + `//\\/\\\\}" >> /tmp/spark-conf/spark-defaults.conf`
+}
+
+// assertCredentialsInDefaultsFile checks that the driver command writes every
+// credential into the writable spark-defaults.conf before it starts the
+// server, and that none is an argument of start-connect-server.sh, whose
+// command line Spark's launcher logs.
+func assertCredentialsInDefaultsFile(t *testing.T, cmd string) {
+	t.Helper()
+	start := strings.Index(cmd, "/opt/spark/sbin/start-connect-server.sh")
+	if start < 0 {
+		t.Fatalf("driver command never starts the server: %s", cmd)
+	}
+	setup, server := cmd[:start], cmd[start:]
+	for _, kv := range sparkCredentialKeysFor {
+		if want := sparkCredentialLine(kv[0], kv[1]); !strings.Contains(setup, want) {
+			t.Errorf("driver command does not write %s before starting the server; want %s in %s", kv[0], want, setup)
+		}
+		for _, leak := range []string{kv[0], kv[1]} {
+			if strings.Contains(server, leak) {
+				t.Errorf("start-connect-server.sh arguments name %s: %s", leak, server)
+			}
+		}
+	}
+	for _, leak := range []string{"--conf", "${", "$"} {
+		if strings.Contains(server, leak) {
+			t.Errorf("start-connect-server.sh arguments contain %q: %s", leak, server)
+		}
+	}
+}
+
+// TestBuildScDeployment_CredentialsNotOnCommandLine pins that the credentials
+// reach Spark through the driver's copy of spark-defaults.conf, written under
+// umask 077 so only its owner can read it, and never as arguments to
+// start-connect-server.sh, with packages or without.
+func TestBuildScDeployment_CredentialsNotOnCommandLine(t *testing.T) {
+	for name, packages := range map[string][]string{"no packages": nil, "packages": {"org.example:pkg:1.0"}} {
+		t.Run(name, func(t *testing.T) {
+			cfg := isolationTestExecutor().cfg
+			cfg.CatalogName = "lakehouse"
+			e := newTestExecutor(cfg)
+			c := domain.SparkClusterSpec{ID: "abc12345", Packages: packages}
+			spark := scContainers(t, e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{}))[0]
+			cmd := strings.Join(spark["args"].([]string), " ")
+
+			assertCredentialsInDefaultsFile(t, cmd)
+			if !strings.HasPrefix(cmd, "(umask 077 && cp -r /etc/spark/conf /tmp/spark-conf) && ") {
+				t.Errorf("driver command must copy the conf under umask 077 first: %s", cmd)
+			}
+		})
+	}
+}
+
+// TestSparkDriverStartCmd_WritesPrivateDefaults runs the driver's start
+// command in bash, with the server start stubbed out, and checks what Spark
+// would then read: every credential in spark-defaults.conf, with its value
+// intact however shell-special, backslashes doubled for Java properties, in a
+// file only its owner can read.
+func TestSparkDriverStartCmd_WritesPrivateDefaults(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not found")
+	}
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "conf"), filepath.Join(dir, "spark-conf")
+	if err := os.Mkdir(src, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	srcDefaults := filepath.Join(src, "spark-defaults.conf")
+	if err := os.WriteFile(srcDefaults, []byte("spark.master=local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// World-readable, as a ConfigMap mount's files are, so the copy is
+	// private only if the start command's umask makes it so.
+	if err := os.Chmod(srcDefaults, 0o644); err != nil { //nolint:gosec // a test fixture that must be readable by all
+		t.Fatal(err)
+	}
+
+	cfg := isolationTestExecutor().cfg
+	cfg.CatalogName = "lakehouse"
+	cmd := newTestExecutor(cfg).sparkDriverStartCmd(nil)
+	cmd = strings.ReplaceAll(cmd, "/opt/spark/sbin/start-connect-server.sh", "true")
+	cmd = strings.ReplaceAll(cmd, sparkConfDir, src)
+	cmd = strings.ReplaceAll(cmd, "/tmp/spark-conf", dst)
+
+	const (
+		catalogCred = `client:se'cr"et $HOME ` + "`id`"
+		accessKey   = "AKIA-plain"
+		secretKey   = `back\slash\`
+	)
+	run := exec.CommandContext(t.Context(), bash, "-c", cmd)
+	run.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=/nonexistent",
+		"POD_NAME=driver-pod",
+		"SPARK_CATALOG_CREDENTIAL=" + catalogCred,
+		"AWS_ACCESS_KEY_ID=" + accessKey,
+		"AWS_SECRET_ACCESS_KEY=" + secretKey,
+	}
+	if out, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("start command failed: %v\n%s", err, out)
+	}
+
+	path := filepath.Join(dst, "spark-defaults.conf")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("spark-defaults.conf mode = %o, want 600", mode)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, want := range []string{
-		`--conf "spark.sql.catalog.lakehouse.s3.access-key-id=${AWS_ACCESS_KEY_ID}"`,
-		`--conf "spark.sql.catalog.lakehouse.s3.secret-access-key=${AWS_SECRET_ACCESS_KEY}"`,
-		`--conf "spark.hadoop.fs.s3a.access.key=${AWS_ACCESS_KEY_ID}"`,
-		`--conf "spark.hadoop.fs.s3a.secret.key=${AWS_SECRET_ACCESS_KEY}"`,
+		"spark.master=local\n",
+		"spark.kubernetes.driver.pod.name=driver-pod\n",
+		"spark.sql.catalog.lakehouse.credential=" + catalogCred + "\n",
+		"spark.sql.catalog.lakehouse.s3.access-key-id=" + accessKey + "\n",
+		`spark.sql.catalog.lakehouse.s3.secret-access-key=back\\slash\\` + "\n",
+		"spark.hadoop.fs.s3a.access.key=" + accessKey + "\n",
+		`spark.hadoop.fs.s3a.secret.key=back\\slash\\` + "\n",
 	} {
-		if !strings.Contains(cmd, want) {
-			t.Errorf("driver command lacks %s; got %s", want, cmd)
+		if !strings.Contains(string(got), want) {
+			t.Errorf("spark-defaults.conf lacks %q:\n%s", want, got)
+		}
+	}
+}
+
+// TestSparkRedactionRegex pins that the pattern the agent sets as
+// spark.redaction.regex masks every credential property Spark holds, which
+// Spark's default pattern does not, and leaves ordinary settings readable.
+// Go's regexp accepts this pattern with the same meaning as Java's.
+func TestSparkRedactionRegex(t *testing.T) {
+	defaults := scConfigMapData(t, isolationTestExecutor())["spark-defaults.conf"]
+	if !strings.Contains(defaults, sparkRedactionConf) {
+		t.Fatalf("spark-defaults.conf lacks %q:\n%s", sparkRedactionConf, defaults)
+	}
+	re := regexp.MustCompile(strings.TrimSuffix(strings.TrimPrefix(sparkRedactionConf, "spark.redaction.regex="), "\n"))
+	for _, kv := range sparkCredentialKeysFor {
+		if !re.MatchString(kv[0]) {
+			t.Errorf("redaction regex does not mask %s", kv[0])
+		}
+	}
+	for _, key := range []string{
+		"spark.sql.catalog.lakehouse.uri",
+		"spark.sql.catalog.lakehouse.warehouse",
+		"spark.sql.catalog.lakehouse.s3.endpoint",
+		"spark.executor.memory",
+		"spark.kubernetes.driver.pod.name",
+	} {
+		if re.MatchString(key) {
+			t.Errorf("redaction regex masks %s, which holds no secret", key)
 		}
 	}
 }

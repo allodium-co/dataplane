@@ -75,7 +75,11 @@ check_allowed get    configmaps
 check_allowed create configmaps
 check_allowed get    pods
 check_allowed list   pods
-check_allowed create pods/exec
+# Tool sessions: a bare pod per session, and the user's volume behind it.
+check_allowed create pods
+check_allowed delete pods
+check_allowed get    persistentvolumeclaims
+check_allowed create persistentvolumeclaims
 check_allowed get    "clusterspecs.lakehouse.allodium.dev"
 check_allowed patch  "clusterspecs/status.lakehouse.allodium.dev"
 # can-i on an API group the cluster doesn't serve is not meaningful, so the
@@ -130,6 +134,14 @@ check_denied get pods    "tenant-${TENANT}-storage"
 for verb in create delete patch update; do
   check_denied "$verb" "networkpolicies.networking.k8s.io" "$NS"
 done
+
+# No Secret access even in its own namespace, which holds Polaris's and the
+# object store's credentials: the agent only names Secrets in the pods it
+# creates. Nothing it does runs a command in a pod, so no pods/exec either.
+for verb in get list watch create delete patch update; do
+  check_denied "$verb" secrets "$NS"
+done
+check_denied create pods/exec "$NS"
 
 # TenantSpec is cluster-scoped; agent must NOT be able to read it
 check_denied get "tenantspecs.lakehouse.allodium.dev"

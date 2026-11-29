@@ -321,9 +321,9 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 			"spark.sql.catalog.%s.type=rest\n"+
 			"spark.sql.catalog.%s.uri=%s\n"+
 			"spark.sql.catalog.%s.warehouse=%s\n"+
-			// No credential: sparkCredentialConf passes it on the command
-			// line from the driver's Secret-sourced env, so it is never
-			// written here.
+			// No credential: sparkCredentialConf appends it to the
+			// driver's own copy of this file from its Secret-sourced env,
+			// so it is never written here.
 			"spark.sql.catalog.%s.scope=%s\n"+
 			"spark.sql.catalog.%s.io-impl=org.apache.iceberg.aws.s3.S3FileIO\n"+
 			"spark.sql.catalog.%s.s3.endpoint=%s\n"+
@@ -350,7 +350,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 	)
 
 	data := map[string]string{
-		"spark-defaults.conf":       sparkDefaults + e.sparkExecutorIsolationConf(),
+		"spark-defaults.conf":       sparkDefaults + sparkRedactionConf + e.sparkExecutorIsolationConf(),
 		sparkExecutorPodTemplateKey: sparkExecutorPodTemplate,
 	}
 	if auth.enabled {
@@ -389,25 +389,49 @@ func (e *Executor) sparkExecutorIsolationConf() string {
 		"spark.kubernetes.driver.ownPersistentVolumeClaim=false\n"
 }
 
-// sparkCredentialConf passes the object-store keys and the Spark catalog
-// credential to Spark as --conf values the driver's shell expands from its
-// secretKeyRef env (sparkDriverSecretEnv). Spark sends its conf to executors
-// over its own RPC, so executors need neither the Secrets nor the values in
-// their pod spec, which the admission policy forbids, and no value is ever
-// written to the ConfigMap.
-func (e *Executor) sparkCredentialConf() string {
+// sparkRedactionConf widens the pattern Spark masks conf values by in its UI,
+// event logs and verbose output. Spark's default misses the catalog's
+// credential and s3.access-key-id properties, which would then show in the
+// clear to anyone who can open the Spark UI.
+const sparkRedactionConf = "spark.redaction.regex=(?i)secret|password|token|access[.-]?key|credential\n"
+
+// sparkCredentialKeys pairs each credential property Spark needs with the env
+// var the driver holds its value in: the Spark catalog credential, and the
+// object-store keys for Iceberg's S3FileIO and Hadoop's S3A alike.
+func (e *Executor) sparkCredentialKeys() [][2]string {
 	cat := e.cfg.CatalogName
-	conf := ""
-	for _, kv := range [][2]string{
+	return [][2]string{
 		{"spark.sql.catalog." + cat + ".credential", sparkCatalogCredentialEnv},
 		{"spark.sql.catalog." + cat + ".s3.access-key-id", awsAccessKeyIDEnv},
 		{"spark.sql.catalog." + cat + ".s3.secret-access-key", awsSecretAccessKeyEnv},
 		{"spark.hadoop.fs.s3a.access.key", awsAccessKeyIDEnv},
 		{"spark.hadoop.fs.s3a.secret.key", awsSecretAccessKeyEnv},
-	} {
-		conf += ` --conf "` + kv[0] + `=${` + kv[1] + `}"`
+	}
+}
+
+// sparkCredentialConf is the shell that appends the credential properties to
+// the driver's writable copy of spark-defaults.conf, each value expanded at
+// startup from its secretKeyRef env (sparkDriverSecretEnv). They must not be
+// --conf arguments: Spark's launcher prints the command line it runs into the
+// driver's log and masks only -Dkey=value arguments there, so a --conf value
+// would be logged in the clear. printf takes the value as one argument,
+// whatever shell-special characters it holds, and every backslash in it is
+// doubled because Spark reads the file as Java properties, where a backslash
+// escapes the next character. Spark sends its conf to executors over its own
+// RPC, so executors need neither the Secrets nor the values in their pod
+// spec, which the admission policy forbids, and no value is ever written to
+// the ConfigMap.
+func (e *Executor) sparkCredentialConf() string {
+	conf := ""
+	for _, kv := range e.sparkCredentialKeys() {
+		conf += `printf '%s=%s\n' ` + shellQuote(kv[0]) + ` "${` + kv[1] + `//\\/\\\\}" >> ` + sparkWritableDefaults + " && "
 	}
 	return conf
+}
+
+// shellQuote quotes s as one single-quoted shell word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // sparkDriverSecretEnv is the driver's Secret-sourced env that
@@ -435,6 +459,38 @@ func (e *Executor) buildScService(clusterID, pre string) map[string]any {
 	}
 }
 
+// The driver's writable copy of the ConfigMap mount, which its start command
+// completes and points SPARK_CONF_DIR at.
+const (
+	sparkWritableConfDir  = "/tmp/spark-conf"
+	sparkWritableDefaults = sparkWritableConfDir + "/spark-defaults.conf"
+)
+
+// sparkDriverStartCmd is the driver container's shell command: copy the
+// ConfigMap to a writable directory, append what is only known in the pod,
+// and start the Spark Connect server on it. The copy is made under umask 077
+// so that the file the credentials are appended to is readable by its owner
+// only; the subshell keeps that umask from reaching Spark itself.
+//
+// spark.kubernetes.driver.pod.name makes Spark put an owner reference to this
+// pod on every executor it creates, so Kubernetes deletes the executors with
+// the driver pod, even while the agent is down. POD_NAME comes from the
+// downward API, not $(hostname): a pod's hostname can be overridden and isn't
+// guaranteed to be its name.
+func (e *Executor) sparkDriverStartCmd(packages []string) string {
+	cmd := "(umask 077 && cp -r " + sparkConfDir + " " + sparkWritableConfDir + ") && " +
+		"echo \"spark.driver.host=$(hostname -i | awk '{print $1}')\" >> " + sparkWritableDefaults + " && " +
+		"echo \"spark.kubernetes.driver.pod.name=${POD_NAME}\" >> " + sparkWritableDefaults + " && " +
+		"echo 'spark.driver.bindAddress=0.0.0.0' >> " + sparkWritableDefaults + " && " +
+		e.sparkCredentialConf() +
+		"export SPARK_CONF_DIR=" + sparkWritableConfDir + " && " +
+		"/opt/spark/sbin/start-connect-server.sh --wait"
+	if len(packages) > 0 {
+		cmd += " --packages " + strings.Join(packages, ",")
+	}
+	return cmd
+}
+
 func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName string, auth sparkClusterAuth) map[string]any {
 	labels := scLabels(c.ID)
 	selector := map[string]string{"app": scAppLabel, "cluster-id": c.ID}
@@ -448,20 +504,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		driverMemGB = 2
 	}
 
-	// spark.kubernetes.driver.pod.name makes Spark put an owner reference to
-	// this pod on every executor it creates, so Kubernetes deletes the
-	// executors with the driver pod, even while the agent is down. POD_NAME
-	// comes from the downward API, not $(hostname): a pod's hostname can be
-	// overridden and isn't guaranteed to be its name.
-	startCmd := "cp -r " + sparkConfDir + " /tmp/spark-conf && " +
-		"echo \"spark.driver.host=$(hostname -i | awk '{print $1}')\" >> /tmp/spark-conf/spark-defaults.conf && " +
-		"echo \"spark.kubernetes.driver.pod.name=${POD_NAME}\" >> /tmp/spark-conf/spark-defaults.conf && " +
-		"echo 'spark.driver.bindAddress=0.0.0.0' >> /tmp/spark-conf/spark-defaults.conf && " +
-		"export SPARK_CONF_DIR=/tmp/spark-conf && " +
-		"/opt/spark/sbin/start-connect-server.sh --wait" + e.sparkCredentialConf()
-	if len(c.Packages) > 0 {
-		startCmd += " --packages " + strings.Join(c.Packages, ",")
-	}
+	startCmd := e.sparkDriverStartCmd(c.Packages)
 
 	// When auth is enabled the Spark Connect server binds to the loopback-facing
 	// internal port and the Envoy sidecar owns the exposed "grpc" port (which the

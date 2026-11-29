@@ -32,6 +32,16 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{- /*
+Name of the Secret holding Trino's internal shared secret: the operator's
+compute.trinoInternalSecret.existingSecret, or the one
+trino-internal-secret.yaml generates. The Secret template and the agent's
+TRINO_INTERNAL_SECRET_NAME both use it, so they cannot drift apart.
+*/ -}}
+{{- define "agent.trinoInternalSecretName" -}}
+{{- .Values.compute.trinoInternalSecret.existingSecret | default (printf "%s-trino-internal" (include "agent.fullname" .)) }}
+{{- end }}
+
+{{- /*
 Fails the render on a tool catalog entry the agent could not run safely. An
 image must be pinned by digest so a session runs exactly the released image
 and a moved tag cannot swap it; an empty image is allowed and means the tool

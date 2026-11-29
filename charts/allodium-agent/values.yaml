@@ -174,6 +174,22 @@ compute:
     name: object-store-credentials
     accessKeyKey: access-key
     secretKeyKey: secret-key
+  # The shared secret Trino requires on every node for internal communication
+  # once authentication is on; coordinators and workers sign their calls to
+  # each other with it. One per tenant: every warehouse shares it. The chart
+  # generates a random value on first install and keeps it on every upgrade
+  # (templates/trino-internal-secret.yaml). The agent gets only the name and
+  # key and puts a secretKeyRef to it into the Trino pods it creates; it never
+  # reads the Secret, and only Trino pods mount it. A secretKeyRef resolves
+  # only in its pod's namespace, and the generated Secret lives in the release
+  # namespace, so that must be k8sNamespace; the Terraform module installs it
+  # there. Regenerating the value would leave running coordinators and new
+  # workers disagreeing, so it is read back from the live Secret, never rolled.
+  # existingSecret names a Secret in k8sNamespace that the operator supplies
+  # instead, holding the value under key; the chart then renders none.
+  trinoInternalSecret:
+    existingSecret: ""
+    key: shared-secret
   s3Region: "us-east-1"
   # vendedCredentials: how Trino warehouses read table files. true: warehouse
   # pods hold no object-store key; Trino asks Polaris for a credential scoped

@@ -27,6 +27,10 @@ var testS3Creds = S3CredentialsSecret{Name: "object-store-credentials", AccessKe
 // them in a pod spec knows they came from the config.
 var testCatalogCreds = CatalogCredentialsSecret{Name: "polaris-catalog-credentials", TrinoKey: "trino-key", SparkKey: "spark-key"}
 
+// testTrinoInternalSecret uses a key other than the default, so a test that
+// finds it in a pod spec knows it came from the config.
+var testTrinoInternalSecret = TrinoInternalSecret{Name: "agent-trino-internal", Key: "internal-key"}
+
 // TestRunningWarehouseIDs covers every branch of the read path: a k8s-level
 // error, a non-200 status, an unparseable body, and a mixed items list where
 // entries missing the warehouse-id label or sitting at 0 readyReplicas are

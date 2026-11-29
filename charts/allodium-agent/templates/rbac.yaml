@@ -28,13 +28,11 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
-  # secrets: the agent mints the per-warehouse Trino internal-communication
-  # shared-secret with real entropy and stores it as a namespaced Secret, reading
-  # it back (get) on later reconciles so it is never rotated under running nodes,
-  # and deleting it on warehouse teardown. Still namespace-scoped — no ClusterRole.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "list", "watch", "create", "delete", "patch", "update"]
+  # No access to Secrets at all. The agent only names Secrets in the pod specs
+  # it creates (the catalog credentials, the object-store keys, Trino's
+  # internal shared secret), so it can't read, overwrite or delete Polaris's or
+  # the storage credentials through the API.
+  #
   # pods: create and delete start and stop tool sessions, each a bare pod the
   # agent owns; get/list/watch are for the usage reporter, which lists pods
   # for billing. Pod create is no wider than deployments create above: either
@@ -50,9 +48,8 @@ rules:
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get", "create"]
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["create"]
+  # No pods/exec: nothing the agent does runs a command in a pod.
+  #
   # No networkpolicies access, deliberately. NetworkPolicies are the tenant's
   # trust boundary: an agent that could create them could widen egress past
   # default-deny, and one that could delete them could remove default-deny
