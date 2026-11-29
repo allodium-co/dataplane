@@ -13,8 +13,11 @@
 // itself, or, for a Spark executor, which the driver creates while running
 // tenant code, its owner reference to a driver pod the agent created. A
 // Running/Ready pod that cannot be attributed is never billed; it is counted
-// and logged as a local health signal instead, and that count should always
-// be zero.
+// and logged as a local health signal instead, and that count should be zero.
+// The one expected exception is brief: when a driver pod is deleted, its
+// executors outlive it until the garbage collector removes them, and a sample
+// taken in between counts them as unattributed. A count that stays non-zero
+// across samples is the signal.
 package usagereporter
 
 import (
