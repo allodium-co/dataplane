@@ -1,0 +1,78 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Stand-in workspace</title>
+<style>
+  body { font: 14px system-ui; margin: 0; display: grid; grid-template-rows: auto 1fr auto; height: 100vh; }
+  header { padding: 8px 12px; background: #1f2937; color: #fff; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  header button { font: inherit; }
+  iframe { width: 100%; height: 100%; border: 0; }
+  #events { margin: 0; padding: 6px 12px; max-height: 18vh; overflow: auto; background: #f3f4f6; font: 12px ui-monospace, monospace; }
+</style></head>
+<body>
+<header>
+  <strong>Stand-in workspace (ws-standin.localhost)</strong>
+  <button id="kernel-popup">1. Sign the kernel in (popup)</button>
+  <button id="frame">2. Open tool in frame</button>
+  <button id="frame-resume">Reframe without code</button>
+  <button id="frame-badcode">Frame with a spent code</button>
+</header>
+<iframe id="tool" name="tool" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+<pre id="events"></pre>
+<script>
+const TOOL = "__TOOL_ORIGIN__";
+window.spike = { events: [], popup: null, lastCode: null };
+function ev(kind, data) {
+  const e = Object.assign({ t: Math.round(performance.now()), kind }, data || {});
+  window.spike.events.push(e);
+  document.getElementById("events").textContent += JSON.stringify(e) + "\n";
+  fetch("/api/log", { method: "POST", body: JSON.stringify(e) }).catch(() => {});
+}
+async function code() {
+  const r = await fetch("/api/code", { method: "POST" });
+  if (!r.ok) throw new Error("code: HTTP " + r.status);
+  const c = (await r.json()).code;
+  window.spike.lastCode = c;
+  return c;
+}
+const frame = document.getElementById("tool");
+frame.addEventListener("load", () => ev("frame-load"));
+window.addEventListener("message", (m) => {
+  if (m.origin !== TOOL) { ev("message-ignored", { origin: m.origin }); return; }
+  if (m.data && m.data.allodium === "spike") ev("frame-message", m.data);
+});
+
+// The popup is opened synchronously inside the click, then pointed at the
+// tool once the code arrives, so no browser's popup blocker sees an open
+// without a user gesture.
+document.getElementById("kernel-popup").onclick = async () => {
+  const p = window.open("about:blank", "kernel-signin", "popup,width=640,height=760");
+  window.spike.popup = p;
+  ev("popup-opened", { got: !!p });
+  if (!p) return;
+  try { p.location = TOOL + "/?__allodium_code=" + await code(); ev("popup-navigated"); }
+  catch (e) { ev("popup-error", { error: String(e) }); }
+  const started = performance.now();
+  const poll = setInterval(async () => {
+    if (p.closed) { ev("popup-closed-observed"); clearInterval(poll); return; }
+    if (performance.now() - started > 180000) { clearInterval(poll); return; }
+  }, 500);
+  const kpoll = setInterval(async () => {
+    try {
+      const k = await (await fetch("/api/kernel")).json();
+      if (k.signed_in) { ev("kernel-signed-in", { popupClosed: p.closed }); clearInterval(kpoll); }
+    } catch (e) {}
+    if (performance.now() - started > 180000) clearInterval(kpoll);
+  }, 3000);
+};
+document.getElementById("frame").onclick = async () => {
+  try { frame.src = TOOL + "/?__allodium_code=" + await code() + "&__allodium_frame=1&file=__new__spike"; ev("frame-src-set"); }
+  catch (e) { ev("frame-error", { error: String(e) }); }
+};
+document.getElementById("frame-resume").onclick = () => {
+  frame.src = TOOL + "/?file=__new__spike2"; ev("frame-src-set", { resume: true });
+};
+document.getElementById("frame-badcode").onclick = () => {
+  const spent = window.spike.lastCode || "A".repeat(43);
+  frame.src = TOOL + "/?__allodium_code=" + spent + "&__allodium_frame=1"; ev("frame-src-set", { spentCode: true });
+};
+</script>
+</body></html>

@@ -1,0 +1,15 @@
+#!/bin/sh
+# usage: run-browser.sh <browser>
+B=$1
+S=$SCRATCH
+mkdir -p $S/runs/$B
+cd $S/e2e
+export E2E_PROFILE=local-kind E2E_WORKSPACE_ID=ws-1238082521 E2E_TENANT_ID=acme E2E_ACCOUNT_ADMIN_EMAIL=admin@acme.test \
+  E2E_K8S_NAMESPACE=tenant-acme-compute E2E_KUBE_CONTEXT=kind-allodium \
+  E2E_CONTROLPLANE_DIR=/Users/johansvenlert/deeznuts/allodium/controlplane \
+  E2E_DATAPLANE_DIR=/Users/johansvenlert/.t3/worktrees/dataplane/spike-all-474-framed-to-460722efb64c975a \
+  E2E_SKIP_DEPLOY=1 KEYCLOAK_ADMIN_BASE_URL=http://localhost:18080 DATAPLANE_MIN_REF=fe43a02 \
+  SPIKE_CERTS=$S/certs SE_AVOID_STATS=true \
+  SPIKE_DRIVER="cd $S/driver && uv run -q --with selenium==4.38.0 python driver.py --browser $B --out $S/runs/$B"
+go test -tags e2e -run '^TestSpikeStandin$' -count=1 -v -timeout 25m . > $S/runs/$B/go.log 2>&1
+echo "go test exit $?" >> $S/runs/$B/go.log

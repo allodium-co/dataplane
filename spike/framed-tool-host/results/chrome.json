@@ -1,0 +1,143 @@
+{
+  "browser": "chrome",
+  "version": "chrome 158.0.8127.38",
+  "platform": "mac",
+  "popupOpened": true,
+  "popupUrls": [
+    "about:blank",
+    "https://keycloak.localhost/realms/acme/protocol/openid-connect/auth?\u2026",
+    "https://t-2y3rinv4m23tgrjvpl63iwk5na.lakehouse.localhost/#"
+  ],
+  "popupFinalUrl": "https://t-2y3rinv4m23tgrjvpl63iwk5na.lakehouse.localhost/#",
+  "kernelSignedIn": true,
+  "kernelStatus": {
+    "signed_in": true,
+    "expires_in": 297
+  },
+  "popupEvents": [
+    "popup-opened",
+    "popup-navigated",
+    "popup-closed-observed",
+    "kernel-signed-in"
+  ],
+  "frameState": "marimo-editor",
+  "frameEvents": [
+    {
+      "kind": "frame-src-set"
+    },
+    {
+      "kind": "frame-load"
+    }
+  ],
+  "cookiesStored": [
+    {
+      "domain": "t-2y3rinv4m23tgrjvpl63iwk5na.lakehouse.localhost",
+      "sameSite": "None",
+      "partitionKey": {
+        "hasCrossSiteAncestor": false,
+        "topLevelSite": "https://lakehouse.localhost"
+      },
+      "secure": true,
+      "httpOnly": true
+    },
+    {
+      "domain": "k-2y3rinv4m23tgrjvpl63iwk5na.lakehouse.localhost",
+      "sameSite": "None",
+      "partitionKey": {
+        "hasCrossSiteAncestor": false,
+        "topLevelSite": "https://lakehouse.localhost"
+      },
+      "secure": true,
+      "httpOnly": true
+    },
+    {
+      "domain": "t-2y3rinv4m23tgrjvpl63iwk5na.lakehouse.localhost",
+      "sameSite": "None",
+      "partitionKey": {
+        "hasCrossSiteAncestor": true,
+        "topLevelSite": "https://ws-standin.localhost"
+      },
+      "secure": true,
+      "httpOnly": true
+    }
+  ],
+  "cellRanViaWebsocket": true,
+  "probe": {
+    "clipboardWrite": "ok",
+    "done": true,
+    "download": "clicked",
+    "downloadName": "allodium-spike-1795951444431.txt",
+    "permissionsPolicy": "clipboard-write=true,clipboard-read=true,fullscreen=true",
+    "windowOpen": "opened"
+  },
+  "downloadLanded": true,
+  "windowOpenNewHandle": true,
+  "fileInput": "upload.txt",
+  "reframeWithoutCode": "marimo-editor",
+  "noSessionDetect": [
+    {
+      "kind": "frame-src-set",
+      "spentCode": true
+    },
+    {
+      "kind": "frame-load"
+    },
+    {
+      "allodium": "spike",
+      "hasStorageAccess": "true",
+      "kind": "no-session"
+    }
+  ],
+  "allEvents": [
+    {
+      "got": true,
+      "kind": "popup-opened",
+      "t": 149
+    },
+    {
+      "kind": "popup-navigated",
+      "t": 362
+    },
+    {
+      "kind": "popup-closed-observed",
+      "t": 864
+    },
+    {
+      "kind": "kernel-signed-in",
+      "popupClosed": true,
+      "t": 3540
+    },
+    {
+      "kind": "frame-src-set",
+      "t": 5626
+    },
+    {
+      "kind": "frame-load",
+      "t": 6545
+    },
+    {
+      "kind": "frame-src-set",
+      "resume": true,
+      "t": 11696
+    },
+    {
+      "kind": "frame-load",
+      "t": 12015
+    },
+    {
+      "kind": "frame-src-set",
+      "spentCode": true,
+      "t": 13322
+    },
+    {
+      "kind": "frame-load",
+      "t": 13355
+    },
+    {
+      "allodium": "spike",
+      "hasStorageAccess": "true",
+      "kind": "no-session",
+      "t": 13356
+    }
+  ]
+}
