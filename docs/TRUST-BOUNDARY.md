@@ -54,14 +54,18 @@ plane, but it runs in your user's browser, and the browser fetches query
 results, catalog metadata and notebooks from the data plane directly, through
 the gateway: the workspace calls `<service>.<domain>`, whose CORS policy admits
 the workspace's origin and no other, and a notebook opens at its own tool host
-behind the same gateway. The control plane doesn't proxy any of it, and its
-servers never receive, store or log it. The one data-plane exchange it relays
-is the one that issues the workspace its access token, and that token is
-useless without a key the browser generated and can't export. Query text is
-your data too. Today the
-SQL editor keeps its history and worksheets in the browser's local storage,
-and hands a query to another page through the browser's session storage, never
-in a URL; Trino keeps recent queries in the coordinator's memory, in your
+behind the same gateway. The control plane doesn't proxy any of it, no link
+the workspace makes sends it there, and its servers never read, render, store
+or log it. The workspace's own pages carry catalog, schema, table and role
+names only in the URL's fragment, which the browser never sends; a bookmark
+saved from an older version of the workspace may still hold names in its
+path, which the server neither reads nor renders. The one data-plane exchange
+the control plane relays is the one that issues the workspace its access
+token, and that token is useless without a key the browser generated and
+can't export. Query text is your data too. Today the SQL editor keeps its
+history and worksheets in the browser's local storage, and every link into
+the editor hands it a query through the browser's session storage, never in
+a URL; Trino keeps recent queries in the coordinator's memory, in your
 cluster. What you trust us with is the code: the workspace's JavaScript is
 ours, served from our domain, and it sees what it renders, as any web UI does.
 A notebook's UI is the tool's own, served by its pod in your data plane from
