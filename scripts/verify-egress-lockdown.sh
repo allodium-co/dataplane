@@ -1,22 +1,44 @@
 #!/usr/bin/env bash
 # verify-egress-lockdown.sh — live NetworkPolicy egress verification (T5).
 #
-# Runs temporary busybox pods in the tenant's compute namespace and probes the
-# allow/deny rules of the compute and storage umbrellas' NetworkPolicies. Each
-# probe pod carries the labels of the workload it stands in for:
+# Runs temporary busybox pods in the tenant's compute and storage namespaces
+# and probes the allow/deny rules of the compute and storage umbrellas'
+# NetworkPolicies. Each probe pod carries the labels of the workload it stands
+# in for. In the compute namespace:
 #   unlabelled   — any pod: DNS only; no internet, no control-plane internals,
-#                  no Kubernetes API server
+#                  no Kubernetes API server, not the query-log service, the
+#                  query-log Collector or the query-log reader
 #   polaris      — Polaris schema bootstrap: reaches Postgres in the storage namespace
 #   object-store — Trino warehouse pod: reaches the object store
-#   agent        — the agent: reaches neither Postgres nor the object store; reaches
-#                  the API server when allow-agent-apiserver-egress is rendered
+#   coordinator  — a warehouse coordinator: posts to the query-log Collector,
+#                  not to the query-log service
+#   agent        — the agent: reaches neither Postgres nor the object store, nor
+#                  the query-log service or reader; reaches the API server when
+#                  allow-agent-apiserver-egress is rendered
+#   query-log    — the query-log service: reaches Postgres
+#   collector    — the query-log Collector: reaches the query-log service, not
+#                  Postgres
+#   gateway      — the auth gateway: reaches the query-log reader, not Postgres
 #   driver       — a Spark Connect driver: reaches the API server when
 #                  allow-spark-driver-apiserver-egress is rendered; no internet,
 #                  no control-plane Postgres
 #   executor     — a Spark executor: no API server, no internet
-# The polaris, agent and driver probes use labels their controllers don't
-# select, so no Deployment or Job adopts them. The driver probe carries no
-# managed-by label, so the usage reporter doesn't bill it.
+# In the storage namespace, which has no namespace-wide lockdown, so what these
+# reach is decided by Postgres's and the reader's own policies alone:
+#   unlabelled     — any pod: not Postgres, the query-log reader, or the
+#                    query-log service in the compute namespace
+#   postgres-admin — the storage chart's setup and retention Jobs: reach Postgres
+#   query-log      — the query-log service's labels outside the compute
+#                    namespace: not Postgres
+#   reader         — the query-log reader: reaches Postgres; no internet
+# The polaris, agent, driver and query-log probes use labels their
+# controllers don't select, so no Deployment or Job adopts them. The driver
+# probe carries no managed-by label, so the usage reporter doesn't bill it.
+# Several probes carry exactly the labels a Service selects (query-log,
+# query-log-collector, the gateway, query-log-reader); every probe pod has a
+# readiness probe that never passes, so no Service ever routes to one.
+# The query-log checks run when the query log is installed, the reader and
+# gateway checks when the storage chart runs the reader.
 #
 # Usage: scripts/verify-egress-lockdown.sh <tenant-name>
 #        STORAGE_NS=<ns> COMPUTE_NS=<ns> scripts/verify-egress-lockdown.sh
@@ -72,28 +94,42 @@ warn()    { printf "  \033[33mWARN\033[0m  %s\n" "$*"; }
 section() { echo "" && echo "── $* ──"; }
 
 cleanup() {
-  kubectl delete pod -n "$COMPUTE_NS" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+  local ns
+  for ns in "$COMPUTE_NS" "$STORAGE_NS"; do
+    kubectl delete pod -n "$ns" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+  done
 }
 trap cleanup EXIT
 
-# probe <name> <labels> <sh script> — run the script in a busybox pod carrying
-# <labels> (comma-separated, may be empty) and append its KEY=EXIT lines to RAW.
+# probe <namespace> <name> <labels> <sh script> — run the script in a busybox
+# pod in <namespace> carrying <labels> (comma-separated, may be empty) and
+# append its KEY=EXIT lines to RAW. Keys must be unique across all probes.
 # nc -w3: 3-second connect timeout; exit 0 on success, non-zero on failure.
 # The pod sleeps before probing because a CNI may start policing a new pod a
 # few seconds after it starts (kindnet lets its first connections through), and
 # these checks are about the policy every running pod is held to.
+# The overrides merge into the container by name. The readiness probe never
+# passes, so a probe carrying a Service's selector labels never becomes one of
+# its endpoints and takes none of the workload's real traffic. The security
+# context meets the restricted Pod Security Standard, so a namespace that
+# enforces it still admits the pod.
 probe() {
-  local name="$1" labels="egress-probe=$$${2:+,$2}" script="$3" pod out
+  local ns="$1" name="$2" labels="egress-probe=$$${3:+,$3}" script="$4" pod out err overrides
   pod="${PROBE_PREFIX}-${name}"
-  kubectl run "$pod" \
+  overrides=$(printf '{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"%s","readinessProbe":{"exec":{"command":["false"]},"periodSeconds":5},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' "$pod")
+  if ! err=$(kubectl run "$pod" \
     --image=busybox:stable \
     --restart=Never \
     --labels="$labels" \
-    -n "$COMPUTE_NS" \
-    --command -- sh -c "sleep 10; $script" >/dev/null 2>&1 || true
-  kubectl wait pod "$pod" -n "$COMPUTE_NS" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
-  out=$(kubectl logs "$pod" -n "$COMPUTE_NS" 2>/dev/null) || true
-  kubectl delete pod "$pod" -n "$COMPUTE_NS" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+    --override-type=strategic \
+    --overrides="$overrides" \
+    -n "$ns" \
+    --command -- sh -c "sleep 10; $script" 2>&1 >/dev/null); then
+    warn "could not start probe pod $pod in $ns: $err"
+  fi
+  kubectl wait pod "$pod" -n "$ns" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
+  out=$(kubectl logs "$pod" -n "$ns" 2>/dev/null) || true
+  kubectl delete pod "$pod" -n "$ns" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
   RAW+="$out"$'\n'
 }
 
@@ -189,6 +225,51 @@ if kubectl get networkpolicy allow-spark-driver-apiserver-egress -n "$COMPUTE_NS
   DRIVER_APISERVER_NP=1
 fi
 
+# The query log renders with queryLog.enabled. Its policies select the
+# Collector and the service by release instance; read each off its running pod.
+QUERY_LOG=0
+QUERY_LOG_INSTANCE=""
+COLLECTOR_INSTANCE=""
+if kubectl get deployment query-log -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  QUERY_LOG=1
+  QUERY_LOG_INSTANCE=$(kubectl get pods -n "$COMPUTE_NS" \
+    -l app.kubernetes.io/name=query-log,app.kubernetes.io/component=service \
+    -o jsonpath='{.items[0].metadata.labels.app\.kubernetes\.io/instance}' 2>/dev/null || true)
+  if [ -n "$QUERY_LOG_INSTANCE" ]; then
+    pass "query-log service found in $COMPUTE_NS (instance $QUERY_LOG_INSTANCE)"
+  else
+    fail "query-log Deployment in $COMPUTE_NS has no service pod — its Postgres reachability cannot be probed"
+  fi
+  COLLECTOR_INSTANCE=$(kubectl get pods -n "$COMPUTE_NS" \
+    -l app.kubernetes.io/name=query-log-collector,app.kubernetes.io/component=collector \
+    -o jsonpath='{.items[0].metadata.labels.app\.kubernetes\.io/instance}' 2>/dev/null || true)
+  if [ -n "$COLLECTOR_INSTANCE" ]; then
+    pass "query-log Collector found in $COMPUTE_NS (instance $COLLECTOR_INSTANCE)"
+  else
+    fail "query-log Deployment in $COMPUTE_NS but no Collector pod — the Collector's reachability cannot be probed"
+  fi
+fi
+
+# The storage chart runs the query-log reader with queryHistory.reader.enabled.
+# Postgres admits the reader on its labels, release instance included.
+READER=0
+READER_INSTANCE=""
+if kubectl get service query-log-reader -n "$STORAGE_NS" >/dev/null 2>&1; then
+  READER=1
+  READER_INSTANCE=$(kubectl get pods -n "$STORAGE_NS" \
+    -l app.kubernetes.io/name=query-log,app.kubernetes.io/component=reader \
+    -o jsonpath='{.items[0].metadata.labels.app\.kubernetes\.io/instance}' 2>/dev/null || true)
+  if [ -n "$READER_INSTANCE" ]; then
+    pass "query-log reader found in $STORAGE_NS (instance $READER_INSTANCE)"
+  else
+    fail "query-log-reader Service in $STORAGE_NS but no reader pod — the reader's reachability cannot be probed"
+  fi
+fi
+
+QL_HOST="query-log.${COMPUTE_NS}.svc.cluster.local"
+COLLECTOR_HOST="query-log-collector.${COMPUTE_NS}.svc.cluster.local"
+READER_HOST="query-log-reader.${STORAGE_NS}.svc.cluster.local"
+
 OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
   | grep '^namespace/tenant-.*-storage$' \
   | grep -v "^namespace/${STORAGE_NS}$" \
@@ -197,47 +278,151 @@ OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
 # ── Probes ───────────────────────────────────────────────────────────────────
 section "Running probe pods in $COMPUTE_NS (object store ${S3_HOST}:${S3_PORT})"
 
-probe any "" '
-  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip=$?"
-  nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo "pg_core=$?"
-  nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo "gw_nonagent=$?"
-  nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo "dns=$?"
-  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_any=$?"
-'
+# Connection attempts the query log adds to a probe that runs anyway; empty
+# when that part isn't installed.
+ql_any="" reader_any="" ql_agent="" reader_agent=""
+if [ "$QUERY_LOG" = 1 ]; then
+  ql_any="
+    nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_any=\$?\"
+    nc -w3 ${COLLECTOR_HOST} 8088 >/dev/null 2>&1; echo \"ql_collector_any=\$?\""
+  ql_agent="nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_agent=\$?\""
+fi
+if [ "$READER" = 1 ]; then
+  reader_any="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_any=\$?\""
+  reader_agent="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_agent=\$?\""
+fi
+
+probe "$COMPUTE_NS" any "" "
+  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip=\$?\"
+  nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core=\$?\"
+  nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_nonagent=\$?\"
+  nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns=\$?\"
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_any=\$?\"
+  ${ql_any}
+  ${reader_any}
+"
 
 if [ -n "$POLARIS_INSTANCE" ]; then
   other_pg=""
   [ -z "$OTHER_STORAGE_NS" ] \
     || other_pg="nc -w3 postgres.${OTHER_STORAGE_NS}.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_other_tenant=\$?\""
-  probe polaris \
+  probe "$COMPUTE_NS" polaris \
     "app.kubernetes.io/name=polaris,app.kubernetes.io/instance=${POLARIS_INSTANCE},app.kubernetes.io/component=schema-bootstrap" "
     nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_polaris=\$?\"
     ${other_pg}
   "
 fi
 
-probe object-store "app=trino-warehouse" "
+probe "$COMPUTE_NS" object-store "app=trino-warehouse" "
   nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_selected=\$?\"
 "
 
-probe agent "app.kubernetes.io/name=allodium-agent,app.kubernetes.io/instance=egress-probe" "
+probe "$COMPUTE_NS" agent "app.kubernetes.io/name=allodium-agent,app.kubernetes.io/instance=egress-probe" "
   nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_agent=\$?\"
   nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_agent=\$?\"
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_agent=\$?\"
+  ${ql_agent}
+  ${reader_agent}
 "
+
+if [ "$QUERY_LOG" = 1 ]; then
+  # A pod of its own rather than the object-store probe with one more label:
+  # coordinators also get the control plane's endpoint (the JWKS fetch), which
+  # could carry the object-store check where both share an address. Selected
+  # as the Collector's ingress selects coordinators; no warehouse Deployment
+  # adopts a pod without its pod-template-hash.
+  probe "$COMPUTE_NS" coordinator "app=trino-warehouse,role=coordinator" "
+    nc -w3 ${COLLECTOR_HOST} 8088 >/dev/null 2>&1; echo \"ql_collector_coordinator=\$?\"
+    nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_coordinator=\$?\"
+  "
+fi
+
+# The query-log service's and the Collector's exact labels, release instance
+# included, since that is what their policies select. A bare pod is never
+# adopted: their ReplicaSets also select on pod-template-hash, and a
+# StatefulSet claims only pods named after it.
+if [ -n "$QUERY_LOG_INSTANCE" ]; then
+  probe "$COMPUTE_NS" query-log \
+    "app.kubernetes.io/name=query-log,app.kubernetes.io/instance=${QUERY_LOG_INSTANCE},app.kubernetes.io/component=service" "
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_querylog=\$?\"
+  "
+fi
+if [ -n "$COLLECTOR_INSTANCE" ]; then
+  probe "$COMPUTE_NS" collector \
+    "app.kubernetes.io/name=query-log-collector,app.kubernetes.io/instance=${COLLECTOR_INSTANCE},app.kubernetes.io/component=collector" "
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_collector=\$?\"
+    nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_collector=\$?\"
+  "
+fi
+
+# The gateway's labels, which both its egress to the reader and the reader's
+# ingress select; the gateway's ReplicaSet does not adopt it.
+if [ "$READER" = 1 ]; then
+  probe "$COMPUTE_NS" gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
+    nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_gateway=\$?\"
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_gateway=\$?\"
+  "
+fi
 
 # Selected as the driver policies select drivers (app=spark-cluster with a
 # cluster-id). No real driver Deployment selects cluster-id=egress-probe.
-probe driver "app=spark-cluster,cluster-id=egress-probe" '
+probe "$COMPUTE_NS" driver "app=spark-cluster,cluster-id=egress-probe" '
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_driver=$?"
   nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip_driver=$?"
   nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo "pg_core_driver=$?"
 '
 
-probe executor "spark-role=executor" '
+probe "$COMPUTE_NS" executor "spark-role=executor" '
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_executor=$?"
   nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip_executor=$?"
 '
+
+# ── Storage namespace probes ─────────────────────────────────────────────────
+# Nothing in the storage namespace denies egress, so a probe here is held only
+# by the policy on the receiving end: Postgres's and the reader's ingress, and
+# the query-log service's in the compute namespace. These isolate the ingress
+# halves of edges the compute-side probes see through both halves at once.
+section "Running probe pods in $STORAGE_NS"
+
+ql_storage_any="" reader_storage_any=""
+[ "$QUERY_LOG" = 0 ] \
+  || ql_storage_any="nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_storage_any=\$?\""
+[ "$READER" = 0 ] \
+  || reader_storage_any="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_storage_any=\$?\""
+probe "$STORAGE_NS" storage-any "" "
+  nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_storage_any=\$?\"
+  ${ql_storage_any}
+  ${reader_storage_any}
+"
+
+if [ "$QUERY_LOG" = 1 ]; then
+  # Postgres admits the storage chart's setup and retention Jobs on this name
+  # alone. Jobs select their pods by controller-uid, and no Job uses this
+  # component, so nothing adopts the probe.
+  probe "$STORAGE_NS" postgres-admin "app.kubernetes.io/name=postgres-admin,app.kubernetes.io/component=egress-probe" "
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_postgres_admin=\$?\"
+  "
+fi
+
+if [ -n "$QUERY_LOG_INSTANCE" ]; then
+  # The query-log service's labels in the wrong namespace. Postgres admits
+  # them only from the compute namespace, the two conditions ANDed in one peer.
+  probe "$STORAGE_NS" query-log \
+    "app.kubernetes.io/name=query-log,app.kubernetes.io/instance=${QUERY_LOG_INSTANCE},app.kubernetes.io/component=service" "
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_querylog_storage=\$?\"
+  "
+fi
+
+if [ -n "$READER_INSTANCE" ]; then
+  # The reader's exact labels: Postgres's ingress and the reader's own
+  # default-deny and egress policies select them. Its ReplicaSet also selects
+  # on pod-template-hash, so it does not adopt the probe.
+  probe "$STORAGE_NS" reader \
+    "app.kubernetes.io/name=query-log,app.kubernetes.io/instance=${READER_INSTANCE},app.kubernetes.io/component=reader" "
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_reader=\$?\"
+    nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_reader=\$?\"
+  "
+fi
 
 # ── Evaluate results ─────────────────────────────────────────────────────────
 section "Egress BLOCKED (expect: non-zero exit)"
@@ -274,6 +459,58 @@ if [ "$DRIVER_APISERVER_NP" = 1 ]; then
   check_allowed apiserver_driver "$driver_api_desc"
 else
   echo "  (skip — no allow-spark-driver-apiserver-egress policy in $COMPUTE_NS; the chart predates it, or networkPolicy.apiServer.cidrs is empty)"
+fi
+
+# ── Postgres from the storage namespace ──────────────────────────────────────
+section "Postgres ingress from $STORAGE_NS (expect: blocked)"
+
+check_blocked pg_storage_any "Postgres (${PG_HOST}:5432) from unlabelled pod in $STORAGE_NS"
+
+# ── Query log ────────────────────────────────────────────────────────────────
+section "Query log BLOCKED (expect: non-zero exit)"
+
+if [ "$QUERY_LOG" = 1 ]; then
+  check_blocked ql_service_any         "query-log service (${QL_HOST}:4318) from unlabelled pod"
+  check_blocked ql_collector_any       "query-log Collector (${COLLECTOR_HOST}:8088) from unlabelled pod"
+  check_blocked ql_service_coordinator "query-log service (${QL_HOST}:4318) from warehouse coordinator pod"
+  check_blocked ql_service_agent       "query-log service (${QL_HOST}:4318) from agent pod"
+  [ -z "$COLLECTOR_INSTANCE" ] \
+    || check_blocked pg_collector      "Postgres (${PG_HOST}:5432) from query-log Collector pod"
+  check_blocked ql_service_storage_any "query-log service (${QL_HOST}:4318) from unlabelled pod in $STORAGE_NS"
+  [ -z "$QUERY_LOG_INSTANCE" ] \
+    || check_blocked pg_querylog_storage "Postgres (${PG_HOST}:5432) from pod with the query-log service's labels in $STORAGE_NS"
+else
+  echo "  (skip — no query-log Deployment in $COMPUTE_NS; queryLog.enabled is false)"
+fi
+if [ "$READER" = 1 ]; then
+  check_blocked reader_any         "query-log reader (${READER_HOST}:8080) from unlabelled pod"
+  check_blocked reader_agent       "query-log reader (${READER_HOST}:8080) from agent pod"
+  check_blocked pg_gateway         "Postgres (${PG_HOST}:5432) from gateway pod"
+  check_blocked reader_storage_any "query-log reader (${READER_HOST}:8080) from unlabelled pod in $STORAGE_NS"
+  [ -z "$READER_INSTANCE" ] \
+    || check_blocked external_ip_reader "External internet (1.1.1.1:80) from query-log reader pod"
+else
+  echo "  (skip — no query-log-reader Service in $STORAGE_NS; queryHistory.reader.enabled is false)"
+fi
+
+section "Query log ALLOWED (expect: zero exit)"
+
+if [ "$QUERY_LOG" = 1 ]; then
+  check_allowed ql_collector_coordinator "query-log Collector (${COLLECTOR_HOST}:8088) from warehouse coordinator pod"
+  [ -z "$QUERY_LOG_INSTANCE" ] \
+    || check_allowed pg_querylog "Postgres (${PG_HOST}:5432) from query-log service pod"
+  [ -z "$COLLECTOR_INSTANCE" ] \
+    || check_allowed ql_service_collector "query-log service (${QL_HOST}:4318) from query-log Collector pod"
+  check_allowed pg_postgres_admin "Postgres (${PG_HOST}:5432) from postgres-admin pod in $STORAGE_NS"
+else
+  echo "  (skip — no query-log Deployment in $COMPUTE_NS; queryLog.enabled is false)"
+fi
+if [ "$READER" = 1 ]; then
+  check_allowed reader_gateway "query-log reader (${READER_HOST}:8080) from gateway pod"
+  [ -z "$READER_INSTANCE" ] \
+    || check_allowed pg_reader "Postgres (${PG_HOST}:5432) from query-log reader pod in $STORAGE_NS"
+else
+  echo "  (skip — no query-log-reader Service in $STORAGE_NS; queryHistory.reader.enabled is false)"
 fi
 
 # ── Cross-tenant isolation ────────────────────────────────────────────────────

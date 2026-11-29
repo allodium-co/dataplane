@@ -246,11 +246,24 @@ verify-agent-rbac:
 
 # ---------------------------------------------------------------------------
 # verify-egress-lockdown — live T5 NetworkPolicy probe.
-# Runs temporary busybox pods in tenant-<TENANT>-compute and checks:
+# Runs temporary busybox pods in tenant-<TENANT>-compute and -storage and checks:
 #   BLOCKED: external internet, allodium-controlplane postgres and gRPC (non-agent pod)
 #   ALLOWED: kube-dns; Postgres in tenant-<TENANT>-storage from a Polaris pod;
 #            the object store from a pod the object-store policies select
 #   BLOCKED: Postgres and the object store from an agent pod
+#   BLOCKED: Postgres from an unlabelled pod in tenant-<TENANT>-storage
+#   With the query log installed:
+#   ALLOWED: Postgres from the query-log service; the query-log service from
+#            the Collector; the Collector from a warehouse coordinator;
+#            Postgres from a postgres-admin pod in the storage namespace
+#   BLOCKED: Postgres from the Collector, and from the query-log service's
+#            labels in the storage namespace; the query-log service from an
+#            unlabelled pod (both namespaces), a coordinator and the agent;
+#            the Collector from an unlabelled pod
+#   With the storage chart's query-log reader:
+#   ALLOWED: the reader from the gateway; Postgres from the reader
+#   BLOCKED: the reader from an unlabelled pod (both namespaces) and the
+#            agent; Postgres from the gateway; the internet from the reader
 #   BLOCKED: Postgres in other tenant-*-storage namespaces (when a second tenant exists)
 # The object store comes from S3_ENDPOINT in the environment:
 #   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
