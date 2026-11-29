@@ -1,8 +1,10 @@
-# What the kernel identity tests (images/marimo/tests) need, for the gate and
-# CI. cryptography and trino carry the same pins as requirements.txt, so the
-# tests exercise the versions the image ships; requests and urllib3 come in
-# through trino, as they do in the image. marimo and polars stay out: nothing
-# under test imports them.
+# What the tests under images/marimo/tests need, for the gate and CI.
+# cryptography, trino and marimo carry the same pins as requirements.txt, so
+# the tests exercise the versions the image ships; requests and urllib3 come
+# in through trino, as they do in the image. marimo is here because the theme
+# tests load the image's config and CSS through marimo's own config and page
+# code. polars stays out: nothing under test imports it.
 pytest==9.2.0
 cryptography==50.0.2
 trino==0.340.0
+marimo==0.26.0

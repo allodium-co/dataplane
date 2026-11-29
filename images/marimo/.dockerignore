@@ -3,3 +3,6 @@
 **/__pycache__/
 **/*.py[cod]
 **/.pytest_cache/
+# The theme generator reads a controlplane checkout; the image only needs the
+# CSS it wrote.
+theme/regenerate.py

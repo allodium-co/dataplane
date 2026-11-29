@@ -1,0 +1,10 @@
+# The marimo user config a tool session starts with. start.sh copies it to
+# marimo's user config path on the first start of a pod; marimo then saves the
+# user's own settings changes over that copy, never over this file.
+[display]
+# Light or dark follows the OS, as the workspace's palette has both.
+theme = "system"
+# The workspace's palette and fonts, generated from its design tokens by
+# regenerate.py. Only the user config can name custom CSS: marimo strips it
+# from a notebook's own config, so a notebook cannot inline files into the page.
+custom_css = ["/opt/allodium/marimo/allodium.css"]
