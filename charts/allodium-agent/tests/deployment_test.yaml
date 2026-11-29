@@ -95,6 +95,25 @@ tests:
             name: SPARK_SERVICE_ACCOUNT
             value: "custom-spark"
 
+  - it: QUERY_LOG_COLLECTOR_URL is empty by default, leaving the query log off
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUERY_LOG_COLLECTOR_URL
+            value: ""
+
+  - it: QUERY_LOG_COLLECTOR_URL carries compute.queryLogCollectorUrl
+    # The agent points every warehouse coordinator's HTTP event listener at it.
+    set:
+      compute.queryLogCollectorUrl: http://query-log-collector:8088/v1/trino/events
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUERY_LOG_COLLECTOR_URL
+            value: "http://query-log-collector:8088/v1/trino/events"
+
   - it: passes the control-plane CA Secret ref to warehouses for the JWKS fetch
     # The agent forwards only the Secret's name and key; warehouse coordinators
     # mount it as the trust store for Trino's live JWKS fetch.

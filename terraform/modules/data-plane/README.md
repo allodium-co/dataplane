@@ -28,6 +28,11 @@ control-plane credential.
   coordinators admit traffic only from the gateway and from warehouse pods,
   Polaris only from the gateway and the engines, and Valkey only from the
   gateway. See "Network policies" below.
+- The query log, part of the compute chart: an OpenTelemetry Collector that
+  records every finished Trino query as one log record, with a
+  PersistentVolumeClaim (`query-log-collector-queue`) for its disk queue.
+  Always installed; by default the record goes nowhere outside the cluster.
+  See "Query log" below.
 - No object store. You bring an S3-compatible store and a bucket; the
   catalog's warehouse location is `s3://<s3_bucket>`.
 - A ValidatingAdmissionPolicy and binding (cluster-scoped, named after the
@@ -266,6 +271,12 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. The port must be 443; the module rejects any other (see "Domain and TLS"). Tool pods may reach only the `ingress-nginx` namespace, which this module does not change, so the Service must run there; set this when it has another name. Empty: the kernel resolves `*.<dataplane_domain>` itself. |
 | `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
+| `query_log_exporters` | `{}` | Extra destinations for the query log, as `{ <exporter ID> = <config> }`: each key an OpenTelemetry Collector exporter ID (`type[/name]`, e.g. `splunk_hec/audit`, `otlp_http/siem`) from the contrib distribution, each config passed as given. Add `sending_queue = { enabled = true, storage = "file_storage/queue" }` to queue on disk. No credentials here: reference `query_log_exporter_env` as `$${env:NAME}`. `debug` and `otlp_http/query-log` are refused. Every destination receives your users' query text. See "Query log" below. |
+| `query_log_exporter_env` | `[]` | Environment variables for the Collector, each `{ name, secret_name, secret_key }` read from a Secret you create in the compute namespace, so an exporter's credential never lands in a ConfigMap. |
+| `query_log_egress` | `[]` | Egress for the Collector to reach those destinations, as `[{ cidrs, ports }]` (TCP). CIDR-only, like the other egress inputs; each entry needs at least one CIDR and one port. Only the Collector gets it. |
+| `query_log_metrics_namespaces` | `[]` | Namespaces whose pods may scrape the Collector's own metrics on port 8888, e.g. your Prometheus's. Needed to alert on dropped events. |
+| `query_log_queue_size_gib` | `2` | Size of the Collector's disk-queue PVC in GiB, at least 2. Size it for the destination outage you want to ride out. |
+| `query_log_storage_class` | `""` (`storage_class`) | StorageClass for the Collector's disk-queue PVC. Empty uses `storage_class`. |
 
 None of these defaults embed a secret — every credential-shaped input has no
 default and is marked sensitive.
@@ -396,6 +407,205 @@ The coordinator and Valkey policies are part of the gateway, not of the
 namespace lockdown, so they apply even if the chart's own lockdown is turned
 off. A NetworkPolicy can't tell one warehouse from another, so any
 warehouse's pods can reach any coordinator in the namespace.
+
+## Query log
+
+Every query a Trino warehouse finishes, successful or failed, is recorded as
+one OpenTelemetry log record. The agent configures each warehouse
+coordinator to post Trino's query-completed event to an OpenTelemetry
+Collector in the compute namespace; the agent itself never receives an
+event. The module always installs the Collector, so every query is recorded.
+
+**What a record holds:** the query text, the user, the warehouse ID, the
+catalog and schema, the statement type, the query ID, state, start and end
+time, the error type, code and message of a failed query, the rows returned,
+the rows and bytes read and written, and the tables read (the first 64, with
+a flag when there were more) and written. **What it doesn't:** query results,
+never; the record's body is emptied, so the query plan and Trino's other
+statistics aren't kept either. Queries run in Spark Connect clusters are not
+recorded yet.
+
+**Where it goes by default:** nowhere outside your cluster, and never to
+Allodium. The Collector's only exporter is `debug`, which writes the number of
+records it handled to the Collector's own pod log, never their content.
+
+The Collector accepts events without authentication, so only warehouse
+coordinators may reach its event port: a pod that could reach it could forge
+records. Like the coordinator and Valkey policies, this one applies even if
+the chart's own lockdown is turned off. The Collector itself may reach DNS,
+the compute namespace and the destinations you open with
+`query_log_egress`, nothing else.
+
+### Sending it somewhere
+
+Query text is your users' data, so a destination is your choice. Adding one
+takes three inputs: the exporter (`query_log_exporters`), its credential from
+a Secret you create in the compute namespace (`query_log_exporter_env`), and
+the egress the data plane's default-deny policy needs to reach it
+(`query_log_egress`, CIDR-only like the module's other egress inputs). For a
+Splunk HTTP Event Collector, for example:
+
+```hcl
+module "data_plane" {
+  # ...
+
+  query_log_exporters = {
+    "splunk_hec/audit" = {
+      endpoint      = "https://splunk.example.com:8088/services/collector"
+      token         = "$${env:SPLUNK_HEC_TOKEN}"
+      sending_queue = { enabled = true, storage = "file_storage/queue", sizer = "bytes", queue_size = 268435456, block_on_overflow = true }
+    }
+  }
+  query_log_exporter_env = [
+    { name = "SPLUNK_HEC_TOKEN", secret_name = "splunk-hec", secret_key = "token" },
+  ]
+  query_log_egress = [
+    { cidrs = ["198.51.100.20/32"], ports = [8088] },
+  ]
+}
+```
+
+- The exporter ID is `type[/name]`, and the type must be an exporter in the
+  `opentelemetry-collector-contrib` distribution (`otlp_http`, `splunk_hec`,
+  `elasticsearch`, ...). The config is passed to the Collector as given.
+- The Collector expands `${env:NAME}` when it starts. In HCL the `$` is
+  doubled, as above, so Terraform passes it through instead of interpolating
+  it. The config lands in a ConfigMap, so a credential never goes in it
+  directly.
+- The `splunk-hec` Secret is yours: create it in the compute namespace
+  before the apply (for example with a `kubernetes_secret` in your own root
+  module). The module neither creates nor reads it, and the Collector's pod
+  doesn't start without it.
+- The `sending_queue` line queues the exporter's records on the Collector's
+  disk, up to `queue_size` bytes, and holds back new events rather than
+  dropping them when full, like the chart's own exporters. Leave it out and
+  records waiting for the destination are held in memory and lost when the
+  Collector restarts. Keep `sizer = "bytes"`: without it the queue counts
+  requests, and its disk use has no bound. Every queue shares the one PVC,
+  and the chart's own two exporters may fill three quarters of it, so your
+  exporters' `queue_size` together must fit in the remaining quarter.
+
+### The disk queue
+
+Records an exporter hasn't delivered yet wait in a queue on a
+PersistentVolumeClaim, `query-log-collector-queue` (`query_log_queue_size_gib`,
+2 GiB by default, on `query_log_storage_class` or else `storage_class`), so a
+Collector restart or a destination outage doesn't lose them. The chart's
+own exporters each queue up to three eighths of it, measured in bytes, so
+long queries fill it only as fast as their size. A full queue
+doesn't drop a record: the Collector stops answering Trino until there is
+room, and Trino retries, for about five minutes, then drops the event (see
+below). Size the PVC for the outage you want to ride out. The PVC belongs to
+the compute release, so destroying the module deletes it, and any record
+still in it. Its StorageClass and size are fixed once it exists: changing
+`query_log_storage_class` or `storage_class`, or shrinking
+`query_log_queue_size_gib`, fails the next apply, and growing it needs a
+StorageClass with `allowVolumeExpansion`.
+
+The first upgrade to a version with the query log restarts every running
+warehouse once, onto a coordinator that sends its queries to the Collector,
+and ends the queries running on it.
+
+An event still waiting in a coordinator's retries is lost when that
+coordinator stops, with its warehouse or on a restart; nothing counts it.
+
+When one destination refuses a record that another already took, Trino gets
+an error and posts the event again, so a destination can see the same query
+twice. Deduplicate on `trino.query.id`.
+
+### Alerting on dropped events
+
+Trino retries an event the Collector doesn't accept for about five minutes
+(10 retries, with an exponential backoff capped at one minute) and then drops
+it. So a Collector that is down for longer than that loses queries, and so
+does one whose queue stays full that long. Alert on both.
+
+The Collector serves its own metrics at port 8888, port name `metrics`, on
+its pods (label `app.kubernetes.io/name: query-log-collector`) and its
+Service, `query-log-collector`. Only the namespaces in
+`query_log_metrics_namespaces` may scrape them, so add your Prometheus's.
+These metrics are the Collector's health, not records: they carry no query
+data.
+
+| Metric | Means |
+|---|---|
+| `otelcol_receiver_refused_log_records{receiver="webhook_event/trino"}` | Events the Collector refused: a malformed body, or the memory limiter under load. Trino retries them, then drops them. |
+| `otelcol_exporter_enqueue_failed_log_records` | Records that couldn't enter an exporter's queue: dropped. An exporter without `block_on_overflow` drops here when its queue is full. |
+| `otelcol_exporter_send_failed_log_records` | Records an exporter failed to send. |
+| `otelcol_exporter_queue_size`, `otelcol_exporter_queue_capacity` | How full each exporter's queue is, and how much it holds. |
+
+The counters have no `_total` suffix. The module doesn't install any alert:
+your monitoring stack is yours. With the Prometheus Operator, a PodMonitor
+and a PrometheusRule like these cover it (replace `monitoring` with your
+Prometheus's namespace and `allodium-dataplane-compute` with
+`compute_namespace`). Any dropped event is an incident, so that alert is
+critical:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: query-log-collector
+  namespace: monitoring
+spec:
+  namespaceSelector:
+    matchNames: [allodium-dataplane-compute]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: query-log-collector
+  podMetricsEndpoints:
+    - port: metrics
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: allodium-query-log
+  namespace: monitoring
+spec:
+  groups:
+    - name: allodium-query-log
+      rules:
+        - alert: QueryLogEventsDropped
+          expr: |
+            sum by (namespace) (increase(otelcol_receiver_refused_log_records{namespace="allodium-dataplane-compute", receiver="webhook_event/trino"}[5m])) > 0
+            or
+            sum by (namespace) (increase(otelcol_exporter_enqueue_failed_log_records{namespace="allodium-dataplane-compute"}[5m])) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: The query log refused or dropped events; finished queries may be missing from it.
+        - alert: QueryLogExportFailing
+          expr: |
+            sum by (namespace, exporter) (rate(otelcol_exporter_send_failed_log_records{namespace="allodium-dataplane-compute"}[5m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Query-log exporter {{ $labels.exporter }} has failed to send records for 10 minutes; they wait in its queue."
+        - alert: QueryLogQueueFilling
+          expr: |
+            max by (namespace, exporter) (otelcol_exporter_queue_size{namespace="allodium-dataplane-compute"})
+              / max by (namespace, exporter) (otelcol_exporter_queue_capacity{namespace="allodium-dataplane-compute"})
+              > 0.8
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Query-log exporter {{ $labels.exporter }}'s queue is over 80% full; once it is full, Trino's events wait and are dropped after about five minutes."
+        - alert: QueryLogCollectorDown
+          expr: |
+            up{namespace="allodium-dataplane-compute", pod=~"query-log-collector-.*"} == 0
+            or
+            absent(up{namespace="allodium-dataplane-compute", pod=~"query-log-collector-.*"})
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: The query-log Collector is down; Trino drops events it can't deliver after about five minutes.
+```
+
+`absent` also fires while no Collector pod is scraped at all, such as while
+its pod is Pending on its volume.
 
 ## Domain and TLS
 

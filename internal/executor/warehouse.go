@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/allodium-co/contract/clusterspec"
@@ -120,10 +121,20 @@ func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, er
 	if err != nil {
 		return warehouseAuth{}, err
 	}
-	if err := e.checkWarehouseSecrets(auth); err != nil {
+	if err := e.checkWarehouseAgentConfig(w.ID, auth); err != nil {
 		return warehouseAuth{}, err
 	}
 	return auth, nil
+}
+
+// checkWarehouseAgentConfig refuses agent config this warehouse could not
+// start under: a Secret its pods would reference but the config does not
+// name, or, with the query log on, an ID its events could not be tagged with.
+func (e *Executor) checkWarehouseAgentConfig(warehouseID string, auth warehouseAuth) error {
+	if err := e.checkWarehouseSecrets(auth); err != nil {
+		return err
+	}
+	return e.checkQueryLogWarehouseID(warehouseID)
 }
 
 // checkWarehouseSecrets refuses agent config whose warehouse pods would
@@ -397,6 +408,92 @@ func whCoordAuthConfig(coordConfig string, auth warehouseAuth) (string, map[stri
 	return coordConfig, extra
 }
 
+// whQueryLogListenerFile is the ConfigMap key, and the file name under
+// /etc/trino, of the coordinator's query-log event listener config.
+const whQueryLogListenerFile = "query-log-listener.properties"
+
+// whQueryLogWarehouseIDHeader carries the warehouse's ID on every event the
+// coordinator posts, so the Collector can attribute a query to its warehouse
+// without relying on anything in the event body Trino writes, whose node ID is
+// only a truncated prefix of the warehouse ID.
+const whQueryLogWarehouseIDHeader = "X-Allodium-Warehouse-Id"
+
+// whCoordQueryLogConfig appends the lines that make the coordinator load the
+// query-log event listener to coordConfig when QueryLogCollectorURL is set, and
+// returns the listener's config file as an extra ConfigMap entry. With no
+// Collector, coordConfig is returned untouched and the map is nil, so a
+// warehouse renders exactly as it does without the query log and a running
+// one is not restarted.
+//
+// The listener is Trino's built-in HTTP event listener (factory name "http"):
+// Trino itself posts each completed query, successful or failed, as JSON to the
+// Collector. The agent only writes this config; it never receives, reads or
+// forwards an event. Only the coordinator plans and finishes queries, so only
+// it emits query-completed events, and it is the only Trino pod the Collector
+// admits. Created events are off: an audit record per finished query is the
+// whole need. Trino 484 has no split events to turn off, and its listener
+// refuses to start on the defunct log-split property, which takes the
+// coordinator down with it, so every line here must be one it accepts.
+//
+// event.max-output-stage-size stops Trino attaching the output stage's plan
+// JSON to every event. That payload carries no audit field and runs to
+// hundreds of kilobytes on a CREATE TABLE AS, which only bloats each POST.
+//
+// The retry settings back off 1s, 2s, 4s ... capped at 1m over 10 retries,
+// about five minutes in all, which rides out a Collector restart; after that
+// Trino drops the event.
+func (e *Executor) whCoordQueryLogConfig(coordConfig, warehouseID string) (string, map[string]string) {
+	if e.cfg.QueryLogCollectorURL == "" {
+		return coordConfig, nil
+	}
+	coordConfig += "event-listener.config-files=/etc/trino/" + whQueryLogListenerFile + "\n" +
+		"event.max-output-stage-size=1kB\n"
+	listener := "event-listener.name=http\n" +
+		"http-event-listener.log-completed=true\n" +
+		"http-event-listener.log-created=false\n" +
+		"http-event-listener.connect-ingest-uri=" + e.cfg.QueryLogCollectorURL + "\n" +
+		"http-event-listener.connect-http-headers=" + whQueryLogWarehouseIDHeader + ":" + warehouseID + "\n" +
+		"http-event-listener.connect-retry-count=10\n" +
+		"http-event-listener.connect-retry-delay=1s\n" +
+		"http-event-listener.connect-backoff-base=2\n" +
+		"http-event-listener.connect-max-delay=1m\n"
+	return coordConfig, map[string]string{whQueryLogListenerFile: listener}
+}
+
+// whCoordQueryLogMounts is the coordinator's mount of the query-log listener
+// config: none without a Collector, matching whCoordQueryLogConfig.
+func (e *Executor) whCoordQueryLogMounts() []map[string]any {
+	if e.cfg.QueryLogCollectorURL == "" {
+		return nil
+	}
+	return []map[string]any{
+		{"name": "config", "mountPath": "/etc/trino/" + whQueryLogListenerFile, "subPath": whQueryLogListenerFile},
+	}
+}
+
+// labelValuePattern is what Kubernetes accepts as a label value, up to
+// maxLabelValueLen characters.
+var labelValuePattern = regexp.MustCompile(`^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$`)
+
+const maxLabelValueLen = 63
+
+// checkQueryLogWarehouseID refuses, with the query log on, a warehouse ID that
+// could not go into the listener's header list unaltered. Trino reads
+// connect-http-headers as comma-separated Name:value pairs, so an ID with a
+// comma or colon would be split into a wrong header or rejected. Every
+// warehouse ID is already a label value on its pods, which admits neither, so
+// this refuses only IDs the API server would reject anyway, before anything is
+// created.
+func (e *Executor) checkQueryLogWarehouseID(warehouseID string) error {
+	if e.cfg.QueryLogCollectorURL == "" {
+		return nil
+	}
+	if len(warehouseID) > maxLabelValueLen || !labelValuePattern.MatchString(warehouseID) {
+		return fmt.Errorf("warehouse id %q is not a valid Kubernetes label value, so it cannot tag the warehouse's query-log events", warehouseID)
+	}
+	return nil
+}
+
 // whAccessControlProperties pins the coordinator to Trino's built-in "default"
 // system access control: every operation is allowed except running as another
 // user and shutting a node down.
@@ -478,6 +575,9 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	// helper so the no-auth legacy path through this function is visibly
 	// unchanged by construction.
 	coordConfig, coordAuthData := whCoordAuthConfig(coordConfig, auth)
+	// The query log, likewise isolated so the path without a Collector is
+	// visibly unchanged.
+	coordConfig, queryLogData := e.whCoordQueryLogConfig(coordConfig, w.ID)
 
 	jvmConfig := func(heap int) string {
 		return fmt.Sprintf("-server\n-Xmx%dG\n-XX:InitialRAMPercentage=80\n-XX:MaxRAMPercentage=80\n"+
@@ -498,6 +598,8 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	for k, v := range coordAuthData {
 		data[k] = v
 	}
+	// Coordinator only, see buildWhCoordDeployment.
+	maps.Copy(data, queryLogData)
 	if hasWorkers {
 		wh := w.WorkerHeapSizeGb
 		if wh <= 0 {
@@ -557,6 +659,9 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 		{"name": "config", "mountPath": "/etc/trino/access-control.properties", "subPath": "access-control.properties"},
 	}
+	// Workers never get the query-log listener: only the coordinator emits
+	// query-completed events.
+	mounts = append(mounts, e.whCoordQueryLogMounts()...)
 	env := e.whPodEnv(auth)
 	if auth.enabled {
 		// Static JWKS mode: mount every `<kid>.pem` into KeyDir, where key-file's

@@ -1,0 +1,153 @@
+{{- if include "allodium-dataplane-compute.queryLog.enabled" . }}
+{{- $collector := .Values.queryLog.collector | default dict }}
+{{- $queue := $collector.queue | default dict }}
+{{- $config := include "allodium-dataplane-compute.queryLog.config" . }}
+# The query-log Collector's configuration: one pipeline, logs/audit, from
+# the warehouses' query-completed events to the exporters.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: query-log-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    {{- $config | nindent 4 }}
+---
+# The exporters' disk queue. Accepted events wait here until their exporter
+# delivers them, through a restart or while a destination is unreachable.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: query-log-collector-queue
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- /* Empty uses the cluster's default StorageClass. */}}
+  {{- with $queue.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $queue.size | default "2Gi" | quote }}
+---
+# Receives every finished query's event from the warehouse coordinators and
+# exports it as a log record.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: query-log-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Never two at once: the queue is one ReadWriteOnce volume, and two
+  # Collectors on one queue would each deliver or lose the other's records.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 8 }}
+      annotations:
+        # Rolls the pod when the config changes; the Collector reads it only
+        # at startup.
+        checksum/config: {{ $config | sha256sum }}
+    spec:
+      # The Collector talks to no Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-compute.queryLog.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        # The image's own user and group.
+        runAsUser: 10001
+        runAsGroup: 10001
+        # Makes the queue volume writable by that group.
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: collector
+          image: {{ required "queryLog.collector.image is required" $collector.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config=/etc/otelcol/config.yaml
+          {{- with $collector.extraEnv }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: trino-events
+              containerPort: 8088
+              protocol: TCP
+            - name: metrics
+              containerPort: 8888
+              protocol: TCP
+            - name: health
+              containerPort: 13133
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($collector.resources | default dict) | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+            - name: queue
+              mountPath: /var/lib/otelcol/queue
+      volumes:
+        - name: config
+          configMap:
+            name: query-log-collector
+        - name: queue
+          persistentVolumeClaim:
+            claimName: query-log-collector-queue
+---
+# Where warehouses post their events (trino-events) and where a scraper
+# reads the Collector's own metrics (metrics). Who may reach either is
+# decided by networkpolicies.yaml #17.
+apiVersion: v1
+kind: Service
+metadata:
+  name: query-log-collector
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 4 }}
+  ports:
+    - name: trino-events
+      port: 8088
+      targetPort: trino-events
+      protocol: TCP
+    - name: metrics
+      port: 8888
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

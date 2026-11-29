@@ -492,3 +492,134 @@ variable "catalog_admin_group" {
     error_message = "catalog_admin_group must not be service_admin, ALL, trino-catalog-reader or spark-catalog-writer: those names are Polaris or data-plane principal roles, and the group's members would get them."
   }
 }
+
+# The query log. Every finished Trino query is recorded by an OpenTelemetry
+# Collector in the compute namespace, always: no input turns it off. By
+# default the record goes nowhere outside the cluster. These inputs add
+# destinations (exporters, the credentials they read from your Secrets, and
+# the egress they need), let your Prometheus scrape the Collector's own
+# metrics, and size its disk queue. They go to the compute chart's queryLog
+# block, which renders the Collector from them.
+
+variable "query_log_exporters" {
+  description = <<-EOT
+    Extra destinations for the query log, as { <exporter ID> = <config> }, added to the Collector's one pipeline beside its own. Each key is an OpenTelemetry Collector exporter ID, type[/name], e.g. "otlp_http/siem" or "splunk_hec/audit", of an exporter in the opentelemetry-collector-contrib distribution; "debug" and "otlp_http/query-log" are the Collector's own and are refused. Each config is passed to the Collector as given. Add
+      sending_queue = { enabled = true, storage = "file_storage/queue" }
+    to queue on the Collector's disk like its own exporters do; without it, records waiting for the destination are held in memory and lost on a restart. The config lands in a ConfigMap: never put a credential in it. Reference an environment variable from query_log_exporter_env as $${env:NAME} instead, with the $ doubled in an HCL string ("$$${env:NAME}") so Terraform passes it through rather than interpolating it. Each destination also needs its addresses in query_log_egress. Every record carries the query's text, so each destination receives your users' SQL. Empty (the default): the record goes nowhere outside the cluster.
+  EOT
+  type        = any
+  default     = {}
+  nullable    = false
+
+  validation {
+    condition     = can(keys(var.query_log_exporters))
+    error_message = "query_log_exporters must be a map of exporter ID to exporter config, e.g. { \"otlp_http/siem\" = { endpoint = \"https://siem.example.com:4318\" } }."
+  }
+
+  validation {
+    # The Collector's component ID: a type of letters, digits and '_' starting
+    # with a letter, then an optional /name without spaces or another '/'.
+    condition     = alltrue([for id in try(keys(var.query_log_exporters), []) : can(regex("^[a-zA-Z][0-9a-zA-Z_]{0,62}(/[^/\\s]+)?$", id))])
+    error_message = "Each query_log_exporters key must be an OpenTelemetry Collector exporter ID, type[/name], e.g. otlp_http/siem or splunk_hec/audit: the type starts with a letter and holds letters, digits and '_', the name has no spaces or '/'."
+  }
+
+  validation {
+    condition     = length(setintersection(toset(try(keys(var.query_log_exporters), [])), toset(["debug", "otlp_http/query-log"]))) == 0
+    error_message = "query_log_exporters must not use the IDs debug or otlp_http/query-log: the Collector renders those itself. Give yours another name, e.g. debug/custom."
+  }
+}
+
+variable "query_log_exporter_env" {
+  description = "Environment variables for the query-log Collector, each read from a key of a Secret you create in compute_namespace, so query_log_exporters can reference a credential as \"$${env:NAME}\" without it landing in a ConfigMap. Each entry is { name, secret_name, secret_key }, e.g. [{ name = \"SPLUNK_HEC_TOKEN\", secret_name = \"splunk-hec\", secret_key = \"token\" }]. The Secret must exist before the Collector starts, or its pod does not start; the module neither creates nor reads it."
+  type = list(object({
+    name        = string
+    secret_name = string
+    secret_key  = string
+  }))
+  default  = []
+  nullable = false
+
+  validation {
+    # The Collector expands ${env:NAME} only for names of this shape.
+    condition     = alltrue([for e in var.query_log_exporter_env : can(regex("^[A-Za-z_][A-Za-z0-9_]*$", e.name))])
+    error_message = "Each query_log_exporter_env name must be an environment variable name the Collector can expand: letters, digits and '_', not starting with a digit, e.g. SPLUNK_HEC_TOKEN."
+  }
+
+  validation {
+    condition     = length(distinct([for e in var.query_log_exporter_env : e.name])) == length(var.query_log_exporter_env)
+    error_message = "Each query_log_exporter_env name must be unique."
+  }
+
+  validation {
+    condition     = alltrue([for e in var.query_log_exporter_env : length(e.secret_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", e.secret_name))])
+    error_message = "Each query_log_exporter_env secret_name must be a valid Kubernetes Secret name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+
+  validation {
+    condition     = alltrue([for e in var.query_log_exporter_env : can(regex("^[-._a-zA-Z0-9]{1,253}$", e.secret_key))])
+    error_message = "Each query_log_exporter_env secret_key must be a Secret data key: 1-253 characters of letters, digits, '-', '_' and '.'."
+  }
+}
+
+variable "query_log_egress" {
+  description = "Where the query-log Collector may connect to reach the destinations in query_log_exporters, as a list of { cidrs, ports } (TCP), e.g. [{ cidrs = [\"198.51.100.20/32\"], ports = [443] }]. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so list the addresses each destination's host resolves to. Only the Collector gets this egress. Empty (the default): the Collector reaches nothing outside the compute namespace."
+  type = list(object({
+    cidrs = list(string)
+    ports = list(number)
+  }))
+  default  = []
+  nullable = false
+
+  validation {
+    # An egress rule with no addresses or no ports allows every address or
+    # every port, so neither list may be empty.
+    condition     = alltrue([for r in var.query_log_egress : length(r.cidrs) > 0 && length(r.ports) > 0])
+    error_message = "Each query_log_egress entry must list at least one CIDR and one port: an empty list would open the Collector's egress to every address or every port."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for r in var.query_log_egress : [for c in r.cidrs : can(cidrhost(c, 0))]]))
+    error_message = "Each query_log_egress CIDR must be an IPv4 or IPv6 CIDR, e.g. 198.51.100.20/32 or fd00::20/128."
+  }
+
+  validation {
+    condition     = alltrue(flatten([for r in var.query_log_egress : [for p in r.ports : p >= 1 && p <= 65535 && floor(p) == p]]))
+    error_message = "Each query_log_egress port must be a whole number between 1 and 65535."
+  }
+}
+
+variable "query_log_metrics_namespaces" {
+  description = "Namespaces whose pods may scrape the query-log Collector's own metrics on port 8888, e.g. [\"monitoring\"] for the namespace your Prometheus runs in. Those metrics count refused, failed and queued records, which is how you alert on dropped events (see README.md, \"Query log\"). Only the metrics port is opened, never the port that takes events. Empty (the default): nothing may scrape them."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for n in var.query_log_metrics_namespaces : can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", n))])
+    error_message = "Each query_log_metrics_namespaces entry must be a namespace name: a DNS-1123 label of 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "query_log_queue_size_gib" {
+  description = "Size in GiB of the PersistentVolumeClaim the query-log Collector queues records on while a destination is unreachable or the Collector restarts. At least 2. The chart's own exporters may each fill three eighths of it; once they are full, Trino's events wait and are dropped after about five minutes. Size it for the longest destination outage you want to ride out, and add room for any queue you give an exporter in query_log_exporters."
+  type        = number
+  default     = 2
+  nullable    = false
+
+  validation {
+    condition     = var.query_log_queue_size_gib >= 2 && floor(var.query_log_queue_size_gib) == var.query_log_queue_size_gib
+    error_message = "query_log_queue_size_gib must be a whole number of GiB, at least 2."
+  }
+}
+
+variable "query_log_storage_class" {
+  description = "StorageClass for the query-log Collector's queue volume. Empty (the default): storage_class, the class of the module's other PVCs, which is the cluster default when that is empty too."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.query_log_storage_class == "" || (length(var.query_log_storage_class) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.query_log_storage_class)))
+    error_message = "query_log_storage_class must be empty or a StorageClass name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+}

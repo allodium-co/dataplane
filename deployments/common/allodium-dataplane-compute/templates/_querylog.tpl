@@ -1,0 +1,267 @@
+{{- /*
+Helpers shared by the query log's templates (query-log-*.yaml).
+
+Every finished Trino query, successful or failed, becomes one OpenTelemetry
+log record inside this namespace. Each warehouse coordinator POSTs Trino's
+query-completed event to the Collector (Trino's HTTP event listener, which
+the agent configures on the warehouses it starts); the Collector maps it to
+the database semantic-convention attributes and exports it. Query text is
+customer data, so the record never leaves the cluster unless the customer
+adds an exporter, and the agent never sees an event: the coordinators post
+straight to the Collector.
+
+Audit records and operations telemetry never share a pipeline. The Collector
+has exactly one, logs/audit; its own health metrics are its internal
+telemetry, scraped from :8888, not a second pipeline.
+*/ -}}
+
+{{- /*
+"true" when the Collector renders, "" otherwise. It renders only when
+queryLog.enabled is true and the agent is enabled: without the agent there
+are no warehouses, so nothing would post to it.
+
+The agent's values are read defensively: a disabled subchart contributes no
+defaults.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.enabled" -}}
+{{- $ql := .Values.queryLog | default dict -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- if and $ql.enabled $agent.enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Pod labels. The query-log NetworkPolicies select the Collector on exactly
+these, so they are part of the chart's contract, not decoration.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.labels" -}}
+app.kubernetes.io/name: query-log-collector
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: collector
+{{- end -}}
+
+{{- /*
+Where warehouses post their events: the Collector's Service, in the same
+namespace as every warehouse, on the receiver's port and path in the config
+below. allodium-agent.compute.queryLogCollectorUrl must equal it; see
+queryLog.check.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.serviceUrl" -}}
+http://query-log-collector:8088/v1/trino/events
+{{- end -}}
+
+{{- /*
+Fails the render when the agent would point warehouses somewhere the chart
+does not serve; renders nothing otherwise. Helm can't hand one value to a
+subchart from the umbrella's, so every caller sets both, and a mismatch fails
+quietly at runtime: Trino posts every event to a URL nothing answers and
+drops it, so the query log stays empty with no error anywhere a user looks.
+
+With the Collector rendered, allodium-agent.compute.queryLogCollectorUrl must
+equal serviceUrl. Without it, the agent's URL must be empty, which turns the
+warehouses' event listener off. With the agent disabled there are no
+warehouses and nothing to agree on.
+
+Also fails when an extra exporter reuses a name the chart renders itself, so
+the config never carries the same key twice.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.check" -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- if $agent.enabled -}}
+{{- $agentUrl := ($agent.compute | default dict).queryLogCollectorUrl | default "" | toString -}}
+{{- $want := include "allodium-dataplane-compute.queryLog.serviceUrl" . -}}
+{{- if include "allodium-dataplane-compute.queryLog.enabled" . -}}
+{{- if ne $agentUrl $want -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.queryLogCollectorUrl %q must equal %q, the query-log Collector's Service. Warehouses post every finished query's event to the agent's URL, so any other value sends them where nothing answers and every event is dropped. Set it to %q, or set queryLog.enabled to false and the agent's URL to empty." $agentUrl $want $want) -}}
+{{- end -}}
+{{- $collector := (.Values.queryLog | default dict).collector | default dict -}}
+{{- range $name := keys ($collector.extraExporters | default dict) | sortAlpha -}}
+{{- if has $name (list "debug" "otlp_http/query-log") -}}
+{{- fail (printf "allodium-dataplane-compute: queryLog.collector.extraExporters has an exporter named %q, a name the chart renders itself. Give it another name, such as %q." $name (printf "%s/custom" (splitList "/" $name | first))) -}}
+{{- end -}}
+{{- end -}}
+{{- else if $agentUrl -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.queryLogCollectorUrl is %q but queryLog.enabled is false, so no Collector renders. Warehouses would post every finished query's event to a Service that does not exist and drop it. Set allodium-agent.compute.queryLogCollectorUrl to empty, or queryLog.enabled to true." $agentUrl) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The exporters the audit pipeline sends to, as a list of names, in a stable
+order: the chart's own (debug, then otlp_http/query-log when
+queryLog.service.endpoint is set), then queryLog.collector.extraExporters by
+name.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.exporterNames" -}}
+{{- $ql := .Values.queryLog | default dict -}}
+{{- $collector := $ql.collector | default dict -}}
+{{- $names := list "debug" -}}
+{{- if ($ql.service | default dict).endpoint -}}
+{{- $names = append $names "otlp_http/query-log" -}}
+{{- end -}}
+{{- range $name := keys ($collector.extraExporters | default dict) | sortAlpha -}}
+{{- $names = append $names $name -}}
+{{- end -}}
+{{- toJson $names -}}
+{{- end -}}
+
+{{- /*
+Pull secrets for the Collector pod: allodium-agent.imagePullSecrets plus
+queryLog.collector.imagePullSecrets. A customer who mirrors the platform's
+images into one private registry configures its pull secret once, on the
+agent, and the Collector pulls from the same place; a list here is added to
+the agent's, never swapped in. Renders nothing when neither is set.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.imagePullSecrets" -}}
+{{- $own := ((.Values.queryLog | default dict).collector | default dict).imagePullSecrets | default list -}}
+{{- $agent := ((index .Values "allodium-agent") | default dict).imagePullSecrets | default list -}}
+{{- with (concat $agent $own | uniq) }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+The Collector's configuration, as YAML text. The comments stay in the
+rendered ConfigMap on purpose, for whoever reads the live config.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.config" -}}
+{{- $ql := .Values.queryLog | default dict -}}
+{{- $collector := $ql.collector | default dict -}}
+{{- $endpoint := ($ql.service | default dict).endpoint | default "" -}}
+{{- /*
+  OTTL has no loop and no function that maps over a slice, so the input
+  tables are copied one statement per index, up to this many. A query that
+  read more keeps the first ones and is marked truncated.
+*/ -}}
+{{- $tablesReadMax := 64 -}}
+{{- /*
+  The disk queue every chart exporter sends through, sized in bytes so it
+  holds as many events as the volume can, whatever their size; a count of
+  requests would fill at a thousand queries however small they are. Full,
+  it blocks rather than drops: the request to the receiver waits, and Trino
+  retries an event it gets no answer for.
+*/ -}}
+{{- $maxBytes := ($collector.queue | default dict).maxBytes | default 805306368 | int64 -}}
+{{- $sendingQueue := printf "sending_queue:\n  enabled: true\n  storage: file_storage/queue\n  sizer: bytes\n  queue_size: %d\n  block_on_overflow: true" $maxBytes -}}
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  # The exporters' sending queues live here, on the PersistentVolumeClaim, so
+  # a restart or an unreachable destination doesn't lose accepted events.
+  file_storage/queue:
+    directory: /var/lib/otelcol/queue
+    create_directory: true
+receivers:
+  webhook_event/trino:
+    endpoint: 0.0.0.0:8088
+    path: /v1/trino/events
+    health_path: /health
+    # Copies the warehouse's ID header onto the record. The regex is what
+    # admits a header at all: without it no header is copied, and it admits
+    # this one only.
+    convert_headers_to_attributes: true
+    header_attribute_regex: "(?i)^x-allodium-warehouse-id$"
+    # 16 MiB. The receiver's default answers 400 to bodies above roughly
+    # 100 KB, a CREATE TABLE AS event alone runs to about 200 KB, and Trino
+    # drops an event it got a 4xx for instead of retrying it.
+    max_request_body_size: 16777216
+processors:
+  # First, so an overloaded Collector refuses events (Trino retries them)
+  # before it parses any. No batch processor: it would hold records in
+  # memory, outside the disk queue, where a restart loses them.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+  # Maps Trino's query-completed event to the database semantic conventions.
+  # error_mode propagate: a body that is not JSON fails the request (HTTP
+  # 500, counted in otelcol_receiver_refused_log_records), so Trino retries
+  # it rather than a half-mapped record being stored. The body is emptied at
+  # the end: the plan and statistics never land in the record, only the
+  # attributes set here. Query results are never in the event at all.
+  transform/trino:
+    error_mode: propagate
+    log_statements:
+      - 'set(log.cache, ParseJSON(log.body))'
+      - 'set(resource.attributes["service.name"], "trino")'
+      - 'set(log.attributes["db.system.name"], "trino")'
+      - 'set(log.attributes["db.query.text"], log.cache["metadata"]["query"]) where log.cache["metadata"]["query"] != nil'
+      - 'set(log.attributes["db.operation.name"], log.cache["metadata"]["updateType"]) where log.cache["metadata"]["updateType"] != nil'
+      - 'set(log.attributes["db.operation.name"], log.cache["context"]["queryType"]) where log.attributes["db.operation.name"] == nil and log.cache["context"]["queryType"] != nil'
+      - 'set(log.attributes["db.namespace"], Concat([log.cache["context"]["catalog"], log.cache["context"]["schema"]], ".")) where log.cache["context"]["catalog"] != nil and log.cache["context"]["schema"] != nil'
+      - 'set(log.attributes["trino.query.id"], log.cache["metadata"]["queryId"]) where log.cache["metadata"]["queryId"] != nil'
+      - 'set(log.attributes["trino.query.state"], log.cache["metadata"]["queryState"]) where log.cache["metadata"]["queryState"] != nil'
+      - 'set(log.attributes["trino.query.type"], log.cache["context"]["queryType"]) where log.cache["context"]["queryType"] != nil'
+      - 'set(log.attributes["user.name"], log.cache["context"]["user"]) where log.cache["context"]["user"] != nil'
+      - 'set(log.attributes["allodium.warehouse.id"], log.attributes["header.X-Allodium-Warehouse-Id"][0]) where log.attributes["header.X-Allodium-Warehouse-Id"] != nil'
+      - 'set(log.attributes["trino.query.start_time"], log.cache["createTime"]) where log.cache["createTime"] != nil'
+      - 'set(log.attributes["trino.query.end_time"], log.cache["endTime"]) where log.cache["endTime"] != nil'
+      - 'set(log.time, Time(log.cache["endTime"], "%Y-%m-%dT%H:%M:%S.%sZ")) where log.cache["endTime"] != nil'
+      - 'set(log.severity_number, SEVERITY_NUMBER_INFO)'
+      - 'set(log.severity_text, "INFO")'
+      - 'set(log.severity_number, SEVERITY_NUMBER_ERROR) where log.cache["failureInfo"] != nil'
+      - 'set(log.severity_text, "ERROR") where log.cache["failureInfo"] != nil'
+      - 'set(log.attributes["error.type"], log.cache["failureInfo"]["errorCode"]["name"]) where log.cache["failureInfo"]["errorCode"]["name"] != nil'
+      - 'set(log.attributes["db.response.status_code"], String(log.cache["failureInfo"]["errorCode"]["code"])) where log.cache["failureInfo"]["errorCode"]["code"] != nil'
+      - 'set(log.attributes["trino.error.message"], log.cache["failureInfo"]["failureMessage"]) where log.cache["failureInfo"]["failureMessage"] != nil'
+      - 'set(log.attributes["db.response.returned_rows"], Int(log.cache["statistics"]["outputRows"])) where log.cache["statistics"]["outputRows"] != nil'
+      - 'set(log.attributes["trino.query.output_bytes"], Int(log.cache["statistics"]["outputBytes"])) where log.cache["statistics"]["outputBytes"] != nil'
+      - 'set(log.attributes["trino.query.read_rows"], Int(log.cache["statistics"]["processedInputRows"])) where log.cache["statistics"]["processedInputRows"] != nil'
+      - 'set(log.attributes["trino.query.read_bytes"], Int(log.cache["statistics"]["processedInputBytes"])) where log.cache["statistics"]["processedInputBytes"] != nil'
+      - 'set(log.attributes["trino.query.written_rows"], Int(log.cache["statistics"]["writtenRows"])) where log.cache["statistics"]["writtenRows"] != nil'
+      - 'set(log.attributes["trino.query.written_bytes"], Int(log.cache["statistics"]["writtenBytes"])) where log.cache["statistics"]["writtenBytes"] != nil'
+      - 'set(log.attributes["trino.query.tables_written"], [Concat([log.cache["ioMetadata"]["output"]["catalogName"], log.cache["ioMetadata"]["output"]["schema"], log.cache["ioMetadata"]["output"]["table"]], ".")]) where log.cache["ioMetadata"]["output"] != nil'
+      - 'set(log.attributes["trino.query.tables_read"], []) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > 0'
+      {{- range $i := until $tablesReadMax }}
+      - 'append(log.attributes["trino.query.tables_read"], Concat([log.cache["ioMetadata"]["inputs"][{{ $i }}]["catalogName"], log.cache["ioMetadata"]["inputs"][{{ $i }}]["schema"], log.cache["ioMetadata"]["inputs"][{{ $i }}]["table"]], ".")) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > {{ $i }}'
+      {{- end }}
+      - 'set(log.attributes["trino.query.tables_read_truncated"], true) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > {{ $tablesReadMax }}'
+      - 'delete_key(log.attributes, "header.X-Allodium-Warehouse-Id")'
+      - 'set(log.body, "")'
+# Every exporter the chart renders queues on disk (file_storage/queue).
+exporters:
+  # Writes to the Collector's own pod log. basic prints counts only; detailed
+  # prints every record, query text included, into a log a cluster log agent
+  # typically ships off to an operations platform.
+  debug:
+    verbosity: {{ (($collector.debug | default dict).verbosity | default "basic") | quote }}
+    {{- $sendingQueue | nindent 4 }}
+  {{- with $endpoint }}
+  # The query-log service, inside the cluster.
+  otlp_http/query-log:
+    endpoint: {{ . | quote }}
+    # Retry for as long as the service is down instead of the default five
+    # minutes, after which a record is dropped. The disk queue holds what
+    # arrives meanwhile.
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 0s
+    {{- $sendingQueue | nindent 4 }}
+  {{- end }}
+  {{- $extra := $collector.extraExporters | default dict }}
+  {{- range $name := keys $extra | sortAlpha }}
+  {{ $name | quote }}:
+    {{- toYaml (index $extra $name) | nindent 4 }}
+  {{- end }}
+service:
+  extensions: [health_check, file_storage/queue]
+  # The Collector's own health, including refused and failed log records:
+  # the surface to alert on dropped events. Never a pipeline of its own, so
+  # operations telemetry and audit records stay apart.
+  telemetry:
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    logs/audit:
+      receivers: ["webhook_event/trino"]
+      processors: ["memory_limiter", "transform/trino"]
+      exporters: {{ include "allodium-dataplane-compute.queryLog.exporterNames" . }}
+{{- end -}}

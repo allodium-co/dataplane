@@ -11,6 +11,7 @@ package bootstrap
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 
@@ -202,12 +203,19 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	if err != nil {
 		return executor.Config{}, fmt.Errorf("invalid TOOL_CATALOG: %w", err)
 	}
+	queryLogCollectorURL, err := envHTTPURL(getenv, "QUERY_LOG_COLLECTOR_URL")
+	if err != nil {
+		return executor.Config{}, err
+	}
 
 	return executor.Config{
 		SparkImage:           getenv("SPARK_IMAGE"),
 		SparkImagePullPolicy: sparkPullPolicy,
 		SparkServiceAccount:  getenv("SPARK_SERVICE_ACCOUNT"),
 		TrinoImage:           getenv("TRINO_IMAGE"),
+		// Where warehouse coordinators post their completed queries. Unset
+		// leaves the query log off and warehouses rendered without it.
+		QueryLogCollectorURL: queryLogCollectorURL,
 		IcebergRestURL:       getenv("ICEBERG_REST_URL"),
 		// The agent gets only the name and keys of the catalog credentials
 		// Secret and puts secretKeyRefs to them into the compute pods; it
@@ -335,6 +343,23 @@ func envPullPolicy(getenv func(string) string, key string) (string, error) {
 	v := getenv(key)
 	if v != "" && !slices.Contains(executor.ValidImagePullPolicies, v) {
 		return "", fmt.Errorf("invalid image pull policy env var %s=%q: want one of %v", key, v, executor.ValidImagePullPolicies)
+	}
+	return v, nil
+}
+
+// envHTTPURL reads an optional env var holding an absolute http or https URL
+// with a host. Unset or empty is returned as empty. Anything else is an error
+// at startup: the agent only hands such a URL to the pods it creates and never
+// dials it, so a bad value would otherwise show up only as those pods failing
+// to reach it, for QUERY_LOG_COLLECTOR_URL as query-log events silently dropped.
+func envHTTPURL(getenv func(string) string, key string) (string, error) {
+	v := getenv(key)
+	if v == "" {
+		return "", nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid env var %s=%q: want an absolute http or https URL with a host", key, v)
 	}
 	return v, nil
 }

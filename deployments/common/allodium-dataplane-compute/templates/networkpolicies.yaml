@@ -39,6 +39,10 @@ is.
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #6b,
        #9c, #11, #13, #14, #15 and #16 depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- /* "true" when the query-log Collector renders (see _querylog.tpl). #17
+       and #17b depend on it. */}}
+{{- $queryLog := include "allodium-dataplane-compute.queryLog.enabled" . }}
+{{- $queryLogValues := .Values.queryLog | default dict }}
 {{- /* Where the ingress controller runs: the gateway's only source (#6b) and
        a tool pod's only egress destination besides DNS (#16). */}}
 {{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
@@ -89,10 +93,11 @@ spec:
 #     pods on the kernel IdP route), spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
 #     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
-#     Polaris server allow (#14), the agent's xDS allow (#15) and the tool
-#     session allow (#16). The Polaris subchart's own policy is off in this
-#     umbrella (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13,
-#     #15 and #16 render only with the gateway. Any new pod that takes traffic from
+#     Polaris server allow (#14), the agent's xDS allow (#15), the tool
+#     session allow (#16) and the query-log Collector allow (#17). The
+#     Polaris subchart's own policy is off in this umbrella
+#     (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13, #15 and #16
+#     render only with the gateway, #17 only with the Collector. Any new pod that takes traffic from
 #     another pod needs its own allow, or this policy silently drops it.
 #     Kubelet probes and kubectl port-forward are not affected under Calico.
 apiVersion: networking.k8s.io/v1
@@ -111,7 +116,9 @@ spec:
 #    to the agent's xDS server and to tool session pods: all are in this
 #    namespace, so the gateway needs no egress rule of its own for them.
 #    What those pods admit is decided on the ingress side (#11, #13, #15,
-#    #16).
+#    #16). The same goes for the warehouse coordinators' posts to the
+#    query-log Collector, and the Collector's exports to the query-log
+#    service (#17).
 #    Every pod but tool session pods (app: tool-session). They run user code
 #    under the user's identity and must not reach anything in this namespace
 #    directly; their egress is #16 alone. Policies are additive, so selecting
@@ -1001,4 +1008,101 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+{{- end }}
+{{- if $queryLog }}
+{{- /* Must equal the receiver's and the telemetry's ports in _querylog.tpl. */}}
+{{- $queryLogEventsPort := 8088 }}
+{{- $queryLogMetricsPort := 8888 }}
+{{- $scrapers := ($queryLogValues.collector | default dict).metrics | default dict }}
+---
+# 17. Admit only warehouse COORDINATORS to the query-log Collector, on its
+#     event port. The coordinator is the Trino node that finishes a query and
+#     posts its query-completed event; workers never post. The receiver takes
+#     unauthenticated POSTs, so any pod that could reach it could forge audit
+#     records or flood it until real ones are refused.
+#     With queryLog.collector.metrics.allowFromNamespaces set, pods in those
+#     namespaces may also scrape the Collector's own metrics, on the metrics
+#     port only, never the event port.
+#     Nothing else: not workers, the agent, Spark, tool pods, the gateway,
+#     Polaris, ingress-nginx or other namespaces. The health port is for the
+#     kubelet.
+#     Rendered whenever the Collector renders, regardless of
+#     networkPolicy.enabled, the same reasoning as #13: it protects the
+#     integrity of the audit record, not the optional namespace lockdown.
+#     Selecting the Collector isolates it for Ingress on its own, so this
+#     policy is its only way in; kubelet probes are not affected under
+#     Calico.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: query-log-collector-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.queryLog.labels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: trino-warehouse
+              role: coordinator
+      ports:
+        - protocol: TCP
+          port: {{ $queryLogEventsPort }}
+    {{- with $scrapers.allowFromNamespaces }}
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values:
+                  {{- toYaml . | nindent 18 }}
+      ports:
+        - protocol: TCP
+          port: {{ $queryLogMetricsPort }}
+    {{- end }}
+{{- with ($queryLogValues.networkPolicy | default dict).extraEgress }}
+{{- if $.Values.networkPolicy.enabled }}
+---
+# 17b. Allow the query-log Collector to reach its extra exporters'
+#      destinations (queryLog.networkPolicy.extraEgress), on the listed TCP
+#      ports. Rendered only when that list is set: by default the Collector
+#      sends nothing out of the namespace. Its exports to the query-log
+#      service stay in this namespace and are covered by #2; DNS is #4.
+#      Only the Collector is selected; the destinations hold what the
+#      customer chose to send them, so no other pod gets them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-query-log-collector-egress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.queryLog.labels" $ | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- range . }}
+    {{- /* An empty list in a NetworkPolicy rule means every address or
+           every port, so an entry missing either fails the render. */}}
+    {{- if or (empty .cidrs) (empty .ports) }}
+    {{- fail "queryLog.networkPolicy.extraEgress: every entry needs at least one CIDR in cidrs and one port in ports; an empty list would open egress to every address or every port" }}
+    {{- end }}
+    - to:
+        {{- range .cidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range .ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}
 {{- end }}

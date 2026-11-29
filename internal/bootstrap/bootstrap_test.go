@@ -242,6 +242,49 @@ func TestLoadConfig_ToolCatalog(t *testing.T) {
 	})
 }
 
+// QUERY_LOG_COLLECTOR_URL is optional, and a value that is not an absolute
+// http or https URL with a host must stop the agent, naming the variable:
+// warehouses would otherwise post every query event to nowhere.
+func TestLoadConfig_QueryLogCollectorURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string // "" means unset
+		wantErr bool
+	}{
+		{name: "unset leaves the query log off", value: ""},
+		{name: "http in-cluster URL", value: "http://allodium-query-log.compute.svc.cluster.local:4318/v1/logs"},
+		{name: "https URL", value: "https://collector.example:4318"},
+		{name: "no scheme is an error", value: "collector.compute.svc:4318", wantErr: true},
+		{name: "relative path is an error", value: "/v1/logs", wantErr: true},
+		{name: "other scheme is an error", value: "grpc://collector:4317", wantErr: true},
+		{name: "no host is an error", value: "http://:4318/v1/logs", wantErr: true},
+		// The URL is written into a properties file: a newline would start a
+		// property of its own.
+		{name: "a newline is an error", value: "http://collector:4318/v1/logs\nevil=1", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["QUERY_LOG_COLLECTOR_URL"] = tt.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "QUERY_LOG_COLLECTOR_URL") {
+					t.Fatalf("LoadConfig() with QUERY_LOG_COLLECTOR_URL=%q: err = %v, want one naming QUERY_LOG_COLLECTOR_URL", tt.value, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.QueryLogCollectorURL != tt.value {
+				t.Errorf("Executor.QueryLogCollectorURL = %q, want %q", cfg.Executor.QueryLogCollectorURL, tt.value)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_CAFile(t *testing.T) {
 	t.Run("absent leaves CABundlePEM nil", func(t *testing.T) {
 		env := validEnv()

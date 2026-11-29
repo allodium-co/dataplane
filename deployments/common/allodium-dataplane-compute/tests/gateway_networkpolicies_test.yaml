@@ -83,12 +83,14 @@ tests:
     # itself needs no allow and no egress rule without default-deny. Polaris
     # stays behind the gateway, like the coordinators, only the gateway
     # may reach the agent's xDS port, and tool session pods stay isolated.
+    # The query-log Collector, which renders with the agent, stays reachable
+    # only from coordinators.
     set:
       <<: *base
       networkPolicy.enabled: false
     asserts:
       - hasDocuments:
-          count: 6
+          count: 7
       - equal:
           path: metadata.name
           value: spark-connect-internal-port
@@ -113,6 +115,10 @@ tests:
           path: metadata.name
           value: tool-session-isolation
         documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: query-log-collector-ingress
+        documentIndex: 6
 
   - it: still admits only warehouse pods to workers with the gateway on
     # Workers are not a client entry point, so the gateway is not a source.
