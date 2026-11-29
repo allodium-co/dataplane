@@ -1,0 +1,111 @@
+{
+  "browser": "firefox",
+  "version": "firefox 161.0",
+  "platform": "mac",
+  "popupOpened": true,
+  "popupUrls": [
+    "about:blank",
+    "https://keycloak.localhost/realms/acme/protocol/openid-connect/auth?\u2026",
+    "https://t-47iuzwoztmociic7a5xm52y3xq.lakehouse.localhost/#"
+  ],
+  "popupFinalUrl": "https://t-47iuzwoztmociic7a5xm52y3xq.lakehouse.localhost/#",
+  "kernelSignedIn": true,
+  "kernelStatus": {
+    "signed_in": true,
+    "expires_in": 296
+  },
+  "popupEvents": [
+    "popup-opened",
+    "popup-navigated",
+    "popup-closed-observed",
+    "kernel-signed-in"
+  ],
+  "frameState": "marimo-editor",
+  "frameEvents": [
+    {
+      "kind": "frame-src-set"
+    },
+    {
+      "kind": "frame-load"
+    }
+  ],
+  "cellRanViaWebsocket": true,
+  "probe": {
+    "clipboardWrite": "ok",
+    "done": true,
+    "download": "clicked",
+    "downloadName": "allodium-spike-1795954903171.txt",
+    "permissionsPolicy": "n/a",
+    "windowOpen": "opened"
+  },
+  "downloadLanded": true,
+  "windowOpenNewHandle": true,
+  "fileInput": "upload.txt",
+  "reframeWithoutCode": "marimo-editor",
+  "noSessionDetect": [
+    {
+      "kind": "frame-src-set",
+      "spentCode": true
+    },
+    {
+      "allodium": "spike",
+      "hasStorageAccess": "false",
+      "kind": "no-session"
+    },
+    {
+      "kind": "frame-load"
+    }
+  ],
+  "allEvents": [
+    {
+      "got": true,
+      "kind": "popup-opened",
+      "t": 240
+    },
+    {
+      "kind": "popup-navigated",
+      "t": 432
+    },
+    {
+      "kind": "popup-closed-observed",
+      "t": 933
+    },
+    {
+      "kind": "kernel-signed-in",
+      "popupClosed": true,
+      "t": 3666
+    },
+    {
+      "kind": "frame-src-set",
+      "t": 5828
+    },
+    {
+      "kind": "frame-load",
+      "t": 6667
+    },
+    {
+      "kind": "frame-src-set",
+      "resume": true,
+      "t": 11768
+    },
+    {
+      "kind": "frame-load",
+      "t": 12142
+    },
+    {
+      "kind": "frame-src-set",
+      "spentCode": true,
+      "t": 13355
+    },
+    {
+      "allodium": "spike",
+      "hasStorageAccess": "false",
+      "kind": "no-session",
+      "t": 13379
+    },
+    {
+      "kind": "frame-load",
+      "t": 13383
+    }
+  ]
+}

@@ -1,0 +1,137 @@
+{
+  "browser": "chrome-3pc-blocked",
+  "version": "chrome 158.0.8127.38",
+  "platform": "mac",
+  "popupOpened": true,
+  "popupUrls": [
+    "about:blank",
+    "https://keycloak.localhost/realms/acme/protocol/openid-connect/auth?\u2026",
+    "https://t-yp27ztj4gg56x2vtycp3vwcgse.lakehouse.localhost/#"
+  ],
+  "popupFinalUrl": "https://t-yp27ztj4gg56x2vtycp3vwcgse.lakehouse.localhost/#",
+  "kernelSignedIn": true,
+  "kernelStatus": {
+    "signed_in": true,
+    "expires_in": 297
+  },
+  "popupEvents": [
+    "popup-opened",
+    "popup-navigated",
+    "popup-closed-observed",
+    "kernel-signed-in"
+  ],
+  "frameState": "marimo-editor",
+  "frameEvents": [
+    {
+      "kind": "frame-src-set"
+    },
+    {
+      "kind": "frame-load"
+    }
+  ],
+  "cookiesStored": [
+    {
+      "domain": "t-yp27ztj4gg56x2vtycp3vwcgse.lakehouse.localhost",
+      "sameSite": "Lax",
+      "partitionKey": null,
+      "secure": true,
+      "httpOnly": true
+    },
+    {
+      "domain": "k-yp27ztj4gg56x2vtycp3vwcgse.lakehouse.localhost",
+      "sameSite": "Lax",
+      "partitionKey": null,
+      "secure": true,
+      "httpOnly": true
+    },
+    {
+      "domain": "t-yp27ztj4gg56x2vtycp3vwcgse.lakehouse.localhost",
+      "sameSite": "None",
+      "partitionKey": {
+        "hasCrossSiteAncestor": true,
+        "topLevelSite": "https://ws-standin.localhost"
+      },
+      "secure": true,
+      "httpOnly": true
+    }
+  ],
+  "cellRanViaWebsocket": true,
+  "probe": {
+    "clipboardWrite": "ok",
+    "done": true,
+    "download": "clicked",
+    "downloadName": "allodium-spike-1795954807144.txt",
+    "permissionsPolicy": "clipboard-write=true,clipboard-read=true,fullscreen=true",
+    "windowOpen": "opened"
+  },
+  "downloadLanded": true,
+  "windowOpenNewHandle": true,
+  "fileInput": "upload.txt",
+  "reframeWithoutCode": "marimo-editor",
+  "noSessionDetect": [
+    {
+      "kind": "frame-src-set",
+      "spentCode": true
+    },
+    {
+      "kind": "frame-load"
+    },
+    {
+      "allodium": "spike",
+      "hasStorageAccess": "false",
+      "kind": "no-session"
+    }
+  ],
+  "allEvents": [
+    {
+      "got": true,
+      "kind": "popup-opened",
+      "t": 163
+    },
+    {
+      "kind": "popup-navigated",
+      "t": 264
+    },
+    {
+      "kind": "popup-closed-observed",
+      "t": 765
+    },
+    {
+      "kind": "kernel-signed-in",
+      "popupClosed": true,
+      "t": 3515
+    },
+    {
+      "kind": "frame-src-set",
+      "t": 5308
+    },
+    {
+      "kind": "frame-load",
+      "t": 5955
+    },
+    {
+      "kind": "frame-src-set",
+      "resume": true,
+      "t": 11432
+    },
+    {
+      "kind": "frame-load",
+      "t": 12554
+    },
+    {
+      "kind": "frame-src-set",
+      "spentCode": true,
+      "t": 13918
+    },
+    {
+      "kind": "frame-load",
+      "t": 13948
+    },
+    {
+      "allodium": "spike",
+      "hasStorageAccess": "false",
+      "kind": "no-session",
+      "t": 13952
+    }
+  ]
+}

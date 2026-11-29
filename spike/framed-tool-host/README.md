@@ -9,8 +9,10 @@ Not for merge. The harness and results behind the framed-tool-host spike.
   `$SPIKE_CERTS`).
 - `driver.py`: Selenium, one real browser per run (chrome, chrome-3pc-blocked,
   firefox, firefox-strict, safari). `run-browser.sh.txt` ties the two together.
-- `results/`: one JSON per browser run, and the framed marimo in Chrome and
-  Firefox.
+- `results/v1-all-partitioned/`: every tool cookie SameSite=None; Partitioned
+  (`e4aed5a`). Safari's kernel popup fails here.
+- `results/v2-framed-only/`: only the framed sign-in's cookie partitioned, the
+  popup and identity host Lax (`9f1929f`). Every browser passes.
 
 The gateway patch on this branch (frame-ancestors, cookie, frame sign-in, the
 refusal page) has to be deployed to the kind stack first.

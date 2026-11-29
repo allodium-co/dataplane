@@ -1,0 +1,112 @@
+{
+  "browser": "safari",
+  "version": "Safari 26.6",
+  "platform": "macOS",
+  "popupOpened": true,
+  "popupUrls": [
+    "about:blank",
+    "https://keycloak.localhost/realms/acme/protocol/openid-connect/auth?\u2026"
+  ],
+  "popupFinalUrl": "https://k-k5yhho7g5zdlwljdnq4efm52ia.lakehouse.localhost/_allodium/kernel/callback?\u2026",
+  "kernelSignedIn": false,
+  "kernelStatus": {
+    "signed_in": false,
+    "expires_in": 0
+  },
+  "popupEvents": [
+    "popup-opened",
+    "popup-navigated",
+    "popup-closed-observed"
+  ],
+  "frameState": "marimo-editor",
+  "frameEvents": [
+    {
+      "kind": "frame-src-set"
+    },
+    {
+      "kind": "frame-load"
+    }
+  ],
+  "cellRanViaWebsocket": true,
+  "probe": {
+    "clipboardWrite": "ok",
+    "windowOpen": "opened",
+    "done": true,
+    "permissionsPolicy": "n/a",
+    "downloadName": "allodium-spike-1795954324333.txt",
+    "download": "clicked"
+  },
+  "downloadLanded": true,
+  "windowOpenNewHandle": true,
+  "fileInput": "upload.txt",
+  "reframeWithoutCode": "marimo-editor",
+  "noSessionDetect": [
+    {
+      "kind": "frame-src-set",
+      "spentCode": true
+    },
+    {
+      "kind": "frame-load"
+    },
+    {
+      "allodium": "spike",
+      "kind": "no-session",
+      "hasStorageAccess": "false"
+    }
+  ],
+  "storageAccess": "hasStorageAccess=false\ndenied NotAllowedError: The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.\n",
+  "storageAccessEvents": [],
+  "allEvents": [
+    {
+      "t": 340,
+      "kind": "popup-opened",
+      "got": true
+    },
+    {
+      "t": 1605,
+      "kind": "popup-navigated"
+    },
+    {
+      "t": 2106,
+      "kind": "popup-closed-observed"
+    },
+    {
+      "t": 132909,
+      "kind": "frame-src-set"
+    },
+    {
+      "t": 133851,
+      "kind": "frame-load"
+    },
+    {
+      "t": 139281,
+      "kind": "frame-src-set",
+      "resume": true
+    },
+    {
+      "t": 139937,
+      "kind": "frame-load"
+    },
+    {
+      "t": 141415,
+      "kind": "frame-src-set",
+      "spentCode": true
+    },
+    {
+      "t": 141429,
+      "kind": "frame-load"
+    },
+    {
+      "allodium": "spike",
+      "kind": "no-session",
+      "hasStorageAccess": "false",
+      "t": 141445
+    },
+    {
+      "allodium": "spike",
+      "result": "denied NotAllowedError: The request is not allowed by the user agent or the platform in the current context, possibly because the user denied permission.",
+      "kind": "storage-access",
+      "t": 158580
+    }
+  ]
+}
