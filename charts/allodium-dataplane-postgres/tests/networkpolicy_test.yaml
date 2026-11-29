@@ -2,9 +2,10 @@ suite: network policy
 templates:
   - templates/networkpolicy.yaml
 tests:
-  - it: admits only the Polaris server and schema bootstrap Job from the compute namespace
+  - it: admits exactly Polaris, the query-log service and the setup Jobs
     # Storage and compute are separate namespaces so that the agent and users'
-    # code can't reach Postgres; one combined peer keeps both conditions ANDed.
+    # code can't reach Postgres; each compute-namespace peer is one combined
+    # entry so its namespace and pod conditions stay ANDed.
     asserts:
       - equal:
           path: spec.podSelector
@@ -31,6 +32,16 @@ tests:
                         values:
                           - server
                           - schema-bootstrap
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: allodium-dataplane-compute
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: query-log
+                      app.kubernetes.io/component: service
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: postgres-admin
               ports:
                 - protocol: TCP
                   port: 5432
@@ -38,30 +49,64 @@ tests:
   - it: admits neither every pod in its own namespace nor the control plane
     asserts:
       - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector: {}
+      - notContains:
           path: spec.ingress
           content:
             from:
               - podSelector: {}
           any: true
       - notContains:
-          path: spec.ingress
+          path: spec.ingress[0].from
           content:
-            from:
-              - namespaceSelector:
-                  matchLabels:
-                    kubernetes.io/metadata.name: allodium-controlplane
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: allodium-controlplane
           any: true
       - lengthEqual:
           path: spec.ingress
           count: 1
       - lengthEqual:
           path: spec.ingress[0].from
-          count: 1
+          count: 3
 
-  - it: honours a custom client namespace and Polaris name
+  - it: drops the setup Jobs' peer when setup is disabled
+    set:
+      setup.enabled: false
+    asserts:
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 2
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: postgres-admin
+
+  - it: drops the query-log peer when no query-log client name is set
+    set:
+      networkPolicy.queryLogClientName: ""
+    asserts:
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 2
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: query-log
+                app.kubernetes.io/component: service
+          any: true
+
+  - it: honours a custom client namespace, Polaris and query-log name
     set:
       networkPolicy.clientNamespace: tenant-a-compute
       networkPolicy.clientName: catalog
+      networkPolicy.queryLogClientName: audit-log
     asserts:
       - equal:
           path: spec.ingress[0].from[0].namespaceSelector.matchLabels
@@ -71,6 +116,16 @@ tests:
           path: spec.ingress[0].from[0].podSelector.matchLabels
           value:
             app.kubernetes.io/name: catalog
+      - equal:
+          path: spec.ingress[0].from[1]
+          value:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: tenant-a-compute
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: audit-log
+                app.kubernetes.io/component: service
 
   - it: fails to render without a client namespace
     set:

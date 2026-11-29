@@ -1,0 +1,275 @@
+suite: query log service
+templates:
+  - templates/query-log-service.yaml
+# The agent on, everything else at the chart's default: the Collector and the
+# service render. Tests override single values on top of it. The suite-level
+# set applies to every test, so a test without the agent turns it off
+# explicitly.
+set: &base
+  allodium-agent.enabled: true
+tests:
+  # --- When it renders -----------------------------------------------------------
+
+  - it: renders a Deployment and Service named query-log with the Collector
+    set: *base
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: query-log
+
+  - it: renders nothing with queryLog disabled
+    set:
+      <<: *base
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing without the agent
+    # No agent, no warehouses, no Collector to send it records.
+    set:
+      allodium-agent.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # --- Image -------------------------------------------------------------------
+
+  - it: runs the published image at the chart's appVersion when none is set
+    set: *base
+    chart:
+      appVersion: 1.4.2
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/query-log:1.4.2
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: runs the image given, as one full reference, with the pull policy given
+    set:
+      <<: *base
+      queryLog.service.image: registry.acme.internal/allodium/query-log@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      queryLog.service.imagePullPolicy: Always
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.acme.internal/allodium/query-log@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+
+  - it: pulls with the agent's secrets plus its own
+    set:
+      <<: *base
+      allodium-agent.imagePullSecrets:
+        - name: mirror
+      queryLog.service.imagePullSecrets:
+        - name: ghcr
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: mirror
+            - name: ghcr
+
+  # --- Serving -----------------------------------------------------------------
+
+  - it: serves OTLP/HTTP on 4318 and probes /healthz there
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["serve", "--listen", ":4318"]
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: otlp-http
+              containerPort: 4318
+              protocol: TCP
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /healthz
+            port: otlp-http
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /healthz
+            port: otlp-http
+
+  - it: exposes 4318 on the query-log Service, selecting the service's pods
+    # The Collector's exporter sends to http://query-log:4318, and #18 and the
+    # storage chart's Postgres ingress match these labels.
+    set: *base
+    documentSelector:
+      path: kind
+      value: Service
+    asserts:
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: query-log
+            app.kubernetes.io/instance: RELEASE-NAME
+            app.kubernetes.io/component: service
+      - equal:
+          path: spec.ports
+          value:
+            - name: otlp-http
+              port: 4318
+              targetPort: otlp-http
+              protocol: TCP
+
+  # --- Postgres ----------------------------------------------------------------
+
+  - it: connects to the query history as the writer, with the writer's own Secret
+    # The writer may only INSERT, so a compromised service can neither read
+    # back nor rewrite the history.
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: PGHOST
+              value: postgres.allodium-dataplane-storage.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: query_history
+            - name: PGUSER
+              value: query_log_writer
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: query-log-writer
+                  key: password
+
+  - it: never connects as the Postgres admin or with its Secret
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGUSER
+            value: pgadmin
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[4].valueFrom.secretKeyRef.name
+          pattern: pgadmin
+      - notExists:
+          path: spec.template.spec.containers[0].envFrom
+
+  - it: follows the storage namespace for the Postgres host
+    set:
+      <<: *base
+      networkPolicy.storageNamespace: tenant-a-storage
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGHOST
+            value: postgres.tenant-a-storage.svc.cluster.local
+
+  - it: uses the Postgres settings given
+    set:
+      <<: *base
+      queryLog.service.postgres.host: pg.tenant-a.internal
+      queryLog.service.postgres.port: 6432
+      queryLog.service.postgres.passwordSecret: tenant-a-query-log-writer
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGHOST
+            value: pg.tenant-a.internal
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGPORT
+            value: "6432"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: tenant-a-query-log-writer
+                key: password
+
+  # --- Pod security ------------------------------------------------------------
+
+  - it: runs as the image's non-root user, read-only, with no token and no privileges
+    # It talks to no Kubernetes API: no ServiceAccount of its own, no token.
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.enableServiceLinks
+          value: false
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+  - it: sets the default resources
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi

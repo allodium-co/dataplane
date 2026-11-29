@@ -13,7 +13,7 @@ set: &base
 tests:
   # --- Pipeline ----------------------------------------------------------------
 
-  - it: has exactly one pipeline, logs/audit, from the Trino receiver through the limiter and the mapping to debug
+  - it: has exactly one pipeline, logs/audit, from the Trino receiver through the limiter and the mapping to debug and the query-log service
     # Audit records and operations telemetry never share a pipeline. The
     # pipelines block is the end of the config, so anchoring at the end also
     # proves there is no second pipeline. No batch processor: it would hold
@@ -26,15 +26,18 @@ tests:
     asserts:
       - matchRegex:
           path: data["config.yaml"]
-          pattern: '\n  pipelines:\n    logs/audit:\n      receivers: \["webhook_event/trino"\]\n      processors: \["memory_limiter", "transform/trino"\]\n      exporters: \["debug"\]\n?\z'
+          pattern: '\n  pipelines:\n    logs/audit:\n      receivers: \["webhook_event/trino"\]\n      processors: \["memory_limiter", "transform/trino"\]\n      exporters: \["debug","otlp_http/query-log"\]\n?\z'
       - notMatchRegex:
           path: data["config.yaml"]
           pattern: '(?m)^  batch'
 
-  - it: exports only to debug, at basic verbosity, through the disk queue by default
-    # The no-external-exporter default: the exporters block holds debug and
-    # nothing else, so nothing leaves the cluster. basic prints counts only;
-    # detailed would print every query's SQL into the pod log.
+  - it: exports only to debug, at basic verbosity, and the in-namespace query-log service by default
+    # The no-external-exporter default: the exporters block, matched whole
+    # from "exporters:" to "service:", holds debug and the query-log
+    # service's exporter and nothing else. Its one endpoint is the service's
+    # bare Service name, which resolves only inside this namespace, so
+    # nothing leaves the cluster. basic prints counts only; detailed would
+    # print every query's SQL into the pod log.
     set: *base
     template: templates/query-log-collector.yaml
     documentSelector:
@@ -43,12 +46,13 @@ tests:
     asserts:
       - matchRegex:
           path: data["config.yaml"]
-          pattern: '\nexporters:\n(  #[^\n]*\n)*  debug:\n    verbosity: "basic"\n    sending_queue:\n      enabled: true\n      storage: file_storage/queue\n      sizer: bytes\n      queue_size: 805306368\n      block_on_overflow: true\nservice:\n'
+          pattern: '\nexporters:\n(  #[^\n]*\n)*  debug:\n    verbosity: "basic"\n    sending_queue:\n      enabled: true\n      storage: file_storage/queue\n      sizer: bytes\n      queue_size: 805306368\n      block_on_overflow: true\n(  #[^\n]*\n)*  otlp_http/query-log:\n    endpoint: "http://query-log:4318"\n(    #[^\n]*\n)*    retry_on_failure:\n      enabled: true\n      max_elapsed_time: 0s\n    sending_queue:\n      enabled: true\n      storage: file_storage/queue\n      sizer: bytes\n      queue_size: 805306368\n      block_on_overflow: true\nservice:\n'
       # Only exporters and service follow "exporters:", and service has no
-      # endpoint key, so any endpoint here would be an exporter's destination.
+      # endpoint key, so every endpoint here is an exporter's destination:
+      # one, the query-log service's.
       - notMatchRegex:
           path: data["config.yaml"]
-          pattern: '(?s)\nexporters:\n.*endpoint:'
+          pattern: '(?s)\nexporters:\n.*endpoint:.*endpoint:'
 
   - it: sizes each exporter's queue in bytes from queue.maxBytes
     # A count of requests would fill at a thousand queries, however small.
@@ -153,10 +157,10 @@ tests:
 
   # --- Exporters ---------------------------------------------------------------
 
-  - it: adds the query-log service's exporter, with the disk queue, when its endpoint is set
-    set:
-      <<: *base
-      queryLog.service.endpoint: http://query-log:4318
+  - it: always exports to the query-log service, retrying for as long as it is down, through the disk queue
+    # The default five-minute retry would drop records during a longer
+    # Postgres outage; the disk queue holds them instead.
+    set: *base
     template: templates/query-log-collector.yaml
     documentSelector:
       path: kind
@@ -172,7 +176,6 @@ tests:
   - it: adds extra exporters to the audit pipeline, by name after the chart's own, with their config as given
     set:
       <<: *base
-      queryLog.service.endpoint: http://query-log:4318
       queryLog.collector.extraExporters:
         otlp_http/siem:
           endpoint: https://siem.acme.internal:4318

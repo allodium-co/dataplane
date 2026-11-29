@@ -1,10 +1,10 @@
 suite: query log network policies
 templates:
   - templates/networkpolicies.yaml
-# The agent on, so the Collector renders; the lockdown on (the chart
-# default); no gateway. Tests override single values on top of it. The
-# suite-level set applies to every test, so a test without the agent turns
-# it off explicitly.
+# The agent on, so the Collector and the query-log service render; the
+# lockdown on (the chart default); no gateway. Tests override single values
+# on top of it. The suite-level set applies to every test, so a test without
+# the agent turns it off explicitly.
 set: &base
   allodium-agent.enabled: true
 tests:
@@ -196,6 +196,170 @@ tests:
       - notEqual:
           path: metadata.name
           value: allow-query-log-collector-egress
+
+  # --- Query-log service ingress -----------------------------------------------
+
+  - it: admits only the Collector to the query-log service, on 4318
+    # The service inserts whatever it receives into the query history without
+    # authenticating the sender: any other pod that could reach it could
+    # forge audit records.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: query-log-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: service
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: query-log-collector
+                      app.kubernetes.io/instance: RELEASE-NAME
+                      app.kubernetes.io/component: collector
+              ports:
+                - protocol: TCP
+                  port: 4318
+
+  - it: keeps the query-log service reachable only from the Collector with the lockdown off
+    # It protects the audit record's integrity, not the optional lockdown.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: query-log-ingress
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: query-log-collector
+                      app.kubernetes.io/instance: RELEASE-NAME
+                      app.kubernetes.io/component: collector
+              ports:
+                - protocol: TCP
+                  port: 4318
+
+  - it: renders no query-log service policy without the service
+    set:
+      <<: *base
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: query-log-ingress
+
+  - it: renders no query-log service policy without the agent
+    set:
+      allodium-agent.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: query-log-ingress
+
+  # --- Query-log service egress to Postgres ------------------------------------
+
+  - it: lets only the query-log service reach Postgres in the storage namespace, on 5432
+    # One podSelector, the service's labels: the Collector holds the same
+    # records and must not reach Postgres itself.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-query-log-postgres-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: service
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: allodium-dataplane-storage
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: postgres
+              ports:
+                - protocol: TCP
+                  port: 5432
+
+  - it: follows a custom storage namespace for the query-log service's Postgres egress
+    set:
+      <<: *base
+      networkPolicy.storageNamespace: tenant-a-storage
+    documentSelector:
+      path: metadata.name
+      value: allow-query-log-postgres-egress
+    asserts:
+      - equal:
+          path: spec.egress[0].to[0].namespaceSelector.matchLabels
+          value:
+            kubernetes.io/metadata.name: tenant-a-storage
+
+  - it: renders no query-log Postgres egress with the lockdown off
+    # Without default-deny egress there is nothing to open.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-query-log-postgres-egress
+
+  - it: renders no query-log Postgres egress without the service
+    set:
+      <<: *base
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-query-log-postgres-egress
+
+  - it: keeps the Polaris Postgres egress to the Polaris server and schema bootstrap Job alone
+    # The query-log service has its own policy; widening this selector would
+    # hand its Postgres reach to whatever else it matched.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-postgres-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/instance: RELEASE-NAME
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values:
+                  - server
+                  - schema-bootstrap
 
   # --- Lockdown intact ---------------------------------------------------------
 
