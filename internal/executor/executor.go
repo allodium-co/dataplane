@@ -40,7 +40,18 @@ type Config struct {
 	// it rather than let executors inherit the driver's account.
 	SparkExecutorServiceAccount string
 	TrinoImage                  string
-	IcebergRestURL              string
+	// QueryLogCollectorURL is the in-cluster URL of the data plane's
+	// OpenTelemetry Collector that keeps the query log. When set, every
+	// warehouse coordinator loads Trino's HTTP event listener and posts each
+	// completed query to it, tagged with the warehouse's ID; the agent only
+	// writes that config and never receives, reads or forwards an event.
+	// Empty means warehouses send no query events, and their rendering is
+	// what it is without a Collector, so running warehouses are not
+	// restarted. The agent refuses to start on a value that is not an
+	// absolute http or https URL.
+	// Corresponds to the QUERY_LOG_COLLECTOR_URL environment variable.
+	QueryLogCollectorURL string
+	IcebergRestURL       string
 	// Catalog credentials are per-engine service principals, never root.
 	// Agent-spawned Trino initialises its catalog with the Trino principal,
 	// which holds no grants: each query reads the catalog as its user. Spark

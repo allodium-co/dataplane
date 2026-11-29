@@ -67,7 +67,13 @@ can't export. Query text is your data too. Today the SQL editor keeps its
 history and worksheets in the browser's local storage, and every link into
 the editor hands it a query through the browser's session storage, never in
 a URL; Trino keeps recent queries in the coordinator's memory, in your
-cluster. What you trust us with is the code: the workspace's JavaScript is
+cluster. Every finished query is also recorded, by an OpenTelemetry
+Collector in your data plane, as one log record carrying the query text,
+user, warehouse, timings, status, error, row and byte counts and the tables
+read and written, never results. The agent configures Trino to send it but
+never receives it. By default the record goes nowhere outside your cluster;
+any further destination is yours to choose, and nothing is sent to the
+control plane. What you trust us with is the code: the workspace's JavaScript is
 ours, served from our domain, and it sees what it renders, as any web UI does.
 The control plane's servers are code you trust too: they hold your users'
 sign-in sessions and the key that exchanges a session for a data-plane token,
@@ -92,6 +98,15 @@ directly. Inside it, that holds only partly today: Spark drivers and executors
 run your users' code and may reach Polaris, so code running there that gets
 hold of another user's access token could present it to Polaris without the
 proof. This is a known gap, not a guarantee.
+
+The query-log Collector accepts the coordinators' posts without
+authentication, so a pod that could reach it could forge audit records. A
+NetworkPolicy admits only warehouse coordinators to its event port, and it
+applies with or without the namespace lockdown. With the lockdown on, the
+Collector may send only within the namespace, where the query-log service
+will run, and to the destinations you open for it. Operations telemetry and audit records never
+share a pipeline: the Collector has one, for the audit records, and its own
+health metrics are not records and carry no query data.
 
 With warehouse authentication on, which the Terraform module always sets
 up, a warehouse runs each query as the user its token names, and no one else.

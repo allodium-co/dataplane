@@ -31,6 +31,12 @@ allodium-agent:
   compute:
     icebergRestUrl: "http://polaris:8181/api/catalog"
     icebergScope: "PRINCIPAL_ROLE:ALL"
+    # Where warehouses post each finished query's event: the query-log
+    # Collector this chart installs (queryLog below). Helm can't pass the
+    # Service's URL down to the agent, so the render fails unless this equals
+    # http://query-log-collector:8088/v1/trino/events while queryLog.enabled
+    # is true, and is empty while it is false.
+    queryLogCollectorUrl: "http://query-log-collector:8088/v1/trino/events"
 
 # NetworkPolicy: enforce the cp/dp boundary. Requires a CNI that enforces it,
 # including on pod-to-own-node traffic (e.g. Calico or Cilium); kind's kindnet
@@ -258,3 +264,98 @@ gateway:
       # gateway denies) before the kernel kills the pod.
       limits:
         memory: 128Mi
+
+# Query log. Every finished Trino query, successful or failed, becomes one
+# OpenTelemetry log record (query text, user, warehouse, state, error, row
+# and byte counts, tables read and written) inside this namespace. Warehouse
+# coordinators post Trino's query-completed event to an OpenTelemetry
+# Collector (templates/query-log-collector.yaml), which maps it to the
+# database semantic conventions and exports it. Query results are never in
+# the event, and the agent never receives one.
+#
+# Query text is customer data. By default the record goes nowhere outside
+# the cluster: the Collector's own exporter is debug, which prints only
+# counts, plus the query-log service once service.endpoint is set. Nothing is
+# sent to Allodium, and only an exporter the customer adds here can send it
+# anywhere else.
+#
+# The Collector renders when enabled is true and allodium-agent is enabled.
+# Only warehouse coordinators may reach its event port, with or without
+# networkPolicy.enabled (templates/networkpolicies.yaml #17), because it
+# takes unauthenticated POSTs. Helm can't pass the Collector's URL down to the
+# agent, so allodium-agent.compute.queryLogCollectorUrl must equal
+# http://query-log-collector:8088/v1/trino/events while enabled is true and
+# be empty while it is false; the render fails otherwise
+# (templates/query-log-validate.yaml).
+queryLog:
+  enabled: true
+  collector:
+    # otel/opentelemetry-collector-contrib:0.165.0, pinned by the multi-arch
+    # index digest, so a repointed tag cannot change what handles query text.
+    # Override to mirror it into a private registry; re-pin tag comment and
+    # digest together.
+    image: otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+    # Extra pull secrets for the Collector pod, as a list of {name: <Secret>},
+    # added to allodium-agent.imagePullSecrets, which the pod always gets.
+    imagePullSecrets: []
+    # The memory limit also sizes the Collector's memory_limiter, which
+    # refuses events (Trino retries them) above 80% of it. Keep a limit set:
+    # without one the limiter measures the node's memory instead.
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 512Mi
+    # The exporters' disk queue, a ReadWriteOnce PersistentVolumeClaim:
+    # accepted events wait here through a restart or while a destination is
+    # unreachable. Empty storageClassName uses the cluster's default class.
+    queue:
+      size: 2Gi
+      storageClassName: ""
+      # Bytes each of the chart's exporters may hold in the queue (768 MiB).
+      # The debug exporter and, once its endpoint is set, the query-log
+      # service's each get this much, so keep twice this under size. Full, an
+      # exporter's queue blocks new events, and Trino retries them.
+      maxBytes: 805306368
+    # The debug exporter writes to the Collector's own pod log. basic prints
+    # counts only. detailed prints every record, query text included, and a
+    # cluster log agent typically ships pod logs to an operations platform,
+    # which mixes audit records into operations telemetry: use it only on a
+    # throwaway cluster.
+    debug:
+      verbosity: basic
+    # Extra exporters, as {name: config}, added to the audit pipeline beside
+    # the chart's own (debug, otlp_http/query-log); a name must not be one of
+    # those. Their config is used as given: add
+    #   sending_queue: {enabled: true, storage: file_storage/queue}
+    # to queue on disk like the chart's exporters do. Their destinations need
+    # queryLog.networkPolicy.extraEgress while networkPolicy.enabled is true.
+    # Credentials never go here (this lands in a ConfigMap): reference an
+    # environment variable from extraEnv as ${env:NAME}.
+    extraExporters: {}
+    # Extra environment variables for the Collector container, as a list of
+    # Kubernetes EnvVar objects, used as given. The Collector expands
+    # ${env:NAME} in its config at startup, so an extra exporter's token comes
+    # from a Secret this way, never inline:
+    #   - name: SPLUNK_HEC_TOKEN
+    #     valueFrom:
+    #       secretKeyRef: {name: splunk-hec, key: token}
+    extraEnv: []
+    metrics:
+      # Namespaces whose pods may scrape the Collector's own metrics on :8888
+      # (refused and failed log records among them, the surface to alert on
+      # dropped events), as kubernetes.io/metadata.name values. Empty: none.
+      allowFromNamespaces: []
+  # The query-log service's OTLP/HTTP endpoint inside the cluster, e.g.
+  # http://query-log:4318. Empty until that service is installed. Set, the
+  # chart adds an otlp_http/query-log exporter, with the disk queue, to the
+  # audit pipeline.
+  service:
+    endpoint: ""
+  networkPolicy:
+    # Egress for extraExporters' destinations while networkPolicy.enabled is
+    # true, as a list of {cidrs: [...], ports: [...]} (TCP). NetworkPolicy is
+    # CIDR-only, so list what each destination's host resolves to. Empty:
+    # none; the service endpoint above is in this namespace and needs none.
+    extraEgress: []

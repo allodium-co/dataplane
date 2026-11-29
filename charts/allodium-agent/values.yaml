@@ -77,6 +77,16 @@ controlPlaneTokenSecret:
 # Optional Spark / Iceberg / S3 config passed to the executor.
 compute:
   trinoImage: "trinodb/trino:484"
+  # queryLogCollectorUrl: the in-cluster URL of the data plane's OpenTelemetry
+  # Collector that keeps the query log, passed to the agent as
+  # QUERY_LOG_COLLECTOR_URL. When set, every warehouse coordinator loads
+  # Trino's HTTP event listener and posts each completed query to it, tagged
+  # with the warehouse's ID; the agent only writes that Trino config and never
+  # receives an event. The compute umbrella sets it to its Collector's
+  # Service. Empty means warehouses send no query events. Must be an absolute
+  # http or https URL: the agent refuses to start on anything else. Changing
+  # it restarts running warehouses onto the new config.
+  queryLogCollectorUrl: ""
   # sparkImageRepository: the published Spark Connect image the agent uses to
   # spawn named Spark Connect clusters, built from images/spark-connect.
   # .github/workflows/publish-spark-connect-image.yml pushes to

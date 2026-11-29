@@ -129,6 +129,10 @@ spec:
                   optional: true
             - name: TRINO_IMAGE
               value: {{ .Values.compute.trinoImage | quote }}
+            # Where warehouse coordinators post completed queries; empty
+            # leaves the query log off.
+            - name: QUERY_LOG_COLLECTOR_URL
+              value: {{ .Values.compute.queryLogCollectorUrl | quote }}
             - name: SPARK_IMAGE
               value: {{ .Values.compute.sparkImage | default (printf "%s:%s" .Values.compute.sparkImageRepository (.Values.compute.sparkImageTag | default .Chart.AppVersion)) | quote }}
             - name: SPARK_IMAGE_PULL_POLICY

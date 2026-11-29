@@ -1,0 +1,10 @@
+{{- /*
+  Render-time validation of the query log's inputs. This template never
+  emits an object: it only fails the render when the agent would point
+  warehouses at a Collector this release does not serve, or an extra
+  exporter would collide with the chart's own, so the mistake surfaces at
+  `helm template` / `terraform apply` rather than as a query log that
+  silently stays empty. The rules are in
+  allodium-dataplane-compute.queryLog.check (_querylog.tpl).
+*/}}
+{{- include "allodium-dataplane-compute.queryLog.check" . }}

@@ -1,0 +1,461 @@
+suite: query log collector
+templates:
+  - templates/query-log-collector.yaml
+  - templates/query-log-validate.yaml
+# The agent on, everything else at the chart's default: the Collector
+# renders, with the agent's URL pointing at it. Tests override single values
+# on top of it. The config is asserted as text: helm-unittest cannot parse
+# the YAML embedded in the ConfigMap. \Q...\E matches its contents literally.
+# The suite-level set applies to every test, so a test without the agent
+# turns it off explicitly.
+set: &base
+  allodium-agent.enabled: true
+tests:
+  # --- Pipeline ----------------------------------------------------------------
+
+  - it: has exactly one pipeline, logs/audit, from the Trino receiver through the limiter and the mapping to debug
+    # Audit records and operations telemetry never share a pipeline. The
+    # pipelines block is the end of the config, so anchoring at the end also
+    # proves there is no second pipeline. No batch processor: it would hold
+    # records in memory outside the disk queue.
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  pipelines:\n    logs/audit:\n      receivers: \["webhook_event/trino"\]\n      processors: \["memory_limiter", "transform/trino"\]\n      exporters: \["debug"\]\n?\z'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  batch'
+
+  - it: exports only to debug, at basic verbosity, through the disk queue by default
+    # The no-external-exporter default: the exporters block holds debug and
+    # nothing else, so nothing leaves the cluster. basic prints counts only;
+    # detailed would print every query's SQL into the pod log.
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\nexporters:\n(  #[^\n]*\n)*  debug:\n    verbosity: "basic"\n    sending_queue:\n      enabled: true\n      storage: file_storage/queue\n      sizer: bytes\n      queue_size: 805306368\n      block_on_overflow: true\nservice:\n'
+      # Only exporters and service follow "exporters:", and service has no
+      # endpoint key, so any endpoint here would be an exporter's destination.
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s)\nexporters:\n.*endpoint:'
+
+  - it: sizes each exporter's queue in bytes from queue.maxBytes
+    # A count of requests would fill at a thousand queries, however small.
+    set:
+      <<: *base
+      queryLog.collector.queue.maxBytes: 1073741824
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n      sizer: bytes\n      queue_size: 1073741824\n      block_on_overflow: true\n'
+
+  - it: queues on the file storage extension at the queue directory
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  file_storage/queue:\n    directory: /var/lib/otelcol/queue\n    create_directory: true\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  extensions: \[health_check, file_storage/queue\]\n'
+
+  - it: exposes the Collector's own metrics on 8888 as internal telemetry
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n              prometheus:\n                host: 0.0.0.0\n                port: 8888\n'
+
+  # --- Receiver ----------------------------------------------------------------
+
+  - it: accepts large events and copies only the warehouse ID header
+    # The receiver's default answers 400 above roughly 100 KB, and Trino drops
+    # an event it got a 4xx for. Without the regex no header is copied.
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  webhook_event/trino:\n    endpoint: 0.0.0.0:8088\n    path: /v1/trino/events\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n    max_request_body_size: 16777216\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q    header_attribute_regex: "(?i)^x-allodium-warehouse-id$"\E'
+
+  # --- Mapping -----------------------------------------------------------------
+
+  - it: refuses a body it cannot parse rather than storing a half-mapped record
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  transform/trino:\n    error_mode: propagate\n    log_statements:\n      - ''set\(log\.cache, ParseJSON\(log\.body\)\)''\n'
+
+  - it: empties the body after mapping, so the plan and statistics never land in the record
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q      - ''delete_key(log.attributes, "header.X-Allodium-Warehouse-Id")''\E\n\Q      - ''set(log.body, "")''\E\n'
+
+  - it: copies up to 64 input tables, one statement per index, and marks more as truncated
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q      - ''set(log.attributes["trino.query.tables_read"], []) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > 0''\E\n\Q      - ''append(log.attributes["trino.query.tables_read"], Concat([log.cache["ioMetadata"]["inputs"][0]["catalogName"], log.cache["ioMetadata"]["inputs"][0]["schema"], log.cache["ioMetadata"]["inputs"][0]["table"]], ".")) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > 0''\E\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q      - ''append(log.attributes["trino.query.tables_read"], Concat([log.cache["ioMetadata"]["inputs"][63]["catalogName"], log.cache["ioMetadata"]["inputs"][63]["schema"], log.cache["ioMetadata"]["inputs"][63]["table"]], ".")) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > 63''\E\n\Q      - ''set(log.attributes["trino.query.tables_read_truncated"], true) where log.cache["ioMetadata"]["inputs"] != nil and Len(log.cache["ioMetadata"]["inputs"]) > 64''\E\n'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q["inputs"][64]\E'
+
+  # --- Exporters ---------------------------------------------------------------
+
+  - it: adds the query-log service's exporter, with the disk queue, when its endpoint is set
+    set:
+      <<: *base
+      queryLog.service.endpoint: http://query-log:4318
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n      exporters: \["debug","otlp_http/query-log"\]\n'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s)\n  otlp_http/query-log:\n    endpoint: "http://query-log:4318"\n.*\n    retry_on_failure:\n      enabled: true\n      max_elapsed_time: 0s\n    sending_queue:\n      enabled: true\n      storage: file_storage/queue\n      sizer: bytes\n      queue_size: 805306368\n      block_on_overflow: true\nservice:\n'
+
+  - it: adds extra exporters to the audit pipeline, by name after the chart's own, with their config as given
+    set:
+      <<: *base
+      queryLog.service.endpoint: http://query-log:4318
+      queryLog.collector.extraExporters:
+        otlp_http/siem:
+          endpoint: https://siem.acme.internal:4318
+        debug/verbose:
+          verbosity: detailed
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n      exporters: \["debug","otlp_http/query-log","debug/verbose","otlp_http/siem"\]\n'
+      # Not given a queue by the chart: the customer's config is theirs.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  "otlp_http/siem":\n    endpoint: https://siem.acme.internal:4318\nservice:\n'
+
+  # --- Workload ----------------------------------------------------------------
+
+  - it: keeps the queue on a ReadWriteOnce claim in the cluster's default class unless one is named
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: PersistentVolumeClaim
+    asserts:
+      - equal:
+          path: metadata.name
+          value: query-log-collector-queue
+      - equal:
+          path: spec.accessModes
+          value: [ReadWriteOnce]
+      - equal:
+          path: spec.resources.requests.storage
+          value: 2Gi
+      - notExists:
+          path: spec.storageClassName
+
+  - it: uses the named storage class and size for the queue
+    set:
+      <<: *base
+      queryLog.collector.queue.size: 10Gi
+      queryLog.collector.queue.storageClassName: fast-ssd
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: PersistentVolumeClaim
+    asserts:
+      - equal:
+          path: spec.storageClassName
+          value: fast-ssd
+      - equal:
+          path: spec.resources.requests.storage
+          value: 10Gi
+
+  - it: runs one Collector at a time, on the pinned image, with the queue claim at the queue directory
+    # One RWO volume and one queue: never two pods on it, even in a rollout.
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: queue
+            mountPath: /var/lib/otelcol/queue
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: queue
+            persistentVolumeClaim:
+              claimName: query-log-collector-queue
+      - exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: runs as the image's non-root user, read-only, with no token and no privileges
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.enableServiceLinks
+          value: false
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+  - it: probes the health check extension
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: health
+            containerPort: 13133
+            protocol: TCP
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /
+            port: health
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /
+            port: health
+
+  - it: renders no env by default
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env
+
+  - it: passes extraEnv to the container as given, so a token comes from a Secret
+    set:
+      <<: *base
+      queryLog.collector.extraEnv:
+        - name: HEC_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: splunk-hec
+              key: token
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: HEC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: splunk-hec
+                  key: token
+
+  - it: pulls with the agent's secrets plus its own
+    set:
+      <<: *base
+      allodium-agent.imagePullSecrets:
+        - name: mirror
+      queryLog.collector.imagePullSecrets:
+        - name: dockerhub
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: mirror
+            - name: dockerhub
+
+  - it: serves the event and metrics ports on the query-log-collector Service
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: Service
+    asserts:
+      - equal:
+          path: metadata.name
+          value: query-log-collector
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.ports
+          value:
+            - name: trino-events
+              port: 8088
+              targetPort: trino-events
+              protocol: TCP
+            - name: metrics
+              port: 8888
+              targetPort: metrics
+              protocol: TCP
+
+  # --- When it renders -----------------------------------------------------------
+
+  - it: renders nothing without the agent
+    # No agent, no warehouses, nothing to post events.
+    set:
+      allodium-agent.enabled: false
+    template: templates/query-log-collector.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing with queryLog disabled
+    set:
+      <<: *base
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    template: templates/query-log-collector.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # --- Agent URL check -----------------------------------------------------------
+
+  - it: fails when the agent's URL is not the Collector's
+    set:
+      <<: *base
+      allodium-agent.compute.queryLogCollectorUrl: http://elsewhere:8088/v1/trino/events
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.compute.queryLogCollectorUrl "http://elsewhere:8088/v1/trino/events" must equal "http://query-log-collector:8088/v1/trino/events"'
+
+  - it: fails when the Collector renders but the agent's URL is empty
+    # The warehouses would post nowhere, and the query log would stay empty.
+    set:
+      <<: *base
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.compute.queryLogCollectorUrl "" must equal'
+
+  - it: fails when queryLog is disabled but the agent still has a URL
+    set:
+      <<: *base
+      queryLog.enabled: false
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'queryLogCollectorUrl is "http://query-log-collector:8088/v1/trino/events" but queryLog.enabled is false'
+
+  - it: does not check the agent's URL without the agent
+    set:
+      allodium-agent.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: http://elsewhere:8088/v1/trino/events
+    template: templates/query-log-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails when an extra exporter reuses a name the chart renders
+    set:
+      <<: *base
+      queryLog.collector.extraExporters:
+        debug:
+          verbosity: detailed
+    template: templates/query-log-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'extraExporters has an exporter named "debug"'

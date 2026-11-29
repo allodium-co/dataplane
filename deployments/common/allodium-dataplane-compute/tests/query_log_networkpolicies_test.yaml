@@ -1,0 +1,226 @@
+suite: query log network policies
+templates:
+  - templates/networkpolicies.yaml
+# The agent on, so the Collector renders; the lockdown on (the chart
+# default); no gateway. Tests override single values on top of it. The
+# suite-level set applies to every test, so a test without the agent turns
+# it off explicitly.
+set: &base
+  allodium-agent.enabled: true
+tests:
+  # --- Collector ingress -------------------------------------------------------
+
+  - it: admits only warehouse coordinators to the Collector, on the event port
+    # The receiver takes unauthenticated POSTs: any other pod that could reach
+    # it could forge or flood audit records. Workers never post an event.
+    set: *base
+    documentSelector:
+      path: metadata.name
+      value: query-log-collector-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log-collector
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: collector
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
+                      role: coordinator
+              ports:
+                - protocol: TCP
+                  port: 8088
+
+  - it: keeps the Collector reachable only from coordinators with the lockdown off
+    # It protects the audit record's integrity, not the optional lockdown.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    documentSelector:
+      path: metadata.name
+      value: query-log-collector-ingress
+    asserts:
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
+                      role: coordinator
+              ports:
+                - protocol: TCP
+                  port: 8088
+
+  - it: admits the listed namespaces to the metrics port only
+    set:
+      <<: *base
+      queryLog.collector.metrics.allowFromNamespaces:
+        - monitoring
+        - observability
+    documentSelector:
+      path: metadata.name
+      value: query-log-collector-ingress
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 2
+      - equal:
+          path: spec.ingress[1]
+          value:
+            from:
+              - namespaceSelector:
+                  matchExpressions:
+                    - key: kubernetes.io/metadata.name
+                      operator: In
+                      values:
+                        - monitoring
+                        - observability
+            ports:
+              - protocol: TCP
+                port: 8888
+
+  - it: renders no Collector policy without the Collector
+    set:
+      <<: *base
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    asserts:
+      # Checked against every rendered policy.
+      - notEqual:
+          path: metadata.name
+          value: query-log-collector-ingress
+
+  - it: renders no Collector policy without the agent
+    set:
+      allodium-agent.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: query-log-collector-ingress
+
+  # --- Collector egress --------------------------------------------------------
+
+  - it: opens no egress for the Collector by default
+    # By default the Collector sends nothing out of the namespace.
+    set: *base
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-query-log-collector-egress
+
+  - it: opens the listed destinations to the Collector alone
+    set:
+      <<: *base
+      queryLog.networkPolicy.extraEgress:
+        - cidrs: [203.0.113.10/32]
+          ports: [443, 8088]
+        - cidrs: [198.51.100.0/28, 198.51.100.16/28]
+          ports: [4318]
+    documentSelector:
+      path: metadata.name
+      value: allow-query-log-collector-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log-collector
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: collector
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 203.0.113.10/32
+              ports:
+                - protocol: TCP
+                  port: 443
+                - protocol: TCP
+                  port: 8088
+            - to:
+                - ipBlock:
+                    cidr: 198.51.100.0/28
+                - ipBlock:
+                    cidr: 198.51.100.16/28
+              ports:
+                - protocol: TCP
+                  port: 4318
+
+  - it: refuses an egress entry with no CIDRs or no ports
+    # An empty from/to or ports list in a NetworkPolicy rule means every
+    # address or every port, which would open the Collector's query text to
+    # anywhere.
+    set:
+      <<: *base
+      queryLog.networkPolicy.extraEgress:
+        - cidrs: []
+          ports: [443]
+    asserts:
+      - failedTemplate:
+          errorPattern: every entry needs at least one CIDR in cidrs and one port in ports
+
+  - it: refuses an egress entry with no ports
+    set:
+      <<: *base
+      queryLog.networkPolicy.extraEgress:
+        - cidrs: [203.0.113.10/32]
+    asserts:
+      - failedTemplate:
+          errorPattern: every entry needs at least one CIDR in cidrs and one port in ports
+
+  - it: renders no Collector egress with the lockdown off
+    # Without default-deny egress there is nothing to open.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+      queryLog.networkPolicy.extraEgress:
+        - cidrs: [203.0.113.10/32]
+          ports: [443]
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-query-log-collector-egress
+
+  # --- Lockdown intact ---------------------------------------------------------
+
+  - it: still renders default-deny egress and ingress with the Collector
+    set: *base
+    asserts:
+      - equal:
+          path: metadata.name
+          value: default-deny-egress
+        documentIndex: 0
+      - equal:
+          path: spec
+          value:
+            podSelector: {}
+            policyTypes:
+              - Egress
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: default-deny-ingress
+        documentIndex: 1
+      - equal:
+          path: spec
+          value:
+            podSelector: {}
+            policyTypes:
+              - Ingress
+        documentIndex: 1

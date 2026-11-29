@@ -87,6 +87,19 @@ locals {
   s3_endpoint_is_aws = can(regex("^https?://([^/:]*\\.)?amazonaws\\.com(\\.cn)?(:[0-9]+)?$", var.s3_endpoint))
 
   warehouse = "s3://${var.s3_bucket}"
+
+  # The query-log Collector's credentials, as Kubernetes EnvVars read from
+  # the customer's Secrets by the kubelet. The values never pass through
+  # Terraform state or the Collector's ConfigMap; exporters reference them as
+  # ${env:NAME}.
+  query_log_env = [
+    for e in var.query_log_exporter_env : {
+      name = e.name
+      valueFrom = {
+        secretKeyRef = { name = e.secret_name, key = e.secret_key }
+      }
+    }
+  ]
 }
 
 resource "kubernetes_namespace" "pl_storage" {
@@ -434,6 +447,37 @@ resource "helm_release" "pl_compute" {
             issuerKind = var.tls.cert_manager.issuer_kind
             issuerName = var.tls.cert_manager.issuer_name
           }
+        }
+      }
+      # The query log: an OpenTelemetry Collector records every finished
+      # Trino query. The chart keeps it on and points the agent's warehouses
+      # at it by default, so neither is set here, and module installs always
+      # record every query. Only the customer's own choices are passed: extra
+      # destinations, the credentials and egress they need, who may scrape
+      # the Collector's metrics, and its disk queue. By default the record
+      # goes nowhere outside the cluster.
+      #
+      # The queue's PVC takes the module's storage_class unless overridden:
+      # on a cluster with no default class an unset one would leave the
+      # Collector Pending, and Trino drops events it cannot deliver. Each of
+      # the chart's two queuing exporters (debug, and the query-log service)
+      # may hold three eighths of the volume, so together they stop taking
+      # records, and Trino's events wait, before the disk is full.
+      queryLog = {
+        collector = {
+          extraExporters = var.query_log_exporters
+          extraEnv       = local.query_log_env
+          metrics = {
+            allowFromNamespaces = var.query_log_metrics_namespaces
+          }
+          queue = {
+            size             = "${var.query_log_queue_size_gib}Gi"
+            maxBytes         = var.query_log_queue_size_gib * 1073741824 * 3 / 8
+            storageClassName = var.query_log_storage_class != "" ? var.query_log_storage_class : var.storage_class
+          }
+        }
+        networkPolicy = {
+          extraEgress = var.query_log_egress
         }
       }
     })
