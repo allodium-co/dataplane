@@ -560,7 +560,10 @@ data plane, from two readings that never leave it:
   never logs, keeps or serves them.
 
 A session is idle once its timeout has passed since the latest of the two
-readings and the session's start. The agent then deletes the session's pod
+readings, the session's start and the agent's own start. Both readings are
+kept in memory, so a restarted agent watches for one timeout before it
+stops anything, and a session whose pod predates the activity port is never
+stopped this way. The agent then deletes the session's pod
 and Service and keeps the user's volume. It never starts that session again:
 the session ID is spent. The timestamps stay in the agent. Only the phase
 and the fixed reason cross to the control plane.

@@ -125,7 +125,10 @@ func toolActivityTargets(pods []pod) []toolActivityTarget {
 // toolActivityTargetOf is the target of a session pod that is serving, and
 // false for any other. The activity port is taken from the pod the agent
 // created rather than from the catalog, so a session started before the
-// catalog changed is still asked where its identity container listens.
+// catalog changed is still asked where its identity container listens. A
+// pod with an identity container but no activity port was created before
+// identity containers served one: it could be running a cell that nothing
+// can see, so it gets no reading and is never stopped for idleness.
 func toolActivityTargetOf(p pod) (toolActivityTarget, bool) {
 	id := p.Metadata.Labels[domain.ToolSessionLabelID]
 	if id == "" || !p.serving() {
@@ -139,7 +142,11 @@ func toolActivityTargetOf(p pod) (toolActivityTarget, bool) {
 	if err != nil {
 		return toolActivityTarget{}, false
 	}
-	return toolActivityTarget{id: id, ip: ip.String(), port: p.namedPort(domain.ToolActivityPortName), startedAt: started}, true
+	port := p.namedPort(domain.ToolActivityPortName)
+	if port == 0 && p.namedPort(domain.ToolIdentityPortName) != 0 {
+		return toolActivityTarget{}, false
+	}
+	return toolActivityTarget{id: id, ip: ip.String(), port: port, startedAt: started}, true
 }
 
 // namedPort is the pod's container port called name, or 0.

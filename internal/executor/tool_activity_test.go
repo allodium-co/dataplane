@@ -64,6 +64,8 @@ type activityPodJSON struct {
 	unready      bool
 	terminating  bool
 	created      string
+	// legacy is a pod whose identity container predates the activity port.
+	legacy bool
 }
 
 func (p activityPodJSON) item() map[string]any {
@@ -82,6 +84,11 @@ func (p activityPodJSON) item() map[string]any {
 		ready = "False"
 	}
 	containers := []map[string]any{{"name": "tool", "ports": []map[string]any{{"name": "http", "containerPort": 2718}}}}
+	if p.legacy {
+		containers = append(containers, map[string]any{"name": "identity", "ports": []map[string]any{
+			{"name": domain.ToolIdentityPortName, "containerPort": 8091},
+		}})
+	}
 	if p.port != 0 {
 		containers = append(containers, map[string]any{"name": "identity", "ports": []map[string]any{
 			{"name": domain.ToolIdentityPortName, "containerPort": 8091},
@@ -229,6 +236,9 @@ func TestToolSessionActivity_OnlyServingPods(t *testing.T) {
 		{name: "t-a", id: "a", ip: "not-an-ip", port: activitySidecarPort},
 		{name: "t-a", id: "a", ip: "10.0.0.1", port: activitySidecarPort, created: "yesterday"},
 		{name: "t-a", ip: "10.0.0.1", port: activitySidecarPort},
+		// An identity container without an activity port could be running
+		// a cell nothing can see.
+		{name: "t-a", id: "a", ip: "10.0.0.1", legacy: true},
 	}
 	for i, p := range cases {
 		t.Run(fmt.Sprint(i), func(t *testing.T) {

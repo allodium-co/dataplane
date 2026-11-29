@@ -32,7 +32,12 @@ type Reconciler struct {
 	routes   RouteTable
 	trigger  chan struct{}
 	now      func() time.Time
-	idle     toolIdleState
+	// startedAt is when this reconciler was built. The activity it and the
+	// gateway's verifiers remember is in memory, and an upgrade restarts
+	// both together, so a session is never judged idle on less than one
+	// timeout of this agent's own watching.
+	startedAt time.Time
+	idle      toolIdleState
 }
 
 // NewReconciler builds a Reconciler. routes may be nil, which skips the
@@ -44,7 +49,7 @@ func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManag
 	}
 	return &Reconciler{
 		cfg: cfg, store: store, workload: workload, routes: routes,
-		trigger: make(chan struct{}, 1), now: now, idle: newToolIdleState(),
+		trigger: make(chan struct{}, 1), now: now, startedAt: now(), idle: newToolIdleState(),
 	}
 }
 

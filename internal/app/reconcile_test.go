@@ -1336,13 +1336,14 @@ func TestReconcileToolSession_IdleStoppedIsNeverRestarted(t *testing.T) {
 	}
 }
 
-// A failed idle stop is an error this pass, and is retried on the next
-// without the session being judged again.
+// A failed idle stop is an error this pass that still carries the idle
+// reason, so a restarted agent reseeds the spent ID from it, and is retried
+// on the next pass without the session being judged again.
 func TestReconcileToolSession_FailedIdleStopIsRetried(t *testing.T) {
 	f := newIdleFixture(0)
 	f.wl.ensureToolStopErr = errors.New("pod: DELETE returned 500")
 	got := f.passAt(t, 61*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart})
-	want := domain.ToolSessionStatus{ID: testToolSessionA, Phase: clusterspec.PhaseError, Message: "pod: DELETE returned 500"}
+	want := domain.ToolSessionStatus{ID: testToolSessionA, Phase: clusterspec.PhaseError, Message: "pod: DELETE returned 500", Reason: clusterspec.ToolSessionReasonIdle}
 	if got != want {
 		t.Fatalf("status = %+v, want %+v", got, want)
 	}
@@ -1487,5 +1488,23 @@ func TestReconcileToolSessions_ReadsActivityOnlyWhenNeeded(t *testing.T) {
 				t.Errorf("activity read %d times, want none", wl.toolActivityCalls)
 			}
 		})
+	}
+}
+
+// An upgrade restarts the agent and the gateway's verifiers together, and
+// both forget the activity they saw. A session started long ago and used
+// just before must not then be judged on its start alone: a new agent
+// watches for one timeout before stopping anything.
+func TestReconcileToolSession_NewAgentWatchesOneTimeoutFirst(t *testing.T) {
+	f := newIdleFixture(0)
+	agentStart := idleStart.Add(3 * time.Hour)
+	f.clock.t = agentStart
+	f.r = NewReconciler(ReconcilerConfig{AgentVersion: "test", Now: f.clock.now}, f.store, f.wl, nil)
+	started := domain.ToolSessionActivity{StartedAt: idleStart}
+	if got := f.passAt(t, 3*time.Hour+59*time.Minute, started); got != runningStatus {
+		t.Fatalf("59 minutes after the agent started, with no activity read: %+v, want running", got)
+	}
+	if got := f.passAt(t, 4*time.Hour, started); got != idleStatus(60) {
+		t.Fatalf("a timeout after the agent started: %+v, want stopped as idle", got)
 	}
 }

@@ -117,8 +117,8 @@ func (r *Reconciler) anyToolSessionToWatch(desired []domain.ToolSessionSpec) boo
 }
 
 // toolSessionIdle reports whether a running session has gone its idle
-// timeout without use: since the latest of its start and any activity seen
-// for it. A busy session counts as in use now. Activity reported after now
+// timeout without use: since the latest of its start, any activity seen for
+// it, and this agent's own start, since activity read before then is gone. A busy session counts as in use now. Activity reported after now
 // counts as now: a reading from the future, whether clock skew or a forged
 // answer, keeps a session no longer than use now would. A session with no
 // reading is never idle, since a check that cannot see a session must not
@@ -134,7 +134,7 @@ func (r *Reconciler) toolSessionIdle(s domain.ToolSessionSpec, activity toolActi
 		last = now
 	}
 	r.idle.lastActive[s.ID] = last
-	return now.Sub(latestTime(last, a.StartedAt)) >= s.IdleTimeout()
+	return now.Sub(latestTime(latestTime(last, a.StartedAt), r.startedAt)) >= s.IdleTimeout()
 }
 
 // stopIdleToolSession spends the session's ID, then stops it.
@@ -147,11 +147,13 @@ func (r *Reconciler) stopIdleToolSession(ctx context.Context, s domain.ToolSessi
 
 // keepIdleToolSessionStopped stops a spent session on every pass, so a pod
 // that reappeared, or a stop that failed, is dealt with, and reports it
-// stopped as idle. The message is a fixed template, never anything the
+// stopped as idle. A failed stop is reported as an error that still carries
+// the idle reason, because the status is what reseeds the spent IDs after
+// an agent restart. The message is a fixed template, never anything the
 // session did.
 func (r *Reconciler) keepIdleToolSessionStopped(ctx context.Context, s domain.ToolSessionSpec) domain.ToolSessionStatus {
 	if err := r.workload.EnsureToolSessionStopped(ctx, s.ID); err != nil {
-		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseError, Message: err.Error()}
+		return domain.ToolSessionStatus{ID: s.ID, Phase: clusterspec.PhaseError, Message: err.Error(), Reason: clusterspec.ToolSessionReasonIdle}
 	}
 	return domain.ToolSessionStatus{
 		ID:      s.ID,
