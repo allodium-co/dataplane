@@ -454,7 +454,7 @@ func TestCheckToolRedirect(t *testing.T) {
 	want := map[string]string{
 		"content-type":  "text/plain",
 		"location":      "https://t-s1.example.com/",
-		"set-cookie":    "__Host-allodium-tool=" + toolCookieValue + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned",
+		"set-cookie":    "__Host-allodium-tool=" + toolCookieValue + "; Path=/; Secure; HttpOnly; SameSite=Lax",
 		"cache-control": "no-store",
 	}
 	if got := headerMap(den.GetHeaders()); !maps.Equal(got, want) {

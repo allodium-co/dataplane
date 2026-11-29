@@ -216,7 +216,7 @@ func TestToolRedirect(t *testing.T) {
 	}
 	setCookie := d.ResponseHeaders["set-cookie"]
 	value, attrs, _ := strings.Cut(setCookie, "; ")
-	if attrs != "Path=/; Secure; HttpOnly; SameSite=None; Partitioned" {
+	if attrs != "Path=/; Secure; HttpOnly; SameSite=Lax" {
 		t.Fatalf("cookie attributes = %q", attrs)
 	}
 	id, ok := strings.CutPrefix(value, domain.ToolCookieName+"=")
@@ -331,7 +331,7 @@ func sessionCookie(t *testing.T, d domain.Decision) string {
 	t.Helper()
 	first, attrs, _ := strings.Cut(d.ResponseHeaders["set-cookie"], "; ")
 	id, ok := strings.CutPrefix(first, domain.ToolCookieName+"=")
-	if !ok || attrs != "Path=/; Secure; HttpOnly; SameSite=None; Partitioned" {
+	if !ok || attrs != "Path=/; Secure; HttpOnly; SameSite=Lax" {
 		t.Fatalf("set-cookie = %q", d.ResponseHeaders["set-cookie"])
 	}
 	return id

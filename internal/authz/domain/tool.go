@@ -325,6 +325,9 @@ type ToolSignIn struct {
 	// host: the browser holds no cookie there yet, so the redirect must
 	// carry a new sign-in code for the same grant (ChainToolSignIn).
 	Chain bool
+	// Framed marks a sign-in inside the workspace's frame (spikeFrameParam):
+	// only its cookie is partitioned. Spike only.
+	Framed bool
 }
 
 // ChainToolSignIn is s with the new single-use code appended to its
@@ -364,7 +367,7 @@ func newToolSignIn(code, host, path string, kept []string, route ToolRoute) Tool
 	if route.LandingURL != "" && !framed {
 		return ToolSignIn{Code: code, Location: route.LandingURL, Chain: true}
 	}
-	return ToolSignIn{Code: code, Location: toolLocation(host, path, kept, route.LandingPath)}
+	return ToolSignIn{Code: code, Location: toolLocation(host, path, kept, route.LandingPath), Framed: framed}
 }
 
 // splitQuery returns the values of every key parameter in a raw query and
@@ -487,7 +490,17 @@ func validToolToken(s string) bool {
 // cookie from that redirected request. It carries no Max-Age, so it ends with
 // the browser session at the latest; the server enforces the real expiry.
 func ToolSetCookie(sessionID string) string {
-	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+	return toolSetCookie(sessionID, false)
+}
+
+// toolSetCookie partitions the cookie of a framed sign-in only; every other
+// sign-in, the top-level kernel popup and the identity host among them,
+// keeps SameSite=Lax. Spike only.
+func toolSetCookie(sessionID string, framed bool) string {
+	if framed {
+		return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+	}
+	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=Lax"
 }
 
 // CheckToolGrant requires a redeemed code to have been issued for this
@@ -640,7 +653,7 @@ func ToolRedirect(subject string, s ToolSignIn, sessionID string) Decision {
 		Subject: subject,
 		ResponseHeaders: map[string]string{
 			"location":      s.Location,
-			"set-cookie":    ToolSetCookie(sessionID),
+			"set-cookie":    toolSetCookie(sessionID, s.Framed),
 			"cache-control": "no-store",
 		},
 	}
