@@ -2,7 +2,7 @@
 
 The agent runs it as a second container of a tool pod, from the tool's image
 but under its own uid, with a state directory no other container mounts. It
-serves two listeners:
+serves three listeners:
 
 * ``0.0.0.0:$ALLODIUM_IDENTITY_PORT``, reached only through the gateway on the
   identity host, k-<sid>.<domain>, which serves no user content, under
@@ -20,9 +20,13 @@ serves two listeners:
   responses.BROWSER_HEADERS.
 * ``127.0.0.1:$ALLODIUM_SIGNER_PORT``, for the kernel in the tool container
   (same network namespace): POST /v1/sign and GET /v1/status.
+* ``0.0.0.0:$ALLODIUM_ACTIVITY_PORT``, for the agent, which reaches it by pod
+  IP: GET /v1/activity, whether a cell is running and when one last was, read
+  from marimo on 127.0.0.1:$ALLODIUM_TOOL_PORT (see activity.py). The agent
+  stops an idle tool session on it.
 
 Logs carry request paths and outcomes only, never a query string, code,
-state, verifier or token.
+state, verifier or token, nor anything from marimo's answers.
 """
 
 from __future__ import annotations
@@ -39,9 +43,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from allodium_kernel.activity import Activity, MarimoProbe, Poller, route
 from allodium_kernel.login import LoginConfig, LoginFlow
 from allodium_kernel.oauth import TokenClient
-from allodium_kernel.responses import BROWSER_HEADERS, Response, json_response, text
+from allodium_kernel.responses import BROWSER_HEADERS, NO_STORE, Response, json_response, text
 from allodium_kernel.session import KernelSession, Refresher
 from allodium_kernel.signer import MAX_BODY_BYTES, Signer
 from allodium_kernel.statefiles import load_or_create_key
@@ -55,6 +60,8 @@ KERNEL_PREFIX = "/_allodium/kernel/"
 class Config:
     identity_port: int
     signer_port: int
+    activity_port: int
+    tool_port: int
     state_dir: Path
     owner_sub: str
     tool_origin: str
@@ -77,6 +84,8 @@ class Config:
         return cls(
             identity_port=int(need("ALLODIUM_IDENTITY_PORT")),
             signer_port=int(need("ALLODIUM_SIGNER_PORT")),
+            activity_port=int(need("ALLODIUM_ACTIVITY_PORT")),
+            tool_port=int(need("ALLODIUM_TOOL_PORT")),
             state_dir=Path(need("ALLODIUM_IDENTITY_STATE_DIR")),
             owner_sub=need("ALLODIUM_OWNER_SUB"),
             tool_origin=need("ALLODIUM_TOOL_ORIGIN"),
@@ -190,6 +199,21 @@ class SignerHandler(_Handler):
         return self.rfile.read(length)
 
 
+class ActivityHandler(_Handler):
+    """The agent is the only client; no browser reaches this listener, so it
+    carries none of the browser headers. GET is the only method it serves."""
+
+    activity: Activity
+
+    def do_GET(self) -> None:
+        self._send(route(self.activity, self._path()[0]))
+
+    def _not_allowed(self) -> None:
+        self._send(Response(405, {**NO_STORE, "Allow": "GET"}))
+
+    do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = _not_allowed
+
+
 def serve(
     handler: type[_Handler], host: str, port: int, *, poll_interval: float = 0.5, **attrs: object
 ) -> ThreadingHTTPServer:
@@ -210,6 +234,7 @@ class Sidecar:
     session: KernelSession
     browser: Browser
     signer: Signer
+    activity: Activity
 
 
 def build(config: Config, clock: Callable[[], float] = time.time) -> Sidecar:
@@ -236,7 +261,8 @@ def build(config: Config, clock: Callable[[], float] = time.time) -> Sidecar:
         clock=clock,
     )
     signer = Signer(key=key, session=session, gateway_domain=config.gateway_domain, clock=clock)
-    return Sidecar(session=session, browser=Browser(login, session), signer=signer)
+    activity = Activity(MarimoProbe(config.tool_port), clock)
+    return Sidecar(session=session, browser=Browser(login, session), signer=signer, activity=activity)
 
 
 def main() -> None:
@@ -246,16 +272,25 @@ def main() -> None:
     sidecar.session.load()
     refresher = Refresher(sidecar.session)
     refresher.start()
+    poller = Poller(sidecar.activity)
+    poller.start()
     servers = [
         serve(SignerHandler, "127.0.0.1", config.signer_port, signer=sidecar.signer),
         serve(BrowserHandler, "0.0.0.0", config.identity_port, browser=sidecar.browser),
+        serve(ActivityHandler, "0.0.0.0", config.activity_port, activity=sidecar.activity),
     ]
-    log.info("serving on :%d, signer on 127.0.0.1:%d", config.identity_port, config.signer_port)
+    log.info(
+        "serving on :%d, signer on 127.0.0.1:%d, activity on :%d",
+        config.identity_port,
+        config.signer_port,
+        config.activity_port,
+    )
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     signal.signal(signal.SIGINT, lambda *_: stop.set())
     stop.wait()
     refresher.stop()
+    poller.stop()
     for server in servers:
         server.shutdown()
 

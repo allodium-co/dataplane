@@ -427,6 +427,7 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["GATEWAY_WORKSPACE_ORIGIN"] = "https://acme.app.example.com"
 	env["XDS_PORT"] = "18000"
 	env["GATEWAY_POD_SELECTOR"] = "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway"
+	env["GATEWAY_ACTIVITY_PORT"] = "9195"
 
 	readFile := readFileFrom(map[string][]byte{"/ca.pem": []byte("ca-bytes")})
 
@@ -573,21 +574,69 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	if cfg.Executor.GatewayPodSelector != env["GATEWAY_POD_SELECTOR"] {
 		t.Errorf("Executor.GatewayPodSelector = %q, want %q", cfg.Executor.GatewayPodSelector, env["GATEWAY_POD_SELECTOR"])
 	}
+	if cfg.Executor.GatewayActivityPort != 9195 {
+		t.Errorf("Executor.GatewayActivityPort = %d, want 9195", cfg.Executor.GatewayActivityPort)
+	}
 }
 
-// With the gateway on, the xDS port and the gateway pod selector are required.
+// gatewayEnv is validEnv with the gateway on and every setting it requires.
+func gatewayEnv() map[string]string {
+	env := validEnv()
+	env["GATEWAY_DOMAIN"] = "dp.example.com"
+	env["XDS_PORT"] = "18000"
+	env["GATEWAY_POD_SELECTOR"] = "app.kubernetes.io/name=allodium-gateway"
+	env["GATEWAY_ACTIVITY_PORT"] = "9195"
+	return env
+}
+
+// With the gateway on, the xDS port, the gateway pod selector and the
+// gateway's activity port are required.
 func TestLoadConfig_GatewayRequiresXDSSettings(t *testing.T) {
-	for _, key := range []string{"XDS_PORT", "GATEWAY_POD_SELECTOR"} {
+	for _, key := range []string{"XDS_PORT", "GATEWAY_POD_SELECTOR", "GATEWAY_ACTIVITY_PORT"} {
 		t.Run(key, func(t *testing.T) {
-			env := validEnv()
-			env["GATEWAY_DOMAIN"] = "dp.example.com"
-			env["XDS_PORT"] = "18000"
-			env["GATEWAY_POD_SELECTOR"] = "app.kubernetes.io/name=allodium-gateway"
+			env := gatewayEnv()
 			delete(env, key)
 
 			_, err := LoadConfig(getenvFrom(env), noFiles)
 			if err == nil || !strings.Contains(err.Error(), key) {
 				t.Errorf("LoadConfig() with the gateway on and %s missing: err = %v, want one naming %s", key, err, key)
+			}
+		})
+	}
+}
+
+// A GATEWAY_ACTIVITY_PORT that is not a port 1-65535 fails startup naming
+// the variable; the bounds themselves are accepted.
+func TestLoadConfig_GatewayActivityPort(t *testing.T) {
+	cases := []struct {
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{value: "1", want: 1},
+		{value: "65535", want: 65535},
+		{value: "0", wantErr: true},
+		{value: "65536", wantErr: true},
+		{value: "-1", wantErr: true},
+		{value: "http", wantErr: true},
+		{value: "9195 ", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.value, func(t *testing.T) {
+			env := gatewayEnv()
+			env["GATEWAY_ACTIVITY_PORT"] = tc.value
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "GATEWAY_ACTIVITY_PORT") {
+					t.Errorf("LoadConfig() err = %v, want one naming GATEWAY_ACTIVITY_PORT", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.GatewayActivityPort != tc.want {
+				t.Errorf("Executor.GatewayActivityPort = %d, want %d", cfg.Executor.GatewayActivityPort, tc.want)
 			}
 		})
 	}

@@ -39,8 +39,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 		cfg.Policy.Leeway != domain.DefaultLeeway || len(cfg.Policy.ProofAlgs) == 0 {
 		t.Fatalf("policy defaults not applied: %+v", cfg.Policy)
 	}
-	if cfg.GRPCAddr != "127.0.0.1:9191" || cfg.HealthAddr != ":9192" {
-		t.Fatalf("addrs = %q, %q", cfg.GRPCAddr, cfg.HealthAddr)
+	if cfg.GRPCAddr != "127.0.0.1:9191" || cfg.HealthAddr != ":9192" || cfg.ActivityAddr != ":9195" {
+		t.Fatalf("addrs = %q, %q, %q", cfg.GRPCAddr, cfg.HealthAddr, cfg.ActivityAddr)
 	}
 	if cfg.ValkeyPassword != " pass word " {
 		t.Fatalf("password must be taken verbatim, got %q", cfg.ValkeyPassword)
@@ -60,6 +60,7 @@ func TestLoadConfigOverrides(t *testing.T) {
 	env["AUTHZ_LEEWAY"] = "5s"
 	env["AUTHZ_GRPC_ADDR"] = "127.0.0.1:7000"
 	env["AUTHZ_HEALTH_ADDR"] = "0.0.0.0:7001"
+	env["AUTHZ_ACTIVITY_ADDR"] = " 0.0.0.0:7002 "
 
 	cfg, err := LoadConfig(getenvFrom(env))
 	if err != nil {
@@ -71,8 +72,8 @@ func TestLoadConfigOverrides(t *testing.T) {
 	if cfg.Policy.ProofMaxAge != 30*time.Second || cfg.Policy.ProofMaxFuture != 2*time.Minute || cfg.Policy.Leeway != 5*time.Second {
 		t.Fatalf("durations = %+v", cfg.Policy)
 	}
-	if cfg.GRPCAddr != "127.0.0.1:7000" || cfg.HealthAddr != "0.0.0.0:7001" {
-		t.Fatalf("addrs = %q, %q", cfg.GRPCAddr, cfg.HealthAddr)
+	if cfg.GRPCAddr != "127.0.0.1:7000" || cfg.HealthAddr != "0.0.0.0:7001" || cfg.ActivityAddr != "0.0.0.0:7002" {
+		t.Fatalf("addrs = %q, %q, %q", cfg.GRPCAddr, cfg.HealthAddr, cfg.ActivityAddr)
 	}
 }
 
@@ -127,11 +128,13 @@ func TestLoadConfigErrors(t *testing.T) {
 				env["AUTHZ_VALKEY_ADDR"] = "valkey"
 				env["AUTHZ_GRPC_ADDR"] = "127.0.0.1"
 				env["AUTHZ_HEALTH_ADDR"] = "host:"
+				env["AUTHZ_ACTIVITY_ADDR"] = "9195"
 			},
 			want: []string{
 				`AUTHZ_VALKEY_ADDR: "valkey" is not host:port`,
 				`AUTHZ_GRPC_ADDR: "127.0.0.1" is not host:port`,
 				`AUTHZ_HEALTH_ADDR: "host:" is not host:port`,
+				`AUTHZ_ACTIVITY_ADDR: "9195" is not host:port`,
 			},
 		},
 		{

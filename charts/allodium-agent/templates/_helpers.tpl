@@ -88,7 +88,7 @@ A quoted "8091" is refused: the agent decodes these fields as JSON numbers.
 Fails the render on a catalog entry's identity block the agent would refuse.
 The sidecar holds the session's refresh token and DPoP key, so it must run
 under a uid of its own, not root and not the tool's, or user code in the
-tool container could read its state. Its two ports share the pod's network
+tool container could read its state. Its three ports share the pod's network
 with the tool, so they must differ from each other and from the tool's
 port. Called with a dict: key (the catalog key), tool, identity.
 */ -}}
@@ -96,22 +96,27 @@ port. Called with a dict: key (the catalog key), tool, identity.
 {{- $key := .key }}
 {{- $id := .identity }}
 {{- if not (kindIs "map" $id) }}
-{{- fail (printf "tools.catalog.%s.identity must be a map (command, port, signerPort, runAsUser, resources), or absent for a tool without kernel sign-in" $key) }}
+{{- fail (printf "tools.catalog.%s.identity must be a map (command, port, signerPort, activityPort, runAsUser, resources), or absent for a tool without kernel sign-in" $key) }}
 {{- end }}
 {{- if not (and (kindIs "slice" $id.command) $id.command) }}
 {{- fail (printf "tools.catalog.%s.identity.command must be a non-empty list: the identity container's entrypoint" $key) }}
 {{- end }}
-{{- range $field := list "port" "signerPort" }}
+{{- $ports := list "port" "signerPort" "activityPort" }}
+{{- range $field := $ports }}
 {{- $v := index $id $field }}
 {{- if not (and (include "agent.isWholeNumber" $v) (ge (int $v) 1) (le (int $v) 65535)) }}
 {{- fail (printf "tools.catalog.%s.identity.%s %v must be a port number, 1 to 65535" $key $field $v) }}
 {{- end }}
 {{- end }}
-{{- if eq (int $id.port) (int $id.signerPort) }}
-{{- fail (printf "tools.catalog.%s.identity.port and signerPort must differ: both listen in the same pod" $key) }}
+{{- range $i, $a := $ports }}
+{{- range $b := slice $ports (add1 $i) }}
+{{- if eq (int (index $id $a)) (int (index $id $b)) }}
+{{- fail (printf "tools.catalog.%s.identity.%s and %s must differ: both listen in the same pod" $key $a $b) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $toolPort := int (.tool.port | default 0) }}
-{{- range $field := list "port" "signerPort" }}
+{{- range $field := $ports }}
 {{- if eq (int (index $id $field)) $toolPort }}
 {{- fail (printf "tools.catalog.%s.identity.%s must differ from tools.catalog.%s.port %d: both listen in the same pod" $key $field $key $toolPort) }}
 {{- end }}

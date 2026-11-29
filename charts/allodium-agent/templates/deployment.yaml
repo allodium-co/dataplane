@@ -234,6 +234,10 @@ spec:
               value: {{ .Values.xdsPort | quote }}
             - name: GATEWAY_POD_SELECTOR
               value: {{ .Values.gatewayPodSelector | quote }}
+            # Where the gateway's verifier publishes tool session activity,
+            # which the agent reads to stop idle tool sessions.
+            - name: GATEWAY_ACTIVITY_PORT
+              value: {{ .Values.gatewayActivityPort | quote }}
             {{- end }}
             # The one origin the gateway's CORS policy admits; required once
             # GATEWAY_DOMAIN is set.

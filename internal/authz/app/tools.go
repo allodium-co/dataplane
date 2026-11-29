@@ -105,6 +105,33 @@ func (c *Checker) decideTool(ctx context.Context, req domain.Request) domain.Dec
 	if c.tools == nil {
 		return domain.ToolDeny(domain.NewError(domain.ReasonToolDisabled, "tool sessions are not enabled"))
 	}
+	d := c.decideToolRoute(ctx, req, route)
+	c.recordToolActivity(route, d)
+	return d
+}
+
+// recordToolActivity notes a request to the session's hosts that d admits:
+// one allowed through to the pod, on the tool host or the identity host,
+// the kernel status route included, or the redirect that completes a
+// sign-in. A refusal is not activity: anyone can send one. A websocket's
+// frames never reach ext_authz, only its upgrade request, so a kernel
+// connection held open counts once, when it opens; the pod's own busy
+// signal covers work that outlasts it.
+func (c *Checker) recordToolActivity(route domain.ToolRoute, d domain.Decision) {
+	if d.Allow || d.Reason == domain.ReasonToolSignedIn {
+		c.activity.Record(route.SessionID, c.now())
+	}
+}
+
+// ToolActivity returns, per tool session ID, the last time this replica
+// admitted a request to the session's hosts, in Unix seconds, for the
+// sessions active within ToolActivityRetention. It carries no subject.
+func (c *Checker) ToolActivity() map[string]int64 {
+	return c.activity.Snapshot(c.now())
+}
+
+// decideToolRoute decides a request on a route PrecheckTool accepted.
+func (c *Checker) decideToolRoute(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
 	if route.KernelStatus {
 		return c.kernelStatus(ctx, req, route)
 	}

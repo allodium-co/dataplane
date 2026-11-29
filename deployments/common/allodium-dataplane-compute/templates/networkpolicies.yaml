@@ -37,7 +37,7 @@ is.
     {{- end }}
 {{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #2d,
-       #6b, #9c, #11, #13, #14, #15 and #16 depend on it. */}}
+       #6b, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- /* "true" when the query-log Collector and service render (see
        _querylog.tpl). #2c, #2d, #17, #17b and #18 depend on it. */}}
@@ -46,8 +46,9 @@ is.
        the query log both (see _querylog.tpl). #2d depends on it. */}}
 {{- $gatewayReads := include "allodium-dataplane-compute.queryLog.gatewayReads" . }}
 {{- $queryLogValues := .Values.queryLog | default dict }}
-{{- /* Where the ingress controller runs: the gateway's only source (#6b) and
-       a tool pod's only egress destination besides DNS (#16). */}}
+{{- /* Where the ingress controller runs: the gateway's browser traffic's
+       only source (#6b) and a tool pod's only egress destination besides
+       DNS (#16). */}}
 {{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
 {{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
 {{- $gatewayPort := 8080 }}
@@ -59,6 +60,12 @@ is.
 */}}
 {{- $kernelIdP := and $gateway ((index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim) }}
 {{- $kernelIdPPort := 9194 }}
+{{- /*
+  The verifier's tool session activity, always served with the gateway. The
+  port must equal $activityPort in gateway-deployment.yaml. #6b opens it to
+  the agent.
+*/}}
+{{- $activityPort := 9195 }}
 {{- /*
   The Polaris subchart's values, coalesced with its defaults. Its pods carry
   polaris.selectorLabels (name, instance) plus a component label: server for
@@ -92,16 +99,18 @@ spec:
 ---
 # 1b. Default-deny all ingress: every pod in the namespace is isolated and
 #     admits only what an allow policy names. The full ingress allowlist is
-#     the gateway's allow (#6b: the ingress controller, and tool session
-#     pods on the kernel IdP route), spark-connect-internal-port
+#     the gateway's allow (#6b: the ingress controller, the agent on the
+#     tool session activity, and tool session pods on the kernel IdP route),
+#     spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
 #     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
 #     Polaris server allow (#14), the agent's xDS allow (#15), the tool
-#     session allow (#16), the query-log Collector allow (#17) and the
-#     query-log service allow (#18). The Polaris subchart's own policy is off
-#     in this umbrella (polaris.networkPolicy.enabled); #14 replaces it. #6b,
-#     #13, #15 and #16 render only with the gateway, #17 and #18 only with
-#     the Collector. Any new pod that takes traffic from
+#     session allow (#16) and the agent's read of a tool pod's activity
+#     (#16b), the query-log Collector allow (#17) and the query-log service
+#     allow (#18). The Polaris subchart's own policy is off in this umbrella
+#     (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13, #15, #16
+#     and #16b render only with the gateway, #17 and #18 only with the
+#     Collector. Any new pod that takes traffic from
 #     another pod needs its own allow, or this policy silently drops it.
 #     Kubelet probes and kubectl port-forward are not affected under Calico.
 apiVersion: networking.k8s.io/v1
@@ -120,7 +129,9 @@ spec:
 #    to the agent's xDS server and to tool session pods: all are in this
 #    namespace, so the gateway needs no egress rule of its own for them.
 #    What those pods admit is decided on the ingress side (#11, #13, #15,
-#    #16). The same goes for the warehouse coordinators' posts to the
+#    #16). The same goes for the agent's reads of the tool session activity
+#    from the gateway pods (#6b) and from tool session pods (#16b), and for
+#    the warehouse coordinators' posts to the
 #    query-log Collector (#17), and the Collector's exports to the query-log
 #    service (#18). The gateway's calls to the query-log reader are the
 #    exception: the reader runs in the storage namespace, outside this one,
@@ -376,8 +387,9 @@ spec:
 # 6b. Allow ingress from the ingress controller's namespace to the auth
 #     gateway, on Envoy's request port only. The wildcard Ingress for
 #     *.<gateway.domain> routes every browser request here. Envoy's health
-#     port (8081) is for the kubelet and the verifier's other ports are on
-#     loopback or for the kubelet, so none of them is opened.
+#     port (8081) is for the kubelet and the verifier's ports are on
+#     loopback, for the kubelet or for the one client each below, so none
+#     of them is opened to the ingress controller.
 #     With the kernel IdP route served (the agent has a workspaceId), tool
 #     session pods (app: tool-session) may also reach the gateway, on that
 #     route's port only: it is a kernel's one way to the tenant IdP, for its
@@ -386,6 +398,15 @@ spec:
 #     ingress controller is not admitted to that port, and tool pods are not
 #     admitted to Envoy's: a kernel reaches the engines only through the
 #     ingress controller, like a browser.
+#     The agent (app.kubernetes.io/name: allodium-agent) may reach the
+#     gateway on the verifier's tool session activity port only, always
+#     served: per tool session ID, the last time a request to the session's
+#     hosts was let through, which the agent reads from every replica to
+#     stop a session left idle. It carries session IDs and times, no
+#     subject, and the endpoint has no authentication of its own, so this
+#     rule is its only gate. The agent is admitted to no other gateway port,
+#     and neither the ingress controller nor tool pods to this one. The
+#     agent's egress to it is intra-namespace (#2).
 #     The gateway is the only pod the ingress controller may reach; nothing
 #     else in this release sits behind an Ingress. Polaris and the Trino
 #     coordinators accept a DPoP-bound token without its proof, so browser
@@ -394,9 +415,11 @@ spec:
 #     and policies are additive, so no other policy could take that back.
 #     Rendered inside networkPolicy.enabled because it only compensates for
 #     default-deny-ingress (#1b). With the lockdown off nothing in this chart
-#     selects the gateway, and it needs no allow: every request it takes is
-#     authenticated by the verifier anyway, and the IdP route relays only
-#     what any pod could then send the IdP directly.
+#     selects the gateway, and it needs no allow: every request Envoy takes
+#     is authenticated by the verifier anyway, the IdP route relays only
+#     what any pod could then send the IdP directly, and the activity port
+#     tells any pod only which tool sessions exist and when each was last
+#     used, never whose they are or what was done in them.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -416,6 +439,13 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $gatewayPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: allodium-agent
+      ports:
+        - protocol: TCP
+          port: {{ $activityPort }}
     {{- if $kernelIdP }}
     - from:
         - podSelector:
@@ -1011,7 +1041,8 @@ spec:
 #         session, and, with the kernel IdP route served, on the port named
 #         identity, where it proxies the session's identity host,
 #         k-<id>.<gateway.domain>, to the pod's identity sidecar for the
-#         kernel's sign-in.
+#         kernel's sign-in. #16b adds the agent, on the port named activity
+#         alone.
 #       - Egress: only to the ingress controller's namespace
 #         (networkPolicy.ingressController.namespace) on 443, the gateway's
 #         public address, and to kube-dns to resolve it. With the kernel IdP
@@ -1081,6 +1112,43 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+---
+# 16b. Admit the agent to tool session pods, on the container port named
+#      activity only. The agent stops a tool session left idle, and a
+#      kernel can be busy with no request reaching the gateway, during a
+#      long cell run for one. The pod's activity sidecar answers with its
+#      busy signal, one boolean and one timestamp, and nothing about the
+#      code or its data.
+#      #16 is unchanged: this is a second policy selecting the same pods,
+#      and policies are additive, so the pods admit what #16 allows plus
+#      this. It is Ingress only, so it changes nothing about the pods'
+#      egress, which is still #16's alone. The gateway is not admitted to
+#      activity, and the agent to no other tool port: it never reaches the
+#      tool's http port or the identity port, so it sees no page, no
+#      notebook and no credential.
+#      The agent's egress to the port is intra-namespace (#2). Rendered
+#      under exactly the condition #16 is: wherever #16 isolates the pods,
+#      the agent needs this to read them, and without #16 nothing isolates
+#      them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-agent-tool-activity
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app: tool-session
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: allodium-agent
+      ports:
+        - protocol: TCP
+          port: activity
 {{- end }}
 {{- if $queryLog }}
 {{- /* Must equal the receiver's and the telemetry's ports in _querylog.tpl,

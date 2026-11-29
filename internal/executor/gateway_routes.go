@@ -99,6 +99,21 @@ func (e *Executor) WarehouseRouted(ctx context.Context, warehouseID string) (boo
 // readyGatewayPods lists the names of the gateway pods that are Ready and not
 // terminating, which are the Envoys' xDS node IDs.
 func (e *Executor) readyGatewayPods(ctx context.Context) ([]string, error) {
+	pods, err := e.listGatewayPods(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(pods))
+	for _, p := range pods {
+		if p.serving() {
+			names = append(names, p.Metadata.Name)
+		}
+	}
+	return names, nil
+}
+
+// listGatewayPods lists every gateway pod, ready or not.
+func (e *Executor) listGatewayPods(ctx context.Context) ([]pod, error) {
 	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?%s",
 		e.cfg.Namespace, url.Values{"labelSelector": {e.cfg.GatewayPodSelector}}.Encode())
 	body, status, err := e.k8s.Get(ctx, path)
@@ -112,13 +127,7 @@ func (e *Executor) readyGatewayPods(ctx context.Context) ([]string, error) {
 	if err := json.Unmarshal(body, &list); err != nil {
 		return nil, fmt.Errorf("decode gateway pods: %w", err)
 	}
-	names := make([]string, 0, len(list.Items))
-	for _, p := range list.Items {
-		if p.Metadata.DeletionTimestamp == nil && p.ready() {
-			names = append(names, p.Metadata.Name)
-		}
-	}
-	return names, nil
+	return list.Items, nil
 }
 
 type podList struct {
@@ -130,15 +139,30 @@ type pod struct {
 		Name              string            `json:"name"`
 		Labels            map[string]string `json:"labels"`
 		DeletionTimestamp *string           `json:"deletionTimestamp"`
+		CreationTimestamp string            `json:"creationTimestamp"`
 	} `json:"metadata"`
+	Spec struct {
+		Containers []struct {
+			Ports []struct {
+				Name          string `json:"name"`
+				ContainerPort int    `json:"containerPort"`
+			} `json:"ports"`
+		} `json:"containers"`
+	} `json:"spec"`
 	Status struct {
 		Phase      string `json:"phase"`
 		Reason     string `json:"reason"`
+		PodIP      string `json:"podIP"`
 		Conditions []struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
 		} `json:"conditions"`
 	} `json:"status"`
+}
+
+// serving reports whether the pod is Ready and not terminating.
+func (p pod) serving() bool {
+	return p.Metadata.DeletionTimestamp == nil && p.ready()
 }
 
 func (p pod) ready() bool {

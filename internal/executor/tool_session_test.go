@@ -201,7 +201,7 @@ func toolIdentityCfg() Config {
 	cfg.TrinoJWTAudience = "allodium-dataplane"
 	cfg.ToolCatalog.Kernel = domain.ToolKernel{TokenURL: "http://gateway-idp:9194/token"}
 	e := cfg.ToolCatalog.Catalog["marimo"]
-	e.Identity = &domain.ToolIdentity{Command: []string{"identity"}, Port: 8091, SignerPort: 8092, RunAsUser: 1001}
+	e.Identity = &domain.ToolIdentity{Command: []string{"identity"}, Port: 8091, SignerPort: 8092, ActivityPort: 8093, RunAsUser: 1001}
 	cfg.ToolCatalog.Catalog["marimo"] = e
 	return cfg
 }

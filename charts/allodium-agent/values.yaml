@@ -285,6 +285,13 @@ xdsPort: 18000
 # gives them. Each Envoy's xDS node id is its pod name.
 gatewayPodSelector: app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway
 
+# Port the gateway's verifier publishes tool session activity on, which the
+# agent reads at the gateway pods gatewayPodSelector selects to stop idle tool
+# sessions. Must equal the port of the compute umbrella's AUTHZ_ACTIVITY_ADDR
+# and the port its NetworkPolicy admits the agent to. Ignored without
+# gatewayDomain.
+gatewayActivityPort: 9195
+
 # Browser tools a user can start a personal session of, passed to the agent as
 # one JSON env var (TOOL_CATALOG). Each session is a pod and a Service named
 # t-<session id> in k8sNamespace, reached only through the gateway at
@@ -372,6 +379,12 @@ tools:
         # Bound to loopback and never a container port, so only containers in
         # the same pod reach it.
         signerPort: 8092
+        # Where the sidecar tells the agent whether the kernel is busy and
+        # when the session was last active, so the agent can stop an idle
+        # session; nothing else is served there. The container port is named
+        # "activity" and the tool NetworkPolicy admits only the agent to it.
+        # Never on the Service, so the gateway cannot route the browser here.
+        activityPort: 8093
         # Must differ from the tool's runAsUser, or user code could read the
         # sidecar's state as the same user.
         runAsUser: 1001

@@ -235,6 +235,11 @@ tests:
           content:
             name: GATEWAY_POD_SELECTOR
           any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_ACTIVITY_PORT
+          any: true
 
   - it: exposes the xDS port and names the gateway pods with gatewayDomain
     # allodium-agent-xds targets the port by name; the selector matches the
@@ -258,6 +263,29 @@ tests:
           content:
             name: GATEWAY_POD_SELECTOR
             value: app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway
+
+  - it: tells the agent where the gateway publishes tool session activity
+    # The agent requires GATEWAY_ACTIVITY_PORT once the gateway is on; it
+    # must match the port the compute umbrella's verifier serves activity on.
+    set:
+      gatewayDomain: dp.example.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_ACTIVITY_PORT
+            value: "9195"
+
+  - it: GATEWAY_ACTIVITY_PORT follows gatewayActivityPort
+    set:
+      gatewayDomain: dp.example.com
+      gatewayActivityPort: 9295
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_ACTIVITY_PORT
+            value: "9295"
 
   - it: XDS_PORT and the container port follow xdsPort
     set:

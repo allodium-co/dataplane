@@ -721,6 +721,9 @@ tests:
             - name: authz-health
               containerPort: 9192
               protocol: TCP
+            - name: tool-activity
+              containerPort: 9195
+              protocol: TCP
             - name: idp
               containerPort: 9194
               protocol: TCP
@@ -759,6 +762,36 @@ tests:
             - name: authz-health
               containerPort: 9192
               protocol: TCP
+            - name: tool-activity
+              containerPort: 9195
+              protocol: TCP
+
+  - it: serves the tool session activity on the pod network, always
+    # The agent reads each gateway pod's record of tool session activity to
+    # stop idle sessions. Tool sessions are always on, so the port does not
+    # wait for a workspaceId, and only the verifier, not Envoy, listens.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_ACTIVITY_ADDR
+            value: ":9195"
+      - contains:
+          path: spec.template.spec.containers[1].ports
+          content:
+            name: tool-activity
+            containerPort: 9195
+            protocol: TCP
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9195
+          any: true
 
   - it: exposes the IdP route to tool pods as the gateway-idp Service
     # The agent's tools.kernel.tokenURL names this Service and port.

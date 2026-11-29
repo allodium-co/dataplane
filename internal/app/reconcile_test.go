@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -20,8 +21,13 @@ type mockSpecStore struct {
 	watchErr error
 
 	patchedStatus domain.ClusterStatus
+	patchCalls    int
 	watchCalled   bool
 	getCalls      int
+
+	observed      domain.ClusterStatus
+	observedErr   error
+	observedCalls int
 }
 
 func (m *mockSpecStore) Get(_ context.Context) (*domain.ClusterSpec, error) {
@@ -29,7 +35,16 @@ func (m *mockSpecStore) Get(_ context.Context) (*domain.ClusterSpec, error) {
 	return &m.spec, m.getErr
 }
 
+func (m *mockSpecStore) ObservedStatus(_ context.Context) (*domain.ClusterStatus, error) {
+	m.observedCalls++
+	if m.observedErr != nil {
+		return nil, m.observedErr
+	}
+	return &m.observed, nil
+}
+
 func (m *mockSpecStore) PatchStatus(_ context.Context, status domain.ClusterStatus) error {
+	m.patchCalls++
 	m.patchedStatus = status
 	return m.patchErr
 }
@@ -71,6 +86,9 @@ type mockWorkload struct {
 	ensureToolStopErr error
 	startedToolIDs    []string
 	stoppedToolIDs    []string
+	toolActivity      map[string]domain.ToolSessionActivity
+	toolActivityErr   error
+	toolActivityCalls int
 }
 
 func (m *mockWorkload) RunningWarehouseIDs(_ context.Context) []string {
@@ -147,6 +165,10 @@ func (m *mockWorkload) EnsureToolSessionRunning(_ context.Context, s domain.Tool
 func (m *mockWorkload) EnsureToolSessionStopped(_ context.Context, id string) error {
 	m.stoppedToolIDs = append(m.stoppedToolIDs, id)
 	return m.ensureToolStopErr
+}
+func (m *mockWorkload) ToolSessionActivity(_ context.Context) (map[string]domain.ToolSessionActivity, error) {
+	m.toolActivityCalls++
+	return m.toolActivity, m.toolActivityErr
 }
 
 func newReconciler(store *mockSpecStore, workload *mockWorkload) *Reconciler {
@@ -1170,5 +1192,319 @@ func TestReconcileToolSession_EndedPodRestartsOverTwoPasses(t *testing.T) {
 	want := []domain.ToolSessionStatus{{ID: testToolSessionA, Phase: clusterspec.PhaseStarting}}
 	if !reflect.DeepEqual(store.patchedStatus.ToolSessions, want) {
 		t.Errorf("second pass statuses = %+v, want %+v", store.patchedStatus.ToolSessions, want)
+	}
+}
+
+// --- idle tool sessions ---
+
+var idleStart = time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time { return c.t }
+
+// idleFixture is one running session A, started at idleStart, with the
+// given idle timeout setting, on a reconciler whose clock the test moves.
+type idleFixture struct {
+	store *mockSpecStore
+	wl    *mockWorkload
+	clock *fakeClock
+	r     *Reconciler
+}
+
+func newIdleFixture(mins int32) *idleFixture {
+	s := toolSession(testToolSessionA, clusterspec.PhaseRunning)
+	s.IdleTimeoutMins = mins
+	f := &idleFixture{
+		store: &mockSpecStore{spec: domain.ClusterSpec{ToolSessions: []domain.ToolSessionSpec{s}}},
+		wl: &mockWorkload{
+			toolIDs:      []string{testToolSessionA},
+			toolPhases:   map[string]clusterspec.Phase{testToolSessionA: clusterspec.PhaseRunning},
+			toolActivity: map[string]domain.ToolSessionActivity{testToolSessionA: {StartedAt: idleStart}},
+		},
+		clock: &fakeClock{t: idleStart},
+	}
+	f.r = NewReconciler(ReconcilerConfig{AgentVersion: "test", Now: f.clock.now}, f.store, f.wl, nil)
+	return f
+}
+
+// passAt runs one reconcile pass at idleStart+elapsed, with activity as the
+// session's reading, and returns the session's status.
+func (f *idleFixture) passAt(t *testing.T, elapsed time.Duration, activity domain.ToolSessionActivity) domain.ToolSessionStatus {
+	t.Helper()
+	f.clock.t = idleStart.Add(elapsed)
+	if f.wl.toolActivity != nil {
+		f.wl.toolActivity[testToolSessionA] = activity
+	}
+	f.r.reconcile(context.Background())
+	got := f.store.patchedStatus.ToolSessions
+	if len(got) != 1 {
+		t.Fatalf("tool session statuses = %+v, want one", got)
+	}
+	return got[0]
+}
+
+func idleStatus(mins int) domain.ToolSessionStatus {
+	return domain.ToolSessionStatus{
+		ID: testToolSessionA, Phase: clusterspec.PhaseStopped,
+		Message: fmt.Sprintf("stopped after %d minutes idle", mins), Reason: clusterspec.ToolSessionReasonIdle,
+	}
+}
+
+var runningStatus = domain.ToolSessionStatus{ID: testToolSessionA, Phase: clusterspec.PhaseRunning}
+
+func TestReconcileToolSession_Idle(t *testing.T) {
+	started := domain.ToolSessionActivity{StartedAt: idleStart}
+	cases := []struct {
+		name        string
+		mins        int32
+		elapsed     time.Duration
+		activity    domain.ToolSessionActivity
+		activityErr error
+		noReading   bool
+		want        domain.ToolSessionStatus
+	}{
+		{name: "unused past the default timeout is stopped", elapsed: 61 * time.Minute, activity: started, want: idleStatus(60)},
+		{name: "unset timeout is the default 60, not stopped at 59", elapsed: 59 * time.Minute, activity: started, want: runningStatus},
+		{name: "stopped exactly at its timeout", mins: 30, elapsed: 30 * time.Minute, activity: started, want: idleStatus(30)},
+		{name: "a 30-minute timeout is not hit at 20", mins: 30, elapsed: 20 * time.Minute, activity: started, want: runningStatus},
+		{name: "a 30-minute timeout is hit at 31", mins: 30, elapsed: 31 * time.Minute, activity: started, want: idleStatus(30)},
+		{name: "a timeout under the minimum is 15, not hit at 14", mins: 5, elapsed: 14 * time.Minute, activity: started, want: runningStatus},
+		{name: "a timeout under the minimum is 15, hit at 15", mins: 5, elapsed: 15 * time.Minute, activity: started, want: idleStatus(15)},
+		{name: "a busy kernel is never idle", elapsed: 10 * time.Hour,
+			activity: domain.ToolSessionActivity{StartedAt: idleStart, Busy: true}, want: runningStatus},
+		{name: "recent activity keeps it running", elapsed: 100 * time.Minute,
+			activity: domain.ToolSessionActivity{StartedAt: idleStart, LastActive: idleStart.Add(50 * time.Minute)}, want: runningStatus},
+		{name: "activity older than the timeout does not", elapsed: 111 * time.Minute,
+			activity: domain.ToolSessionActivity{StartedAt: idleStart, LastActive: idleStart.Add(50 * time.Minute)}, want: idleStatus(60)},
+		{name: "activity from the future counts as now, so it lapses a timeout later", elapsed: 61 * time.Minute,
+			activity: domain.ToolSessionActivity{StartedAt: idleStart, LastActive: idleStart.Add(1000 * time.Hour)}, want: runningStatus},
+		{name: "a session restarted recently counts from its start", elapsed: 100 * time.Minute,
+			activity: domain.ToolSessionActivity{StartedAt: idleStart.Add(90 * time.Minute)}, want: runningStatus},
+		{name: "an activity error stops nothing", elapsed: 10 * time.Hour, activityErr: errors.New("gateway pod gw-1: HTTP 503"), want: runningStatus},
+		{name: "no reading for the session stops nothing", elapsed: 10 * time.Hour, noReading: true, want: runningStatus},
+		{name: "a reading without a start stops nothing", elapsed: 10 * time.Hour, activity: domain.ToolSessionActivity{}, want: runningStatus},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newIdleFixture(tc.mins)
+			f.wl.toolActivityErr = tc.activityErr
+			if tc.noReading {
+				f.wl.toolActivity = map[string]domain.ToolSessionActivity{}
+			}
+			got := f.passAt(t, tc.elapsed, tc.activity)
+			if got != tc.want {
+				t.Errorf("status = %+v, want %+v", got, tc.want)
+			}
+			wantStopped := 0
+			if tc.want.Reason == clusterspec.ToolSessionReasonIdle {
+				wantStopped = 1
+			}
+			if len(f.wl.stoppedToolIDs) != wantStopped {
+				t.Errorf("EnsureToolSessionStopped calls = %v, want %d", f.wl.stoppedToolIDs, wantStopped)
+			}
+			if f.wl.toolActivityCalls != 1 {
+				t.Errorf("activity read %d times in a pass, want once", f.wl.toolActivityCalls)
+			}
+		})
+	}
+}
+
+// A session stopped as idle is never started again while the spec still
+// wants it running, is stopped again on every pass in case its pod came
+// back, and keeps reporting why it stopped. Its activity is not read again.
+func TestReconcileToolSession_IdleStoppedIsNeverRestarted(t *testing.T) {
+	f := newIdleFixture(0)
+	if got := f.passAt(t, 61*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != idleStatus(60) {
+		t.Fatalf("first pass status = %+v, want stopped as idle", got)
+	}
+	f.wl.toolIDs = nil
+	f.wl.toolPhases[testToolSessionA] = clusterspec.PhaseStopped
+	for i := range 3 {
+		if got := f.passAt(t, time.Duration(62+i)*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart, Busy: true}); got != idleStatus(60) {
+			t.Fatalf("pass %d status = %+v, want stopped as idle", i+2, got)
+		}
+	}
+	if len(f.wl.startedToolIDs) != 0 {
+		t.Errorf("started %v, want the spent session never started", f.wl.startedToolIDs)
+	}
+	if len(f.wl.stoppedToolIDs) != 4 {
+		t.Errorf("EnsureToolSessionStopped calls = %v, want one per pass", f.wl.stoppedToolIDs)
+	}
+	if f.wl.toolActivityCalls != 1 {
+		t.Errorf("activity read %d times, want only in the pass that stopped it", f.wl.toolActivityCalls)
+	}
+}
+
+// A failed idle stop is an error this pass that still carries the idle
+// reason, so a restarted agent reseeds the spent ID from it, and is retried
+// on the next pass without the session being judged again.
+func TestReconcileToolSession_FailedIdleStopIsRetried(t *testing.T) {
+	f := newIdleFixture(0)
+	f.wl.ensureToolStopErr = errors.New("pod: DELETE returned 500")
+	got := f.passAt(t, 61*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart})
+	want := domain.ToolSessionStatus{ID: testToolSessionA, Phase: clusterspec.PhaseError, Message: "pod: DELETE returned 500", Reason: clusterspec.ToolSessionReasonIdle}
+	if got != want {
+		t.Fatalf("status = %+v, want %+v", got, want)
+	}
+	f.wl.ensureToolStopErr = nil
+	if got := f.passAt(t, 62*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart, Busy: true}); got != idleStatus(60) {
+		t.Errorf("next pass status = %+v, want stopped as idle", got)
+	}
+}
+
+// The spent IDs outlive the agent: a new agent reads them from the status
+// the previous one wrote, before it starts anything, and reads that status
+// only once.
+func TestReconcileToolSession_IdleStoppedSeededFromObservedStatus(t *testing.T) {
+	store := &mockSpecStore{
+		spec: domain.ClusterSpec{ToolSessions: []domain.ToolSessionSpec{
+			toolSession(testToolSessionA, clusterspec.PhaseRunning),
+			toolSession(testToolSessionB, clusterspec.PhaseRunning),
+		}},
+		observed: domain.ClusterStatus{ToolSessions: []domain.ToolSessionStatus{
+			idleStatus(60),
+			{ID: testToolSessionB, Phase: clusterspec.PhaseStopped},
+		}},
+	}
+	wl := &mockWorkload{}
+	r := newReconciler(store, wl)
+	r.reconcile(context.Background())
+	r.reconcile(context.Background())
+
+	if !reflect.DeepEqual(wl.startedToolIDs, []string{testToolSessionB, testToolSessionB}) {
+		t.Errorf("started = %v, want only %s", wl.startedToolIDs, testToolSessionB)
+	}
+	if got := store.patchedStatus.ToolSessions[0]; got != idleStatus(60) {
+		t.Errorf("status of the spent session = %+v, want stopped as idle", got)
+	}
+	if store.observedCalls != 1 {
+		t.Errorf("observed status read %d times, want once", store.observedCalls)
+	}
+}
+
+// Until the previous status is read, no pass runs: its status write would
+// replace the record the next attempt needs.
+func TestReconcile_UnreadObservedStatusSkipsThePass(t *testing.T) {
+	store := &mockSpecStore{
+		spec:        domain.ClusterSpec{ToolSessions: []domain.ToolSessionSpec{toolSession(testToolSessionA, clusterspec.PhaseRunning)}},
+		observed:    domain.ClusterStatus{ToolSessions: []domain.ToolSessionStatus{idleStatus(60)}},
+		observedErr: errors.New("GET ClusterSpec status: HTTP 500"),
+	}
+	wl := &mockWorkload{}
+	r := newReconciler(store, wl)
+	r.reconcile(context.Background())
+	if store.patchCalls != 0 || len(wl.startedToolIDs) != 0 {
+		t.Fatalf("with the status unread: %d status writes, started %v; want neither", store.patchCalls, wl.startedToolIDs)
+	}
+
+	store.observedErr = nil
+	r.reconcile(context.Background())
+	if len(wl.startedToolIDs) != 0 {
+		t.Errorf("started %v once the status was read, want the spent session left stopped", wl.startedToolIDs)
+	}
+	if store.patchCalls != 1 || store.patchedStatus.ToolSessions[0] != idleStatus(60) {
+		t.Errorf("status writes %d, statuses %+v; want one, stopped as idle", store.patchCalls, store.patchedStatus.ToolSessions)
+	}
+}
+
+// A session the control plane has dropped is forgotten, with what was seen
+// of its activity.
+func TestReconcileToolSessions_PrunesDroppedSessions(t *testing.T) {
+	f := newIdleFixture(0)
+	f.passAt(t, 61*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart})
+	f.store.spec.ToolSessions = append(f.store.spec.ToolSessions, toolSession(testToolSessionB, clusterspec.PhaseRunning))
+	f.wl.toolIDs = []string{testToolSessionB}
+	f.wl.toolPhases[testToolSessionB] = clusterspec.PhaseRunning
+	f.wl.toolActivity[testToolSessionB] = domain.ToolSessionActivity{StartedAt: idleStart, LastActive: idleStart.Add(60 * time.Minute)}
+	f.r.reconcile(context.Background())
+	if len(f.r.idle.stopped) != 1 || len(f.r.idle.lastActive) != 1 {
+		t.Fatalf("before the drop: spent %v, activity %v; want A spent and B's activity", f.r.idle.stopped, f.r.idle.lastActive)
+	}
+
+	f.store.spec.ToolSessions = nil
+	f.wl.toolIDs = nil
+	f.r.reconcile(context.Background())
+	if len(f.r.idle.stopped) != 0 || len(f.r.idle.lastActive) != 0 {
+		t.Errorf("after the drop: spent %v, activity %v; want both empty", f.r.idle.stopped, f.r.idle.lastActive)
+	}
+}
+
+// Activity seen once keeps counting when a later reading loses it, as the
+// gateway's does when it restarts; a busy kernel counts as activity at the
+// time it was seen busy.
+func TestReconcileToolSession_ActivitySeenKeepsCounting(t *testing.T) {
+	t.Run("a gateway time that goes back to zero", func(t *testing.T) {
+		f := newIdleFixture(0)
+		if got := f.passAt(t, 50*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart, LastActive: idleStart.Add(50 * time.Minute)}); got != runningStatus {
+			t.Fatalf("at +50m: %+v, want running", got)
+		}
+		if got := f.passAt(t, 100*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != runningStatus {
+			t.Fatalf("at +100m, 50m after the last activity: %+v, want running", got)
+		}
+		if got := f.passAt(t, 111*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != idleStatus(60) {
+			t.Errorf("at +111m: %+v, want stopped as idle", got)
+		}
+	})
+	t.Run("a time from the future, seen once", func(t *testing.T) {
+		f := newIdleFixture(0)
+		future := domain.ToolSessionActivity{StartedAt: idleStart, LastActive: idleStart.Add(1000 * time.Hour)}
+		f.passAt(t, 30*time.Minute, future)
+		if got := f.passAt(t, 89*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != runningStatus {
+			t.Fatalf("59m after a future time was seen: %+v, want running", got)
+		}
+		if got := f.passAt(t, 90*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != idleStatus(60) {
+			t.Errorf("60m after a future time was seen: %+v, want stopped as idle, the time counted as when it was seen", got)
+		}
+	})
+	t.Run("a busy kernel seen once", func(t *testing.T) {
+		f := newIdleFixture(0)
+		f.passAt(t, 100*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart, Busy: true})
+		if got := f.passAt(t, 130*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != runningStatus {
+			t.Fatalf("30m after the kernel was seen busy: %+v, want running", got)
+		}
+		if got := f.passAt(t, 160*time.Minute, domain.ToolSessionActivity{StartedAt: idleStart}); got != idleStatus(60) {
+			t.Errorf("60m after the kernel was seen busy: %+v, want stopped as idle", got)
+		}
+	})
+}
+
+// Activity is read only when a session could be stopped for idleness.
+func TestReconcileToolSessions_ReadsActivityOnlyWhenNeeded(t *testing.T) {
+	cases := []struct {
+		name     string
+		desired  clusterspec.Phase
+		existing []string
+	}{
+		{name: "no session pod exists", desired: clusterspec.PhaseRunning},
+		{name: "the only session is wanted stopped", desired: clusterspec.PhaseStopped, existing: []string{testToolSessionA}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &mockSpecStore{spec: domain.ClusterSpec{ToolSessions: []domain.ToolSessionSpec{toolSession(testToolSessionA, tc.desired)}}}
+			wl := &mockWorkload{toolIDs: tc.existing}
+			newReconciler(store, wl).reconcile(context.Background())
+			if wl.toolActivityCalls != 0 {
+				t.Errorf("activity read %d times, want none", wl.toolActivityCalls)
+			}
+		})
+	}
+}
+
+// An upgrade restarts the agent and the gateway's verifiers together, and
+// both forget the activity they saw. A session started long ago and used
+// just before must not then be judged on its start alone: a new agent
+// watches for one timeout before stopping anything.
+func TestReconcileToolSession_NewAgentWatchesOneTimeoutFirst(t *testing.T) {
+	f := newIdleFixture(0)
+	agentStart := idleStart.Add(3 * time.Hour)
+	f.clock.t = agentStart
+	f.r = NewReconciler(ReconcilerConfig{AgentVersion: "test", Now: f.clock.now}, f.store, f.wl, nil)
+	started := domain.ToolSessionActivity{StartedAt: idleStart}
+	if got := f.passAt(t, 3*time.Hour+59*time.Minute, started); got != runningStatus {
+		t.Fatalf("59 minutes after the agent started, with no activity read: %+v, want running", got)
+	}
+	if got := f.passAt(t, 4*time.Hour, started); got != idleStatus(60) {
+		t.Fatalf("a timeout after the agent started: %+v, want stopped as idle", got)
 	}
 }

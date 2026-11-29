@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/allodium-co/dataplane/internal/authz/activityapi"
 	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
@@ -90,13 +91,17 @@ func httpGet(t *testing.T, url string) int {
 }
 
 func TestServeAnswersAndShutsDown(t *testing.T) {
-	ls := listeners{grpc: localListener(t), health: localListener(t), catalogs: localListener(t), kernelIdP: localListener(t)}
+	ls := listeners{
+		grpc: localListener(t), health: localListener(t), activity: localListener(t),
+		catalogs: localListener(t), kernelIdP: localListener(t),
+	}
 	ping := &fakePinger{}
 	catalogs := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	kernelIdP := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+	activity := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNonAuthoritativeInfo) })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, kernelIdP) }()
+	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, kernelIdP, activity) }()
 
 	conn, err := grpc.NewClient(ls.grpc.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -128,6 +133,9 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 	if got := httpGet(t, "http://"+ls.kernelIdP.Addr().String()+"/token"); got != http.StatusAccepted {
 		t.Fatalf("kernel IdP server = %d, want the kernel IdP handler's answer", got)
 	}
+	if got := httpGet(t, "http://"+ls.activity.Addr().String()+activityapi.Path); got != http.StatusNonAuthoritativeInfo {
+		t.Fatalf("activity server = %d, want the activity handler's answer", got)
+	}
 
 	cancel()
 	select {
@@ -143,18 +151,18 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 func TestServeReturnsServerFailure(t *testing.T) {
 	health := localListener(t)
 	_ = health.Close() // Serve fails at once on a closed listener
-	ls := listeners{grpc: localListener(t), health: health}
-	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil)
+	ls := listeners{grpc: localListener(t), health: health, activity: localListener(t)}
+	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler())
 	if err == nil {
 		t.Fatal("serve must return the failed server's error")
 	}
 }
 
 func TestServeWithoutTheCatalogList(t *testing.T) {
-	ls := listeners{grpc: localListener(t), health: localListener(t)}
+	ls := listeners{grpc: localListener(t), health: localListener(t), activity: localListener(t)}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil); err != nil {
+	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler()); err != nil {
 		t.Fatalf("serve = %v, want nil", err)
 	}
 }
@@ -166,6 +174,7 @@ func runEnv(t *testing.T) map[string]string {
 	env["AUTHZ_VALKEY_ADDR"] = mr.Addr()
 	env["AUTHZ_GRPC_ADDR"] = "127.0.0.1:0"
 	env["AUTHZ_HEALTH_ADDR"] = "127.0.0.1:0"
+	env["AUTHZ_ACTIVITY_ADDR"] = "127.0.0.1:0"
 	return env
 }
 
@@ -217,6 +226,13 @@ func TestRunWiringErrors(t *testing.T) {
 			want: "AUTHZ_HEALTH_ADDR",
 		},
 		{
+			name: "activity port cannot be bound",
+			edit: func(cfg *Config) {
+				cfg.GRPCAddr, cfg.HealthAddr, cfg.ActivityAddr = "127.0.0.1:0", "127.0.0.1:0", "256.0.0.1:1"
+			},
+			want: "AUTHZ_ACTIVITY_ADDR",
+		},
+		{
 			name: "catalog list port cannot be bound",
 			edit: func(cfg *Config) {
 				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
@@ -259,6 +275,7 @@ func TestRunWiringErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := valid
+			cfg.ActivityAddr = "127.0.0.1:0"
 			tc.edit(&cfg)
 			if err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Run err = %v, want containing %q", err, tc.want)
@@ -638,12 +655,12 @@ func testKernelIdP(addr string) KernelIdPConfig {
 // The route's port is bound only when the route is enabled, so a gateway
 // without it has nothing listening there.
 func TestListenBindsTheKernelIdPPortOnlyWhenEnabled(t *testing.T) {
-	cfg := Config{GRPCAddr: "127.0.0.1:0", HealthAddr: "127.0.0.1:0"}
+	cfg := Config{GRPCAddr: "127.0.0.1:0", HealthAddr: "127.0.0.1:0", ActivityAddr: "127.0.0.1:0"}
 	ls, err := listen(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeAll(ls.grpc, ls.health, ls.catalogs, ls.kernelIdP)
+	closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP)
 	if ls.kernelIdP != nil {
 		t.Fatalf("kernel IdP listener %v bound while the route is off", ls.kernelIdP.Addr())
 	}
@@ -653,7 +670,7 @@ func TestListenBindsTheKernelIdPPortOnlyWhenEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeAll(ls.grpc, ls.health, ls.catalogs, ls.kernelIdP)
+	defer closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP)
 	if ls.kernelIdP == nil {
 		t.Fatal("no kernel IdP listener while the route is on")
 	}
@@ -663,18 +680,33 @@ func TestListenBindsTheKernelIdPPortOnlyWhenEnabled(t *testing.T) {
 }
 
 func TestHTTPServersBoundTheKernelIdPServer(t *testing.T) {
-	ls := listeners{health: localListener(t), kernelIdP: localListener(t)}
-	defer closeAll(ls.health, ls.kernelIdP)
-	servers := httpServers(ls, http.NotFoundHandler(), nil, http.NotFoundHandler())
-	if len(servers) != 2 || servers[1].ln != ls.kernelIdP {
-		t.Fatalf("servers = %+v, want health and the kernel IdP route", servers)
+	ls := listeners{health: localListener(t), activity: localListener(t), kernelIdP: localListener(t)}
+	defer closeAll(ls.health, ls.activity, ls.kernelIdP)
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, http.NotFoundHandler())
+	if len(servers) != 3 || servers[2].ln != ls.kernelIdP {
+		t.Fatalf("servers = %+v, want health, the activity and the kernel IdP route", servers)
 	}
-	s := servers[1].srv
+	s := servers[2].srv
 	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
 		t.Fatalf("kernel IdP server unbounded: %+v", s)
 	}
 	if s.WriteTimeout <= kernelUpstreamTimeout {
 		t.Fatalf("write timeout %s must outlast the upstream timeout %s", s.WriteTimeout, kernelUpstreamTimeout)
+	}
+}
+
+// The activity is always served, with every phase of a connection bounded:
+// its port is on the pod network.
+func TestHTTPServersAlwaysServeTheBoundedActivity(t *testing.T) {
+	ls := listeners{health: localListener(t), activity: localListener(t)}
+	defer closeAll(ls.health, ls.activity)
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil)
+	if len(servers) != 2 || servers[1].ln != ls.activity {
+		t.Fatalf("servers = %+v, want health and the activity", servers)
+	}
+	s := servers[1].srv
+	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.WriteTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
+		t.Fatalf("activity server unbounded: %+v", s)
 	}
 }
 
