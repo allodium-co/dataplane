@@ -10,7 +10,10 @@
 # module always passes (a non-default one here), and the gateway CA ConfigMap
 # by the name the module gives it when tool_gateway_ca_bundle is set;
 # ci/agent-only-values.yaml renders the agent with both at the chart's
-# defaults (the in-cluster ingress address, no CA). Placeholder values.
+# defaults (the in-cluster ingress address, no CA). It sets the checksums
+# of the polaris and query-log writer roles' passwords, which the module
+# always passes, so the render covers their pod-template annotations.
+# Placeholder values.
 allodium-agent:
   enabled: true
   workspaceId: ws-render-check
@@ -43,6 +46,14 @@ polaris:
     caSecretRef:
       name: control-plane-ca
       key: ca.crt
+  persistence:
+    postgres:
+      passwordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+queryLog:
+  service:
+    postgres:
+      passwordChecksum: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 
 gateway:
   domain: lakehouse.example.com

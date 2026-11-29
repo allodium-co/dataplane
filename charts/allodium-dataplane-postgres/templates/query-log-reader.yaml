@@ -6,6 +6,19 @@
 {{- /* Must equal the port in networkpolicy.yaml's reader ingress and the
        compute chart's queryLog.readerUrl. */}}
 {{- $port := 8080 }}
+{{- /* A SHA-256 of the reader role's password, set by whoever generates that
+       password, never the password itself. As a pod-template annotation it
+       rolls the reader when the password is rotated: PGPASSWORD is read from
+       the Secret only at start. The roll happens during the upgrade, before
+       the post-upgrade setup hook sets the new password, so reads fail until
+       the hook has run; the rollout still completes, because the readiness
+       probe never touches Postgres. The guard keeps a password from ever
+       landing in a value or an annotation, and the message does not echo
+       what it rejected. */}}
+{{- $pgChecksum := toString (.Values.queryHistory.readerPasswordChecksum | default "") }}
+{{- if and $pgChecksum (not (regexMatch "^[0-9a-f]{64}$" $pgChecksum)) }}
+{{- fail "allodium-dataplane-postgres: queryHistory.readerPasswordChecksum must be the lowercase hex SHA-256 of the role's password (64 characters 0-9a-f), never the password itself." }}
+{{- end }}
 # The query-log reader: serves the query history back to browsers, through
 # the compute namespace's gateway, as the role that may only SELECT. It runs
 # here, beside Postgres, so the compute namespace, where the agent's Role
@@ -30,6 +43,10 @@ spec:
     metadata:
       labels:
         {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 8 }}
+      {{- with $pgChecksum }}
+      annotations:
+        checksum/postgres-password: {{ . | quote }}
+      {{- end }}
     spec:
       # Talks only to Postgres and the JWKS endpoint, never to the
       # Kubernetes API: no ServiceAccount of its own, no token.

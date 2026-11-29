@@ -598,13 +598,16 @@ terraform apply -replace='module.data_plane.random_password.query_log_writer'
 
 with `data_plane` your module block's name and the last part one of
 `polaris`, `query_log_writer`, `query_log_reader` or `query_log_maintainer`.
-The apply updates the Secrets and upgrades the storage release, whose setup
-Job sets the new password on the role. Running pods keep the old password
-until they restart, so then restart the one that connects as that role: in
-the compute namespace, `deployment/query-log` for the writer and
-`deployment/polaris` for `polaris`; in the storage namespace,
-`deployment/query-log-reader` for the reader. The retention CronJob picks
-up the maintainer's on its next run.
+The apply updates the Secrets, upgrades the storage release, whose setup
+Job sets the new password on the role, and rolls the pods that connect as
+that role, and only those. Polaris (for `polaris`) and the query-log
+service (for the writer) roll after the setup Job has run, so they come up
+on a password the role already has. The query-log reader (for the reader)
+is part of the storage release and rolls during its upgrade, before the
+setup Job: history reads fail for the few seconds until the setup Job
+finishes. The retention CronJob picks up the maintainer's on its next run.
+Each of those pods carries a SHA-256 of its role's password as an
+annotation, which is what rolls it; never the password itself.
 
 ### Alerting on dropped events
 
