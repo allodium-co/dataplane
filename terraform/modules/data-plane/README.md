@@ -243,7 +243,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
 | `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
-| `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Sensitive. |
+| `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and every storage upgrade logs in with it, so changing it later fails the upgrade: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name and the `jwks_uri` (Keycloak) host resolve to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job and Spark Connect drivers may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
@@ -563,8 +563,11 @@ all of it is older than `query_history_retention_months` (12 by default, at
 most 120). So a row is kept at least that many months and at most about one
 more, counted from when it was stored, not from when its query ran: a record
 the Collector delivers late still lands in a partition that is kept. Nothing
-else deletes rows. Lowering the input drops the partitions it puts past
-retention on the next run.
+else deletes rows. Lowering the input deletes data during that apply: the
+storage release's setup Job runs retention as part of the upgrade, so going
+from 12 to 3 drops the nine oldest months' partitions before the apply
+finishes. Raise it before history you want to keep falls out of the new
+period, never after.
 
 **At-least-once.** The service commits each batch before it answers the
 Collector, and the Collector retries a batch it got no answer for, from its

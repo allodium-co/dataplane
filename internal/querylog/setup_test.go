@@ -54,9 +54,8 @@ func resetInstall(t *testing.T) {
 	}
 }
 
-// existingInstall builds what an install had before Polaris got its own
-// role: polaris_db and lakehouse_db, and Polaris's tables, all owned by the
-// admin.
+// existingInstall builds an install whose polaris_db and lakehouse_db, and
+// Polaris's tables in it, are all owned by the admin.
 func existingInstall(t *testing.T) {
 	t.Helper()
 	admin := pgtest.AdminConn(t, "postgres")

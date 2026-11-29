@@ -99,7 +99,7 @@ Service postgres, the same namespace #2c opens egress to.
 {{- end -}}
 
 {{- /*
-Fails the render would point warehouses somewhere the chart
+Fails the render when the agent would point warehouses somewhere the chart
 does not serve; renders nothing otherwise. Helm can't hand one value to a
 subchart from the umbrella's, so every caller sets both, and a mismatch fails
 quietly at runtime: Trino posts every event to a URL nothing answers and

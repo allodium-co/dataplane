@@ -136,7 +136,7 @@ variable "object_store_cidrs" {
 }
 
 variable "postgres_password" {
-  description = "Password of the Postgres admin (superuser) role, pgadmin. Only the storage chart's setup Job connects with it, to create and update the service roles; Polaris and the query-log service each connect as their own role with a generated password, and nothing in the compute namespace holds this one."
+  description = "Password of the Postgres admin (superuser) role, pgadmin. Only the storage chart's setup Job connects with it, to create and update the service roles; Polaris and the query-log service each connect as their own role with a generated password, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume; to change it, set the new password on the pgadmin role first, then apply, or the setup Job fails every storage upgrade."
   type        = string
   sensitive   = true
 }

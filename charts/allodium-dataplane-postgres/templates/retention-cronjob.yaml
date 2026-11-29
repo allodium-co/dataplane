@@ -42,7 +42,7 @@ spec:
             {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 12 }}
           containers:
             - name: maintain
-              image: {{ include "allodium-dataplane-postgres.queryLogImage" . }}
+              image: {{ include "allodium-dataplane-postgres.queryLogImage" . | quote }}
               imagePullPolicy: {{ .Values.setup.imagePullPolicy }}
               args:
                 - maintain

@@ -119,8 +119,9 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 #   instead: AGENT_IMAGE=<repository:tag> SPARK_IMAGE=<repository:tag>
 #   MARIMO_IMAGE=<ref> QUERY_LOG_IMAGE=<repository:tag>. They need not be
 #   commit tags. MARIMO_IMAGE= (empty) deploys without marimo, for a build
-#   that predates the image. QUERY_LOG_IMAGE= (empty) deploys the published
-#   image the charts name, pulled from its registry.
+#   that predates the image. QUERY_LOG_IMAGE= (empty) falls back to
+#   ghcr.io/.../query-log:<the local charts' version>, which no registry
+#   has, so always pass a query-log image that is on the kind node.
 # CATALOG_ADMIN_GROUP (default lakehouse-admins) names the IdP group whose
 #   members administer the catalog. It is the customer's own input, so the
 #   issued tfvars does not carry it.
