@@ -5,9 +5,19 @@ but under its own uid, with a state directory no other container mounts. It
 serves two listeners:
 
 * ``0.0.0.0:$ALLODIUM_IDENTITY_PORT``, reached only through the gateway on the
-  identity host, k-<sid>.<domain>, which serves no user content:
-  /_allodium/kernel/login, /callback and /healthz. Every answer carries the
-  anti-framing and no-referrer headers in responses.BROWSER_HEADERS.
+  identity host, k-<sid>.<domain>, which serves no user content, under
+  /_allodium/kernel/:
+
+  - login: a sign-in chained from the tool host, ending back on the tool;
+  - popup-login: the same sign-in in a popup the workspace opens, ending on
+    a page that closes the window;
+  - callback: where the IdP returns either one;
+  - status: whether the kernel is signed in, and nothing more, for the
+    workspace to read after a popup sign-in it cannot watch;
+  - healthz.
+
+  Every answer carries the anti-framing and no-referrer headers in
+  responses.BROWSER_HEADERS.
 * ``127.0.0.1:$ALLODIUM_SIGNER_PORT``, for the kernel in the tool container
   (same network namespace): POST /v1/sign and GET /v1/status.
 
@@ -83,17 +93,28 @@ class Config:
 class Browser:
     """The routes the gateway forwards from the identity host."""
 
-    def __init__(self, login: LoginFlow) -> None:
+    def __init__(self, login: LoginFlow, session: KernelSession) -> None:
         self._login = login
+        self._session = session
 
     def get(self, path: str, query: str) -> Response:
         if path == KERNEL_PREFIX + "healthz":
             return text(200, "ok")
         if path == KERNEL_PREFIX + "login":
             return self._login.login()
+        if path == KERNEL_PREFIX + "popup-login":
+            return self._login.popup_login()
         if path == KERNEL_PREFIX + "callback":
             return self._login.callback(parse_qs(query, keep_blank_values=True))
+        if path == KERNEL_PREFIX + "status":
+            return self._status()
         return text(404, "not found")
+
+    def _status(self) -> Response:
+        """Only the one bit the workspace needs. The workspace may read this
+        cross-origin, so unlike the loopback signer's /v1/status it says
+        nothing about the token, not even when it expires."""
+        return json_response(200, {"signed_in": self._session.status().signed_in})
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -131,6 +152,9 @@ class BrowserHandler(_Handler):
     def end_headers(self) -> None:
         # Here rather than in _send, so the server's own error pages (a
         # malformed request, an unsupported method) carry them too.
+        # send_header appends a line rather than replacing one, so a page's
+        # own Content-Security-Policy goes out next to this one and the
+        # browser enforces both.
         for name, value in BROWSER_HEADERS.items():
             self.send_header(name, value)
         super().end_headers()
@@ -212,7 +236,7 @@ def build(config: Config, clock: Callable[[], float] = time.time) -> Sidecar:
         clock=clock,
     )
     signer = Signer(key=key, session=session, gateway_domain=config.gateway_domain, clock=clock)
-    return Sidecar(session=session, browser=Browser(login), signer=signer)
+    return Sidecar(session=session, browser=Browser(login, session), signer=signer)
 
 
 def main() -> None:

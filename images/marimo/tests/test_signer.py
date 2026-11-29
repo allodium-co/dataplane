@@ -12,7 +12,7 @@ import pytest
 from allodium_kernel import identity
 from allodium_kernel.dpop import access_token_hash
 from allodium_kernel.oauth import Tokens
-from allodium_kernel.responses import BROWSER_HEADERS
+from allodium_kernel.responses import BROWSER_HEADERS, CLOSE_PAGE_CSP
 from allodium_kernel.statefiles import load_or_create_key
 from conftest import DOMAIN, OWNER, TOKEN_ENDPOINT, Clock, jwt, verify_proof
 
@@ -154,12 +154,17 @@ def test_browser_routes(running: Running) -> None:
     login = running.request(running.browser, "GET", "/_allodium/kernel/login")
     assert login.status == 302
     assert login.getheader("Location", "").startswith("https://idp.test.example/auth?")
+    popup = running.request(running.browser, "GET", "/_allodium/kernel/popup-login")
+    assert popup.status == 302
+    assert popup.getheader("Location", "").startswith("https://idp.test.example/auth?")
+    status = running.request(running.browser, "GET", "/_allodium/kernel/status")
+    assert status.status == 200
     expired = running.request(running.browser, "GET", "/_allodium/kernel/callback?state=nope&code=c")
     assert expired.status == 302
     assert expired.getheader("Location") == TOOL_ORIGIN + "/#"
     missing = running.request(running.browser, "GET", "/_allodium/kernel/other")
     assert missing.status == 404
-    for resp in (health, login, expired, missing):
+    for resp in (health, login, popup, status, expired, missing):
         assert resp.getheader("Cache-Control") == "no-store"
 
 
@@ -167,6 +172,8 @@ def test_browser_routes(running: Running) -> None:
     ("method", "path"),
     [
         ("GET", "/_allodium/kernel/login"),
+        ("GET", "/_allodium/kernel/popup-login"),
+        ("GET", "/_allodium/kernel/status"),
         ("GET", "/_allodium/kernel/callback?state=nope&code=c"),
         ("GET", "/_allodium/kernel/callback?state=nope&error=access_denied"),
         ("GET", "/_allodium/kernel/healthz"),
@@ -186,6 +193,46 @@ def test_browser_responses_refuse_framing_and_referrers(running: Running, method
     for name, value in BROWSER_HEADERS.items():
         assert resp.getheader(name) == value, name
         assert len(resp.headers.get_all(name) or []) == 1, name
+
+
+def test_browser_status_says_only_whether_signed_in(running: Running, clock: Clock) -> None:
+    def status() -> http.client.HTTPResponse:
+        resp = running.request(running.browser, "GET", "/_allodium/kernel/status")
+        assert resp.status == 200
+        assert resp.getheader("Content-Type") == "application/json"
+        assert resp.getheader("Cache-Control") == "no-store"
+        for name, value in BROWSER_HEADERS.items():
+            assert resp.getheader(name) == value, name
+        return resp
+
+    assert body(status()) == {"signed_in": False}
+    access = running.sign_in(clock)
+    resp = status()
+    assert body(resp) == {"signed_in": True}
+    assert set(body(resp)) == {"signed_in"}
+    assert access.encode() not in resp.body  # type: ignore[attr-defined]
+    clock.advance(301)
+    assert body(status()) == {"signed_in": False}
+
+
+def test_popup_sign_in_ends_on_the_close_page_through_the_handler(running: Running) -> None:
+    login = running.request(running.browser, "GET", "/_allodium/kernel/popup-login")
+    assert login.status == 302
+    params = parse_qs(urlsplit(login.getheader("Location", "")).query)
+    assert params["prompt"] == ["none"]
+    # The token URL points at a closed loopback port, so redemption fails.
+    resp = running.request(running.browser, "GET", f"/_allodium/kernel/callback?state={params['state'][0]}&code=c")
+    assert resp.status == 200
+    assert resp.getheader("Content-Type") == "text/html; charset=utf-8"
+    assert resp.getheader("Cache-Control") == "no-store"
+    assert b"could not be signed in" in resp.body  # type: ignore[attr-defined]
+    # The page's own policy and the listener's frame-ancestors one both go
+    # out, neither replacing the other.
+    assert resp.headers.get_all("Content-Security-Policy") == [CLOSE_PAGE_CSP, "frame-ancestors 'none'"]
+    for name, value in BROWSER_HEADERS.items():
+        if name != "Content-Security-Policy":
+            assert resp.getheader(name) == value, name
+    assert body(running.request(running.browser, "GET", "/_allodium/kernel/status")) == {"signed_in": False}
 
 
 def test_signer_needs_no_browser_headers(running: Running) -> None:

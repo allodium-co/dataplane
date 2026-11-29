@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import re
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from allodium_kernel.dpop import ProofKey
 from allodium_kernel.login import STATE_CAP, STATE_TTL, LoginConfig, LoginFlow
-from allodium_kernel.oauth import TokenClient
+from allodium_kernel.oauth import TokenClient, Tokens
 from allodium_kernel.pkce import s256_challenge
 from allodium_kernel.responses import Response
 from allodium_kernel.session import KernelSession
@@ -58,6 +61,12 @@ class Harness:
         resp = self.flow.login()
         assert resp.status == 302
         return auth_params(resp)
+
+    def start_popup(self) -> str:
+        """The state of a sign-in started from the workspace's popup."""
+        resp = self.flow.popup_login()
+        assert resp.status == 302
+        return auth_params(resp)["state"][0]
 
     def callback(self, **params: str) -> Response:
         return self.flow.callback({k: [v] for k, v in params.items()})
@@ -260,3 +269,111 @@ def test_idp_unreachable_during_redemption(h: Harness, tmp_path: Path, step: obj
     h.poster.script.append(step)  # type: ignore[arg-type]
     assert_back_to_tool(h.callback(state=h.start()["state"][0], code="c"))
     assert_signed_out(h, tmp_path)
+
+
+SIGNED_IN = b"The notebook is signed in. You can close this window."
+NOT_SIGNED_IN = b"The notebook could not be signed in. Close this window and try again from the workspace."
+
+
+def csp_directives(policy: str) -> dict[str, str]:
+    return dict(d.strip().split(" ", 1) for d in policy.split(";"))
+
+
+def inline_hash(body: bytes, tag: str) -> str:
+    """The CSP hash-source of the one inline <tag> element in body."""
+    (content,) = re.findall(rf"<{tag}>(.*?)</{tag}>".encode(), body, re.S)
+    return "'sha256-" + base64.b64encode(hashlib.sha256(content).digest()).decode() + "'"
+
+
+def assert_close_page(resp: Response, *, signed_in: bool, secrets: tuple[str, ...] = ()) -> None:
+    """The sign-in ended on the static page that closes the popup: uncached,
+    allowed to run exactly its own inline script and style, saying whether
+    the kernel is signed in and carrying nothing bound to the sign-in."""
+    assert resp.status == 200
+    assert "Location" not in resp.headers
+    assert resp.headers["Content-Type"] == "text/html; charset=utf-8"
+    assert resp.headers["Cache-Control"] == "no-store"
+    assert csp_directives(resp.headers["Content-Security-Policy"]) == {
+        "default-src": "'none'",
+        "script-src": inline_hash(resp.body, "script"),
+        "style-src": inline_hash(resp.body, "style"),
+        "base-uri": "'none'",
+        "form-action": "'none'",
+    }
+    assert b"<script>window.close();</script>" in resp.body
+    assert (SIGNED_IN in resp.body) is signed_in
+    assert (NOT_SIGNED_IN in resp.body) is not signed_in
+    for secret in secrets:
+        assert secret.encode() not in resp.body
+
+
+def test_popup_login_starts_the_same_silent_sign_in(h: Harness) -> None:
+    login, popup = auth_params(h.flow.login()), auth_params(h.flow.popup_login())
+    assert popup["prompt"] == ["none"]
+    assert popup["dpop_jkt"] == [h.key.thumbprint]
+    assert set(popup) == set(login)
+    assert popup["state"] != login["state"]
+
+
+def test_popup_sign_in_ends_on_the_close_page(h: Harness) -> None:
+    state = h.start_popup()
+    h.poster.script.append(token_response(refresh="rt-1"))
+    resp = h.callback(state=state, code="the-code")
+    assert_close_page(resp, signed_in=True, secrets=(state, "the-code", OWNER, "rt-1"))
+    assert h.session.access_token() is not None
+
+
+@pytest.mark.parametrize(
+    ("steps", "query"),
+    [
+        pytest.param([], {"error": "access_denied", "code": "c"}, id="idp-refused"),
+        pytest.param([], {}, id="no-code"),
+        pytest.param([error_response(400, "invalid_grant")], {"code": "c"}, id="redemption-refused"),
+        pytest.param([TimeoutError()], {"code": "c"}, id="redemption-failed"),
+        pytest.param([token_response(jwt(sub="someone-else"))], {"code": "c"}, id="tokens-discarded"),
+    ],
+)
+def test_failed_popup_sign_in_ends_on_the_close_page(
+    h: Harness, tmp_path: Path, steps: list[object], query: dict[str, str]
+) -> None:
+    state = h.start_popup()
+    h.poster.script += steps  # type: ignore[arg-type]
+    assert_close_page(h.callback(state=state, **query), signed_in=False, secrets=(state,))
+    assert_signed_out(h, tmp_path)
+
+
+def test_close_page_reports_the_kernel_state_not_the_attempt(h: Harness, clock: Clock) -> None:
+    assert h.session.sign_in(Tokens(jwt(), "DPoP", 300, "rt"), clock.now) is None
+    assert_close_page(h.callback(state=h.start_popup(), error="access_denied"), signed_in=True)
+
+
+def test_popup_reauthentication_keeps_the_close_ending(h: Harness) -> None:
+    first = h.start_popup()
+    resp = h.callback(state=first, error="login_required")
+    assert resp.status == 302
+    again = auth_params(resp)
+    assert "prompt" not in again
+    assert again["state"] != [first]
+    h.poster.script.append(token_response())
+    assert_close_page(h.callback(state=again["state"][0], code="c"), signed_in=True)
+
+
+def test_login_reauthentication_keeps_the_tool_ending(h: Harness) -> None:
+    resp = h.callback(state=h.start()["state"][0], error="login_required")
+    h.poster.script.append(token_response())
+    assert_back_to_tool(h.callback(state=auth_params(resp)["state"][0], code="c"))
+
+
+def test_popup_and_login_endings_are_kept_per_state(h: Harness) -> None:
+    popup, login = h.start_popup(), h.start()["state"][0]
+    h.poster.script += [token_response(), token_response()]
+    assert_back_to_tool(h.callback(state=login, code="c1"))
+    assert_close_page(h.callback(state=popup, code="c2"), signed_in=True)
+
+
+def test_unknown_or_expired_state_from_a_popup_goes_to_the_tool(h: Harness, clock: Clock) -> None:
+    state = h.start_popup()
+    assert_back_to_tool(h.callback(state="forged", code="c"))
+    clock.advance(STATE_TTL + 1)
+    assert_back_to_tool(h.callback(state=state, code="c"))
+    assert h.poster.calls == []

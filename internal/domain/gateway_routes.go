@@ -282,7 +282,8 @@ type headerValue struct {
 
 // typedPerFilterConfigs is keyed by the HTTP filter name the gateway's
 // listener registers its CORS filter under. A virtual host without one has
-// no CORS policy, so the CORS filter admits no cross-origin read of it.
+// no CORS policy, so the CORS filter admits no cross-origin read of it but
+// on a route that carries a policy of its own.
 type typedPerFilterConfigs struct {
 	CORS corsPolicy `json:"envoy.filters.http.cors"`
 }
@@ -292,7 +293,7 @@ type corsPolicy struct {
 	AllowOriginStringMatch []stringMatch `json:"allow_origin_string_match"`
 	AllowMethods           string        `json:"allow_methods"`
 	AllowHeaders           string        `json:"allow_headers"`
-	ExposeHeaders          string        `json:"expose_headers"`
+	ExposeHeaders          string        `json:"expose_headers,omitempty"`
 	AllowCredentials       bool          `json:"allow_credentials"`
 	MaxAge                 string        `json:"max_age"`
 }
@@ -313,9 +314,10 @@ type route struct {
 }
 
 // routeFilterConfig is a route's typed_per_filter_config: *routeFilters on
-// a route to an upstream, *callbackRouteFilters on a kernel callback
-// redirect. It is closed to those two, so no other route can be given a
-// config that switches ext_authz off.
+// a route to an upstream, *kernelStatusRouteFilters on the identity host's
+// kernel status route, *callbackRouteFilters on a kernel callback redirect.
+// It is closed to those three, so no other route can be given a config that
+// switches ext_authz off.
 type routeFilterConfig interface {
 	isRouteFilterConfig()
 }
@@ -433,8 +435,10 @@ func ValidGatewayWarehouseID(id string) bool {
 // identity host's and the callback host's carries a CORS policy that admits
 // workspaceOrigin and no other origin, so a browser can read that 503 too.
 // Those have none: a tool's UI and its identity container are each
-// same-origin with themselves and admit no cross-origin read, and the
-// callback host only redirects.
+// same-origin with themselves, and the callback host only redirects. The
+// one exception is the identity host's kernel status route, which carries a
+// policy of its own admitting workspaceOrigin alone, so the workspace can
+// read whether the kernel is signed in and nothing else from that host.
 //
 // Upstreams whose ID cannot be a hostname label are left out and returned in
 // SkippedWarehouses, so one bad ID never takes down every other warehouse's

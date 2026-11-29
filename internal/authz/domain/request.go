@@ -59,6 +59,10 @@ type Request struct {
 	// admits by session cookie alone and never redeems a sign-in code, so a
 	// "code" query parameter on it is the upstream's, not the gateway's.
 	ToolCookieOnly bool
+	// ToolKernelStatus is set by the context extension of the identity
+	// host's kernel status route, which the workspace reads with its DPoP
+	// credentials rather than a session cookie, and which forwards none.
+	ToolKernelStatus bool
 }
 
 // Reason is a stable machine-readable code for why a request was denied. It

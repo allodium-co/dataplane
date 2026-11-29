@@ -404,6 +404,90 @@ func TestCheckMapsToolCookieOnly(t *testing.T) {
 	}
 }
 
+// kernelStatusCheckRequest is the workspace reading the kernel status route
+// on session s1's identity host with its DPoP credentials.
+func kernelStatusCheckRequest() *authv3.CheckRequest {
+	return &authv3.CheckRequest{Attributes: &authv3.AttributeContext{
+		Request: &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{
+			Method: "GET",
+			Host:   "k-s1.example.com",
+			Path:   gateway.ToolKernelStatusPath,
+			Headers: map[string]string{
+				"authorization": "DPoP " + sampleJWT,
+				"dpop":          testProof,
+				"origin":        "https://acme.example.com",
+				"cookie":        "__Host-allodium-tool=" + toolCookieValue,
+			},
+		}},
+		ContextExtensions: map[string]string{
+			gateway.GatewayToolSessionIDKey:    "s1",
+			gateway.GatewayToolOwnerSubKey:     "user-42",
+			gateway.GatewayToolKernelStatusKey: "true",
+		},
+	}}
+}
+
+// The kernel status mark comes from the route's context extension alone:
+// it is what lets the verifier read DPoP credentials on an identity host.
+func TestCheckMapsToolKernelStatus(t *testing.T) {
+	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonToolAccessDenied})
+	req := kernelStatusCheckRequest()
+	delete(req.Attributes.ContextExtensions, gateway.GatewayToolKernelStatusKey)
+	req.Attributes.Request.Http.Headers[gateway.GatewayToolKernelStatusKey] = "true"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ToolKernelStatus {
+		t.Fatal("kernel status from a request header, want only from the route")
+	}
+
+	if _, err := s.Check(t.Context(), kernelStatusCheckRequest()); err != nil {
+		t.Fatal(err)
+	}
+	want := domain.Request{
+		Method:           "GET",
+		Host:             "k-s1.example.com",
+		Path:             gateway.ToolKernelStatusPath,
+		Authorization:    "DPoP " + sampleJWT,
+		DPoP:             testProof,
+		Origin:           "https://acme.example.com",
+		Cookie:           "__Host-allodium-tool=" + toolCookieValue,
+		ToolSessionID:    "s1",
+		ToolOwnerSub:     "user-42",
+		ToolKernelStatus: true,
+	}
+	if fc.got != want {
+		t.Fatalf("request = %+v, want %+v", fc.got, want)
+	}
+}
+
+// An allowed kernel status read reaches the identity container without a
+// credential: every one the request brought is removed and none is set.
+func TestCheckToolKernelStatusAllowForwardsNoCredential(t *testing.T) {
+	s, _, logs := newServer(domain.ToolKernelStatusAllow("user-42"))
+	resp, err := s.Check(t.Context(), kernelStatusCheckRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.GetStatus().GetCode() != int32(codes.OK) || resp.GetOkResponse() == nil {
+		t.Fatalf("response = %v, want OK", resp)
+	}
+	ok := resp.GetOkResponse()
+	if len(ok.GetHeaders()) != 0 {
+		t.Fatalf("headers set = %v, want none", headerMap(ok.GetHeaders()))
+	}
+	for _, h := range []string{"authorization", "dpop", "cookie", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"} {
+		if !slices.Contains(ok.GetHeadersToRemove(), h) {
+			t.Errorf("headers removed = %v lack %s", ok.GetHeadersToRemove(), h)
+		}
+	}
+	if line := logLine(t, logs); line["decision"] != "allow" || line["subject"] != "user-42" {
+		t.Fatalf("log line = %v", line)
+	}
+	assertNoSecrets(t, logs)
+	assertNoToolSecrets(t, logs)
+}
+
 func TestCheckToolAllowRewritesCookie(t *testing.T) {
 	for name, d := range map[string]domain.Decision{
 		"other cookies kept": domain.ToolAllow("user-42", "a=1", time.Hour),

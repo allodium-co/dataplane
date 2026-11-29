@@ -99,6 +99,10 @@ func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) dom
 		ToolLandingPath: ext[gateway.GatewayToolLandingPathKey],
 		ToolLandingURL:  ext[gateway.GatewayToolLandingURLKey],
 		ToolCookieOnly:  ext[gateway.GatewayToolCookieOnlyKey] != "",
+		// The kernel status mark is what lets the verifier read the DPoP
+		// credentials on an identity host, so like the others it comes from
+		// the route alone.
+		ToolKernelStatus: ext[gateway.GatewayToolKernelStatusKey] != "",
 	}
 }
 

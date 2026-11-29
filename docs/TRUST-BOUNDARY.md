@@ -316,7 +316,9 @@ catalog hosts:
   both sides.
 - **No user credential reaches the pod.** A tool host accepts no
   `Authorization` or DPoP credential and forwards none, and the gateway
-  strips its session cookie before the request reaches the pod.
+  strips its session cookie before the request reaches the pod. The one
+  path that takes a token, the identity host's kernel status below,
+  forwards neither the token nor any cookie.
 - **Codes, cookies and session IDs are never logged.**
 
 #### What a tool pod holds, and what it can reach
@@ -339,10 +341,11 @@ tool pod.
     code for the same session and owner. It redirects the browser to
     `k-<sid>/_allodium/kernel/login` with that code, and redeeming it there
     sets the identity host's own `__Host-` cookie. Every request to the
-    identity host gets the same owner and Origin checks as the tool host.
+    identity host gets the same owner and Origin checks as the tool host,
+    except the kernel status, which is checked by the owner's token.
     A framed code is never chained this way: the identity host and the IdP
     refuse framing, so the kernel signs in in a top-level window instead,
-    with an ordinary code.
+    with an ordinary code (see signing in from a popup, below).
   - **The code request.** The identity container redirects the browser to
     the tenant's IdP: an authorization code request with PKCE and `dpop_jkt`
     set to its own key, as the workspace's public kernel client
@@ -369,6 +372,34 @@ tool pod.
   - **When sign-in fails.** If the kernel's sign-in fails for any reason
     other than needing an interactive login, the browser still goes on to
     the tool, with the kernel signed out.
+  - **Signing in from a popup.** When the workspace shows the tool in a
+    frame, the kernel can't sign in inside it: the identity host and the
+    IdP refuse to be framed, and keep refusing. So the workspace opens the
+    identity host in a top-level window, with a sign-in code for the same
+    session and owner, at `k-<sid>/_allodium/kernel/popup-login`. That runs
+    the same code flow as above, but ends on a short page on the identity
+    host that says whether the kernel is now signed in and closes itself
+    where the browser allows. It never loads the tool, so the window opens
+    no second tool session. The page carries no user content, no code and
+    no token, and its own Content-Security-Policy admits only its one
+    inline script, pinned by hash.
+  - **The kernel status.** The identity host isolates its opener, so the
+    workspace can't watch that window or receive a message from it. It
+    asks the data plane instead: `GET k-<sid>/_allodium/kernel/status`
+    with the user's DPoP-bound token. The gateway verifies the token and
+    its proof as it does for a warehouse, the workspace's Origin included,
+    and admits the request only when the token's subject is the owner the
+    session's route names. Every refusal is the same 403 as the rest of
+    the host, and a key set or replay store outage is a 503. It never reads
+    a cookie or a sign-in code on that path, and forwards no credential or
+    cookie to the container. The answer is `{"signed_in": true}` or
+    `{"signed_in": false}` and nothing else: no token, no expiry, no key,
+    no notebook content. It is the one path on a session's hosts that a
+    page on the workspace's origin may read cross-origin: its CORS policy
+    admits that origin alone, and only on that path. The workspace's
+    script reads it from the data plane directly, in the user's browser,
+    so it tells the owner only what the owner just did, and nothing about
+    it reaches the control plane.
 - **The kernel never holds the key or the refresh token.** The identity
   container renews the access token itself, well before its 300-second
   expiry. Code in the tool container asks it, over the pod's loopback, for an

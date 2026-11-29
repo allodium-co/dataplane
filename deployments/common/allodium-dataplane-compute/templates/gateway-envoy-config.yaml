@@ -88,9 +88,10 @@ data:
                       # credentials on a preflight. It also sits on the
                       # response path of every later filter, so it decorates
                       # an ext_authz denial with the CORS headers the browser
-                      # needs to read the 401. The policy itself is per
-                      # virtual host in the agent's routes, looked up under
-                      # this exact filter name.
+                      # needs to read the 401. The policy itself is in the
+                      # agent's routes, per virtual host, or per route where
+                      # only one route of a host is readable cross-origin,
+                      # looked up under this exact filter name.
                       - name: envoy.filters.http.cors
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors

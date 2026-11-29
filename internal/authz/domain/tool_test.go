@@ -73,6 +73,7 @@ func TestIsToolRequest(t *testing.T) {
 		{name: "landing path extension alone", req: Request{Host: testHost, ToolLandingPath: "/x"}, want: true},
 		{name: "landing URL extension alone", req: Request{Host: testHost, ToolLandingURL: "https://x"}, want: true},
 		{name: "cookie-only extension alone", req: Request{Host: testHost, ToolCookieOnly: true}, want: true},
+		{name: "kernel status extension alone", req: Request{Host: testHost, ToolKernelStatus: true}, want: true},
 		{name: "k- host without extensions", req: Request{Host: "k-s1.dp.example.com"}, want: true},
 		{name: "upper-case K- host", req: Request{Host: "K-S1.dp.example.com"}, want: true},
 		{name: "k- host with port", req: Request{Host: "k-s1:443"}, want: true},
@@ -912,7 +913,12 @@ func TestToolDenyIsIdentical(t *testing.T) {
 		ReasonToolCodeUnknown, ReasonToolCodeSession, ReasonToolCodeOwner, ReasonToolCookieMissing,
 		ReasonToolCookieDuplicate, ReasonToolCookieMalformed, ReasonToolSessionUnknown,
 		ReasonToolSessionMismatch, ReasonToolOwnerMismatch, ReasonToolSessionExpired, ReasonToolSessionIdle,
-		ReasonToolLandingPathBad, ReasonToolLandingURLBad, ReasonToolCodeFramed,
+		ReasonToolLandingPathBad, ReasonToolLandingURLBad, ReasonToolKernelStatusBad, ReasonToolKernelStatusMethod,
+		ReasonToolCodeFramed,
+		// The kernel status route's credential failures: on a tool host they
+		// are the same 403, never a 401 challenge.
+		ReasonOriginMismatch, ReasonMissingToken, ReasonBadAuthScheme, ReasonTokenExpired,
+		ReasonTokenSignature, ReasonProofMissing, ReasonProofHTU, ReasonProofReplayed,
 	}
 	want := Decision{Status: 403, Reason: ReasonToolAccessDenied, ResponseHeaders: map[string]string{"cache-control": "no-store"}}
 	for _, cause := range causes {
@@ -936,6 +942,113 @@ func TestToolDenyStoreUnavailable(t *testing.T) {
 	d := ToolDeny(NewError(ReasonToolStoreUnavailable, "down"))
 	if d.Status != 503 || d.Reason != ReasonToolStoreUnavailable || d.Cause != ReasonToolStoreUnavailable || d.WWWAuthenticate != "" {
 		t.Fatalf("decision = %+v", d)
+	}
+}
+
+// A dependency outage behind a tool host request is a 503 under its own
+// reason, which a client retries; it says nothing about any session.
+func TestToolDenyDependencyOutage(t *testing.T) {
+	for _, cause := range []Reason{ReasonToolStoreUnavailable, ReasonKeySourceUnavailable, ReasonReplayStoreUnavailable} {
+		d := ToolDeny(NewError(cause, "down"))
+		want := Decision{Status: 503, Reason: cause, Cause: cause, ResponseHeaders: map[string]string{"cache-control": "no-store"}}
+		if !reflect.DeepEqual(d, want) {
+			t.Errorf("%s: decision = %+v, want %+v", cause, d, want)
+		}
+	}
+}
+
+// kernelStatusRequest is a request on the identity host's kernel status
+// route of session s1.
+func kernelStatusRequest(mod func(r *Request)) Request {
+	return toolRequest(func(r *Request) {
+		r.Host, r.Path, r.ToolKernelStatus = toolIdentityHost, gateway.ToolKernelStatusPath, true
+		if mod != nil {
+			mod(r)
+		}
+	})
+}
+
+func TestPrecheckTool_KernelStatus(t *testing.T) {
+	cases := []struct {
+		name string
+		req  func(r *Request)
+		want Reason
+	}{
+		{name: "the session's identity host"},
+		{name: "upper-case identity host", req: func(r *Request) { r.Host = "K-S1.dp.example.com" }},
+		{name: "from the workspace", req: func(r *Request) { r.Origin = testOrigin }},
+
+		{name: "the session's tool host", req: func(r *Request) { r.Host = toolHost }, want: ReasonToolHostMismatch},
+		{name: "identity host of another session", req: func(r *Request) { r.Host = "k-s2.dp.example.com" }, want: ReasonToolHostMismatch},
+		{name: "with a landing path", req: func(r *Request) { r.ToolLandingPath = toolLanding }, want: ReasonToolKernelStatusBad},
+		{name: "with a landing URL", req: func(r *Request) { r.ToolLandingURL = toolLandingURL }, want: ReasonToolKernelStatusBad},
+		{name: "cookie-only", req: func(r *Request) { r.ToolCookieOnly = true }, want: ReasonToolKernelStatusBad},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			route, err := PrecheckTool(kernelStatusRequest(tc.req))
+			wantReason(t, err, tc.want)
+			if tc.want == "" && route != (ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, KernelStatus: true}) {
+				t.Fatalf("route = %+v", route)
+			}
+			if d := ToolDeny(err); tc.want != "" && (d.Status != 403 || d.Reason != ReasonToolAccessDenied) {
+				t.Fatalf("ToolDeny = %+v, want the generic 403", d)
+			}
+		})
+	}
+}
+
+func TestCheckToolKernelStatusMethod(t *testing.T) {
+	cases := []struct {
+		name string
+		req  func(r *Request)
+		want Reason
+	}{
+		{name: "GET"},
+		{name: "HEAD", req: func(r *Request) { r.Method = "HEAD" }, want: ReasonToolKernelStatusMethod},
+		{name: "POST", req: func(r *Request) { r.Method = "POST" }, want: ReasonToolKernelStatusMethod},
+		{name: "OPTIONS past the CORS filter", req: func(r *Request) { r.Method = "OPTIONS" }, want: ReasonToolKernelStatusMethod},
+		{name: "lower-case get", req: func(r *Request) { r.Method = "get" }, want: ReasonToolKernelStatusMethod},
+		{name: "websocket handshake", req: func(r *Request) { r.Upgrade = "websocket" }, want: ReasonToolKernelStatusMethod},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wantReason(t, CheckToolKernelStatusMethod(kernelStatusRequest(tc.req)), tc.want)
+		})
+	}
+}
+
+// The route names the owner; a valid token of anyone else is refused.
+func TestCheckToolKernelStatusOwner(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, KernelStatus: true}
+	for sub, want := range map[string]Reason{
+		toolOwner: "",
+		"user-7":  ReasonToolOwnerMismatch,
+		"":        ReasonToolOwnerMismatch,
+		"USER-42": ReasonToolOwnerMismatch,
+	} {
+		wantReason(t, CheckToolKernelStatusOwner(AccessToken{Subject: sub}, route), want)
+	}
+}
+
+// The kernel status allow forwards nothing the request brought: no token,
+// proof, cookie or Trino credential, and it sets no header of its own.
+func TestToolKernelStatusAllow(t *testing.T) {
+	d := ToolKernelStatusAllow(toolOwner)
+	if !d.Allow || d.Status != 0 || d.Reason != "" || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v", d)
+	}
+	if d.SetHeaders != nil || d.ResponseHeaders != nil {
+		t.Fatalf("an allow that forwards nothing sets no header: %+v", d)
+	}
+	want := []string{"authorization", "dpop", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user", "cookie"}
+	if !slices.Equal(d.RemoveHeaders, want) {
+		t.Fatalf("RemoveHeaders = %v, want %v", d.RemoveHeaders, want)
+	}
+	// Each decision owns its list, so changing one never reaches the next.
+	d.RemoveHeaders[0] = "x"
+	if ToolKernelStatusAllow(toolOwner).RemoveHeaders[0] != "authorization" {
+		t.Fatal("decisions share their RemoveHeaders")
 	}
 }
 

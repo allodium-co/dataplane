@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"encoding/base64"
 	"errors"
 	"io"
@@ -1265,6 +1266,208 @@ func TestIssueSignInCodeRejectsBadInput(t *testing.T) {
 	}
 	if r.store.calls != 0 {
 		t.Fatal("a refused grant must not reach the store")
+	}
+}
+
+// kernelStatusRead is the workspace reading the kernel status route on
+// session s1's identity host: a GET from the workspace's origin with the
+// owner's DPoP-bound token and a proof for that URL. Its fields change it
+// the way scenario's do, after those defaults.
+type kernelStatusRead struct {
+	token    func(c map[string]any)
+	proof    func(c map[string]any)
+	proofKey *ecdsa.PrivateKey
+	req      func(r *domain.Request)
+}
+
+func (k kernelStatusRead) build(t *testing.T) domain.Request {
+	t.Helper()
+	return scenario{
+		host:     toolIdentityHost,
+		token:    k.token,
+		proofKey: k.proofKey,
+		proof: func(c map[string]any) {
+			c["htm"], c["htu"] = "GET", "https://"+toolIdentityHost+gateway.ToolKernelStatusPath
+			if k.proof != nil {
+				k.proof(c)
+			}
+		},
+		req: func(r *domain.Request) {
+			r.Method, r.Path = "GET", gateway.ToolKernelStatusPath
+			r.ToolSessionID, r.ToolOwnerSub, r.ToolKernelStatus = toolSID, toolOwner, true
+			if k.req != nil {
+				k.req(r)
+			}
+		},
+	}.build(t)
+}
+
+// The owner's own read is allowed and forwards nothing it brought: the
+// identity container answers from its own state, so it gets no token,
+// proof, cookie or Trino credential, and the gateway adds none.
+func TestToolKernelStatusAllowsTheOwner(t *testing.T) {
+	r := newToolRig(t)
+	req := kernelStatusRead{req: func(q *domain.Request) {
+		q.Cookie = "theme=dark; " + domain.ToolCookieName + "=" + strings.Repeat("k", 43)
+	}}.build(t)
+
+	d := r.checker.Check(t.Context(), req)
+
+	if !d.Allow || d.Status != 0 || d.Subject != toolOwner {
+		t.Fatalf("decision = %+v, want allowed for the owner", d)
+	}
+	if len(d.SetHeaders) != 0 {
+		t.Fatalf("SetHeaders = %v, want nothing forwarded", d.SetHeaders)
+	}
+	for _, h := range []string{"authorization", "dpop", "cookie", "x-trino-extra-credential", "x-trino-user", "x-trino-original-user"} {
+		if !slices.Contains(d.RemoveHeaders, h) {
+			t.Errorf("RemoveHeaders = %v lacks %s", d.RemoveHeaders, h)
+		}
+	}
+	if len(r.replay.keys) != 1 {
+		t.Fatalf("replay store consulted %d times, want the proof claimed once", len(r.replay.keys))
+	}
+	if r.store.calls != 0 {
+		t.Fatal("the kernel status route must never consult the tool session store")
+	}
+}
+
+// Every refusal on the kernel status route is the tool host's 403 without
+// a challenge, whatever its cause, and none of them touches the session
+// store.
+func TestToolKernelStatusRefusals(t *testing.T) {
+	identityOrigin := "https://" + toolIdentityHost
+	cases := []struct {
+		name  string
+		read  kernelStatusRead
+		cause domain.Reason
+	}{
+		{name: "another user's valid token", read: kernelStatusRead{token: setClaim("sub", "user-7")}, cause: domain.ReasonToolOwnerMismatch},
+		{name: "a token without sub", read: kernelStatusRead{token: func(c map[string]any) { delete(c, "sub") }}, cause: domain.ReasonToolOwnerMismatch},
+		{name: "no token", read: kernelStatusRead{req: func(q *domain.Request) { q.Authorization = "" }}, cause: domain.ReasonMissingToken},
+		{name: "no proof", read: kernelStatusRead{req: func(q *domain.Request) { q.DPoP = "" }}, cause: domain.ReasonProofMissing},
+		{name: "a bearer token", read: kernelStatusRead{req: func(q *domain.Request) {
+			q.Authorization = "Bearer " + q.Authorization[len("DPoP "):]
+		}}, cause: domain.ReasonBadAuthScheme},
+		{name: "an expired token", read: kernelStatusRead{token: setClaim("exp", now.Add(-time.Minute).Unix())}, cause: domain.ReasonTokenExpired},
+		{name: "another audience", read: kernelStatusRead{token: setClaim("aud", "other-service")}, cause: domain.ReasonTokenAudience},
+		{name: "a proof by another key", read: kernelStatusRead{proofKey: loadKeys().other}, cause: domain.ReasonProofKeyMismatch},
+		{name: "a proof for the tool host", read: kernelStatusRead{proof: setClaim("htu", "https://"+toolHost+gateway.ToolKernelStatusPath)}, cause: domain.ReasonProofHTU},
+		{name: "a proof for POST", read: kernelStatusRead{proof: setClaim("htm", "POST")}, cause: domain.ReasonProofHTM},
+		{name: "a foreign origin", read: kernelStatusRead{req: func(q *domain.Request) { q.Origin = "https://evil.example.com" }}, cause: domain.ReasonOriginMismatch},
+		{name: "the identity host's own origin", read: kernelStatusRead{req: func(q *domain.Request) { q.Origin = identityOrigin }}, cause: domain.ReasonOriginMismatch},
+		{name: "POST from the workspace", read: kernelStatusRead{proof: setClaim("htm", "POST"), req: func(q *domain.Request) { q.Method = "POST" }}, cause: domain.ReasonToolOriginMismatch},
+		{name: "POST from the identity host", read: kernelStatusRead{proof: setClaim("htm", "POST"), req: func(q *domain.Request) {
+			q.Method, q.Origin = "POST", identityOrigin
+		}}, cause: domain.ReasonToolKernelStatusMethod},
+		{name: "OPTIONS past the CORS filter", read: kernelStatusRead{proof: setClaim("htm", "OPTIONS"), req: func(q *domain.Request) { q.Method = "OPTIONS" }}, cause: domain.ReasonToolKernelStatusMethod},
+		{name: "the tool host instead of the identity host", read: kernelStatusRead{
+			proof: setClaim("htu", "https://"+toolHost+gateway.ToolKernelStatusPath),
+			req:   func(q *domain.Request) { q.Host = toolHost },
+		}, cause: domain.ReasonToolHostMismatch},
+		{name: "with a landing path", read: kernelStatusRead{req: func(q *domain.Request) { q.ToolLandingPath = gateway.ToolKernelLoginPath }}, cause: domain.ReasonToolKernelStatusBad},
+		{name: "with a landing URL", read: kernelStatusRead{req: func(q *domain.Request) { q.ToolLandingURL = toolLandingURL }}, cause: domain.ReasonToolKernelStatusBad},
+		{name: "cookie-only", read: kernelStatusRead{req: func(q *domain.Request) { q.ToolCookieOnly = true }}, cause: domain.ReasonToolKernelStatusBad},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newToolRig(t)
+			d := r.checker.Check(t.Context(), tc.read.build(t))
+			assertToolDenied(t, d, tc.cause)
+			if d.WWWAuthenticate != "" || d.SetHeaders != nil || d.RemoveHeaders != nil {
+				t.Fatalf("a tool host refusal challenges or forwards nothing: %+v", d)
+			}
+			if r.store.calls != 0 {
+				t.Fatal("the kernel status route must never consult the tool session store")
+			}
+		})
+	}
+}
+
+// The session cookie, valid and live, is not a credential on the kernel
+// status route: without the owner's token the read is refused, and the
+// session store is never asked about the cookie.
+func TestToolKernelStatusIgnoresTheSessionCookie(t *testing.T) {
+	r := newToolRig(t)
+	id := r.signInOn(t, identityRoute("/"))
+	calls := r.store.calls
+
+	d := r.checker.Check(t.Context(), kernelStatusRead{req: func(q *domain.Request) {
+		q.Authorization, q.DPoP = "", ""
+		withCookie(id)(q)
+	}}.build(t))
+
+	assertToolDenied(t, d, domain.ReasonMissingToken)
+	if r.store.calls != calls {
+		t.Fatal("the kernel status route looked up the session cookie")
+	}
+}
+
+// A sign-in code in the query of a kernel status read is never looked up
+// or spent, with credentials or without: the code stays redeemable where
+// it belongs.
+func TestToolKernelStatusLeavesASignInCodeUnspent(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issue(t, toolOwner, toolSID)
+	withCode := func(q *domain.Request) { q.Path = gateway.ToolKernelStatusPath + "?__allodium_code=" + code }
+
+	if d := r.checker.Check(t.Context(), kernelStatusRead{req: withCode}.build(t)); !d.Allow {
+		t.Fatalf("the owner's read with a code in its query = %+v, want allowed", d)
+	}
+	d := r.checker.Check(t.Context(), kernelStatusRead{req: func(q *domain.Request) {
+		withCode(q)
+		q.Authorization, q.DPoP = "", ""
+	}}.build(t))
+	assertToolDenied(t, d, domain.ReasonMissingToken)
+
+	if _, ok := r.store.codes[code]; !ok || r.store.spends != 0 {
+		t.Fatalf("the sign-in code was spent on the kernel status route (%d spends)", r.store.spends)
+	}
+}
+
+func TestToolKernelStatusReplayedProof(t *testing.T) {
+	r := newToolRig(t)
+	req := kernelStatusRead{}.build(t)
+	if d := r.checker.Check(t.Context(), req); !d.Allow {
+		t.Fatalf("first read = %+v, want allowed", d)
+	}
+	assertToolDenied(t, r.checker.Check(t.Context(), req), domain.ReasonProofReplayed)
+}
+
+// An outage of the key source or the replay store is a 503 under its own
+// reason, which the workspace retries, not the 403 a refusal is. The log
+// names the failure but never the token or proof.
+func TestToolKernelStatusDependencyOutage(t *testing.T) {
+	cases := []struct {
+		name   string
+		fail   func(r *toolRig)
+		reason domain.Reason
+		logged string
+	}{
+		{name: "key source", fail: func(r *toolRig) { r.keys.err = errors.New("jwks: connection refused") }, reason: domain.ReasonKeySourceUnavailable, logged: "jwks: connection refused"},
+		{name: "replay store", fail: func(r *toolRig) { r.replay.err = errors.New("valkey: timeout") }, reason: domain.ReasonReplayStoreUnavailable, logged: "valkey: timeout"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newToolRig(t)
+			tc.fail(r)
+			req := kernelStatusRead{}.build(t)
+
+			d := r.checker.Check(t.Context(), req)
+
+			if d.Allow || d.Status != 503 || d.Reason != tc.reason || d.Cause != tc.reason || d.WWWAuthenticate != "" {
+				t.Fatalf("decision = %+v, want the 503 for %s", d, tc.reason)
+			}
+			logs := r.logs.String()
+			if !strings.Contains(logs, tc.logged) {
+				t.Fatalf("failure not logged: %s", logs)
+			}
+			for _, secret := range []string{req.Authorization[len("DPoP "):], req.DPoP} {
+				if strings.Contains(logs, secret) {
+					t.Fatal("log contains the token or proof")
+				}
+			}
+		})
 	}
 }
 
