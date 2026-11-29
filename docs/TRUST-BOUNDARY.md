@@ -369,9 +369,9 @@ tool pod.
     `sub` is the session owner's, so nobody can push their own code into
     someone else's pod. A copied code is useless without both the verifier
     and the key, and a copied refresh token is useless without the key.
-  - **When sign-in fails.** If the kernel's sign-in fails for any reason
-    other than needing an interactive login, the browser still goes on to
-    the tool, with the kernel signed out.
+  - **When sign-in fails.** If a sign-in chained from the tool host fails
+    for any reason other than needing an interactive login, the browser
+    still goes on to the tool, with the kernel signed out.
   - **Signing in from a popup.** When the workspace shows the tool in a
     frame, the kernel can't sign in inside it: the identity host and the
     IdP refuse to be framed, and keep refusing. So the workspace opens the
@@ -382,13 +382,15 @@ tool pod.
     where the browser allows. It never loads the tool, so the window opens
     no second tool session. The page carries no user content, no code and
     no token, and its own Content-Security-Policy admits only its one
-    inline script, pinned by hash.
+    inline script and its one inline style, each pinned by hash. A failed
+    sign-in from the popup ends on the same page, saying the kernel is not
+    signed in.
   - **The kernel status.** The identity host isolates its opener, so the
     workspace can't watch that window or receive a message from it. It
     asks the data plane instead: `GET k-<sid>/_allodium/kernel/status`
     with the user's DPoP-bound token. The gateway verifies the token and
-    its proof as it does for a warehouse, the workspace's Origin included,
-    and admits the request only when the token's subject is the owner the
+    its proof as it does for a warehouse, refusing any Origin but the
+    workspace's, and admits the request only when the token's subject is the owner the
     session's route names. Every refusal is the same 403 as the rest of
     the host, and a key set or replay store outage is a 503. It never reads
     a cookie or a sign-in code on that path, and forwards no credential or
