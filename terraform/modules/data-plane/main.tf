@@ -52,6 +52,26 @@ locals {
 
   postgres_host = "postgres.${kubernetes_namespace.pl_storage.metadata[0].name}.svc.cluster.local"
 
+  # The query-log image runs in both namespaces: the storage chart's setup
+  # and retention Jobs, and the compute chart's query-log service. Passed
+  # only when set, so an empty query_log_image keeps the image each chart was
+  # published with instead of overriding it with "".
+  query_log_setup_values   = var.query_log_image != "" ? { setup = { image = var.query_log_image } } : {}
+  query_log_service_values = var.query_log_image != "" ? { service = { image = var.query_log_image } } : {}
+
+  # Changes whenever a role password does. The storage chart's setup hook,
+  # which sets each role's password from its Secret, runs only when Helm
+  # upgrades the release, and Helm upgrades it only when its values change:
+  # without this, replacing a random_password would update the Secrets but
+  # leave the role on its old password until some unrelated upgrade. A hash,
+  # never the passwords themselves.
+  role_passwords_checksum = sha256(join("\n", [
+    random_password.polaris.result,
+    random_password.query_log_writer.result,
+    random_password.query_log_reader.result,
+    random_password.query_log_maintainer.result,
+  ]))
+
   # The port the object-store egress rule opens: s3_endpoint's explicit port,
   # else the scheme's default.
   s3_endpoint_parts = regex("^(https?)://(?:\\[[0-9A-Fa-f:]+\\]|[^:/]+)(?::([0-9]+))?$", var.s3_endpoint)
@@ -138,6 +158,36 @@ resource "kubernetes_secret" "agent_token" {
   }
 }
 
+# The data plane's Postgres roles other than the admin. Generated once and
+# kept in Terraform state, so every apply passes the same ones. The storage
+# chart's setup hook sets each role's password from its Secret on every
+# install and upgrade, so replacing one here rotates it. No special
+# characters: they reach JDBC and libpq settings, where some need escaping.
+resource "random_password" "polaris" {
+  length  = 32
+  special = false
+}
+
+resource "random_password" "query_log_writer" {
+  length  = 32
+  special = false
+}
+
+resource "random_password" "query_log_reader" {
+  length  = 32
+  special = false
+}
+
+resource "random_password" "query_log_maintainer" {
+  length  = 32
+  special = false
+}
+
+# Polaris connects as its own role, owner of polaris_db, never as the
+# superuser. The storage release's setup hook creates that role with this
+# password and moves polaris_db to it, so this Secret changes only after the
+# storage release, whose install and upgrade wait for the hook: Polaris must
+# not restart onto a password its role does not have yet.
 resource "kubernetes_secret" "polaris_db" {
   metadata {
     name      = "polaris-db-secret"
@@ -145,7 +195,75 @@ resource "kubernetes_secret" "polaris_db" {
   }
 
   data = {
-    password = var.postgres_password
+    password = random_password.polaris.result
+  }
+
+  depends_on = [helm_release.pl_storage]
+}
+
+# The query-log service's INSERT-only role. After the storage release for
+# the same reason as polaris_db: the service must not restart onto a
+# password the hook has not set yet.
+resource "kubernetes_secret" "query_log_writer" {
+  metadata {
+    name      = "query-log-writer"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    password = random_password.query_log_writer.result
+  }
+
+  depends_on = [helm_release.pl_storage]
+}
+
+# The storage chart's copies of the role passwords: its setup hook sets each
+# role's password from them, and its retention CronJob connects with the
+# maintainer's. The chart references these names and never creates them.
+# They live in the storage namespace so the Jobs read no Secret across
+# namespaces. The reader and maintainer passwords have no copy in the
+# compute namespace: nothing there connects as either.
+resource "kubernetes_secret" "storage_polaris_db" {
+  metadata {
+    name      = "polaris-db-secret"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    password = random_password.polaris.result
+  }
+}
+
+resource "kubernetes_secret" "storage_query_log_writer" {
+  metadata {
+    name      = "query-log-writer"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    password = random_password.query_log_writer.result
+  }
+}
+
+resource "kubernetes_secret" "storage_query_log_reader" {
+  metadata {
+    name      = "query-log-reader"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    password = random_password.query_log_reader.result
+  }
+}
+
+resource "kubernetes_secret" "storage_query_log_maintainer" {
+  metadata {
+    name      = "query-log-maintainer"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    password = random_password.query_log_maintainer.result
   }
 }
 
@@ -207,11 +325,16 @@ resource "helm_release" "pl_storage" {
   chart      = "allodium-dataplane-storage"
   version    = var.chart_version
   namespace  = kubernetes_namespace.pl_storage.metadata[0].name
-  timeout    = 300
+  # The setup hook waits up to five minutes for Postgres to accept
+  # connections on a first install before it creates the roles and
+  # databases, and the release must outlast that wait.
+  timeout = 900
 
   values = [
     yamlencode({
-      "allodium-dataplane-postgres" = {
+      # Read by no template; see local.role_passwords_checksum.
+      rolePasswordsChecksum = local.role_passwords_checksum
+      "allodium-dataplane-postgres" = merge({
         persistence = {
           storageClassName = var.storage_class
           size             = var.postgres_storage_size
@@ -225,11 +348,25 @@ resource "helm_release" "pl_storage" {
         networkPolicy = {
           clientNamespace = kubernetes_namespace.pl_compute.metadata[0].name
         }
-      }
+        # The query history's partitions are monthly, and the chart's
+        # retention CronJob drops a month only once all of it is older than
+        # this; nothing else deletes rows.
+        queryHistory = {
+          retentionMonths = var.query_history_retention_months
+        }
+      }, local.query_log_setup_values)
     })
   ]
 
-  depends_on = [kubernetes_namespace.pl_storage]
+  # The setup hook reads every role's password from these Secrets, and a
+  # missing one fails the hook and with it the install.
+  depends_on = [
+    kubernetes_namespace.pl_storage,
+    kubernetes_secret.storage_polaris_db,
+    kubernetes_secret.storage_query_log_writer,
+    kubernetes_secret.storage_query_log_reader,
+    kubernetes_secret.storage_query_log_maintainer,
+  ]
 }
 
 locals {
@@ -316,10 +453,12 @@ resource "helm_release" "pl_compute" {
         persistence = {
           type = "relational-jdbc"
           postgres = {
-            host           = local.postgres_host
-            port           = 5432
-            database       = "polaris_db"
-            username       = "pgadmin"
+            host     = local.postgres_host
+            port     = 5432
+            database = "polaris_db"
+            # Polaris's own role, which the storage chart's setup hook creates
+            # as owner of polaris_db; never the superuser.
+            username       = "polaris"
             passwordSecret = kubernetes_secret.polaris_db.metadata[0].name
           }
         }
@@ -457,13 +596,19 @@ resource "helm_release" "pl_compute" {
       # the Collector's metrics, and its disk queue. By default the record
       # goes nowhere outside the cluster.
       #
+      # The chart's query-log service stores every record in the
+      # query_history database of this module's Postgres, connecting as the
+      # INSERT-only role whose password is in the query-log-writer Secret
+      # (the chart's default name). Its image is passed only when
+      # query_log_image is set.
+      #
       # The queue's PVC takes the module's storage_class unless overridden:
       # on a cluster with no default class an unset one would leave the
       # Collector Pending, and Trino drops events it cannot deliver. Each of
       # the chart's two queuing exporters (debug, and the query-log service)
       # may hold three eighths of the volume, so together they stop taking
       # records, and Trino's events wait, before the disk is full.
-      queryLog = {
+      queryLog = merge({
         collector = {
           extraExporters = var.query_log_exporters
           extraEnv       = local.query_log_env
@@ -479,7 +624,7 @@ resource "helm_release" "pl_compute" {
         networkPolicy = {
           extraEgress = var.query_log_egress
         }
-      }
+      }, local.query_log_service_values)
     })
   ]
 
@@ -505,10 +650,12 @@ resource "helm_release" "pl_compute" {
 
   # The agent pod mounts control_plane_ca, and every tool pod the agent starts
   # mounts tool_gateway_ca, when each is set; installing before they exist
-  # would leave those pods stuck on a failed mount.
+  # would leave those pods stuck on a failed mount. The query-log service's
+  # pod likewise can't start without query_log_writer.
   depends_on = [
     helm_release.pl_storage,
     kubernetes_secret.agent_token,
+    kubernetes_secret.query_log_writer,
     kubernetes_secret.control_plane_ca,
     kubernetes_config_map.tool_gateway_ca,
   ]

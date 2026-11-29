@@ -113,7 +113,9 @@ persistence:
     host: ""
     port: 5432
     database: polaris_db
-    username: pgadmin
+    # Polaris's own role. The storage chart's setup Job creates it as owner
+    # of the database; never the Postgres superuser.
+    username: polaris
     # passwordSecret: name of a k8s Secret (key: "password") in the Polaris pod's
     # namespace. Takes precedence over password. Use this in production.
     passwordSecret: ""

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# prune-dataplane-images.sh — remove stale commit-tagged agent, Spark Connect
-# and marimo images from the kind node and the host podman store.
+# prune-dataplane-images.sh — remove stale commit-tagged agent, Spark Connect,
+# marimo and query-log images from the kind node and the host podman store.
 #
 # Every `make build-dataplane-images` tags localhost/allodium-agent,
-# localhost/spark-connect and localhost/allodium-marimo as :<short
-# sha>[-dirty] and loads them into the kind node, which also names the marimo
-# image localhost/allodium-marimo@sha256:<digest>, the ref tool pods run. So
-# tags and digest names pile up in both stores. This removes those three
+# localhost/spark-connect, localhost/allodium-marimo and
+# localhost/allodium-query-log as :<short sha>[-dirty] and loads them into the
+# kind node, which also names the marimo image
+# localhost/allodium-marimo@sha256:<digest>, the ref tool pods run. So
+# tags and digest names pile up in both stores. This removes those four
 # repositories' names from both, and never one that is:
 #   - referenced by any workload in the cluster, in any namespace, either as
 #     a container image, as the value of a container env var SPARK_IMAGE, or
@@ -53,7 +54,7 @@ esac
 CLUSTER_NAME=${CLUSTER_NAME:-allodium}
 NODE="$CLUSTER_NAME-control-plane"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE_REPOS='^localhost/(allodium-agent|spark-connect|allodium-marimo)$'
+IMAGE_REPOS='^localhost/(allodium-agent|spark-connect|allodium-marimo|allodium-query-log)$'
 WORKLOAD_KINDS=pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs
 
 if ! command -v podman >/dev/null 2>&1; then

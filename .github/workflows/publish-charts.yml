@@ -4,18 +4,24 @@ name: Publish data-plane charts
 # their subcharts) to GHCR on every semver tag. Control-plane charts are never
 # published — see scripts/publish-charts.sh for the exact chart list.
 #
-# It first builds and pushes the marimo tool image (images/marimo). The agent
-# chart's tool catalog takes images only by digest, so the charts can name it
-# only after it is pushed: the publish job writes the digest this run pushed
-# into the agent chart, and the published chart starts exactly that build.
-# Two tags, as for the other images: <release version>, the customer-facing
-# one, and latest. Neither is what the chart uses; they are for people.
+# It first builds and pushes the two images the charts pin by digest: the
+# marimo tool image (images/marimo), which the agent chart's tool catalog takes
+# only by digest, and the query-log image (images/query-log, built from the
+# repo root), which runs the storage chart's Postgres setup Job and retention
+# CronJob and the compute umbrella's query-log service. The charts can name an
+# image's digest only after it is pushed, so the publish job writes the digests
+# this run pushed into the charts, and the published charts run exactly those
+# builds. Two tags each, as for the other images: <release version>, the
+# customer-facing one, and latest. Neither is what the charts use; they are
+# for people.
 #
 # The public-pull jobs pull what was just published with no credentials, on a
 # fresh runner after an explicit logout, so a chart or image that is still
 # private fails the release. A package pushed from a private repo starts
 # private, so on the first release (and after any new package) they fail until
-# a human makes the package public in its GHCR settings. Then "Re-run failed
+# a human makes the package public in its GHCR settings. The query-log image is
+# such a package: the first release that pushes it fails query-log-public-pull
+# until a human flips dataplane/query-log public once. Then "Re-run failed
 # jobs" on this run re-runs only the pull jobs: what was pushed is not pushed
 # again.
 on:
@@ -29,6 +35,7 @@ permissions:
 env:
   REGISTRY: ghcr.io/${{ github.repository }}/charts
   MARIMO_REPOSITORY: ghcr.io/${{ github.repository }}/marimo
+  QUERY_LOG_REPOSITORY: ghcr.io/${{ github.repository }}/query-log
 
 jobs:
   marimo-image:
@@ -69,8 +76,48 @@ jobs:
           cache-from: type=gha,scope=marimo
           cache-to: type=gha,mode=max,scope=marimo
 
+  query-log-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          # Context is the repo root: the service is a binary of this Go
+          # module (cmd/query-log), like the agent.
+          context: .
+          file: images/query-log/Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.QUERY_LOG_REPOSITORY }}:${{ steps.version.outputs.version }}
+            ${{ env.QUERY_LOG_REPOSITORY }}:latest
+          cache-from: type=gha,scope=query-log
+          cache-to: type=gha,mode=max,scope=query-log
+
   publish:
-    needs: marimo-image
+    needs: [marimo-image, query-log-image]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -96,12 +143,14 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           MARIMO_IMAGE: ${{ env.MARIMO_REPOSITORY }}@${{ needs.marimo-image.outputs.digest }}
+          QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
         run: scripts/publish-charts.sh
 
       - name: Smoke test — pull the compute umbrella in a clean dir and render it
         env:
           VERSION: ${{ steps.version.outputs.version }}
           MARIMO_IMAGE: ${{ env.MARIMO_REPOSITORY }}@${{ needs.marimo-image.outputs.digest }}
+          QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
         run: |
           mkdir /tmp/pull-smoke-test && cd /tmp/pull-smoke-test
           helm pull "oci://${REGISTRY}/allodium-dataplane-compute" --version "$VERSION" --untar
@@ -144,6 +193,51 @@ jobs:
             exit 1
           fi
 
+          # The query-log service stores every finished query, so it must run
+          # the build the query-log-image job pushed on this tag, by digest.
+          # It renders with the Collector, which agent-only leaves on.
+          images="$(yq 'select(.kind == "Deployment" and .metadata.name == "query-log") | (.spec.template.spec.initContainers // [], .spec.template.spec.containers // []) | .[].image' rendered.yaml)"
+          if [ -z "$images" ]; then
+            echo "::error::rendered compute umbrella has no query-log Deployment" >&2
+            exit 1
+          fi
+          while IFS= read -r image; do
+            if [ "$image" != "$QUERY_LOG_IMAGE" ]; then
+              echo "::error::query-log Deployment runs $image, not $QUERY_LOG_IMAGE" >&2
+              exit 1
+            fi
+          done <<<"$images"
+
+      - name: Smoke test — pull the storage umbrella in a clean dir and render it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
+        run: |
+          mkdir /tmp/pull-smoke-test-storage && cd /tmp/pull-smoke-test-storage
+          helm pull "oci://${REGISTRY}/allodium-dataplane-storage" --version "$VERSION" --untar
+          # Defaults, as the gate and CI render it. helm template includes
+          # hooks, so the post-install setup Job is in the output.
+          helm template smoke-test allodium-dataplane-storage > rendered.yaml
+
+          # The setup Job runs as the Postgres superuser and the retention
+          # CronJob drops partitions, so both must run the build the
+          # query-log-image job pushed on this tag, by digest, and never
+          # the appVersion-tagged fallback.
+          for workload in Job/postgres-setup CronJob/query-history-retention; do
+            kind="${workload%%/*}" name="${workload#*/}"
+            images="$(KIND="$kind" NAME="$name" yq 'select(.kind == strenv(KIND) and .metadata.name == strenv(NAME)) | (.spec.template.spec, .spec.jobTemplate.spec.template.spec) | select(. != null) | (.initContainers // [], .containers // []) | .[].image' rendered.yaml)"
+            if [ -z "$images" ]; then
+              echo "::error::rendered storage umbrella has no $workload" >&2
+              exit 1
+            fi
+            while IFS= read -r image; do
+              if [ "$image" != "$QUERY_LOG_IMAGE" ]; then
+                echo "::error::$workload runs $image, not $QUERY_LOG_IMAGE" >&2
+                exit 1
+              fi
+            done <<<"$images"
+          done
+
   marimo-public-pull:
     name: anonymous pull (marimo image)
     needs: marimo-image
@@ -157,6 +251,23 @@ jobs:
           ref="${MARIMO_REPOSITORY}:${GITHUB_REF_NAME#v}"
           if ! docker pull "$ref"; then
             pkg="${GITHUB_REPOSITORY#*/}%2Fmarimo"
+            echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
+            exit 1
+          fi
+
+  query-log-public-pull:
+    name: anonymous pull (query-log image)
+    needs: query-log-image
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Pull the image with no credentials
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          ref="${QUERY_LOG_REPOSITORY}:${GITHUB_REF_NAME#v}"
+          if ! docker pull "$ref"; then
+            pkg="${GITHUB_REPOSITORY#*/}%2Fquery-log"
             echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
             exit 1
           fi

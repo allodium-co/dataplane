@@ -136,7 +136,7 @@ variable "object_store_cidrs" {
 }
 
 variable "postgres_password" {
-  description = "Postgres admin password"
+  description = "Password of the Postgres admin (superuser) role, pgadmin. Only the storage chart's setup Job connects with it, to create and update the service roles; Polaris and the query-log service each connect as their own role with a generated password, and nothing in the compute namespace holds this one."
   type        = string
   sensitive   = true
 }
@@ -621,5 +621,29 @@ variable "query_log_storage_class" {
   validation {
     condition     = var.query_log_storage_class == "" || (length(var.query_log_storage_class) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.query_log_storage_class)))
     error_message = "query_log_storage_class must be empty or a StorageClass name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+}
+
+variable "query_history_retention_months" {
+  description = "How many months of query history the data plane's Postgres keeps. Rows are stored in one partition per calendar month (UTC) of when they were stored, and leave only when a whole month's partition expires: a row is kept at least this many months and at most about one month longer, measured from when it was stored, not when its query ran. A whole number from 1 to 120."
+  type        = number
+  default     = 12
+  nullable    = false
+
+  validation {
+    condition     = var.query_history_retention_months >= 1 && var.query_history_retention_months <= 120 && floor(var.query_history_retention_months) == var.query_history_retention_months
+    error_message = "query_history_retention_months must be a whole number of months from 1 to 120."
+  }
+}
+
+variable "query_log_image" {
+  description = "Image for the query-log service and the storage chart's Postgres setup and retention Jobs, as one full reference, for a mirror or a locally built image, e.g. registry.example.com/allodium/query-log@sha256:<digest> or localhost/allodium-query-log:<tag>. Empty (the default) keeps the image published with this chart version."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = !can(regex("\\s", var.query_log_image))
+    error_message = "query_log_image must be empty or an image reference without whitespace, e.g. registry.example.com/allodium/query-log@sha256:<digest>."
   }
 }

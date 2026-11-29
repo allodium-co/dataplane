@@ -4,7 +4,8 @@
 #
 # Usage:
 #   VERSION=0.3.0 REGISTRY=ghcr.io/allodium-co/dataplane/charts \
-#     MARIMO_IMAGE=ghcr.io/allodium-co/dataplane/marimo@sha256:<digest> scripts/publish-charts.sh
+#     MARIMO_IMAGE=ghcr.io/allodium-co/dataplane/marimo@sha256:<digest> \
+#     QUERY_LOG_IMAGE=ghcr.io/allodium-co/dataplane/query-log@sha256:<digest> scripts/publish-charts.sh
 #   scripts/publish-charts.sh --list   # print the published chart names, one per line
 #
 # Env vars:
@@ -16,6 +17,16 @@
 #                 Set but empty keeps the chart's empty default, which offers no
 #                 marimo: for local charts built without the image.
 #                 make push-local-charts passes a kind-loaded build here.
+#   QUERY_LOG_IMAGE
+#                 the query-log image as repository@sha256:<64 hex>, written
+#                 into allodium-dataplane-postgres's setup.image (its setup Job
+#                 and retention CronJob) and allodium-dataplane-compute's
+#                 queryLog.service.image (the query-log service) (required).
+#                 The release passes the digest it just pushed for this tag.
+#                 Set but empty keeps both charts' empty default, which falls
+#                 back to ghcr.io/allodium-co/dataplane/query-log:<VERSION>:
+#                 for local charts, whose installs pass the image through the
+#                 module's query_log_image.
 #   PLAIN_HTTP    set to "1" to push over plain HTTP (local registry testing only)
 #
 # Only data-plane charts are published — control-plane charts
@@ -77,6 +88,14 @@ if [ -n "$MARIMO_IMAGE" ] && ! [[ "$MARIMO_IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f
   echo "error: MARIMO_IMAGE must be pinned by digest (repository@sha256:<64 hex>), got: $MARIMO_IMAGE" >&2
   exit 1
 fi
+# Same rule for the query-log image: the setup Job runs as the Postgres
+# superuser, so the release pins the exact build from this tag rather than a
+# tag anyone with push access could move.
+QUERY_LOG_IMAGE="${QUERY_LOG_IMAGE?QUERY_LOG_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
+if [ -n "$QUERY_LOG_IMAGE" ] && ! [[ "$QUERY_LOG_IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]]; then
+  echo "error: QUERY_LOG_IMAGE must be pinned by digest (repository@sha256:<64 hex>), got: $QUERY_LOG_IMAGE" >&2
+  exit 1
+fi
 PUSH_FLAGS=()
 [ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 WORK_DIR="$(mktemp -d)"
@@ -116,6 +135,27 @@ if [ -n "$MARIMO_IMAGE" ]; then
     "$COPY_ROOT/charts/allodium-agent/values.yaml"
 else
   echo "==> MARIMO_IMAGE empty: allodium-agent keeps its empty marimo image (no marimo offered)"
+fi
+
+# The query-log image runs in two charts: allodium-dataplane-postgres's setup
+# Job and retention CronJob, and the compute umbrella's query-log service. An
+# empty image in either falls back to the query-log image tagged with that
+# chart's appVersion, so the Postgres chart's appVersion is pinned like the
+# compute umbrella's below: the fallback then names the tag the release pushed,
+# not "latest". The release itself writes the digest it pushed into both
+# values copies, which names that build exactly. The storage umbrella vendors
+# allodium-dataplane-postgres from this copy (a file:// dependency that `helm
+# dependency update` rebuilds below), so it ships the pinned value too.
+echo "==> Pinning allodium-dataplane-postgres appVersion to $VERSION"
+yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/charts/allodium-dataplane-postgres/Chart.yaml"
+if [ -n "$QUERY_LOG_IMAGE" ]; then
+  echo "==> Pinning allodium-dataplane-postgres setup.image and allodium-dataplane-compute queryLog.service.image to $QUERY_LOG_IMAGE"
+  QUERY_LOG_IMAGE="$QUERY_LOG_IMAGE" yq -i '.setup.image = strenv(QUERY_LOG_IMAGE)' \
+    "$COPY_ROOT/charts/allodium-dataplane-postgres/values.yaml"
+  QUERY_LOG_IMAGE="$QUERY_LOG_IMAGE" yq -i '.queryLog.service.image = strenv(QUERY_LOG_IMAGE)' \
+    "$COPY_ROOT/deployments/common/allodium-dataplane-compute/values.yaml"
+else
+  echo "==> QUERY_LOG_IMAGE empty: allodium-dataplane-postgres and allodium-dataplane-compute keep their empty query-log image, which falls back to ghcr.io/allodium-co/dataplane/query-log:$VERSION"
 fi
 
 # The compute umbrella runs the browser gateway's verifier (/app/authz) from

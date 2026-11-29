@@ -1,0 +1,34 @@
+# query-log image — the data plane's query-log service: one static binary
+# with three subcommands. The storage chart's setup Job runs `setup` and its
+# retention CronJob `maintain`; the compute umbrella's Deployment runs `serve`,
+# which the OpenTelemetry Collector exports every finished query to.
+#
+# Every workload runs it as uid/gid 65532 with a read-only root filesystem:
+# the binary writes nothing to disk. The runtime base has no shell or package
+# manager, only CA certificates, time zones and the 65532 user.
+#
+# Build from the repository root:
+#   podman build -f images/query-log/Dockerfile -t allodium-query-log .
+#
+# Only the service's own packages are copied in, so the build fails if they
+# start importing any other package of this repository; the agent's code is
+# never in the image.
+#
+# Both bases are pinned by the digest of their multi-arch index, with the tag
+# kept for readability; move tag and digest together.
+
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS build
+ARG TARGETOS TARGETARCH
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/query-log ./cmd/query-log
+COPY internal/querylog ./internal/querylog
+# go build fetches only the modules the binary needs, checked against go.sum.
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
+    go build -trimpath -ldflags="-s -w" -o /query-log ./cmd/query-log
+
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /query-log /query-log
+USER 65532:65532
+EXPOSE 4318
+ENTRYPOINT ["/query-log"]

@@ -23,6 +23,8 @@
 #   KUBE_CONTEXT         kubeconfig context (default kind-allodium)
 #   AGENT_IMAGE          agent image as repository:tag (default: published)
 #   SPARK_IMAGE          Spark Connect image as repository:tag (default: published)
+#   QUERY_LOG_IMAGE      query-log image as repository:tag (default: published),
+#                        for the query-log service and Postgres's setup Jobs
 #   KIND_NODE            kind node container (e.g. allodium-control-plane). When
 #                        set, apply first checks that every localhost/ image
 #                        above is in that node's image store.
@@ -186,7 +188,7 @@ if [ "$action" = apply ]; then
   if [ -n "${KIND_NODE:-}" ]; then
     node_images="$(podman exec "$KIND_NODE" crictl images </dev/null 2>/dev/null)" \
       || die "cannot list the images in kind node $KIND_NODE: is the cluster running? (make cluster in the controlplane repo)"
-    for image in "${AGENT_IMAGE:-}" "${SPARK_IMAGE:-}"; do
+    for image in "${AGENT_IMAGE:-}" "${SPARK_IMAGE:-}" "${QUERY_LOG_IMAGE:-}"; do
       case "$image" in localhost/*) ;; *) continue ;; esac
       repo="$image" tag=""
       if [[ "${image##*/}" == *:* ]]; then
@@ -221,6 +223,11 @@ if [ -n "${AGENT_IMAGE:-}" ]; then
 fi
 if [ -n "${SPARK_IMAGE:-}" ]; then
   args+=(-var "$(image_var spark_image "$SPARK_IMAGE")")
+fi
+# One string, not the agent's { repository, tag }: the module passes it to
+# both charts as given.
+if [ -n "${QUERY_LOG_IMAGE:-}" ]; then
+  args+=(-var "query_log_image=$QUERY_LOG_IMAGE")
 fi
 
 tf() { terraform -chdir="$TF_ROOT" "$@"; }
