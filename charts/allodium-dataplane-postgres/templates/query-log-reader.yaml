@@ -102,8 +102,8 @@ spec:
       {{- if $s.caName }}
       volumes:
         # Only the configured key is projected, so nothing else in that
-        # Secret reaches the pod. A directory mount with items rather than
-        # subPath, so a rotated CA reaches running pods.
+        # Secret reaches the pod. The reader reads the bundle once at start,
+        # so a rotated CA takes effect when its pod restarts.
         - name: control-plane-ca
           secret:
             secretName: {{ $s.caName }}

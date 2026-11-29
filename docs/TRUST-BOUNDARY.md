@@ -162,7 +162,10 @@ the query as, or every user's when the token's `allodium_roles` claim names
 `workspace_admin`. No filter, cursor or header widens that, and every page
 is bounded in size and time span. NetworkPolicies isolate the reader's pods:
 only the gateway's pods may reach it, and it may reach only Postgres, the
-cluster DNS and the issuer's key set. The agent renders the gateway's route
+cluster DNS and, for the issuer's key set, the control plane's endpoint
+addresses you list on its port. A search's text travels in the request's
+URL, so your ingress controller's access log, in your cluster, can record
+it; the gateway and the reader log neither it nor any query text. The agent renders the gateway's route
 to it, as it renders every route, but never calls it and never receives a
 record: no query history crosses its connection to the control plane.
 `workspace_admin` is a realm role, so an admin of one workspace reads the

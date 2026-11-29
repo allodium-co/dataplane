@@ -57,7 +57,9 @@ control-plane credential.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) holding that CA bundle in each namespace: the compute
   namespace's for the agent, the gateway, Polaris and the warehouses, the
-  storage namespace's for the query-log reader.
+  storage namespace's for the query-log reader. The reader reads it once at
+  start, so after you change the bundle, restart
+  `deployment/query-log-reader` in the storage namespace.
 - Only when `tool_gateway_ca_bundle` is set: a ConfigMap `tool-gateway-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
   read-only into the tool containers only. A ConfigMap, not a Secret: it
