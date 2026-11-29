@@ -251,11 +251,12 @@ verify-agent-rbac:
 #   ALLOWED: kube-dns; Postgres in tenant-<TENANT>-storage from a Polaris pod;
 #            the object store from a pod the object-store policies select
 #   BLOCKED: Postgres and the object store from an agent pod
-#   BLOCKED: Postgres from an unlabelled pod in tenant-<TENANT>-storage
+#   BLOCKED: Postgres from an unlabelled pod in tenant-<TENANT>-storage (with a
+#            DNS lookup from it as the control); ALLOWED: Postgres from a
+#            postgres-admin pod there, while the storage chart runs its Jobs
 #   With the query log installed:
 #   ALLOWED: Postgres from the query-log service; the query-log service from
-#            the Collector; the Collector from a warehouse coordinator;
-#            Postgres from a postgres-admin pod in the storage namespace
+#            the Collector; the Collector from a warehouse coordinator
 #   BLOCKED: Postgres from the Collector, and from the query-log service's
 #            labels in the storage namespace; the query-log service from an
 #            unlabelled pod (both namespaces), a coordinator and the agent;

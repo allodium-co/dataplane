@@ -31,9 +31,12 @@
 #   query-log      — the query-log service's labels outside the compute
 #                    namespace: not Postgres
 #   reader         — the query-log reader: reaches Postgres; no internet
-# The polaris, agent, driver and query-log probes use labels their
-# controllers don't select, so no Deployment or Job adopts them. The driver
-# probe carries no managed-by label, so the usage reporter doesn't bill it.
+# The polaris, agent and driver probes use labels their controllers don't
+# select, so no Deployment or Job adopts them. The query-log, collector,
+# gateway, coordinator and reader probes carry their workload's exact labels,
+# but a bare pod is not adopted: a Deployment's ReplicaSet also selects on
+# pod-template-hash. The driver and coordinator probes carry no managed-by
+# label, so the usage reporter doesn't bill them.
 # Several probes carry exactly the labels a Service selects (query-log,
 # query-log-collector, the gateway, query-log-reader); every probe pod has a
 # readiness probe that never passes, so no Service ever routes to one.
@@ -266,6 +269,13 @@ if kubectl get service query-log-reader -n "$STORAGE_NS" >/dev/null 2>&1; then
   fi
 fi
 
+# Postgres admits the postgres-admin Jobs while the storage chart runs them
+# (setup.enabled), which also renders the retention CronJob.
+PG_SETUP=0
+if kubectl get cronjob query-history-retention -n "$STORAGE_NS" >/dev/null 2>&1; then
+  PG_SETUP=1
+fi
+
 QL_HOST="query-log.${COMPUTE_NS}.svc.cluster.local"
 COLLECTOR_HOST="query-log-collector.${COMPUTE_NS}.svc.cluster.local"
 READER_HOST="query-log-reader.${STORAGE_NS}.svc.cluster.local"
@@ -339,8 +349,7 @@ fi
 
 # The query-log service's and the Collector's exact labels, release instance
 # included, since that is what their policies select. A bare pod is never
-# adopted: their ReplicaSets also select on pod-template-hash, and a
-# StatefulSet claims only pods named after it.
+# adopted: their ReplicaSets also select on pod-template-hash.
 if [ -n "$QUERY_LOG_INSTANCE" ]; then
   probe "$COMPUTE_NS" query-log \
     "app.kubernetes.io/name=query-log,app.kubernetes.io/instance=${QUERY_LOG_INSTANCE},app.kubernetes.io/component=service" "
@@ -389,13 +398,17 @@ ql_storage_any="" reader_storage_any=""
   || ql_storage_any="nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_storage_any=\$?\""
 [ "$READER" = 0 ] \
   || reader_storage_any="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_storage_any=\$?\""
+# The lookup is the control for the blocked checks below: nc fails on a name
+# that doesn't resolve just as on a refused connection, so without it a
+# storage namespace that denies DNS would pass them for the wrong reason.
 probe "$STORAGE_NS" storage-any "" "
+  nslookup ${PG_HOST} >/dev/null 2>&1; echo \"dns_storage=\$?\"
   nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_storage_any=\$?\"
   ${ql_storage_any}
   ${reader_storage_any}
 "
 
-if [ "$QUERY_LOG" = 1 ]; then
+if [ "$PG_SETUP" = 1 ]; then
   # Postgres admits the storage chart's setup and retention Jobs on this name
   # alone. Jobs select their pods by controller-uid, and no Job uses this
   # component, so nothing adopts the probe.
@@ -464,7 +477,13 @@ fi
 # ── Postgres from the storage namespace ──────────────────────────────────────
 section "Postgres ingress from $STORAGE_NS (expect: blocked)"
 
+check_allowed dns_storage    "kube-dns (nslookup ${PG_HOST}) from unlabelled pod in $STORAGE_NS"
 check_blocked pg_storage_any "Postgres (${PG_HOST}:5432) from unlabelled pod in $STORAGE_NS"
+if [ "$PG_SETUP" = 1 ]; then
+  check_allowed pg_postgres_admin "Postgres (${PG_HOST}:5432) from postgres-admin pod in $STORAGE_NS"
+else
+  echo "  (skip — no query-history-retention CronJob in $STORAGE_NS; the storage chart's setup.enabled is false)"
+fi
 
 # ── Query log ────────────────────────────────────────────────────────────────
 section "Query log BLOCKED (expect: non-zero exit)"
@@ -501,7 +520,6 @@ if [ "$QUERY_LOG" = 1 ]; then
     || check_allowed pg_querylog "Postgres (${PG_HOST}:5432) from query-log service pod"
   [ -z "$COLLECTOR_INSTANCE" ] \
     || check_allowed ql_service_collector "query-log service (${QL_HOST}:4318) from query-log Collector pod"
-  check_allowed pg_postgres_admin "Postgres (${PG_HOST}:5432) from postgres-admin pod in $STORAGE_NS"
 else
   echo "  (skip — no query-log Deployment in $COMPUTE_NS; queryLog.enabled is false)"
 fi
