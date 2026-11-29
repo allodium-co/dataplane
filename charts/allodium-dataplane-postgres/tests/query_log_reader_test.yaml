@@ -218,6 +218,52 @@ tests:
       - notExists:
           path: spec.template.spec.volumes
 
+  # --- Password rotation ---------------------------------------------------------
+
+  - it: annotates the pod template with the reader password's checksum given
+    # PGPASSWORD is read only at start, so the checksum is what rolls the
+    # reader onto a rotated password.
+    set:
+      <<: *base
+      queryHistory.readerPasswordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations
+          value:
+            checksum/postgres-password: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  - it: carries a rotated checksum, so a new reader password changes the pod template
+    set:
+      <<: *base
+      queryHistory.readerPasswordChecksum: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/postgres-password"]
+          value: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+
+  - it: renders no pod-template annotations without a checksum
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+
+  - it: refuses a checksum that is not a SHA-256, such as the password itself
+    set:
+      <<: *base
+      queryHistory.readerPasswordChecksum: correct-horse-battery-staple
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.readerPasswordChecksum must be the lowercase hex SHA-256 of the role's password
+
   # --- Control-plane CA ----------------------------------------------------------
 
   - it: trusts the configured CA for the JWKS fetch, projecting only its key

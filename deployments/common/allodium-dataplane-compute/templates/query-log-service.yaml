@@ -1,6 +1,16 @@
 {{- if include "allodium-dataplane-compute.queryLog.enabled" . }}
 {{- $svc := .Values.queryLog.service | default dict }}
 {{- $pg := $svc.postgres | default dict }}
+{{- /* A SHA-256 of the writer role's password, set by whoever generates that
+       password, never the password itself. As a pod-template annotation it
+       rolls the service when the password is rotated: PGPASSWORD is read
+       from the Secret only at start. The guard keeps a password from ever
+       landing in a value or an annotation, and the message does not echo
+       what it rejected. */}}
+{{- $pgChecksum := toString ($pg.passwordChecksum | default "") }}
+{{- if and $pgChecksum (not (regexMatch "^[0-9a-f]{64}$" $pgChecksum)) }}
+{{- fail "allodium-dataplane-compute: queryLog.service.postgres.passwordChecksum must be the lowercase hex SHA-256 of the role's password (64 characters 0-9a-f), never the password itself." }}
+{{- end }}
 {{- /* Must equal the port in queryLog.serviceEndpoint (_querylog.tpl) and
        #18 in networkpolicies.yaml. */}}
 {{- $port := 4318 }}
@@ -27,6 +37,10 @@ spec:
     metadata:
       labels:
         {{- include "allodium-dataplane-compute.queryLog.serviceLabels" . | nindent 8 }}
+      {{- with $pgChecksum }}
+      annotations:
+        checksum/postgres-password: {{ . | quote }}
+      {{- end }}
     spec:
       # The service talks to no Kubernetes API, so it has no ServiceAccount
       # of its own, no RBAC and no token.

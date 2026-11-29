@@ -29,6 +29,18 @@
 {{- fail (printf "polaris: oidc.jwksUri %q must be an https:// URL with a host. The key set decides which tokens Polaris trusts, so it is never fetched over plaintext." $oidc.jwksUri) }}
 {{- end }}
 {{- end }}
+{{- /*
+  A SHA-256 of the polaris role's password, set by whoever generates that
+  password, never the password itself. As a pod-template annotation it rolls
+  Polaris when the password is rotated: the datasource password is read from
+  the Secret into the environment only at start. The guard keeps a password
+  from ever landing in a value or an annotation, and the message does not
+  echo what it rejected.
+*/}}
+{{- $pgChecksum := toString ((.Values.persistence.postgres | default dict).passwordChecksum | default "") }}
+{{- if and $pgChecksum (not (regexMatch "^[0-9a-f]{64}$" $pgChecksum)) }}
+{{- fail "polaris: persistence.postgres.passwordChecksum must be the lowercase hex SHA-256 of the role's password (64 characters 0-9a-f), never the password itself." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -47,6 +59,10 @@ spec:
       labels:
         {{- include "polaris.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: server
+      {{- with $pgChecksum }}
+      annotations:
+        checksum/postgres-password: {{ . | quote }}
+      {{- end }}
     spec:
       {{- with .Values.nodeSelector }}
       nodeSelector:

@@ -268,3 +268,20 @@ tests:
       - hasDocuments:
           count: 0
         template: templates/retention-cronjob.yaml
+
+  - it: leaves the jobs' pod templates unannotated when the reader's checksum is set
+    # The reader's checksum rolls only the reader. The setup Job runs on every
+    # upgrade anyway, and the retention CronJob reads its Secret fresh each run.
+    set:
+      queryHistory.reader.enabled: true
+      queryHistory.reader.issuer: https://idp.acme.internal/realms/acme
+      queryHistory.reader.audience: dataplane-acme
+      queryHistory.reader.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      queryHistory.readerPasswordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations
+        template: templates/setup-job.yaml
+      - notExists:
+          path: spec.jobTemplate.spec.template.metadata.annotations
+        template: templates/retention-cronjob.yaml

@@ -63,8 +63,8 @@ locals {
   # query-log service. Passed
   # only when set, so an empty query_log_image keeps the image each chart was
   # published with instead of overriding it with "".
-  query_log_setup_values   = var.query_log_image != "" ? { setup = { image = var.query_log_image } } : {}
-  query_log_service_values = var.query_log_image != "" ? { service = { image = var.query_log_image } } : {}
+  query_log_setup_values         = var.query_log_image != "" ? { setup = { image = var.query_log_image } } : {}
+  query_log_service_image_values = var.query_log_image != "" ? { image = var.query_log_image } : {}
 
   # Changes whenever a role password does. The storage chart's setup hook,
   # which sets each role's password from its Secret, runs only when Helm
@@ -78,6 +78,19 @@ locals {
     random_password.query_log_reader.result,
     random_password.query_log_maintainer.result,
   ]))
+
+  # One hash per role whose password a long-running pod holds, passed to
+  # the charts as a pod-template annotation on the Deployment that connects
+  # as that role. Those pods read the password from their Secret only at
+  # start, so replacing one random_password rolls exactly the pods that use
+  # it and no others. Hashes, never the passwords themselves. The maintainer
+  # has none: only the retention CronJob connects as it, and each run reads
+  # the Secret afresh.
+  role_password_checksums = {
+    polaris          = sha256(random_password.polaris.result)
+    query_log_writer = sha256(random_password.query_log_writer.result)
+    query_log_reader = sha256(random_password.query_log_reader.result)
+  }
 
   # The port the object-store egress rule opens: s3_endpoint's explicit port,
   # else the scheme's default.
@@ -387,8 +400,18 @@ resource "helm_release" "pl_storage" {
         # runs here, beside Postgres, so the compute namespace never holds
         # its SELECT credential. It verifies tokens against the gateway's
         # identity and CA, trimmed as the compute chart trims them.
+        #
+        # The reader's password checksum rolls its pod when the reader's
+        # random_password is replaced. The reader is in this release, so it
+        # rolls during this upgrade, before the post-upgrade setup hook sets
+        # the new password on the role: until the hook has run, its new pod's
+        # connections fail and history reads error, for a few seconds. That
+        # cannot hold the upgrade up: the reader's readiness probe never
+        # touches Postgres and it connects only when a request needs it, so
+        # the rollout completes and the hook runs.
         queryHistory = {
-          retentionMonths = var.query_history_retention_months
+          retentionMonths        = var.query_history_retention_months
+          readerPasswordChecksum = local.role_password_checksums.query_log_reader
           reader = {
             enabled     = true
             issuer      = trimspace(var.jwt_issuer)
@@ -506,6 +529,11 @@ resource "helm_release" "pl_compute" {
             # as owner of polaris_db; never the superuser.
             username       = "polaris"
             passwordSecret = kubernetes_secret.polaris_db.metadata[0].name
+            # Rolls Polaris when its random_password is replaced. Only after
+            # the role has the new password: this release waits for
+            # pl_storage, whose upgrade completes only once its post-upgrade
+            # setup hook has set it, and so does polaris_db.
+            passwordChecksum = local.role_password_checksums.polaris
           }
         }
         waitForPostgres = {
@@ -650,9 +678,13 @@ resource "helm_release" "pl_compute" {
       # query_history database of this module's Postgres, connecting as the
       # INSERT-only role whose password is in the query-log-writer Secret
       # (the chart's default name). Its image is passed only when
-      # query_log_image is set. Reading the history back is the storage
-      # release's query-log reader (see pl_storage), so this namespace holds
-      # no credential that can read it.
+      # query_log_image is set. The writer's password checksum rolls the
+      # service when its random_password is replaced, and only after the
+      # role has the new password: this release waits for pl_storage, whose
+      # upgrade completes only once its post-upgrade setup hook has set it,
+      # and so does the query_log_writer Secret. Reading the history back is
+      # the storage release's query-log reader (see pl_storage), so this
+      # namespace holds no credential that can read it.
       #
       # The queue's PVC takes the module's storage_class unless overridden:
       # on a cluster with no default class an unset one would leave the
@@ -660,7 +692,12 @@ resource "helm_release" "pl_compute" {
       # the chart's two queuing exporters (debug, and the query-log service)
       # may hold three eighths of the volume, so together they stop taking
       # records, and Trino's events wait, before the disk is full.
-      queryLog = merge({
+      queryLog = {
+        service = merge({
+          postgres = {
+            passwordChecksum = local.role_password_checksums.query_log_writer
+          }
+        }, local.query_log_service_image_values)
         collector = {
           extraExporters = var.query_log_exporters
           extraEnv       = local.query_log_env
@@ -676,7 +713,7 @@ resource "helm_release" "pl_compute" {
         networkPolicy = {
           extraEgress = var.query_log_egress
         }
-      }, local.query_log_service_values)
+      }
     })
   ]
 
