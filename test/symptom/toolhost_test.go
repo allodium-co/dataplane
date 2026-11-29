@@ -68,7 +68,7 @@ func (noReplay) FirstUse(context.Context, string, time.Duration) (bool, error) {
 // issue is a sign-in code for the session's owner, as the workspace gets one.
 func (g *toolGateway) issue(t *testing.T) string {
 	t.Helper()
-	code, err := g.checker.IssueSignInCode(t.Context(), toolOwnerSub, toolSessionID)
+	code, err := g.checker.IssueSignInCode(t.Context(), toolOwnerSub, toolSessionID, false)
 	if err != nil {
 		t.Fatalf("IssueSignInCode: %v", err)
 	}

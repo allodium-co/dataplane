@@ -96,6 +96,45 @@ func TestPutCodeNeverOverwrites(t *testing.T) {
 	}
 }
 
+// A code that is not framed is stored byte for byte as a replica that
+// predates the flag stores it, so either replica of a rolling upgrade reads
+// the other's codes; a framed one adds the flag, and both round-trip. A
+// stored grant without the flag reads as not framed.
+func TestStoredGrantFormat(t *testing.T) {
+	framed := grant
+	framed.Framed = true
+	for _, tc := range []struct {
+		name   string
+		grant  domain.ToolGrant
+		stored string
+	}{
+		{name: "not framed", grant: grant, stored: `{"sid":"s1","sub":"user-42"}`},
+		{name: "framed", grant: framed, stored: `{"sid":"s1","sub":"user-42","framed":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mr := newStore(t)
+			if err := s.PutCode(t.Context(), code, tc.grant, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+			if raw, err := mr.Get("authz:tool:code:" + sha(code)); err != nil || raw != tc.stored {
+				t.Fatalf("stored grant = %s (%v), want %s", raw, err, tc.stored)
+			}
+			if g, ok, err := s.SpendCode(t.Context(), code); err != nil || !ok || g != tc.grant {
+				t.Fatalf("spend = %+v, %v, %v; want %+v", g, ok, err, tc.grant)
+			}
+		})
+	}
+	t.Run("written without the flag", func(t *testing.T) {
+		s, mr := newStore(t)
+		if err := mr.Set("authz:tool:code:"+sha(code), `{"sid":"s1","sub":"user-42"}`); err != nil {
+			t.Fatal(err)
+		}
+		if g, ok, err := s.SpendCode(t.Context(), code); err != nil || !ok || g != grant {
+			t.Fatalf("spend = %+v, %v, %v; want %+v, not framed", g, ok, err, grant)
+		}
+	})
+}
+
 func TestSessionRoundTrip(t *testing.T) {
 	s, mr := newStore(t)
 	ctx := t.Context()

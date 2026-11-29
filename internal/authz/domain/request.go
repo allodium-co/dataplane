@@ -37,6 +37,10 @@ type Request struct {
 	Cookie string
 	// Upgrade is the raw Upgrade header value, e.g. "websocket".
 	Upgrade string
+	// SecFetchDest is the raw Sec-Fetch-Dest header value, e.g. "iframe".
+	// Only a tool host's refusal reads it, to tell a framed navigation from
+	// any other request; it admits nothing.
+	SecFetchDest string
 	// ToolSessionID and ToolOwnerSub are the context extensions a tool
 	// session's route hands the verifier: the session the host serves and
 	// the subject of the user who owns it. Both are "" on every other route.
@@ -174,7 +178,8 @@ type Decision struct {
 	// Status is 0 on allow; on deny 401, 403 or 503, or 302 for the
 	// redirect a tool host answers once a sign-in code is redeemed.
 	Status int
-	// Reason is the public reason code, sent as a denial's body.
+	// Reason is the public reason code, sent as a denial's body unless the
+	// denial carries a Body of its own.
 	Reason Reason
 	// Cause is the specific reason behind a Reason that deliberately says
 	// less, such as ReasonToolAccessDenied. It is for the decision log only
@@ -192,6 +197,10 @@ type Decision struct {
 	// ResponseHeaders are the lower-case headers a denial sends to the
 	// browser besides its content type, e.g. location and set-cookie.
 	ResponseHeaders map[string]string
+	// Body and ContentType are a denial's own response body and its media
+	// type. A denial without a Body answers with Reason as text/plain.
+	Body        string
+	ContentType string
 }
 
 // Deny is the Decision for a request that failed with reason. cfg supplies

@@ -1,7 +1,11 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"html"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -334,7 +338,8 @@ func TestPrecheckTool_BothLandingKeysFailClosed(t *testing.T) {
 }
 
 // On a route with a landing URL a redeemed code goes to that URL, chained,
-// whatever path and query it arrived with. The checks on the code and its
+// whatever path and query it arrived with, unless it is framed: a framed
+// code stays on the URL it arrived on. The checks on the code and its
 // request are the same as without one.
 func TestParseToolSignIn_LandingURL(t *testing.T) {
 	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingURL: toolLandingURL}
@@ -343,12 +348,15 @@ func TestParseToolSignIn_LandingURL(t *testing.T) {
 		path   string
 		method string
 		found  bool
+		framed string
 		want   Reason
 	}{
 		{name: "no code", path: "/nb?file=a.py"},
-		{name: "code at the root", path: "/?__allodium_code=" + toolCode, found: true},
-		{name: "original path and query dropped", path: "/nb/x?a=1&__allodium_code=" + toolCode + "&b=2", found: true},
-		{name: "protocol-relative path dropped", path: "//evil.example.com/?__allodium_code=" + toolCode, found: true},
+		{name: "code at the root", path: "/?__allodium_code=" + toolCode, found: true, framed: "https://" + toolHost + "/"},
+		{name: "original path and query dropped", path: "/nb/x?a=1&__allodium_code=" + toolCode + "&b=2", found: true,
+			framed: "https://" + toolHost + "/nb/x?a=1&b=2"},
+		{name: "protocol-relative path dropped", path: "//evil.example.com/?__allodium_code=" + toolCode, found: true,
+			framed: "https://" + toolHost + "//evil.example.com/"},
 		{name: "malformed code", path: "/?__allodium_code=abc", found: true, want: ReasonToolCodeMalformed},
 		{name: "POST", path: "/?__allodium_code=" + toolCode, method: "POST", found: true, want: ReasonToolCodeMethod},
 	}
@@ -365,7 +373,7 @@ func TestParseToolSignIn_LandingURL(t *testing.T) {
 			if found != tc.found {
 				t.Fatalf("found = %v, want %v", found, tc.found)
 			}
-			if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true}); tc.want == "" && tc.found && s != want {
+			if want := (ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true, FramedLocation: tc.framed}); tc.want == "" && tc.found && s != want {
 				t.Fatalf("sign-in = %+v, want %+v", s, want)
 			}
 		})
@@ -579,6 +587,86 @@ func TestToolSetCookie(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(got), "domain=") {
 		t.Fatal("a __Host- cookie must carry no Domain")
+	}
+}
+
+// A framed sign-in's cookie is the only one a browser keeps in the
+// workspace's frame: SameSite=None and Partitioned, still a __Host- cookie.
+func TestToolFramedSetCookie(t *testing.T) {
+	got := ToolFramedSetCookie(toolCookie)
+	want := "__Host-allodium-tool=" + toolCookie + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+	if got != want {
+		t.Fatalf("Set-Cookie = %q, want %q", got, want)
+	}
+	if strings.Contains(strings.ToLower(got), "domain=") {
+		t.Fatal("a __Host- cookie must carry no Domain")
+	}
+}
+
+// Only a tool host's sign-in knows where a framed code goes: the URL it
+// arrived on without the code, whatever the route's landing. An identity
+// host's knows nowhere, so a framed code is refused there.
+func TestParseToolSignIn_FramedLocation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		route func(r *Request)
+		want  string
+	}{
+		{name: "tool host", route: func(*Request) {}, want: "https://" + toolHost + "/nb?a=1&b=2"},
+		{name: "tool host with a landing URL", route: func(r *Request) { r.ToolLandingURL = toolLandingURL },
+			want: "https://" + toolHost + "/nb?a=1&b=2"},
+		{name: "identity host", route: func(r *Request) { r.Host, r.ToolLandingPath = toolIdentityHost, toolLanding }},
+		{name: "identity host without a landing", route: func(r *Request) { r.Host = toolIdentityHost }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := toolRequest(func(r *Request) {
+				tc.route(r)
+				r.Path = "/nb?a=1&__allodium_code=" + toolCode + "&b=2"
+			})
+			route, err := PrecheckTool(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, found, err := ParseToolSignIn(req, route)
+			if err != nil || !found || s.FramedLocation != tc.want || s.Framed {
+				t.Fatalf("sign-in = %+v, found %v, err %v; want framed location %q", s, found, err, tc.want)
+			}
+		})
+	}
+}
+
+// A grant that is not framed redeems a sign-in as parsed, chain and all. A
+// framed one goes to the URL it arrived on, unchained, and is refused off
+// a tool host. A grant for another session or owner is refused first,
+// framed or not.
+func TestRedeemToolSignIn(t *testing.T) {
+	route := ToolRoute{SessionID: toolSID, OwnerSub: toolOwner, LandingURL: toolLandingURL}
+	onTool := ToolSignIn{Code: toolCode, Location: toolLandingURL, Chain: true, FramedLocation: "https://" + toolHost + "/nb"}
+	onIdentity := ToolSignIn{Code: toolCode, Location: "https://" + toolIdentityHost + toolLanding}
+	grant := ToolGrant{SessionID: toolSID, Subject: toolOwner}
+	framed := ToolGrant{SessionID: toolSID, Subject: toolOwner, Framed: true}
+	for _, tc := range []struct {
+		name   string
+		signIn ToolSignIn
+		grant  ToolGrant
+		want   ToolSignIn
+		reason Reason
+	}{
+		{name: "not framed on the tool host", signIn: onTool, grant: grant, want: onTool},
+		{name: "not framed on the identity host", signIn: onIdentity, grant: grant, want: onIdentity},
+		{name: "framed on the tool host", signIn: onTool, grant: framed,
+			want: ToolSignIn{Code: toolCode, Location: "https://" + toolHost + "/nb", FramedLocation: "https://" + toolHost + "/nb", Framed: true}},
+		{name: "framed on the identity host", signIn: onIdentity, grant: framed, reason: ReasonToolCodeFramed},
+		{name: "framed for another session", signIn: onTool, grant: ToolGrant{SessionID: "s2", Subject: toolOwner, Framed: true}, reason: ReasonToolCodeSession},
+		{name: "framed for another user", signIn: onTool, grant: ToolGrant{SessionID: toolSID, Subject: "user-7", Framed: true}, reason: ReasonToolCodeOwner},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := RedeemToolSignIn(tc.signIn, tc.grant, route)
+			wantReason(t, err, tc.reason)
+			if got != tc.want {
+				t.Fatalf("sign-in = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -803,6 +891,18 @@ func TestToolRedirect(t *testing.T) {
 	}
 }
 
+func TestToolRedirectFramed(t *testing.T) {
+	d := ToolRedirect(toolOwner, ToolSignIn{Location: "https://" + toolHost + "/nb", Framed: true}, toolCookie)
+	want := map[string]string{
+		"location":      "https://" + toolHost + "/nb",
+		"set-cookie":    ToolFramedSetCookie(toolCookie),
+		"cache-control": "no-store",
+	}
+	if d.Status != 302 || !reflect.DeepEqual(d.ResponseHeaders, want) {
+		t.Fatalf("decision = %+v, want a 302 with %v", d, want)
+	}
+}
+
 // TestToolDenyIsIdentical holds every refusal to one response: whatever the
 // cause, only Cause, which never leaves the log, differs.
 func TestToolDenyIsIdentical(t *testing.T) {
@@ -812,7 +912,7 @@ func TestToolDenyIsIdentical(t *testing.T) {
 		ReasonToolCodeUnknown, ReasonToolCodeSession, ReasonToolCodeOwner, ReasonToolCookieMissing,
 		ReasonToolCookieDuplicate, ReasonToolCookieMalformed, ReasonToolSessionUnknown,
 		ReasonToolSessionMismatch, ReasonToolOwnerMismatch, ReasonToolSessionExpired, ReasonToolSessionIdle,
-		ReasonToolLandingPathBad, ReasonToolLandingURLBad,
+		ReasonToolLandingPathBad, ReasonToolLandingURLBad, ReasonToolCodeFramed,
 	}
 	want := Decision{Status: 403, Reason: ReasonToolAccessDenied, ResponseHeaders: map[string]string{"cache-control": "no-store"}}
 	for _, cause := range causes {
@@ -848,5 +948,124 @@ func TestToolReasonStatus(t *testing.T) {
 		if got := r.Status(); got != want {
 			t.Errorf("%s.Status() = %d, want %d", r, got, want)
 		}
+	}
+}
+
+const workspaceOrigin = "https://acme.app.allodium.io"
+
+// framedRequest is a browser loading the tool host's page into a frame.
+func framedRequest(mod func(r *Request)) Request {
+	return toolRequest(func(r *Request) {
+		r.SecFetchDest = "iframe"
+		if mod != nil {
+			mod(r)
+		}
+	})
+}
+
+// A refused framed navigation to a tool host gets the no-session page, a
+// 403 still, identical whatever the cause; the cause stays in Cause for
+// the log alone.
+func TestToolFramedRefusal(t *testing.T) {
+	first := ToolFramedRefusal(framedRequest(nil), ToolDeny(NewError(ReasonToolCookieMissing, "a")), workspaceOrigin)
+	if first.Status != 403 || first.Reason != ReasonToolAccessDenied || first.Cause != ReasonToolCookieMissing || first.Allow {
+		t.Fatalf("decision = %+v, want the 403", first)
+	}
+	if first.ContentType != "text/html; charset=utf-8" || first.Body != toolNoSessionPage(workspaceOrigin) {
+		t.Fatalf("body = %q (%s), want the no-session page", first.Body, first.ContentType)
+	}
+	wantHeaders := map[string]string{
+		"cache-control":           "no-store",
+		"x-content-type-options":  "nosniff",
+		"referrer-policy":         "no-referrer",
+		"content-security-policy": "default-src 'none'; script-src " + toolNoSessionScriptHash + "; base-uri 'none'; form-action 'none'; frame-ancestors " + workspaceOrigin,
+	}
+	if !reflect.DeepEqual(first.ResponseHeaders, wantHeaders) {
+		t.Fatalf("headers = %v, want %v", first.ResponseHeaders, wantHeaders)
+	}
+	first.Cause = ""
+	for _, cause := range []Reason{
+		ReasonToolCodeUnknown, ReasonToolOwnerMismatch, ReasonToolSessionUnknown, ReasonToolCodeFramed,
+		ReasonToolNotRouted, ReasonToolDisabled, ReasonToolCookieDuplicate,
+	} {
+		d := ToolFramedRefusal(framedRequest(nil), ToolDeny(NewError(cause, "b")), workspaceOrigin)
+		if d.Cause != cause {
+			t.Errorf("%s: Cause = %s", cause, d.Cause)
+		}
+		d.Cause = ""
+		if !reflect.DeepEqual(d, first) {
+			t.Errorf("%s: decision = %+v, want %+v", cause, d, first)
+		}
+	}
+}
+
+// Every other decision is left exactly as it was: a request that is not a
+// framed GET navigation, one to the identity host, and every decision that
+// is not the tool host's 403.
+func TestToolFramedRefusalLeavesOtherDecisions(t *testing.T) {
+	refused := ToolDeny(NewError(ReasonToolCookieMissing, "a"))
+	for _, tc := range []struct {
+		name string
+		req  Request
+		d    Decision
+	}{
+		{name: "no Sec-Fetch-Dest", req: toolRequest(nil), d: refused},
+		{name: "a document", req: framedRequest(func(r *Request) { r.SecFetchDest = "document" }), d: refused},
+		{name: "an iframe among others", req: framedRequest(func(r *Request) { r.SecFetchDest = "iframe,document" }), d: refused},
+		{name: "upper case", req: framedRequest(func(r *Request) { r.SecFetchDest = "IFRAME" }), d: refused},
+		{name: "a HEAD", req: framedRequest(func(r *Request) { r.Method = "HEAD" }), d: refused},
+		{name: "a POST", req: framedRequest(func(r *Request) { r.Method = "POST" }), d: refused},
+		{name: "a websocket", req: framedRequest(func(r *Request) { r.Upgrade = "websocket" }), d: refused},
+		{name: "the identity host", req: framedRequest(func(r *Request) { r.Host = toolIdentityHost }), d: refused},
+		{name: "a store outage", req: framedRequest(nil), d: ToolDeny(NewError(ReasonToolStoreUnavailable, "down"))},
+		{name: "a sign-in redirect", req: framedRequest(nil), d: ToolRedirect(toolOwner, ToolSignIn{Location: "https://" + toolHost + "/", Framed: true}, toolCookie)},
+		{name: "an allow", req: framedRequest(nil), d: ToolAllow(toolOwner, "", time.Hour)},
+		{name: "a warehouse refusal", req: framedRequest(func(r *Request) { r.Host = "wh-1.dp.example.com" }), d: Deny(ReasonOriginMismatch, Config{})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.d
+			want.ResponseHeaders = maps.Clone(tc.d.ResponseHeaders)
+			if got := ToolFramedRefusal(tc.req, tc.d, workspaceOrigin); !reflect.DeepEqual(got, want) {
+				t.Fatalf("decision = %+v, want it unchanged: %+v", got, want)
+			}
+		})
+	}
+}
+
+// The page's script is the one its CSP admits, posts nothing but
+// "no-session", and posts it only to the workspace origin the page names,
+// never to any origin.
+func TestToolNoSessionPage(t *testing.T) {
+	page := toolNoSessionPage(workspaceOrigin)
+	_, rest, _ := strings.Cut(page, "<script>")
+	script, _, ok := strings.Cut(rest, "</script>")
+	if !ok || strings.Count(page, "<script") != 1 {
+		t.Fatalf("page = %s, want exactly one inline script", page)
+	}
+	sum := sha256.Sum256([]byte(script))
+	if want := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"; toolNoSessionScriptHash != want {
+		t.Fatalf("CSP hash = %s, the script hashes to %s", toolNoSessionScriptHash, want)
+	}
+	if !strings.Contains(script, `postMessage({kind: "no-session"}, document.documentElement.dataset.workspaceOrigin)`) ||
+		!strings.Contains(script, "window.parent !== window") || strings.Contains(script, `"*"`) {
+		t.Fatalf("script = %s, want it to post no-session to the page's workspace origin, framed only", script)
+	}
+	if !strings.Contains(page, `<html data-workspace-origin="`+workspaceOrigin+`">`) {
+		t.Fatalf("page = %s, want the workspace origin on the html element", page)
+	}
+	for _, leak := range []string{toolHost, toolSID, toolOwner, string(ReasonToolCookieMissing)} {
+		if strings.Contains(page, leak) {
+			t.Fatalf("page carries %q", leak)
+		}
+	}
+}
+
+// The origin is configuration, but it lands in an attribute, so it is
+// escaped there and cannot end the attribute or add markup.
+func TestToolNoSessionPageEscapesTheOrigin(t *testing.T) {
+	origin := `https://a.example"><script>alert(1)</script>`
+	page := toolNoSessionPage(origin)
+	if !strings.Contains(page, `data-workspace-origin="`+html.EscapeString(origin)+`"`) || strings.Count(page, "<script") != 1 {
+		t.Fatalf("page = %s, want the origin escaped", page)
 	}
 }

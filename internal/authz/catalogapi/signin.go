@@ -17,15 +17,15 @@ import (
 // host.
 const SignInPath = "/api/allodium/v1/tool-sign-in-codes"
 
-// maxSignInBodyBytes caps a request, which holds one session ID.
+// maxSignInBodyBytes caps a request, which holds one session ID and a flag.
 const maxSignInBodyBytes = 4 << 10
 
-// SignInCodeIssuer stores a sign-in code for a subject and a tool session
-// and returns it. Its errors are ErrToolSessionsDisabled,
+// SignInCodeIssuer stores a sign-in code for a subject and a tool session,
+// framed or not, and returns it. Its errors are ErrToolSessionsDisabled,
 // ErrInvalidToolGrant or an outage, and never contain the code.
 // *app.Checker satisfies it.
 type SignInCodeIssuer interface {
-	IssueSignInCode(ctx context.Context, subject, sessionID string) (string, error)
+	IssueSignInCode(ctx context.Context, subject, sessionID string, framed bool) (string, error)
 }
 
 // TokenSubject returns the subject of a bearer token, or an error wrapping
@@ -35,8 +35,12 @@ type TokenSubject interface {
 	Subject(ctx context.Context, bearer string) (string, error)
 }
 
+// signInRequestJSON names the tool session and whether the workspace shows
+// it in a frame. Framed is chosen here, when the code is issued, and is
+// never read from the URL the code later arrives on.
 type signInRequestJSON struct {
 	SessionID string `json:"session_id"`
+	Framed    bool   `json:"framed"`
 }
 
 // signInCodeJSON carries the code and nothing else: the workspace already
@@ -76,12 +80,12 @@ func (h *signInHandler) issue(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sessionID, ok := readSessionID(w, r)
+	body, ok := readSignInRequest(w, r)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, errorJSON{Error: "invalid_request"})
 		return
 	}
-	code, err := h.issuer.IssueSignInCode(r.Context(), subject, sessionID)
+	code, err := h.issuer.IssueSignInCode(r.Context(), subject, body.SessionID, body.Framed)
 	switch {
 	case errors.Is(err, app.ErrInvalidToolGrant):
 		writeJSON(w, http.StatusBadRequest, errorJSON{Error: "invalid_request"})
@@ -120,15 +124,16 @@ func (h *signInHandler) unavailable(w http.ResponseWriter, r *http.Request, err 
 	writeJSON(w, http.StatusServiceUnavailable, errorJSON{Error: "sign_in_unavailable"})
 }
 
-// readSessionID decodes a {"session_id": ...} body of at most
-// maxSignInBodyBytes with nothing else in it, and reports whether it names
-// a session ID that could be a tool host. The issuer checks the ID again.
-func readSessionID(w http.ResponseWriter, r *http.Request) (string, bool) {
+// readSignInRequest decodes a {"session_id": ..., "framed": ...} body of at
+// most maxSignInBodyBytes with nothing else in it, framed being optional
+// and false when absent, and reports whether it names a session ID that
+// could be a tool host. The issuer checks the ID again.
+func readSignInRequest(w http.ResponseWriter, r *http.Request) (signInRequestJSON, bool) {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSignInBodyBytes))
 	dec.DisallowUnknownFields()
 	var body signInRequestJSON
 	if dec.Decode(&body) != nil || !errors.Is(dec.Decode(&struct{}{}), io.EOF) {
-		return "", false
+		return signInRequestJSON{}, false
 	}
-	return body.SessionID, domain.ValidToolSessionID(body.SessionID)
+	return body, domain.ValidToolSessionID(body.SessionID)
 }

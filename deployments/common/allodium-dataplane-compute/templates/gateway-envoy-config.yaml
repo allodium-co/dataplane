@@ -123,8 +123,12 @@ data:
                           # cookie, never logs the header, and strips its
                           # cookie before the tool pod sees the request.
                           # upgrade marks a websocket, which a tool host
-                          # treats like a state-changing request. Every
-                          # other header stays out of the verifier.
+                          # treats like a state-changing request.
+                          # sec-fetch-dest tells the verifier a request is
+                          # an iframe navigation, so a refused framed
+                          # request on a tool host gets the page that tells
+                          # the workspace there is no session. Every other
+                          # header stays out of the verifier.
                           allowed_headers:
                             patterns:
                               - exact: authorization
@@ -132,6 +136,7 @@ data:
                               - exact: origin
                               - exact: cookie
                               - exact: upgrade
+                              - exact: sec-fetch-dest
                           grpc_service:
                             envoy_grpc:
                               cluster_name: authz

@@ -1056,7 +1056,7 @@ tests:
           pattern: "encode_raw_headers"
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\n"
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\n"
 
   - it: re-resolves the route after an allow so a tool stream gets its deadline
     # The verifier names a tool stream's deadline in a request header;

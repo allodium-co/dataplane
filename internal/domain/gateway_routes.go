@@ -468,7 +468,7 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayCatalogVirtualHost(domain, workspaceOrigin))
 		clusters = append(clusters, gatewayCluster(gatewayCatalogName, catalog.Host, catalog.Port))
 	}
-	routes.VirtualHosts, clusters = appendGatewayTools(routes.VirtualHosts, clusters, domain, liveTools)
+	routes.VirtualHosts, clusters = appendGatewayTools(routes.VirtualHosts, clusters, domain, workspaceOrigin, liveTools)
 	routes.VirtualHosts = append(routes.VirtualHosts, gatewayDefaultVirtualHost(cors))
 	clusters = append(clusters, gatewayUnroutedCluster())
 

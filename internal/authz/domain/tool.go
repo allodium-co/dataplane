@@ -1,6 +1,10 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"html"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,6 +31,14 @@ import (
 // a sign-in code redeemed on the tool host is chained to the identity host
 // with a new single-use code for the same grant, which the identity host
 // redeems for its cookie.
+//
+// The workspace can also show a tool host in a frame. A browser holds a
+// framed site's cookies only partitioned under the top-level site, so a
+// code is issued framed or not, never chosen by its URL: a framed code is
+// redeemed on the tool host alone, for a partitioned cookie, and is not
+// chained, since the identity host refuses to be framed. A framed request
+// that is refused gets a page telling the workspace there is no session,
+// so it can open the tool in a window of its own instead.
 //
 // A session ends with its tool session without being deleted: once the
 // tool's route is gone Envoy never asks about that host again, and a session
@@ -105,6 +117,7 @@ const (
 	ReasonToolCodeUnknown     Reason = "tool_code_unknown"
 	ReasonToolCodeSession     Reason = "tool_code_session_mismatch"
 	ReasonToolCodeOwner       Reason = "tool_code_owner_mismatch"
+	ReasonToolCodeFramed      Reason = "tool_code_framed_off_tool_host"
 	ReasonToolCookieMissing   Reason = "tool_cookie_missing"
 	ReasonToolCookieDuplicate Reason = "tool_cookie_duplicate"
 	ReasonToolCookieMalformed Reason = "tool_cookie_malformed"
@@ -141,6 +154,10 @@ type ToolRoute struct {
 type ToolGrant struct {
 	SessionID string
 	Subject   string
+	// Framed marks a code issued for the tool host shown in the workspace's
+	// frame. It is fixed when the code is issued, so nothing in the URL the
+	// code arrives on can partition a cookie or skip the identity host.
+	Framed bool
 }
 
 // ToolSession is the server-side state a session cookie names.
@@ -312,6 +329,9 @@ func needsOrigin(req Request) bool {
 // send the browser to once it is redeemed: the route's landing URL when it
 // names one, else its landing path on the request's host when it names
 // one, otherwise the same URL without the code.
+//
+// Whether the code is framed is known only once it is spent, so a sign-in
+// carries where either kind goes, and RedeemToolSignIn picks one.
 type ToolSignIn struct {
 	Code     string
 	Location string
@@ -319,6 +339,13 @@ type ToolSignIn struct {
 	// host: the browser holds no cookie there yet, so the redirect must
 	// carry a new sign-in code for the same grant (ChainToolSignIn).
 	Chain bool
+	// FramedLocation is where a framed code sends the browser: the URL it
+	// arrived on without the code. It is "" off a tool host, where a framed
+	// code is refused.
+	FramedLocation string
+	// Framed is set once a framed code was redeemed: the redirect sets the
+	// partitioned cookie, and goes to FramedLocation.
+	Framed bool
 }
 
 // ChainToolSignIn is s with the new single-use code appended to its
@@ -351,12 +378,50 @@ func ParseToolSignIn(req Request, route ToolRoute) (s ToolSignIn, found bool, er
 }
 
 // newToolSignIn pairs code with where its redemption sends the browser: the
-// route's landing URL, chained, when it names one, else toolLocation.
+// route's landing URL, chained, when it names one, else toolLocation; and,
+// for a framed code, framedToolLocation.
 func newToolSignIn(code, host, path string, kept []string, route ToolRoute) ToolSignIn {
+	s := ToolSignIn{Code: code, FramedLocation: framedToolLocation(host, path, kept)}
 	if route.LandingURL != "" {
-		return ToolSignIn{Code: code, Location: route.LandingURL, Chain: true}
+		s.Location, s.Chain = route.LandingURL, true
+		return s
 	}
-	return ToolSignIn{Code: code, Location: toolLocation(host, path, kept, route.LandingPath)}
+	s.Location = toolLocation(host, path, kept, route.LandingPath)
+	return s
+}
+
+// framedToolLocation is the URL a framed code arrived on, without the code,
+// when host is a tool host, and "" otherwise. A framed sign-in ignores the
+// route's landing: the landing URL is on the identity host, which refuses to
+// be framed, and a landing path is only ever the identity host's.
+func framedToolLocation(host, path string, kept []string) string {
+	if !onToolHost(host) {
+		return ""
+	}
+	return toolLocation(host, path, kept, "")
+}
+
+// onToolHost reports whether host's first label is a tool host's, not an
+// identity host's.
+func onToolHost(host string) bool {
+	return strings.HasPrefix(strings.ToLower(host), toolHostPrefix)
+}
+
+// RedeemToolSignIn checks that g, the grant s's code was just spent for, may
+// sign in on route, and returns s as g redeems it. A framed grant goes to
+// s's FramedLocation, unchained, and is refused off a tool host: only a tool
+// host is ever framed, so only a tool host ever sets a partitioned cookie.
+func RedeemToolSignIn(s ToolSignIn, g ToolGrant, route ToolRoute) (ToolSignIn, error) {
+	if err := CheckToolGrant(g, route); err != nil {
+		return ToolSignIn{}, err
+	}
+	if !g.Framed {
+		return s, nil
+	}
+	if s.FramedLocation == "" {
+		return ToolSignIn{}, NewError(ReasonToolCodeFramed, "framed sign-in code off the tool host")
+	}
+	return ToolSignIn{Code: s.Code, Location: s.FramedLocation, FramedLocation: s.FramedLocation, Framed: true}, nil
 }
 
 // splitQuery returns the values of every key parameter in a raw query and
@@ -480,6 +545,24 @@ func validToolToken(s string) bool {
 // the browser session at the latest; the server enforces the real expiry.
 func ToolSetCookie(sessionID string) string {
 	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=Lax"
+}
+
+// ToolFramedSetCookie is the Set-Cookie value a framed sign-in gives the
+// browser. In a frame on the workspace, another site, a browser sends only
+// a SameSite=None cookie, and keeps it only when it is Partitioned under the
+// workspace's site. Only a framed sign-in gets it: Safari drops a
+// partitioned cookie on a top-level navigation back from another site, which
+// every other sign-in, the kernel's included, relies on.
+func ToolFramedSetCookie(sessionID string) string {
+	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
+}
+
+// setCookie is the Set-Cookie value s's redirect gives the browser.
+func (s ToolSignIn) setCookie(sessionID string) string {
+	if s.Framed {
+		return ToolFramedSetCookie(sessionID)
+	}
+	return ToolSetCookie(sessionID)
 }
 
 // CheckToolGrant requires a redeemed code to have been issued for this
@@ -621,10 +704,11 @@ func ToolAllow(subject, otherCookies string, left time.Duration) Decision {
 }
 
 // ToolRedirect is the answer to a redeemed sign-in code: a 302 to the
-// sign-in's location, setting the session cookie for the request's host.
-// The location never carries the code just spent; a chained one carries
-// the new code for the identity host. no-store keeps the response, its
-// Set-Cookie and any new code, out of every cache.
+// sign-in's location, setting the session cookie for the request's host,
+// partitioned for a framed sign-in. The location never carries the code
+// just spent; a chained one carries the new code for the identity host.
+// no-store keeps the response, its Set-Cookie and any new code, out of
+// every cache.
 func ToolRedirect(subject string, s ToolSignIn, sessionID string) Decision {
 	return Decision{
 		Status:  statusFound,
@@ -632,7 +716,7 @@ func ToolRedirect(subject string, s ToolSignIn, sessionID string) Decision {
 		Subject: subject,
 		ResponseHeaders: map[string]string{
 			"location":      s.Location,
-			"set-cookie":    ToolSetCookie(sessionID),
+			"set-cookie":    s.setCookie(sessionID),
 			"cache-control": "no-store",
 		},
 	}
@@ -655,4 +739,70 @@ func ToolDeny(err error) Decision {
 		Cause:           cause,
 		ResponseHeaders: map[string]string{"cache-control": "no-store"},
 	}
+}
+
+// toolNoSessionScript is the whole script of the no-session page. It is a
+// constant, so its CSP hash is one too, and it reads the workspace origin
+// from the page rather than carrying it. It tells the frame's parent only
+// that there is no session, and only when the parent is the workspace's
+// origin: never "*", so no other page framing the tool host learns even
+// that.
+const toolNoSessionScript = `if (window.parent !== window) {` +
+	` window.parent.postMessage({kind: "no-session"}, document.documentElement.dataset.workspaceOrigin); }`
+
+// toolNoSessionScriptHash is the CSP source that admits toolNoSessionScript
+// and no other script.
+var toolNoSessionScriptHash = cspHash(toolNoSessionScript)
+
+// cspHash is the CSP hash source for an inline script's exact text.
+func cspHash(script string) string {
+	sum := sha256.Sum256([]byte(script))
+	return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+}
+
+// toolNoSessionPage is the no-session page for the workspace at origin. It
+// holds the script, the origin and one line for a person, and nothing about
+// the request, its host or why it was refused.
+func toolNoSessionPage(origin string) string {
+	return `<!doctype html><html data-workspace-origin="` + html.EscapeString(origin) + `">` +
+		`<head><meta charset="utf-8"><title>Not signed in</title></head>` +
+		`<body><p>This tool session is not signed in here. Open it again from the workspace.</p>` +
+		`<script>` + toolNoSessionScript + `</script></body></html>`
+}
+
+// toolNoSessionCSP lets the no-session page run its own script, load
+// nothing, and be framed by the workspace at origin alone.
+func toolNoSessionCSP(origin string) string {
+	return "default-src 'none'; script-src " + toolNoSessionScriptHash +
+		"; base-uri 'none'; form-action 'none'; frame-ancestors " + origin
+}
+
+// ToolFramedRefusal is d, the decision for req, with the no-session page
+// for the workspace at workspaceOrigin when d refuses a framed navigation
+// to a tool host: a plain GET, without Upgrade, whose Sec-Fetch-Dest is
+// iframe. The page stays a 403, and every cause of the 403 gets the same
+// page, so it reveals no more than the 403 does. Any other decision, the
+// 503 of a store outage and every refusal on an identity host included, is
+// returned as it is.
+func ToolFramedRefusal(req Request, d Decision, workspaceOrigin string) Decision {
+	if d.Reason != ReasonToolAccessDenied || !framedToolNavigation(req) {
+		return d
+	}
+	headers := maps.Clone(d.ResponseHeaders)
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	headers["cache-control"] = "no-store"
+	headers["x-content-type-options"] = "nosniff"
+	headers["referrer-policy"] = "no-referrer"
+	headers["content-security-policy"] = toolNoSessionCSP(workspaceOrigin)
+	d.ResponseHeaders = headers
+	d.Body, d.ContentType = toolNoSessionPage(workspaceOrigin), "text/html; charset=utf-8"
+	return d
+}
+
+// framedToolNavigation reports whether req is a browser loading a tool
+// host's page into a frame.
+func framedToolNavigation(req Request) bool {
+	return req.SecFetchDest == "iframe" && req.Method == "GET" && req.Upgrade == "" && onToolHost(req.Host)
 }

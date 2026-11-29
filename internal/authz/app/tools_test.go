@@ -163,7 +163,19 @@ func toolReq(mod func(r *domain.Request)) domain.Request {
 
 func (r *toolRig) issue(t *testing.T, subject, sid string) string {
 	t.Helper()
-	code, err := r.checker.IssueSignInCode(t.Context(), subject, sid)
+	return r.issueAs(t, subject, sid, false)
+}
+
+// issueFramed is a code for the owner's session, issued for the tool host
+// shown in the workspace's frame.
+func (r *toolRig) issueFramed(t *testing.T) string {
+	t.Helper()
+	return r.issueAs(t, toolOwner, toolSID, true)
+}
+
+func (r *toolRig) issueAs(t *testing.T, subject, sid string, framed bool) string {
+	t.Helper()
+	code, err := r.checker.IssueSignInCode(t.Context(), subject, sid, framed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,6 +376,7 @@ func TestToolChainedSignIn(t *testing.T) {
 	if s, ok := r.store.sessions[toolSession]; !ok || s.v.SessionID != toolSID || s.v.Subject != toolOwner {
 		t.Fatalf("tool host session = %+v, %v", s, ok)
 	}
+	// The chained code is not framed: the identity host would refuse it.
 	e, ok := r.store.codes[next]
 	if !ok || e.v != (domain.ToolGrant{SessionID: toolSID, Subject: toolOwner}) || e.expires != now.Add(domain.ToolCodeTTL) {
 		t.Fatalf("chained code stored as %+v until %v (%v), want the same grant for the code TTL", e.v, e.expires, ok)
@@ -401,6 +414,94 @@ func TestToolChainedSignIn(t *testing.T) {
 		if strings.Contains(r.logs.String(), secret) {
 			t.Fatal("log contains a code or session ID")
 		}
+	}
+}
+
+// A framed code redeemed on the tool host of a session with a kernel
+// identity starts the session with a partitioned cookie and goes back to
+// the URL it arrived on, without the code: it is not chained to the
+// identity host, which refuses to be framed, and mints no code for it.
+func TestToolFramedSignIn(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issueFramed(t)
+
+	d := r.checker.Check(t.Context(), toolReq(landingURLRoute("/nb/x?a=1&__allodium_code="+code+"&b=2")))
+	if d.Allow || d.Status != 302 || d.Reason != domain.ReasonToolSignedIn || d.Subject != toolOwner {
+		t.Fatalf("framed sign-in = %+v", d)
+	}
+	if got, want := d.ResponseHeaders["location"], "https://"+toolHost+"/nb/x?a=1&b=2"; got != want {
+		t.Fatalf("location = %q, want %q", got, want)
+	}
+	if got := d.ResponseHeaders["cache-control"]; got != "no-store" {
+		t.Fatalf("cache-control = %q", got)
+	}
+	first, attrs, _ := strings.Cut(d.ResponseHeaders["set-cookie"], "; ")
+	id, ok := strings.CutPrefix(first, domain.ToolCookieName+"=")
+	if !ok || attrs != "Path=/; Secure; HttpOnly; SameSite=None; Partitioned" {
+		t.Fatalf("set-cookie = %q, want the partitioned session cookie", d.ResponseHeaders["set-cookie"])
+	}
+	if len(r.store.codes) != 0 {
+		t.Fatalf("store holds %d codes, want none: a framed sign-in mints no chained code", len(r.store.codes))
+	}
+	want := domain.ToolSession{SessionID: toolSID, Subject: toolOwner, CreatedAt: now, LastUsedAt: now, ExpiresAt: now.Add(domain.ToolSessionMaxAge)}
+	if s, ok := r.store.sessions[id]; !ok || s.v != want {
+		t.Fatalf("stored session = %+v (%v), want %+v", s.v, ok, want)
+	}
+	if follow := r.checker.Check(t.Context(), toolReq(withCookie(id))); !follow.Allow || follow.Subject != toolOwner {
+		t.Fatalf("the redirected request = %+v, want allowed for the owner", follow)
+	}
+	if strings.Contains(r.logs.String(), code) || strings.Contains(r.logs.String(), id) {
+		t.Fatal("log contains a code or session ID")
+	}
+}
+
+// A framed code is redeemed on a tool host alone. On the identity host it
+// is refused with the uniform 403, already spent, and starts no session, so
+// only a tool host ever sets a partitioned cookie.
+func TestToolFramedCodeIsRefusedOnTheIdentityHost(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issueFramed(t)
+	d := r.checker.Check(t.Context(), toolReq(identityRoute(gateway.ToolKernelLoginPath+"?__allodium_code="+code)))
+	assertToolDenied(t, d, domain.ReasonToolCodeFramed)
+	if _, ok := d.ResponseHeaders["set-cookie"]; ok {
+		t.Fatalf("a refused framed code sets a cookie: %+v", d)
+	}
+	if len(r.store.codes) != 0 || len(r.store.sessions) != 0 {
+		t.Fatalf("store holds %d codes and %d sessions, want the code spent and no session", len(r.store.codes), len(r.store.sessions))
+	}
+}
+
+// A refused framed navigation to a tool host gets the no-session page for
+// the checker's configured workspace origin; the same refusal on the
+// identity host, or a store outage, is answered as any other.
+func TestToolFramedRefusalGetsTheNoSessionPage(t *testing.T) {
+	r := newToolRig(t)
+	iframe := func(q *domain.Request) { q.SecFetchDest = "iframe" }
+
+	d := r.checker.Check(t.Context(), toolReq(iframe))
+	assertToolDenied(t, d, domain.ReasonToolCookieMissing)
+	if d.ContentType != "text/html; charset=utf-8" || !strings.Contains(d.Body, `data-workspace-origin="`+origin+`"`) ||
+		!strings.Contains(d.ResponseHeaders["content-security-policy"], "frame-ancestors "+origin) {
+		t.Fatalf("decision = %+v, want the no-session page for %s", d, origin)
+	}
+
+	d = r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		iframe(q)
+		q.Host = toolIdentityHost
+	}))
+	assertToolDenied(t, d, domain.ReasonToolCookieMissing)
+	if d.Body != "" || d.ContentType != "" {
+		t.Fatalf("identity host refusal = %+v, want no page", d)
+	}
+
+	id := r.signIn(t)
+	r.store.err = errors.New("valkey: i/o timeout")
+	d = r.checker.Check(t.Context(), toolReq(func(q *domain.Request) {
+		iframe(q)
+		withCookie(id)(q)
+	}))
+	if d.Status != 503 || d.Body != "" {
+		t.Fatalf("store outage = %+v, want the plain 503", d)
 	}
 }
 
@@ -1051,7 +1152,7 @@ func TestWarehouseIgnoresToolCookie(t *testing.T) {
 func TestToolSessionsNotEnabled(t *testing.T) {
 	c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
 	assertToolDenied(t, c.Check(t.Context(), toolReq(withCookie(strings.Repeat("k", 43)))), domain.ReasonToolDisabled)
-	if _, err := c.IssueSignInCode(t.Context(), toolOwner, toolSID); !errors.Is(err, ErrToolSessionsDisabled) {
+	if _, err := c.IssueSignInCode(t.Context(), toolOwner, toolSID, false); !errors.Is(err, ErrToolSessionsDisabled) {
 		t.Fatalf("IssueSignInCode err = %v", err)
 	}
 }
@@ -1081,7 +1182,7 @@ func TestToolStoreOutage(t *testing.T) {
 			}
 		})
 	}
-	if _, err := r.checker.IssueSignInCode(t.Context(), toolOwner, toolSID); err == nil || errors.Is(err, ErrInvalidToolGrant) {
+	if _, err := r.checker.IssueSignInCode(t.Context(), toolOwner, toolSID, false); err == nil || errors.Is(err, ErrInvalidToolGrant) {
 		t.Fatalf("IssueSignInCode err = %v, want a store error", err)
 	}
 }
@@ -1117,7 +1218,7 @@ func TestToolRandomFailure(t *testing.T) {
 	if d := r.checker.Check(t.Context(), toolReq(func(q *domain.Request) { q.Path = "/?__allodium_code=" + code })); d.Status != 503 {
 		t.Fatalf("redeem with a failed random source = %+v, want 503", d)
 	}
-	if _, err := r.checker.IssueSignInCode(t.Context(), toolOwner, toolSID); domain.ReasonOf(err) != domain.ReasonToolStoreUnavailable {
+	if _, err := r.checker.IssueSignInCode(t.Context(), toolOwner, toolSID, false); domain.ReasonOf(err) != domain.ReasonToolStoreUnavailable {
 		t.Fatalf("IssueSignInCode err = %v", err)
 	}
 }
@@ -1141,6 +1242,14 @@ func TestIssueSignInCode(t *testing.T) {
 	}
 }
 
+func TestIssueSignInCodeFramed(t *testing.T) {
+	r := newToolRig(t)
+	code := r.issueFramed(t)
+	if e := r.store.codes[code]; e.v != (domain.ToolGrant{SessionID: toolSID, Subject: toolOwner, Framed: true}) {
+		t.Fatalf("stored grant = %+v, want it framed", e.v)
+	}
+}
+
 func TestIssueSignInCodeRejectsBadInput(t *testing.T) {
 	r := newToolRig(t)
 	for _, tc := range []struct{ subject, sid string }{
@@ -1150,7 +1259,7 @@ func TestIssueSignInCodeRejectsBadInput(t *testing.T) {
 		{toolOwner, "s1.evil"},
 		{toolOwner, strings.Repeat("a", 62)},
 	} {
-		if _, err := r.checker.IssueSignInCode(t.Context(), tc.subject, tc.sid); !errors.Is(err, ErrInvalidToolGrant) {
+		if _, err := r.checker.IssueSignInCode(t.Context(), tc.subject, tc.sid, true); !errors.Is(err, ErrInvalidToolGrant) {
 			t.Errorf("IssueSignInCode(%q, %q) err = %v", tc.subject, tc.sid, err)
 		}
 	}

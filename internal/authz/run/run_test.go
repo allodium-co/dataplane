@@ -610,7 +610,7 @@ func TestNewCheckerEnablesToolSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	code, err := checker.IssueSignInCode(t.Context(), "alice", "nb-7f3a")
+	code, err := checker.IssueSignInCode(t.Context(), "alice", "nb-7f3a", false)
 	if err != nil {
 		t.Fatalf("IssueSignInCode = %v", err)
 	}

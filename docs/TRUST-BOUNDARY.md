@@ -227,8 +227,23 @@ catalog hosts:
   over a live session, so reopening the tool from the workspace signs in
   again. If the session store can't be read while the cookie is checked,
   the gateway answers 503 and spends nothing.
+- **A code says whether it is for a frame.** The workspace can show a tool
+  inside its own page, in an iframe. For that it asks for a code made for
+  a frame, and the gateway records that in the code when it issues it.
+  The browser can't turn an ordinary code into a framed one, or the other
+  way round: nothing in the URL that opens the tool decides it. A framed
+  code signs in on the tool host only; spent on the identity host it is
+  refused.
 - **The browser then holds a session cookie** that carries only an opaque
-  random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. The
+  random ID: `__Host-` prefixed, `HttpOnly`, `Secure`, `SameSite=Lax`. A
+  framed code sets the same cookie with `SameSite=None; Partitioned`
+  instead, because a `Lax` cookie isn't sent inside a cross-site frame:
+  the browser sends that cookie only while the workspace's site is the
+  top-level page, and keeps it apart from the tool host's own cookie.
+  Only a framed code gets it. Every other sign-in, opening the tool in its
+  own window and the kernel's sign-in among them, keeps `SameSite=Lax`.
+  Safari doesn't send a partitioned cookie on a top-level navigation back
+  from another site, which the kernel's sign-in needs. The
   session itself lives in Valkey, under a hash of the ID, and expires after
   1 hour idle or 12 hours at most. An open websocket ends too, not only
   after an hour of silence: every stream on the tool host ends at the
@@ -245,21 +260,57 @@ catalog hosts:
   route, not only the first one.
 - **Cross-site requests are refused.** Any request with an `Upgrade` header
   (a websocket), and any method other than `GET`, `HEAD` or `OPTIONS`, must
-  carry an `Origin` equal to the tool host itself.
-- **No other origin may frame a tool.** The gateway adds
-  `Content-Security-Policy: frame-ancestors 'self'` and
+  carry an `Origin` equal to the tool host itself. A framed session's
+  `SameSite=None` cookie travels on cross-site requests made under the
+  workspace's site, so for it this check, not `SameSite`, is what stops
+  another page there from sending a state-changing request or opening a
+  websocket.
+- **Only the workspace may frame a tool.** The gateway adds
+  `Content-Security-Policy: frame-ancestors 'self' <workspace origin>` and
   `X-Frame-Options: SAMEORIGIN` to every response on the tool host, and
   `frame-ancestors 'none'` with `X-Frame-Options: DENY` on the identity
   host, including the redirects and refusals the gateway makes itself.
-  Every sibling tool host
-  serves another user's code, so it is attacker-controllable. Anyone can be
+  The workspace origin is the one the gateway already allows for CORS, set
+  at install, matched exactly, never a pattern. A browser that understands
+  `frame-ancestors` ignores `X-Frame-Options` next to it, and one that
+  doesn't gets the stricter `SAMEORIGIN`. Every sibling tool host serves
+  another user's code, so it is attacker-controllable. Anyone can be
   signed in to another user's tool host by a link carrying that user's own
   valid code, and `SameSite=Lax` sends the cookie on a same-site iframe, so
   without these headers a sibling could frame a victim's tool and clickjack
-  it. The gateway appends its policy to any the tool sends, and a browser
-  enforces every policy, so the tool can't weaken it.
+  it. A sibling never matches the workspace origin. The gateway appends its
+  policy to any the tool sends, and a browser enforces every policy, so the
+  tool can't weaken it.
+- **Why the workspace is trusted to frame a tool.** The workspace already
+  holds the user's DPoP-bound token and asks for the sign-in codes, so
+  framing gives it nothing it couldn't already do. What it adds is the
+  workspace's own exposure: a page that frames the workspace could frame
+  the tool through it and clickjack both. **The workspace must refuse
+  being framed itself** (`frame-ancestors 'none'`), and the data plane
+  relies on that. It can't check it. The partitioned cookie is keyed to
+  the workspace's site, its registrable domain, not its exact origin, so
+  pages elsewhere on that domain could make the browser send it on a
+  plain `GET`. They can't read the answer, since a tool host has no CORS
+  policy, and the Origin check above refuses anything that changes state.
+  That domain is Allodium's own.
 - **Every refusal looks the same**: one 403, whatever the cause, so probing a
   host reveals neither whose it is nor whether a code or session exists.
+  One exception, which keeps the 403: a navigation inside a frame on a tool
+  host (`Sec-Fetch-Dest: iframe`) gets a small page of the gateway's own
+  instead of the plain refusal, the same page whatever the cause.
+- **That page is a channel that carries no data.** Its one script posts
+  `{kind: "no-session"}` to the parent window, addressed to the exact
+  workspace origin, so the browser delivers it to no other page. The
+  workspace learns only that the frame has no session here, and offers to
+  open the tool in its own window. The message carries no session ID, no
+  cause and nothing from the tool. The page has its own
+  Content-Security-Policy: no source but that one script, pinned by its
+  hash, and framing by the workspace only. The page is never served on the
+  identity host or for a request outside a frame, and the tool's own pages
+  send the workspace nothing through it. Any further channel between the
+  workspace and a tool's page, such as a theme switch, would be a channel
+  into a page running user code, and needs the same exact-origin checks on
+  both sides.
 - **No user credential reaches the pod.** A tool host accepts no
   `Authorization` or DPoP credential and forwards none, and the gateway
   strips its session cookie before the request reaches the pod.
@@ -286,6 +337,9 @@ tool pod.
     `k-<sid>/_allodium/kernel/login` with that code, and redeeming it there
     sets the identity host's own `__Host-` cookie. Every request to the
     identity host gets the same owner and Origin checks as the tool host.
+    A framed code is never chained this way: the identity host and the IdP
+    refuse framing, so the kernel signs in in a top-level window instead,
+    with an ordinary code.
   - **The code request.** The identity container redirects the browser to
     the tenant's IdP: an authorization code request with PKCE and `dpop_jkt`
     set to its own key, as the workspace's public kernel client
@@ -363,7 +417,7 @@ the whole domain. The `__Host-` prefix stops such a cookie from overwriting
 the session cookie, but nothing else may be served under that domain. Even
 within it, the sibling hosts are attacker-controllable: other users' tool
 hosts serve those users' code. That is why the tool hosts refuse framing by
-any other origin.
+any origin but their own and the workspace's.
 
 **`<domain>` is served over HTTPS on port 443 only.** Cookies aren't isolated
 by port, and neither is `SameSite`. A page served from another port on a tool
