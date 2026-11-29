@@ -119,9 +119,11 @@ networkPolicy:
   ingressController:
     namespace: ingress-nginx
   # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
-  # lockdown on, only the Polaris server and schema bootstrap Job may reach
-  # Postgres there (templates/networkpolicies.yaml #2b). Storage and compute
-  # must be separate namespaces.
+  # lockdown on, only the Polaris server and schema bootstrap Job
+  # (templates/networkpolicies.yaml #2b) and the query-log service (#2c) may
+  # reach Postgres there. The query-log service's Postgres host defaults to
+  # this namespace (queryLog.service.postgres.host). Storage and compute must
+  # be separate namespaces.
   storageNamespace: allodium-dataplane-storage
 
 # Browser access to the data plane. The browser reaches each service directly
@@ -270,19 +272,22 @@ gateway:
 # and byte counts, tables read and written) inside this namespace. Warehouse
 # coordinators post Trino's query-completed event to an OpenTelemetry
 # Collector (templates/query-log-collector.yaml), which maps it to the
-# database semantic conventions and exports it. Query results are never in
-# the event, and the agent never receives one.
+# database semantic conventions and exports it to the query-log service
+# (templates/query-log-service.yaml). The service inserts each record into
+# the query_history database in the data plane's own Postgres
+# (allodium-dataplane-storage). Query results are never in the event, and the
+# agent never receives one.
 #
 # Query text is customer data. By default the record goes nowhere outside
-# the cluster: the Collector's own exporter is debug, which prints only
-# counts, plus the query-log service once service.endpoint is set. Nothing is
-# sent to Allodium, and only an exporter the customer adds here can send it
-# anywhere else.
+# the cluster: the Collector's own exporters are debug, which prints only
+# counts, and the query-log service. Nothing is sent to Allodium, and only an
+# exporter the customer adds here can send it anywhere else.
 #
-# The Collector renders when enabled is true and allodium-agent is enabled.
-# Only warehouse coordinators may reach its event port, with or without
-# networkPolicy.enabled (templates/networkpolicies.yaml #17), because it
-# takes unauthenticated POSTs. Helm can't pass the Collector's URL down to the
+# The Collector and the query-log service render together, when enabled is
+# true and allodium-agent is enabled. Only warehouse coordinators may reach
+# the Collector's event port, and only the Collector the service, with or
+# without networkPolicy.enabled (templates/networkpolicies.yaml #17, #18),
+# because both take unauthenticated POSTs. Helm can't pass the Collector's URL down to the
 # agent, so allodium-agent.compute.queryLogCollectorUrl must equal
 # http://query-log-collector:8088/v1/trino/events while enabled is true and
 # be empty while it is false; the render fails otherwise
@@ -314,9 +319,9 @@ queryLog:
       size: 2Gi
       storageClassName: ""
       # Bytes each of the chart's exporters may hold in the queue (768 MiB).
-      # The debug exporter and, once its endpoint is set, the query-log
-      # service's each get this much, so keep twice this under size. Full, an
-      # exporter's queue blocks new events, and Trino retries them.
+      # The debug exporter and the query-log service's each get this much,
+      # so keep twice this under size. Full, an exporter's queue blocks new
+      # events, and Trino retries them.
       maxBytes: 805306368
     # The debug exporter writes to the Collector's own pod log. basic prints
     # counts only. detailed prints every record, query text included, and a
@@ -350,15 +355,47 @@ queryLog:
       # (refused and failed log records among them, the surface to alert on
       # dropped events), as kubernetes.io/metadata.name values. Empty: none.
       allowFromNamespaces: []
-  # The query-log service's OTLP/HTTP endpoint inside the cluster, e.g.
-  # http://query-log:4318. Empty until that service is installed. Set, the
-  # chart adds an otlp_http/query-log exporter, with the disk queue, to the
-  # audit pipeline.
+  # The query-log service: Deployment and Service query-log, on 4318. The
+  # Collector's otlp_http/query-log exporter always sends to it, through the
+  # disk queue, and it inserts each record into Postgres. It runs with no
+  # Kubernetes API access.
   service:
-    endpoint: ""
+    # One full image reference. Empty runs
+    # ghcr.io/allodium-co/dataplane/query-log at this chart's appVersion; a
+    # release pins it here by digest, so a repointed tag cannot change what
+    # writes the query history. Override to mirror it into a private
+    # registry, or for a locally built image.
+    image: ""
+    imagePullPolicy: IfNotPresent
+    # Extra pull secrets for the service pod, as a list of {name: <Secret>},
+    # added to allodium-agent.imagePullSecrets, which the pod always gets.
+    imagePullSecrets: []
+    # Where it writes. With the lockdown on, #2c lets only this pod reach
+    # Postgres in networkPolicy.storageNamespace on 5432, so a host outside
+    # that namespace is blocked.
+    postgres:
+      # Empty: postgres.<networkPolicy.storageNamespace>.svc.cluster.local,
+      # the storage chart's Service.
+      host: ""
+      port: 5432
+      database: query_history
+      # The writer role, which may only INSERT into the query log: it can
+      # neither read back nor change a record. Never the Postgres admin.
+      user: query_log_writer
+      # Existing Secret in this namespace with the writer's password under
+      # the key "password". The chart never creates it; the Terraform module
+      # does, with the same password the storage chart's setup Job gives the
+      # role.
+      passwordSecret: query-log-writer
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
   networkPolicy:
     # Egress for extraExporters' destinations while networkPolicy.enabled is
     # true, as a list of {cidrs: [...], ports: [...]} (TCP). NetworkPolicy is
     # CIDR-only, so list what each destination's host resolves to. Empty:
-    # none; the service endpoint above is in this namespace and needs none.
+    # none; the query-log service is in this namespace and needs none.
     extraEgress: []

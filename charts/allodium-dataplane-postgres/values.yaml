@@ -24,14 +24,20 @@ service:
   port: 5432
 
 # --- Network Policy ---
-# Postgres admits only the Polaris server and schema bootstrap Job
+# Postgres admits only the Polaris server and schema bootstrap Job, the
+# query-log service, and this chart's own setup and retention Jobs
 # (templates/networkpolicy.yaml).
 networkPolicy:
-  # Namespace Polaris runs in: the allodium-dataplane-compute install.
+  # Namespace Polaris and the query-log service run in: the
+  # allodium-dataplane-compute install.
   clientNamespace: allodium-dataplane-compute
   # app.kubernetes.io/name of the Polaris pods. Set it to polaris.nameOverride
   # when the compute install sets one.
   clientName: polaris
+  # app.kubernetes.io/name of the query-log service pods in clientNamespace,
+  # which write each finished Trino query into query_history. Empty: no
+  # query-log peer, for an install without the query-log store.
+  queryLogClientName: query-log
 
 # --- Database Specifics ---
 database:
@@ -46,9 +52,68 @@ database:
   # reads the live Secret, so a render without cluster access (helm template,
   # GitOps) generates a new one each time: set adminPassword there instead.
   # createSecret=false: create adminPasswordSecret yourself.
-  # Polaris runs in another namespace and does not read this Secret: give it
-  # the same password in its own Secret (polaris persistence.postgres.passwordSecret).
+  # Only the setup Job (setup below) connects as adminUser; no running service
+  # does. Polaris connects as its own role (polaris below), so this password
+  # never leaves this namespace.
   adminPassword: ""
   createSecret: true
   # extraDatabases: additional databases created at first boot via initdb script.
   extraDatabases: []
+
+# --- Setup and retention Jobs ---
+# A post-install/post-upgrade hook Job (templates/setup-job.yaml) connects as
+# database.adminUser and creates or updates the polaris and query_history
+# roles, their passwords, databases, grants and the query_log.records table.
+# It runs on every upgrade, so a rotated password Secret takes effect then.
+# The query-history-retention CronJob (templates/retention-cronjob.yaml)
+# keeps the monthly partitions ahead of time and drops expired ones.
+# enabled=false renders neither, and drops their NetworkPolicy peer.
+setup:
+  enabled: true
+  # Full image reference of the query-log binary, which both Jobs run.
+  # Empty: ghcr.io/allodium-co/dataplane/query-log:<Chart appVersion>. A
+  # release pins it here by digest.
+  image: ""
+  imagePullPolicy: IfNotPresent
+  # Only for an image served from a private registry, as
+  # [{ name: <docker-registry Secret> }]; the published GHCR image is public.
+  imagePullSecrets: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+# --- Polaris database role ---
+# Polaris connects as this role rather than as database.adminUser, so its
+# server cannot reach any database but its own. The setup Job creates the
+# role, sets its password from passwordSecret and gives it the database and
+# everything in it. Keep database in database.extraDatabases (or the
+# umbrella's) so a fresh volume creates it at first boot too.
+polaris:
+  role: polaris
+  database: polaris_db
+  # Secret (key: password) in this namespace, created outside the chart. The
+  # compute install needs a copy with the same password for Polaris.
+  passwordSecret: polaris-db-secret
+
+# --- Query history ---
+# The query_history database the query-log service writes each finished
+# Trino query into. It is split into monthly partitions (UTC), dropped whole
+# once they are older than retentionMonths; nothing else deletes rows, so a
+# row is kept at least retentionMonths and at most about one month more.
+queryHistory:
+  # Whole number of months, 1 to 120; anything else fails the render.
+  retentionMonths: 12
+  # When the retention CronJob runs (the controller's time zone). Daily, so a
+  # missed run is caught up the next day long before a month boundary matters.
+  retentionSchedule: "17 3 * * *"
+  # Secrets (key: password) in this namespace, created outside the chart; the
+  # setup Job sets each role's password from them. The writer is the
+  # INSERT-only role the query-log service connects as (its Secret is copied
+  # to the compute namespace), the reader may only SELECT, and the maintainer
+  # owns the table and is the only role the retention CronJob connects as.
+  writerPasswordSecret: query-log-writer
+  readerPasswordSecret: query-log-reader
+  maintainerPasswordSecret: query-log-maintainer

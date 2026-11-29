@@ -1,0 +1,110 @@
+{{- if include "allodium-dataplane-compute.queryLog.enabled" . }}
+{{- $svc := .Values.queryLog.service | default dict }}
+{{- $pg := $svc.postgres | default dict }}
+{{- /* Must equal the port in queryLog.serviceEndpoint (_querylog.tpl) and
+       #18 in networkpolicies.yaml. */}}
+{{- $port := 4318 }}
+# The query-log service: receives the Collector's OTLP/HTTP log records and
+# inserts each into the query history in the data plane's Postgres, as a
+# role that may only INSERT. It renders with the Collector, its only client,
+# and only the Collector may reach it (networkpolicies.yaml #18).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "allodium-dataplane-compute.queryLog.serviceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.queryLog.serviceLabels" . | nindent 4 }}
+spec:
+  # Stateless, unlike the Collector: each request is committed by the pod
+  # that took it, so two pods overlapping in a rolling update share nothing,
+  # and the Collector retries from its disk queue while neither is ready.
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.queryLog.serviceLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-compute.queryLog.serviceLabels" . | nindent 8 }}
+    spec:
+      # The service talks to no Kubernetes API, so it has no ServiceAccount
+      # of its own, no RBAC and no token.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-compute.queryLog.serviceImagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        # The image's own user and group.
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: query-log
+          image: {{ include "allodium-dataplane-compute.queryLog.serviceImage" . | quote }}
+          imagePullPolicy: {{ $svc.imagePullPolicy | default "IfNotPresent" }}
+          args: ["serve", "--listen", ":{{ $port }}"]
+          # libpq's connection variables, read by the service's driver. It
+          # connects as the writer role, which may only INSERT into the query
+          # log, never as the Postgres admin.
+          env:
+            - name: PGHOST
+              value: {{ include "allodium-dataplane-compute.queryLog.postgresHost" . | quote }}
+            - name: PGPORT
+              value: {{ $pg.port | default 5432 | quote }}
+            - name: PGDATABASE
+              value: {{ $pg.database | default "query_history" | quote }}
+            - name: PGUSER
+              value: {{ $pg.user | default "query_log_writer" | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pg.passwordSecret | default "query-log-writer" | quote }}
+                  key: password
+          ports:
+            - name: otlp-http
+              containerPort: {{ $port }}
+              protocol: TCP
+          # /healthz answers while the process serves and never checks the
+          # database: a Postgres outage is the Collector's to wait out, from
+          # its disk queue, not a reason to restart this pod.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: otlp-http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: otlp-http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($svc.resources | default dict) | nindent 12 }}
+---
+# Where the Collector's otlp_http/query-log exporter sends
+# (queryLog.serviceEndpoint). Who may reach it is decided by
+# networkpolicies.yaml #18.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "allodium-dataplane-compute.queryLog.serviceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.queryLog.serviceLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.queryLog.serviceLabels" . | nindent 4 }}
+  ports:
+    - name: otlp-http
+      port: {{ $port }}
+      targetPort: otlp-http
+      protocol: TCP
+{{- end }}

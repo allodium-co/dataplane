@@ -1,6 +1,6 @@
 ---
 name: release-pipeline
-description: How a dataplane release works — one v*.*.* tag publishes the agent image and the charts to GHCR (and, once ALL-158 lands, the Terraform module to a public mirror), how versions are coupled, what "public" means for a private repo, and which steps are human-only. Use for any change to .github/workflows, scripts/publish-charts.sh, published coordinates, or the ALL-156…159 issues.
+description: How a dataplane release works — one v*.*.* tag publishes the images and the charts to GHCR (and, once ALL-158 lands, the Terraform module to a public mirror), how versions are coupled, what "public" means for a private repo, and which steps are human-only. Use for any change to .github/workflows, scripts/publish-charts.sh, published coordinates, or the ALL-156…159 issues.
 ---
 
 # Release pipeline
@@ -15,6 +15,7 @@ including its Go source and history. Customers get:
 | Agent image | `ghcr.io/allodium-co/dataplane/allodium-agent:<ver>` | `.github/workflows/publish-agent-image.yml` |
 | Spark Connect image | `ghcr.io/allodium-co/dataplane/spark-connect:<ver>` (also `:latest` and the moving `:spark-<upstream spark ver>`) | `.github/workflows/publish-spark-connect-image.yml` (ALL-160) |
 | marimo tool image | `ghcr.io/allodium-co/dataplane/marimo:<ver>` (also `:latest`); the agent chart pins it as `marimo@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `marimo-image`, before `publish` |
+| query-log image | `ghcr.io/allodium-co/dataplane/query-log:<ver>` (also `:latest`); `allodium-dataplane-postgres` (`setup.image`: setup Job, retention CronJob) and the compute umbrella (`queryLog.service.image`: the query-log service) pin it as `query-log@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `query-log-image`, before `publish` |
 | Charts (3 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
 | Terraform module | public mirror `allodium-co/terraform-kubernetes-allodium-dataplane`, then the Registry as `allodium-co/allodium-dataplane/kubernetes` | Release workflow to be added (ALL-158) |
 
@@ -41,6 +42,18 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   empty default (no marimo), which is what `make push-local-charts` does,
   since local installs pass the image through the module's `tool_images`.
   The smoke test checks the rendered `TOOL_CATALOG` names that digest.
+- The query-log image (`images/query-log/Dockerfile`, built from the repo
+  root) is pinned the same way: job `query-log-image` pushes it, and
+  `publish-charts.sh` writes `QUERY_LOG_IMAGE=ghcr.io/<repo>/query-log@<digest>`
+  into `allodium-dataplane-postgres`'s `setup.image` and the compute
+  umbrella's `queryLog.service.image`. The storage umbrella vendors the
+  Postgres chart from the script's copy, so it ships the pin too. The same
+  required / digest-only / set-but-empty rules apply; empty keeps the charts'
+  fallback, `query-log:<.Chart.AppVersion>`, for which the script pins the
+  Postgres chart's `appVersion` to the release version as well. The smoke
+  test renders the pulled storage umbrella (defaults) and checks the setup Job
+  and retention CronJob run that digest, and the compute umbrella's
+  `query-log` Deployment too.
 - The module's `chart_version` input is that same version, so module and chart
   releases share one number.
 - **Ordering:** the mirror push has to run after the image and charts are
@@ -54,8 +67,8 @@ overwritten at release. Don't hand-bump them in a feature PR.
 ## Public packages from a private repo
 
 - A package pushed from a private repo starts out **private**. GHCR creates
-  one package per image or chart name: that's 3 images (agent, spark-connect,
-  marimo) plus 5 charts, and each has to be made public **once**. Later versions
+  one package per image or chart name: that's 4 images (agent, spark-connect,
+  marimo, query-log) plus 5 charts, and each has to be made public **once**. Later versions
   inherit the setting.
 - Changing visibility is **UI-only** (package → Settings → Change visibility).
   There's no REST endpoint, and the org must allow public packages. An agent
@@ -66,7 +79,8 @@ overwritten at release. Don't hand-bump them in a feature PR.
   `docker logout` / `helm registry logout`, it pulls what the tag published.
   The charts job reads its list from `scripts/publish-charts.sh --list`, so a
   new chart is covered without a second list; a new image needs its own pull
-  job (`marimo-public-pull` in `publish-charts.yml` for the marimo image). A private package fails the release. After the flip,
+  job (`marimo-public-pull` and `query-log-public-pull` in
+  `publish-charts.yml` for the images it builds). A private package fails the release. After the flip,
   "Re-run failed jobs" re-runs only `public-pull`, never `publish`.
 - Anything that must wait for the packages to be pullable (the mirror push)
   needs `public-pull`, not `publish`.

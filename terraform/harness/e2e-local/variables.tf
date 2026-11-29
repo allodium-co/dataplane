@@ -103,6 +103,13 @@ variable "spark_image" {
   nullable = false
 }
 
+variable "query_log_image" {
+  description = "Query-log image override as one full reference, e.g. \"localhost/allodium-query-log:<tag>\" for a kind-loaded build. Empty keeps the published image."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 # Wire contract — from the tfvars the control plane issues ----------------------
 
 variable "control_plane_endpoint" {

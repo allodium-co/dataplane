@@ -70,10 +70,11 @@ a URL; Trino keeps recent queries in the coordinator's memory, in your
 cluster. Every finished query is also recorded, by an OpenTelemetry
 Collector in your data plane, as one log record carrying the query text,
 user, warehouse, timings, status, error, row and byte counts and the tables
-read and written, never results. The agent configures Trino to send it but
-never receives it. By default the record goes nowhere outside your cluster;
-any further destination is yours to choose, and nothing is sent to the
-control plane. What you trust us with is the code: the workspace's JavaScript is
+read and written, never results, and kept in a database of its own in your
+data plane's Postgres. The agent configures Trino to send it but never
+receives it. By default the record goes nowhere outside your cluster; any
+further destination is yours to choose, and nothing is sent to the control
+plane. What you trust us with is the code: the workspace's JavaScript is
 ours, served from our domain, and it sees what it renders, as any web UI does.
 The control plane's servers are code you trust too: they hold your users'
 sign-in sessions and the key that exchanges a session for a data-plane token,
@@ -104,9 +105,38 @@ authentication, so a pod that could reach it could forge audit records. A
 NetworkPolicy admits only warehouse coordinators to its event port, and it
 applies with or without the namespace lockdown. With the lockdown on, the
 Collector may send only within the namespace, where the query-log service
-will run, and to the destinations you open for it. Operations telemetry and audit records never
+runs, and to the destinations you open for it. Operations telemetry and audit records never
 share a pipeline: the Collector has one, for the audit records, and its own
 health metrics are not records and carry no query data.
+
+The query-log service is the store's one writer. It is its own workload and
+image, built from code that shares no package with the agent, which a test
+pins. It takes the Collector's records over OTLP and inserts each one into
+`query_log.records`, in a database of its own, `query_history`, in the data
+plane's Postgres. Like the Collector, it accepts records without
+authentication, so a NetworkPolicy admits only the Collector's pods to it,
+with or without the namespace lockdown, and with the lockdown on it is the
+one pod besides Polaris that may leave the namespace for Postgres. It
+answers only once a batch has committed, and the Collector retries anything
+unanswered from its disk queue, so a restart of the service loses nothing;
+a retried batch can be stored twice. It connects as `query_log_writer`, a
+role that may insert into that table and do nothing else: it can't read,
+update, delete or truncate rows. `query_log_reader` may only read them,
+which is the role the read path will use. `query_log_maintainer` owns the
+table and its monthly partitions. A daily job in the storage namespace
+connects as it to create the coming months' partitions and to drop each
+month whole once every row in it is older than the retention you set
+(`query_history_retention_months`, 12 by default). That is the only way rows
+leave; no code deletes a row. No role connects to any database but its own:
+every database refuses connections by default, and each role is granted only
+its own. Polaris connects as `polaris`, which owns the catalog's database
+and nothing else, so Polaris can't read the history and the store's roles
+can't read the catalog. The Postgres superuser's password is held only in
+the storage namespace, where Postgres runs, and only one job connects with
+it: the setup that runs on each install and upgrade to create the roles,
+databases and grants. The compute namespace, where your users' code runs,
+holds two Postgres credentials: Polaris's and the writer's. Postgres admits
+only Polaris, the query-log service and those two storage-namespace jobs.
 
 With warehouse authentication on, which the Terraform module always sets
 up, a warehouse runs each query as the user its token names, and no one else.
@@ -218,9 +248,11 @@ serve the same users with the same catalog principal. One limit RBAC can't
 close: the agent can create pods and Deployments, so it could still start a
 pod that mounts a Secret by name. RBAC can't tell that pod apart from a
 warehouse. The same Role would let it change the query-log Collector's
-ConfigMap and Deployment, or start a pod that mounts its queue; that the
-agent never receives or reads a query event is held by its code, which does
-none of this, not by RBAC.
+ConfigMap and Deployment, or start a pod that mounts its queue or the query-log
+writer's Secret. A pod with that Secret could add rows to the history, but
+not read any: the writer may only insert. That the agent never receives or
+reads a query event is held by its code, which does none of this, not by
+RBAC.
 
 ### Tool hosts
 

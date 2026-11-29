@@ -12,7 +12,9 @@ control-plane credential.
   `allodium-dataplane-compute`). They must differ. Both are labelled
   `allodium.io/data-plane: "true"`.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
-  namespace.
+  namespace, with a setup Job that runs on every install and upgrade to
+  create and update its roles and databases, and a daily CronJob that
+  expires old query history. See "Query history" below.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
   reconciler agent) into the compute namespace. The agent runs the Trino
   warehouses and Spark Connect clusters your users create; none are installed
@@ -30,9 +32,10 @@ control-plane credential.
   gateway. See "Network policies" below.
 - The query log, part of the compute chart: an OpenTelemetry Collector that
   records every finished Trino query as one log record, with a
-  PersistentVolumeClaim (`query-log-collector-queue`) for its disk queue.
-  Always installed; by default the record goes nowhere outside the cluster.
-  See "Query log" below.
+  PersistentVolumeClaim (`query-log-collector-queue`) for its disk queue,
+  and the query-log service, which stores each record in the data plane's
+  Postgres. Always installed; by default the record goes nowhere outside the
+  cluster. See "Query log" below.
 - No object store. You bring an S3-compatible store and a bucket; the
   catalog's warehouse location is `s3://<s3_bucket>`.
 - A ValidatingAdmissionPolicy and binding (cluster-scoped, named after the
@@ -41,6 +44,11 @@ control-plane credential.
   and nothing that could pass as the gateway.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
+- Generated passwords for the Postgres roles Polaris and the query log
+  connect as, each in a Secret (key `password`): `polaris-db-secret` and
+  `query-log-writer` in both namespaces, `query-log-reader` and
+  `query-log-maintainer` in the storage namespace only. The admin password
+  (`postgres_password`) is only in the storage namespace.
 - A Secret `object-store-credentials` in the compute namespace holding
   `s3_access_key` and `s3_secret_key`. Polaris and Spark read them from it,
   and so does Trino in `catalog_only` mode; see "Storage credentials" below.
@@ -235,7 +243,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
 | `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
-| `postgres_password` | Postgres admin password for the storage chart. Sensitive. |
+| `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and every storage upgrade logs in with it, so changing it later fails the upgrade: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name and the `jwks_uri` (Keycloak) host resolve to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job and Spark Connect drivers may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
@@ -277,6 +285,8 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `query_log_metrics_namespaces` | `[]` | Namespaces whose pods may scrape the Collector's own metrics on port 8888, e.g. your Prometheus's. Needed to alert on dropped events. |
 | `query_log_queue_size_gib` | `2` | Size of the Collector's disk-queue PVC in GiB, at least 2. Size it for the destination outage you want to ride out. |
 | `query_log_storage_class` | `""` (`storage_class`) | StorageClass for the Collector's disk-queue PVC. Empty uses `storage_class`. |
+| `query_history_retention_months` | `12` | Months of query history Postgres keeps, a whole number from 1 to 120. A row is kept at least this long and at most about a month longer, from when it was stored. See "Query history" below. |
+| `query_log_image` | `""` (published image) | Image for the query-log service and the storage chart's setup and retention Jobs, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/query-log@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/query-log`). |
 
 None of these defaults embed a secret — every credential-shaped input has no
 default and is marked sensitive.
@@ -426,8 +436,10 @@ statistics aren't kept either. Queries run in Spark Connect clusters are not
 recorded yet.
 
 **Where it goes by default:** nowhere outside your cluster, and never to
-Allodium. The Collector's only exporter is `debug`, which writes the number of
-records it handled to the Collector's own pod log, never their content.
+Allodium. The Collector has two exporters of its own: the query-log service,
+which stores each record in the data plane's Postgres (see "Query history"
+below), and `debug`, which writes the number of records it handled to the
+Collector's own pod log, never their content.
 
 The Collector accepts events without authentication, so only warehouse
 coordinators may reach its event port: a pod that could reach it could forge
@@ -512,6 +524,70 @@ coordinator stops, with its warehouse or on a restart; nothing counts it.
 When one destination refuses a record that another already took, Trino gets
 an error and posts the event again, so a destination can see the same query
 twice. Deduplicate on `trino.query.id`.
+
+### Query history
+
+The query-log service, in the compute namespace, stores every record the
+Collector sends it as one row of the table `query_log.records`, in the
+database `query_history` of the data plane's Postgres. It receives records
+only from the Collector, which alone may reach its port, and connects to
+Postgres as an insert-only role; no user credential or token reaches
+Postgres. Reading the history is a later feature: nothing reads the table
+yet.
+
+**Roles.** The storage chart's setup Job, the only thing that connects as the
+admin `pgadmin`, creates four roles, none of them a superuser, and sets their
+passwords from the Secrets this module generates:
+
+| Role | May |
+|---|---|
+| `query_log_writer` | Connect to `query_history` and insert into `query_log.records`; nothing else, not even read it. The query-log service connects as it. |
+| `query_log_reader` | Connect to `query_history` and read `query_log.records`. Nothing connects as it yet. |
+| `query_log_maintainer` | Owns `query_history`, its `query_log` schema, the table and its partitions; creates and drops partitions. The retention CronJob connects as it. |
+| `polaris` | Owns `polaris_db` and everything in it. Polaris connects as it. |
+
+**Polaris no longer connects as the superuser.** It connects as `polaris`.
+The first upgrade to a version with the query history moves `polaris_db`
+and every object in it from `pgadmin` to `polaris`, once, then restarts
+Polaris once onto its new role.
+
+**Every database loses `PUBLIC`'s CONNECT.** The setup Job revokes it on
+every database that allows connections, so each role reaches only its own
+database. A role of your own that relied on `PUBLIC` to connect, rather
+than a grant of its own, can no longer connect: grant it `CONNECT` on its
+database explicitly.
+
+**Retention.** Rows go into one partition per calendar month (UTC) of when
+they were stored, and a daily CronJob drops a month's partition whole once
+all of it is older than `query_history_retention_months` (12 by default, at
+most 120). So a row is kept at least that many months and at most about one
+more, counted from when it was stored, not from when its query ran: a record
+the Collector delivers late still lands in a partition that is kept. Nothing
+else deletes rows. Lowering the input deletes data during that apply: the
+storage release's setup Job runs retention as part of the upgrade, so going
+from 12 to 3 drops the nine oldest months' partitions before the apply
+finishes. Raise it before history you want to keep falls out of the new
+period, never after.
+
+**At-least-once.** The service commits each batch before it answers the
+Collector, and the Collector retries a batch it got no answer for, from its
+disk queue, so a row can be stored twice. Deduplicate on `query_id`.
+
+**Rotating a password.** Each role's password is a `random_password` in the
+module, kept in Terraform state. Replace it and apply:
+
+```bash
+terraform apply -replace='module.data_plane.random_password.query_log_writer'
+```
+
+with `data_plane` your module block's name and the last part one of
+`polaris`, `query_log_writer`, `query_log_reader` or `query_log_maintainer`.
+The apply updates the Secrets and upgrades the storage release, whose setup
+Job sets the new password on the role. Running pods keep the old password
+until they restart, so then restart the one that connects as that role, in
+the compute namespace: `deployment/query-log` for the writer,
+`deployment/polaris` for `polaris`. The retention CronJob picks up the
+maintainer's on its next run.
 
 ### Alerting on dropped events
 

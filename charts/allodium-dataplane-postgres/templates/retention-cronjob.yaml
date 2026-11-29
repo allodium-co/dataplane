@@ -1,0 +1,71 @@
+{{- if .Values.setup.enabled }}
+# Creates the partitions for this month and the next two, and drops monthly
+# partitions older than queryHistory.retentionMonths. It connects as the
+# maintainer, which owns query_log.records, so nothing scheduled ever holds
+# the admin password.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: query-history-retention
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: postgres-admin
+    app.kubernetes.io/component: retention
+spec:
+  schedule: {{ .Values.queryHistory.retentionSchedule | quote }}
+  # Two runs at once would race to create and drop the same partitions.
+  concurrencyPolicy: Forbid
+  # A run missed by up to an hour (controller down, cluster upgrade) still
+  # starts; one missed for longer waits for the next day, which is as good,
+  # since partitions are created two months ahead.
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: postgres-admin
+            app.kubernetes.io/component: retention
+        spec:
+          restartPolicy: Never
+          # Talks only to Postgres, never to the Kubernetes API.
+          automountServiceAccountToken: false
+          {{- with .Values.setup.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 12 }}
+          containers:
+            - name: maintain
+              image: {{ include "allodium-dataplane-postgres.queryLogImage" . | quote }}
+              imagePullPolicy: {{ .Values.setup.imagePullPolicy }}
+              args:
+                - maintain
+                - --retention-months
+                - {{ include "allodium-dataplane-postgres.retentionMonths" . | quote }}
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGPORT
+                  value: {{ .Values.service.port | quote }}
+                - name: PGUSER
+                  value: query_log_maintainer
+                - name: PGDATABASE
+                  value: query_history
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ required "queryHistory.maintainerPasswordSecret is required" .Values.queryHistory.maintainerPasswordSecret }}
+                      key: password
+              securityContext:
+                {{- include "allodium-dataplane-postgres.jobContainerSecurityContext" . | nindent 16 }}
+              {{- with .Values.setup.resources }}
+              resources:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+{{- end }}

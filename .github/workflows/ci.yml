@@ -6,15 +6,15 @@ name: CI
 # Spark admission policy's CEL, terraform fmt/validate plus a check that the
 # CRD copies in the chart and the module match, pytest on the marimo image's
 # kernel identity package, a push-less docker build of every image (agent,
-# spark-connect, marimo), actionlint on this directory, and shellcheck on
-# scripts/ and the images' entrypoint scripts. One job per area, so a failure
-# points at the right place.
+# spark-connect, marimo, query-log), actionlint on this directory, and
+# shellcheck on scripts/ and the images' entrypoint scripts. One job per area,
+# so a failure points at the right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
 # publish-agent-image.yml / publish-charts.yml (which also builds the marimo
-# image the charts pin by digest) / publish-spark-connect-image.yml, triggered
-# by a v*.*.* tag.
+# and query-log images the charts pin by digest) /
+# publish-spark-connect-image.yml, triggered by a v*.*.* tag.
 #
 # `.claude/scripts/gate.sh` is the fast local mirror of this file (minus the
 # docker builds, which are too slow for the local loop). CI is the source of
@@ -27,6 +27,8 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
+      - "cmd/query-log/**"
+      - "internal/querylog/**"
       - "Makefile"
       - ".dockerignore"
       - "scripts/**"
@@ -43,6 +45,8 @@ on:
       - "**.md"
       - "go.mod"
       - "go.sum"
+      - "cmd/query-log/**"
+      - "internal/querylog/**"
       - "Makefile"
       - ".dockerignore"
       - "scripts/**"
@@ -371,6 +375,19 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha,scope=marimo
           cache-to: type=gha,mode=max,scope=marimo
+
+      - name: Build query-log image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          # Context is the repo root, like the agent: the service is a binary
+          # of this Go module (cmd/query-log) — same as the query-log-image
+          # job in publish-charts.yml.
+          context: .
+          file: images/query-log/Dockerfile
+          push: false
+          platforms: linux/amd64
+          cache-from: type=gha,scope=query-log
+          cache-to: type=gha,mode=max,scope=query-log
 
   actionlint:
     name: actionlint

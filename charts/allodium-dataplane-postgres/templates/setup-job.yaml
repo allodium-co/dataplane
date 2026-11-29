@@ -1,0 +1,89 @@
+{{- if .Values.setup.enabled }}
+# Creates or updates the polaris and query_history roles, databases, grants
+# and the query_log.records table, then the first partitions. It is the only
+# workload that connects as database.adminUser. A post-install/post-upgrade
+# hook, so it runs after Postgres and the NetworkPolicy admitting it exist,
+# and again on every upgrade so a rotated password Secret takes effect.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: postgres-setup
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: postgres-admin
+    app.kubernetes.io/component: setup
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  # setup waits up to 5 minutes for Postgres on its own; a retry covers a
+  # pod lost to its node, and the deadline bounds how long an install hangs.
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres-admin
+        app.kubernetes.io/component: setup
+    spec:
+      restartPolicy: Never
+      # Talks only to Postgres, never to the Kubernetes API.
+      automountServiceAccountToken: false
+      {{- with .Values.setup.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 8 }}
+      containers:
+        - name: setup
+          image: {{ include "allodium-dataplane-postgres.queryLogImage" . | quote }}
+          imagePullPolicy: {{ .Values.setup.imagePullPolicy }}
+          args:
+            - setup
+            - --retention-months
+            - {{ include "allodium-dataplane-postgres.retentionMonths" . | quote }}
+            - --polaris-role
+            - {{ required "polaris.role is required" .Values.polaris.role | quote }}
+            - --polaris-database
+            - {{ required "polaris.database is required" .Values.polaris.database | quote }}
+          env:
+            # PGDATABASE unset: the admin connects to the postgres database.
+            - name: PGHOST
+              value: postgres
+            - name: PGPORT
+              value: {{ .Values.service.port | quote }}
+            - name: PGUSER
+              value: {{ .Values.database.adminUser | quote }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.adminPasswordSecret }}
+                  key: password
+            - name: QUERY_LOG_WRITER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "queryHistory.writerPasswordSecret is required" .Values.queryHistory.writerPasswordSecret }}
+                  key: password
+            - name: QUERY_LOG_READER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "queryHistory.readerPasswordSecret is required" .Values.queryHistory.readerPasswordSecret }}
+                  key: password
+            - name: QUERY_LOG_MAINTAINER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "queryHistory.maintainerPasswordSecret is required" .Values.queryHistory.maintainerPasswordSecret }}
+                  key: password
+            - name: POLARIS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "polaris.passwordSecret is required" .Values.polaris.passwordSecret }}
+                  key: password
+          securityContext:
+            {{- include "allodium-dataplane-postgres.jobContainerSecurityContext" . | nindent 12 }}
+          {{- with .Values.setup.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

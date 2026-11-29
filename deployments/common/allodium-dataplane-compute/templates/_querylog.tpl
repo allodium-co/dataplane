@@ -5,10 +5,11 @@ Every finished Trino query, successful or failed, becomes one OpenTelemetry
 log record inside this namespace. Each warehouse coordinator POSTs Trino's
 query-completed event to the Collector (Trino's HTTP event listener, which
 the agent configures on the warehouses it starts); the Collector maps it to
-the database semantic-convention attributes and exports it. Query text is
-customer data, so the record never leaves the cluster unless the customer
-adds an exporter, and the agent never sees an event: the coordinators post
-straight to the Collector.
+the database semantic-convention attributes and exports it to the query-log
+service (query-log-service.yaml), which inserts it into the query history in
+the data plane's own Postgres. Query text is customer data, so the record
+never leaves the cluster unless the customer adds an exporter, and the agent
+never sees an event: the coordinators post straight to the Collector.
 
 Audit records and operations telemetry never share a pipeline. The Collector
 has exactly one, logs/audit; its own health metrics are its internal
@@ -52,6 +53,52 @@ http://query-log-collector:8088/v1/trino/events
 {{- end -}}
 
 {{- /*
+The query-log service's name, and the OTLP/HTTP endpoint the Collector
+exports to: its Service, in this namespace, on the port its pods listen on
+(query-log-service.yaml). The otlp_http exporter appends /v1/logs.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.serviceName" -}}
+query-log
+{{- end -}}
+
+{{- define "allodium-dataplane-compute.queryLog.serviceEndpoint" -}}
+http://{{ include "allodium-dataplane-compute.queryLog.serviceName" . }}:4318
+{{- end -}}
+
+{{- /*
+The query-log service's pod labels. #18 admits the Collector to the pods
+with exactly these, #2c lets only them reach Postgres, and the storage
+chart's Postgres admits ingress from the compute namespace on the name and
+component, so they are part of both charts' contract, not decoration.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.serviceLabels" -}}
+app.kubernetes.io/name: {{ include "allodium-dataplane-compute.queryLog.serviceName" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: service
+{{- end -}}
+
+{{- /*
+The query-log service's image, one full reference. Empty falls back to the
+published image at this chart's appVersion, which a release sets to its own
+version, so the published chart runs the service built from the same tag; a
+release also pins queryLog.service.image by digest.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.serviceImage" -}}
+{{- $svc := (.Values.queryLog | default dict).service | default dict -}}
+{{- $svc.image | default (printf "ghcr.io/allodium-co/dataplane/query-log:%s" .Chart.AppVersion) -}}
+{{- end -}}
+
+{{- /*
+The Postgres host the query-log service writes to. Empty follows
+networkPolicy.storageNamespace, where allodium-dataplane-storage runs its
+Service postgres, the same namespace #2c opens egress to.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.postgresHost" -}}
+{{- $pg := ((.Values.queryLog | default dict).service | default dict).postgres | default dict -}}
+{{- $pg.host | default (printf "postgres.%s.svc.cluster.local" (required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace)) -}}
+{{- end -}}
+
+{{- /*
 Fails the render when the agent would point warehouses somewhere the chart
 does not serve; renders nothing otherwise. Helm can't hand one value to a
 subchart from the umbrella's, so every caller sets both, and a mismatch fails
@@ -89,17 +136,13 @@ the config never carries the same key twice.
 
 {{- /*
 The exporters the audit pipeline sends to, as a list of names, in a stable
-order: the chart's own (debug, then otlp_http/query-log when
-queryLog.service.endpoint is set), then queryLog.collector.extraExporters by
-name.
+order: the chart's own (debug, then otlp_http/query-log), then
+queryLog.collector.extraExporters by name.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.exporterNames" -}}
 {{- $ql := .Values.queryLog | default dict -}}
 {{- $collector := $ql.collector | default dict -}}
-{{- $names := list "debug" -}}
-{{- if ($ql.service | default dict).endpoint -}}
-{{- $names = append $names "otlp_http/query-log" -}}
-{{- end -}}
+{{- $names := list "debug" "otlp_http/query-log" -}}
 {{- range $name := keys ($collector.extraExporters | default dict) | sortAlpha -}}
 {{- $names = append $names $name -}}
 {{- end -}}
@@ -123,13 +166,28 @@ imagePullSecrets:
 {{- end -}}
 
 {{- /*
+Pull secrets for the query-log service pod, on the same terms as the
+Collector's: allodium-agent.imagePullSecrets plus
+queryLog.service.imagePullSecrets. The service's image is published beside
+the agent's, so a mirror set up for the agent serves it without configuring
+it twice. Renders nothing when neither is set.
+*/ -}}
+{{- define "allodium-dataplane-compute.queryLog.serviceImagePullSecrets" -}}
+{{- $own := ((.Values.queryLog | default dict).service | default dict).imagePullSecrets | default list -}}
+{{- $agent := ((index .Values "allodium-agent") | default dict).imagePullSecrets | default list -}}
+{{- with (concat $agent $own | uniq) }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
+{{- /*
 The Collector's configuration, as YAML text. The comments stay in the
 rendered ConfigMap on purpose, for whoever reads the live config.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.config" -}}
 {{- $ql := .Values.queryLog | default dict -}}
 {{- $collector := $ql.collector | default dict -}}
-{{- $endpoint := ($ql.service | default dict).endpoint | default "" -}}
 {{- /*
   OTTL has no loop and no function that maps over a slice, so the input
   tables are copied one statement per index, up to this many. A query that
@@ -228,18 +286,17 @@ exporters:
   debug:
     verbosity: {{ (($collector.debug | default dict).verbosity | default "basic") | quote }}
     {{- $sendingQueue | nindent 4 }}
-  {{- with $endpoint }}
-  # The query-log service, inside the cluster.
+  # The query-log service, in this namespace. It stores each record in the
+  # data plane's own Postgres and answers only after the row is committed.
   otlp_http/query-log:
-    endpoint: {{ . | quote }}
-    # Retry for as long as the service is down instead of the default five
-    # minutes, after which a record is dropped. The disk queue holds what
-    # arrives meanwhile.
+    endpoint: {{ include "allodium-dataplane-compute.queryLog.serviceEndpoint" . | quote }}
+    # Retry for as long as the service or its database is down (it answers
+    # 503 then) instead of the default five minutes, after which a record is
+    # dropped. The disk queue holds what arrives meanwhile.
     retry_on_failure:
       enabled: true
       max_elapsed_time: 0s
     {{- $sendingQueue | nindent 4 }}
-  {{- end }}
   {{- $extra := $collector.extraExporters | default dict }}
   {{- range $name := keys $extra | sortAlpha }}
   {{ $name | quote }}:

@@ -1,7 +1,15 @@
-# Admit only Polaris to Postgres, on 5432: its server and its schema
-# bootstrap Job, from the compute namespace (networkPolicy.clientNamespace).
+# Admit only these to Postgres, on 5432:
+# - Polaris, its server and its schema bootstrap Job, from the compute
+#   namespace (networkPolicy.clientNamespace);
+# - the query-log service from the same compute namespace, the one workload
+#   that writes query history (networkPolicy.queryLogClientName, component
+#   service; empty drops this peer);
+# - while setup.enabled, this chart's own setup and retention Jobs in this
+#   namespace (app.kubernetes.io/name: postgres-admin).
 # Nothing else gets in: not other pods in this namespace, not the agent or
 # users' Trino and Spark pods in the compute namespace, not the control plane.
+# Each compute-namespace peer pairs its namespaceSelector and podSelector in
+# one entry, so both conditions are ANDed.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -27,6 +35,20 @@ spec:
                 values:
                   - server
                   - schema-bootstrap
+        {{- with .Values.networkPolicy.queryLogClientName }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $.Values.networkPolicy.clientNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ . }}
+              app.kubernetes.io/component: service
+        {{- end }}
+        {{- if .Values.setup.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres-admin
+        {{- end }}
       ports:
         - protocol: TCP
           port: 5432

@@ -1,0 +1,270 @@
+suite: setup and retention jobs
+templates:
+  - templates/setup-job.yaml
+  - templates/retention-cronjob.yaml
+chart:
+  appVersion: 1.2.3
+tests:
+  - it: runs setup as a post-install and post-upgrade hook that replaces its last run
+    template: templates/setup-job.yaml
+    asserts:
+      - isKind:
+          of: Job
+      - equal:
+          path: metadata.name
+          value: postgres-setup
+      - equal:
+          path: metadata.annotations
+          value:
+            helm.sh/hook: post-install,post-upgrade
+            helm.sh/hook-delete-policy: before-hook-creation
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: postgres-admin
+            app.kubernetes.io/component: setup
+
+  - it: falls back to the query-log image of the chart's version
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/query-log:1.2.3
+        template: templates/setup-job.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/query-log:1.2.3
+        template: templates/retention-cronjob.yaml
+
+  - it: runs the image setup.image names
+    set:
+      setup.image: ghcr.io/allodium-co/dataplane/query-log@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/query-log@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        template: templates/setup-job.yaml
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/query-log@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        template: templates/retention-cronjob.yaml
+
+  - it: passes setup the retention and the Polaris role and database
+    template: templates/setup-job.yaml
+    set:
+      queryHistory.retentionMonths: 6
+      polaris.role: catalog
+      polaris.database: catalog_db
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - setup
+            - --retention-months
+            - "6"
+            - --polaris-role
+            - catalog
+            - --polaris-database
+            - catalog_db
+
+  - it: gives setup the admin connection and every role's password, all from Secrets
+    # The admin is the only identity that can create roles; every password
+    # comes from a Secret created outside the chart, none from a value.
+    template: templates/setup-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: PGHOST
+              value: postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: pgadmin
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: pgadmin-secret
+                  key: password
+            - name: QUERY_LOG_WRITER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: query-log-writer
+                  key: password
+            - name: QUERY_LOG_READER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: query-log-reader
+                  key: password
+            - name: QUERY_LOG_MAINTAINER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: query-log-maintainer
+                  key: password
+            - name: POLARIS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: polaris-db-secret
+                  key: password
+
+  - it: runs retention as the maintainer against query_history, never as the admin
+    # The maintainer owns the partitions, so the scheduled job needs no
+    # superuser and never sees the admin password.
+    template: templates/retention-cronjob.yaml
+    asserts:
+      - isKind:
+          of: CronJob
+      - equal:
+          path: metadata.name
+          value: query-history-retention
+      - equal:
+          path: spec.schedule
+          value: "17 3 * * *"
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: postgres-admin
+            app.kubernetes.io/component: retention
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args
+          value:
+            - maintain
+            - --retention-months
+            - "12"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          value:
+            - name: PGHOST
+              value: postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGUSER
+              value: query_log_maintainer
+            - name: PGDATABASE
+              value: query_history
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: query-log-maintainer
+                  key: password
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: PGUSER
+            value: pgadmin
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            valueFrom:
+              secretKeyRef:
+                name: pgadmin-secret
+          any: true
+
+  - it: runs setup without a service account token, as non-root on a read-only root
+    template: templates/setup-job.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+  - it: runs retention without a service account token, as non-root on a read-only root
+    template: templates/retention-cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+  - it: refuses a retention of zero months
+    template: templates/setup-job.yaml
+    set:
+      queryHistory.retentionMonths: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.retentionMonths must be a whole number of months from 1 to 120
+
+  - it: refuses a retention over 120 months
+    template: templates/setup-job.yaml
+    set:
+      queryHistory.retentionMonths: 121
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.retentionMonths must be a whole number of months from 1 to 120
+
+  - it: refuses a fractional retention
+    template: templates/setup-job.yaml
+    set:
+      queryHistory.retentionMonths: 1.5
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.retentionMonths must be a whole number of months from 1 to 120
+
+  - it: refuses a retention that is not a number
+    template: templates/setup-job.yaml
+    set:
+      queryHistory.retentionMonths: x
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.retentionMonths must be a whole number of months from 1 to 120
+
+  - it: accepts one month, the bottom of the retention range
+    template: templates/setup-job.yaml
+    set:
+      queryHistory.retentionMonths: 1
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args[2]
+          value: "1"
+
+  - it: accepts 120 months, the top of the retention range
+    template: templates/retention-cronjob.yaml
+    set:
+      queryHistory.retentionMonths: 120
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args[2]
+          value: "120"
+
+  - it: renders neither job when setup is disabled
+    set:
+      setup.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/setup-job.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/retention-cronjob.yaml
