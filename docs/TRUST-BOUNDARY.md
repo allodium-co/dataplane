@@ -269,7 +269,8 @@ catalog hosts:
   `Content-Security-Policy: frame-ancestors 'self' <workspace origin>` and
   `X-Frame-Options: SAMEORIGIN` to every response on the tool host, and
   `frame-ancestors 'none'` with `X-Frame-Options: DENY` on the identity
-  host, including the redirects and refusals the gateway makes itself.
+  host, including the redirects and refusals the gateway makes itself
+  (the no-session page below sends a stricter policy of its own instead).
   The workspace origin is the one the gateway already allows for CORS, set
   at install, matched exactly, never a pattern. A browser that understands
   `frame-ancestors` ignores `X-Frame-Options` next to it, and one that
@@ -305,7 +306,9 @@ catalog hosts:
   open the tool in its own window. The message carries no session ID, no
   cause and nothing from the tool. The page has its own
   Content-Security-Policy: no source but that one script, pinned by its
-  hash, and framing by the workspace only. The page is never served on the
+  hash, and framing by the workspace only. That policy takes the place of
+  the tool host's `frame-ancestors` on this one response, and is
+  stricter, since it leaves out `'self'`. The page is never served on the
   identity host or for a request outside a frame, and the tool's own pages
   send the workspace nothing through it. Any further channel between the
   workspace and a tool's page, such as a theme switch, would be a channel
