@@ -9,6 +9,7 @@ import (
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	corsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/cors/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -144,7 +145,8 @@ func compactJSON(t *testing.T, m proto.Message) string {
 // A kernel-identity session's tool host, identity host and the callback
 // host's redirect decode into the Envoy types they are meant to be: the
 // tool host keeps its one route with the landing URL, the identity host's
-// routes keep the check with their own extensions, and the redirect
+// routes keep the check with their own extensions, its kernel status route
+// alone with a CORS policy, and the redirect
 // disables the check, which decodes only through server.go's
 // ExtAuthzPerRoute registration.
 func TestDecode_KernelIdentityShapes(t *testing.T) {
@@ -192,6 +194,14 @@ func assertDecodedKernelToolHost(t *testing.T, vh *routev3.VirtualHost, name str
 	}
 }
 
+// decodedIdentityRoute is what one identity host route must decode to:
+// its match, and the one context extension that tells the verifier what the
+// route is. The marks of the other routes must be absent from it.
+type decodedIdentityRoute struct {
+	path, prefix string
+	mark         string
+}
+
 func assertDecodedIdentityHost(t *testing.T, vh *routev3.VirtualHost, name string) {
 	t.Helper()
 	if got, want := vh.GetDomains(), []string{name + "." + testDomain}; !slices.Equal(got, want) {
@@ -200,48 +210,85 @@ func assertDecodedIdentityHost(t *testing.T, vh *routev3.VirtualHost, name strin
 	if len(vh.GetTypedPerFilterConfig()) != 0 {
 		t.Errorf("identity host carries per-filter config %v, want no CORS policy", vh.GetTypedPerFilterConfig())
 	}
+	want := []decodedIdentityRoute{
+		{path: domain.ToolKernelStatusPath, mark: `"` + domain.GatewayToolKernelStatusKey + `":"true"`},
+		{path: domain.ToolKernelCallbackPath, mark: `"` + domain.GatewayToolCookieOnlyKey + `":"true"`},
+		{path: domain.ToolKernelPopupLoginPath, mark: `"` + domain.GatewayToolLandingPathKey + `":"` + domain.ToolKernelPopupLoginPath + `"`},
+		{prefix: "/", mark: `"` + domain.GatewayToolLandingPathKey + `":"` + domain.ToolKernelLoginPath + `"`},
+	}
 	rs := vh.GetRoutes()
-	if len(rs) != 2 {
-		t.Fatalf("identity host has %d routes, want 2", len(rs))
-	}
-	if got := rs[0].GetMatch().GetPath(); got != domain.ToolKernelCallbackPath {
-		t.Errorf("identity callback route path = %q, want %q", got, domain.ToolKernelCallbackPath)
-	}
-	if got := rs[1].GetMatch().GetPrefix(); got != "/" {
-		t.Errorf("identity catch-all route prefix = %q, want /", got)
-	}
-	extra := []string{
-		`"` + domain.GatewayToolCookieOnlyKey + `":"true"`,
-		`"` + domain.GatewayToolLandingPathKey + `":"` + domain.ToolKernelLoginPath + `"`,
+	if len(rs) != len(want) {
+		t.Fatalf("identity host has %d routes, want %d", len(rs), len(want))
 	}
 	for i, r := range rs {
-		if got := r.GetRoute().GetCluster(); got != name {
-			t.Errorf("identity route %d cluster = %q, want %q", i, got, name)
+		assertDecodedIdentityRoute(t, i, r, name, want)
+	}
+	assertDecodedKernelStatusRoute(t, rs[0])
+}
+
+func assertDecodedIdentityRoute(t *testing.T, i int, r *routev3.Route, name string, want []decodedIdentityRoute) {
+	t.Helper()
+	if got := r.GetMatch().GetPath(); got != want[i].path {
+		t.Errorf("identity route %d path = %q, want %q", i, got, want[i].path)
+	}
+	if got := r.GetMatch().GetPrefix(); got != want[i].prefix {
+		t.Errorf("identity route %d prefix = %q, want %q", i, got, want[i].prefix)
+	}
+	if got := r.GetRoute().GetCluster(); got != name {
+		t.Errorf("identity route %d cluster = %q, want %q", i, got, name)
+	}
+	if got := r.GetRoute().GetTimeout().AsDuration(); got != 30*time.Second {
+		t.Errorf("identity route %d timeout = %v, want 30s", i, got)
+	}
+	if got := r.GetRoute().GetUpgradeConfigs(); len(got) != 0 {
+		t.Errorf("identity route %d upgrade configs = %v, want none", i, got)
+	}
+	if got, want := r.GetRequestHeadersToRemove(), []string{domain.GatewayToolStreamDeadlineHeader}; !slices.Equal(got, want) {
+		t.Errorf("identity route %d request_headers_to_remove = %v, want %v", i, got, want)
+	}
+	js := compactJSON(t, r)
+	for _, w := range []string{
+		`"` + domain.GatewayToolSessionIDKey + `":"` + shapesKernelSID + `"`,
+		`"` + domain.GatewayToolOwnerSubKey + `":"` + shapesKernelSub + `"`,
+		want[i].mark,
+	} {
+		if !strings.Contains(js, w) {
+			t.Errorf("identity route %d does not carry %s:\n%s", i, w, js)
 		}
-		if got := r.GetRoute().GetTimeout().AsDuration(); got != 30*time.Second {
-			t.Errorf("identity route %d timeout = %v, want 30s", i, got)
+	}
+	absent := []string{domain.GatewayToolLandingURLKey, `"disabled"`}
+	for j, other := range want {
+		if j != i {
+			absent = append(absent, other.mark)
 		}
-		if got := r.GetRoute().GetUpgradeConfigs(); len(got) != 0 {
-			t.Errorf("identity route %d upgrade configs = %v, want none", i, got)
+	}
+	for _, a := range absent {
+		if strings.Contains(js, a) {
+			t.Errorf("identity route %d carries %s:\n%s", i, a, js)
 		}
-		if got, want := r.GetRequestHeadersToRemove(), []string{domain.GatewayToolStreamDeadlineHeader}; !slices.Equal(got, want) {
-			t.Errorf("identity route %d request_headers_to_remove = %v, want %v", i, got, want)
-		}
-		js := compactJSON(t, r)
-		for _, want := range []string{
-			`"` + domain.GatewayToolSessionIDKey + `":"` + shapesKernelSID + `"`,
-			`"` + domain.GatewayToolOwnerSubKey + `":"` + shapesKernelSub + `"`,
-			extra[i],
-		} {
-			if !strings.Contains(js, want) {
-				t.Errorf("identity route %d does not carry %s:\n%s", i, want, js)
-			}
-		}
-		for _, absent := range []string{extra[1-i], domain.GatewayToolLandingURLKey, `"disabled"`} {
-			if strings.Contains(js, absent) {
-				t.Errorf("identity route %d carries %s:\n%s", i, absent, js)
-			}
-		}
+	}
+}
+
+// assertDecodedKernelStatusRoute checks that the kernel status route's
+// method match and its own CORS policy decode into the Envoy types: GET and
+// the preflight only, and the workspace origin alone, without credentials.
+func assertDecodedKernelStatusRoute(t *testing.T, r *routev3.Route) {
+	t.Helper()
+	hs := r.GetMatch().GetHeaders()
+	if len(hs) != 1 || hs[0].GetName() != ":method" || hs[0].GetStringMatch().GetSafeRegex().GetRegex() != "^(GET|OPTIONS)$" {
+		t.Errorf("kernel status route header matchers = %v, want :method GET or OPTIONS", hs)
+	}
+	var cors corsv3.CorsPolicy
+	if err := r.GetTypedPerFilterConfig()["envoy.filters.http.cors"].UnmarshalTo(&cors); err != nil {
+		t.Fatalf("kernel status route CORS policy: %v", err)
+	}
+	origins := cors.GetAllowOriginStringMatch()
+	if len(origins) != 1 || origins[0].GetExact() != testOrigin {
+		t.Errorf("kernel status route CORS origins = %v, want exactly %s", origins, testOrigin)
+	}
+	if cors.GetAllowMethods() != "GET, OPTIONS" || cors.GetAllowHeaders() != "authorization, dpop" ||
+		cors.GetExposeHeaders() != "" || cors.GetAllowCredentials().GetValue() {
+		t.Errorf("kernel status route CORS policy = %v, want GET with the token and its proof, nothing exposed, no credentials", &cors)
 	}
 }
 

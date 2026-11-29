@@ -97,6 +97,26 @@ const (
 	gatewayToolCallbackResponseCode = "FOUND"
 )
 
+// The identity host's kernel status route, the one route on a tool
+// session's hosts that a browser on the workspace origin may read
+// cross-origin. The workspace calls it with the owner's DPoP-bound token,
+// never a cookie, and it answers only whether the kernel is signed in.
+const (
+	// gatewayToolKernelStatusMethods must match the whole :method value: a
+	// read and its preflight. OPTIONS is there for the CORS filter, which
+	// answers a preflight only on a request that matches a route; any other
+	// method falls through to the catch-all, which admits no cross-origin
+	// read.
+	gatewayToolKernelStatusMethods = "^(GET|OPTIONS)$"
+	// gatewayToolKernelStatusCORSAllowMethods is the read alone, plus the
+	// preflight itself.
+	gatewayToolKernelStatusCORSAllowMethods = "GET, OPTIONS"
+	// gatewayToolKernelStatusCORSAllowHeaders are the bearer token and its
+	// DPoP proof, the only credential the route admits. No response header
+	// is exposed: the body's signed-in flag is all the workspace reads.
+	gatewayToolKernelStatusCORSAllowHeaders = "authorization, dpop"
+)
+
 // The context extensions a tool route hands the verifier with every check.
 // They are a contract with the verifier, which allows a request only when its
 // verified caller is the owner named here of the session named here.
@@ -112,8 +132,9 @@ const (
 	GatewayToolLandingURLKey = "tool_landing_url"
 	// GatewayToolLandingPathKey names the path on the identity host that a
 	// sign-in code redeemed there sends the browser to, in place of the URL
-	// the code arrived on. Only the identity host's catch-all route carries
-	// it.
+	// the code arrived on. Only the identity host's popup login route, which
+	// lands a code on itself, and its catch-all route, which lands one on
+	// the kernel's login, carry it.
 	GatewayToolLandingPathKey = "tool_landing_path"
 	// GatewayToolCookieOnlyKey, set to "true", tells the verifier that the
 	// route admits a request by its session cookie alone and never looks
@@ -125,6 +146,12 @@ const (
 	// be looked up or spent as one. Sign-in codes otherwise travel as
 	// "__allodium_code".
 	GatewayToolCookieOnlyKey = "tool_cookie_only"
+	// GatewayToolKernelStatusKey, set to "true", tells the verifier that the
+	// route is the identity host's kernel status: it admits a request by
+	// the owner's verified DPoP-bound token alone, never by a cookie or a
+	// sign-in code, and forwards no credential. Only that one route carries
+	// it.
+	GatewayToolKernelStatusKey = "tool_kernel_status"
 )
 
 // ToolUpstream is one tool session the gateway routes to: the session ID that
@@ -146,6 +173,17 @@ type routeFilters struct {
 }
 
 func (*routeFilters) isRouteFilterConfig() {}
+
+// kernelStatusRouteFilters is keyed like routeFilters plus the CORS filter,
+// and used only on the identity host's kernel status route: the same
+// ext_authz check, and a CORS policy of its own, since the identity host
+// carries none.
+type kernelStatusRouteFilters struct {
+	ExtAuthz extAuthzPerRoute `json:"envoy.filters.http.ext_authz"`
+	CORS     corsPolicy       `json:"envoy.filters.http.cors"`
+}
+
+func (*kernelStatusRouteFilters) isRouteFilterConfig() {}
 
 // extAuthzPerRoute keeps the listener's ext_authz check on and adds context
 // extensions to it. It has no way to disable the check.
@@ -241,13 +279,16 @@ func toolSessionRuns(tools []ToolUpstream) [][]ToolUpstream {
 // appendGatewayTools adds one virtual host and one cluster per tool session,
 // each followed by the identity host and its cluster for a session with a
 // kernel identity, and then the callback host when any session has one.
+// workspaceOrigin is the one origin besides the tool host itself that may
+// frame a tool host, and the one origin the identity host's kernel status
+// route admits cross-origin.
 func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain, workspaceOrigin string, tools []ToolUpstream) ([]virtualHost, []cluster) {
 	var callbacks []route
 	for _, t := range tools {
 		vhs = append(vhs, gatewayToolVirtualHost(domain, workspaceOrigin, t))
 		clusters = append(clusters, gatewayCluster(gatewayToolHostPrefix+t.SessionID, t.Host, t.Port))
 		if t.hasIdentity() {
-			vhs = append(vhs, gatewayToolIdentityVirtualHost(domain, t))
+			vhs = append(vhs, gatewayToolIdentityVirtualHost(domain, workspaceOrigin, t))
 			clusters = append(clusters, gatewayCluster(ToolIdentityHostPrefix+t.SessionID, t.Host, t.IdentityPort))
 			callbacks = append(callbacks, gatewayToolCallbackRoute(domain, t.SessionID))
 		}
@@ -319,40 +360,84 @@ func gatewayToolLandingURL(domain, sessionID string) string {
 }
 
 // gatewayToolIdentityVirtualHost answers exactly k-<id>.<domain> and routes
-// all of it to the session's identity container. Like the tool host it
-// carries no CORS policy, and both its routes keep the same ext_authz check,
-// so only a request with the owner's cookie for this host reaches the
-// container. No origin may frame it, not even its own: it only redirects
-// and answers short statuses. The container sends the same frame headers on
-// its own responses.
+// all of it to the session's identity container. Every route keeps the
+// ext_authz check, so only the session's owner reaches the container: by
+// the owner's cookie for this host, or a sign-in code, on every route but
+// the kernel status, which admits by the owner's DPoP-bound token alone.
+// The host itself carries no CORS policy. The status route is the one route
+// a browser on workspaceOrigin may read cross-origin, and it answers only
+// whether the kernel is signed in. No origin may frame the host, not even
+// its own: it only redirects and answers short pages and statuses. The
+// container sends the same frame headers on its own responses.
 //
-// Neither route caps how long a stream lasts: each has a request timeout,
-// and neither upgrades to a websocket. Both strip the stream deadline the
-// verifier sets, which only the tool route reads.
+// No route caps how long a stream lasts: each has a request timeout, and
+// none upgrades to a websocket. All strip the stream deadline the verifier
+// sets, which only the tool route reads.
 //
-// The kernel callback comes first and is cookie-only, so the IdP's "code"
-// passes through to the container. Every other path may redeem a sign-in
-// code, the one chained from the tool host among them, and lands it on the
-// kernel's login on this same host.
-func gatewayToolIdentityVirtualHost(domain string, t ToolUpstream) virtualHost {
+// The kernel status comes first, for GET and its preflight only. The
+// kernel callback follows and is cookie-only, so the IdP's "code" passes
+// through to the container. The popup login, which the workspace opens in
+// a top-level window beside a framed tool, lands a sign-in code redeemed on
+// it back on itself. Every other path may redeem a sign-in code, the one
+// chained from the tool host among them, and lands it on the kernel's login
+// on this same host.
+func gatewayToolIdentityVirtualHost(domain, workspaceOrigin string, t ToolUpstream) virtualHost {
 	name := ToolIdentityHostPrefix + t.SessionID
-	callback := route{
-		Match:                  routeMatch{Path: ToolKernelCallbackPath},
-		Action:                 &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
-		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
-		TypedPerFilterConfig:   gatewayToolRouteFilters(t, map[string]string{GatewayToolCookieOnlyKey: "true"}),
-	}
-	rest := route{
-		Match:                  routeMatch{Prefix: "/"},
-		Action:                 &routeAction{Cluster: name, Timeout: gatewayToolIdentityTimeout},
-		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
-		TypedPerFilterConfig:   gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelLoginPath}),
-	}
+	status := gatewayToolIdentityRoute(t,
+		routeMatch{
+			Path:    ToolKernelStatusPath,
+			Headers: []headerMatcher{{Name: ":method", StringMatch: regexStringMatch{SafeRegex: regexMatcher{Regex: gatewayToolKernelStatusMethods}}}},
+		},
+		gatewayToolKernelStatusFilters(t, workspaceOrigin))
+	callback := gatewayToolIdentityRoute(t, routeMatch{Path: ToolKernelCallbackPath},
+		gatewayToolRouteFilters(t, map[string]string{GatewayToolCookieOnlyKey: "true"}))
+	popupLogin := gatewayToolIdentityRoute(t, routeMatch{Path: ToolKernelPopupLoginPath},
+		gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelPopupLoginPath}))
+	rest := gatewayToolIdentityRoute(t, routeMatch{Prefix: "/"},
+		gatewayToolRouteFilters(t, map[string]string{GatewayToolLandingPathKey: ToolKernelLoginPath}))
 	return virtualHost{
 		Name:                 name,
 		Domains:              []string{name + "." + domain},
-		Routes:               []route{callback, rest},
+		Routes:               []route{status, callback, popupLogin, rest},
 		ResponseHeadersToAdd: gatewayFrameHeaders(gatewayToolIdentityFrameAncestors, gatewayToolIdentityFrameOptions),
+	}
+}
+
+// gatewayToolIdentityRoute is one route of t's identity host: match to the
+// identity container, within the identity timeout, stripping the stream
+// deadline, with filters as its per-filter config.
+func gatewayToolIdentityRoute(t ToolUpstream, match routeMatch, filters routeFilterConfig) route {
+	return route{
+		Match:                  match,
+		Action:                 &routeAction{Cluster: ToolIdentityHostPrefix + t.SessionID, Timeout: gatewayToolIdentityTimeout},
+		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
+		TypedPerFilterConfig:   filters,
+	}
+}
+
+// gatewayToolKernelStatusFilters keeps the ext_authz check on the kernel
+// status route, marked so the verifier admits the owner's DPoP-bound token
+// there and nothing else, and gives the route a CORS policy admitting
+// workspaceOrigin and no other origin.
+func gatewayToolKernelStatusFilters(t ToolUpstream, workspaceOrigin string) *kernelStatusRouteFilters {
+	return &kernelStatusRouteFilters{
+		ExtAuthz: gatewayToolExtAuthz(t, map[string]string{GatewayToolKernelStatusKey: "true"}),
+		CORS:     gatewayToolKernelStatusCORSPolicy(workspaceOrigin),
+	}
+}
+
+// gatewayToolKernelStatusCORSPolicy admits the workspace origin only, to a
+// GET with the bearer token and its DPoP proof, and exposes no response
+// header. Credentials stay off: the route admits no cookie, so there is
+// nothing ambient for a cross-origin request to carry along.
+func gatewayToolKernelStatusCORSPolicy(workspaceOrigin string) corsPolicy {
+	return corsPolicy{
+		Type:                   gatewayCORSTypeURL,
+		AllowOriginStringMatch: []stringMatch{{Exact: workspaceOrigin}},
+		AllowMethods:           gatewayToolKernelStatusCORSAllowMethods,
+		AllowHeaders:           gatewayToolKernelStatusCORSAllowHeaders,
+		AllowCredentials:       false,
+		MaxAge:                 gatewayCORSMaxAge,
 	}
 }
 
@@ -369,15 +454,21 @@ func gatewayToolRequestHeadersToRemove() []string {
 // plus the extra extensions that tell it what the route does with a sign-in
 // code.
 func gatewayToolRouteFilters(t ToolUpstream, extra map[string]string) *routeFilters {
+	return &routeFilters{ExtAuthz: gatewayToolExtAuthz(t, extra)}
+}
+
+// gatewayToolExtAuthz is the ext_authz check of one of t's routes: the
+// session and its owner, plus extra.
+func gatewayToolExtAuthz(t ToolUpstream, extra map[string]string) extAuthzPerRoute {
 	ext := map[string]string{
 		GatewayToolSessionIDKey: t.SessionID,
 		GatewayToolOwnerSubKey:  t.OwnerSub,
 	}
 	maps.Copy(ext, extra)
-	return &routeFilters{ExtAuthz: extAuthzPerRoute{
+	return extAuthzPerRoute{
 		Type:          gatewayExtAuthzPerRouteTypeURL,
 		CheckSettings: checkSettings{ContextExtensions: ext},
-	}}
+	}
 }
 
 // gatewayToolCallbackVirtualHost answers exactly

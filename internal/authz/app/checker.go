@@ -88,9 +88,10 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 // Check decides req. It never returns an error: every failure, including an
 // unavailable dependency, is a deny.
 //
-// A tool host request is decided by its session cookie alone and never
-// reaches the DPoP checks: their allow forwards the user's token, and a tool
-// host is a pod that runs user code.
+// A tool host request is decided on the tool path and never reaches the
+// DPoP allow: it forwards the user's token, and a tool host is a pod that
+// runs user code. The tool path verifies DPoP credentials on the kernel
+// status route alone, and forwards none.
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
 	if domain.IsToolRequest(req) {
 		return c.checkTool(ctx, req)

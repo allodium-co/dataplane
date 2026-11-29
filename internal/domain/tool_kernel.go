@@ -48,6 +48,18 @@ const (
 	// error) and state on the identity host, bounced there from the
 	// callback host.
 	ToolKernelCallbackPath = ToolKernelPathPrefix + "callback"
+	// ToolKernelPopupLoginPath starts a sign-in of the kernel alone, from a
+	// top-level window the workspace opens beside a framed tool: the
+	// identity container answers it like ToolKernelLoginPath, but the
+	// sign-in ends on a short page on the identity host that says whether
+	// the kernel is signed in and closes itself where the browser allows,
+	// never on the tool. A sign-in code redeemed on this path lands on it.
+	ToolKernelPopupLoginPath = ToolKernelPathPrefix + "popup-login"
+	// ToolKernelStatusPath answers whether the kernel is signed in, and
+	// nothing else. The workspace reads it with the owner's DPoP-bound
+	// token, never a cookie, because the popup's opener cannot watch the
+	// popup: the identity host isolates its opener.
+	ToolKernelStatusPath = ToolKernelPathPrefix + "status"
 
 	// ToolKernelCallbackHostLabel is the first DNS label of the one host
 	// under the gateway domain that the IdP redirects a kernel's

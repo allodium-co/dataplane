@@ -40,6 +40,13 @@ import (
 // that is refused gets a page telling the workspace there is no session,
 // so it can open the tool in a window of its own instead.
 //
+// One route on the identity host is decided the other way round: the
+// kernel status route, which the workspace reads to learn whether the
+// kernel has signed in. It takes the owner's DPoP credentials, verified as
+// on a warehouse, never a cookie or a sign-in code, and forwards no
+// credential at all, so the identity container learns nothing but that the
+// owner asked.
+//
 // A session ends with its tool session without being deleted: once the
 // tool's route is gone Envoy never asks about that host again, and a session
 // is bound to its sid, which is never reused, so no later route accepts it.
@@ -128,6 +135,12 @@ const (
 	ReasonToolSessionIdle     Reason = "tool_session_idle"
 	ReasonToolLandingPathBad  Reason = "tool_landing_path_invalid"
 	ReasonToolLandingURLBad   Reason = "tool_landing_url_invalid"
+	// ReasonToolKernelStatusBad is a kernel status route that also names a
+	// landing or admits by cookie, which the route renderer never writes.
+	ReasonToolKernelStatusBad Reason = "tool_kernel_status_route_invalid"
+	// ReasonToolKernelStatusMethod is a request to the kernel status route
+	// other than a plain GET.
+	ReasonToolKernelStatusMethod Reason = "tool_kernel_status_method"
 )
 
 // ToolRoute is what Envoy's route vouches for: the session the host serves
@@ -148,6 +161,10 @@ type ToolRoute struct {
 	// CookieOnly marks a route that admits by session cookie alone: a
 	// sign-in code is never looked for, let alone spent, on it.
 	CookieOnly bool
+	// KernelStatus marks the identity host's kernel status route, decided
+	// by the owner's DPoP credentials instead of a cookie or a sign-in code.
+	// It names no landing and is not cookie-only.
+	KernelStatus bool
 }
 
 // ToolGrant is what a sign-in code was issued for: one session, one user.
@@ -194,7 +211,7 @@ func IsToolRequest(req Request) bool {
 // a tool route sets.
 func hasToolExtension(req Request) bool {
 	return req.ToolSessionID != "" || req.ToolOwnerSub != "" || req.ToolLandingPath != "" ||
-		req.ToolLandingURL != "" || req.ToolCookieOnly
+		req.ToolLandingURL != "" || req.ToolCookieOnly || req.ToolKernelStatus
 }
 
 // PrecheckTool runs the checks that need no store: the route's extensions,
@@ -202,17 +219,18 @@ func hasToolExtension(req Request) bool {
 // Origin a state-changing request must carry.
 func PrecheckTool(req Request) (ToolRoute, error) {
 	route := ToolRoute{
-		SessionID:   req.ToolSessionID,
-		OwnerSub:    req.ToolOwnerSub,
-		LandingPath: req.ToolLandingPath,
-		LandingURL:  req.ToolLandingURL,
-		CookieOnly:  req.ToolCookieOnly,
+		SessionID:    req.ToolSessionID,
+		OwnerSub:     req.ToolOwnerSub,
+		LandingPath:  req.ToolLandingPath,
+		LandingURL:   req.ToolLandingURL,
+		CookieOnly:   req.ToolCookieOnly,
+		KernelStatus: req.ToolKernelStatus,
 	}
 	if err := route.validate(); err != nil {
 		return ToolRoute{}, err
 	}
-	if !route.servesHost(req.Host) {
-		return ToolRoute{}, NewError(ReasonToolHostMismatch, "host is not the route's tool or identity host")
+	if err := route.checkHost(req.Host); err != nil {
+		return ToolRoute{}, err
 	}
 	if err := route.checkLandingURL(req.Host); err != nil {
 		return ToolRoute{}, err
@@ -223,13 +241,26 @@ func PrecheckTool(req Request) (ToolRoute, error) {
 	return route, nil
 }
 
-// servesHost reports whether host is this route's session's tool host or
-// identity host, under any domain: Envoy matched the whole name to the
-// route's exact virtual host.
-func (r ToolRoute) servesHost(host string) bool {
-	host = strings.ToLower(host)
-	return strings.HasPrefix(host, toolHostPrefix+r.SessionID+".") ||
-		strings.HasPrefix(host, toolIdentityHostPrefix+r.SessionID+".")
+// checkHost requires host to be this route's session's tool host or
+// identity host, and the identity host alone for the kernel status route.
+// The route renderer puts that route nowhere else, and every path on the
+// tool host belongs to the notebook, whose script runs on that origin, so
+// a kernel status mark there is a misrendered route and is refused.
+func (r ToolRoute) checkHost(host string) error {
+	if !r.onHost(toolHostPrefix, host) && !r.onHost(toolIdentityHostPrefix, host) {
+		return NewError(ReasonToolHostMismatch, "host is not the route's tool or identity host")
+	}
+	if r.KernelStatus && !r.onHost(toolIdentityHostPrefix, host) {
+		return NewError(ReasonToolHostMismatch, "kernel status is served on the identity host alone")
+	}
+	return nil
+}
+
+// onHost reports whether host is prefix+sid of this route's session, under
+// any domain: Envoy matched the whole name to the route's exact virtual
+// host.
+func (r ToolRoute) onHost(prefix, host string) bool {
+	return strings.HasPrefix(strings.ToLower(host), prefix+r.SessionID+".")
 }
 
 func (r ToolRoute) validate() error {
@@ -241,7 +272,20 @@ func (r ToolRoute) validate() error {
 	case !ValidToolSessionID(r.SessionID):
 		return NewError(ReasonToolSessionIDBad, "tool route's session ID is not a host label")
 	}
+	if err := r.validateKernelStatus(); err != nil {
+		return err
+	}
 	return r.validateLandingPath()
+}
+
+// validateKernelStatus refuses a kernel status route that also names a
+// landing or is cookie-only: the route would be decided one way and
+// rendered for another, so neither is safe to pick.
+func (r ToolRoute) validateKernelStatus() error {
+	if r.KernelStatus && (r.LandingPath != "" || r.LandingURL != "" || r.CookieOnly) {
+		return NewError(ReasonToolKernelStatusBad, "kernel status route names a landing or is cookie-only")
+	}
+	return nil
 }
 
 // validateLandingPath checks the landing path on its own; the landing URL
@@ -703,6 +747,39 @@ func ToolAllow(subject, otherCookies string, left time.Duration) Decision {
 	return d
 }
 
+// CheckToolKernelStatusMethod requires a kernel status request to be a
+// plain GET. A CORS preflight is answered by Envoy before it asks the
+// verifier, so an OPTIONS that gets here is refused like any other method.
+func CheckToolKernelStatusMethod(req Request) error {
+	if req.Method != "GET" || req.Upgrade != "" {
+		return NewError(ReasonToolKernelStatusMethod, "kernel status is read by a plain GET alone")
+	}
+	return nil
+}
+
+// CheckToolKernelStatusOwner requires the verified token to be the route's
+// owner's. The route is authoritative: a valid token of anyone else learns
+// nothing about whose session this is or whether its kernel signed in.
+func CheckToolKernelStatusOwner(token AccessToken, route ToolRoute) error {
+	if token.Subject != route.OwnerSub {
+		return NewError(ReasonToolOwnerMismatch, "access token belongs to another user")
+	}
+	return nil
+}
+
+// ToolKernelStatusAllow is the Decision for the owner's verified request to
+// the kernel status route. It forwards no credential and sets no header:
+// the identity container answers whether its kernel is signed in from its
+// own state, so the token, the proof, the session cookie and every Trino
+// credential are stripped.
+func ToolKernelStatusAllow(subject string) Decision {
+	return Decision{
+		Allow:         true,
+		Subject:       subject,
+		RemoveHeaders: append(append([]string(nil), toolCredentialHeaders...), "cookie"),
+	}
+}
+
 // ToolRedirect is the answer to a redeemed sign-in code: a 302 to the
 // sign-in's location, setting the session cookie for the request's host,
 // partitioned for a framed sign-in. The location never carries the code
@@ -723,15 +800,18 @@ func ToolRedirect(subject string, s ToolSignIn, sessionID string) Decision {
 }
 
 // ToolDeny is the Decision for a tool host request that failed with err. A
-// store outage is a 503, which says nothing about any session. Every other
-// failure is the same 403, whatever its cause, so a refusal reveals neither
-// whose host it is nor whether a session or code exists; the cause goes to
-// Cause for the log. An error without a Reason is still a 403 (fail closed).
+// dependency outage, the session store's or, on the kernel status route,
+// the key source's or the replay store's, is a 503 under its own reason,
+// which says nothing about any session. Every other failure is the same
+// 403, whatever its cause, a credential problem included, so a refusal
+// reveals neither whose host it is nor whether a session or code exists
+// and never challenges for a credential; the cause goes to Cause for the
+// log. An error without a Reason is still a 403 (fail closed).
 func ToolDeny(err error) Decision {
 	cause := ReasonOf(err)
 	reason := ReasonToolAccessDenied
-	if cause == ReasonToolStoreUnavailable {
-		reason = ReasonToolStoreUnavailable
+	if cause.Status() == statusServiceUnavailable {
+		reason = cause
 	}
 	return Decision{
 		Status:          reason.Status(),

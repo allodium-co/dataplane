@@ -87,8 +87,9 @@ func (c *Checker) IssueSignInCode(ctx context.Context, subject, sessionID string
 	return code, nil
 }
 
-// checkTool decides a tool host request. It never looks at the request's
-// Authorization or DPoP headers, and its allow forwards no credential. A
+// checkTool decides a tool host request. Its allow forwards no credential.
+// Only the kernel status route looks at the request's Authorization and
+// DPoP headers; every other route is decided by sign-in code or cookie. A
 // refused framed navigation gets the page that tells the workspace, the
 // configured allowed origin, that there is no session.
 func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Decision {
@@ -104,10 +105,35 @@ func (c *Checker) decideTool(ctx context.Context, req domain.Request) domain.Dec
 	if c.tools == nil {
 		return domain.ToolDeny(domain.NewError(domain.ReasonToolDisabled, "tool sessions are not enabled"))
 	}
+	if route.KernelStatus {
+		return c.kernelStatus(ctx, req, route)
+	}
 	if route.CookieOnly {
 		return c.resumeSession(ctx, req, route)
 	}
 	return c.signInOrResume(ctx, req, route)
+}
+
+// kernelStatus decides a request on the identity host's kernel status
+// route, which the workspace reads with the owner's DPoP credentials. It
+// runs the same verification as a warehouse request, the replay claim
+// included, then requires the token to be the route's owner's. It never
+// reads the cookie or looks for a sign-in code, so a code in the query is
+// left unspent, and it syncs no catalog identity: nothing it allows reaches
+// Polaris. Every refusal is the tool host's 403, never a challenge, and a
+// key source or replay store outage its 503.
+func (c *Checker) kernelStatus(ctx context.Context, req domain.Request, route domain.ToolRoute) domain.Decision {
+	if err := domain.CheckToolKernelStatusMethod(req); err != nil {
+		return domain.ToolDeny(err)
+	}
+	token, err := c.verify(ctx, req)
+	if err == nil {
+		err = domain.CheckToolKernelStatusOwner(token, route)
+	}
+	if err != nil {
+		return domain.ToolDeny(err)
+	}
+	return domain.ToolKernelStatusAllow(route.OwnerSub)
 }
 
 // signInOrResume decides a request on a route that redeems sign-in codes.
