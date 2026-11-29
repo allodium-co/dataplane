@@ -15,6 +15,10 @@
 # notebook code reaches it through `import allodium`. Both containers import
 # the package from /opt/allodium/python.
 #
+# The editor wears the Allodium workspace's palette and fonts: theme/ holds
+# the marimo user config start.sh seeds and the CSS it names, generated from
+# the workspace's design tokens by theme/regenerate.py.
+#
 # Build & load into kind, with the other data-plane images, at the checkout's
 # commit tag:
 #   make build-dataplane-images
@@ -38,6 +42,11 @@ COPY --chmod=0755 start.sh /opt/allodium/start.sh
 # so it needs no packaging metadata and is the same tree the tests import.
 COPY python/ /opt/allodium/python/
 ENV PYTHONPATH=/opt/allodium/python
+
+# The marimo theme: the config start.sh copies to marimo's user config path,
+# and the CSS that config names by this absolute path. Read-only here; marimo
+# saves settings to the copy under HOME.
+COPY --chmod=0644 theme/marimo.toml theme/allodium.css /opt/allodium/marimo/
 
 # The uid the agent's pod securityContext runs as; USER by number, so a
 # runAsNonRoot check can verify it without resolving a name.
