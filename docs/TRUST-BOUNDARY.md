@@ -49,6 +49,19 @@ not by a promise to behave:
 - The **data-path trust root is your own IdP.** Data access is authorized by
   tokens from your identity provider, verified in the data plane.
 
+**Rendered, never received.** The workspace app is served by the control
+plane, but it runs in your user's browser, and the browser fetches query
+results, catalog metadata and notebooks from the data plane directly, through
+the gateway: the workspace calls `<service>.<domain>`, whose CORS policy admits
+the workspace's origin and no other, and a notebook opens at its own tool host
+behind the same gateway. The control plane doesn't proxy any of it, and its
+servers never receive, store or log it. Query text is your data too. Today the
+SQL editor keeps its history and worksheets in the browser's local storage,
+and hands a query to another page through the browser's session storage, never
+in a URL; Trino keeps recent queries in the coordinator's memory, in your
+cluster. What you trust us with is the code: the workspace's JavaScript is
+ours, served from our domain, and it sees what it renders, as any web UI does.
+
 In the data plane, browser traffic has **one entry point: the auth gateway.**
 It checks every request's access token, and the DPoP proof that binds the
 token to the browser holding its key, before routing the request to a
@@ -349,9 +362,10 @@ and data residency all apply).
 
 The correct, complete statement is:
 
-> **No query data, no query results, no table/catalog metadata, no catalog
-> grants, no storage credentials — but yes, user identities and management
-> actions, as any managed control plane must.**
+> **No query data, query results, query text or history, table/catalog
+> metadata, catalog grants or storage credentials, in our storage, logs or
+> transit — but yes, user identities and management actions, as any managed
+> control plane must.**
 
 ## Why you can believe it: it is source-available and testable
 
