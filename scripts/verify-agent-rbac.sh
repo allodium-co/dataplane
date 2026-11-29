@@ -94,15 +94,19 @@ fi
 # ── Live: ops that MUST be denied ────────────────────────────────────────────
 section "Live: denied out-of-scope ops (expect: no)"
 
+# An optional fourth argument names a subresource. It has to go through
+# --subresource: kubectl reads "pods/exec" as the pod named exec, which an
+# agent that may create pods is always allowed.
 check_denied() {
-  local verb="$1" resource="$2" ns="${3:-}"
+  local verb="$1" resource="$2" ns="${3:-}" sub="${4:-}"
   local args=("$verb" "$resource")
   [ -n "$ns" ] && args+=(-n "$ns") || args+=(--all-namespaces)
+  [ -n "$sub" ] && args+=(--subresource="$sub")
   if kubectl auth can-i "${args[@]}" \
        --as="system:serviceaccount:${NS}:${SA}" >/dev/null 2>&1; then
-    fail "can-i $verb $resource ${ns:+(ns=$ns)}  (expected: no)"
+    fail "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)}  (expected: no)"
   else
-    pass "can-i $verb $resource ${ns:+(ns=$ns)} → denied"
+    pass "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)} → denied"
   fi
 }
 
@@ -141,7 +145,7 @@ done
 for verb in get list watch create delete patch update; do
   check_denied "$verb" secrets "$NS"
 done
-check_denied create pods/exec "$NS"
+check_denied create pods "$NS" exec
 
 # TenantSpec is cluster-scoped; agent must NOT be able to read it
 check_denied get "tenantspecs.lakehouse.allodium.dev"
