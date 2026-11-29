@@ -203,7 +203,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	if err != nil {
 		return executor.Config{}, fmt.Errorf("invalid TOOL_CATALOG: %w", err)
 	}
-	queryLogCollectorURL, err := envHTTPURL(getenv, "QUERY_LOG_COLLECTOR_URL")
+	queryLog, err := loadQueryLogURLs(getenv)
 	if err != nil {
 		return executor.Config{}, err
 	}
@@ -215,7 +215,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		TrinoImage:           getenv("TRINO_IMAGE"),
 		// Where warehouse coordinators post their completed queries. Unset
 		// leaves the query log off and warehouses rendered without it.
-		QueryLogCollectorURL: queryLogCollectorURL,
+		QueryLogCollectorURL: queryLog.collector,
 		IcebergRestURL:       getenv("ICEBERG_REST_URL"),
 		// The agent gets only the name and keys of the catalog credentials
 		// Secret and puts secretKeyRefs to them into the compute pods; it
@@ -285,6 +285,9 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// The workspace UI's origin, the one origin the gateway's CORS
 		// policy admits. Validated when the routes are rendered.
 		GatewayWorkspaceOrigin: getenv("GATEWAY_WORKSPACE_ORIGIN"),
+		// The query-log reader the gateway serves as query-log.<domain>.
+		// Unset leaves the query log out of the gateway.
+		GatewayQueryLogURL: queryLog.gatewayReader,
 		// The tools users may start sessions of, as the agent chart renders
 		// them. Unset offers none. Each entry is checked when a session asks
 		// for it, so a bad entry fails that tool's sessions, not startup.
@@ -347,11 +350,35 @@ func envPullPolicy(getenv func(string) string, key string) (string, error) {
 	return v, nil
 }
 
+// queryLogURLs are the two in-cluster query-log URLs the agent hands on: the
+// Collector warehouses post their completed queries to, and the reader the
+// gateway routes the workspace's reads to.
+type queryLogURLs struct {
+	collector     string
+	gatewayReader string
+}
+
+// loadQueryLogURLs reads QUERY_LOG_COLLECTOR_URL and GATEWAY_QUERY_LOG_URL,
+// both optional and both an error at startup when malformed.
+func loadQueryLogURLs(getenv func(string) string) (queryLogURLs, error) {
+	var urls queryLogURLs
+	var err error
+	if urls.collector, err = envHTTPURL(getenv, "QUERY_LOG_COLLECTOR_URL"); err != nil {
+		return queryLogURLs{}, err
+	}
+	if urls.gatewayReader, err = envHTTPURL(getenv, "GATEWAY_QUERY_LOG_URL"); err != nil {
+		return queryLogURLs{}, err
+	}
+	return urls, nil
+}
+
 // envHTTPURL reads an optional env var holding an absolute http or https URL
 // with a host. Unset or empty is returned as empty. Anything else is an error
-// at startup: the agent only hands such a URL to the pods it creates and never
-// dials it, so a bad value would otherwise show up only as those pods failing
-// to reach it, for QUERY_LOG_COLLECTOR_URL as query-log events silently dropped.
+// at startup: the agent only hands such a URL on, to the pods it creates or
+// the gateway's routes, and never dials it, so a bad value would otherwise
+// show up only far from its cause: for QUERY_LOG_COLLECTOR_URL as query-log
+// events silently dropped, for GATEWAY_QUERY_LOG_URL as a query history the
+// workspace cannot reach.
 func envHTTPURL(getenv func(string) string, key string) (string, error) {
 	v := getenv(key)
 	if v == "" {

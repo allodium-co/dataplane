@@ -42,7 +42,7 @@ func render(t *testing.T, ups []WarehouseUpstream) (decoded, []string) {
 
 func renderWithCatalog(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (decoded, []string) {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog, nil)
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestRenderGatewayRoutes_WithoutToolsMatchesGolden(t *testing.T) {
 	for golden, catalog := range catalogs {
 		for toolsName, ts := range tools {
 			t.Run(golden+"/"+toolsName, func(t *testing.T) {
-				out, err := RenderGatewayRoutes("lakehouse.example.com", "https://workspace.example.com", ups, catalog, ts)
+				out, err := RenderGatewayRoutes("lakehouse.example.com", "https://workspace.example.com", ups, GatewayServices{Catalog: catalog}, ts)
 				if err != nil {
 					t.Fatalf("RenderGatewayRoutes: %v", err)
 				}
@@ -371,7 +371,7 @@ func TestRenderGatewayRoutes_CatalogChangesTheVersion(t *testing.T) {
 
 func mustRender(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte) {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, catalog, nil)
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -401,7 +401,7 @@ func TestRenderGatewayRoutes_RejectsUnusableDomain(t *testing.T) {
 		strings.Repeat("a.", 95) + "com",
 	} {
 		t.Run(dom, func(t *testing.T) {
-			if _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), nil); err == nil {
+			if _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, nil); err == nil {
 				t.Errorf("RenderGatewayRoutes(%q) returned no error", dom)
 			}
 		})
@@ -476,7 +476,7 @@ func TestRenderGatewayRoutes_CORSNeverAdvertisesIdentityHeaders(t *testing.T) {
 func TestRenderGatewayRoutes_RequiresAValidWorkspaceOrigin(t *testing.T) {
 	for _, origin := range []string{"", "http://evil.example.com", "https://Acme.example.com/"} {
 		t.Run(origin, func(t *testing.T) {
-			_, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), nil)
+			_, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, nil)
 			if err == nil || !strings.Contains(err.Error(), "workspace origin") {
 				t.Errorf("RenderGatewayRoutes with origin %q: err = %v, want a workspace origin error", origin, err)
 			}
@@ -949,7 +949,7 @@ func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, &c, nil)
+			_, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, GatewayServices{Catalog: &c}, nil)
 			if err == nil || !strings.Contains(err.Error(), "catalog upstream") {
 				t.Errorf("RenderGatewayRoutes with catalog %+v: err = %v, want a catalog upstream error", c, err)
 			}
@@ -964,7 +964,7 @@ func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
 func TestRenderGatewayRoutes_EveryRouteHasExactlyOneAction(t *testing.T) {
 	identity := ToolUpstream{SessionID: "kernel", OwnerSub: "user-k", Host: "t-kernel.tools.svc.cluster.local", Port: 2718, IdentityPort: 8091}
 	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
-		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(),
+		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
 		[]ToolUpstream{identity, {SessionID: "plain", OwnerSub: "user-p", Host: "t-plain.tools.svc.cluster.local", Port: 2718}})
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
@@ -1025,6 +1025,223 @@ func TestCatalogUpstream_Valid(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.up.Valid(); got != tc.want {
 				t.Errorf("%+v.Valid() = %v, want %v", tc.up, got, tc.want)
+			}
+		})
+	}
+}
+
+func testQueryLog() *QueryLogUpstream {
+	return &QueryLogUpstream{Host: "query-log-reader.dataplane.svc.cluster.local", Port: 8080}
+}
+
+// renderWithServices renders ups and tools with services, the way the agent
+// does once it knows the catalog and the query-log reader.
+func renderWithServices(t *testing.T, ups []WarehouseUpstream, services GatewayServices, tools []ToolUpstream) decoded {
+	t.Helper()
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, services, tools)
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	return decodeRender(t, out)
+}
+
+// wantQueryLogVirtualHost is the query-log virtual host written out in full,
+// so a change to its one route, a per-route config on it, or its CORS
+// policy shows up here.
+func wantQueryLogVirtualHost() map[string]any {
+	return map[string]any{
+		"name":    "query-log",
+		"domains": []any{"query-log." + testGatewayDomain},
+		"routes": []any{map[string]any{
+			"match": map[string]any{
+				"path": "/api/query-log/v1/queries",
+				"headers": []any{map[string]any{
+					"name":         ":method",
+					"string_match": map[string]any{"safe_regex": map[string]any{"regex": "^(GET|OPTIONS)$"}},
+				}},
+			},
+			"route": map[string]any{"cluster": "query-log", "timeout": "60s"},
+		}},
+		"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": map[string]any{
+			"@type":                     "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+			"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
+			"allow_methods":             "GET, OPTIONS",
+			"allow_headers":             "authorization, dpop",
+			"expose_headers":            "www-authenticate",
+			"allow_credentials":         false,
+			"max_age":                   "600",
+		}},
+	}
+}
+
+func TestRenderGatewayRoutes_QueryLogExactShape(t *testing.T) {
+	d := renderWithServices(t, []WarehouseUpstream{upstream(testWarehouseA)},
+		GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()}, []ToolUpstream{tool(testToolA)})
+
+	vhs := d.virtualHosts(t)
+	if got, want := names(vhs), []string{"wh-" + testWarehouseA, "catalog", "query-log", "t-" + testToolA}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("virtual hosts = %v, want %v", got, want)
+	}
+	if got := vhs[2]; !reflect.DeepEqual(got, wantQueryLogVirtualHost()) {
+		t.Errorf("query-log virtual host =\n%#v\nwant\n%#v", got, wantQueryLogVirtualHost())
+	}
+
+	clusters := d.clusters(t)
+	if got, want := names(clusters), []string{"wh-" + testWarehouseA, "catalog", "query-log", "t-" + testToolA}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("clusters = %v, want %v", got, want)
+	}
+	wantCluster := map[string]any{
+		"@type":             "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+		"name":              "query-log",
+		"type":              "STRICT_DNS",
+		"connect_timeout":   "5s",
+		"dns_lookup_family": "V4_ONLY",
+		"load_assignment": map[string]any{
+			"cluster_name": "query-log",
+			"endpoints": []any{map[string]any{
+				"lb_endpoints": []any{map[string]any{
+					"endpoint": map[string]any{"address": map[string]any{"socket_address": map[string]any{
+						"address":    "query-log-reader.dataplane.svc.cluster.local",
+						"port_value": float64(8080),
+					}}},
+				}},
+			}},
+		},
+	}
+	if got := clusters[2]; !reflect.DeepEqual(got, wantCluster) {
+		t.Errorf("query-log cluster =\n%#v\nwant\n%#v", got, wantCluster)
+	}
+}
+
+// The query-log host forwards GET and the preflight on exactly the read API
+// and nothing else: every other method or path, the reader's health
+// endpoint among them, matches no route, so Envoy answers 404 and the reader
+// never sees it.
+func TestRenderGatewayRoutes_QueryLogRoutesOnlyTheReadAPI(t *testing.T) {
+	d := renderWithServices(t, nil, GatewayServices{QueryLog: testQueryLog()}, nil)
+	vhs := d.virtualHosts(t)
+	if got := names(vhs); !reflect.DeepEqual(got, []string{"query-log"}) {
+		t.Fatalf("virtual hosts = %v, want only query-log", got)
+	}
+	routes := vhs[0].(map[string]any)["routes"].([]any)
+	cases := []struct {
+		method, path string
+		wantRouted   bool
+	}{
+		{method: "GET", path: "/api/query-log/v1/queries", wantRouted: true},
+		{method: "OPTIONS", path: "/api/query-log/v1/queries", wantRouted: true},
+		{method: "POST", path: "/api/query-log/v1/queries"},
+		{method: "PUT", path: "/api/query-log/v1/queries"},
+		{method: "PATCH", path: "/api/query-log/v1/queries"},
+		{method: "DELETE", path: "/api/query-log/v1/queries"},
+		{method: "HEAD", path: "/api/query-log/v1/queries"},
+		{method: "get", path: "/api/query-log/v1/queries"},
+		{method: "GET", path: "/healthz"},
+		{method: "GET", path: "/"},
+		{method: "GET", path: "/api/query-log/v1/queries/"},
+		{method: "GET", path: "/api/query-log/v1/queries/q-1"},
+		{method: "GET", path: "/api/query-log/v1/queriesx"},
+		{method: "GET", path: "/api/query-log/v1/"},
+		{method: "GET", path: "/api/catalog/v1/config"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			r := routeFor(routes, tc.method, tc.path)
+			if (r != nil) != tc.wantRouted {
+				t.Fatalf("matched route %v, want routed=%v", r, tc.wantRouted)
+			}
+			if r == nil {
+				return
+			}
+			if got := r["route"].(map[string]any)["cluster"]; got != "query-log" {
+				t.Errorf("cluster = %v, want query-log", got)
+			}
+			if cfg, ok := r["typed_per_filter_config"]; ok {
+				t.Errorf("query-log route carries per-filter config %v, want none so ext_authz checks it", cfg)
+			}
+		})
+	}
+}
+
+// Adding the query-log reader adds its virtual host and cluster and leaves
+// every other one exactly as it was; without it there is no trace of it.
+func TestRenderGatewayRoutes_QueryLogLeavesTheRestAsTheyAre(t *testing.T) {
+	ups := []WarehouseUpstream{upstream(testWarehouseB), upstream(testWarehouseA)}
+	tools := []ToolUpstream{identityTool(testToolA), tool(testToolB)}
+	for name, catalog := range map[string]*CatalogUpstream{"without the catalog": nil, "with the catalog": testCatalog()} {
+		t.Run(name, func(t *testing.T) {
+			without := renderWithServices(t, ups, GatewayServices{Catalog: catalog}, tools)
+			with := renderWithServices(t, ups, GatewayServices{Catalog: catalog, QueryLog: testQueryLog()}, tools)
+
+			withoutHosts, withoutClusters := without.allVirtualHosts(t), without.cds["resources"].([]any)
+			if slices.Contains(names(withoutHosts), "query-log") || slices.Contains(names(withoutClusters), "query-log") {
+				t.Error("a render without the query-log reader names it")
+			}
+			if got := withoutNamed(t, with.allVirtualHosts(t), "query-log"); !reflect.DeepEqual(got, withoutHosts) {
+				t.Errorf("the other virtual hosts changed with the query-log reader:\n%#v\nwant\n%#v", got, withoutHosts)
+			}
+			if got := withoutNamed(t, with.cds["resources"].([]any), "query-log"); !reflect.DeepEqual(got, withoutClusters) {
+				t.Errorf("the other clusters changed with the query-log reader:\n%#v\nwant\n%#v", got, withoutClusters)
+			}
+		})
+	}
+}
+
+// withoutNamed is items without the one named name, which must be there
+// exactly once.
+func withoutNamed(t *testing.T, items []any, name string) []any {
+	t.Helper()
+	out := make([]any, 0, len(items))
+	for _, it := range items {
+		if it.(map[string]any)["name"] != name {
+			out = append(out, it)
+		}
+	}
+	if len(out) != len(items)-1 {
+		t.Fatalf("%d items named %s in %v, want exactly one", len(items)-len(out), name, names(items))
+	}
+	return out
+}
+
+func TestRenderGatewayRoutes_QueryLogChangesTheVersion(t *testing.T) {
+	ups := []WarehouseUpstream{upstream(testWarehouseA)}
+	render := func(q *QueryLogUpstream) (rds, cds []byte) {
+		out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: testCatalog(), QueryLog: q}, nil)
+		if err != nil {
+			t.Fatalf("RenderGatewayRoutes: %v", err)
+		}
+		return out.RDS, out.CDS
+	}
+	rdsOff, cdsOff := render(nil)
+	rdsOn, cdsOn := render(testQueryLog())
+	rdsMoved, cdsMoved := render(&QueryLogUpstream{Host: "query-log-reader.other.svc.cluster.local", Port: 8080})
+
+	if versionOf(t, rdsOff) == versionOf(t, rdsOn) || versionOf(t, cdsOff) == versionOf(t, cdsOn) {
+		t.Error("adding the query-log reader kept the same version_info")
+	}
+	if versionOf(t, rdsOn) != versionOf(t, rdsMoved) {
+		t.Error("moving only the query-log reader's endpoint changed the route version, which does not name it")
+	}
+	if versionOf(t, cdsOn) == versionOf(t, cdsMoved) {
+		t.Error("moving the query-log reader's endpoint kept the same cluster version_info")
+	}
+}
+
+// An unusable query-log upstream is an error, as an unusable catalog is:
+// Envoy rejects a whole cluster update over one bad endpoint. The agent
+// drops such an upstream with a warning before it renders.
+func TestRenderGatewayRoutes_RejectsInvalidQueryLog(t *testing.T) {
+	cases := map[string]QueryLogUpstream{
+		"empty host":        {Host: "", Port: 8080},
+		"upper case":        {Host: "Query-Log-Reader.ns", Port: 8080},
+		"zero port":         {Host: "query-log-reader.ns.svc.cluster.local", Port: 0},
+		"port out of range": {Host: "query-log-reader", Port: 65536},
+	}
+	for name, q := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, GatewayServices{Catalog: testCatalog(), QueryLog: &q}, nil)
+			if err == nil || !strings.Contains(err.Error(), "query-log upstream") {
+				t.Errorf("RenderGatewayRoutes with query-log %+v: err = %v, want a query-log upstream error", q, err)
 			}
 		})
 	}

@@ -3,14 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
+	"encoding/pem"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/allodium-co/dataplane/internal/pgtest"
@@ -36,6 +45,8 @@ func TestRunUsage(t *testing.T) {
 		{"serve help", []string{"serve", "--help"}, exitOK, "-listen"},
 		{"setup help", []string{"setup", "-h"}, exitOK, "-polaris-database"},
 		{"maintain help", []string{"maintain", "-h"}, exitOK, "-retention-months"},
+		{"read help", []string{"read", "-h"}, exitOK, "QUERY_LOG_JWKS_URI"},
+		{"read without its settings", []string{"read"}, exitUsage, "QUERY_LOG_ISSUER, QUERY_LOG_AUDIENCE, QUERY_LOG_JWKS_URI"},
 		{"unknown flag", []string{"serve", "--port", "1"}, exitUsage, "flag provided but not defined"},
 		{"stray argument", []string{"maintain", "now"}, exitUsage, "unexpected arguments"},
 		{"retention not a number", []string{"maintain", "--retention-months", "twelve"}, exitUsage, "invalid value"},
@@ -193,4 +204,197 @@ func waitHealthy(t *testing.T, url string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("%s never answered 200", url)
+}
+
+// readEnv is read's token settings for an issuer whose key set is served at
+// jwksURI.
+func readEnv(jwksURI, caFile string) map[string]string {
+	return map[string]string{
+		"QUERY_LOG_ISSUER":       "https://idp.example.com/realms/acme",
+		"QUERY_LOG_AUDIENCE":     "allodium-data-plane",
+		"QUERY_LOG_JWKS_URI":     jwksURI,
+		"QUERY_LOG_JWKS_CA_FILE": caFile,
+	}
+}
+
+func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+// Settings read cannot verify a token with are refused at start-up as a
+// usage error; a CA bundle it cannot use fails the start.
+func TestReadRefusesSettingsItCannotVerifyWith(t *testing.T) {
+	libpqEnv(t, pgtest.Config(t, querylog.ReaderRole, "x", querylog.Database))
+	notPEM := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(notPEM, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(map[string]string)
+		code int
+		out  string
+	}{
+		{"no issuer", func(e map[string]string) { delete(e, "QUERY_LOG_ISSUER") }, exitUsage, "QUERY_LOG_ISSUER"},
+		{"no audience", func(e map[string]string) { delete(e, "QUERY_LOG_AUDIENCE") }, exitUsage, "QUERY_LOG_AUDIENCE"},
+		{"no jwks uri", func(e map[string]string) { delete(e, "QUERY_LOG_JWKS_URI") }, exitUsage, "QUERY_LOG_JWKS_URI"},
+		{"a plain-http jwks uri", func(e map[string]string) { e["QUERY_LOG_JWKS_URI"] = "http://idp.example.com/certs" }, exitUsage, "https"},
+		{"a CA file that is missing", func(e map[string]string) { e["QUERY_LOG_JWKS_CA_FILE"] = filepath.Join(t.TempDir(), "none.pem") }, exitFailed, ""},
+		{"a CA file without a certificate", func(e map[string]string) { e["QUERY_LOG_JWKS_CA_FILE"] = notPEM }, exitFailed, ""},
+		{"an address it cannot bind", func(e map[string]string) { e["listen"] = "256.0.0.1:1" }, exitFailed, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := readEnv("https://idp.example.com/certs", "")
+			tc.edit(env)
+			listen := env["listen"]
+			if listen == "" {
+				listen = freeAddr(t)
+			}
+			var stderr bytes.Buffer
+			if code := run(t.Context(), []string{"read", "--listen", listen}, envOf(env), &stderr); code != tc.code {
+				t.Errorf("exit %d, want %d; stderr:\n%s", code, tc.code, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.out) {
+				t.Errorf("stderr lacks %q:\n%s", tc.out, stderr.String())
+			}
+		})
+	}
+}
+
+func TestReadFailsOnBadConnectionSettings(t *testing.T) {
+	t.Setenv("PGPORT", "not-a-port")
+	env := envOf(readEnv("https://idp.example.com/certs", ""))
+	if code := run(t.Context(), []string{"read", "--listen", freeAddr(t)}, env, &bytes.Buffer{}); code != exitFailed {
+		t.Errorf("read with a bad PGPORT: exit %d, want %d", code, exitFailed)
+	}
+}
+
+// issuer is a test identity provider: a signing key whose public half is
+// served as a JWKS over TLS by a certificate only caFile trusts.
+type issuer struct {
+	key     *ecdsa.PrivateKey
+	jwksURI string
+	caFile  string
+}
+
+func newIssuer(t *testing.T) issuer {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "ES256", Use: "sig"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(set)
+	}))
+	t.Cleanup(srv.Close)
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caFile, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return issuer{key: key, jwksURI: srv.URL + "/certs", caFile: caFile}
+}
+
+// token is a DPoP access token for sub, as the gateway forwards it.
+func (i issuer) token(t *testing.T, sub string) string {
+	t.Helper()
+	claims, err := json.Marshal(map[string]any{
+		"iss": "https://idp.example.com/realms/acme", "sub": sub, "aud": "allodium-data-plane",
+		"exp": time.Now().Add(5 * time.Minute).Unix(), "typ": "DPoP", "cnf": map[string]any{"jkt": "browser-key"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: i.key},
+		(&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), "k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := signer.Sign(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := jws.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func getWithToken(t *testing.T, url, token string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, b
+}
+
+// read as its chart runs it: as query_log_reader, fetching the issuer's
+// keys over TLS trusted through the CA file, answering a user's request
+// with their stored query until SIGTERM.
+func TestReadAsTheChartRunsIt(t *testing.T) {
+	ctx := t.Context()
+	admin := pgtest.Admin(t)
+	admin.Database = ""
+	libpqEnv(t, admin)
+	if code := run(ctx, []string{"setup"}, func(k string) string { return passwords[k] }, &bytes.Buffer{}); code != exitOK {
+		t.Fatalf("setup: exit %d", code)
+	}
+	w := pgtest.MustConnect(t, querylog.WriterRole, passwords["QUERY_LOG_WRITER_PASSWORD"], querylog.Database)
+	if _, err := w.Exec(ctx, `INSERT INTO query_log.records (query_id, user_name, query_text)
+  VALUES ('q-alice', 'alice', 'SELECT 1'), ('q-bob', 'bob', 'SELECT 2')`); err != nil {
+		t.Fatal(err)
+	}
+
+	idp := newIssuer(t)
+	libpqEnv(t, pgtest.Config(t, querylog.ReaderRole, passwords["QUERY_LOG_READER_PASSWORD"], querylog.Database))
+	addr := freeAddr(t)
+	readCtx, sigterm := context.WithCancel(ctx)
+	defer sigterm()
+	exited := make(chan int, 1)
+	go func() {
+		exited <- run(readCtx, []string{"read", "--listen", addr}, envOf(readEnv(idp.jwksURI, idp.caFile)), &bytes.Buffer{})
+	}()
+	waitHealthy(t, "http://"+addr+"/healthz")
+
+	status, body := getWithToken(t, "http://"+addr+querylog.QueriesPath, idp.token(t, "alice"))
+	var page struct {
+		Scope   string `json:"scope"`
+		Queries []struct {
+			QueryID string `json:"query_id"`
+		} `json:"queries"`
+	}
+	if err := json.Unmarshal(body, &page); status != http.StatusOK || err != nil {
+		t.Fatalf("GET %s = %d %s (%v)", querylog.QueriesPath, status, body, err)
+	}
+	if page.Scope != "own" || len(page.Queries) != 1 || page.Queries[0].QueryID != "q-alice" {
+		t.Errorf("alice's page = %s, want only q-alice", body)
+	}
+	if status, _ := getWithToken(t, "http://"+addr+querylog.QueriesPath, "not-a-token"); status != http.StatusUnauthorized {
+		t.Errorf("an invalid token: %d, want 401", status)
+	}
+
+	sigterm()
+	select {
+	case code := <-exited:
+		if code != exitOK {
+			t.Errorf("read after SIGTERM: exit %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("read did not exit after SIGTERM")
+	}
 }

@@ -285,6 +285,50 @@ func TestLoadConfig_QueryLogCollectorURL(t *testing.T) {
 	}
 }
 
+// GATEWAY_QUERY_LOG_URL is optional, and a value that is not an absolute
+// http or https URL with a host must stop the agent, naming the variable:
+// the gateway would otherwise never route the workspace to the query log.
+func TestLoadConfig_GatewayQueryLogURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string // "" means unset
+		wantErr bool
+	}{
+		{name: "unset leaves the query log out of the gateway", value: ""},
+		{name: "in-cluster Service URL", value: "http://query-log-reader:8080"},
+		{name: "https FQDN", value: "https://query-log-reader.compute.svc.cluster.local"},
+		{name: "no scheme is an error", value: "query-log-reader:8080", wantErr: true},
+		{name: "relative path is an error", value: "/api/query-log/v1/queries", wantErr: true},
+		{name: "other scheme is an error", value: "grpc://query-log-reader:8080", wantErr: true},
+		{name: "no host is an error", value: "http://:8080", wantErr: true},
+		{name: "unparseable is an error", value: "http://query-log-reader:port", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["GATEWAY_QUERY_LOG_URL"] = tt.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "GATEWAY_QUERY_LOG_URL") {
+					t.Fatalf("LoadConfig() with GATEWAY_QUERY_LOG_URL=%q: err = %v, want one naming GATEWAY_QUERY_LOG_URL", tt.value, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.GatewayQueryLogURL != tt.value {
+				t.Errorf("Executor.GatewayQueryLogURL = %q, want %q", cfg.Executor.GatewayQueryLogURL, tt.value)
+			}
+			if cfg.Executor.QueryLogCollectorURL != "" {
+				t.Errorf("Executor.QueryLogCollectorURL = %q, want it untouched by GATEWAY_QUERY_LOG_URL", cfg.Executor.QueryLogCollectorURL)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_CAFile(t *testing.T) {
 	t.Run("absent leaves CABundlePEM nil", func(t *testing.T) {
 		env := validEnv()

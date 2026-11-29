@@ -1,9 +1,11 @@
 // Command query-log is the data plane's query-log service: it stores every
 // finished Trino query, which the OpenTelemetry Collector exports as an
 // OTLP log record, in the query_history database of the data plane's own
-// Postgres. It is its own binary and image and shares no package with the
-// agent, so query text never passes through the process that talks to the
-// control plane.
+// Postgres, and serves it back to the browser. It is its own binary and
+// image and shares no package with the agent, so query text never passes
+// through the process that talks to the control plane. It builds from the
+// auth gateway's token verification only to check the tokens the read API
+// is called with.
 //
 // Each subcommand runs as a different Postgres role, read like every other
 // connection setting from libpq's environment (PGHOST, PGPORT, PGUSER,
@@ -12,6 +14,7 @@
 //	setup     the bootstrap superuser, from a Helm-hook Job in the storage namespace
 //	maintain  query_log_maintainer, from the retention CronJob
 //	serve     query_log_writer, the Deployment the Collector exports to
+//	read      query_log_reader, the Deployment the gateway routes the read API to
 package main
 
 import (
@@ -22,14 +25,17 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/querylog"
 )
 
@@ -39,9 +45,10 @@ const (
 	exitUsage  = 2
 )
 
-// shutdownGrace is how long serve keeps answering requests in flight after
-// SIGTERM. It outlasts one batch's insert timeout and fits inside the
-// pod's default 30-second termination grace period.
+// shutdownGrace is how long serve and read keep answering requests in
+// flight after SIGTERM. It outlasts one batch's insert timeout and one
+// read's timeout, and fits inside the pod's default 30-second termination
+// grace period.
 const shutdownGrace = 25 * time.Second
 
 const usageText = `usage: query-log <command> [flags]
@@ -50,6 +57,7 @@ commands:
   setup     create or converge the query_history store and its roles, as the Postgres admin
   maintain  create the coming months' partitions and drop expired ones, as query_log_maintainer
   serve     receive OTLP/HTTP logs from the Collector and store them, as query_log_writer
+  read      serve the query history to the browser, through the gateway, as query_log_reader
 
 Connection settings come from libpq's environment: PGHOST, PGPORT, PGUSER,
 PGPASSWORD, PGDATABASE, PGSSLMODE. Run 'query-log <command> -h' for a
@@ -64,6 +72,7 @@ var commands = map[string]commandFunc{
 	"setup":    setupCommand,
 	"maintain": maintainCommand,
 	"serve":    serveCommand,
+	"read":     readCommand,
 }
 
 func main() {
@@ -166,22 +175,128 @@ func serveCommand(ctx context.Context, args []string, _ func(string) string, std
 // the receiver starts, and its health check answers, while Postgres is
 // down; requests then get 503 until it is back.
 func serve(ctx context.Context, listen string) error {
+	pool, ln, err := poolAndListener(ctx, listen)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	return serveUntilDone(ctx, ln, querylog.NewHandler(querylog.NewStore(pool), slog.Default()))
+}
+
+// readConfig is read's token verification settings, from the environment.
+type readConfig struct {
+	issuer   string
+	audience string
+	jwksURI  string
+	// caFile is optional: a PEM bundle that replaces the system roots for
+	// the jwks_uri fetch, for an issuer behind a private CA.
+	caFile string
+}
+
+// readConfigFrom reads read's settings. A missing one, or a jwks_uri that
+// is not https, is a usage error: the reader must never start unable to
+// verify a token.
+func readConfigFrom(getenv func(string) string) (readConfig, error) {
+	c := readConfig{
+		issuer:   getenv("QUERY_LOG_ISSUER"),
+		audience: getenv("QUERY_LOG_AUDIENCE"),
+		jwksURI:  getenv("QUERY_LOG_JWKS_URI"),
+		caFile:   getenv("QUERY_LOG_JWKS_CA_FILE"),
+	}
+	var missing []string
+	for _, v := range []struct{ name, value string }{
+		{"QUERY_LOG_ISSUER", c.issuer}, {"QUERY_LOG_AUDIENCE", c.audience}, {"QUERY_LOG_JWKS_URI", c.jwksURI},
+	} {
+		if v.value == "" {
+			missing = append(missing, v.name)
+		}
+	}
+	if len(missing) > 0 {
+		return c, fmt.Errorf("missing required environment: %s", strings.Join(missing, ", "))
+	}
+	return c, jwks.ValidateURI(c.jwksURI)
+}
+
+func readCommand(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	fs := newFlagSet("read", "Serves GET "+querylog.QueriesPath+", the query history, to the browser through\n"+
+		"the gateway, as query_log_reader. It verifies the forwarded Bearer token against\n"+
+		"the issuer's key set. Reads QUERY_LOG_ISSUER, QUERY_LOG_AUDIENCE, QUERY_LOG_JWKS_URI\n"+
+		"and, optionally, QUERY_LOG_JWKS_CA_FILE.", stderr)
+	listen := fs.String("listen", ":8080", "address to listen on")
+	if code, done := parse(fs, args); done {
+		return code
+	}
+	cfg, err := readConfigFrom(getenv)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "%v\n", err)
+		fs.Usage()
+		return exitUsage
+	}
+	return finish("read", read(ctx, *listen, cfg))
+}
+
+// read runs the read API until ctx is done. Like serve, it starts while
+// Postgres or the issuer is down: the key set is fetched in the background,
+// and requests get 503 until both are reachable.
+func read(ctx context.Context, listen string, cfg readConfig) error {
+	keys, err := liveKeys(cfg)
+	if err != nil {
+		return err
+	}
+	verifier, err := querylog.NewTokenVerifier(keys, cfg.issuer, cfg.audience, nil)
+	if err != nil {
+		return err
+	}
+	pool, ln, err := poolAndListener(ctx, listen)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	keys.Start(ctx)
+	return serveUntilDone(ctx, ln, querylog.NewReadHandler(verifier, querylog.NewReader(pool), slog.Default(), time.Now))
+}
+
+// liveKeys is the issuer's key set, fetched from the jwks_uri and cached
+// the way the gateway's own verifier does.
+func liveKeys(cfg readConfig) (*jwks.Source, error) {
+	var caPEM []byte
+	if cfg.caFile != "" {
+		b, err := os.ReadFile(cfg.caFile)
+		if err != nil {
+			return nil, fmt.Errorf("jwks CA bundle: %w", err)
+		}
+		caPEM = b
+	}
+	client, err := jwks.NewHTTPClient(caPEM)
+	if err != nil {
+		return nil, err
+	}
+	return jwks.NewLive(cfg.jwksURI, client, nil)
+}
+
+// poolAndListener opens a lazily connecting pool from libpq's environment
+// and the listener.
+func poolAndListener(ctx context.Context, listen string) (*pgxpool.Pool, net.Listener, error) {
 	cfg, err := pgxpool.ParseConfig("")
 	if err != nil {
-		return fmt.Errorf("connection settings: %w", err)
+		return nil, nil, fmt.Errorf("connection settings: %w", err)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("connection pool: %w", err)
+		return nil, nil, fmt.Errorf("connection pool: %w", err)
 	}
-	defer pool.Close()
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", listen)
 	if err != nil {
-		return fmt.Errorf("listen: %w", err)
+		pool.Close()
+		return nil, nil, fmt.Errorf("listen: %w", err)
 	}
 	slog.Info("query-log: serving", "address", ln.Addr().String(), "user", cfg.ConnConfig.User, "database", cfg.ConnConfig.Database)
-	err = querylog.Serve(ctx, ln, querylog.NewHandler(querylog.NewStore(pool), slog.Default()), shutdownGrace)
+	return pool, ln, nil
+}
+
+func serveUntilDone(ctx context.Context, ln net.Listener, h http.Handler) error {
+	err := querylog.Serve(ctx, ln, h, shutdownGrace)
 	slog.Info("query-log: stopped")
 	return err
 }
@@ -219,8 +334,8 @@ func parse(fs *flag.FlagSet, args []string) (code int, done bool) {
 }
 
 // finish logs a subcommand's error and turns it into an exit code. Setup's
-// and Maintain's errors never quote a password, and serve never returns an
-// insert's error, which could quote a stored value.
+// and Maintain's errors never quote a password, and serve and read never
+// return a database error, which could quote a stored value.
 func finish(name string, err error) int {
 	if err != nil {
 		slog.Error("query-log: "+name+" failed", "error", err.Error())

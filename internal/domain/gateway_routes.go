@@ -33,9 +33,9 @@ const (
 	maxGatewayWarehouseIDLen = 63 - len(gatewayHostPrefix)
 	// maxGatewayDomainLen leaves room for the "wh-<id>." label in front of the
 	// domain within the 253-octet limit of a whole DNS name. The shorter
-	// "catalog." label fits whenever that one does, and so do a tool
-	// session's "t-<id>." and "k-<id>.", which are held to the same 63-octet
-	// label.
+	// "catalog." and "query-log." labels fit whenever that one does, and so
+	// do a tool session's "t-<id>." and "k-<id>.", which are held to the same
+	// 63-octet label.
 	maxGatewayDomainLen = 253 - 64
 	// maxGatewayUpstreamHostLen is the 253-octet limit of a whole DNS name.
 	maxGatewayUpstreamHostLen = 253
@@ -163,6 +163,36 @@ const (
 	gatewayCORSMaxAge = "600"
 )
 
+// The query-log virtual host routes query-log.<domain> to the query-log
+// reader, so the workspace UI reads the query history with the user's own
+// token through the same verified entry point as the warehouses and the
+// catalog; ext_authz checks every request on it like any other. Its name is
+// both the virtual host's and the cluster's. It cannot collide with a
+// warehouse's, a tool session's or an identity host's, which start with
+// "wh-", "t-" and "k-", nor with the fixed names of the catalog, the kernel
+// callback host, the default or the unrouted cluster.
+const (
+	gatewayQueryLogName = "query-log"
+	// gatewayQueryLogAPIPath is the reader's one read API. Matched exactly,
+	// and for GET and the CORS preflight only, so every other path or method
+	// on the host, the reader's health endpoint among them, gets Envoy's 404
+	// for matching no route.
+	gatewayQueryLogAPIPath = "/api/query-log/v1/queries"
+	// gatewayQueryLogMethods must match the whole :method value. OPTIONS is
+	// there for the CORS filter, which answers a preflight only on a request
+	// that matches a route.
+	gatewayQueryLogMethods = "^(GET|OPTIONS)$"
+	// gatewayQueryLogCORSAllowMethods is the read and its preflight, the only
+	// methods the host routes.
+	gatewayQueryLogCORSAllowMethods = "GET, OPTIONS"
+	// gatewayQueryLogCORSAllowHeaders are the bearer token and its DPoP
+	// proof. A GET carries no body, so no content type.
+	gatewayQueryLogCORSAllowHeaders = "authorization, dpop"
+	// gatewayQueryLogCORSExposeHeaders: www-authenticate carries the DPoP
+	// error the client needs to refresh and retry.
+	gatewayQueryLogCORSExposeHeaders = "www-authenticate"
+)
+
 // The catalog virtual host's CORS policy: the same single workspace origin,
 // with the methods and headers of Polaris's REST APIs instead of Trino's.
 const (
@@ -217,18 +247,36 @@ type WarehouseUpstream struct {
 	Port int
 }
 
-// CatalogUpstream is the in-cluster address of the Polaris catalog the
-// gateway routes catalog.<domain> to.
-type CatalogUpstream struct {
+// ServiceUpstream is the in-cluster address of one of the data plane's own
+// services that the gateway routes a fixed hostname under its domain to.
+type ServiceUpstream struct {
 	Host string
 	Port int
 }
 
+// CatalogUpstream is the Polaris catalog the gateway routes catalog.<domain>
+// to.
+type CatalogUpstream = ServiceUpstream
+
+// QueryLogUpstream is the query-log reader the gateway routes
+// query-log.<domain> to.
+type QueryLogUpstream = ServiceUpstream
+
 // Valid reports whether u can be a cluster endpoint: a lowercase DNS name or
 // IPv4 address and a TCP port. Envoy rejects a whole cluster update over one
 // bad endpoint, so an invalid one must never reach it.
-func (u CatalogUpstream) Valid() bool {
+func (u ServiceUpstream) Valid() bool {
 	return validGatewayUpstream(u.Host, u.Port)
+}
+
+// GatewayServices are the data plane's own services the gateway routes a
+// fixed hostname to. Each one that is nil is left out of the render, virtual
+// host and cluster alike.
+type GatewayServices struct {
+	// Catalog is Polaris, routed as catalog.<domain>.
+	Catalog *CatalogUpstream
+	// QueryLog is the query-log reader, routed as query-log.<domain>.
+	QueryLog *QueryLogUpstream
 }
 
 // validGatewayUpstream is the endpoint check every rendered cluster passes: a
@@ -423,7 +471,8 @@ func ValidGatewayWarehouseID(id string) bool {
 
 // RenderGatewayRoutes renders the gateway's routes (RDS) and clusters (CDS)
 // for ups, one virtual host and one cluster per warehouse, plus one of each
-// for the catalog when catalog is non-nil and one of each per tool session.
+// for the catalog and for the query-log reader when services names them, and
+// one of each per tool session.
 // A tool session with a kernel identity adds a virtual host and a cluster
 // for its identity container, and when any session has one, the kernel
 // callback host follows the tool sessions. Both are Envoy
@@ -443,15 +492,16 @@ func ValidGatewayWarehouseID(id string) bool {
 // Upstreams whose ID cannot be a hostname label are left out and returned in
 // SkippedWarehouses, so one bad ID never takes down every other warehouse's
 // route; tool sessions that cannot be routed are left out the same way and
-// returned in SkippedTools. A catalog that is not Valid is an error. The
-// warehouses are sorted by ID, the catalog comes after them, the tool
-// sessions, sorted by ID, after it, each followed by its identity host, then
-// the callback host with its routes in the same order, and the version is a
-// hash of the content,
-// so the same input always renders byte-identical output and an unchanged one
-// never makes Envoy reload.
-func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, catalog *CatalogUpstream, tools []ToolUpstream) (GatewayRoutes, error) {
-	if err := validateGatewayInputs(domain, workspaceOrigin, catalog); err != nil {
+// returned in SkippedTools. A catalog or query-log upstream that is not Valid
+// is an error. The warehouses are sorted by ID, the catalog comes after them,
+// then the query-log reader, then the tool sessions, sorted by ID, each
+// followed by its identity host, then the callback host with its routes in
+// the same order, and the version is a hash of the content, so the same input
+// always renders byte-identical output and an unchanged one never makes Envoy
+// reload. Without a query-log upstream the render is exactly what it is for a
+// gateway that has no query-log reader.
+func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, services GatewayServices, tools []ToolUpstream) (GatewayRoutes, error) {
+	if err := validateGatewayInputs(domain, workspaceOrigin, services); err != nil {
 		return GatewayRoutes{}, err
 	}
 	valid, skipped := selectGatewayUpstreams(ups)
@@ -461,17 +511,14 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 	routes := routeConfiguration{
 		Type:         gatewayRouteTypeURL,
 		Name:         gatewayRouteConfigName,
-		VirtualHosts: make([]virtualHost, 0, len(valid)+len(liveTools)+2),
+		VirtualHosts: make([]virtualHost, 0, len(valid)+len(liveTools)+3),
 	}
-	clusters := make([]cluster, 0, len(valid)+len(liveTools)+2)
+	clusters := make([]cluster, 0, len(valid)+len(liveTools)+3)
 	for _, u := range valid {
 		routes.VirtualHosts = append(routes.VirtualHosts, gatewayVirtualHost(domain, u.ID, cors))
 		clusters = append(clusters, gatewayCluster(gatewayHostPrefix+u.ID, u.Host, u.Port))
 	}
-	if catalog != nil {
-		routes.VirtualHosts = append(routes.VirtualHosts, gatewayCatalogVirtualHost(domain, workspaceOrigin))
-		clusters = append(clusters, gatewayCluster(gatewayCatalogName, catalog.Host, catalog.Port))
-	}
+	routes.VirtualHosts, clusters = appendGatewayServices(routes.VirtualHosts, clusters, domain, workspaceOrigin, services)
 	routes.VirtualHosts, clusters = appendGatewayTools(routes.VirtualHosts, clusters, domain, workspaceOrigin, liveTools)
 	routes.VirtualHosts = append(routes.VirtualHosts, gatewayDefaultVirtualHost(cors))
 	clusters = append(clusters, gatewayUnroutedCluster())
@@ -487,18 +534,41 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 	return out, nil
 }
 
-// validateGatewayInputs rejects a domain, origin or catalog that would put an
-// unservable hostname, an unintended CORS origin or an endpoint Envoy refuses
-// into Envoy's config.
-func validateGatewayInputs(domain, workspaceOrigin string, catalog *CatalogUpstream) error {
+// appendGatewayServices appends the catalog's virtual host and cluster, then
+// the query-log reader's, for each that services names.
+func appendGatewayServices(vhs []virtualHost, clusters []cluster, domain, workspaceOrigin string, services GatewayServices) ([]virtualHost, []cluster) {
+	if c := services.Catalog; c != nil {
+		vhs = append(vhs, gatewayCatalogVirtualHost(domain, workspaceOrigin))
+		clusters = append(clusters, gatewayCluster(gatewayCatalogName, c.Host, c.Port))
+	}
+	if q := services.QueryLog; q != nil {
+		vhs = append(vhs, gatewayQueryLogVirtualHost(domain, workspaceOrigin))
+		clusters = append(clusters, gatewayCluster(gatewayQueryLogName, q.Host, q.Port))
+	}
+	return vhs, clusters
+}
+
+// validateGatewayInputs rejects a domain, origin or service upstream that
+// would put an unservable hostname, an unintended CORS origin or an endpoint
+// Envoy refuses into Envoy's config.
+func validateGatewayInputs(domain, workspaceOrigin string, services GatewayServices) error {
 	if len(domain) > maxGatewayDomainLen || !gatewayDomainPattern.MatchString(domain) {
 		return fmt.Errorf("gateway domain %q is not a lowercase DNS name of at most %d characters", domain, maxGatewayDomainLen)
 	}
 	if !ValidGatewayWorkspaceOrigin(workspaceOrigin) {
 		return fmt.Errorf("gateway workspace origin %q is not https://host[:port] (http:// only for localhost)", workspaceOrigin)
 	}
-	if catalog != nil && !catalog.Valid() {
-		return fmt.Errorf("gateway catalog upstream %q port %d is not a lowercase host and a TCP port", catalog.Host, catalog.Port)
+	return validateGatewayServices(services)
+}
+
+// validateGatewayServices rejects a catalog or query-log upstream Envoy would
+// refuse as a cluster endpoint.
+func validateGatewayServices(services GatewayServices) error {
+	if c := services.Catalog; c != nil && !c.Valid() {
+		return fmt.Errorf("gateway catalog upstream %q port %d is not a lowercase host and a TCP port", c.Host, c.Port)
+	}
+	if q := services.QueryLog; q != nil && !q.Valid() {
+		return fmt.Errorf("gateway query-log upstream %q port %d is not a lowercase host and a TCP port", q.Host, q.Port)
 	}
 	return nil
 }
@@ -584,12 +654,31 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 }
 
 func gatewayVerifierRoute(path, methods string) route {
+	return gatewayExactRoute(path, methods, gatewayCatalogListCluster)
+}
+
+// gatewayExactRoute forwards exactly path, for the methods its regex matches
+// in full, to cluster. It carries no per-filter config, so ext_authz checks
+// every request it forwards.
+func gatewayExactRoute(path, methods, cluster string) route {
 	return route{
 		Match: routeMatch{
 			Path:    path,
 			Headers: []headerMatcher{{Name: ":method", StringMatch: regexStringMatch{SafeRegex: regexMatcher{Regex: methods}}}},
 		},
-		Action: &routeAction{Cluster: gatewayCatalogListCluster, Timeout: gatewayRouteTimeout},
+		Action: &routeAction{Cluster: cluster, Timeout: gatewayRouteTimeout},
+	}
+}
+
+// gatewayQueryLogVirtualHost routes the query-log reader's one read API and
+// nothing else: any other path or method matches no route and gets Envoy's
+// 404, so the reader's health endpoint is never reachable from a browser.
+func gatewayQueryLogVirtualHost(domain, workspaceOrigin string) virtualHost {
+	return virtualHost{
+		Name:                 gatewayQueryLogName,
+		Domains:              []string{gatewayQueryLogName + "." + domain},
+		Routes:               []route{gatewayExactRoute(gatewayQueryLogAPIPath, gatewayQueryLogMethods, gatewayQueryLogName)},
+		TypedPerFilterConfig: &typedPerFilterConfigs{CORS: gatewayQueryLogCORSPolicy(workspaceOrigin)},
 	}
 }
 
@@ -625,6 +714,21 @@ func gatewayCatalogCORSPolicy(workspaceOrigin string) corsPolicy {
 		AllowMethods:           gatewayCatalogCORSAllowMethods,
 		AllowHeaders:           gatewayCatalogCORSAllowHeaders,
 		ExposeHeaders:          gatewayCatalogCORSExposeHeaders,
+		AllowCredentials:       false,
+		MaxAge:                 gatewayCORSMaxAge,
+	}
+}
+
+// gatewayQueryLogCORSPolicy admits the workspace origin only, to the read
+// and its preflight, with credentials off for the same reason as
+// gatewayCORSPolicy.
+func gatewayQueryLogCORSPolicy(workspaceOrigin string) corsPolicy {
+	return corsPolicy{
+		Type:                   gatewayCORSTypeURL,
+		AllowOriginStringMatch: []stringMatch{{Exact: workspaceOrigin}},
+		AllowMethods:           gatewayQueryLogCORSAllowMethods,
+		AllowHeaders:           gatewayQueryLogCORSAllowHeaders,
+		ExposeHeaders:          gatewayQueryLogCORSExposeHeaders,
 		AllowCredentials:       false,
 		MaxAge:                 gatewayCORSMaxAge,
 	}

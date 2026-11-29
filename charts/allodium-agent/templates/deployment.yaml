@@ -239,6 +239,10 @@ spec:
             # GATEWAY_DOMAIN is set.
             - name: GATEWAY_WORKSPACE_ORIGIN
               value: {{ .Values.gatewayWorkspaceOrigin | quote }}
+            # The query-log reader the gateway routes history reads to; empty
+            # serves no such route. Only its address: the agent never calls it.
+            - name: GATEWAY_QUERY_LOG_URL
+              value: {{ .Values.gatewayQueryLogUrl | quote }}
             # The tool catalog (tools), as JSON with the values' keys. An entry
             # with an empty image is not offered; validateTools has already
             # refused any image not pinned by digest.

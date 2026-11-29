@@ -63,11 +63,19 @@ path, which the server never renders and reads only to send you back to it
 after sign-in. The one data-plane exchange
 the control plane relays is the one that issues the workspace its access
 token, and that token is useless without a key the browser generated and
-can't export. Query text is your data too. Today the SQL editor keeps its
-history and worksheets in the browser's local storage, and every link into
-the editor hands it a query through the browser's session storage, never in
-a URL; Trino keeps recent queries in the coordinator's memory, in your
-cluster. Every finished query is also recorded, by an OpenTelemetry
+can't export. Query text is your data too. Query history lives in the
+data plane's query log: kept in your data plane, under the retention you
+set, and readable by each user for their own queries and by your workspace
+admins for everyone's. The workspace reads it straight from the data plane,
+at `query-log.<domain>` behind the gateway; the control plane never relays
+or stores it. The SQL editor keeps its worksheets, and for now its own
+copy of the history, in the browser's local storage. Every link into the
+editor hands it a query through the browser's session storage, never in a
+URL. Trino keeps recent queries in the coordinator's memory, in your
+cluster. The live view of a warehouse's
+running queries is visible to any user of the workspace, while the history
+is not: there each user reads only their own queries, and only a workspace
+admin reads everyone's. Every finished query is recorded, by an OpenTelemetry
 Collector in your data plane, as one log record carrying the query text,
 user, warehouse, timings, status, error, row and byte counts and the tables
 read and written, never results, and kept in a database of its own in your
@@ -86,7 +94,8 @@ an image built in this repository.
 In the data plane, browser traffic has **one entry point: the auth gateway.**
 It checks every request's access token, and the DPoP proof that binds the
 token to the browser holding its key, before routing the request to a
-warehouse or, at `catalog.<domain>`, to Polaris. Trino and Polaris each
+warehouse, at `catalog.<domain>` to Polaris, or at `query-log.<domain>` to
+the query-log reader. Trino and Polaris each
 validate the token again themselves, but both accept it without its proof,
 so they are reachable only through the gateway and from inside the data
 plane. NetworkPolicies admit traffic to the Trino coordinators only from the
@@ -122,7 +131,7 @@ unanswered from its disk queue, so a restart of the service loses nothing;
 a retried batch can be stored twice. It connects as `query_log_writer`, a
 role that may insert into that table and do nothing else: it can't read,
 update, delete or truncate rows. `query_log_reader` may only read them,
-which is the role the read path will use. `query_log_maintainer` owns the
+and only the query-log reader connects as it. `query_log_maintainer` owns the
 table and its monthly partitions. A daily job in the storage namespace
 connects as it to create the coming months' partitions and to drop each
 month whole once every row in it is older than the retention you set
@@ -134,9 +143,33 @@ and nothing else, so Polaris can't read the history and the store's roles
 can't read the catalog. The Postgres superuser's password is held only in
 the storage namespace, where Postgres runs, and only one job connects with
 it: the setup that runs on each install and upgrade to create the roles,
-databases and grants. The compute namespace, where your users' code runs,
-holds two Postgres credentials: Polaris's and the writer's. Postgres admits
-only Polaris, the query-log service and those two storage-namespace jobs.
+databases and grants. The compute namespace, where your users' code and the
+agent run, holds two Postgres credentials: Polaris's and the writer's.
+Neither can read the history. Postgres admits only Polaris, the query-log
+service, the query-log reader and those two storage-namespace jobs.
+
+The query-log reader is the history's one reader, and the only way to it is
+the gateway. It runs the query-log service's image, in the storage
+namespace beside Postgres, so the reader's credential is never in the
+namespace the agent can start pods in. A browser asks it at
+`query-log.<domain>`, where the gateway checks the token, its DPoP proof and
+the origin, as it does for a warehouse, and forwards one read-only path and
+nothing else; CORS admits the workspace's origin alone, with credentials
+off. The reader verifies the forwarded token again against the issuer's
+keys and decides from the token alone whose queries it may return: the
+caller's own, matched on the token's subject, which is the user Trino ran
+the query as, or every user's when the token's `allodium_roles` claim names
+`workspace_admin`. No filter, cursor or header widens that, and every page
+is bounded in size and time span. NetworkPolicies isolate the reader's pods:
+only the gateway's pods may reach it, and it may reach only Postgres, the
+cluster DNS and, for the issuer's key set, the control plane's endpoint
+addresses you list on its port. A search's text travels in the request's
+URL, so your ingress controller's access log, in your cluster, can record
+it; the gateway and the reader log neither it nor any query text. The agent renders the gateway's route
+to it, as it renders every route, but never calls it and never receives a
+record: no query history crosses its connection to the control plane.
+`workspace_admin` is a realm role, so an admin of one workspace reads the
+history of every workspace of the tenant.
 
 With warehouse authentication on, which the Terraform module always sets
 up, a warehouse runs each query as the user its token names, and no one else.
@@ -250,7 +283,11 @@ pod that mounts a Secret by name. RBAC can't tell that pod apart from a
 warehouse. The same Role would let it change the query-log Collector's
 ConfigMap and Deployment, or start a pod that mounts its queue or the query-log
 writer's Secret. A pod with that Secret could add rows to the history, but
-not read any: the writer may only insert. That the agent never receives or
+not read any: the writer may only insert. The reader's Secret is in the
+storage namespace, where the agent has no RBAC. The agent does control the
+gateway's routes, so a compromised agent could still route an admin's
+requests to a pod of its own while that admin reads the history, and reuse
+the token it captured until it expires. That the agent never receives or
 reads a query event is held by its code, which does none of this, not by
 RBAC.
 

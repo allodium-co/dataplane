@@ -1,0 +1,134 @@
+{{- if (.Values.queryHistory.reader | default dict).enabled }}
+{{- $reader := .Values.queryHistory.reader }}
+{{- $s := include "allodium-dataplane-postgres.readerSettings" . | fromYaml }}
+{{- /* Where the reader finds the projected CA bundle. */}}
+{{- $caDir := "/etc/query-log/control-plane-ca" }}
+{{- /* Must equal the port in networkpolicy.yaml's reader ingress and the
+       compute chart's queryLog.readerUrl. */}}
+{{- $port := 8080 }}
+# The query-log reader: serves the query history back to browsers, through
+# the compute namespace's gateway, as the role that may only SELECT. It runs
+# here, beside Postgres, so the compute namespace, where the agent's Role
+# reaches and users' code runs, never holds this credential. It checks
+# every request's token against the tenant identity below, the gateway's
+# own, and only the gateway may reach it (networkpolicy.yaml).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: query-log-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 4 }}
+spec:
+  # Stateless: each request is a read of committed rows, so two pods
+  # overlapping in a rolling update share nothing.
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 8 }}
+    spec:
+      # Talks only to Postgres and the JWKS endpoint, never to the
+      # Kubernetes API: no ServiceAccount of its own, no token.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.setup.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 8 }}
+      containers:
+        - name: query-log
+          # The setup Job's image and pull settings: the same query-log
+          # binary, run with the read subcommand.
+          image: {{ include "allodium-dataplane-postgres.queryLogImage" . | quote }}
+          imagePullPolicy: {{ .Values.setup.imagePullPolicy }}
+          args: ["read", "--listen", ":{{ $port }}"]
+          env:
+            # libpq's connection variables: the query history, as the reader
+            # role, never the admin, the writer or the maintainer.
+            - name: PGHOST
+              value: postgres
+            - name: PGPORT
+              value: {{ .Values.service.port | quote }}
+            - name: PGDATABASE
+              value: query_history
+            - name: PGUSER
+              value: query_log_reader
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "queryHistory.readerPasswordSecret is required" .Values.queryHistory.readerPasswordSecret }}
+                  key: password
+            - name: QUERY_LOG_ISSUER
+              value: {{ $s.issuer | quote }}
+            - name: QUERY_LOG_AUDIENCE
+              value: {{ $s.audience | quote }}
+            - name: QUERY_LOG_JWKS_URI
+              value: {{ $s.jwksUri | quote }}
+            {{- if $s.caName }}
+            - name: QUERY_LOG_JWKS_CA_FILE
+              value: {{ printf "%s/%s" $caDir $s.caKey | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            {{- include "allodium-dataplane-postgres.jobContainerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml ($reader.resources | default dict) | nindent 12 }}
+          {{- if $s.caName }}
+          volumeMounts:
+            - name: control-plane-ca
+              mountPath: {{ $caDir }}
+              readOnly: true
+          {{- end }}
+      {{- if $s.caName }}
+      volumes:
+        # Only the configured key is projected, so nothing else in that
+        # Secret reaches the pod. The reader reads the bundle once at start,
+        # so a rotated CA takes effect when its pod restarts.
+        - name: control-plane-ca
+          secret:
+            secretName: {{ $s.caName }}
+            items:
+              - key: {{ $s.caKey }}
+                path: {{ $s.caKey }}
+      {{- end }}
+---
+# Where the compute namespace's gateway sends query-history reads, as
+# http://query-log-reader.<this namespace>.svc.cluster.local:8080. Who may
+# reach it is decided by networkpolicy.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: query-log-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}

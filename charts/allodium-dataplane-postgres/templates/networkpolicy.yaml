@@ -1,3 +1,4 @@
+{{- $reader := .Values.queryHistory.reader | default dict }}
 # Admit only these to Postgres, on 5432:
 # - Polaris, its server and its schema bootstrap Job, from the compute
 #   namespace (networkPolicy.clientNamespace);
@@ -5,7 +6,11 @@
 #   that writes query history (networkPolicy.queryLogClientName, component
 #   service; empty drops this peer);
 # - while setup.enabled, this chart's own setup and retention Jobs in this
-#   namespace (app.kubernetes.io/name: postgres-admin).
+#   namespace (app.kubernetes.io/name: postgres-admin);
+# - while queryHistory.reader.enabled, the query-log reader in this
+#   namespace (query-log-reader.yaml), which reads the history back as the
+#   role that may only SELECT. It runs here rather than in the compute
+#   namespace so that namespace never holds the reader's credential.
 # Nothing else gets in: not other pods in this namespace, not the agent or
 # users' Trino and Spark pods in the compute namespace, not the control plane.
 # Each compute-namespace peer pairs its namespaceSelector and podSelector in
@@ -49,6 +54,106 @@ spec:
             matchLabels:
               app.kubernetes.io/name: postgres-admin
         {{- end }}
+        {{- if $reader.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 14 }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 5432
+{{- if $reader.enabled }}
+{{- $gatewayLabels := .Values.networkPolicy.gatewayPodLabels | default dict }}
+{{- /* An empty podSelector matches every pod in the namespace, which would
+       admit all of the compute namespace, users' code included. */}}
+{{- if not $gatewayLabels }}
+{{- fail "allodium-dataplane-postgres: networkPolicy.gatewayPodLabels is empty, so the query-log reader would admit every pod in networkPolicy.clientNamespace, users' code included. Set it to the gateway's pod labels (app.kubernetes.io/name: allodium-gateway, app.kubernetes.io/component: gateway)." }}
+{{- end }}
+---
+# The query-log reader's own isolation. This namespace has no namespace-wide
+# lockdown, so the reader gets one of its own: selecting its pods for both
+# directions with no rule denies everything the two policies below do not
+# allow. It holds a database credential and serves query text, so it must
+# reach and be reached by exactly those peers and no others.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: query-log-reader-default-deny
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# Admit only the compute namespace's auth gateway to the reader, on its HTTP
+# port. The gateway checks every request's token and its DPoP proof before
+# routing it here, so a pod that reached the reader directly could read the
+# history with a captured token and skip that check. One peer, the
+# namespace (networkPolicy.clientNamespace) and the gateway's pod labels
+# (networkPolicy.gatewayPodLabels) ANDed: no other pod there, not the agent,
+# the warehouses or users' tool pods, and nothing in this namespace or any
+# other. /healthz on the same port is for the kubelet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: query-log-reader-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "networkPolicy.clientNamespace is required" .Values.networkPolicy.clientNamespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $gatewayLabels | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# Let the reader reach only what it needs: kube-dns, to resolve Postgres
+# and the JWKS host; Postgres in this namespace, on 5432; and the control
+# plane's public endpoint (networkPolicy.controlPlane), where it fetches the
+# token signing keys. The fetch is a GET of public keys; nothing the query
+# history holds is sent. NetworkPolicy is CIDR-only, not FQDN-based: in
+# production networkPolicy.controlPlane.cidrs must list the CIDR the
+# jwksUri host resolves to, or the fetch is blocked and the reader refuses
+# every request.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: query-log-reader-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    {{- include "allodium-dataplane-postgres.controlPlaneEgress" . | nindent 4 }}
+{{- end }}

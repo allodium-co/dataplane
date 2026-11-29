@@ -118,7 +118,7 @@ func TestToolStreamDeadlineMatchesTheRouteRenderer(t *testing.T) {
 	if ToolStreamDeadlineHeader != gateway.GatewayToolStreamDeadlineHeader {
 		t.Errorf("stream deadline header = %q, route renderer uses %q", ToolStreamDeadlineHeader, gateway.GatewayToolStreamDeadlineHeader)
 	}
-	out, err := gateway.RenderGatewayRoutes("dp.example.com", "https://app.example.com", nil, nil,
+	out, err := gateway.RenderGatewayRoutes("dp.example.com", "https://app.example.com", nil, gateway.GatewayServices{},
 		[]gateway.ToolUpstream{{SessionID: toolSID, OwnerSub: toolOwner, Host: "nb.tools.svc.cluster.local", Port: 8888}})
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)

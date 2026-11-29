@@ -1,0 +1,363 @@
+suite: query log reader
+templates:
+  - templates/query-log-reader.yaml
+chart:
+  appVersion: 1.2.3
+# A complete reader configuration. The suite-level set applies to every
+# test, so a test that wants the reader off turns it off explicitly.
+set: &base
+  queryHistory.reader.enabled: true
+  queryHistory.reader.issuer: https://idp.acme.internal/realms/acme
+  queryHistory.reader.audience: dataplane-acme
+  queryHistory.reader.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+tests:
+  # --- When it renders -----------------------------------------------------------
+
+  - it: renders nothing by default
+    # Only an install that also runs the gateway has a client for it.
+    set:
+      queryHistory.reader.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders a Deployment and Service named query-log-reader when enabled
+    set: *base
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: query-log-reader
+
+  # --- Labels and Service --------------------------------------------------------
+
+  - it: labels its pods name query-log, component reader
+    # The compute chart's gateway egress selects the reader on the name and
+    # component; the writer in the compute namespace is component service.
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: query-log
+            app.kubernetes.io/instance: RELEASE-NAME
+            app.kubernetes.io/component: reader
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: query-log
+            app.kubernetes.io/instance: RELEASE-NAME
+            app.kubernetes.io/component: reader
+
+  - it: exposes 8080 on the query-log-reader Service, selecting the reader's pods
+    set: *base
+    documentSelector:
+      path: kind
+      value: Service
+    asserts:
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: query-log
+            app.kubernetes.io/instance: RELEASE-NAME
+            app.kubernetes.io/component: reader
+      - equal:
+          path: spec.ports
+          value:
+            - name: http
+              port: 8080
+              targetPort: http
+              protocol: TCP
+
+  # --- Serving -------------------------------------------------------------------
+
+  - it: runs the read subcommand on 8080 and probes /healthz there
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["read", "--listen", ":8080"]
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /healthz
+            port: http
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /healthz
+            port: http
+
+  # --- Image ---------------------------------------------------------------------
+
+  - it: runs the setup Job's query-log image of the chart's version by default
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/allodium-co/dataplane/query-log:1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
+  - it: follows the setup Job's image, pull policy and pull secrets
+    # One override (the module's query_log_image) moves the Jobs and the
+    # reader together.
+    set:
+      <<: *base
+      setup.image: registry.acme.internal/allodium/query-log@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      setup.imagePullPolicy: Always
+      setup.imagePullSecrets:
+        - name: mirror
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.acme.internal/allodium/query-log@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: mirror
+
+  # --- Environment ---------------------------------------------------------------
+
+  - it: connects to the query history as the reader and verifies the tenant identity
+    # Without a CA Secret there is no CA file.
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: PGHOST
+              value: postgres
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: query_history
+            - name: PGUSER
+              value: query_log_reader
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: query-log-reader
+                  key: password
+            - name: QUERY_LOG_ISSUER
+              value: https://idp.acme.internal/realms/acme
+            - name: QUERY_LOG_AUDIENCE
+              value: dataplane-acme
+            - name: QUERY_LOG_JWKS_URI
+              value: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      - notExists:
+          path: spec.template.spec.containers[0].envFrom
+
+  - it: reads its password from readerPasswordSecret
+    set:
+      <<: *base
+      queryHistory.readerPasswordSecret: tenant-a-query-log-reader
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGPASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: tenant-a-query-log-reader
+                key: password
+
+  - it: never holds the admin's, the writer's or the maintainer's credential
+    # Each of those Secrets is in this namespace; the reader gets only its
+    # own.
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[4].valueFrom.secretKeyRef.name
+          pattern: pgadmin|writer|maintainer
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PGUSER
+            value: pgadmin
+      - lengthEqual:
+          path: spec.template.spec.containers[0].env
+          count: 8
+      - notExists:
+          path: spec.template.spec.volumes
+
+  # --- Control-plane CA ----------------------------------------------------------
+
+  - it: trusts the configured CA for the JWKS fetch, projecting only its key
+    set:
+      <<: *base
+      queryHistory.reader.caSecretRef.name: control-plane-ca
+      queryHistory.reader.caSecretRef.key: bundle.pem
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUERY_LOG_JWKS_CA_FILE
+            value: /etc/query-log/control-plane-ca/bundle.pem
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - name: control-plane-ca
+              mountPath: /etc/query-log/control-plane-ca
+              readOnly: true
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - name: control-plane-ca
+              secret:
+                secretName: control-plane-ca
+                items:
+                  - key: bundle.pem
+                    path: bundle.pem
+
+  - it: defaults the CA key to ca.crt
+    set:
+      <<: *base
+      queryHistory.reader.caSecretRef.name: control-plane-ca
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUERY_LOG_JWKS_CA_FILE
+            value: /etc/query-log/control-plane-ca/ca.crt
+
+  - it: mounts no CA and sets no CA file without a CA Secret
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUERY_LOG_JWKS_CA_FILE
+          any: true
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+      - notExists:
+          path: spec.template.spec.volumes
+
+  # --- Required settings ---------------------------------------------------------
+
+  - it: fails without an issuer
+    set:
+      <<: *base
+      queryHistory.reader.issuer: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.reader.enabled is true but queryHistory.reader.issuer is empty
+
+  - it: fails without an audience
+    set:
+      <<: *base
+      queryHistory.reader.audience: "  "
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.reader.enabled is true but queryHistory.reader.audience is empty
+
+  - it: fails without a JWKS URI
+    set:
+      <<: *base
+      queryHistory.reader.jwksUri: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: queryHistory.reader.enabled is true but queryHistory.reader.jwksUri is empty
+
+  - it: fails on a JWKS URI that is not https
+    set:
+      <<: *base
+      queryHistory.reader.jwksUri: http://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    asserts:
+      - failedTemplate:
+          errorPattern: 'queryHistory.reader.jwksUri "http://idp.acme.internal/realms/acme/protocol/openid-connect/certs" must be an https:// URL'
+
+  # --- Pod security --------------------------------------------------------------
+
+  - it: runs as the image's non-root user, read-only, with no token and no privileges
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.enableServiceLinks
+          value: false
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+  - it: sets the default resources
+    set: *base
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi

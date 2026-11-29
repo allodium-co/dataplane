@@ -133,3 +133,232 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: networkPolicy.clientNamespace is required
+
+  # --- Query-log reader ----------------------------------------------------------
+
+  - it: renders no reader policies and no reader peer by default
+    asserts:
+      - hasDocuments:
+          count: 1
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: query-log
+                app.kubernetes.io/instance: RELEASE-NAME
+                app.kubernetes.io/component: reader
+
+  - it: admits the reader to Postgres from this namespace, and the compute writer by component service only
+    # The writer peer stays the compute namespace's component service; the
+    # reader is a same-namespace peer of its own, with no namespaceSelector.
+    set: &readerOn
+      queryHistory.reader.enabled: true
+      queryHistory.reader.issuer: https://idp.acme.internal/realms/acme
+      queryHistory.reader.audience: dataplane-acme
+      queryHistory.reader.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: postgres-allow-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[1]
+          value:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: allodium-dataplane-compute
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: query-log
+                app.kubernetes.io/component: service
+      - equal:
+          path: spec.ingress[0].from[3]
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: query-log
+                app.kubernetes.io/instance: RELEASE-NAME
+                app.kubernetes.io/component: reader
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 4
+
+  - it: isolates the reader's pods in both directions, and only them
+    # This namespace has no namespace-wide lockdown; the reader's own
+    # default-deny must not select Postgres or anything else.
+    set: *readerOn
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-default-deny
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: query-log
+                app.kubernetes.io/instance: RELEASE-NAME
+                app.kubernetes.io/component: reader
+            policyTypes:
+              - Ingress
+              - Egress
+
+  - it: admits only the compute namespace's gateway to the reader, on 8080
+    # Exactly one peer, namespace and gateway labels ANDed: no ipBlock, no
+    # other namespace, no other pod.
+    set: *readerOn
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-ingress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: reader
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+      - equal:
+          path: spec.ingress
+          value:
+            - from:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: allodium-dataplane-compute
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
+              ports:
+                - protocol: TCP
+                  port: 8080
+
+  - it: follows a custom client namespace and gateway labels for the reader's ingress
+    set:
+      <<: *readerOn
+      networkPolicy.clientNamespace: tenant-a-compute
+      networkPolicy.gatewayPodLabels:
+        app.kubernetes.io/name: edge
+        app.kubernetes.io/component: gateway
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-ingress
+    asserts:
+      - equal:
+          path: spec.ingress[0].from
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: tenant-a-compute
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: edge
+                  app.kubernetes.io/component: gateway
+
+  - it: refuses empty gateway labels, which would admit every compute pod
+    set:
+      <<: *readerOn
+      networkPolicy.gatewayPodLabels: null
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.gatewayPodLabels is empty
+
+  - it: lets the reader reach exactly DNS, Postgres here and the control plane
+    set: *readerOn
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: reader
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+              ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+            - to:
+                - podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: postgres
+              ports:
+                - protocol: TCP
+                  port: 5432
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ingress-nginx
+              ports:
+                - protocol: TCP
+                  port: 443
+
+  - it: reaches the control plane at its CIDRs when they are set
+    # The compute chart's controlPlane semantics: cidrs set, ipBlocks on the
+    # port, and no namespace.
+    set:
+      <<: *readerOn
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.0/24
+        - 198.51.100.7/32
+      networkPolicy.controlPlane.port: 8443
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-egress
+    asserts:
+      - equal:
+          path: spec.egress[2]
+          value:
+            to:
+              - ipBlock:
+                  cidr: 203.0.113.0/24
+              - ipBlock:
+                  cidr: 198.51.100.7/32
+            ports:
+              - protocol: TCP
+                port: 8443
+      - lengthEqual:
+          path: spec.egress
+          count: 3
+
+  - it: reaches a co-located control plane in the namespace given
+    set:
+      <<: *readerOn
+      networkPolicy.controlPlane.namespace: edge-ingress
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-egress
+    asserts:
+      - equal:
+          path: spec.egress[2].to
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: edge-ingress
+
+  - it: renders exactly the Postgres policy and the reader's three when enabled
+    set: *readerOn
+    asserts:
+      - hasDocuments:
+          count: 4
+      - matchRegex:
+          path: metadata.name
+          pattern: ^(postgres-allow-ingress|query-log-reader-default-deny|query-log-reader-ingress|query-log-reader-egress)$

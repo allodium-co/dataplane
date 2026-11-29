@@ -21,19 +21,47 @@ func deps(t *testing.T, pkgs ...string) []string {
 	return strings.Fields(string(out))
 }
 
-// The query-log service shares no code path with the agent: its binary is
-// built from this package and nothing else of the repository, and neither
-// the agent nor the auth gateway's verifier builds from this package. Query
-// text then never passes through code the control-plane connection uses.
-func TestQueryLogSharesNoPackageWithTheAgent(t *testing.T) {
+// allodium lists the packages of this repository and its sibling modules,
+// such as the agent's wire contract, among deps.
+func allodium(deps []string) []string {
 	var own []string
-	for _, p := range deps(t, module+"/cmd/query-log") {
-		if strings.HasPrefix(p, module+"/") {
+	for _, p := range deps {
+		if strings.HasPrefix(p, "github.com/allodium-co/") {
 			own = append(own, p)
 		}
 	}
-	if want := []string{module + "/internal/querylog", module + "/cmd/query-log"}; !slices.Equal(own, want) {
-		t.Errorf("cmd/query-log builds from %v, want only %v", own, want)
+	return own
+}
+
+// The query-log service shares no code path with the agent. Its binary is
+// built from this package and the auth gateway's token verification
+// (internal/authz/domain and internal/authz/jwks), which it needs to check
+// the tokens the read API is called with, and from nothing else of the
+// repository or its sibling modules: none of the agent's packages and not
+// the control-plane contract. Neither of those two authz packages builds
+// from the agent's packages, and neither the agent nor the auth gateway
+// builds from this package or pgtest. Query text then never passes through
+// code the control-plane connection uses.
+func TestQueryLogSharesNoPackageWithTheAgent(t *testing.T) {
+	queryLog := allodium(deps(t, module+"/cmd/query-log"))
+	want := []string{
+		module + "/internal/authz/domain",
+		module + "/internal/authz/jwks",
+		module + "/internal/querylog",
+		module + "/cmd/query-log",
+	}
+	if got := slices.Sorted(slices.Values(queryLog)); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+		t.Errorf("cmd/query-log builds from %v, want only %v", got, want)
+	}
+
+	agent := allodium(deps(t, module+"/cmd/agent"))
+	if len(agent) < 2 {
+		t.Fatalf("cmd/agent builds from %v; the checks below would pass vacuously", agent)
+	}
+	for _, p := range agent {
+		if slices.Contains(queryLog, p) {
+			t.Errorf("cmd/query-log and the agent both build from %s", p)
+		}
 	}
 
 	for _, p := range deps(t, module+"/cmd/agent", module+"/cmd/authz") {

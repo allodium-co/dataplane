@@ -13,8 +13,10 @@ control-plane credential.
   `allodium.io/data-plane: "true"`.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace, with a setup Job that runs on every install and upgrade to
-  create and update its roles and databases, and a daily CronJob that
-  expires old query history. See "Query history" below.
+  create and update its roles and databases, a daily CronJob that
+  expires old query history, and the query-log reader, which serves the
+  history back to browsers through the auth gateway. See "Query history"
+  below.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
   reconciler agent) into the compute namespace. The agent runs the Trino
   warehouses and Spark Connect clusters your users create; none are installed
@@ -53,7 +55,11 @@ control-plane credential.
   `s3_access_key` and `s3_secret_key`. Polaris and Spark read them from it,
   and so does Trino in `catalog_only` mode; see "Storage credentials" below.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
-  (key `ca.crt`) in the compute namespace holding that CA bundle.
+  (key `ca.crt`) holding that CA bundle in each namespace: the compute
+  namespace's for the agent, the gateway, Polaris and the warehouses, the
+  storage namespace's for the query-log reader. The reader reads it once at
+  start, so after you change the bundle, restart
+  `deployment/query-log-reader` in the storage namespace.
 - Only when `tool_gateway_ca_bundle` is set: a ConfigMap `tool-gateway-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
   read-only into the tool containers only. A ConfigMap, not a Secret: it
@@ -309,7 +315,8 @@ The data plane runs default-deny egress. The agent is allowed to dial out
 only to the CIDR(s) in `control_plane_cidrs` — the IP block your
 `control_plane_endpoint` DNS name resolves to (its ingress / load-balancer).
 The coordinators of the Trino warehouses the agent runs, the Spark Connect
-drivers, Polaris and the auth gateway may also reach those
+drivers, Polaris and the auth gateway, and in the storage namespace the
+query-log reader, may also reach those
 same CIDR(s), on the same port, to fetch the JWKS from the control plane's
 Keycloak; workers stay blocked. If the `jwks_uri`
 host resolves to a different address than `control_plane_endpoint`, add its
@@ -532,8 +539,17 @@ Collector sends it as one row of the table `query_log.records`, in the
 database `query_history` of the data plane's Postgres. It receives records
 only from the Collector, which alone may reach its port, and connects to
 Postgres as an insert-only role; no user credential or token reaches
-Postgres. Reading the history is a later feature: nothing reads the table
-yet.
+Postgres.
+
+Browsers read the history back through the auth gateway from the query-log
+reader, `deployment/query-log-reader` in the storage namespace, beside
+Postgres. It connects as a role that may only read, and checks every
+request's access token against the same issuer, audience and `jwks_uri` as
+the gateway. Only the gateway may reach it, and it may reach only Postgres,
+DNS and the `jwks_uri` host (at `control_plane_cidrs`). It runs in the
+storage namespace so the compute namespace, where the agent and your users'
+code run, holds only the insert-only role's credential, never one that can
+read the history.
 
 **Roles.** The storage chart's setup Job, the only thing that connects as the
 admin `pgadmin`, creates four roles, none of them a superuser, and sets their
@@ -542,7 +558,7 @@ passwords from the Secrets this module generates:
 | Role | May |
 |---|---|
 | `query_log_writer` | Connect to `query_history` and insert into `query_log.records`; nothing else, not even read it. The query-log service connects as it. |
-| `query_log_reader` | Connect to `query_history` and read `query_log.records`. Nothing connects as it yet. |
+| `query_log_reader` | Connect to `query_history` and read `query_log.records`. The query-log reader, in the storage namespace, connects as it. |
 | `query_log_maintainer` | Owns `query_history`, its `query_log` schema, the table and its partitions; creates and drops partitions. The retention CronJob connects as it. |
 | `polaris` | Owns `polaris_db` and everything in it. Polaris connects as it. |
 
@@ -584,10 +600,11 @@ with `data_plane` your module block's name and the last part one of
 `polaris`, `query_log_writer`, `query_log_reader` or `query_log_maintainer`.
 The apply updates the Secrets and upgrades the storage release, whose setup
 Job sets the new password on the role. Running pods keep the old password
-until they restart, so then restart the one that connects as that role, in
-the compute namespace: `deployment/query-log` for the writer,
-`deployment/polaris` for `polaris`. The retention CronJob picks up the
-maintainer's on its next run.
+until they restart, so then restart the one that connects as that role: in
+the compute namespace, `deployment/query-log` for the writer and
+`deployment/polaris` for `polaris`; in the storage namespace,
+`deployment/query-log-reader` for the reader. The retention CronJob picks
+up the maintainer's on its next run.
 
 ### Alerting on dropped events
 

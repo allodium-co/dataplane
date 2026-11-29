@@ -63,14 +63,14 @@ func servicesJSON(ids ...string) []byte {
 	return b
 }
 
-// rendered is what the gateway should be sent for ids and catalog.
-func rendered(t *testing.T, catalog *domain.CatalogUpstream, ids ...string) gatewayPublish {
+// rendered is what the gateway should be sent for ids and services.
+func rendered(t *testing.T, services domain.GatewayServices, ids ...string) gatewayPublish {
 	t.Helper()
 	ups := make([]domain.WarehouseUpstream, 0, len(ids))
 	for _, id := range ids {
 		ups = append(ups, domain.WarehouseUpstream{ID: id, Host: whShortName(id) + "." + gwNamespace + ".svc.cluster.local", Port: trinoPort})
 	}
-	out, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, catalog, nil)
+	out, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, services, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestSyncWarehouseRoutes_Publishes(t *testing.T) {
 			if len(g.publishes) != 1 {
 				t.Fatalf("publishes = %d, want 1", len(g.publishes))
 			}
-			got, want := g.publishes[0], rendered(t, nil, tc.want...)
+			got, want := g.publishes[0], rendered(t, domain.GatewayServices{}, tc.want...)
 			if got.rds != want.rds || got.cds != want.cds {
 				t.Errorf("published routes do not match the render for %v:\n%s\n%s", tc.want, got.rds, got.cds)
 			}
@@ -229,12 +229,67 @@ func TestSyncWarehouseRoutes_CatalogRoute(t *testing.T) {
 			if len(g.publishes) != 1 {
 				t.Fatalf("publishes = %d, want 1", len(g.publishes))
 			}
-			got, want := g.publishes[0], rendered(t, tc.wantCatalog, gwWarehouseA)
+			got, want := g.publishes[0], rendered(t, domain.GatewayServices{Catalog: tc.wantCatalog}, gwWarehouseA)
 			if got.rds != want.rds || got.cds != want.cds {
 				t.Errorf("published routes do not match the render:\n%s", got.rds)
 			}
 			if has := strings.Contains(got.rds, `"catalog.`+gwDomain+`"`); has != (tc.wantCatalog != nil) {
 				t.Errorf("rds carries the catalog virtual host = %v, want %v", has, tc.wantCatalog != nil)
+			}
+		})
+	}
+}
+
+func TestSyncWarehouseRoutes_QueryLogRoute(t *testing.T) {
+	catalog := &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181}
+	cases := []struct {
+		name         string
+		queryLogURL  string
+		wantQueryLog *domain.QueryLogUpstream
+	}{
+		{
+			name:         "a reader URL adds the query-log route",
+			queryLogURL:  "http://query-log-reader:8080",
+			wantQueryLog: &domain.QueryLogUpstream{Host: "query-log-reader.compute.svc.cluster.local", Port: 8080},
+		},
+		{
+			name:         "the path of the URL is ignored",
+			queryLogURL:  "https://query-log-reader.dataplane.svc.cluster.local/api",
+			wantQueryLog: &domain.QueryLogUpstream{Host: "query-log-reader.dataplane.svc.cluster.local", Port: 443},
+		},
+		// No URL is the query log turned off. An unusable one drops only the
+		// query-log route: the warehouses and the catalog are still routed.
+		{name: "no URL leaves the query-log route out", queryLogURL: ""},
+		{name: "an invalid port drops only the query-log route", queryLogURL: "http://query-log-reader:99999"},
+		{name: "an invalid host drops only the query-log route", queryLogURL: "http://[::1]:8080"},
+		{name: "a scheme with no default port drops only the query-log route", queryLogURL: "grpc://query-log-reader"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{
+				gwServicesPath: {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+			}}
+			g := &fakeGateway{}
+			e := newGatewayExecutor(f, g)
+			e.cfg.IcebergRestURL = "http://polaris:8181/api/catalog"
+			e.cfg.GatewayQueryLogURL = tc.queryLogURL
+
+			if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
+				t.Fatalf("SyncWarehouseRoutes: %v", err)
+			}
+			if len(g.publishes) != 1 {
+				t.Fatalf("publishes = %d, want 1", len(g.publishes))
+			}
+			got := g.publishes[0]
+			want := rendered(t, domain.GatewayServices{Catalog: catalog, QueryLog: tc.wantQueryLog}, gwWarehouseA)
+			if got.rds != want.rds || got.cds != want.cds {
+				t.Errorf("published routes do not match the render:\n%s\n%s", got.rds, got.cds)
+			}
+			if has := strings.Contains(got.rds, `"query-log.`+gwDomain+`"`); has != (tc.wantQueryLog != nil) {
+				t.Errorf("rds carries the query-log virtual host = %v, want %v", has, tc.wantQueryLog != nil)
+			}
+			if !strings.Contains(got.rds, `"catalog.`+gwDomain+`"`) {
+				t.Error("rds lost the catalog virtual host")
 			}
 		})
 	}
@@ -340,42 +395,47 @@ func TestWarehouseRouted_GatewayOffOrUnwired(t *testing.T) {
 	}
 }
 
-func TestParseCatalogUpstream(t *testing.T) {
+func TestParseServiceUpstream(t *testing.T) {
 	cases := []struct {
 		name    string
 		raw     string
-		want    *domain.CatalogUpstream
+		want    *domain.ServiceUpstream
 		wantErr string
 	}{
 		{
 			name: "short Service name is qualified into the namespace",
 			raw:  "http://polaris:8181/api/catalog",
-			want: &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},
+			want: &domain.ServiceUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},
 		},
 		{
 			name: "an FQDN is kept as it is",
 			raw:  "http://polaris.dataplane.svc.cluster.local:8181/api/catalog",
-			want: &domain.CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181},
+			want: &domain.ServiceUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181},
 		},
 		{
 			name: "upper case is folded to the lowercase name DNS matches",
 			raw:  "http://Polaris.Dataplane.svc.cluster.local:8181",
-			want: &domain.CatalogUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181},
+			want: &domain.ServiceUpstream{Host: "polaris.dataplane.svc.cluster.local", Port: 8181},
 		},
 		{
 			name: "http without a port defaults to 80",
 			raw:  "http://polaris/api/catalog",
-			want: &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 80},
+			want: &domain.ServiceUpstream{Host: "polaris.compute.svc.cluster.local", Port: 80},
 		},
 		{
 			name: "https without a port defaults to 443",
 			raw:  "https://catalog.acme.internal/api/catalog",
-			want: &domain.CatalogUpstream{Host: "catalog.acme.internal", Port: 443},
+			want: &domain.ServiceUpstream{Host: "catalog.acme.internal", Port: 443},
 		},
 		{
 			name: "an IPv4 address is not qualified",
 			raw:  "http://10.0.0.7:8181",
-			want: &domain.CatalogUpstream{Host: "10.0.0.7", Port: 8181},
+			want: &domain.ServiceUpstream{Host: "10.0.0.7", Port: 8181},
+		},
+		{
+			name: "the query-log reader's Service URL",
+			raw:  "http://query-log-reader:8080",
+			want: &domain.ServiceUpstream{Host: "query-log-reader.compute.svc.cluster.local", Port: 8080},
 		},
 		{name: "empty", raw: "", wantErr: "not set"},
 		{name: "unparseable", raw: "http://polaris:port/api", wantErr: "parse"},
@@ -389,18 +449,18 @@ func TestParseCatalogUpstream(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := parseCatalogUpstream(tc.raw, gwNamespace)
+			got, err := parseServiceUpstream(tc.raw, gwNamespace)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("parseCatalogUpstream(%q) = %+v, %v; want an error containing %q", tc.raw, got, err, tc.wantErr)
+					t.Fatalf("parseServiceUpstream(%q) = %+v, %v; want an error containing %q", tc.raw, got, err, tc.wantErr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("parseCatalogUpstream(%q): %v", tc.raw, err)
+				t.Fatalf("parseServiceUpstream(%q): %v", tc.raw, err)
 			}
 			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("parseCatalogUpstream(%q) = %+v, want %+v", tc.raw, got, tc.want)
+				t.Errorf("parseServiceUpstream(%q) = %+v, want %+v", tc.raw, got, tc.want)
 			}
 		})
 	}
@@ -467,7 +527,7 @@ func TestSyncWarehouseRoutes_RoutesToolSessions(t *testing.T) {
 		{SessionID: gwToolA, OwnerSub: "owner-a", Host: "t-" + gwToolA + ".compute.svc.cluster.local", Port: 2718},
 	}
 	ups := []domain.WarehouseUpstream{{ID: gwWarehouseA, Host: whShortName(gwWarehouseA) + ".compute.svc.cluster.local", Port: trinoPort}}
-	want, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, nil, tools)
+	want, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, domain.GatewayServices{}, tools)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -509,7 +569,7 @@ func TestSyncWarehouseRoutes_ToolListFailureKeepsWarehouseRoutes(t *testing.T) {
 			if len(g.publishes) != 1 {
 				t.Fatalf("publishes = %d, want 1", len(g.publishes))
 			}
-			got, want := g.publishes[0], rendered(t, nil, gwWarehouseA)
+			got, want := g.publishes[0], rendered(t, domain.GatewayServices{}, gwWarehouseA)
 			if got.rds != want.rds || got.cds != want.cds {
 				t.Errorf("published routes do not match the warehouse-only render:\n%s", got.rds)
 			}

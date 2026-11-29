@@ -388,3 +388,156 @@ tests:
             policyTypes:
               - Ingress
         documentIndex: 1
+
+  # --- Gateway egress to the query-log reader ----------------------------------
+
+  - it: lets only the gateway reach the query-log reader in the storage namespace, on 8080
+    # The reader runs beside Postgres, outside this namespace, so #2 does
+    # not cover it. One peer, namespace and reader labels ANDed: the gateway
+    # reaches neither Postgres nor anything else there.
+    set: &gatewayBase
+      allodium-agent.enabled: true
+      allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+      allodium-agent.compute.jwt.audience: dataplane-acme
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-query-log-reader-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: allodium-dataplane-storage
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: query-log
+                      app.kubernetes.io/component: reader
+              ports:
+                - protocol: TCP
+                  port: 8080
+
+  - it: follows a custom storage namespace for the gateway's reader egress
+    set:
+      <<: *gatewayBase
+      networkPolicy.storageNamespace: tenant-a-storage
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-query-log-reader-egress
+    asserts:
+      - equal:
+          path: spec.egress[0].to[0].namespaceSelector.matchLabels
+          value:
+            kubernetes.io/metadata.name: tenant-a-storage
+
+  - it: renders no gateway reader egress without the gateway
+    # The suite's base has no gateway.
+    set: *base
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-query-log-reader-egress
+
+  - it: renders no gateway reader egress with queryLog disabled
+    set:
+      <<: *gatewayBase
+      queryLog.enabled: false
+      allodium-agent.compute.queryLogCollectorUrl: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-query-log-reader-egress
+
+  - it: renders no gateway reader egress with the lockdown off
+    # Without default-deny egress there is nothing to open.
+    set:
+      <<: *gatewayBase
+      networkPolicy.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-query-log-reader-egress
+
+  - it: opens no other path out of this namespace to the query-log reader
+    # The gateway's policy is the only one that names the reader's pods.
+    set: *gatewayBase
+    documentSelector:
+      path: spec.egress[0].to[0].podSelector.matchLabels["app.kubernetes.io/component"]
+      value: reader
+      matchMany: true
+    asserts:
+      - equal:
+          path: metadata.name
+          value: allow-gateway-query-log-reader-egress
+
+  - it: keeps the writer's and Polaris's Postgres egress selectors with the gateway on
+    set: *gatewayBase
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: query-log
+              app.kubernetes.io/instance: RELEASE-NAME
+              app.kubernetes.io/component: service
+        documentSelector:
+          path: metadata.name
+          value: allow-query-log-postgres-egress
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/instance: RELEASE-NAME
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values:
+                  - server
+                  - schema-bootstrap
+        documentSelector:
+          path: metadata.name
+          value: allow-polaris-postgres-egress
+
+  - it: still renders default-deny egress and ingress with the gateway on
+    set: *gatewayBase
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector: {}
+            policyTypes:
+              - Egress
+        documentSelector:
+          path: metadata.name
+          value: default-deny-egress
+      - equal:
+          path: spec
+          value:
+            podSelector: {}
+            policyTypes:
+              - Ingress
+        documentSelector:
+          path: metadata.name
+          value: default-deny-ingress
