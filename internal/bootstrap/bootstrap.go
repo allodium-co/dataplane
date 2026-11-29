@@ -250,7 +250,15 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// its name and key travel; the kubelet mounts it into the coordinator.
 		TrinoJWTJWKSCASecretName: getenv("TRINO_JWT_JWKS_CA_SECRET_NAME"),
 		TrinoJWTJWKSCASecretKey:  getenv("TRINO_JWT_JWKS_CA_SECRET_KEY"),
-		RequireWarehouseAuth:     requireWarehouseAuth,
+		// The chart-generated Secret holding the shared secret Trino nodes
+		// authenticate each other with. Like the catalog credentials, only
+		// its name and key travel; the agent names it in the Trino pods'
+		// secretKeyRef and never reads it.
+		TrinoInternalSecret: executor.TrinoInternalSecret{
+			Name: getenv("TRINO_INTERNAL_SECRET_NAME"),
+			Key:  getenv("TRINO_INTERNAL_SECRET_KEY"),
+		},
+		RequireWarehouseAuth: requireWarehouseAuth,
 		// gRPC-path auth for agent-spawned Spark Connect clusters. The
 		// identity is the same TenantSpec.identity.* data as Trino
 		// (TRINO_JWT_* above) — enforced by an Envoy jwt_authn sidecar

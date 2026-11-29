@@ -8,10 +8,8 @@ package executor
 
 import (
 	"context"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -36,6 +34,7 @@ func authCfg() Config {
 		S3CredentialsSecret: testS3Creds,
 
 		CatalogCredentialsSecret: testCatalogCreds,
+		TrinoInternalSecret:      testTrinoInternalSecret,
 	}
 }
 
@@ -54,6 +53,7 @@ func authURICfg() Config {
 		S3CredentialsSecret: testS3Creds,
 
 		CatalogCredentialsSecret: testCatalogCreds,
+		TrinoInternalSecret:      testTrinoInternalSecret,
 	}
 }
 
@@ -287,159 +287,8 @@ func TestBuildWhConfigMap_InternalSecretNotEmbedded(t *testing.T) {
 // into a ConfigMap.
 var hexSecretRE = regexp.MustCompile(`(?:^|[^0-9a-f])[0-9a-f]{64}(?:[^0-9a-f]|$)`)
 
-// TestGenerateInternalSharedSecret_Entropy verifies the secret carries real
-// entropy: it is 64 hex chars and two draws differ.
-func TestGenerateInternalSharedSecret_Entropy(t *testing.T) {
-	a, err := generateInternalSharedSecret()
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, err := generateInternalSharedSecret()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(a) != 64 {
-		t.Errorf("expected 64 hex chars, got %d: %q", len(a), a)
-	}
-	if a == b {
-		t.Error("two generated secrets must differ (real entropy)")
-	}
-	if _, err := hex.DecodeString(a); err != nil {
-		t.Errorf("secret must be valid hex: %v", err)
-	}
-}
-
-// TestEnsureInternalSecret_CreatesWhenAbsent verifies a missing Secret is created
-// (POST) with a random value carried in stringData.
-func TestEnsureInternalSecret_CreatesWhenAbsent(t *testing.T) {
-	fake := &secretFake{getStatus: http.StatusNotFound}
-	e := newWithClient(authCfg(), fake)
-	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
-		t.Fatal(err)
-	}
-	if len(fake.postBodies) != 1 {
-		t.Fatalf("expected exactly one secret POST, got %d", len(fake.postBodies))
-	}
-	var sec struct {
-		Kind       string            `json:"kind"`
-		StringData map[string]string `json:"stringData"`
-	}
-	if err := json.Unmarshal(fake.postBodies[0], &sec); err != nil {
-		t.Fatal(err)
-	}
-	if sec.Kind != "Secret" {
-		t.Errorf("expected a Secret, got %q", sec.Kind)
-	}
-	if v := sec.StringData[internalSecretDataKey]; len(v) != 64 {
-		t.Errorf("secret value must be 64-hex entropy, got %q", v)
-	}
-}
-
-// TestEnsureInternalSecret_ReusesExisting verifies an already-present Secret is
-// left untouched (no POST/rotation) so running Trino nodes never lose quorum.
-func TestEnsureInternalSecret_ReusesExisting(t *testing.T) {
-	fake := &secretFake{getStatus: http.StatusOK}
-	e := newWithClient(authCfg(), fake)
-	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
-		t.Fatal(err)
-	}
-	if len(fake.postBodies) != 0 {
-		t.Errorf("existing secret must not be rewritten/rotated, got %d POSTs", len(fake.postBodies))
-	}
-}
-
-// TestEnsureInternalSecret_GetError verifies a GET transport error propagates
-// without attempting to create the secret.
-func TestEnsureInternalSecret_GetError(t *testing.T) {
-	boom := errors.New("get boom")
-	fake := &fakeK8s{getDefault: fakeGetResp{err: boom}}
-	e := newWithClient(authCfg(), fake)
-	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
-	if !errors.Is(err, boom) {
-		t.Errorf("expected the GET error to propagate, got %v", err)
-	}
-	if len(fake.posts) != 0 {
-		t.Errorf("a GET error must not attempt to create the secret, got posts=%v", fake.posts)
-	}
-}
-
-// TestEnsureInternalSecret_GetOtherStatus verifies a GET status that is
-// neither 200 nor 404 (e.g. 500, 403) is surfaced as an error rather than
-// treated as "absent, go create it".
-func TestEnsureInternalSecret_GetOtherStatus(t *testing.T) {
-	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusInternalServerError}}
-	e := newWithClient(authCfg(), fake)
-	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
-	if err == nil {
-		t.Fatal("expected an error for a non-200/404 GET status")
-	}
-	if len(fake.posts) != 0 {
-		t.Errorf("a non-200/404 GET status must not attempt to create the secret, got posts=%v", fake.posts)
-	}
-}
-
-// TestCreateInternalSecret_ConflictMeansExistingValueWins verifies a 409 on
-// the create POST (a concurrent reconcile raced us) is treated as success —
-// the value the other reconcile wrote wins, not an error.
-func TestCreateInternalSecret_ConflictMeansExistingValueWins(t *testing.T) {
-	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postDefault: http.StatusConflict}
-	e := newWithClient(authCfg(), fake)
-	if err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345"); err != nil {
-		t.Errorf("a 409 on create must be treated as success (existing value wins), got %v", err)
-	}
-}
-
-// TestCreateInternalSecret_PostErrorStatus verifies a >=400, non-409 create
-// POST status is surfaced as an error.
-func TestCreateInternalSecret_PostErrorStatus(t *testing.T) {
-	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postDefault: http.StatusInternalServerError}
-	e := newWithClient(authCfg(), fake)
-	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
-	if err == nil {
-		t.Fatal("expected an error for a >=400 create POST status")
-	}
-}
-
-// TestCreateInternalSecret_PostError verifies a create POST transport error
-// propagates.
-func TestCreateInternalSecret_PostError(t *testing.T) {
-	boom := errors.New("post boom")
-	fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postErr: boom}
-	e := newWithClient(authCfg(), fake)
-	err := e.ensureInternalSecret(context.Background(), "wh-abc12345", "trino-abc12345")
-	if !errors.Is(err, boom) {
-		t.Errorf("expected the create POST's transport error to propagate, got %v", err)
-	}
-}
-
-// TestBuildWhInternalSecret_EntropyPerWarehouse verifies each warehouse gets an
-// independent secret — recomputation from warehouse-id is impossible.
-func TestBuildWhInternalSecret_EntropyPerWarehouse(t *testing.T) {
-	fake := &secretFake{getStatus: http.StatusNotFound}
-	e := newWithClient(authCfg(), fake)
-	if err := e.ensureInternalSecret(context.Background(), "wh-1", "trino-1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.ensureInternalSecret(context.Background(), "wh-2", "trino-2"); err != nil {
-		t.Fatal(err)
-	}
-	if len(fake.postBodies) != 2 {
-		t.Fatalf("expected two secret POSTs, got %d", len(fake.postBodies))
-	}
-	extract := func(b []byte) string {
-		var s struct {
-			StringData map[string]string `json:"stringData"`
-		}
-		_ = json.Unmarshal(b, &s)
-		return s.StringData[internalSecretDataKey]
-	}
-	if extract(fake.postBodies[0]) == extract(fake.postBodies[1]) {
-		t.Error("distinct warehouses must get distinct secret values")
-	}
-}
-
 // TestBuildWhDeployments_InjectSecretEnv verifies both the coordinator and worker
-// deployments inject the internal secret env var from the per-warehouse Secret.
+// deployments inject the internal secret env var from the configured Secret.
 func TestBuildWhDeployments_InjectSecretEnv(t *testing.T) {
 	e := newTestExecutor(authCfg())
 	auth, err := e.resolveWarehouseAuth()
@@ -452,13 +301,15 @@ func TestBuildWhDeployments_InjectSecretEnv(t *testing.T) {
 		e.buildWhCoordDeployment(spec, pre, "cm", auth),
 		e.buildWhWorkerDeployment(spec, pre, "cm", auth),
 	} {
-		if !hasInternalSecretEnv(t, dep, pre) {
-			t.Errorf("deployment missing %s env from secret %s", internalSecretEnvVar, whSecretName(pre))
+		if !hasInternalSecretEnv(t, dep) {
+			t.Errorf("deployment missing %s env from secret %s", internalSecretEnvVar, testTrinoInternalSecret.Name)
 		}
 	}
 }
 
-func hasInternalSecretEnv(t *testing.T, dep map[string]any, pre string) bool {
+// hasInternalSecretEnv reports whether dep's container reads
+// internalSecretEnvVar from testTrinoInternalSecret's name and key.
+func hasInternalSecretEnv(t *testing.T, dep map[string]any) bool {
 	t.Helper()
 	spec := dep["spec"].(map[string]any)
 	tmpl := spec["template"].(map[string]any)
@@ -474,29 +325,155 @@ func hasInternalSecretEnv(t *testing.T, dep map[string]any, pre string) bool {
 		}
 		vf, _ := ev["valueFrom"].(map[string]any)
 		skr, _ := vf["secretKeyRef"].(map[string]any)
-		if skr["name"] == whSecretName(pre) && skr["key"] == internalSecretDataKey {
+		if skr["name"] == testTrinoInternalSecret.Name && skr["key"] == testTrinoInternalSecret.Key {
 			return true
 		}
 	}
 	return false
 }
 
-// secretFake is a k8sAPI fake specialised for the internal-secret flow: GET
-// returns a fixed status, POST records bodies.
-type secretFake struct {
-	getStatus  int
-	postBodies [][]byte
+// TestWarehouseLifecycle_AuthOn_NoSecretRequests pins that the agent needs no
+// access to Secrets to run an authenticated warehouse: starting and stopping
+// one sends no request to any Secret path, and the coordinator and workers
+// read the internal shared secret from the configured Secret and key.
+func TestWarehouseLifecycle_AuthOn_NoSecretRequests(t *testing.T) {
+	for name, cfg := range map[string]Config{"static jwks": authCfg(), "jwks uri": authURICfg()} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeK8s{getDefault: fakeGetResp{status: http.StatusNotFound}, postDefault: http.StatusCreated}
+			e := newWithClient(cfg, fake)
+			spec := domain.WarehouseSpec{
+				ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, TenantID: "tenant-a",
+				WorkerMode: "static", WorkerHeapSizeGb: 2, WorkerMaxReplicas: 2,
+			}
+			if err := e.EnsureWarehouseRunning(context.Background(), spec); err != nil {
+				t.Fatalf("EnsureWarehouseRunning: %v", err)
+			}
+			if err := e.EnsureWarehouseStopped(context.Background(), spec.ID); err != nil {
+				t.Fatalf("EnsureWarehouseStopped: %v", err)
+			}
+
+			for verb, paths := range map[string][]string{"GET": fake.gets, "POST": fake.posts, "DELETE": fake.deletes, "PATCH": fake.patches} {
+				for _, p := range paths {
+					if strings.Contains(p, "/secrets") {
+						t.Errorf("%s %s: the agent must make no request to a Secret", verb, p)
+					}
+				}
+			}
+
+			pods := map[string]bool{}
+			for i, body := range fake.postBodies {
+				if !strings.HasSuffix(fake.posts[i], "/deployments") {
+					continue
+				}
+				dep := postedName(t, body)
+				pods[dep] = true
+				for _, c := range deploymentContainers(t, body) {
+					assertInternalSecretRef(t, dep, c, testTrinoInternalSecret.Name, testTrinoInternalSecret.Key)
+				}
+			}
+			for _, dep := range []string{"trino-wh-abc12", "trino-wh-abc12-worker"} {
+				if !pods[dep] {
+					t.Errorf("deployment %s not posted; posted %v", dep, pods)
+				}
+			}
+		})
+	}
 }
 
-func (f *secretFake) Get(context.Context, string) ([]byte, int, error) {
-	return nil, f.getStatus, nil
+// assertInternalSecretRef checks that container c of Deployment dep reads
+// internalSecretEnvVar, once, by secretKeyRef to name and key.
+func assertInternalSecretRef(t *testing.T, dep string, c podContainer, name, key string) {
+	t.Helper()
+	want := map[string]any{"secretKeyRef": map[string]any{"name": name, "key": key}}
+	var refs []any
+	for _, ev := range c.Env {
+		if ev["name"] == internalSecretEnvVar {
+			refs = append(refs, ev["valueFrom"])
+		}
+	}
+	if len(refs) != 1 || !reflect.DeepEqual(refs[0], want) {
+		t.Errorf("%s container %s reads %s from %v, want exactly %v", dep, c.Name, internalSecretEnvVar, refs, want)
+	}
 }
-func (f *secretFake) Post(_ context.Context, _ string, body []byte) (int, error) {
-	f.postBodies = append(f.postBodies, body)
-	return http.StatusCreated, nil
+
+// TestWarehouse_TrinoInternalSecretRequiredWithAuth pins that an authenticated
+// warehouse neither starts nor reads as stale while the internal shared
+// secret's Secret is not named, and that nothing reaches the API server then;
+// a warehouse with auth off has no use for it and starts without it.
+func TestWarehouse_TrinoInternalSecretRequiredWithAuth(t *testing.T) {
+	spec := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, TenantID: "tenant-a", WorkerMode: "static", WorkerHeapSizeGb: 2}
+	withoutSecret := func(cfg Config) Config {
+		cfg.TrinoInternalSecret = TrinoInternalSecret{Key: "internal-key"}
+		return cfg
+	}
+	calls := map[string]func(e *Executor) error{
+		"start": func(e *Executor) error { return e.EnsureWarehouseRunning(context.Background(), spec) },
+		"staleness check": func(e *Executor) error {
+			_, err := e.WarehouseConfigStale(context.Background(), spec)
+			return err
+		},
+	}
+	for cfgName, cfg := range map[string]Config{"static jwks": withoutSecret(authCfg()), "jwks uri": withoutSecret(authURICfg())} {
+		for callName, call := range calls {
+			t.Run("auth on, "+cfgName+", "+callName, func(t *testing.T) {
+				fake := &recordingK8s{}
+				err := call(newWithClient(cfg, fake))
+				if err == nil || !strings.Contains(err.Error(), "TRINO_INTERNAL_SECRET_NAME") {
+					t.Fatalf("want error naming TRINO_INTERNAL_SECRET_NAME, got %v", err)
+				}
+				if n := len(fake.posts) + len(fake.deletes) + len(fake.patches) + len(fake.gets); n != 0 {
+					t.Errorf("rejected config made %d k8s calls: %+v", n, fake)
+				}
+			})
+		}
+	}
+
+	t.Run("auth off starts without it", func(t *testing.T) {
+		fake := &fakeK8s{postDefault: http.StatusCreated}
+		cfg := withoutSecret(testCfg())
+		cfg.TenantID = "tenant-a"
+		if err := newWithClient(cfg, fake).EnsureWarehouseRunning(context.Background(), spec); err != nil {
+			t.Fatalf("auth-off warehouse must start without the internal secret: %v", err)
+		}
+		var deployments int
+		for i, body := range fake.postBodies {
+			if !strings.HasSuffix(fake.posts[i], "/deployments") {
+				continue
+			}
+			deployments++
+			for _, c := range deploymentContainers(t, body) {
+				for _, ev := range c.Env {
+					if ev["name"] == internalSecretEnvVar {
+						t.Errorf("auth-off container %s reads %s: %v", c.Name, internalSecretEnvVar, ev)
+					}
+				}
+			}
+		}
+		if deployments != 2 {
+			t.Errorf("posted %d deployments, want coordinator and worker", deployments)
+		}
+	})
 }
-func (f *secretFake) Delete(context.Context, string) error        { return nil }
-func (f *secretFake) Patch(context.Context, string, []byte) error { return nil }
+
+func TestInternalSecretEnv_DefaultKey(t *testing.T) {
+	cases := []struct {
+		name    string
+		ref     TrinoInternalSecret
+		wantKey string
+	}{
+		{"configured key", TrinoInternalSecret{Name: "trino-internal", Key: "k"}, "k"},
+		{"default key", TrinoInternalSecret{Name: "trino-internal"}, "shared-secret"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newTestExecutor(Config{TrinoInternalSecret: tc.ref}).internalSecretEnv()
+			want := []map[string]any{secretKeyEnv("TRINO_INTERNAL_SHARED_SECRET", "trino-internal", tc.wantKey)}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("internalSecretEnv() = %v, want %v", got, want)
+			}
+		})
+	}
+}
 
 // --- JWKS URI mode tests ---
 
@@ -576,8 +553,7 @@ func TestBuildWhCoordDeployment_NoMountInURIMode(t *testing.T) {
 	}
 	// The internal shared secret must still be injected (required whenever any auth
 	// type is enabled on Trino, URI mode included).
-	pre := whShortName(spec.ID)
-	if !hasInternalSecretEnv(t, dep, pre) {
+	if !hasInternalSecretEnv(t, dep) {
 		t.Errorf("coordinator deployment missing %s env even in URI mode", internalSecretEnvVar)
 	}
 }

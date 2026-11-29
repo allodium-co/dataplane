@@ -155,6 +155,12 @@ spec:
             - name: CATALOG_CREDENTIALS_SPARK_KEY
               value: {{ .Values.compute.catalogCredentialSecret.sparkKey | quote }}
             {{- end }}
+            # Trino's internal shared secret by name and key only: the agent
+            # puts a secretKeyRef to it into Trino pods and never reads it.
+            - name: TRINO_INTERNAL_SECRET_NAME
+              value: {{ include "agent.trinoInternalSecretName" . | quote }}
+            - name: TRINO_INTERNAL_SECRET_KEY
+              value: {{ required "compute.trinoInternalSecret.key must name the data key of Trino's internal shared secret" .Values.compute.trinoInternalSecret.key | quote }}
             - name: ICEBERG_SCOPE
               value: {{ .Values.compute.icebergScope | quote }}
             - name: CATALOG_NAME

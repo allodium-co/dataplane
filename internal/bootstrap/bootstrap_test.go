@@ -331,6 +331,8 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["TRINO_JWT_JWKS_URI"] = "https://jwks.example"
 	env["TRINO_JWT_JWKS_CA_SECRET_NAME"] = "cp-ca"
 	env["TRINO_JWT_JWKS_CA_SECRET_KEY"] = "bundle.pem"
+	env["TRINO_INTERNAL_SECRET_NAME"] = "agent-trino-internal"
+	env["TRINO_INTERNAL_SECRET_KEY"] = "internal-key"
 	env["WAREHOUSE_REQUIRE_AUTH"] = "true"
 	env["SPARK_AUTH_PROXY_IMAGE"] = "envoy:1"
 	env["SPARK_REQUIRE_AUTH"] = "true"
@@ -455,6 +457,13 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.TrinoJWTJWKSCASecretKey != env["TRINO_JWT_JWKS_CA_SECRET_KEY"] {
 		t.Errorf("Executor.TrinoJWTJWKSCASecretKey = %q, want %q", cfg.Executor.TrinoJWTJWKSCASecretKey, env["TRINO_JWT_JWKS_CA_SECRET_KEY"])
+	}
+	wantInternal := executor.TrinoInternalSecret{
+		Name: env["TRINO_INTERNAL_SECRET_NAME"],
+		Key:  env["TRINO_INTERNAL_SECRET_KEY"],
+	}
+	if cfg.Executor.TrinoInternalSecret != wantInternal {
+		t.Errorf("Executor.TrinoInternalSecret = %+v, want %+v", cfg.Executor.TrinoInternalSecret, wantInternal)
 	}
 	if !cfg.Executor.RequireWarehouseAuth {
 		t.Error("Executor.RequireWarehouseAuth = false, want true")

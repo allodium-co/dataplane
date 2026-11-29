@@ -56,13 +56,17 @@ fi
 # ── Live: ops that SHOULD be allowed (in own namespace) ─────────────────────
 section "Live: allowed in-namespace ops (expect: yes)"
 
+# An optional fourth argument names a subresource, passed as --subresource:
+# kubectl reads "resource/name" as an object name, not a subresource.
 check_allowed() {
-  local verb="$1" resource="$2" ns="${3:-$NS}"
-  if kubectl auth can-i "$verb" "$resource" \
-       --as="system:serviceaccount:${NS}:${SA}" -n "$ns" >/dev/null 2>&1; then
-    pass "can-i $verb $resource -n $ns"
+  local verb="$1" resource="$2" ns="${3:-$NS}" sub="${4:-}"
+  local args=("$verb" "$resource" -n "$ns")
+  [ -n "$sub" ] && args+=(--subresource="$sub")
+  if kubectl auth can-i "${args[@]}" \
+       --as="system:serviceaccount:${NS}:${SA}" >/dev/null 2>&1; then
+    pass "can-i $verb $resource${sub:+/$sub} -n $ns"
   else
-    fail "can-i $verb $resource -n $ns  (expected: yes)"
+    fail "can-i $verb $resource${sub:+/$sub} -n $ns  (expected: yes)"
   fi
 }
 
@@ -75,9 +79,13 @@ check_allowed get    configmaps
 check_allowed create configmaps
 check_allowed get    pods
 check_allowed list   pods
-check_allowed create pods/exec
+# Tool sessions: a bare pod per session, and the user's volume behind it.
+check_allowed create pods
+check_allowed delete pods
+check_allowed get    persistentvolumeclaims
+check_allowed create persistentvolumeclaims
 check_allowed get    "clusterspecs.lakehouse.allodium.dev"
-check_allowed patch  "clusterspecs/status.lakehouse.allodium.dev"
+check_allowed patch  "clusterspecs.lakehouse.allodium.dev" "$NS" status
 # can-i on an API group the cluster doesn't serve is not meaningful, so the
 # ScaledObject checks run only where KEDA is installed.
 if kubectl get crd scaledobjects.keda.sh >/dev/null 2>&1; then
@@ -90,15 +98,19 @@ fi
 # ── Live: ops that MUST be denied ────────────────────────────────────────────
 section "Live: denied out-of-scope ops (expect: no)"
 
+# An optional fourth argument names a subresource. It has to go through
+# --subresource: kubectl reads "pods/exec" as the pod named exec, which an
+# agent that may create pods is always allowed.
 check_denied() {
-  local verb="$1" resource="$2" ns="${3:-}"
+  local verb="$1" resource="$2" ns="${3:-}" sub="${4:-}"
   local args=("$verb" "$resource")
   [ -n "$ns" ] && args+=(-n "$ns") || args+=(--all-namespaces)
+  [ -n "$sub" ] && args+=(--subresource="$sub")
   if kubectl auth can-i "${args[@]}" \
        --as="system:serviceaccount:${NS}:${SA}" >/dev/null 2>&1; then
-    fail "can-i $verb $resource ${ns:+(ns=$ns)}  (expected: no)"
+    fail "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)}  (expected: no)"
   else
-    pass "can-i $verb $resource ${ns:+(ns=$ns)} → denied"
+    pass "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)} → denied"
   fi
 }
 
@@ -130,6 +142,14 @@ check_denied get pods    "tenant-${TENANT}-storage"
 for verb in create delete patch update; do
   check_denied "$verb" "networkpolicies.networking.k8s.io" "$NS"
 done
+
+# No Secret access even in its own namespace, which holds Polaris's and the
+# object store's credentials: the agent only names Secrets in the pods it
+# creates. Nothing it does runs a command in a pod, so no pods/exec either.
+for verb in get list watch create delete patch update; do
+  check_denied "$verb" secrets "$NS"
+done
+check_denied create pods "$NS" exec
 
 # TenantSpec is cluster-scoped; agent must NOT be able to read it
 check_denied get "tenantspecs.lakehouse.allodium.dev"

@@ -1,12 +1,8 @@
 package executor
 
 import (
-	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -39,14 +35,15 @@ const jwksCAVolumeName = "control-plane-ca"
 const defaultJWKSCASecretKey = "ca.crt"
 
 // internalSecretEnvVar is the environment variable, injected into every Trino
-// pod from the per-warehouse k8s Secret, that carries Trino's
+// pod from the TrinoInternalSecret Secret, that carries Trino's
 // internal-communication.shared-secret. config.properties references it via
 // Trino's ${ENV:...} substitution so the actual secret value never lands in the
 // (world-readable) ConfigMap.
 const internalSecretEnvVar = "TRINO_INTERNAL_SHARED_SECRET"
 
-// internalSecretDataKey is the Secret data key holding the shared secret.
-const internalSecretDataKey = "shared-secret"
+// defaultTrinoInternalSecretKey is the data key of the shared secret in
+// TrinoInternalSecret when none is configured.
+const defaultTrinoInternalSecretKey = "shared-secret"
 
 // warehouseAuth is the resolved, ready-to-render authentication config for one
 // warehouse. When enabled is false the warehouse is rendered exactly as before
@@ -255,98 +252,11 @@ func (e *Executor) sparkAuthProxyImage() string {
 	return defaultSparkAuthProxyImage
 }
 
-// generateInternalSharedSecret mints Trino's internal-communication.shared-secret
-// from 32 bytes of cryptographically-random entropy (hex-encoded, 64 chars).
-// Trino requires this secret on every node once any http-server authentication
-// type is enabled; it guards intra-cluster coordinator<->worker traffic. Unlike
-// the old deterministic sha256(tenant/warehouse) derivation, this value cannot be
-// recomputed from cluster-observable labels/names/env vars — it exists only in the
-// per-warehouse k8s Secret (see ensureInternalSecret).
-func generateInternalSharedSecret() (string, error) {
-	buf := make([]byte, 32)
-	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("generate internal shared secret: %w", err)
-	}
-	return hex.EncodeToString(buf), nil
-}
-
-// whSecretName is the per-warehouse k8s Secret holding the internal shared
-// secret. It is shared by the coordinator and worker deployments (both inject it
-// as internalSecretEnvVar) so their internal-communication.shared-secret matches.
-func whSecretName(pre string) string { return pre + "-internal" }
-
-// ensureInternalSecret guarantees the per-warehouse Secret exists, generating it
-// once with real entropy and never rotating it on subsequent reconciles: a GET
-// hit means "reuse the running value" (rotating it would break already-joined
-// nodes), so this deliberately does NOT go through applyResource, whose
-// delete-then-recreate-on-conflict path would churn the secret. It is only called
-// on the auth-enabled path, after resolveWarehouseAuth has succeeded.
-func (e *Executor) ensureInternalSecret(ctx context.Context, warehouseID, pre string) error {
-	ns := e.cfg.Namespace
-	name := whSecretName(pre)
-	_, status, err := e.k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+name)
-	if err != nil {
-		return err
-	}
-	if status == http.StatusOK {
-		return nil // already provisioned — keep the value the running nodes agreed on
-	}
-	if status != http.StatusNotFound {
-		return fmt.Errorf("GET secret %s: HTTP %d", name, status)
-	}
-	return e.createInternalSecret(ctx, warehouseID, name)
-}
-
-// createInternalSecret generates fresh entropy and POSTs the per-warehouse
-// Secret. Only reached from ensureInternalSecret's GET-404 branch — the GET-200
-// reuse path above never calls it, so an already-provisioned secret is never
-// rotated. Like ensureInternalSecret, this deliberately does NOT go through
-// applyResource: its delete-then-recreate-on-conflict path would churn a secret
-// that running nodes already agreed on. A 409 here means a concurrent reconcile
-// won the race to create it first — the existing value wins (nil, not an error).
-func (e *Executor) createInternalSecret(ctx context.Context, warehouseID, name string) error {
-	secret, err := generateInternalSharedSecret()
-	if err != nil {
-		return err
-	}
-	body, err := json.Marshal(e.buildWhInternalSecret(warehouseID, name, secret))
-	if err != nil {
-		return err
-	}
-	status, err := e.k8s.Post(ctx, "/api/v1/namespaces/"+e.cfg.Namespace+"/secrets", body)
-	if err != nil {
-		return err
-	}
-	if status == http.StatusConflict {
-		return nil // raced with a concurrent reconcile — the existing value wins
-	}
-	if status >= 400 {
-		return fmt.Errorf("POST secret %s returned %d", name, status)
-	}
-	return nil
-}
-
-// buildWhInternalSecret renders the Opaque k8s Secret carrying the internal
-// shared secret. The value lives here (not in the ConfigMap) so recomputing it
-// requires Secret read access, not merely the labels/names/env vars that are
-// already visible cluster-wide.
-func (e *Executor) buildWhInternalSecret(warehouseID, name, secret string) map[string]any {
-	return map[string]any{
-		"apiVersion": "v1", "kind": "Secret",
-		"type":       "Opaque",
-		"metadata":   map[string]any{"name": name, "namespace": e.cfg.Namespace, "labels": whLabels(warehouseID)},
-		"stringData": map[string]string{internalSecretDataKey: secret},
-	}
-}
-
 // internalSecretEnv injects the internal shared secret into a Trino pod as
-// internalSecretEnvVar, sourced from the per-warehouse Secret. config.properties
-// dereferences it via ${ENV:...}.
-func internalSecretEnv(pre string) []map[string]any {
-	return []map[string]any{{
-		"name": internalSecretEnvVar,
-		"valueFrom": map[string]any{
-			"secretKeyRef": map[string]any{"name": whSecretName(pre), "key": internalSecretDataKey},
-		},
-	}}
+// internalSecretEnvVar, by secretKeyRef to the configured TrinoInternalSecret.
+// config.properties dereferences it via ${ENV:...}. The agent only names the
+// Secret; the kubelet reads it.
+func (e *Executor) internalSecretEnv() []map[string]any {
+	ref := e.cfg.TrinoInternalSecret
+	return []map[string]any{secretKeyEnv(internalSecretEnvVar, ref.Name, orDef(ref.Key, defaultTrinoInternalSecretKey))}
 }

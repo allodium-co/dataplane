@@ -107,6 +107,16 @@ type Config struct {
 	// holding the PEM bundle. Empty defaults to defaultJWKSCASecretKey.
 	// Corresponds to the TRINO_JWT_JWKS_CA_SECRET_KEY environment variable.
 	TrinoJWTJWKSCASecretKey string
+	// TrinoInternalSecret names the Secret in Namespace holding the shared
+	// secret Trino nodes authenticate each other's internal traffic with,
+	// which every node needs once authentication is on. The chart generates
+	// it, one per tenant, and the agent never reads or writes it: coordinator
+	// and worker pods get the value through secretKeyRef env, so the agent
+	// needs no access to Secrets at all. Required to start a warehouse with
+	// auth on; unused with auth off.
+	// Corresponds to the TRINO_INTERNAL_SECRET_NAME and
+	// TRINO_INTERNAL_SECRET_KEY environment variables.
+	TrinoInternalSecret TrinoInternalSecret
 	// RequireWarehouseAuth fails warehouse creation closed when true and no tenant
 	// identity is configured, so a production data plane can never start a Trino
 	// warehouse that accepts unauthenticated queries. Default false keeps dev
@@ -184,6 +194,13 @@ const (
 	trinoCatalogCredentialEnv = "TRINO_CATALOG_CREDENTIAL" //nolint:gosec // an env var name, not a credential value
 	sparkCatalogCredentialEnv = "SPARK_CATALOG_CREDENTIAL" //nolint:gosec // an env var name, not a credential value
 )
+
+// TrinoInternalSecret is a Secret name and the data key of Trino's internal
+// shared secret in it. An empty key defaults to defaultTrinoInternalSecretKey.
+type TrinoInternalSecret struct {
+	Name string
+	Key  string
+}
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation
 // is *k8sclient.Client; tests inject a recording fake via newWithClient.
@@ -303,6 +320,17 @@ func (e *Executor) checkCatalogCredentialsSecret() error {
 		return errors.New("catalog credentials Secret not configured (CATALOG_CREDENTIALS_SECRET)")
 	}
 	return nil
+}
+
+// checkTrinoInternalSecret refuses to start an authenticated warehouse whose
+// pods would reference no internal shared secret: with authentication on,
+// Trino will not start without one, and the agent cannot make one, since it
+// has no access to Secrets. A warehouse with auth off needs none.
+func (e *Executor) checkTrinoInternalSecret(auth warehouseAuth) error {
+	if !auth.enabled || e.cfg.TrinoInternalSecret.Name != "" {
+		return nil
+	}
+	return errors.New("trino internal shared secret not configured (TRINO_INTERNAL_SECRET_NAME): an authenticated warehouse cannot start without it")
 }
 
 // trinoCatalogCredentialEnvVar is the Trino pod env that reads the Trino
