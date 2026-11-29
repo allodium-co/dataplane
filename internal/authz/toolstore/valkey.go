@@ -96,9 +96,14 @@ func New(addr, password, prefix string) *Store {
 // grantJSON and sessionJSON are the stored values. They are the store's
 // format, kept apart from the domain types so a domain rename cannot change
 // what is already in Valkey.
+//
+// framed is omitted when false, so a code that is not framed is stored
+// exactly as a replica that predates the flag writes and reads it, and the
+// replicas of a rolling upgrade share codes.
 type grantJSON struct {
 	SessionID string `json:"sid"`
 	Subject   string `json:"sub"`
+	Framed    bool   `json:"framed,omitempty"`
 }
 
 type sessionJSON struct {

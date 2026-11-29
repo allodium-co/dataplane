@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -122,6 +123,12 @@ func required(name, v string) error {
 	return nil
 }
 
+// originHostPattern is a DNS name with an optional port: the only host an
+// allowed origin may name. The origin is written into a tool host's
+// Content-Security-Policy and page as it is, so a character a URL parser
+// tolerates in a host, such as ';' or a quote, must not get that far.
+var originHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$`)
+
 // validateOrigin requires a serialised origin, scheme://host[:port] in lower
 // case with nothing after it. Origin is compared byte for byte, so a trailing
 // slash or a capital letter here would deny every browser request.
@@ -130,7 +137,7 @@ func validateOrigin(origin string) error {
 		return errors.New("authz config: allowed origin is required")
 	}
 	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" ||
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || !originHostPattern.MatchString(u.Host) ||
 		origin != strings.ToLower(u.Scheme+"://"+u.Host) {
 		return fmt.Errorf("authz config: allowed origin %q must be scheme://host[:port] in lower case", origin)
 	}

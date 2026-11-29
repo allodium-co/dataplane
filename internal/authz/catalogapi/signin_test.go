@@ -45,8 +45,12 @@ type fakeIssuer struct {
 	asked []string
 }
 
-func (f *fakeIssuer) IssueSignInCode(_ context.Context, subject, sessionID string) (string, error) {
-	f.asked = append(f.asked, subject+"/"+sessionID)
+func (f *fakeIssuer) IssueSignInCode(_ context.Context, subject, sessionID string, framed bool) (string, error) {
+	ask := subject + "/" + sessionID
+	if framed {
+		ask += "/framed"
+	}
+	f.asked = append(f.asked, ask)
 	return f.code, f.err
 }
 
@@ -80,6 +84,26 @@ func TestIssuesASignInCode(t *testing.T) {
 	assertResponse(t, rec, http.StatusOK, `{"code":"`+testCode+`","expires_in":30}`)
 	if strings.Join(issuer.asked, ",") != "alice/nb-7f3a" {
 		t.Fatalf("issuer asked for %v, want alice/nb-7f3a", issuer.asked)
+	}
+}
+
+// framed is optional and false when absent; the issuer gets it as sent, and
+// the response is the same either way.
+func TestSignInFramed(t *testing.T) {
+	for _, tc := range []struct{ name, body, asked string }{
+		{name: "absent", body: `{"session_id":"nb-7f3a"}`, asked: "alice/nb-7f3a"},
+		{name: "false", body: `{"session_id":"nb-7f3a","framed":false}`, asked: "alice/nb-7f3a"},
+		{name: "true", body: `{"session_id":"nb-7f3a","framed":true}`, asked: "alice/nb-7f3a/framed"},
+		{name: "first", body: `{"framed":true,"session_id":"nb-7f3a"}`, asked: "alice/nb-7f3a/framed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := &fakeIssuer{code: testCode}
+			rec := serveSignIn(t, issuer, subjects, discard(), asUser(tc.body))
+			assertResponse(t, rec, http.StatusOK, `{"code":"`+testCode+`","expires_in":30}`)
+			if strings.Join(issuer.asked, ",") != tc.asked {
+				t.Fatalf("issuer asked for %v, want %s", issuer.asked, tc.asked)
+			}
+		})
 	}
 }
 
@@ -125,6 +149,11 @@ func TestRefusesABadSignInBody(t *testing.T) {
 		{name: "dot", body: `{"session_id":"nb.7f3a"}`},
 		{name: "slash", body: `{"session_id":"nb/7f3a"}`},
 		{name: "62 characters", body: `{"session_id":"` + strings.Repeat("a", 62) + `"}`},
+		{name: "framed a string", body: `{"session_id":"nb-7f3a","framed":"true"}`},
+		{name: "framed a number", body: `{"session_id":"nb-7f3a","framed":1}`},
+		{name: "framed an object", body: `{"session_id":"nb-7f3a","framed":{}}`},
+		{name: "framed alone", body: `{"framed":true}`},
+		{name: "framed in a second document", body: `{"session_id":"nb-7f3a"}{"framed":true}`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

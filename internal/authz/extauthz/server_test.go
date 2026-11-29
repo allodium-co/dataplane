@@ -295,9 +295,10 @@ func toolCheckRequest() *authv3.CheckRequest {
 			Host:   "t-s1.example.com",
 			Path:   "/?__allodium_code=secret-sign-in-code",
 			Headers: map[string]string{
-				"cookie":  "a=1; __Host-allodium-tool=" + toolCookieValue,
-				"upgrade": "websocket",
-				"origin":  "https://t-s1.example.com",
+				"cookie":         "a=1; __Host-allodium-tool=" + toolCookieValue,
+				"upgrade":        "websocket",
+				"origin":         "https://t-s1.example.com",
+				"sec-fetch-dest": "iframe",
 			},
 		}},
 		ContextExtensions: map[string]string{
@@ -329,6 +330,7 @@ func TestCheckMapsToolRequest(t *testing.T) {
 		Origin:        "https://t-s1.example.com",
 		Cookie:        "a=1; __Host-allodium-tool=" + toolCookieValue,
 		Upgrade:       "websocket",
+		SecFetchDest:  "iframe",
 		ToolSessionID: "s1",
 		ToolOwnerSub:  "user-42",
 	}
@@ -489,6 +491,42 @@ func TestCheckToolDenyLogsCauseOnly(t *testing.T) {
 		t.Fatalf("log line = %v", line)
 	}
 	assertNoToolSecrets(t, logs)
+}
+
+// A denial with a body of its own, a tool host's no-session page, is
+// answered with that body and its content type, and its own headers; the
+// Decision is left as it was.
+func TestCheckDeniedWritesTheDecisionsBody(t *testing.T) {
+	d := domain.Decision{
+		Status: 403, Reason: domain.ReasonToolAccessDenied, Cause: domain.ReasonToolCookieMissing,
+		ResponseHeaders: map[string]string{"cache-control": "no-store", "content-security-policy": "default-src 'none'"},
+		Body:            "<!doctype html><p>page</p>",
+		ContentType:     "text/html; charset=utf-8",
+	}
+	s, _, logs := newServer(d)
+	resp, err := s.Check(t.Context(), toolCheckRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	den := resp.GetDeniedResponse()
+	if den.GetStatus().GetCode() != 403 || den.GetBody() != d.Body {
+		t.Fatalf("response = %v, want the decision's own body", den)
+	}
+	assertOverwrite(t, den.GetHeaders())
+	want := map[string]string{
+		"content-type":            "text/html; charset=utf-8",
+		"cache-control":           "no-store",
+		"content-security-policy": "default-src 'none'",
+	}
+	if got := headerMap(den.GetHeaders()); !maps.Equal(got, want) {
+		t.Fatalf("headers = %v, want %v", got, want)
+	}
+	if _, ok := d.ResponseHeaders["content-type"]; ok {
+		t.Fatal("denied must not write into the Decision's headers")
+	}
+	if line := logLine(t, logs); line["cause"] != string(domain.ReasonToolCookieMissing) || strings.Contains(logs.String(), "page") {
+		t.Fatalf("log line = %v, want the cause and no body", line)
+	}
 }
 
 // TestToolDenialsAreIdenticalOnTheWire compares whole responses: whatever

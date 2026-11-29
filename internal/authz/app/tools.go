@@ -58,8 +58,10 @@ func (c *Checker) EnableToolSessions(store ToolSessionStore, random io.Reader) e
 }
 
 // IssueSignInCode stores a single-use sign-in code that lets subject open
-// tool session sessionID for domain.ToolCodeTTL, and returns it. The caller
-// must already have verified that subject is the requester. An error is
+// tool session sessionID for domain.ToolCodeTTL, and returns it. framed
+// issues it for the tool host shown in the workspace's frame
+// (domain.ToolGrant.Framed). The caller must already have verified that
+// subject is the requester. An error is
 // ErrToolSessionsDisabled, ErrInvalidToolGrant, or an outage of the store or
 // the random source; it never contains the code.
 //
@@ -67,7 +69,7 @@ func (c *Checker) EnableToolSessions(store ToolSessionStore, random io.Reader) e
 // registry of tool sessions. Ownership is enforced when the code is
 // redeemed, against the owner the tool's route names, which is
 // authoritative; a code issued for someone else's session is refused there.
-func (c *Checker) IssueSignInCode(ctx context.Context, subject, sessionID string) (string, error) {
+func (c *Checker) IssueSignInCode(ctx context.Context, subject, sessionID string, framed bool) (string, error) {
 	if c.tools == nil {
 		return "", ErrToolSessionsDisabled
 	}
@@ -78,7 +80,7 @@ func (c *Checker) IssueSignInCode(ctx context.Context, subject, sessionID string
 	if err != nil {
 		return "", err
 	}
-	g := domain.ToolGrant{SessionID: sessionID, Subject: subject}
+	g := domain.ToolGrant{SessionID: sessionID, Subject: subject, Framed: framed}
 	if err := c.tools.PutCode(ctx, code, g, domain.ToolCodeTTL); err != nil {
 		return "", fmt.Errorf("authz: store sign-in code: %w", err)
 	}
@@ -86,8 +88,15 @@ func (c *Checker) IssueSignInCode(ctx context.Context, subject, sessionID string
 }
 
 // checkTool decides a tool host request. It never looks at the request's
-// Authorization or DPoP headers, and its allow forwards no credential.
+// Authorization or DPoP headers, and its allow forwards no credential. A
+// refused framed navigation gets the page that tells the workspace, the
+// configured allowed origin, that there is no session.
 func (c *Checker) checkTool(ctx context.Context, req domain.Request) domain.Decision {
+	return domain.ToolFramedRefusal(req, c.decideTool(ctx, req), c.cfg.AllowedOrigin)
+}
+
+// decideTool is checkTool's decision before the no-session page.
+func (c *Checker) decideTool(ctx context.Context, req domain.Request) domain.Decision {
 	route, err := domain.PrecheckTool(req)
 	if err != nil {
 		return domain.ToolDeny(err)
@@ -143,11 +152,13 @@ func (c *Checker) redeemCode(ctx context.Context, route domain.ToolRoute, signIn
 }
 
 // startSession finishes a sign-in whose code was just spent for g: it
-// refuses a grant for another session or owner, starts a session and
-// redirects to the sign-in's location, the route's landing URL, chained, or
-// its landing path when it names one.
+// refuses a grant for another session or owner, and a framed grant off the
+// tool host, starts a session and redirects to the sign-in's location as g
+// redeems it: the route's landing URL, chained, or its landing path when it
+// names one, and for a framed grant the URL the code arrived on.
 func (c *Checker) startSession(ctx context.Context, route domain.ToolRoute, signIn domain.ToolSignIn, g domain.ToolGrant) domain.Decision {
-	if err := domain.CheckToolGrant(g, route); err != nil {
+	signIn, err := domain.RedeemToolSignIn(signIn, g, route)
+	if err != nil {
 		return domain.ToolDeny(err)
 	}
 	id, err := c.newToolToken(ctx)
@@ -166,8 +177,9 @@ func (c *Checker) startSession(ctx context.Context, route domain.ToolRoute, sign
 // chainSignIn finishes a sign-in redeemed on a route with a landing URL. The
 // browser now holds a cookie for this host but none for the identity host
 // it is sent to, so the redirect carries a new single-use code for the same
-// grant, which the identity host redeems for its own cookie. The new code
-// is never logged: a store error carries no code.
+// grant, which the identity host redeems for its own cookie. Only a grant
+// that is not framed is chained, so the new code is never framed either.
+// The new code is never logged: a store error carries no code.
 func (c *Checker) chainSignIn(ctx context.Context, g domain.ToolGrant, signIn domain.ToolSignIn, sessionID string) domain.Decision {
 	code, err := c.newToolToken(ctx)
 	if err != nil {

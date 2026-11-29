@@ -93,6 +93,7 @@ func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) dom
 		Origin:          headers["origin"],
 		Cookie:          headers["cookie"],
 		Upgrade:         headers["upgrade"],
+		SecFetchDest:    headers["sec-fetch-dest"],
 		ToolSessionID:   ext[gateway.GatewayToolSessionIDKey],
 		ToolOwnerSub:    ext[gateway.GatewayToolOwnerSubKey],
 		ToolLandingPath: ext[gateway.GatewayToolLandingPathKey],
@@ -138,15 +139,18 @@ func allowed(d domain.Decision) *authv3.CheckResponse {
 
 // denied answers the browser directly. The body is the public reason code
 // alone, so a client can tell a retryable 503 from a credential problem
-// without learning anything about the token; Cause never goes in it. The
-// Decision's response headers carry a tool host's redirect and cookie; the
-// content type is always the gateway's own.
+// without learning anything about the token; Cause never goes in it. A
+// Decision with a body of its own, a tool host's no-session page, is
+// answered with that body and its content type instead. The Decision's
+// response headers carry a tool host's redirect and cookie; the content
+// type is always the gateway's own.
 func denied(d domain.Decision) *authv3.CheckResponse {
 	headers := maps.Clone(d.ResponseHeaders)
 	if headers == nil {
 		headers = map[string]string{}
 	}
-	headers["content-type"] = "text/plain"
+	body, contentType := deniedBody(d)
+	headers["content-type"] = contentType
 	if d.WWWAuthenticate != "" {
 		headers["www-authenticate"] = d.WWWAuthenticate
 	}
@@ -155,9 +159,18 @@ func denied(d domain.Decision) *authv3.CheckResponse {
 		HttpResponse: &authv3.CheckResponse_DeniedResponse{DeniedResponse: &authv3.DeniedHttpResponse{
 			Status:  &typev3.HttpStatus{Code: typev3.StatusCode(d.Status)}, //nolint:gosec // an HTTP status code, 302..503
 			Headers: overwrite(headers),
-			Body:    string(d.Reason),
+			Body:    body,
 		}},
 	}
+}
+
+// deniedBody is a denial's body and content type: the Decision's own when it
+// has a body, else the public reason code as plain text.
+func deniedBody(d domain.Decision) (body, contentType string) {
+	if d.Body != "" {
+		return d.Body, d.ContentType
+	}
+	return string(d.Reason), "text/plain"
 }
 
 // rpcCode is the gRPC status for a denial: UNAVAILABLE when a dependency is

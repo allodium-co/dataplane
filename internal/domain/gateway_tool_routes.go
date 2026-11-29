@@ -49,14 +49,21 @@ const (
 	GatewayToolStreamDeadlineHeader = "grpc-timeout"
 )
 
-// Every tool session's hosts refuse to be framed by any other origin. Each
-// sibling tool host serves another user's code, and the session cookie is
-// SameSite=Lax, so it travels on a same-site iframe: without these headers a
+// Every tool session's hosts refuse to be framed by any origin but the ones
+// named here. Each sibling tool host serves another user's code, and the
+// session cookie travels on a same-site iframe: without these headers a
 // sibling could frame a victim's host and clickjack it. The identity host
-// may not be framed at all, the tool host only by itself, since a tool's UI
-// may frame its own pages. Envoy adds them on the virtual host, so they
-// cover every route on it and the responses Envoy makes itself, its
-// ext_authz redirects and refusals among them.
+// may not be framed at all. The tool host may be framed by itself, since a
+// tool's UI may frame its own pages, and by the workspace origin, the one
+// the gateway already trusts for CORS, which shows the tool inside its own
+// page. That origin is the configured one, exact, never a pattern, so no
+// sibling tool host can match it. Envoy adds the headers on the virtual
+// host, so they cover every route on it and the responses Envoy makes
+// itself, its ext_authz redirects and refusals among them.
+//
+// X-Frame-Options stays SAMEORIGIN on the tool host although the workspace
+// frames it: a browser that knows frame-ancestors ignores X-Frame-Options
+// when both are sent, and one that doesn't still gets the stricter rule.
 //
 // The Content-Security-Policy is appended to any the upstream sends: a
 // browser enforces every policy it receives, so the upstream can tighten
@@ -67,7 +74,7 @@ const (
 const (
 	gatewayCSPHeader                  = "Content-Security-Policy"
 	gatewayFrameOptionsHeader         = "X-Frame-Options"
-	gatewayToolFrameAncestors         = "frame-ancestors 'self'"
+	gatewayToolFrameAncestors         = "frame-ancestors 'self' "
 	gatewayToolFrameOptions           = "SAMEORIGIN"
 	gatewayToolIdentityFrameAncestors = "frame-ancestors 'none'"
 	gatewayToolIdentityFrameOptions   = "DENY"
@@ -234,10 +241,10 @@ func toolSessionRuns(tools []ToolUpstream) [][]ToolUpstream {
 // appendGatewayTools adds one virtual host and one cluster per tool session,
 // each followed by the identity host and its cluster for a session with a
 // kernel identity, and then the callback host when any session has one.
-func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain string, tools []ToolUpstream) ([]virtualHost, []cluster) {
+func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain, workspaceOrigin string, tools []ToolUpstream) ([]virtualHost, []cluster) {
 	var callbacks []route
 	for _, t := range tools {
-		vhs = append(vhs, gatewayToolVirtualHost(domain, t))
+		vhs = append(vhs, gatewayToolVirtualHost(domain, workspaceOrigin, t))
 		clusters = append(clusters, gatewayCluster(gatewayToolHostPrefix+t.SessionID, t.Host, t.Port))
 		if t.hasIdentity() {
 			vhs = append(vhs, gatewayToolIdentityVirtualHost(domain, t))
@@ -254,14 +261,14 @@ func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain string, to
 // gatewayToolVirtualHost answers exactly t-<id>.<domain>, never a wildcard,
 // and carries no CORS policy: a tool's UI is same-origin with itself, and
 // with no policy Envoy's CORS filter adds no Access-Control-Allow-* header,
-// so a browser lets no other origin read a response. Nor may any other
-// origin frame it.
+// so a browser lets no other origin read a response. Only the workspace
+// origin may frame it besides itself.
 //
 // Its one route matches prefix "/" because path_separated_prefix cannot be
 // "/" (Envoy requires it to end in a character other than "/"), and on a
 // host that serves one session alone "/" is the whole host. Nothing on it
 // reaches the identity container, which has a host of its own.
-func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
+func gatewayToolVirtualHost(domain, workspaceOrigin string, t ToolUpstream) virtualHost {
 	name := gatewayToolHostPrefix + t.SessionID
 	var landing map[string]string
 	if t.hasIdentity() {
@@ -286,7 +293,7 @@ func gatewayToolVirtualHost(domain string, t ToolUpstream) virtualHost {
 		Name:                 name,
 		Domains:              []string{name + "." + domain},
 		Routes:               []route{toTool},
-		ResponseHeadersToAdd: gatewayFrameHeaders(gatewayToolFrameAncestors, gatewayToolFrameOptions),
+		ResponseHeadersToAdd: gatewayFrameHeaders(gatewayToolFrameAncestors+workspaceOrigin, gatewayToolFrameOptions),
 	}
 }
 

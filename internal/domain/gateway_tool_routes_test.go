@@ -90,9 +90,10 @@ func wantFrameHeaders(frameAncestors, frameOptions string) []any {
 	}
 }
 
-// wantToolFrameHeaders lets a tool host be framed by itself alone.
+// wantToolFrameHeaders lets a tool host be framed by itself and the
+// workspace origin alone.
 func wantToolFrameHeaders() []any {
-	return wantFrameHeaders("frame-ancestors 'self'", "SAMEORIGIN")
+	return wantFrameHeaders("frame-ancestors 'self' "+testWorkspaceOrigin, "SAMEORIGIN")
 }
 
 // wantIdentityFrameHeaders lets an identity host be framed by nothing.
@@ -911,8 +912,8 @@ func TestRenderGatewayRoutes_IdentityHostRoutes(t *testing.T) {
 }
 
 // Every sibling tool host serves another user's code, so each tool session's
-// hosts refuse framing by any other origin: a tool host may frame only
-// itself, an identity host nothing. No other virtual host gains a frame
+// hosts refuse framing by any other origin: a tool host may be framed only
+// by itself and the workspace, an identity host by nothing. No other virtual host gains a frame
 // header: the warehouses, the catalog and the default keep their
 // behaviour, and the callback host only redirects.
 func TestRenderGatewayRoutes_ToolHostsRefuseFraming(t *testing.T) {
@@ -943,6 +944,38 @@ func TestRenderGatewayRoutes_ToolHostsRefuseFraming(t *testing.T) {
 	}
 	if want := map[string]int{"t-": 3, "k-": 2}; !reflect.DeepEqual(framed, want) {
 		t.Errorf("framed virtual hosts by prefix = %v, want %v", framed, want)
+	}
+}
+
+// The origin that may frame a tool host is the configured workspace origin,
+// whatever it is, and never the workspace's whole domain: rendered with
+// another origin, the tool host's policy names that one exactly, and the
+// identity host still refuses framing altogether.
+func TestRenderGatewayRoutes_ToolHostFramedByTheConfiguredWorkspaceOrigin(t *testing.T) {
+	const origin = "http://ws-7.localhost"
+	out, err := RenderGatewayRoutes(testGatewayDomain, origin,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, testCatalog(), []ToolUpstream{identityTool(testToolA)})
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	want := map[string]any{
+		"t-" + testToolA: wantFrameHeaders("frame-ancestors 'self' "+origin, "SAMEORIGIN"),
+		"k-" + testToolA: wantIdentityFrameHeaders(),
+	}
+	for _, vh := range decodeRender(t, out).allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		name := vh["name"].(string)
+		w, ok := want[name]
+		if !ok {
+			continue
+		}
+		delete(want, name)
+		if got := vh["response_headers_to_add"]; !reflect.DeepEqual(got, w) {
+			t.Errorf("virtual host %s response_headers_to_add =\n%#v\nwant\n%#v", name, got, w)
+		}
+	}
+	if len(want) > 0 {
+		t.Errorf("virtual hosts not rendered: %v", want)
 	}
 }
 
