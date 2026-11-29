@@ -15,7 +15,6 @@ const testCollectorURL = "http://allodium-query-log.compute.svc.cluster.local:43
 const wantQueryLogListener = "event-listener.name=http\n" +
 	"http-event-listener.log-completed=true\n" +
 	"http-event-listener.log-created=false\n" +
-	"http-event-listener.log-split=false\n" +
 	"http-event-listener.connect-ingest-uri=" + testCollectorURL + "\n" +
 	"http-event-listener.connect-http-headers=X-Allodium-Warehouse-Id:wh-abc12345\n" +
 	"http-event-listener.connect-retry-count=10\n" +

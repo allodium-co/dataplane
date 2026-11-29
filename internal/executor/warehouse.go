@@ -430,9 +430,10 @@ const whQueryLogWarehouseIDHeader = "X-Allodium-Warehouse-Id"
 // Collector. The agent only writes this config; it never receives, reads or
 // forwards an event. Only the coordinator plans and finishes queries, so only
 // it emits query-completed events, and it is the only Trino pod the Collector
-// admits. Created and split events are off: an audit record per finished query
-// is the whole need, and split events would multiply the traffic by the
-// query's parallelism.
+// admits. Created events are off: an audit record per finished query is the
+// whole need. Trino 484 has no split events to turn off, and its listener
+// refuses to start on the defunct log-split property, which takes the
+// coordinator down with it, so every line here must be one it accepts.
 //
 // event.max-output-stage-size stops Trino attaching the output stage's plan
 // JSON to every event. That payload carries no audit field and runs to
@@ -450,7 +451,6 @@ func (e *Executor) whCoordQueryLogConfig(coordConfig, warehouseID string) (strin
 	listener := "event-listener.name=http\n" +
 		"http-event-listener.log-completed=true\n" +
 		"http-event-listener.log-created=false\n" +
-		"http-event-listener.log-split=false\n" +
 		"http-event-listener.connect-ingest-uri=" + e.cfg.QueryLogCollectorURL + "\n" +
 		"http-event-listener.connect-http-headers=" + whQueryLogWarehouseIDHeader + ":" + warehouseID + "\n" +
 		"http-event-listener.connect-retry-count=10\n" +
