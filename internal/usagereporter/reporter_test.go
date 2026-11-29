@@ -1,9 +1,11 @@
 package usagereporter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math"
 	"net/http"
 	"reflect"
@@ -17,17 +19,33 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// fakeK8s returns a canned pod-list body (or error) for any Get.
+// fakeK8s answers the reporter's two pod lists: body, status and err for the
+// list of the agent's own pods, executors for the Spark executor list. It
+// records every path it was asked for, in order.
 type fakeK8s struct {
 	body   []byte
 	status int
 	err    error
-	gotURL string
+	// executors answers the executor list; nil is an empty list.
+	executors *fakeResponse
+	gotURLs   []string
+}
+
+type fakeResponse struct {
+	body   []byte
+	status int
+	err    error
 }
 
 func (f *fakeK8s) Get(_ context.Context, path string) ([]byte, int, error) {
-	f.gotURL = path
-	return f.body, f.status, f.err
+	f.gotURLs = append(f.gotURLs, path)
+	if !strings.HasSuffix(path, "labelSelector="+executorSelector) {
+		return f.body, f.status, f.err
+	}
+	if f.executors == nil {
+		return []byte(`{"items":[]}`), http.StatusOK, nil
+	}
+	return f.executors.body, f.executors.status, f.executors.err
 }
 
 // podListJSON builds a k8s PodList body from a compact spec.
@@ -257,6 +275,10 @@ func TestClassify(t *testing.T) {
 		{"trino worker", map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker"}, "wh-1", "trino", "worker"},
 		{"trino by warehouse-id alone", map[string]string{"warehouse-id": "wh-9"}, "wh-9", "trino", "coordinator"},
 		{"trino by app alone", map[string]string{"app": "trino-warehouse"}, "", "trino", "coordinator"},
+		{"spark driver", sparkDriverLabels("sc-9"), "sc-9", "spark", "driver"},
+		{"spark-cluster app without cluster id", map[string]string{"app": "spark-cluster", "managed-by": "platform-agent"}, "", "", ""},
+		{"cluster id without spark-cluster app", map[string]string{"app": "other", "cluster-id": "sc-1"}, "", "", ""},
+		{"spark executor labels", executorLabels(), "", "", ""},
 		{"tool session", toolLabels("ts-1", "marimo"), "ts-1", "tool", "marimo"},
 		{"component is whichever tool the session runs", toolLabels("ts-2", "some-other-tool"), "ts-2", "tool", "some-other-tool"},
 		{"tool session without id", map[string]string{"app": "tool-session", "tool": "marimo"}, "", "", ""},
@@ -400,9 +422,10 @@ func TestSample_PodWithNoRequestsSkipped(t *testing.T) {
 }
 
 // Pins the full UsageReport shape for a mixed pod list — several workloads,
-// replicas, non-ready and unrecognised pods, and a billable pod without
-// requests — so a future refactor of Sample cannot silently change what
-// crosses the gRPC channel to the control plane (docs/TRUST-BOUNDARY.md).
+// replicas, non-ready and unrecognised pods, a billable pod without requests,
+// and a Spark cluster whose executors differ in size next to one no driver
+// owns — so a future refactor of Sample cannot silently change what crosses
+// the gRPC channel to the control plane (docs/TRUST-BOUNDARY.md).
 func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 	pods := []map[string]any{
 		// coordinator: 1 pod, 1 vCPU, 2Gi
@@ -430,8 +453,19 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 			[2]string{"1", "2Gi"}, [2]string{"250m", "512Mi"}),
 		// not-ready tool session — excluded
 		mkPod(toolLabels("ts-2", "marimo"), "Running", "False", "1", "2Gi"),
+		// Spark driver
+		withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "250m", "2Gi"), "driver-uid"),
 	}
-	r := newReporter(&fakeK8s{body: podListJSON(t, pods), status: http.StatusOK})
+	executors := []map[string]any{
+		ownedBy(mkPod(executorLabels(), "Running", "True", "1", "2Gi"), "v1", "Pod", "driver-uid"),
+		ownedBy(mkPod(executorLabels(), "Running", "True", "2", "4Gi"), "v1", "Pod", "driver-uid"),
+		// owned by no driver — never billed
+		mkPod(executorLabels(), "Running", "True", "8", "16Gi"),
+	}
+	r := newReporter(&fakeK8s{
+		body: podListJSON(t, pods), status: http.StatusOK,
+		executors: &fakeResponse{body: podListJSON(t, executors), status: http.StatusOK},
+	})
 
 	rep, err := r.Sample(context.Background())
 	if err != nil {
@@ -467,9 +501,377 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 					{ResourceType: "MEMORY", Quantity: 2.5, Unit: "gib", ReplicaCount: 1},
 				},
 			},
+			{
+				WorkloadID: "sc-1", WorkloadKind: "spark", Component: "driver",
+				Resources: []agentpb.ResourceUsage{
+					{ResourceType: "CPU", Quantity: 0.25, Unit: "vcpu", ReplicaCount: 1},
+					{ResourceType: "MEMORY", Quantity: 2, Unit: "gib", ReplicaCount: 1},
+				},
+			},
+			{
+				WorkloadID: "sc-1", WorkloadKind: "spark", Component: "executor",
+				Resources: []agentpb.ResourceUsage{
+					{ResourceType: "CPU", Quantity: 1.5, Unit: "vcpu", ReplicaCount: 2},
+					{ResourceType: "MEMORY", Quantity: 3, Unit: "gib", ReplicaCount: 2},
+				},
+			},
 		},
 	}
 	if !reflect.DeepEqual(rep, want) {
 		t.Errorf("Sample report mismatch:\n got  %+v\n want %+v", rep, want)
 	}
+}
+
+// --- Spark clusters ---
+
+// sparkDriverLabels are the labels the executor stamps on a Spark cluster's
+// driver Deployment, and so on its pod.
+func sparkDriverLabels(clusterID string) map[string]string {
+	return map[string]string{"app": "spark-cluster", "cluster-id": clusterID, "managed-by": "platform-agent"}
+}
+
+// executorLabels are labels a driver puts on an executor. They are tenant
+// written, so they carry a cluster's name to show attribution ignores them.
+func executorLabels() map[string]string {
+	return map[string]string{"spark-role": "executor", "spark-app-name": "sc-1", "spark-app-selector": "spark-123"}
+}
+
+func withUID(p map[string]any, uid string) map[string]any {
+	p["metadata"].(map[string]any)["uid"] = uid
+	return p
+}
+
+// ownedBy gives p one owner reference per uid, each of apiVersion and kind.
+func ownedBy(p map[string]any, apiVersion, kind string, uids ...string) map[string]any {
+	refs := make([]map[string]any, 0, len(uids))
+	for _, uid := range uids {
+		refs = append(refs, map[string]any{
+			"apiVersion": apiVersion, "kind": kind, "name": "owner-" + uid, "uid": uid, "controller": true,
+		})
+	}
+	p["metadata"].(map[string]any)["ownerReferences"] = refs
+	return p
+}
+
+// sampleSpark runs one sample over managed (the agent's own pods) and
+// executors (the executor list) and returns the report and its unattributed
+// count.
+func sampleSpark(t *testing.T, managed, executors []map[string]any) (*agentpb.UsageReport, int) {
+	t.Helper()
+	r := newReporter(&fakeK8s{
+		body: podListJSON(t, managed), status: http.StatusOK,
+		executors: &fakeResponse{body: podListJSON(t, executors), status: http.StatusOK},
+	})
+	rep, unattributed, err := r.sample(context.Background())
+	if err != nil {
+		t.Fatalf("sample: %v", err)
+	}
+	return rep, unattributed
+}
+
+// wantLine fails the test unless w has a line for rt of quantity q over n
+// replicas.
+func wantLine(t *testing.T, w *agentpb.WorkloadUsage, rt string, q float64, n int) {
+	t.Helper()
+	got, gotN, ok := resQty(w, rt)
+	if !ok || math.Abs(got-q) > 1e-9 || gotN != n {
+		t.Errorf("%s/%s %s = %v x %d (present %v), want %v x %d", w.WorkloadID, w.Component, rt, got, gotN, ok, q, n)
+	}
+}
+
+// A running Spark cluster bills its driver by the agent's labels and its
+// executors, whatever their sizes, through their owner reference to that
+// driver: one line per component and resource, quantity × replicas being the
+// component's summed request.
+func TestSample_SparkClusterBilled(t *testing.T) {
+	managed := []map[string]any{
+		withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "500m", "2Gi"), "driver-uid"),
+	}
+	executors := []map[string]any{
+		ownedBy(mkPod(executorLabels(), "Running", "True", "1", "4Gi"), "v1", "Pod", "driver-uid"),
+		ownedBy(mkPod(executorLabels(), "Running", "True", "2", "8Gi"), "v1", "Pod", "driver-uid"),
+	}
+	rep, unattributed := sampleSpark(t, managed, executors)
+
+	if unattributed != 0 {
+		t.Errorf("unattributed = %d, want 0", unattributed)
+	}
+	if len(rep.Workloads) != 2 {
+		t.Fatalf("workloads = %+v, want a driver and an executor line", rep.Workloads)
+	}
+	driver := findWorkload(rep, "sc-1", "driver")
+	if driver == nil || driver.WorkloadKind != "spark" {
+		t.Fatalf("spark driver missing/wrong: %+v", rep.Workloads)
+	}
+	wantLine(t, driver, "CPU", 0.5, 1)
+	wantLine(t, driver, "MEMORY", 2, 1)
+	exec := findWorkload(rep, "sc-1", "executor")
+	if exec == nil || exec.WorkloadKind != "spark" {
+		t.Fatalf("spark executors missing/wrong: %+v", rep.Workloads)
+	}
+	wantLine(t, exec, "CPU", 1.5, 2)
+	wantLine(t, exec, "MEMORY", 6, 2)
+}
+
+// An executor is billed only through exactly one owner reference to a pod the
+// agent created as a Spark driver. Any other executor holding capacity is
+// counted as unattributed and never billed, even when its tenant-written
+// labels name the cluster.
+func TestSample_UnattributableExecutorNotBilled(t *testing.T) {
+	driver := withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "500m", "2Gi"), "driver-uid")
+	notADriver := withUID(mkPod(toolLabels("ts-1", "marimo"), "Running", "True", "1", "1Gi"), "tool-uid")
+	running := func() map[string]any { return mkPod(executorLabels(), "Running", "True", "4", "8Gi") }
+	cases := map[string]map[string]any{
+		"no owner":                         running(),
+		"owner is no pod listed":           ownedBy(running(), "v1", "Pod", "unknown-uid"),
+		"owner is an agent pod not driver": ownedBy(running(), "v1", "Pod", "tool-uid"),
+		"two owners, one the driver":       ownedBy(running(), "v1", "Pod", "driver-uid", "unknown-uid"),
+		"owner kind is not Pod":            ownedBy(running(), "apps/v1", "ReplicaSet", "driver-uid"),
+		"owner kind Pod in another group":  ownedBy(running(), "example.com/v1", "Pod", "driver-uid"),
+	}
+	for name, executor := range cases {
+		t.Run(name, func(t *testing.T) {
+			rep, unattributed := sampleSpark(t, []map[string]any{driver, notADriver}, []map[string]any{executor})
+			if unattributed != 1 {
+				t.Errorf("unattributed = %d, want 1", unattributed)
+			}
+			if w := findWorkload(rep, "sc-1", "executor"); w != nil {
+				t.Errorf("unattributable executor billed: %+v", w)
+			}
+			if findWorkload(rep, "sc-1", "driver") == nil {
+				t.Errorf("driver not billed: %+v", rep.Workloads)
+			}
+		})
+	}
+}
+
+// A driver that is not Ready — crash-looping, or still starting — is not
+// billed itself, but the executors it owns hold capacity while they run, so
+// they are.
+func TestSample_ExecutorOfNotReadyDriverBilled(t *testing.T) {
+	drivers := map[string]map[string]any{
+		"crash-looping": mkPod(sparkDriverLabels("sc-1"), "Running", "False", "500m", "2Gi"),
+		"pending":       mkPod(sparkDriverLabels("sc-1"), "Pending", "False", "500m", "2Gi"),
+	}
+	for name, driver := range drivers {
+		t.Run(name, func(t *testing.T) {
+			executor := ownedBy(mkPod(executorLabels(), "Running", "True", "1", "4Gi"), "v1", "Pod", "driver-uid")
+			rep, unattributed := sampleSpark(t, []map[string]any{withUID(driver, "driver-uid")}, []map[string]any{executor})
+			if unattributed != 0 {
+				t.Errorf("unattributed = %d, want 0", unattributed)
+			}
+			if w := findWorkload(rep, "sc-1", "driver"); w != nil {
+				t.Errorf("not-ready driver billed: %+v", w)
+			}
+			exec := findWorkload(rep, "sc-1", "executor")
+			if exec == nil {
+				t.Fatalf("executor of a not-ready driver not billed: %+v", rep.Workloads)
+			}
+			wantLine(t, exec, "CPU", 1, 1)
+			wantLine(t, exec, "MEMORY", 4, 1)
+		})
+	}
+}
+
+// An executor that is not Running/Ready holds no capacity we charge for, so
+// it is neither billed nor counted, attributable or not.
+func TestSample_NotReadyExecutorNeitherBilledNorCounted(t *testing.T) {
+	driver := withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "500m", "2Gi"), "driver-uid")
+	executors := []map[string]any{
+		ownedBy(mkPod(executorLabels(), "Pending", "False", "1", "4Gi"), "v1", "Pod", "driver-uid"),
+		ownedBy(mkPod(executorLabels(), "Running", "False", "1", "4Gi"), "v1", "Pod", "driver-uid"),
+		mkPod(executorLabels(), "Pending", "False", "1", "4Gi"),
+	}
+	rep, unattributed := sampleSpark(t, []map[string]any{driver}, executors)
+	if unattributed != 0 {
+		t.Errorf("unattributed = %d, want 0", unattributed)
+	}
+	if w := findWorkload(rep, "sc-1", "executor"); w != nil {
+		t.Errorf("not-ready executor billed: %+v", w)
+	}
+}
+
+// One of the agent's own pods that no classifier recognises is not billed;
+// when it runs it is counted as unattributed, since the agent creates nothing
+// it does not bill for.
+func TestSample_UnrecognisedAgentPodCounted(t *testing.T) {
+	managed := []map[string]any{
+		mkPod(map[string]string{"app": "some-customer-thing", "managed-by": "platform-agent"}, "Running", "True", "8", "16Gi"),
+		mkPod(map[string]string{"app": "some-customer-thing", "managed-by": "platform-agent"}, "Pending", "False", "8", "16Gi"),
+	}
+	rep, unattributed := sampleSpark(t, managed, nil)
+	if unattributed != 1 {
+		t.Errorf("unattributed = %d, want 1 (the running one)", unattributed)
+	}
+	if len(rep.Workloads) != 0 {
+		t.Errorf("unrecognised pod billed: %+v", rep.Workloads)
+	}
+}
+
+// A pod returned by both lists is taken once, as the agent's own pod.
+func TestSample_PodInBothListsTakenOnce(t *testing.T) {
+	driver := withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "500m", "2Gi"), "driver-uid")
+	rep, unattributed := sampleSpark(t, []map[string]any{driver}, []map[string]any{driver})
+	if unattributed != 0 {
+		t.Errorf("unattributed = %d, want 0", unattributed)
+	}
+	w := findWorkload(rep, "sc-1", "driver")
+	if w == nil {
+		t.Fatalf("driver not billed: %+v", rep.Workloads)
+	}
+	wantLine(t, w, "CPU", 0.5, 1)
+}
+
+// The agent's own pods are listed before the executors, so an executor's
+// driver is already known when the executor is read, and both lists are of
+// the agent's namespace only.
+func TestSample_ListsAgentPodsThenExecutorsInItsNamespace(t *testing.T) {
+	f := &fakeK8s{body: podListJSON(t, nil), status: http.StatusOK}
+	if _, err := newReporter(f).Sample(context.Background()); err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	want := []string{
+		"/api/v1/namespaces/tenant-x/pods?labelSelector=managed-by=platform-agent",
+		"/api/v1/namespaces/tenant-x/pods?labelSelector=spark-role=executor",
+	}
+	if !reflect.DeepEqual(f.gotURLs, want) {
+		t.Errorf("paths read = %q, want %q", f.gotURLs, want)
+	}
+}
+
+func TestSample_ExecutorListFails(t *testing.T) {
+	cases := map[string]*fakeResponse{
+		"get error": {err: errors.New("dial tcp: connection refused")},
+		"non-OK":    {body: []byte(`{}`), status: http.StatusForbidden},
+		"bad JSON":  {body: []byte("not json"), status: http.StatusOK},
+	}
+	for name, resp := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newReporter(&fakeK8s{body: podListJSON(t, nil), status: http.StatusOK, executors: resp})
+			_, err := r.Sample(context.Background())
+			if err == nil || !strings.Contains(err.Error(), executorSelector) {
+				t.Fatalf("Sample err = %v, want an error naming %s", err, executorSelector)
+			}
+		})
+	}
+}
+
+// Replicas of one group that differ in size report their mean request with
+// the replica count, so quantity × replicas is the group's summed request.
+func TestSample_MixedSizeGroupReportsMeanTimesReplicas(t *testing.T) {
+	worker := map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"}
+	managed := []map[string]any{
+		mkPod(worker, "Running", "True", "250m", "1Gi"),
+		mkPod(worker, "Running", "True", "1", "2Gi"),
+		mkPod(worker, "Running", "True", "1750m", "6Gi"),
+	}
+	rep, _ := sampleSpark(t, managed, nil)
+	w := findWorkload(rep, "wh-1", "worker")
+	if w == nil {
+		t.Fatalf("worker group missing: %+v", rep.Workloads)
+	}
+	for rt, sum := range map[string]float64{"CPU": 3, "MEMORY": 9} {
+		q, n, ok := resQty(w, rt)
+		if !ok || n != 3 || math.Abs(q*float64(n)-sum) > 1e-9 {
+			t.Errorf("%s = %v x %d, want quantity x 3 replicas = %v", rt, q, n, sum)
+		}
+	}
+}
+
+// Identical replicas report their own request exactly, not one rounded by
+// summing and dividing.
+func TestSample_IdenticalReplicasReportExactRequest(t *testing.T) {
+	worker := map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"}
+	managed := []map[string]any{
+		mkPod(worker, "Running", "True", "100m", "1Gi"),
+		mkPod(worker, "Running", "True", "100m", "1Gi"),
+		mkPod(worker, "Running", "True", "100m", "1Gi"),
+	}
+	rep, _ := sampleSpark(t, managed, nil)
+	if q, n, _ := resQty(findWorkload(rep, "wh-1", "worker"), "CPU"); q != 0.1 || n != 3 {
+		t.Errorf("CPU = %v x %d, want exactly 0.1 x 3", q, n)
+	}
+}
+
+// --- sampleOnce logging ---
+
+// captureLogs routes slog to a buffer for the rest of the test.
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// Every sample logs its unattributed count: a warning when it is not zero,
+// the debug line otherwise. The report itself carries nothing about it.
+func TestSampleOnce_LogsUnattributedCount(t *testing.T) {
+	cases := []struct {
+		name      string
+		executors []map[string]any
+		want      []string
+		wantNot   string
+	}{
+		{
+			name:      "an executor no driver owns",
+			executors: []map[string]any{mkPod(executorLabels(), "Running", "True", "1", "1Gi")},
+			want:      []string{"level=WARN", "unattributed_pods=1", "level=DEBUG"},
+		},
+		{
+			name:    "every pod attributed",
+			want:    []string{"level=DEBUG", "unattributed_pods=0"},
+			wantNot: "level=WARN",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			r := newReporter(&fakeK8s{
+				body: podListJSON(t, nil), status: http.StatusOK,
+				executors: &fakeResponse{body: podListJSON(t, tc.executors), status: http.StatusOK},
+			})
+			var got []*agentpb.UsageReport
+			r.sampleOnce(context.Background(), func(rep *agentpb.UsageReport) error {
+				got = append(got, rep)
+				return nil
+			})
+			if len(got) != 1 || len(got[0].Workloads) != 0 {
+				t.Errorf("sink got %+v, want one report with no workloads", got)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(logs.String(), w) {
+					t.Errorf("logs lack %q:\n%s", w, logs)
+				}
+			}
+			if tc.wantNot != "" && strings.Contains(logs.String(), tc.wantNot) {
+				t.Errorf("logs hold %q:\n%s", tc.wantNot, logs)
+			}
+		})
+	}
+}
+
+// A failed sample is logged and nothing reaches the sink; a failed append is
+// logged instead of the buffered line.
+func TestSampleOnce_Failures(t *testing.T) {
+	t.Run("sample fails", func(t *testing.T) {
+		logs := captureLogs(t)
+		r := newReporter(&fakeK8s{err: errors.New("dial tcp: connection refused")})
+		r.sampleOnce(context.Background(), func(*agentpb.UsageReport) error {
+			t.Error("sink called for a failed sample")
+			return nil
+		})
+		if !strings.Contains(logs.String(), "sample failed") {
+			t.Errorf("logs lack the failed sample:\n%s", logs)
+		}
+	})
+	t.Run("append fails", func(t *testing.T) {
+		logs := captureLogs(t)
+		r := newReporter(&fakeK8s{body: podListJSON(t, nil), status: http.StatusOK})
+		r.sampleOnce(context.Background(), func(*agentpb.UsageReport) error { return errors.New("disk full") })
+		if !strings.Contains(logs.String(), "buffer append failed") || strings.Contains(logs.String(), "buffered usage sample") {
+			t.Errorf("logs do not show only the failed append:\n%s", logs)
+		}
+	})
 }
