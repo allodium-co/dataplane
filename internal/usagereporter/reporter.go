@@ -13,7 +13,8 @@
 // itself, or, for a Spark executor, which the driver creates while running
 // tenant code, its owner reference to a driver pod the agent created. A
 // Running/Ready pod that cannot be attributed is never billed; it is counted
-// and logged as a local health signal instead, and that count should be zero.
+// instead, logged and sent on the report for the control plane to alert on,
+// and that count should be zero.
 // The one expected exception is brief: when a driver pod is deleted, its
 // executors outlive it until the garbage collector removes them, and a sample
 // taken in between counts them as unattributed. A count that stays non-zero
@@ -108,18 +109,16 @@ func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageRepor
 }
 
 // sampleOnce takes one sample, logs how many running pods it could not
-// attribute, and hands the report to sink. The unattributed count stays in the
-// agent's log: the usage report has no field for it, and what a report carries
-// is fixed by the contract.
+// attribute, and hands the report, which carries that count, to sink.
 func (r *Reporter) sampleOnce(ctx context.Context, sink func(*agentpb.UsageReport) error) {
-	rep, unattributed, err := r.sample(ctx)
+	rep, err := r.Sample(ctx)
 	if err != nil {
 		slog.Warn("usagereporter: sample failed", "err", err)
 		return
 	}
-	if unattributed > 0 {
+	if rep.UnattributedPods > 0 {
 		slog.Warn("usagereporter: running compute pods attributable to no workload, not billed",
-			"sample_id", rep.SampleID, "unattributed_pods", unattributed)
+			"sample_id", rep.SampleID, "unattributed_pods", rep.UnattributedPods)
 	}
 	if err := sink(rep); err != nil {
 		slog.Error("usagereporter: buffer append failed", "err", err,
@@ -127,50 +126,46 @@ func (r *Reporter) sampleOnce(ctx context.Context, sink func(*agentpb.UsageRepor
 		return
 	}
 	slog.Debug("usagereporter: buffered usage sample",
-		"sample_id", rep.SampleID, "workloads", len(rep.Workloads), "unattributed_pods", unattributed)
+		"sample_id", rep.SampleID, "workloads", len(rep.Workloads), "unattributed_pods", rep.UnattributedPods)
 }
 
-// Sample reads the current pod state once and builds a usage report. Exported so
-// the future durable-buffer path (cff.1.2) can drive sampling on its own clock.
-func (r *Reporter) Sample(ctx context.Context) (*agentpb.UsageReport, error) {
-	rep, _, err := r.sample(ctx)
-	return rep, err
-}
-
-// sample is Sample plus the number of Running/Ready pods it listed but could
-// not attribute to any workload, and so did not bill.
+// Sample reads the current pod state once and builds a usage report: a line
+// per billable group, and the number of Running/Ready pods it listed but could
+// not attribute to any workload, and so did not bill. That count is set on
+// every report, zero included, so the control plane can alert on it.
 //
 // The agent's own pods are listed before the executors, so every executor's
 // driver is already known when the executor is read: a driver deleted in
 // between bills its executors for one more sample rather than showing them as
 // unattributed.
-func (r *Reporter) sample(ctx context.Context) (*agentpb.UsageReport, int, error) {
+func (r *Reporter) Sample(ctx context.Context) (*agentpb.UsageReport, error) {
 	managed, err := r.listPods(ctx, managedBySelector)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	executors, err := r.listPods(ctx, executorSelector)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	observedAt := r.now().UTC()
 	t := groupPods(managed, executors)
 
 	rep := &agentpb.UsageReport{
-		SampleID:     fmt.Sprintf("%s:%d", r.cfg.AgentID, observedAt.Unix()),
-		AgentID:      r.cfg.AgentID,
-		WorkspaceID:  r.cfg.WorkspaceID,
-		Region:       r.cfg.Region,
-		ObservedAt:   observedAt,
-		IntervalSecs: int(r.cfg.Interval / time.Second),
+		SampleID:         fmt.Sprintf("%s:%d", r.cfg.AgentID, observedAt.Unix()),
+		AgentID:          r.cfg.AgentID,
+		WorkspaceID:      r.cfg.WorkspaceID,
+		Region:           r.cfg.Region,
+		ObservedAt:       observedAt,
+		IntervalSecs:     int(r.cfg.Interval / time.Second),
+		UnattributedPods: t.unattributed,
 	}
 	for _, key := range t.order {
 		if wu, ok := workloadUsage(key, t.groups[key]); ok {
 			rep.Workloads = append(rep.Workloads, wu)
 		}
 	}
-	return rep, t.unattributed, nil
+	return rep, nil
 }
 
 // listPods fetches and decodes the pods matching selector in this agent's

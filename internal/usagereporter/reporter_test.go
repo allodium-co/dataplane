@@ -442,7 +442,7 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 		// pending — excluded
 		mkPod(map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "role": "worker", "managed-by": "platform-agent"},
 			"Pending", "False", "500m", "1Gi"),
-		// unrecognised workload — no billable labels, skipped entirely
+		// unrecognised workload — no billable labels, not billed, counted unattributed
 		mkPod(map[string]string{"app": "some-customer-thing", "managed-by": "platform-agent"},
 			"Running", "True", "8", "16Gi"),
 		// billable but declares no requests — group formed, then dropped
@@ -459,7 +459,7 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 	executors := []map[string]any{
 		ownedBy(mkPod(executorLabels(), "Running", "True", "1", "2Gi"), "v1", "Pod", "driver-uid"),
 		ownedBy(mkPod(executorLabels(), "Running", "True", "2", "4Gi"), "v1", "Pod", "driver-uid"),
-		// owned by no driver — never billed
+		// owned by no driver — never billed, counted unattributed
 		mkPod(executorLabels(), "Running", "True", "8", "16Gi"),
 	}
 	r := newReporter(&fakeK8s{
@@ -479,6 +479,8 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 		Region:       "eu-se-1",
 		ObservedAt:   time.Unix(1_700_000_000, 0).UTC(),
 		IntervalSecs: 60,
+		// The running unrecognised agent pod and the unowned executor.
+		UnattributedPods: 2,
 		Workloads: []agentpb.WorkloadUsage{
 			{
 				WorkloadID: "wh-1", WorkloadKind: "trino", Component: "coordinator",
@@ -554,19 +556,19 @@ func ownedBy(p map[string]any, apiVersion, kind string, uids ...string) map[stri
 }
 
 // sampleSpark runs one sample over managed (the agent's own pods) and
-// executors (the executor list) and returns the report and its unattributed
-// count.
+// executors (the executor list) and returns the report and the unattributed
+// count it carries.
 func sampleSpark(t *testing.T, managed, executors []map[string]any) (*agentpb.UsageReport, int) {
 	t.Helper()
 	r := newReporter(&fakeK8s{
 		body: podListJSON(t, managed), status: http.StatusOK,
 		executors: &fakeResponse{body: podListJSON(t, executors), status: http.StatusOK},
 	})
-	rep, unattributed, err := r.sample(context.Background())
+	rep, err := r.Sample(context.Background())
 	if err != nil {
 		t.Fatalf("sample: %v", err)
 	}
-	return rep, unattributed
+	return rep, rep.UnattributedPods
 }
 
 // wantLine fails the test unless w has a line for rt of quantity q over n
@@ -805,18 +807,20 @@ func captureLogs(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-// Every sample logs its unattributed count: a warning when it is not zero,
-// the debug line otherwise. The report itself carries nothing about it.
+// Every sample logs its unattributed count, a warning when it is not zero and
+// the debug line otherwise, and the report handed to the sink carries it.
 func TestSampleOnce_LogsUnattributedCount(t *testing.T) {
 	cases := []struct {
 		name      string
 		executors []map[string]any
+		wantCount int
 		want      []string
 		wantNot   string
 	}{
 		{
 			name:      "an executor no driver owns",
 			executors: []map[string]any{mkPod(executorLabels(), "Running", "True", "1", "1Gi")},
+			wantCount: 1,
 			want:      []string{"level=WARN", "unattributed_pods=1", "level=DEBUG"},
 		},
 		{
@@ -837,8 +841,8 @@ func TestSampleOnce_LogsUnattributedCount(t *testing.T) {
 				got = append(got, rep)
 				return nil
 			})
-			if len(got) != 1 || len(got[0].Workloads) != 0 {
-				t.Errorf("sink got %+v, want one report with no workloads", got)
+			if len(got) != 1 || len(got[0].Workloads) != 0 || got[0].UnattributedPods != tc.wantCount {
+				t.Fatalf("sink got %+v, want one report with no workloads and %d unattributed pods", got, tc.wantCount)
 			}
 			for _, w := range tc.want {
 				if !strings.Contains(logs.String(), w) {

@@ -86,6 +86,46 @@ func TestSparkClusterIsBilled(t *testing.T) {
 	executors := usageLine(t, frame.Usage, "executor")
 	wantResource(t, executors, "CPU", 3, 2)
 	wantResource(t, executors, "MEMORY", 6, 2)
+	// Only the unowned executor is unattributed: the driver and the executors
+	// it owns are billed, not counted.
+	if got := frame.Usage.UnattributedPods; got != 1 {
+		t.Errorf("usage report counts %d unattributed pods, want 1 (the unowned executor)", got)
+	}
+}
+
+// Symptom: compute runs that the agent bills to nobody, and nobody hears of
+// it. An executor pod that no driver owns runs in the agent's namespace; the
+// reporter cannot attribute it, so it is never billed, and the count of such
+// pods only reached the agent's log. Through the agent's real usage path —
+// reporter, durable buffer and connector — against a real API server and a
+// fake control plane, the usage report the control plane receives must count
+// that pod, so the control plane can alert on it, and must still not bill it.
+func TestUnattributedPodIsReported(t *testing.T) {
+	ns := k8stest.Namespace(t)
+	k8s := k8stest.Client(t)
+	ctx := timeout(t, 60*time.Second)
+	createObject(ctx, t, k8s, "/api/v1/namespaces/"+ns+"/serviceaccounts",
+		map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"name": sparkExecutorSA}})
+	runPod(ctx, t, k8s, ns, "exec-unowned", executorPodLabels(), executorPodSpec("4", "8Gi"))
+
+	cp := agentpbtest.NewFakeControlPlane(t)
+	runUsagePath(t, ns, cp)
+	stream, err := cp.Accept(ctx)
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	soon, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	frame, err := stream.WaitFor(soon, func(m *agentpb.AgentMessage) bool { return m.Usage != nil })
+	if err != nil {
+		t.Fatalf("no usage report within 15s: %v", err)
+	}
+	if got := frame.Usage.UnattributedPods; got != 1 {
+		t.Errorf("usage report counts %d unattributed pods, want 1 (the unowned executor)", got)
+	}
+	if len(frame.Usage.Workloads) != 0 {
+		t.Errorf("the unowned executor was billed: %+v", frame.Usage.Workloads)
+	}
 }
 
 // podTemplate is the part of the driver Deployment's pod template a pod is
