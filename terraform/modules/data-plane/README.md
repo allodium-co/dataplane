@@ -358,7 +358,10 @@ table files.
   privileges. So a user's catalog grants decide which files they can read,
   not only which tables they can load. The warehouses cache no table files
   in this mode, since a cached file would be served without the credentials
-  that scope the read. Polaris gets those credentials
+  that scope the read, so a coordinator reads a table's metadata files from
+  the store on every query, which adds to query planning time. The first
+  upgrade to a version without the cache restarts every running warehouse
+  in this mode once, and ends the queries running on it. Polaris gets those credentials
   through STS AssumeRole with `s3_access_key`. S3-compatible stores such as
   MinIO, RustFS and Ceph usually answer STS at `s3_endpoint` itself; if
   yours answers elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn`

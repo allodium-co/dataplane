@@ -1,6 +1,8 @@
 package symptom
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -44,7 +46,7 @@ func TestVendedWarehouseCachesNoTableFiles(t *testing.T) {
 			decodeInto(t, waitForObject(ctx, t, k8s, "/api/v1/namespaces/"+ns+"/configmaps/trino-"+tc.spec.ID[:8]+"-config"), &obj)
 			catalog, ok := obj.Data["lakehouse.properties"]
 			if !ok {
-				t.Fatalf("warehouse ConfigMap has no lakehouse.properties; keys: %v", keys(obj.Data))
+				t.Fatalf("warehouse ConfigMap has no lakehouse.properties; keys: %v", slices.Sorted(maps.Keys(obj.Data)))
 			}
 			props := properties(catalog)
 
@@ -69,12 +71,4 @@ func TestVendedWarehouseCachesNoTableFiles(t *testing.T) {
 			}
 		})
 	}
-}
-
-func keys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
 }
