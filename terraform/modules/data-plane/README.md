@@ -360,7 +360,12 @@ table files.
   Backblaze B2. Polaris still decides which tables each user can load, but
   the warehouses read files with the bucket-wide `s3_access_key`, so file
   reads are not scoped per table or per user. `s3_sts_endpoint` and
-  `s3_role_arn` are refused in this mode.
+  `s3_role_arn` are refused in this mode. A known gap, open today: a user
+  who can create, write and drop a table in any namespace, and who knows
+  another table's file paths (a metadata-only grant on that table shows
+  them), can point their own table at those files. Through it they can read
+  that table's data, and dropping it deletes that table's files. See
+  "Dropping tables and views" below and `docs/TRUST-BOUNDARY.md`.
 
 The Spark Connect clusters hold the bucket-wide key in both modes.
 
@@ -814,6 +819,15 @@ data plane. Who may drop what is still decided by Polaris grants
 data must never be deleted by the catalog. Polaris then refuses every DROP
 sent through a warehouse, including the ones dbt sends whenever it rebuilds
 a table, so tables and views can only be removed by an operator.
+
+A purge deletes every file the dropped table's metadata lists, wherever
+it lies. With `storage_credential_mode = "vended"`, Polaris deletes with
+credentials scoped to that table's location, so the object store refuses
+to delete any other table's files. With `catalog_only`, it deletes with
+the bucket-wide key. There, a user who has made their own table list
+another table's files (see "Storage credentials" above) deletes those
+files by dropping their table. Setting `drop_with_purge = false` stops
+that delete, though not the read, and it also stops every DROP.
 
 To make one catalog differ from the rest, set its property
 `polaris.config.drop-with-purge.enabled` to `true` or `false` through the

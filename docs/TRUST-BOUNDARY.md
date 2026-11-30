@@ -196,8 +196,9 @@ Polaris catalog, not by a second policy in the engine.
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino
 presents it to Polaris for the query's catalog calls, so your Polaris grants
-decide which tables each user can load through SQL. Reading a table's data
-needs `TABLE_READ_DATA`; metadata-only grants are not enough to query it. A
+decide which tables each user can load through SQL. With vended
+credentials (below), reading a table's data needs `TABLE_READ_DATA`, and
+metadata-only grants are not enough to query it. A
 write must commit while the user's token is still valid. The warehouses' own
 Polaris principal, which Trino needs to initialise the catalog, holds no
 grants: the data plane's bootstrap revokes any it finds on every install and
@@ -213,6 +214,20 @@ continuing. Catalog-only mode, for object stores without STS, keeps a
 bucket-wide key in the warehouses: there Polaris still enforces which tables
 a user can load, but file reads are not scoped. Spark always holds a
 bucket-wide key and is not a boundary between users.
+
+Catalog-only mode has a further gap, which is open today. A table commit
+can name files outside the table: Polaris checks the locations a commit
+sets, not the files its snapshots list. A user who can create, write and
+drop a table in any namespace can commit one, through the catalog route,
+that lists another table's files. It needs only those files' paths, which
+a metadata-only grant on the other table shows. The warehouses then read
+those files with the bucket-wide key, so the user can query the other
+table's data. When the user drops their table, Polaris's purge deletes the
+listed files with its own bucket-wide key, so the other table loses its
+data. With vended credentials, both the reads and the purge are scoped to
+the user's own table, and the store refuses the rest. Setting
+`drop_with_purge` to false removes the immediate delete, but not the read.
+The gateway does not yet refuse such commits on the catalog route.
 
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris
