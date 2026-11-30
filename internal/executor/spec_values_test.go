@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -158,6 +160,9 @@ func TestPreflightWarehouse_RefusesANonSizeValue(t *testing.T) {
 			if !strings.HasPrefix(err.Error(), "invalid warehouse spec: ") {
 				t.Errorf("error %q is not reported as an invalid warehouse spec", err)
 			}
+			if !errors.Is(err, domain.ErrInvalidSpec) {
+				t.Errorf("error %q does not match domain.ErrInvalidSpec", err)
+			}
 		})
 	}
 }
@@ -175,6 +180,9 @@ func TestPreflightSparkCluster_RefusesANonSizeValue(t *testing.T) {
 	if !strings.HasPrefix(err.Error(), "invalid spark cluster spec: ") {
 		t.Errorf("error %q is not reported as an invalid spark cluster spec", err)
 	}
+	if !errors.Is(err, domain.ErrInvalidSpec) {
+		t.Errorf("error %q does not match domain.ErrInvalidSpec", err)
+	}
 }
 
 // TestPreflightSparkCluster_RefusesANonCoordinatePackage pins that a Spark
@@ -190,6 +198,32 @@ func TestPreflightSparkCluster_RefusesANonCoordinatePackage(t *testing.T) {
 	assertRefused(t, err, "packages", injected)
 	if !strings.HasPrefix(err.Error(), "invalid spark cluster spec: ") {
 		t.Errorf("error %q is not reported as an invalid spark cluster spec", err)
+	}
+	if !errors.Is(err, domain.ErrInvalidSpec) {
+		t.Errorf("error %q does not match domain.ErrInvalidSpec", err)
+	}
+}
+
+// TestSparkClusterConfigStale_OnlyARefusedSpecIsInvalid pins that the stale
+// check marks a spec refused for its own values as domain.ErrInvalidSpec, and
+// nothing else it refuses: an agent config that cannot start a cluster, here
+// auth required with no tenant identity, is a check that could not run, and
+// the reconciler must leave a running cluster alone on it.
+func TestSparkClusterConfigStale_OnlyARefusedSpecIsInvalid(t *testing.T) {
+	spec := domain.SparkClusterSpec{ID: "abc12345", Packages: []string{"org.example:lib:1.0;cat /tmp/spark-conf/*"}}
+	_, err := isolationTestExecutor().SparkClusterConfigStale(context.Background(), spec)
+	if !errors.Is(err, domain.ErrInvalidSpec) {
+		t.Errorf("refused spec: error %v does not match domain.ErrInvalidSpec", err)
+	}
+
+	authRequired := isolationTestExecutor()
+	authRequired.cfg.RequireSparkClusterAuth = true
+	_, err = authRequired.SparkClusterConfigStale(context.Background(), domain.SparkClusterSpec{ID: "abc12345"})
+	if err == nil {
+		t.Fatal("control: auth required with no tenant identity passed the check")
+	}
+	if errors.Is(err, domain.ErrInvalidSpec) {
+		t.Errorf("agent config error %q matches domain.ErrInvalidSpec", err)
 	}
 }
 

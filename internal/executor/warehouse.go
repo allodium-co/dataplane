@@ -107,9 +107,10 @@ func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.Warehous
 // warehouse's query-path auth. Auth is resolved before any k8s call so a
 // fail-closed policy (RequireWarehouseAuth with no identity) never leaves a
 // half-created, unauthenticated warehouse behind, the same discipline as the
-// Validate and tenant-isolation guards. WarehouseConfigStale shares it, so a
-// spec or agent config that could not start a warehouse never reads as stale
-// and never takes a running one down.
+// Validate and tenant-isolation guards. WarehouseConfigStale shares it, so
+// agent config that could not start a warehouse never reads as stale, and a
+// spec it refuses comes back as domain.ErrInvalidSpec for the reconciler to
+// stop.
 func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, error) {
 	if err := validWarehouseSpec(w); err != nil {
 		return warehouseAuth{}, err

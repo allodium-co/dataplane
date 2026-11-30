@@ -39,10 +39,10 @@ var (
 // the values it renders, both refused as an invalid spec.
 func validWarehouseSpec(w domain.WarehouseSpec) error {
 	if err := w.Validate(); err != nil {
-		return fmt.Errorf("invalid warehouse spec: %w", err)
+		return refuseSpec("warehouse", err)
 	}
 	if err := checkWarehouseSpecValues(w); err != nil {
-		return fmt.Errorf("invalid warehouse spec: %w", err)
+		return refuseSpec("warehouse", err)
 	}
 	return nil
 }
@@ -50,13 +50,28 @@ func validWarehouseSpec(w domain.WarehouseSpec) error {
 // validSparkClusterSpec is validWarehouseSpec for a Spark cluster.
 func validSparkClusterSpec(c domain.SparkClusterSpec) error {
 	if err := c.Validate(); err != nil {
-		return fmt.Errorf("invalid spark cluster spec: %w", err)
+		return refuseSpec("spark cluster", err)
 	}
 	if err := checkSparkClusterSpecValues(c); err != nil {
-		return fmt.Errorf("invalid spark cluster spec: %w", err)
+		return refuseSpec("spark cluster", err)
 	}
 	return nil
 }
+
+// refuseSpec is err refusing a spec of kind for its own values. Its text is
+// what the control plane shows the user, so it names the kind and keeps
+// err's, which names the field; it also matches domain.ErrInvalidSpec, so
+// the reconciler can tell a refused spec from a check that could not run.
+func refuseSpec(kind string, err error) error {
+	return invalidSpecError{fmt.Errorf("invalid %s spec: %w", kind, err)}
+}
+
+// invalidSpecError is a refusal whose text is err's and which matches both
+// err's chain and domain.ErrInvalidSpec.
+type invalidSpecError struct{ err error }
+
+func (e invalidSpecError) Error() string   { return e.err.Error() }
+func (e invalidSpecError) Unwrap() []error { return []error{domain.ErrInvalidSpec, e.err} }
 
 // checkWarehouseSpecValues refuses a warehouse memory size that is not a
 // Trino data size. Both go into config.properties on every node.

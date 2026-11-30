@@ -137,6 +137,236 @@ func TestSparkPackageCannotRunInTheDriverShell(t *testing.T) {
 	})
 }
 
+// Symptom: a user's Spark cluster or warehouse is running from a spec the
+// agent accepted, and the control plane then changes that spec, keeping the
+// workload's ID, to a value the agent refuses: a package carrying a shell
+// command for the driver's start command, a memory size carrying a line for
+// config.properties. The agent's config check refuses the spec, but a
+// workload that already runs is left as it is, so the control plane goes on
+// reading it as running and never sees the refusal. Through the agent's real
+// reconcile loop against a real API server, the agent must report the
+// workload in the ClusterSpec's observed status as an error naming the
+// refused field, stop it, so its Deployment is gone, and keep it stopped and
+// in error on the passes after. The control: an agent whose own config cannot
+// start a Spark cluster, auth required with no tenant identity, leaves a
+// running cluster alone, its driver Deployment the same object and its
+// status not an error, because a check that cannot run must never take a
+// workload down.
+//
+// envtest runs no controller manager, so each Deployment is marked ready by
+// hand, as its controller would, for the workload to read as running.
+func TestRunningWorkloadWithARefusedSpecIsStopped(t *testing.T) {
+	t.Run("spark cluster whose package gains a shell command", func(t *testing.T) {
+		const id = "sc-refuse-1"
+		valid := clusterspec.SparkClusterSpec{ID: id, Name: "etl", Packages: []string{"org.example:lib:1.0"}}
+		refused := valid
+		refused.Packages = []string{"org.example:lib:1.0;cat /tmp/spark-conf/*"}
+		requireRefusalStops(t, refusalCase{
+			valid:      &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{valid}},
+			refused:    &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{refused}},
+			deployment: func(ns string) string { return sparkDriverDeployment(ns, id) },
+			observed:   observedSparkCluster(id),
+			field:      "packages",
+		})
+	})
+
+	t.Run("warehouse whose max_query_memory_per_node gains a line", func(t *testing.T) {
+		const id = "wh-refuse-1"
+		valid := clusterspec.WarehouseSpec{
+			ID: id, Name: "analytics", Profile: "small", HeapSizeGb: 1, WorkerMode: "none", MaxQueryMemoryPerNode: "768MB",
+		}
+		refused := valid
+		refused.MaxQueryMemoryPerNode = "768MB\n" + injectedCatalogManagement + "=dynamic"
+		requireRefusalStops(t, refusalCase{
+			valid:      &clusterspec.ClusterSpec{Warehouses: []clusterspec.WarehouseSpec{valid}},
+			refused:    &clusterspec.ClusterSpec{Warehouses: []clusterspec.WarehouseSpec{refused}},
+			deployment: func(ns string) string { return "/apis/apps/v1/namespaces/" + ns + "/deployments/trino-" + id[:8] },
+			observed:   observedWarehouse(id),
+			field:      "max_query_memory_per_node",
+		})
+	})
+
+	t.Run("control: an agent whose own config check fails leaves a running spark cluster alone", func(t *testing.T) {
+		const id = "sc-refuse-ctl"
+		store, ns := newSpecStore(t)
+		k8s := k8stest.Client(t)
+		ctx := timeout(t, 60*time.Second)
+		if err := store.ApplySpec(ctx, &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{{
+			ID: id, Name: "etl", Packages: []string{"org.example:lib:1.0"},
+		}}}); err != nil {
+			t.Fatalf("ApplySpec: %v", err)
+		}
+		path := sparkDriverDeployment(ns, id)
+		observed := observedSparkCluster(id)
+
+		a := newSpecValuesAgent(t, store, specValuesConfig(ns))
+		stopA := runReconciler(t, a.reconciler)
+		uid := markRunning(ctx, t, store, k8s, a, path, observed)
+		stopA()
+
+		cfg := specValuesConfig(ns)
+		cfg.RequireSparkClusterAuth = true
+		b := newSpecValuesAgent(t, store, cfg)
+		runReconciler(t, b.reconciler)
+		for range 3 {
+			b.pass(ctx, t)
+		}
+		dep, err := getDeployment(ctx, k8s, path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		if dep == nil {
+			t.Fatalf("%s is gone after passes whose config check could not run", path)
+		}
+		if dep.Metadata.UID != uid {
+			t.Fatalf("%s was recreated by passes whose config check could not run: uid %s, then %s", path, uid, dep.Metadata.UID)
+		}
+		if phase, message, _ := readObserved(ctx, store, observed); phase == clusterspec.PhaseError {
+			t.Fatalf("observed phase %q (%q) after passes whose config check could not run", phase, message)
+		}
+	})
+}
+
+// refusalCase is a workload the agent runs from valid, the refused spec the
+// control plane then sends for it, the Deployment that runs it, how to read
+// its observed status, and the field the refusal must name.
+type refusalCase struct {
+	valid, refused *clusterspec.ClusterSpec
+	deployment     func(ns string) string
+	observed       observedFunc
+	field          string
+}
+
+func requireRefusalStops(t *testing.T, tc refusalCase) {
+	t.Helper()
+	store, ns := newSpecStore(t)
+	k8s := k8stest.Client(t)
+	ctx := timeout(t, 60*time.Second)
+	if err := store.ApplySpec(ctx, tc.valid); err != nil {
+		t.Fatalf("ApplySpec(valid): %v", err)
+	}
+	path := tc.deployment(ns)
+	a := newSpecValuesAgent(t, store, specValuesConfig(ns))
+	runReconciler(t, a.reconciler)
+	markRunning(ctx, t, store, k8s, a, path, tc.observed)
+
+	if err := store.ApplySpec(ctx, tc.refused); err != nil {
+		t.Fatalf("ApplySpec(refused): %v", err)
+	}
+	// The resync is 30s, so each poll asks for a pass rather than waiting for one.
+	refusedCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	phase, message, reported := waitForPhase(refusedCtx, store, a.reconciler.Trigger, tc.observed, clusterspec.PhaseError)
+	if !reported {
+		_, exists := getObject(ctx, t, k8s, path)
+		t.Fatalf("observed status never reported the refused spec: last phase %q (%q); Deployment %s still exists: %v", phase, message, path, exists)
+	}
+	requireRefused(t, phase, message, tc.field)
+	if _, exists := getObject(ctx, t, k8s, path); exists {
+		t.Fatalf("%s still exists after the agent reported its spec refused: it runs the refused value", path)
+	}
+
+	// The passes after see the workload stopped, and must neither start it
+	// again nor stop reporting the refusal.
+	for range 2 {
+		a.pass(ctx, t)
+	}
+	phase, message, _ = readObserved(ctx, store, tc.observed)
+	requireRefused(t, phase, message, tc.field)
+	if _, exists := getObject(ctx, t, k8s, path); exists {
+		t.Fatalf("%s was started again from the refused spec", path)
+	}
+}
+
+// newSpecValuesAgent is an agent with cfg on the test API server, reading
+// the ClusterSpec through store and counting its passes.
+func newSpecValuesAgent(t *testing.T, store *reconciler.SpecStore, cfg executor.Config) *agent {
+	t.Helper()
+	counting := &countingStore{SpecStore: store}
+	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
+	return &agent{
+		reconciler: app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, counting, exec, nil),
+		store:      counting,
+	}
+}
+
+// markRunning waits for agent a to create the Deployment at path, marks it
+// ready, and waits until a reports the workload running. It returns the
+// Deployment's UID.
+func markRunning(ctx context.Context, t *testing.T, store *reconciler.SpecStore, k8s *k8sclient.Client, a *agent, path string, observed observedFunc) string {
+	t.Helper()
+	waitForObject(ctx, t, k8s, path)
+	patchStatus(ctx, t, k8s, path, map[string]any{"replicas": 1, "readyReplicas": 1})
+	if phase, message, ok := waitForPhase(ctx, store, a.reconciler.Trigger, observed, clusterspec.PhaseRunning); !ok {
+		t.Fatalf("workload never read as running once ready: last phase %q (%q)", phase, message)
+	}
+	dep, err := getDeployment(ctx, k8s, path)
+	if err != nil || dep == nil {
+		t.Fatalf("GET %s: %v (found: %v)", path, err, dep != nil)
+	}
+	return dep.Metadata.UID
+}
+
+// observedFunc finds one workload's phase and message in an observed status,
+// reporting whether the workload is in it.
+type observedFunc func(*clusterspec.ClusterStatus) (clusterspec.Phase, string, bool)
+
+func observedSparkCluster(id string) observedFunc {
+	return func(s *clusterspec.ClusterStatus) (clusterspec.Phase, string, bool) {
+		for _, c := range s.SparkClusters {
+			if c.ID == id {
+				return c.Phase, c.Message, true
+			}
+		}
+		return "", "", false
+	}
+}
+
+func observedWarehouse(id string) observedFunc {
+	return func(s *clusterspec.ClusterStatus) (clusterspec.Phase, string, bool) {
+		for _, w := range s.Warehouses {
+			if w.ID == id {
+				return w.Phase, w.Message, true
+			}
+		}
+		return "", "", false
+	}
+}
+
+// readObserved reads the workload's phase and message from the observed
+// status once.
+func readObserved(ctx context.Context, store *reconciler.SpecStore, observed observedFunc) (clusterspec.Phase, string, bool) {
+	status, err := store.ObservedStatus(ctx)
+	if err != nil {
+		return "", "reading observed status: " + err.Error(), false
+	}
+	return observed(status)
+}
+
+// waitForPhase polls the observed status, calling trigger on every poll,
+// until the workload reads as want. It reports false with the last phase and
+// message it read if ctx ends first.
+func waitForPhase(ctx context.Context, store *reconciler.SpecStore, trigger func(), observed observedFunc, want clusterspec.Phase) (clusterspec.Phase, string, bool) {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	var phase clusterspec.Phase
+	message := "not reported yet"
+	for {
+		trigger()
+		if p, m, ok := readObserved(ctx, store, observed); ok {
+			phase, message = p, m
+			if phase == want {
+				return phase, message, true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return phase, message, false
+		case <-tick.C:
+		}
+	}
+}
+
 // sparkDriverDeployment is the API path of the driver Deployment the agent
 // creates for Spark cluster id.
 func sparkDriverDeployment(ns, id string) string {
@@ -180,7 +410,15 @@ func runAgentWith(t *testing.T, spec *clusterspec.ClusterSpec) (*reconciler.Spec
 	if err := store.ApplySpec(ctx, spec); err != nil {
 		t.Fatalf("ApplySpec: %v", err)
 	}
-	cfg := executor.Config{
+	exec := executor.NewWithClient(specValuesConfig(ns), k8stest.Client(t), nil)
+	runReconciler(t, app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, store, exec, nil))
+	return store, ns, k8stest.Client(t), ctx
+}
+
+// specValuesConfig is an agent config for namespace ns that passes every
+// warehouse and Spark cluster check but the spec's own.
+func specValuesConfig(ns string) executor.Config {
+	return executor.Config{
 		Namespace:                   ns,
 		TrinoImage:                  "trino:test",
 		SparkImage:                  "spark:test",
@@ -191,9 +429,6 @@ func runAgentWith(t *testing.T, spec *clusterspec.ClusterSpec) (*reconciler.Spec
 		CatalogCredentialsSecret:    executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
 		WarehouseVendedCredentials:  true,
 	}
-	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
-	runReconciler(t, app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, store, exec, nil))
-	return store, ns, k8stest.Client(t), ctx
 }
 
 // requireRefused fails unless the observed status is an error naming field,

@@ -841,10 +841,25 @@ func TestReconcileWarehouse_RunningWaitsForTheGateway(t *testing.T) {
 	}
 }
 
+// errRefusedWarehouseSpec and errRefusedSparkClusterSpec are a stale check's
+// error for a spec the agent refuses for its own values, which is how the
+// executor marks a refusal apart from a check that could not run.
+var (
+	errRefusedWarehouseSpec    = fmt.Errorf("%w: max_query_memory_per_node %q is not a Trino data size", domain.ErrInvalidSpec, "768MB\nfoo=bar")
+	errRefusedSparkClusterSpec = fmt.Errorf("%w: packages entry %q is not a Maven coordinate", domain.ErrInvalidSpec, "a:b:1;id")
+)
+
+// stopFailedMessage is the status message of a workload whose spec was
+// refused and whose stop then failed with "DELETE deployment returned 403".
+func stopFailedMessage(refusal error) string {
+	return refusal.Error() + "; stopping it failed: DELETE deployment returned 403"
+}
+
 // TestReconcileWarehouse_RestartsStaleConfig pins how a warehouse created from
 // an older rendering converges: it is stopped in one pass and left for the
 // next pass's normal start, while a fresh one, a stopped one, or one whose
-// check fails is handled exactly as before.
+// check fails is handled exactly as before. One whose check refuses its spec
+// is stopped and reported in error with the refusal.
 func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 	w := domain.WarehouseSpec{ID: "abc123", Name: "wh", Profile: "s"}
 	cases := []struct {
@@ -870,6 +885,16 @@ func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting}, wantChecked: 1},
 		{name: "a failed check leaves a running warehouse alone", phase: clusterspec.PhaseRunning, staleErr: errors.New("GET deployment: HTTP 500"),
 			want: domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseRunning}, wantChecked: 1},
+		{name: "running with a refused spec is stopped and reported in error", phase: clusterspec.PhaseRunning, staleErr: errRefusedWarehouseSpec,
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: errRefusedWarehouseSpec.Error()},
+			wantChecked: 1, wantStopped: 1},
+		{name: "starting with a refused spec is stopped too", phase: clusterspec.PhaseStarting, staleErr: errRefusedWarehouseSpec,
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: errRefusedWarehouseSpec.Error()},
+			wantChecked: 1, wantStopped: 1},
+		{name: "a refused spec whose stop fails is an error naming both", phase: clusterspec.PhaseRunning,
+			staleErr: errRefusedWarehouseSpec, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: stopFailedMessage(errRefusedWarehouseSpec)},
+			wantChecked: 1, wantStopped: 1},
 		{name: "a failed stop is an error", phase: clusterspec.PhaseRunning, stale: true, stopErr: errors.New("DELETE deployment returned 403"),
 			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: "DELETE deployment returned 403"},
 			wantChecked: 1, wantStopped: 1},
@@ -906,7 +931,8 @@ func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 // TestReconcileSparkCluster_RestartsStaleConfig pins how a Spark cluster
 // created from an older rendering converges: it is stopped in one pass and
 // left for the next pass's normal start, while a current one, a stopped one,
-// or one whose check fails is handled exactly as before.
+// or one whose check fails is handled exactly as before. One whose check
+// refuses its spec is stopped and reported in error with the refusal.
 func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 	c := domain.SparkClusterSpec{ID: "sc-001", Name: "etl"}
 	cases := []struct {
@@ -932,6 +958,16 @@ func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 			wantChecked: 1, wantStopped: 1},
 		{name: "a failed check leaves a running cluster alone", phase: clusterspec.PhaseRunning, staleErr: errors.New("GET deployment: HTTP 500"),
 			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}, wantChecked: 1},
+		{name: "running with a refused spec is stopped and reported in error", phase: clusterspec.PhaseRunning, staleErr: errRefusedSparkClusterSpec,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: errRefusedSparkClusterSpec.Error()},
+			wantChecked: 1, wantStopped: 1},
+		{name: "starting with a refused spec is stopped too", phase: clusterspec.PhaseStarting, staleErr: errRefusedSparkClusterSpec,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: errRefusedSparkClusterSpec.Error()},
+			wantChecked: 1, wantStopped: 1},
+		{name: "a refused spec whose stop fails is an error naming both", phase: clusterspec.PhaseRunning,
+			staleErr: errRefusedSparkClusterSpec, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: stopFailedMessage(errRefusedSparkClusterSpec)},
+			wantChecked: 1, wantStopped: 1},
 		{name: "a failed stop is an error", phase: clusterspec.PhaseRunning, stale: true, stopErr: errors.New("DELETE deployment returned 403"),
 			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: "DELETE deployment returned 403"},
 			wantChecked: 1, wantStopped: 1},
@@ -969,7 +1005,8 @@ func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 // serve is reported: in error with the executor's message, and left in place
 // so the kubelet's retries can still bring it back; unless its config is
 // stale, in which case it is restarted like any other, so a config fix
-// reaches it.
+// reaches it, or its spec is refused, in which case it is stopped and the
+// refusal replaces the crash as its message.
 func TestReconcileSparkCluster_ErrorPhase(t *testing.T) {
 	c := domain.SparkClusterSpec{ID: "sc-001", Name: "etl"}
 	const crashing = "the Spark driver keeps crashing: restarted 4 times, last exit Error (exit code 3)"
@@ -977,6 +1014,7 @@ func TestReconcileSparkCluster_ErrorPhase(t *testing.T) {
 		name        string
 		stale       bool
 		staleErr    error
+		stopErr     error
 		want        domain.SparkClusterStatus
 		wantStopped int
 	}{
@@ -988,14 +1026,22 @@ func TestReconcileSparkCluster_ErrorPhase(t *testing.T) {
 		{name: "error with a stale config is restarted", stale: true,
 			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
 			wantStopped: 1},
+		{name: "error with a refused spec is stopped and reports the refusal", staleErr: errRefusedSparkClusterSpec,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: errRefusedSparkClusterSpec.Error()},
+			wantStopped: 1},
+		{name: "error with a refused spec whose stop fails names both",
+			staleErr: errRefusedSparkClusterSpec, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: stopFailedMessage(errRefusedSparkClusterSpec)},
+			wantStopped: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			wl := &mockWorkload{
-				scPhases:   map[string]clusterspec.Phase{c.ID: clusterspec.PhaseError},
-				scMessages: map[string]string{c.ID: crashing},
-				staleScIDs: map[string]bool{c.ID: tc.stale},
-				scStaleErr: tc.staleErr,
+				scPhases:        map[string]clusterspec.Phase{c.ID: clusterspec.PhaseError},
+				scMessages:      map[string]string{c.ID: crashing},
+				staleScIDs:      map[string]bool{c.ID: tc.stale},
+				scStaleErr:      tc.staleErr,
+				ensureScStopErr: tc.stopErr,
 			}
 			r := newReconciler(&mockSpecStore{}, wl)
 
@@ -1019,7 +1065,9 @@ func TestReconcileSparkCluster_ErrorPhase(t *testing.T) {
 // TestReconcileWarehouse_ErrorPhase pins how a warehouse that cannot serve
 // is reported: in error with the executor's message, and left in place so the
 // kubelet's retries can still bring it back; unless its config is stale, in
-// which case it is restarted like any other, so a config fix reaches it.
+// which case it is restarted like any other, so a config fix reaches it, or
+// its spec is refused, in which case it is stopped and the refusal replaces
+// the crash as its message.
 func TestReconcileWarehouse_ErrorPhase(t *testing.T) {
 	w := domain.WarehouseSpec{ID: "abc123", Name: "wh", Profile: "s"}
 	const crashing = "the Trino coordinator keeps crashing: restarted 4 times, last exit OOMKilled (exit code 137)"
@@ -1027,6 +1075,7 @@ func TestReconcileWarehouse_ErrorPhase(t *testing.T) {
 		name        string
 		stale       bool
 		staleErr    error
+		stopErr     error
 		want        domain.WarehouseStatus
 		wantStopped int
 	}{
@@ -1038,14 +1087,22 @@ func TestReconcileWarehouse_ErrorPhase(t *testing.T) {
 		{name: "error with a stale config is restarted", stale: true,
 			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
 			wantStopped: 1},
+		{name: "error with a refused spec is stopped and reports the refusal", staleErr: errRefusedWarehouseSpec,
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: errRefusedWarehouseSpec.Error()},
+			wantStopped: 1},
+		{name: "error with a refused spec whose stop fails names both",
+			staleErr: errRefusedWarehouseSpec, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: stopFailedMessage(errRefusedWarehouseSpec)},
+			wantStopped: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			wl := &mockWorkload{
-				warehousePhases:   map[string]clusterspec.Phase{w.ID: clusterspec.PhaseError},
-				warehouseMessages: map[string]string{w.ID: crashing},
-				staleWarehouseIDs: map[string]bool{w.ID: tc.stale},
-				warehouseStaleErr: tc.staleErr,
+				warehousePhases:        map[string]clusterspec.Phase{w.ID: clusterspec.PhaseError},
+				warehouseMessages:      map[string]string{w.ID: crashing},
+				staleWarehouseIDs:      map[string]bool{w.ID: tc.stale},
+				warehouseStaleErr:      tc.staleErr,
+				ensureWarehouseStopErr: tc.stopErr,
 			}
 			r := newReconciler(&mockSpecStore{}, wl)
 

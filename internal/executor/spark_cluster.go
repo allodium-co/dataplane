@@ -133,8 +133,9 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 // fail-closed policy (RequireSparkClusterAuth with no identity) never leaves a
 // half-created, unauthenticated Spark Connect endpoint behind, the same
 // discipline as the Validate and tenant-isolation guards. SparkClusterConfigStale
-// shares it, so a spec or agent config that could not start a cluster never
-// reads as stale and never takes a running one down.
+// shares it, so agent config that could not start a cluster never reads as
+// stale, and a spec it refuses comes back as domain.ErrInvalidSpec for the
+// reconciler to stop.
 func (e *Executor) preflightSparkCluster(c domain.SparkClusterSpec) (sparkClusterAuth, error) {
 	if err := validSparkClusterSpec(c); err != nil {
 		return sparkClusterAuth{}, err

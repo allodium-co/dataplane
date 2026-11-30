@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -260,11 +262,18 @@ func existingSparkClusterStatus(c domain.SparkClusterSpec, phase domain.Phase, m
 // cluster never picks up a changed config on its own. It is only stopped
 // here: the next pass reads it as stopped and the normal start path recreates
 // it with the current config, where starting it in this pass would race the
-// create against the delete still in progress. A failed check leaves the
-// cluster alone, because a check that cannot run must never take a healthy
-// cluster down.
+// create against the delete still in progress.
+//
+// A check that cannot run leaves the cluster alone, because that must never
+// take a healthy cluster down. A check that ran and refused the spec stops
+// it and reports the refusal: the refused value is in what the cluster runs,
+// and a container restart would run it again. The next pass's start path
+// refuses the same spec, so the error stays reported while the spec does.
 func (r *Reconciler) restartSparkClusterIfStale(ctx context.Context, c domain.SparkClusterSpec) (domain.SparkClusterStatus, bool) {
 	stale, err := r.workload.SparkClusterConfigStale(ctx, c)
+	if errors.Is(err, domain.ErrInvalidSpec) {
+		return r.stopRefusedSparkCluster(ctx, c, err), true
+	}
 	if err != nil {
 		slog.Warn("reconciler: spark cluster config check failed, leaving it as it is", "id", c.ID, "name", c.Name, "err", err)
 		return domain.SparkClusterStatus{}, false
@@ -277,6 +286,24 @@ func (r *Reconciler) restartSparkClusterIfStale(ctx context.Context, c domain.Sp
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}, true
 	}
 	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage}, true
+}
+
+// stopRefusedSparkCluster stops a Spark cluster whose spec the agent refuses,
+// and reports it in error with the refusal, which names the refused field.
+func (r *Reconciler) stopRefusedSparkCluster(ctx context.Context, c domain.SparkClusterSpec, refusal error) domain.SparkClusterStatus {
+	slog.Warn("reconciler: spark cluster spec refused, stopping it", "id", c.ID, "name", c.Name, "err", refusal)
+	stopErr := r.workload.EnsureSparkClusterStopped(ctx, c.ID)
+	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: refusedSpecMessage(refusal, stopErr)}
+}
+
+// refusedSpecMessage is the status message of a workload stopped for a
+// refused spec: the refusal, and the stop's error too when the workload may
+// still be running.
+func refusedSpecMessage(refusal, stopErr error) string {
+	if stopErr == nil {
+		return refusal.Error()
+	}
+	return fmt.Sprintf("%v; stopping it failed: %v", refusal, stopErr)
 }
 
 // reconcileToolSessions stops every session that has a pod but is no longer
@@ -454,11 +481,19 @@ func (r *Reconciler) existingWarehouseStatus(ctx context.Context, w domain.Wareh
 // startup, so a running warehouse never picks up a changed config on its own.
 // It is only stopped here: the next pass reads it as stopped and the normal
 // start path recreates it with the current config, where starting it in this
-// pass would race the create against the delete still in progress. A failed
-// check leaves the warehouse alone, because a check that cannot run must never
-// take a healthy warehouse down.
+// pass would race the create against the delete still in progress.
+//
+// A check that cannot run leaves the warehouse alone, because that must never
+// take a healthy warehouse down. A check that ran and refused the spec stops
+// it and reports the refusal: the refused value is in what the warehouse
+// runs, and a container restart would run it again. The next pass's start
+// path refuses the same spec, so the error stays reported while the spec
+// does.
 func (r *Reconciler) restartIfStale(ctx context.Context, w domain.WarehouseSpec) (domain.WarehouseStatus, bool) {
 	stale, err := r.workload.WarehouseConfigStale(ctx, w)
+	if errors.Is(err, domain.ErrInvalidSpec) {
+		return r.stopRefusedWarehouse(ctx, w, err), true
+	}
 	if err != nil {
 		slog.Warn("reconciler: warehouse config check failed, leaving it as it is", "id", w.ID, "name", w.Name, "err", err)
 		return domain.WarehouseStatus{}, false
@@ -471,6 +506,13 @@ func (r *Reconciler) restartIfStale(ctx context.Context, w domain.WarehouseSpec)
 		return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: err.Error()}, true
 	}
 	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage}, true
+}
+
+// stopRefusedWarehouse is stopRefusedSparkCluster for a warehouse.
+func (r *Reconciler) stopRefusedWarehouse(ctx context.Context, w domain.WarehouseSpec, refusal error) domain.WarehouseStatus {
+	slog.Warn("reconciler: warehouse spec refused, stopping it", "id", w.ID, "name", w.Name, "err", refusal)
+	stopErr := r.workload.EnsureWarehouseStopped(ctx, w.ID)
+	return domain.WarehouseStatus{ID: w.ID, Name: w.Name, Phase: clusterspec.PhaseError, Message: refusedSpecMessage(refusal, stopErr)}
 }
 
 // runningWarehouseStatus reports a ready warehouse as running only once the
