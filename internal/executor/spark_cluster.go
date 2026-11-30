@@ -212,37 +212,11 @@ func (e *Executor) EnsureSparkClusterStopped(ctx context.Context, clusterID stri
 	return e.deleteSparkClusterResources(ctx, strings.TrimSpace(clusterID))
 }
 
-func (e *Executor) RunningSparkClusterIDs(ctx context.Context) []string {
-	path := fmt.Sprintf(
-		"/apis/apps/v1/namespaces/%s/deployments?labelSelector=app=%s,managed-by=%s",
-		e.cfg.Namespace, scAppLabel, scManagedBy,
-	)
-	body, status, err := e.k8s.Get(ctx, path)
-	if err != nil || status != http.StatusOK {
-		return nil
-	}
-	var list struct {
-		Items []struct {
-			Metadata struct {
-				Labels map[string]string `json:"labels"`
-			} `json:"metadata"`
-			Status struct {
-				ReadyReplicas int `json:"readyReplicas"`
-			} `json:"status"`
-		} `json:"items"`
-	}
-	if json.Unmarshal(body, &list) != nil {
-		return nil
-	}
-	var ids []string
-	for _, item := range list.Items {
-		cID := item.Metadata.Labels["cluster-id"]
-		if cID == "" || item.Status.ReadyReplicas == 0 {
-			continue
-		}
-		ids = append(ids, cID)
-	}
-	return ids
+// SparkClusterIDs is the cluster ID of every Spark cluster that has a
+// Deployment, ready or not, so a cluster removed from the spec is stopped
+// whatever state it is in, including one whose driver never became ready.
+func (e *Executor) SparkClusterIDs(ctx context.Context) []string {
+	return e.deploymentIDs(ctx, "spark clusters", scAppLabel, scManagedBy, "cluster-id")
 }
 
 // scResources is every object a Spark cluster is created from, rendered and

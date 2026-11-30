@@ -58,7 +58,7 @@ type mockWorkload struct {
 	warehousePhases        map[string]clusterspec.Phase
 	warehouseMessages      map[string]string
 	warehousePhaseErr      error
-	runningWarehouseIDs    []string
+	warehouseIDs           []string
 	ensureWarehouseRunErr  error
 	ensureWarehouseStopErr error
 	startedWarehouseIDs    []string
@@ -70,7 +70,7 @@ type mockWorkload struct {
 	scPhases        map[string]clusterspec.Phase
 	scMessages      map[string]string
 	scPhaseErr      error
-	runningScIDs    []string
+	scIDs           []string
 	ensureScRunErr  error
 	ensureScStopErr error
 	startedScIDs    []string
@@ -92,8 +92,8 @@ type mockWorkload struct {
 	toolActivityCalls int
 }
 
-func (m *mockWorkload) RunningWarehouseIDs(_ context.Context) []string {
-	return m.runningWarehouseIDs
+func (m *mockWorkload) WarehouseIDs(_ context.Context) []string {
+	return m.warehouseIDs
 }
 func (m *mockWorkload) WarehousePhase(_ context.Context, id string) (clusterspec.Phase, string, error) {
 	if m.warehousePhaseErr != nil {
@@ -119,8 +119,8 @@ func (m *mockWorkload) WarehouseConfigStale(_ context.Context, w domain.Warehous
 	}
 	return m.staleWarehouseIDs[w.ID], nil
 }
-func (m *mockWorkload) RunningSparkClusterIDs(_ context.Context) []string {
-	return m.runningScIDs
+func (m *mockWorkload) SparkClusterIDs(_ context.Context) []string {
+	return m.scIDs
 }
 func (m *mockWorkload) SparkClusterPhase(_ context.Context, id string) (clusterspec.Phase, string, error) {
 	if m.scPhaseErr != nil {
@@ -507,8 +507,8 @@ func TestReconcileWarehouse_StopsRemovedWarehouse(t *testing.T) {
 		Warehouses: []domain.WarehouseSpec{{ID: "new-wh", Profile: "s"}},
 	}}
 	wl := &mockWorkload{
-		warehousePhases:     map[string]clusterspec.Phase{"new-wh": clusterspec.PhaseStopped},
-		runningWarehouseIDs: []string{"old-wh"},
+		warehousePhases: map[string]clusterspec.Phase{"new-wh": clusterspec.PhaseStopped},
+		warehouseIDs:    []string{"old-wh"},
 	}
 	r := newReconciler(store, wl)
 	r.reconcile(context.Background())
@@ -625,8 +625,8 @@ func TestReconcileSparkCluster_StopsRemovedCluster(t *testing.T) {
 		SparkClusters: []domain.SparkClusterSpec{{ID: "new-sc"}},
 	}}
 	wl := &mockWorkload{
-		scPhases:     map[string]clusterspec.Phase{"new-sc": clusterspec.PhaseStopped},
-		runningScIDs: []string{"old-sc"},
+		scPhases: map[string]clusterspec.Phase{"new-sc": clusterspec.PhaseStopped},
+		scIDs:    []string{"old-sc"},
 	}
 	r := newReconciler(store, wl)
 	r.reconcile(context.Background())
@@ -636,6 +636,40 @@ func TestReconcileSparkCluster_StopsRemovedCluster(t *testing.T) {
 	}
 	if len(wl.startedScIDs) != 1 || wl.startedScIDs[0] != "new-sc" {
 		t.Errorf("expected new-sc to be started, got %v", wl.startedScIDs)
+	}
+}
+
+// Every listed warehouse and Spark cluster the spec no longer has is stopped,
+// whatever its phase, and one the spec still has is left to converge. A failed
+// stop is only logged: the next pass lists the workload again and retries.
+func TestReconcile_StopsListedWorkloadsNotInSpec(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{
+		Warehouses:    []domain.WarehouseSpec{{ID: "kept-wh", Profile: "s"}},
+		SparkClusters: []domain.SparkClusterSpec{{ID: "kept-sc"}},
+	}}
+	wl := &mockWorkload{
+		warehouseIDs:           []string{"kept-wh", "removed-wh"},
+		warehousePhases:        map[string]clusterspec.Phase{"kept-wh": clusterspec.PhaseStarting},
+		ensureWarehouseStopErr: errors.New("a failed stop is only logged"),
+		scIDs:                  []string{"removed-sc", "kept-sc"},
+		scPhases:               map[string]clusterspec.Phase{"kept-sc": clusterspec.PhaseStarting},
+		ensureScStopErr:        errors.New("a failed stop is only logged"),
+	}
+	newReconciler(store, wl).reconcile(context.Background())
+
+	if !reflect.DeepEqual(wl.stoppedWarehouseIDs, []string{"removed-wh"}) {
+		t.Errorf("stopped warehouses = %v, want only removed-wh", wl.stoppedWarehouseIDs)
+	}
+	if !reflect.DeepEqual(wl.stoppedScIDs, []string{"removed-sc"}) {
+		t.Errorf("stopped spark clusters = %v, want only removed-sc", wl.stoppedScIDs)
+	}
+	wantWh := []domain.WarehouseStatus{{ID: "kept-wh", Phase: clusterspec.PhaseStarting}}
+	if !reflect.DeepEqual(store.patchedStatus.Warehouses, wantWh) {
+		t.Errorf("warehouse statuses = %+v, want %+v", store.patchedStatus.Warehouses, wantWh)
+	}
+	wantSc := []domain.SparkClusterStatus{{ID: "kept-sc", Phase: clusterspec.PhaseStarting}}
+	if !reflect.DeepEqual(store.patchedStatus.SparkClusters, wantSc) {
+		t.Errorf("spark cluster statuses = %+v, want %+v", store.patchedStatus.SparkClusters, wantSc)
 	}
 }
 

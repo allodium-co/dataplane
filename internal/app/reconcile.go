@@ -190,17 +190,28 @@ func (r *Reconciler) syncRoutes(ctx context.Context) {
 	}
 }
 
+// reconcileSparkClusters stops every Spark cluster that has a Deployment but
+// is no longer in the spec, ready or not, then converges each desired one.
 func (r *Reconciler) reconcileSparkClusters(ctx context.Context, desired []domain.SparkClusterSpec) []domain.SparkClusterStatus {
-	if len(desired) == 0 && len(r.workload.RunningSparkClusterIDs(ctx)) == 0 {
+	existing := r.workload.SparkClusterIDs(ctx)
+	if len(desired) == 0 && len(existing) == 0 {
 		return nil
 	}
+	r.stopRemovedSparkClusters(ctx, desired, existing)
 
+	statuses := make([]domain.SparkClusterStatus, 0, len(desired))
+	for _, c := range desired {
+		statuses = append(statuses, r.reconcileSparkCluster(ctx, c))
+	}
+	return statuses
+}
+
+func (r *Reconciler) stopRemovedSparkClusters(ctx context.Context, desired []domain.SparkClusterSpec, existing []string) {
 	desiredIDs := make(map[string]struct{}, len(desired))
 	for _, c := range desired {
 		desiredIDs[c.ID] = struct{}{}
 	}
-
-	for _, id := range r.workload.RunningSparkClusterIDs(ctx) {
+	for _, id := range existing {
 		if _, ok := desiredIDs[id]; !ok {
 			slog.Info("reconciler: stopping removed spark cluster", "id", id)
 			if err := r.workload.EnsureSparkClusterStopped(ctx, id); err != nil {
@@ -208,12 +219,6 @@ func (r *Reconciler) reconcileSparkClusters(ctx context.Context, desired []domai
 			}
 		}
 	}
-
-	statuses := make([]domain.SparkClusterStatus, 0, len(desired))
-	for _, c := range desired {
-		statuses = append(statuses, r.reconcileSparkCluster(ctx, c))
-	}
-	return statuses
 }
 
 func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkClusterSpec) domain.SparkClusterStatus {
@@ -410,17 +415,28 @@ func (r *Reconciler) restartEndedToolSession(ctx context.Context, id, message st
 	return domain.ToolSessionStatus{ID: id, Phase: clusterspec.PhaseStarting, Message: restartingEndedPrefix + message}
 }
 
+// reconcileWarehouses stops every warehouse that has a Deployment but is no
+// longer in the spec, ready or not, then converges each desired one.
 func (r *Reconciler) reconcileWarehouses(ctx context.Context, desired []domain.WarehouseSpec) []domain.WarehouseStatus {
-	if len(desired) == 0 && len(r.workload.RunningWarehouseIDs(ctx)) == 0 {
+	existing := r.workload.WarehouseIDs(ctx)
+	if len(desired) == 0 && len(existing) == 0 {
 		return nil
 	}
+	r.stopRemovedWarehouses(ctx, desired, existing)
 
+	statuses := make([]domain.WarehouseStatus, 0, len(desired))
+	for _, w := range desired {
+		statuses = append(statuses, r.reconcileWarehouse(ctx, w))
+	}
+	return statuses
+}
+
+func (r *Reconciler) stopRemovedWarehouses(ctx context.Context, desired []domain.WarehouseSpec, existing []string) {
 	desiredIDs := make(map[string]struct{}, len(desired))
 	for _, w := range desired {
 		desiredIDs[w.ID] = struct{}{}
 	}
-
-	for _, id := range r.workload.RunningWarehouseIDs(ctx) {
+	for _, id := range existing {
 		if _, ok := desiredIDs[id]; !ok {
 			slog.Info("reconciler: stopping removed warehouse", "id", id)
 			if err := r.workload.EnsureWarehouseStopped(ctx, id); err != nil {
@@ -428,12 +444,6 @@ func (r *Reconciler) reconcileWarehouses(ctx context.Context, desired []domain.W
 			}
 		}
 	}
-
-	statuses := make([]domain.WarehouseStatus, 0, len(desired))
-	for _, w := range desired {
-		statuses = append(statuses, r.reconcileWarehouse(ctx, w))
-	}
-	return statuses
 }
 
 func (r *Reconciler) reconcileWarehouse(ctx context.Context, w domain.WarehouseSpec) domain.WarehouseStatus {
