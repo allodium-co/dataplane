@@ -110,6 +110,17 @@ tests:
           content:
             name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
             value: "groups"
+      # A single-string groups claim is one group to the gateway, so Quarkus
+      # must never split it: the separator is a regex that never matches.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_SEPARATOR
+            value: "(?!)"
+      # Kubernetes would expand $(NAME) in an env value.
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "QUARKUS_OIDC_ROLES_ROLE_CLAIM_SEPARATOR")].value
+          pattern: '\$'
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -125,14 +136,16 @@ tests:
           content:
             name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
             value: "PRINCIPAL_ROLE:$0"
-      # A group named ALL must never map to PRINCIPAL_ROLE:ALL, which would
-      # activate every role granted to the principal. Polaris keeps roles
-      # that fully match the filter.
+      # Polaris refuses a token that requests a role the principal does not
+      # hold, so only groups the gateway's identity sync grants a role for
+      # may pass: its group-role name rule, minus the reserved names. ALL
+      # among them would map to PRINCIPAL_ROLE:ALL, every role the principal
+      # holds. Polaris keeps groups that fully match the filter.
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER
-            value: "^(?!ALL$).*$"
+            value: "^(?!(?:service_admin|ALL|trino-catalog-reader|spark-catalog-writer)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
       # Principals are matched by name only.
       - notContains:
           path: spec.template.spec.containers[0].env

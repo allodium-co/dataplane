@@ -126,18 +126,17 @@ while the verifier's identity sync is off; renders nothing otherwise. Called
 only when the gateway renders, after checkPolarisOIDC, which requires OIDC, so
 in effect the sync is required whenever the gateway renders.
 
-Polaris 1.5 authorizes a user only through the principal-role assignments
-the sync writes, and when a token activates none of its roles, Polaris
-activates every role assigned to the principal. With the sync off, a new
-user has no principal, so their SQL and catalog requests are refused, and an
-existing user's assignments stay as the last sync left them, so a group the
-IdP has since taken away keeps its access for as long as the principal
-exists.
+Polaris authorizes a user only through the principal-role assignments the
+sync writes, and refuses with 401 a token that requests a role not assigned
+to the principal. With the sync off, assignments stay as the last sync left
+them: a new user has no principal, and a user the IdP has since put in a
+group has no assignment for that group's role, so their SQL and catalog
+requests are refused.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.checkCatalogIdentitySync" -}}
 {{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
 {{- if and $oidc.enabled (not (include "allodium-dataplane-compute.gateway.identitySync" .)) -}}
-{{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false). Polaris would accept browser tokens while their users' principal-role assignments stay as an earlier sync left them, and a token that activates none of its roles activates every assigned one, so a group the IdP has taken away would keep its access. Set all three to true so the sync keeps the assignments current: warehouses read the catalog as each user, so the gateway cannot run without it." -}}
+{{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false). Polaris would accept browser tokens while their users' principal-role assignments stay as an earlier sync left them, and it refuses a token that requests a role the principal is not assigned, so a new user, or one the IdP has put in a new group, would be refused. Set all three to true so the sync keeps the assignments current: warehouses read the catalog as each user, so the gateway cannot run without it." -}}
 {{- end -}}
 {{- end -}}
 

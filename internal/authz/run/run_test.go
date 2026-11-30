@@ -548,6 +548,52 @@ func TestGroupDirectory(t *testing.T) {
 	}
 }
 
+func TestIdentityStoreCreateManagedRole(t *testing.T) {
+	cred := writeFile(t, "id:secret")
+	tests := []struct {
+		name        string
+		srv         *httptest.Server
+		wantCreated bool
+		wantErr     func(error) bool
+	}{
+		{
+			name:        "created",
+			srv:         fakePolarisRoles(t, http.StatusCreated, 0, ""),
+			wantCreated: true,
+			wantErr:     func(err error) bool { return err == nil },
+		},
+		{
+			name:    "exists marked",
+			srv:     fakePolarisRoles(t, http.StatusConflict, http.StatusOK, `{"name":"analysts","properties":{"allodium.idp-group":"true"}}`),
+			wantErr: func(err error) bool { return err == nil },
+		},
+		{
+			name:    "not managed becomes the sync's error",
+			srv:     fakePolarisRoles(t, http.StatusConflict, http.StatusOK, `{"name":"analysts","properties":{}}`),
+			wantErr: func(err error) bool { return errors.Is(err, app.ErrRoleNotManaged) },
+		},
+		{
+			name: "other errors pass on",
+			srv:  fakePolarisRoles(t, http.StatusInternalServerError, 0, ""),
+			wantErr: func(err error) bool {
+				return err != nil && !errors.Is(err, app.ErrRoleNotManaged)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := polaris.New(tc.srv.URL, cred, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			created, err := identityStore{client}.CreateManagedRole(t.Context(), "analysts")
+			if created != tc.wantCreated || !tc.wantErr(err) {
+				t.Fatalf("CreateManagedRole = %v, %v", created, err)
+			}
+		})
+	}
+}
+
 func TestGatewayAPIRoutesEachPath(t *testing.T) {
 	answer := func(body string) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })

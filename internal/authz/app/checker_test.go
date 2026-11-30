@@ -574,7 +574,7 @@ func TestCheckIdentitySync(t *testing.T) {
 	}{
 		{name: "catalog host syncs the token's sub and groups",
 			s:         scenario{host: catalogHost, token: setClaim("groups", []string{"analysts", "marketing"})},
-			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
+			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "CreateManagedRole marketing", "AssignedRoles user-42", "AssignRole user-42 analysts", "AssignRole user-42 marketing"}},
 		{name: "single-string groups claim",
 			s:         scenario{host: catalogHost, token: setClaim("groups", "analysts")},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},

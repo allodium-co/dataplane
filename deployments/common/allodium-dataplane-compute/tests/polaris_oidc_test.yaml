@@ -191,8 +191,9 @@ tests:
     asserts: *staticFails
 
   # --- Identity sync off -------------------------------------------------------
-  # Polaris activates every assigned role when a token activates none, so it
-  # may trust browser tokens only while the sync keeps assignments current.
+  # Polaris refuses a token that requests a role the principal is not
+  # assigned, so it may trust browser tokens only while the sync keeps
+  # assignments current.
 
   - it: fails when the gateway's identity sync is off and Polaris OIDC is on
     set:

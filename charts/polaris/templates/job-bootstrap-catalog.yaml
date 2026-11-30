@@ -36,10 +36,14 @@
 {{- /* The catalog's full storage config, built once and sent both when the
        catalog is created and on every later run. stsUnavailable is always
        explicit: an omitted field would leave the mode to Polaris's default,
-       and switching modes must work in either direction. */}}
+       and switching modes must work in either direction.
+       allowedLocations is the warehouse itself: Polaris reads an allowed
+       location as a path prefix ending in "/", with no wildcards, so a
+       "<warehouse>/*" entry would hold nothing, not even the catalog's own
+       default-base-location, and Polaris refuses to create the catalog. */}}
 {{- $storage := dict
       "storageType" "S3"
-      "allowedLocations" (list (printf "%s/*" .Values.catalog.warehouse))
+      "allowedLocations" (list .Values.catalog.warehouse)
       "endpoint" $ext
       "endpointInternal" .Values.s3.endpoint
       "pathStyleAccess" .Values.s3.pathStyleAccess
@@ -533,7 +537,7 @@ spec:
               # Identity-sync principal for the browser gateway's verifier, which
               # creates each signed-in user's Polaris principal and sets its
               # principal-role assignments. It holds service_admin, full Polaris
-              # administration: Polaris 1.5 offers no narrower grant for managing
+              # administration: Polaris offers no narrower grant for managing
               # principals (its grants API covers catalog roles only). This is a
               # bridge, to be removed once Polaris authorizes principals from the
               # user's own token. It is still not root: Polaris generates its

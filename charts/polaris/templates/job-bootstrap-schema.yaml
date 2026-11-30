@@ -1,7 +1,15 @@
 {{- if eq .Values.persistence.type "relational-jdbc" }}
-# Runs polaris-admin-tool bootstrap on first install only (pre-install hook).
-# Creates the polaris_schema tables and registers the initial realm + root principal.
-# Not run on upgrades — Polaris bootstrap fails if the realm already exists.
+# Prepares Polaris's database on install and on every upgrade, before the
+# Polaris Deployment is created or rolled (pre-install and pre-upgrade hook):
+#   1. psql creates polaris_schema and migrates its tables to the schema
+#      version this Polaris needs (polaris.schemaSQL). Polaris never migrates
+#      them itself and refuses to serve a realm on any other version, so this
+#      must finish before the new Polaris starts.
+#   2. polaris-admin-tool bootstrap creates the tables on a fresh database and
+#      registers the realm and its root principal. On a realm that already
+#      exists it changes nothing.
+# Both run in the same pod, with the schema-bootstrap component label: the
+# compute umbrella's Postgres egress policy admits exactly that label.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -9,7 +17,7 @@ metadata:
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
   annotations:
-    "helm.sh/hook": pre-install
+    "helm.sh/hook": pre-install,pre-upgrade
     "helm.sh/hook-weight": "-5"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
@@ -21,12 +29,46 @@ spec:
         app.kubernetes.io/component: schema-bootstrap
     spec:
       restartPolicy: OnFailure
-      {{- if .Values.waitForPostgres.enabled }}
       initContainers:
+        {{- if .Values.waitForPostgres.enabled }}
         - name: wait-for-postgres
           image: busybox:1.36
           command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
-      {{- end }}
+        {{- end }}
+        # Runs before the admin tool, whose bootstrap creates tables only
+        # inside an existing polaris_schema. Same database, role and password
+        # as the admin tool; psql reads them from the PG* environment, so the
+        # password never appears on a command line.
+        - name: migrate-schema
+          image: "{{ .Values.persistence.postgres.clientImage.repository }}:{{ .Values.persistence.postgres.clientImage.tag }}"
+          imagePullPolicy: {{ .Values.persistence.postgres.clientImage.pullPolicy }}
+          command:
+            - psql
+            - -X
+            - -v
+            - ON_ERROR_STOP=1
+            - -c
+            - |
+              {{- include "polaris.schemaSQL" . | nindent 14 }}
+          env:
+            - name: PGHOST
+              value: {{ .Values.persistence.postgres.host | quote }}
+            - name: PGPORT
+              value: {{ .Values.persistence.postgres.port | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.persistence.postgres.database | quote }}
+            - name: PGUSER
+              value: {{ .Values.persistence.postgres.username | quote }}
+            {{- if .Values.persistence.postgres.passwordSecret }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  key: password
+            {{- else }}
+            - name: PGPASSWORD
+              value: {{ .Values.persistence.postgres.password | quote }}
+            {{- end }}
       containers:
         - name: polaris-admin-tool
           image: "apache/polaris-admin-tool:{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -38,8 +80,9 @@ spec:
           command:
             - sh
             - -c
-            # A database that already holds the schema, e.g. on a reinstall over
-            # existing storage, is the state this Job exists to reach.
+            # A realm that is already bootstrapped, as on every upgrade or a
+            # reinstall over existing storage, is the state this Job exists
+            # to reach.
             - |
               out="$(java -jar /deployments/polaris-admin-tool.jar bootstrap -r "$BOOTSTRAP_REALM" -c "$BOOTSTRAP_CREDENTIALS" 2>&1)" && { echo "$out"; exit 0; }
               echo "$out"

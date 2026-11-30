@@ -69,3 +69,48 @@ this, since Polaris reads the file only at start.
 {{- end -}}
 polaris.features."DROP_WITH_PURGE_ENABLED"={{ .Values.dropWithPurge }}
 {{ end -}}
+
+{{/*
+SQL the schema-bootstrap Job runs with psql, as Polaris's own role, before the
+admin tool. Polaris never migrates its JDBC schema itself: it refuses the first
+request to a realm whose recorded schema version is not the one it was built
+for, and its admin tool neither creates the schema nor upgrades tables that
+already exist. So this creates polaris_schema (the admin tool's bootstrap
+creates the tables in it), and on a database an older Polaris left behind,
+brings the tables to the version the pinned Polaris needs, one version step at
+a time, before the new Polaris starts. A fresh database is left to the
+bootstrap, which creates the current tables.
+
+The SQL lives in files/schema-migration.sql rather than here so that
+test/polarisschema runs the very text this renders against a real Postgres:
+Polaris's v4 and v5 schemas migrated by it must equal a fresh database of the
+pinned Polaris, and a refused version must leave the database untouched. The
+file is rendered as it is, header comment included.
+
+The target version (6) belongs to appVersion: a Polaris that ships a new schema
+version needs its step added to the file and the bound there raised with it,
+and its schema vendored into test/polarisschema/testdata. A version outside
+the supported range fails the Job, and with it the install or upgrade, rather
+than letting Polaris start on tables it cannot use: below 4 is older than any
+Polaris this chart has shipped, above 6 means a newer Polaris already wrote
+the database (a downgrade).
+
+Polaris's role owns its database and every table the bootstrap created, so no
+step needs a superuser. psql runs it as one statement batch, so a failed step
+leaves the database as it was.
+
+It reaches psql through a container command, where Kubernetes reads $(NAME)
+as a variable and $$ as an escaped $. So the function body is quoted with a
+named tag, $migrate$, never $$, and nothing in the file may contain $$ or $(:
+the render fails if it does.
+*/}}
+{{- define "polaris.schemaSQL" -}}
+{{- $sql := .Files.Get "files/schema-migration.sql" | trim }}
+{{- if not $sql }}
+{{- fail "polaris: files/schema-migration.sql is missing or empty, so the schema-bootstrap Job would not migrate Polaris's database." }}
+{{- end }}
+{{- if or (contains "$$" $sql) (contains "$(" $sql) }}
+{{- fail "polaris: files/schema-migration.sql contains $$ or $(, which Kubernetes rewrites in a container command. Quote a DO body with a named tag such as $migrate$." }}
+{{- end }}
+{{- $sql }}
+{{- end }}

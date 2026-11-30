@@ -20,7 +20,7 @@ type Catalog struct {
 // CatalogDirectory lists the catalogs and asks the catalog whether a user's
 // token may browse one.
 //
-// Polaris 1.5 lets only service_admin list catalogs, so ListCatalogs needs
+// Polaris lets only service_admin list catalogs, so ListCatalogs needs
 // the same credential as the IdentityStore. CanBrowse must use the caller's
 // token and nothing else: its answer is what decides who sees a catalog.
 //

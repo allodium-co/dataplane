@@ -14,3 +14,176 @@ tests:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'exit 1\s*$'
+
+  # Polaris never migrates its own tables and refuses a realm on any other
+  # schema version, so the Job must run before every new Polaris starts, not
+  # only on the first install.
+  - it: runs before both install and upgrade
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-5"
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+
+  - it: renders nothing with the in-memory metastore
+    set:
+      persistence.type: in-memory
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The compute umbrella's Postgres egress policy admits only the server and
+  # schema-bootstrap components, so the psql container must stay in this pod.
+  - it: keeps the schema-bootstrap component, which the Postgres egress policy admits
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: schema-bootstrap
+
+  - it: migrates the schema with psql before the admin tool runs
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: migrate-schema
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: postgres:14
+      - equal:
+          path: spec.template.spec.initContainers[0].imagePullPolicy
+          value: IfNotPresent
+      # No ~/.psqlrc, and the first failing statement fails the container.
+      - equal:
+          path: spec.template.spec.initContainers[0].command[0]
+          value: psql
+      - equal:
+          path: spec.template.spec.initContainers[0].command[1]
+          value: -X
+      - equal:
+          path: spec.template.spec.initContainers[0].command[3]
+          value: ON_ERROR_STOP=1
+      - equal:
+          path: spec.template.spec.initContainers[0].command[4]
+          value: -c
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: polaris-admin-tool
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: apache/polaris-admin-tool:1.9.1
+
+  - it: waits for Postgres before migrating when asked to
+    set:
+      waitForPostgres.enabled: true
+      waitForPostgres.host: postgres.example.svc.cluster.local
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: wait-for-postgres
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: migrate-schema
+
+  - it: takes the client image from values
+    set:
+      persistence.postgres.clientImage.repository: registry.example.com/mirror/postgres
+      persistence.postgres.clientImage.tag: "16.4"
+      persistence.postgres.clientImage.pullPolicy: Always
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: registry.example.com/mirror/postgres:16.4
+      - equal:
+          path: spec.template.spec.initContainers[0].imagePullPolicy
+          value: Always
+
+  - it: connects as Polaris's role to Polaris's database, with the password from the Secret
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].env
+          value:
+            - name: PGHOST
+              value: postgres.example.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: polaris_db
+            - name: PGUSER
+              value: polaris
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: polaris-db-secret
+                  key: password
+
+  - it: falls back to the plain dev password like the admin tool, never on the command line
+    set:
+      persistence.postgres.passwordSecret: ""
+      persistence.postgres.password: dev-only-password
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content:
+            name: PGPASSWORD
+            value: dev-only-password
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: dev-only-password
+
+  # The SQL is files/schema-migration.sql, rendered whole: its header
+  # comment first, then the statements test/polarisschema runs against
+  # Postgres. The admin tool's bootstrap creates tables only inside an
+  # existing schema, so creating it comes first.
+  - it: runs the chart's migration file, creating polaris_schema first, which the admin tool's bootstrap does not
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '^-- Creates polaris_schema and brings Polaris''s JDBC tables'
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '^(--[^\n]*\n)+CREATE SCHEMA IF NOT EXISTS polaris_schema;\nDO '
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '\$migrate\$;\n?$'
+
+  # Kubernetes turns $$ in a container command into $ and expands $(NAME),
+  # so a $$-quoted DO body would reach psql as a syntax error. The helper
+  # also refuses to render a file holding either.
+  - it: passes the SQL through Kubernetes unchanged, with no $$ or $( in it
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '\$\$|\$\('
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '(?s)DO \$migrate\$.*\n\$migrate\$;'
+
+  - it: leaves a fresh database to the bootstrap
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: "IF to_regclass\\('polaris_schema.version'\\) IS NULL THEN\\s+RETURN;"
+
+  # An older or newer schema must fail the upgrade, not let Polaris start on
+  # tables it cannot use.
+  - it: refuses a schema too old to migrate or written by a newer Polaris
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: "IF v < 4 THEN\\s+RAISE EXCEPTION"
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: "IF v > 6 THEN\\s+RAISE EXCEPTION"
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: "IF v IS NULL THEN\\s+RAISE EXCEPTION"
+
+  - it: migrates version 4 to 5 and 5 to 6, in that order
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: "(?s)IF v = 4 THEN.*ALTER TABLE polaris_schema.events ALTER COLUMN catalog_id DROP NOT NULL;.*UPDATE polaris_schema.events SET catalog_id = NULL WHERE catalog_id = '__realm__';.*DROP TABLE IF EXISTS polaris_schema.idempotency_records;.*SET version_value = 5.*IF v = 5 THEN.*DROP INDEX IF EXISTS polaris_schema.idx_locations;.*CREATE INDEX idx_locations ON polaris_schema.entities USING btree \\(realm_id, catalog_id, location_without_scheme\\) WHERE location_without_scheme IS NOT NULL;.*SET version_value = 6"

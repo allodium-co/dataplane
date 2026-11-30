@@ -209,7 +209,7 @@ print(json.dumps({"catalog": {
     "properties": {"default-base-location": f"s3://{bucket}"},
     "storageConfigInfo": {
         "storageType": "S3",
-        "allowedLocations": [f"s3://{bucket}/*"],
+        "allowedLocations": [f"s3://{bucket}"],
         "endpoint": os.environ["S3_ENDPOINT"],
         "endpointInternal": os.environ["S3_ENDPOINT_INTERNAL"],
         "pathStyleAccess": True,

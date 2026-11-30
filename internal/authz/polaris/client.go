@@ -1,10 +1,11 @@
-// Package polaris is the auth gateway's client for Apache Polaris 1.5. As
-// the identity store (app.IdentityStore) it creates catalog principals and
-// assigns and revokes their principal roles through the management API. As
-// the catalog directory (app.CatalogDirectory, through a conversion in the
-// composition root) it lists catalogs and asks whether a user's own token
-// may browse one. For the gateway's groups endpoint it lists and creates
-// the principal roles that stand for IdP groups.
+// Package polaris is the auth gateway's client for Apache Polaris. As the
+// identity store (app.IdentityStore, through a conversion in the composition
+// root) it creates catalog principals and the principal roles that stand for
+// IdP groups, and assigns and revokes principals' roles through the
+// management API. As the catalog directory (app.CatalogDirectory, likewise)
+// it lists catalogs and asks whether a user's own token may browse one. For
+// the gateway's groups endpoint it lists and creates the principal roles
+// that stand for IdP groups.
 //
 // Every error names the operation and an HTTP status or a transport failure,
 // never a principal or role name, a credential, a token or a response body:
@@ -31,7 +32,7 @@ const (
 	// ManagedRoleProperty marks a principal role as managed by the IdP when
 	// its value is "true". Only such roles are reported by ManagedRoles, and
 	// so only they are ever assigned or revoked. Polaris's own federated
-	// flag cannot serve: Polaris 1.5 refuses to assign a federated role.
+	// flag cannot serve: Polaris refuses to assign a federated role.
 	ManagedRoleProperty = "allodium.idp-group"
 
 	// callTimeout bounds one store call, token fetch and one retry
@@ -57,7 +58,7 @@ const (
 	catalogAPIPath = "/api/catalog/v1"
 )
 
-// Client is an app.IdentityStore on one Polaris. It authenticates with the
+// Client is the gateway's identity store on one Polaris. It authenticates with the
 // clientId:clientSecret read from a file and caches the token it gets.
 // Build one with New; it is safe for concurrent use.
 type Client struct {
@@ -147,8 +148,9 @@ func (c *Client) EnsurePrincipal(ctx context.Context, name string) error {
 }
 
 // ManagedRoles lists every principal role and keeps those whose
-// ManagedRoleProperty is "true". The list endpoint does not paginate in
-// Polaris 1.5: one response holds every role.
+// ManagedRoleProperty is "true". The request sends neither pageSize nor
+// pageToken, and Polaris then answers with every role in one response unless
+// a maximum page size is configured, which it is not by default.
 func (c *Client) ManagedRoles(ctx context.Context) ([]string, error) {
 	roles, err := c.listRoles(ctx, "list principal roles", "/principal-roles")
 	if err != nil {
@@ -283,7 +285,7 @@ type Catalog struct {
 	Properties map[string]string `json:"properties"`
 }
 
-// ListCatalogs lists every catalog. Polaris 1.5 allows this to
+// ListCatalogs lists every catalog. Polaris allows this to
 // service_admin only. The endpoint does not paginate: one response holds
 // every catalog.
 func (c *Client) ListCatalogs(ctx context.Context) ([]Catalog, error) {
