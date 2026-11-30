@@ -110,6 +110,17 @@ tests:
           content:
             name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
             value: "groups"
+      # A single-string groups claim is one group to the gateway, so Quarkus
+      # must never split it: the separator is a regex that never matches.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_SEPARATOR
+            value: "(?!)"
+      # Kubernetes would expand $(NAME) in an env value.
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "QUARKUS_OIDC_ROLES_ROLE_CLAIM_SEPARATOR")].value
+          pattern: '\$'
       - contains:
           path: spec.template.spec.containers[0].env
           content:

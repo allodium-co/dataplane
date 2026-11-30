@@ -185,6 +185,18 @@ spec:
             # groups is empty.
             - name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
               value: "groups"
+            # An IdP may send groups as a single string when a user has one
+            # group. The gateway reads that string as one group, whole;
+            # Quarkus would split it on this separator, a Java regex that
+            # defaults to a space, so "Data Engineering" would be one invalid
+            # group to the gateway, which grants it no role, and two valid
+            # requested roles to Polaris, which then refuses the token with
+            # 401. (?!) is a regex that never matches, so Quarkus never
+            # splits the string and Polaris reads the claim exactly as the
+            # gateway does. An array claim is read element by element either
+            # way.
+            - name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_SEPARATOR
+              value: "(?!)"
             # The principal is matched by name, from sub. The id claim stays
             # unset: Polaris principal ids are its own, not the IdP's.
             - name: POLARIS_OIDC_PRINCIPAL_MAPPER_NAME_CLAIM_PATH

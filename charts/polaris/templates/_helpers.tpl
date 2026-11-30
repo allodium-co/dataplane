@@ -81,12 +81,19 @@ brings the tables to the version the pinned Polaris needs, one version step at
 a time, before the new Polaris starts. A fresh database is left to the
 bootstrap, which creates the current tables.
 
+The SQL lives in files/schema-migration.sql rather than here so that
+test/polarisschema runs the very text this renders against a real Postgres:
+Polaris's v4 and v5 schemas migrated by it must equal a fresh database of the
+pinned Polaris, and a refused version must leave the database untouched. The
+file is rendered as it is, header comment included.
+
 The target version (6) belongs to appVersion: a Polaris that ships a new schema
-version needs its step added here and the bound below raised with it. A
-version outside the supported range fails the Job, and with it the install or
-upgrade, rather than letting Polaris start on tables it cannot use: below 4 is
-older than any Polaris this chart has shipped, above 6 means a newer Polaris
-already wrote the database (a downgrade).
+version needs its step added to the file and the bound there raised with it,
+and its schema vendored into test/polarisschema/testdata. A version outside
+the supported range fails the Job, and with it the install or upgrade, rather
+than letting Polaris start on tables it cannot use: below 4 is older than any
+Polaris this chart has shipped, above 6 means a newer Polaris already wrote
+the database (a downgrade).
 
 Polaris's role owns its database and every table the bootstrap created, so no
 step needs a superuser. psql runs it as one statement batch, so a failed step
@@ -94,41 +101,16 @@ leaves the database as it was.
 
 It reaches psql through a container command, where Kubernetes reads $(NAME)
 as a variable and $$ as an escaped $. So the function body is quoted with a
-named tag, $migrate$, never $$, and nothing here may contain $$ or $(.
+named tag, $migrate$, never $$, and nothing in the file may contain $$ or $(:
+the render fails if it does.
 */}}
 {{- define "polaris.schemaSQL" -}}
-CREATE SCHEMA IF NOT EXISTS polaris_schema;
-DO $migrate$
-DECLARE
-  v integer;
-BEGIN
-  IF to_regclass('polaris_schema.version') IS NULL THEN
-    RETURN;
-  END IF;
-  SELECT version_value INTO v FROM polaris_schema.version WHERE version_key = 'version';
-  IF v IS NULL THEN
-    RAISE EXCEPTION 'polaris_schema.version holds no schema version, so the Polaris schema cannot be migrated. Restore the database from a backup or drop polaris_schema to start empty.';
-  END IF;
-  IF v < 4 THEN
-    RAISE EXCEPTION 'Polaris schema version % is older than the oldest this chart migrates (4). Bring it to version 4 by hand, following Polaris''s upgrade notes, then retry.', v;
-  END IF;
-  IF v > 6 THEN
-    RAISE EXCEPTION 'Polaris schema version % is newer than this Polaris uses (6): a newer Polaris already wrote this database. Downgrading is not supported: run the Polaris release that wrote it, or restore a backup taken before it ran.', v;
-  END IF;
-  IF v = 4 THEN
-    ALTER TABLE polaris_schema.events ALTER COLUMN catalog_id DROP NOT NULL;
-    UPDATE polaris_schema.events SET catalog_id = NULL WHERE catalog_id = '__realm__';
-    DROP TABLE IF EXISTS polaris_schema.idempotency_records;
-    UPDATE polaris_schema.version SET version_value = 5 WHERE version_key = 'version';
-    v := 5;
-  END IF;
-  IF v = 5 THEN
-    DROP INDEX IF EXISTS polaris_schema.idx_locations;
-    CREATE INDEX idx_locations ON polaris_schema.entities USING btree (realm_id, catalog_id, location_without_scheme) WHERE location_without_scheme IS NOT NULL;
-    UPDATE polaris_schema.version SET version_value = 6 WHERE version_key = 'version';
-    v := 6;
-  END IF;
-  RAISE NOTICE 'Polaris schema at version %', v;
-END
-$migrate$;
+{{- $sql := .Files.Get "files/schema-migration.sql" | trim }}
+{{- if not $sql }}
+{{- fail "polaris: files/schema-migration.sql is missing or empty, so the schema-bootstrap Job would not migrate Polaris's database." }}
+{{- end }}
+{{- if or (contains "$$" $sql) (contains "$(" $sql) }}
+{{- fail "polaris: files/schema-migration.sql contains $$ or $(, which Kubernetes rewrites in a container command. Quote a DO body with a named tag such as $migrate$." }}
+{{- end }}
+{{- $sql }}
 {{- end }}

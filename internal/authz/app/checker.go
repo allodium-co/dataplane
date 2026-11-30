@@ -147,10 +147,11 @@ func (c *Checker) syncIdentity(ctx context.Context, req domain.Request, token do
 }
 
 // reachesCatalog reports whether Polaris will act on req's token, so the
-// principal's role assignments must match the token first. Polaris activates
-// every role assigned to a principal when a token activates none, so a user
-// the IdP has removed from their groups would otherwise keep the roles an
-// earlier sync gave them.
+// principal's role assignments must match the token first. Polaris refuses a
+// token that requests a role not assigned to the principal, so a group the
+// user newly joined needs its role assigned before the request reaches
+// Polaris; and a user the IdP has removed from a group must lose that
+// group's role, which the sync revokes.
 //
 // A catalog request carries the token to Polaris itself. A warehouse passes
 // it on as the extra credential Allow sets, and Trino binds that credential

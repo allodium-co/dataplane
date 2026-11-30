@@ -774,9 +774,10 @@ bootstrap Job makes sure that:
   them, and grant privileges on the catalog to catalog roles and catalog
   roles to existing principal roles.
 
-Each gateway replica caches the list of marked principal roles for its
-identity-sync TTL (5 minutes by default), so after the Job first marks the
-role, the group's members may wait up to that long before they get it.
+The gateway assigns the role to the group's members on their next request
+after the Job has marked it: a replica that has not yet seen it marked
+finds out when it goes to create the group's role and Polaris reports that
+a marked one exists.
 
 The group administers the catalog, not Polaris: its members cannot create
 principals. The only principal roles they can create are the ones that

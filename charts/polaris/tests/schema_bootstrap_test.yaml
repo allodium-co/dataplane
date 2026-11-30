@@ -134,15 +134,25 @@ tests:
           path: spec.template.spec.initContainers[0].command[5]
           pattern: dev-only-password
 
-  # The admin tool's bootstrap creates tables only inside an existing schema.
-  - it: creates polaris_schema, which the admin tool's bootstrap does not
+  # The SQL is files/schema-migration.sql, rendered whole: its header
+  # comment first, then the statements test/polarisschema runs against
+  # Postgres. The admin tool's bootstrap creates tables only inside an
+  # existing schema, so creating it comes first.
+  - it: runs the chart's migration file, creating polaris_schema first, which the admin tool's bootstrap does not
     asserts:
       - matchRegex:
           path: spec.template.spec.initContainers[0].command[5]
-          pattern: '^CREATE SCHEMA IF NOT EXISTS polaris_schema;'
+          pattern: '^-- Creates polaris_schema and brings Polaris''s JDBC tables'
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '^(--[^\n]*\n)+CREATE SCHEMA IF NOT EXISTS polaris_schema;\nDO '
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '\$migrate\$;\n?$'
 
   # Kubernetes turns $$ in a container command into $ and expands $(NAME),
-  # so a $$-quoted DO body would reach psql as a syntax error.
+  # so a $$-quoted DO body would reach psql as a syntax error. The helper
+  # also refuses to render a file holding either.
   - it: passes the SQL through Kubernetes unchanged, with no $$ or $( in it
     asserts:
       - notMatchRegex:
