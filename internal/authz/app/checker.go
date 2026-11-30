@@ -98,18 +98,38 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 // DPoP allow: it forwards the user's token, and a tool host is a pod that
 // runs user code. The tool path verifies DPoP credentials on the kernel
 // status route alone, and forwards none.
+//
+// A catalog write must also pass the catalog write guard. It runs after the
+// credentials verify, so it says nothing to a caller who has none, and
+// before the identity sync, so a refused write never touches Polaris.
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
 	if domain.IsToolRequest(req) {
 		return c.checkTool(ctx, req)
 	}
 	token, err := c.verify(ctx, req)
 	if err == nil {
+		err = c.guardCatalogWrite(req)
+	}
+	if err == nil {
 		err = c.syncIdentity(ctx, req, token)
 	}
 	if err != nil {
-		return domain.Deny(domain.ReasonOf(err), c.cfg)
+		return domain.DenyError(err, c.cfg)
 	}
 	return domain.Allow(token)
+}
+
+// guardCatalogWrite applies domain.CheckCatalogWrite to a request bound for
+// the catalog: one whose route carries the catalog guard mark, or one to the
+// catalog host whatever its route. Either is enough, so a catalog route that
+// lost its mark is still guarded, and so is the catalog host before identity
+// sync is enabled on a route that has the mark.
+func (c *Checker) guardCatalogWrite(req domain.Request) error {
+	onCatalogHost := c.catalogHost != "" && requestHost(req.Host) == c.catalogHost
+	if !req.CatalogGuard && !onCatalogHost {
+		return nil
+	}
+	return domain.CheckCatalogWrite(req)
 }
 
 // EnableIdentitySync makes the checker sync the token's principal into the

@@ -542,7 +542,8 @@ func wantCatalogVirtualHost() map[string]any {
 		return map[string]any{
 			"match":                     map[string]any{"prefix": prefix},
 			"route":                     map[string]any{"cluster": "catalog", "timeout": "60s"},
-			"request_headers_to_remove": []any{"x-iceberg-access-delegation"},
+			"request_headers_to_remove": wantCatalogForwardHeadersRemoved(),
+			"typed_per_filter_config":   map[string]any{"envoy.filters.http.ext_authz": wantCatalogGuardExtAuthz()},
 		}
 	}
 	return map[string]any{
@@ -580,6 +581,29 @@ func wantCatalogVirtualHost() map[string]any {
 			"allow_credentials":         false,
 			"max_age":                   "600",
 		}},
+	}
+}
+
+// wantCatalogForwardHeadersRemoved is what a route to Polaris strips: the
+// header that asks for storage credentials, and every method-override header
+// a framework might read in place of :method.
+func wantCatalogForwardHeadersRemoved() []any {
+	return []any{"x-iceberg-access-delegation", "x-http-method-override", "x-http-method", "x-method-override"}
+}
+
+// wantCatalogGuardExtAuthz is the ext_authz check of a route to Polaris: the
+// guard mark, and the whole body, up to 256 KiB, packed as bytes, or none.
+func wantCatalogGuardExtAuthz() map[string]any {
+	return map[string]any{
+		"@type": "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthzPerRoute",
+		"check_settings": map[string]any{
+			"context_extensions": map[string]any{"catalog_guard": "true"},
+			"with_request_body": map[string]any{
+				"max_request_bytes":     float64(262144),
+				"allow_partial_message": false,
+				"pack_as_bytes":         true,
+			},
+		},
 	}
 }
 
@@ -727,13 +751,65 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 				t.Errorf("route %d forwards=%v answers=%v, want forwards=%v", i, forwards, answers, tc.wantForward)
 			}
 			toPolaris := tc.wantForward && r["route"].(map[string]any)["cluster"] == "catalog"
-			if toPolaris && !reflect.DeepEqual(r["request_headers_to_remove"], []any{"x-iceberg-access-delegation"}) {
-				t.Errorf("route %d request_headers_to_remove = %v, want the access delegation header", i, r["request_headers_to_remove"])
+			if toPolaris && !reflect.DeepEqual(r["request_headers_to_remove"], wantCatalogForwardHeadersRemoved()) {
+				t.Errorf("route %d request_headers_to_remove = %v, want the access delegation and method-override headers", i, r["request_headers_to_remove"])
 			}
 			if !tc.wantForward && !reflect.DeepEqual(r["direct_response"], map[string]any{"status": float64(404)}) {
 				t.Errorf("route %d direct_response = %v, want a 404", i, r["direct_response"])
 			}
 		})
+	}
+}
+
+// The verifier decides a catalog write on its body, so the routes that
+// forward to Polaris, and only those, mark their checks with the guard key
+// and have Envoy buffer the whole body for it. A warehouse statement, a
+// tool's traffic, a query-log read and the verifier's own routes never have
+// their bodies sent to the verifier.
+func TestRenderGatewayRoutes_OnlyCatalogForwardsBufferBodies(t *testing.T) {
+	if GatewayCatalogGuardKey != "catalog_guard" || GatewayCatalogMaxBodyBytes != 262144 {
+		t.Fatalf("guard key = %q, max body = %d", GatewayCatalogGuardKey, GatewayCatalogMaxBodyBytes)
+	}
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	d := decodeRender(t, out)
+	var guarded []string
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		for _, r := range vh["routes"].([]any) {
+			r := r.(map[string]any)
+			filters, _ := r["typed_per_filter_config"].(map[string]any)
+			authz, _ := filters["envoy.filters.http.ext_authz"].(map[string]any)
+			settings, _ := authz["check_settings"].(map[string]any)
+			ext, _ := settings["context_extensions"].(map[string]any)
+			_, buffers := settings["with_request_body"]
+			_, marked := ext[GatewayCatalogGuardKey]
+			action, _ := r["route"].(map[string]any)
+			toPolaris := vh["name"] == "catalog" && action["cluster"] == "catalog"
+			if !toPolaris {
+				if buffers || marked {
+					t.Errorf("virtual host %v route %v buffers=%v guard=%v, want neither", vh["name"], r["match"], buffers, marked)
+				}
+				continue
+			}
+			guarded = append(guarded, r["match"].(map[string]any)["prefix"].(string))
+			if !reflect.DeepEqual(authz, wantCatalogGuardExtAuthz()) {
+				t.Errorf("catalog route %v ext_authz =\n%#v\nwant\n%#v", r["match"], authz, wantCatalogGuardExtAuthz())
+			}
+			if _, cors := filters["envoy.filters.http.cors"]; cors || len(filters) != 1 {
+				t.Errorf("catalog route %v per-filter config = %v, want ext_authz alone so the virtual host's CORS policy applies", r["match"], filters)
+			}
+		}
+	}
+	if want := []string{"/api/catalog/", "/api/management/v1/"}; !slices.Equal(guarded, want) {
+		t.Errorf("guarded routes = %v, want %v", guarded, want)
+	}
+	if n := bytes.Count(out.RDS, []byte(`"with_request_body"`)); n != 2 {
+		t.Errorf("rds buffers a body on %d routes, want 2", n)
 	}
 }
 

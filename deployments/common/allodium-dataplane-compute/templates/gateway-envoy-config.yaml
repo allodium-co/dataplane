@@ -128,8 +128,19 @@ data:
                           # sec-fetch-dest tells the verifier a request is
                           # an iframe navigation, so a refused framed
                           # request on a tool host gets the page that tells
-                          # the workspace there is no session. Every other
+                          # the workspace there is no session.
+                          # content-type, content-encoding and content-length
+                          # let the verifier check a catalog write's body as
+                          # Polaris will read it: it refuses a media type,
+                          # encoding or length Polaris's JSON parser might
+                          # read differently from the verifier. Every other
                           # header stays out of the verifier.
+                          #
+                          # No with_request_body here: a warehouse's SQL
+                          # statements must never be buffered to the
+                          # verifier. The catalog routes the agent serves
+                          # turn body buffering on per route, for the
+                          # writes the verifier decides on their body.
                           allowed_headers:
                             patterns:
                               - exact: authorization
@@ -138,6 +149,9 @@ data:
                               - exact: cookie
                               - exact: upgrade
                               - exact: sec-fetch-dest
+                              - exact: content-type
+                              - exact: content-encoding
+                              - exact: content-length
                           grpc_service:
                             envoy_grpc:
                               cluster_name: authz

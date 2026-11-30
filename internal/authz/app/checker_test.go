@@ -168,6 +168,8 @@ type scenario struct {
 	req      func(r *domain.Request)
 	// host is the request's Host and the proof's htu host; "" means host.
 	host string
+	// path is the request's path and the proof's htu path; "" means path.
+	path string
 }
 
 func (s scenario) hostOrDefault() string {
@@ -175,6 +177,13 @@ func (s scenario) hostOrDefault() string {
 		return s.host
 	}
 	return host
+}
+
+func (s scenario) pathOrDefault() string {
+	if s.path != "" {
+		return s.path
+	}
+	return path
 }
 
 func (s scenario) build(t *testing.T) domain.Request {
@@ -196,7 +205,7 @@ func (s scenario) build(t *testing.T) domain.Request {
 
 	proof := s.signProof(t, token)
 	req := domain.Request{
-		Method: "POST", Host: s.hostOrDefault(), Path: path,
+		Method: "POST", Host: s.hostOrDefault(), Path: s.pathOrDefault(),
 		Authorization: "DPoP " + token, DPoP: proof, Origin: origin,
 	}
 	if s.req != nil {
@@ -211,7 +220,7 @@ func (s scenario) signProof(t *testing.T, token string) string {
 		return s.rawProof(t, token)
 	}
 	pc := map[string]any{
-		"jti": "proof-1", "htm": "POST", "htu": "https://" + s.hostOrDefault() + path,
+		"jti": "proof-1", "htm": "POST", "htu": "https://" + s.hostOrDefault() + s.pathOrDefault(),
 		"iat": now.Unix(), "ath": ath(token),
 	}
 	if s.proof != nil {
@@ -531,6 +540,11 @@ func TestCheckLogsPortFailures(t *testing.T) {
 
 const catalogHost = "catalog.dp.example.com"
 
+// catalogWritePath is a write the catalog write guard allows without
+// checking a body, so a POST to it on the catalog host reaches the identity
+// sync.
+const catalogWritePath = "/api/catalog/v1/acme/tables/rename"
+
 // newSyncingChecker is a checker with identity sync enabled for catalogHost
 // over store, logging to buf.
 func newSyncingChecker(t *testing.T, store IdentityStore, rs ReplayStore, buf *bytes.Buffer) *Checker {
@@ -573,25 +587,25 @@ func TestCheckIdentitySync(t *testing.T) {
 		reason    domain.Reason
 	}{
 		{name: "catalog host syncs the token's sub and groups",
-			s:         scenario{host: catalogHost, token: setClaim("groups", []string{"analysts", "marketing"})},
+			s:         scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", []string{"analysts", "marketing"})},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "CreateManagedRole marketing", "AssignedRoles user-42", "AssignRole user-42 analysts", "AssignRole user-42 marketing"}},
 		{name: "single-string groups claim",
-			s:         scenario{host: catalogHost, token: setClaim("groups", "analysts")},
+			s:         scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", "analysts")},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
 		{name: "catalog host with a port",
-			s:         scenario{host: catalogHost + ":443", token: setClaim("groups", []string{"analysts"})},
+			s:         scenario{host: catalogHost + ":443", path: catalogWritePath, token: setClaim("groups", []string{"analysts"})},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
 		{name: "catalog host in mixed case",
-			s:         scenario{host: "Catalog.DP.Example.com", token: setClaim("groups", []string{"analysts"})},
+			s:         scenario{host: "Catalog.DP.Example.com", path: catalogWritePath, token: setClaim("groups", []string{"analysts"})},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
 		{name: "catalog host with a trailing dot",
-			s:         scenario{host: catalogHost + ".", token: setClaim("groups", []string{"analysts"})},
+			s:         scenario{host: catalogHost + ".", path: catalogWritePath, token: setClaim("groups", []string{"analysts"})},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
 		{name: "no groups claim syncs no roles",
-			s:         scenario{host: catalogHost},
+			s:         scenario{host: catalogHost, path: catalogWritePath},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42"}},
 		{name: "catalog host GET syncs too",
-			s:         onMethod(scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}, "GET"),
+			s:         onMethod(scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", []string{"analysts"})}, "GET"),
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 analysts"}},
 		{name: "warehouse statement syncs the token's sub and groups",
 			s:         scenario{token: setClaim("groups", []string{"analysts"})},
@@ -604,9 +618,9 @@ func TestCheckIdentitySync(t *testing.T) {
 			s: onMethod(scenario{host: "x." + catalogHost, token: setClaim("groups", []string{"analysts"})}, "GET")},
 		{name: "warehouse statement without sub", s: scenario{token: func(c map[string]any) { delete(c, "sub") }},
 			reason: domain.ReasonTokenMalformed},
-		{name: "catalog host without sub", s: scenario{host: catalogHost, token: func(c map[string]any) { delete(c, "sub") }},
+		{name: "catalog host without sub", s: scenario{host: catalogHost, path: catalogWritePath, token: func(c map[string]any) { delete(c, "sub") }},
 			reason: domain.ReasonTokenMalformed},
-		{name: "catalog host with a request that fails verification", s: scenario{host: catalogHost, token: setClaim("iss", "https://evil.example.com")},
+		{name: "catalog host with a request that fails verification", s: scenario{host: catalogHost, path: catalogWritePath, token: setClaim("iss", "https://evil.example.com")},
 			reason: domain.ReasonTokenIssuer},
 	}
 	for _, tc := range cases {
@@ -650,7 +664,11 @@ func testSyncUnavailableFailsClosed(t *testing.T, target, method string) {
 	store.errs[method] = errors.New("polaris: 503 Service Unavailable")
 	var buf bytes.Buffer
 	c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
-	req := scenario{host: target, token: setClaim("groups", []string{"analysts"})}.build(t)
+	s := scenario{host: target, token: setClaim("groups", []string{"analysts"})}
+	if target == catalogHost {
+		s.path = catalogWritePath
+	}
+	req := s.build(t)
 
 	d := c.Check(context.Background(), req)
 
@@ -674,7 +692,8 @@ func testSyncUnavailableFailsClosed(t *testing.T, target, method string) {
 	// Nothing was cached: a fresh request syncs again.
 	delete(store.errs, method)
 	store.takeCalls()
-	fresh := scenario{host: target, token: setClaim("groups", []string{"analysts"}), proof: setClaim("jti", "proof-2")}.build(t)
+	s.proof = setClaim("jti", "proof-2")
+	fresh := s.build(t)
 	if d := c.Check(context.Background(), fresh); !d.Allow {
 		t.Fatalf("retry denied: %+v", d)
 	}
@@ -691,7 +710,7 @@ func TestCheckIdentitySyncAfterReplayClaim(t *testing.T) {
 		store.errs["EnsurePrincipal"] = errors.New("polaris: timeout")
 		var buf bytes.Buffer
 		c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
-		req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+		req := scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", []string{"analysts"})}.build(t)
 
 		if d := c.Check(context.Background(), req); d.Reason != domain.ReasonIdentitySyncUnavailable {
 			t.Fatalf("first use = %+v, want identity_sync_unavailable", d)
@@ -708,13 +727,101 @@ func TestCheckIdentitySyncAfterReplayClaim(t *testing.T) {
 		store := newFakeStore("analysts")
 		var buf bytes.Buffer
 		c := newSyncingChecker(t, store, &fakeReplay{err: errors.New("valkey: timeout")}, &buf)
-		req := scenario{host: catalogHost, token: setClaim("groups", []string{"analysts"})}.build(t)
+		req := scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", []string{"analysts"})}.build(t)
 
 		if d := c.Check(context.Background(), req); d.Reason != domain.ReasonReplayStoreUnavailable {
 			t.Fatalf("decision = %+v, want replay_store_unavailable", d)
 		}
 		wantCalls(t, store.takeCalls())
 	})
+}
+
+// --- catalog write guard ---
+
+const (
+	catalogTablePath = "/api/catalog/v1/acme/namespaces/sales/tables/orders"
+	uiCommitBody     = `{"identifier":{"namespace":["sales"],"name":"orders"},"requirements":[],` +
+		`"updates":[{"action":"set-properties","updates":{"comment":"x"}}]}`
+	addSnapshotBody = `{"updates":[{"action":"add-snapshot","snapshot":{"snapshot-id":1,` +
+		`"manifest-list":"s3://bucket/other_ns/other_table/metadata/snap-1.avro"}}]}`
+)
+
+// tableCommit is a POST of body to a table on host, marked as the catalog
+// route marks it when marked is set.
+func tableCommit(host, body string, marked bool) scenario {
+	return scenario{host: host, path: catalogTablePath, req: func(r *domain.Request) {
+		r.ContentType = "application/json"
+		r.Body = []byte(body)
+		r.CatalogGuard = marked
+	}}
+}
+
+// The guard runs on the catalog host whether or not the route marked the
+// request, and on any host the route marked; a refused write is a 403 that
+// names the rule only in Cause and never reaches the identity sync. A
+// warehouse request without the mark is not a catalog write.
+func TestCheckCatalogWriteGuard(t *testing.T) {
+	cases := []struct {
+		name   string
+		s      scenario
+		sync   bool          // identity sync enabled for catalogHost
+		cause  domain.Reason // "" means allow
+		synced bool
+	}{
+		{name: "catalog host without the mark refuses add-snapshot", s: tableCommit(catalogHost, addSnapshotBody, false), sync: true,
+			cause: domain.CauseCatalogUpdateAction},
+		{name: "catalog host with the mark refuses add-snapshot", s: tableCommit(catalogHost, addSnapshotBody, true), sync: true,
+			cause: domain.CauseCatalogUpdateAction},
+		{name: "a marked request on another host is guarded", s: tableCommit(host, addSnapshotBody, true), sync: true,
+			cause: domain.CauseCatalogUpdateAction},
+		{name: "a marked request is guarded without identity sync", s: tableCommit(catalogHost, addSnapshotBody, true),
+			cause: domain.CauseCatalogUpdateAction},
+		{name: "catalog host refuses a write off the allowlist", s: onMethod(scenario{host: catalogHost, path: catalogTablePath}, "PUT"), sync: true,
+			cause: domain.CauseCatalogRouteNotAllowed},
+		{name: "catalog host allows the UI's commit", s: tableCommit(catalogHost, uiCommitBody, false), sync: true, synced: true},
+		{name: "catalog host allows a GET", s: onMethod(scenario{host: catalogHost, path: catalogTablePath}, "GET"), sync: true, synced: true},
+		{name: "warehouse statement without the mark is not guarded", s: scenario{}, sync: true, synced: true},
+		{name: "unmarked request without identity sync is not guarded", s: tableCommit(catalogHost, addSnapshotBody, false)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
+			if tc.sync {
+				c = newSyncingChecker(t, store, &fakeReplay{}, &bytes.Buffer{})
+			}
+			req := tc.s.build(t)
+
+			d := c.Check(context.Background(), req)
+
+			if synced := len(store.takeCalls()) > 0; synced != tc.synced {
+				t.Fatalf("identity synced = %t, want %t", synced, tc.synced)
+			}
+			if tc.cause == "" {
+				assertAllowed(t, d, req)
+				return
+			}
+			if d.Allow || d.Status != 403 || d.Reason != domain.ReasonCatalogWriteRefused || d.Cause != tc.cause ||
+				d.WWWAuthenticate != "" || d.SetHeaders != nil {
+				t.Fatalf("decision = %+v, want deny 403 catalog_write_refused with cause %s", d, tc.cause)
+			}
+		})
+	}
+}
+
+// The guard runs after the credentials verify: a write that would be
+// refused, sent without valid credentials, gets the credential's 401, so the
+// guard tells a caller without credentials nothing about the write rules.
+func TestCheckCatalogWriteGuardAfterVerify(t *testing.T) {
+	s := tableCommit(catalogHost, addSnapshotBody, true)
+	s.token = setClaim("iss", "https://evil.example.com")
+	req := s.build(t)
+
+	d := newSyncingChecker(t, newFakeStore(), &fakeReplay{}, &bytes.Buffer{}).Check(context.Background(), req)
+
+	if d.Status != 401 || d.Reason != domain.ReasonTokenIssuer || d.Cause != "" {
+		t.Fatalf("decision = %+v, want deny 401 token_issuer", d)
+	}
 }
 
 func TestEnableIdentitySync(t *testing.T) {

@@ -77,11 +77,11 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 	return denied(d), nil
 }
 
-// toDomain copies what the checker needs: the request's method, host, path
-// and headers, and the context extensions its route set. Envoy lower-cases
-// header names, so the lookups are exact. The extensions come from Envoy's
-// route configuration, never from the client; their keys are the ones the
-// gateway's route renderer writes.
+// toDomain copies what the checker needs: the request's method, host, path,
+// headers and body, and the context extensions its route set. Envoy
+// lower-cases header names, so the lookups are exact. The extensions come
+// from Envoy's route configuration, never from the client; their keys are
+// the ones the gateway's route renderer writes.
 func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) domain.Request {
 	headers := h.GetHeaders()
 	return domain.Request{
@@ -103,14 +103,39 @@ func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) dom
 		// credentials on an identity host, so like the others it comes from
 		// the route alone.
 		ToolKernelStatus: ext[gateway.GatewayToolKernelStatusKey] != "",
+		ContentType:      headers["content-type"],
+		ContentEncoding:  headers["content-encoding"],
+		ContentLength:    headers["content-length"],
+		Body:             requestBody(h),
+		// Envoy reports a body it cut short in this header. The catalog
+		// routes have Envoy refuse a body too large to buffer rather than
+		// cut it, and a client that sends the header itself only gets its
+		// write refused.
+		BodyPartial: headers["x-envoy-auth-partial-body"] == "true",
+		// Like the tool marks, the catalog guard mark comes from the route
+		// alone. It only ever adds a check.
+		CatalogGuard: ext[gateway.GatewayCatalogGuardKey] != "",
 	}
+}
+
+// requestBody is the body Envoy buffered: raw_body when the filter packs it
+// as bytes, which the catalog routes do, else the body string a filter
+// without pack_as_bytes sends. It is user data and is never logged.
+func requestBody(h *authv3.AttributeContext_HttpRequest) []byte {
+	if raw := h.GetRawBody(); len(raw) > 0 {
+		return raw
+	}
+	if body := h.GetBody(); body != "" {
+		return []byte(body)
+	}
+	return nil
 }
 
 // logDecision writes one line per decision. It names the request by method
 // and host only: the path can carry a query string with user data or a
-// sign-in code, and the Authorization, DPoP and Cookie headers are bearer
-// credentials. cause is the specific reason behind a deliberately vague
-// public one; it never reaches the response.
+// sign-in code, the Authorization, DPoP and Cookie headers are bearer
+// credentials, and the body is user data. cause is the specific reason
+// behind a deliberately vague public one; it never reaches the response.
 func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Request) {
 	verdict, status := "deny", d.Status
 	if d.Allow {
