@@ -204,6 +204,21 @@ Polaris principal, which Trino needs to initialise the catalog, holds no
 grants: the data plane's bootstrap revokes any it finds on every install and
 upgrade.
 
+Views follow the same rule. A view created with `SECURITY INVOKER` runs
+with the reader's token, so through it a reader sees exactly what their own
+grants let them read directly, and anyone whose grants cover the view and
+its tables can query it. Trino creates a view as `SECURITY DEFINER` unless
+the statement says otherwise, and has no setting to change that default;
+dbt does the same unless a model sets `view_security: invoker`. A definer
+view runs as its owner, but Trino starts that run under the owner's name
+alone, without a token, so Polaris refuses its catalog calls and every
+reader but the owner gets `INVALID_VIEW`. The owner's own queries still
+work, because the catalog session of their query already holds their token.
+This fails closed on purpose: a definer view never lets a reader borrow its
+owner's grants, and a reader's query never picks up a token from any query
+the owner ran. So create views with `SECURITY INVOKER`, and set
+`+view_security: invoker` in a dbt project.
+
 By default the warehouses hold no storage key either. For each query,
 Polaris vends credentials scoped to the table, read-only unless the user may
 write it, so a user's grants decide which files they read as well as which

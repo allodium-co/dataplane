@@ -907,6 +907,36 @@ An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<
 means this Job failed. `kubectl logs -n <compute namespace> -l job-name=polaris-bootstrap-<revision> --prefix --tail=-1`
 shows why, one pod per attempt; the Job and its pods are kept for a day.
 
+## Creating views others can read
+
+Create views with `SECURITY INVOKER`:
+
+```sql
+CREATE VIEW lakehouse.sales.v_orders SECURITY INVOKER AS
+SELECT id, item FROM lakehouse.sales.orders;
+```
+
+In dbt, set it once for the whole project in `dbt_project.yml`:
+
+```yaml
+models:
+  +view_security: invoker
+```
+
+An invoker view runs with the reader's own Polaris grants. Anyone whose
+grants cover the view (`VIEW_READ_PROPERTIES`) and the tables it reads
+(`TABLE_READ_DATA`) can query it, and no one sees more through it than
+they could read directly.
+
+Trino makes a view `SECURITY DEFINER` when the statement leaves the clause
+out, and dbt-trino does the same unless `view_security` is set. A warehouse
+reads the catalog with each user's own token. Trino runs a definer view as
+its owner but without a token, so Polaris refuses the view's catalog calls,
+and every reader except the owner gets `INVALID_VIEW: Failed analyzing
+stored view`. This is deliberate: a definer view would otherwise lend its
+readers the owner's grants. To fix such a view, recreate it with
+`SECURITY INVOKER`.
+
 ## Dropping tables and views
 
 A SQL engine can drop a table only by asking Polaris to **purge** it: Trino
