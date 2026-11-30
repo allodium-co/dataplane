@@ -32,10 +32,15 @@ variable "s3_endpoint" {
 }
 
 variable "s3_region" {
-  description = "Region the object store expects in signed requests. Most S3-compatible stores accept the default."
+  description = "Region the object store expects in signed requests, e.g. eu-west-1. Most S3-compatible stores accept the default. Must not be empty."
   type        = string
   default     = "us-east-1"
   nullable    = false
+
+  validation {
+    condition     = can(regex("^\\S+$", var.s3_region))
+    error_message = "s3_region must be a region name without whitespace, e.g. us-east-1 or eu-west-1; it must not be empty. Most S3-compatible stores accept us-east-1, the default."
+  }
 }
 
 variable "s3_access_key" {
@@ -352,8 +357,11 @@ variable "tool_images" {
   }
 }
 
+# The rule that this address's namespace match ingress_controller_namespace
+# spans two variables, so it is a precondition on the compute release in
+# main.tf.
 variable "tool_gateway_address" {
-  description = "host:port a notebook kernel in a tool session dials for the gateway's public names (wh-<id>.<dataplane_domain>, catalog.<dataplane_domain>), sending the real name as SNI and Host. *.<dataplane_domain> usually does not resolve inside the cluster, so this is normally the ingress controller's in-cluster Service on 443. The port must be 443: the data plane is served on 443 only, and tool pods may reach the ingress controller on no other port. Tool pods may reach only the ingress controller's namespace, ingress-nginx (the compute chart's networkPolicy.ingressController.namespace, which this module does not change), so the Service must run in that namespace. Set it when your controller's Service has another name, e.g. \"my-ingress-controller.ingress-nginx.svc.cluster.local:443\". Empty: the kernel resolves *.<dataplane_domain> itself."
+  description = "host:port a notebook kernel in a tool session dials for the gateway's public names (wh-<id>.<dataplane_domain>, catalog.<dataplane_domain>), sending the real name as SNI and Host. *.<dataplane_domain> usually does not resolve inside the cluster, so this is normally the ingress controller's in-cluster Service on 443. The port must be 443: the data plane is served on 443 only, and tool pods may reach the ingress controller on no other port. Tool pods may reach only ingress_controller_namespace, so the Service must run there: an in-cluster Service name, <service>.<namespace>.svc[.<cluster domain>], whose namespace is not ingress_controller_namespace is refused at plan. Set it when your controller's Service has another name or namespace, e.g. \"my-ingress-controller.kube-system.svc.cluster.local:443\" with ingress_controller_namespace = \"kube-system\". Empty: the kernel resolves *.<dataplane_domain> itself."
   type        = string
   default     = "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"
   nullable    = false
@@ -470,6 +478,34 @@ variable "tls" {
   validation {
     condition     = var.tls.cert_manager == null ? true : var.tls.cert_manager.issuer_name != ""
     error_message = "tls.cert_manager.issuer_name must name the cert-manager issuer that issues the certificate for *.<dataplane_domain>."
+  }
+}
+
+# The ingress controller in front of the gateway. Under the compute chart's
+# default-deny lockdown the gateway admits traffic only from the controller's
+# namespace, and tool pods may reach only that namespace, so a wrong value
+# drops every browser request and cuts notebook kernels off from SQL.
+variable "ingress_controller_namespace" {
+  description = "Namespace your ingress controller's pods run in. The gateway admits traffic only from this namespace, and tool pods may connect to it (on 443) and nowhere else outside the data plane, so it must be where the controller that serves *.<dataplane_domain> runs, or every browser request is dropped. tool_gateway_address must name a Service in it. A DNS-1123 label, e.g. ingress-nginx, or kube-system on RKE2."
+  type        = string
+  default     = "ingress-nginx"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.ingress_controller_namespace))
+    error_message = "ingress_controller_namespace must be a namespace name: a DNS-1123 label of 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit, e.g. ingress-nginx or kube-system."
+  }
+}
+
+variable "ingress_class_name" {
+  description = "IngressClass of the controller that serves the gateway's wildcard Ingress for *.<dataplane_domain>, e.g. nginx. The Ingress carries ingress-nginx annotations (request timeouts, body size): another controller ignores them, so configure equivalents on it, and it must set X-Forwarded-Proto: https on the requests it forwards (see README.md, \"Ingress controller\")."
+  type        = string
+  default     = "nginx"
+  nullable    = false
+
+  validation {
+    condition     = length(var.ingress_class_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.ingress_class_name))
+    error_message = "ingress_class_name must be an IngressClass name: lowercase a-z, 0-9, '-' and '.', starting and ending with a letter or digit, at most 253 characters, e.g. nginx."
   }
 }
 
@@ -654,5 +690,40 @@ variable "query_log_image" {
   validation {
     condition     = !can(regex("\\s", var.query_log_image))
     error_message = "query_log_image must be empty or an image reference without whitespace, e.g. registry.example.com/allodium/query-log@sha256:<digest>."
+  }
+}
+
+# Pull credentials for a mirror. The module creates both namespaces itself,
+# so a customer can't put a pull Secret in them beforehand; the module writes
+# one into each instead. Customer-filled, and they never leave the cluster.
+variable "image_registry_credentials" {
+  description = <<-EOT
+    Credentials for registries that require authentication to pull, as { <registry> = { username, password } }. Each key is the registry host with an optional port, exactly as it appears at the start of an image reference, with no scheme, path or trailing slash, e.g. registry.example.com or registry.example.com:5000. They are used for every image the module installs, or the agent starts, that comes from that registry: agent_image, spark_image, tool_images and query_log_image when they point at it. The credentials are stored in Terraform state, and in a kubernetes.io/dockerconfigjson Secret named image-pull in each of the two namespaces. Prefer a read-only token scoped to pulls. Example:
+      { "registry.example.com" = { username = "allodium-pull", password = var.registry_token } }
+    Empty (the default): images are pulled without credentials.
+  EOT
+  type = map(object({
+    username = string
+    password = string
+  }))
+  default   = {}
+  nullable  = false
+  sensitive = true
+
+  validation {
+    # A DNS name or IPv4 address (both are dot-separated labels of letters,
+    # digits and '-'), then an optional port.
+    condition     = alltrue([for host in keys(var.image_registry_credentials) : can(regex("^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*(:[0-9]{1,5})?$", host))])
+    error_message = "Each image_registry_credentials key must be a registry host with an optional port, as it appears at the start of an image reference, with no scheme, path or trailing slash, e.g. registry.example.com or registry.example.com:5000."
+  }
+
+  validation {
+    condition     = alltrue([for host in keys(var.image_registry_credentials) : try(tonumber(regex(":([0-9]{1,5})$", host)[0]) >= 1 && tonumber(regex(":([0-9]{1,5})$", host)[0]) <= 65535, true)])
+    error_message = "The port in each image_registry_credentials key must be between 1 and 65535."
+  }
+
+  validation {
+    condition     = alltrue([for c in values(var.image_registry_credentials) : c.username != "" && c.password != ""])
+    error_message = "Each image_registry_credentials entry must set a non-empty username and password."
   }
 }
