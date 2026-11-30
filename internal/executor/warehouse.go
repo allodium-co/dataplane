@@ -536,6 +536,12 @@ const whAccessControlProperties = "access-control.name=default\n"
 // stores Polaris cannot vend credentials for; there file reads are not scoped
 // to the user. The endpoint, path style and region apply in both modes:
 // Polaris vends keys, not where the store is.
+//
+// With vended credentials the warehouse also keeps no file cache, see
+// whVendedNoFileCache. Catalog-only keeps Trino's defaults, metadata cache
+// on: there every user's reads already use the bucket-wide key, so a cache
+// shared across users serves nothing a user could not read anyway, and it
+// spares the coordinator re-reading metadata on every query.
 func (e *Executor) whLakehouseProperties() string {
 	catalog := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
@@ -545,11 +551,31 @@ func (e *Executor) whLakehouseProperties() string {
 	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
 	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
 	if e.cfg.WarehouseVendedCredentials {
-		return catalog + "iceberg.rest-catalog.vended-credentials-enabled=true\n" + store + region
+		return catalog + "iceberg.rest-catalog.vended-credentials-enabled=true\n" + store + region + whVendedNoFileCache
 	}
 	staticKey := "s3.aws-access-key=${ENV:" + awsAccessKeyIDEnv + "}\ns3.aws-secret-key=${ENV:" + awsSecretAccessKeyEnv + "}\n"
 	return catalog + store + staticKey + region
 }
+
+// whVendedNoFileCache turns off every cache in which Trino keeps the files it
+// reads through the catalog, keyed by the file's path alone. The cache sits
+// beneath the file system that presents the vended credentials, so a cached
+// file is served to any later query whose table lists that path, without the
+// credentials Polaris scoped to that user's tables: a user who commits a
+// snapshot listing another table's files would read them from the cache
+// whenever another user's query had just read them.
+//
+// iceberg.metadata-cache.enabled is on by default and caches, on the
+// coordinator, every file it reads: metadata, manifest lists, manifests, and
+// the data files too on a warehouse without workers, where the coordinator
+// runs the scans. fs.cache.enabled caches files on every node and
+// iceberg.parquet-footer-cache.type caches Parquet footers; both are off by
+// default and rendered explicitly so the guarantee shows in the config and
+// cannot change without these lines changing. Coordinator and workers share
+// this catalog file, so it holds on every node.
+const whVendedNoFileCache = "iceberg.metadata-cache.enabled=false\n" +
+	"fs.cache.enabled=false\n" +
+	"iceberg.parquet-footer-cache.type=NONE\n"
 
 func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
 	// Heap is guaranteed >= 1 by WarehouseSpec.Validate (the control plane resolves
