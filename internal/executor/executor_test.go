@@ -31,11 +31,12 @@ var testCatalogCreds = CatalogCredentialsSecret{Name: "polaris-catalog-credentia
 // finds it in a pod spec knows it came from the config.
 var testTrinoInternalSecret = TrinoInternalSecret{Name: "agent-trino-internal", Key: "internal-key"}
 
-// TestRunningWarehouseIDs covers every branch of the read path: a k8s-level
-// error, a non-200 status, an unparseable body, and a mixed items list where
-// entries missing the warehouse-id label or sitting at 0 readyReplicas are
-// skipped and only the ready, labeled ones are returned.
-func TestRunningWarehouseIDs(t *testing.T) {
+// TestWarehouseIDs covers every branch of the read path: a k8s-level error, a
+// non-200 status, an unparseable body, and a mixed items list where an entry
+// missing the warehouse-id label is skipped, one that never became ready is
+// listed, so a removed warehouse is stopped whatever its state, and a
+// coordinator and its workers count as one warehouse.
+func TestWarehouseIDs(t *testing.T) {
 	wantPath := "/apis/apps/v1/namespaces/ns/deployments?labelSelector=app=trino-warehouse,managed-by=platform-agent"
 
 	tests := []struct {
@@ -47,13 +48,14 @@ func TestRunningWarehouseIDs(t *testing.T) {
 		{"non-200 status", fakeGetResp{status: http.StatusInternalServerError}, nil},
 		{"unparseable body", fakeGetResp{status: http.StatusOK, body: []byte("not json")}, nil},
 		{
-			"mixed items — missing label and zero-ready skipped",
+			"mixed items — missing label skipped, never-ready listed, workers collapse",
 			fakeGetResp{status: http.StatusOK, body: []byte(`{"items":[
-				{"metadata":{"labels":{}},"status":{"readyReplicas":1}},
-				{"metadata":{"labels":{"warehouse-id":"wh-1"}},"status":{"readyReplicas":0}},
-				{"metadata":{"labels":{"warehouse-id":"wh-2"}},"status":{"readyReplicas":2}}
+				{"metadata":{"name":"trino-unlabel","labels":{}},"status":{"readyReplicas":1}},
+				{"metadata":{"name":"trino-wh-1","labels":{"warehouse-id":"wh-1"}},"status":{}},
+				{"metadata":{"name":"trino-wh-2","labels":{"warehouse-id":"wh-2"}},"status":{"readyReplicas":1}},
+				{"metadata":{"name":"trino-wh-2-worker","labels":{"warehouse-id":"wh-2"}},"status":{"readyReplicas":0}}
 			]}`)},
-			[]string{"wh-2"},
+			[]string{"wh-1", "wh-2"},
 		},
 	}
 
@@ -63,7 +65,7 @@ func TestRunningWarehouseIDs(t *testing.T) {
 			fake := &fakeK8s{getDefault: tc.resp}
 			e := newWithClient(Config{Namespace: "ns"}, fake)
 
-			got := e.RunningWarehouseIDs(context.Background())
+			got := e.WarehouseIDs(context.Background())
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
@@ -201,9 +203,9 @@ func TestWarehousePhase(t *testing.T) {
 	}
 }
 
-// TestRunningSparkClusterIDs mirrors TestRunningWarehouseIDs for the Spark
-// cluster read path (cluster-id label, scAppLabel/scManagedBy selector).
-func TestRunningSparkClusterIDs(t *testing.T) {
+// TestSparkClusterIDs mirrors TestWarehouseIDs for the Spark cluster read
+// path (cluster-id label, scAppLabel/scManagedBy selector).
+func TestSparkClusterIDs(t *testing.T) {
 	wantPath := "/apis/apps/v1/namespaces/ns/deployments?labelSelector=app=spark-cluster,managed-by=platform-agent"
 
 	tests := []struct {
@@ -215,13 +217,13 @@ func TestRunningSparkClusterIDs(t *testing.T) {
 		{"non-200 status", fakeGetResp{status: http.StatusInternalServerError}, nil},
 		{"unparseable body", fakeGetResp{status: http.StatusOK, body: []byte("not json")}, nil},
 		{
-			"mixed items — missing label and zero-ready skipped",
+			"mixed items — missing label skipped, never-ready listed",
 			fakeGetResp{status: http.StatusOK, body: []byte(`{"items":[
 				{"metadata":{"labels":{}},"status":{"readyReplicas":1}},
 				{"metadata":{"labels":{"cluster-id":"sc-1"}},"status":{"readyReplicas":0}},
-				{"metadata":{"labels":{"cluster-id":"sc-2"}},"status":{"readyReplicas":3}}
+				{"metadata":{"labels":{"cluster-id":"sc-2"}},"status":{"readyReplicas":1}}
 			]}`)},
-			[]string{"sc-2"},
+			[]string{"sc-1", "sc-2"},
 		},
 	}
 
@@ -231,7 +233,7 @@ func TestRunningSparkClusterIDs(t *testing.T) {
 			fake := &fakeK8s{getDefault: tc.resp}
 			e := newWithClient(Config{Namespace: "ns"}, fake)
 
-			got := e.RunningSparkClusterIDs(context.Background())
+			got := e.SparkClusterIDs(context.Background())
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}

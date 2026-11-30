@@ -16,7 +16,8 @@ import (
 )
 
 type WorkloadManager interface {
-	RunningWarehouseIDs(ctx context.Context) []string
+	// WarehouseIDs is every warehouse that has a Deployment, ready or not.
+	WarehouseIDs(ctx context.Context) []string
 	// WarehousePhase is the observed phase of a warehouse. PhaseError with no
 	// error means the warehouse cannot serve as it is, because its
 	// coordinator keeps crashing or never became ready, and the message says
@@ -31,7 +32,9 @@ type WorkloadManager interface {
 	// means the check could not run.
 	WarehouseConfigStale(ctx context.Context, spec domain.WarehouseSpec) (bool, error)
 
-	RunningSparkClusterIDs(ctx context.Context) []string
+	// SparkClusterIDs is every Spark cluster that has a Deployment, ready or
+	// not.
+	SparkClusterIDs(ctx context.Context) []string
 	// SparkClusterPhase is the observed phase of a Spark cluster. PhaseError
 	// with no error means the cluster cannot serve as it is, because its
 	// driver keeps crashing or never became ready, and the message says why;

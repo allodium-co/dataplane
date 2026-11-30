@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -299,41 +301,59 @@ func (e *Executor) K8s() *k8sclient.Client { return e.k8sRaw }
 
 func (e *Executor) Cfg() Config { return e.cfg }
 
-// RunningWarehouseIDs returns the warehouse IDs of all Trino warehouse
-// coordinator deployments that are currently ready in the agent's namespace.
-// Used to report state to the control plane on stream connect so the UI
-// doesn't lose track of running warehouses after a control-plane restart.
-func (e *Executor) RunningWarehouseIDs(ctx context.Context) []string {
-	path := fmt.Sprintf(
-		"/apis/apps/v1/namespaces/%s/deployments?labelSelector=app=%s,managed-by=%s",
-		e.cfg.Namespace, appLabel, managedBy,
-	)
-	body, status, err := e.k8s.Get(ctx, path)
-	if err != nil || status != http.StatusOK {
+// WarehouseIDs is the warehouse ID of every warehouse that has a Deployment,
+// ready or not, so a warehouse removed from the spec is stopped whatever
+// state it is in, including one whose pods never became ready.
+func (e *Executor) WarehouseIDs(ctx context.Context) []string {
+	return e.deploymentIDs(ctx, "warehouses", appLabel, managedBy, "warehouse-id")
+}
+
+// deploymentIDs is the distinct value of idLabel on every Deployment in the
+// agent's namespace labelled app=app and managed-by=owner, in list order. One
+// workload can own several Deployments with the same ID, as a warehouse's
+// coordinator and workers do. A failed list is logged and returns nil, so the
+// pass stops nothing it cannot see; the next pass lists again.
+func (e *Executor) deploymentIDs(ctx context.Context, what, app, owner, idLabel string) []string {
+	labels, err := e.listDeploymentLabels(ctx, "app="+app+",managed-by="+owner)
+	if err != nil {
+		slog.Warn(what+": cannot list deployments", "err", err)
 		return nil
+	}
+	var ids []string
+	for _, l := range labels {
+		if id := l[idLabel]; id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// listDeploymentLabels is the labels of every Deployment in the agent's
+// namespace that matches selector.
+func (e *Executor) listDeploymentLabels(ctx context.Context, selector string) ([]map[string]string, error) {
+	path := "/apis/apps/v1/namespaces/" + e.cfg.Namespace + "/deployments?labelSelector=" + selector
+	body, status, err := e.k8s.Get(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("list deployments: %w", err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("list deployments: HTTP %d", status)
 	}
 	var list struct {
 		Items []struct {
 			Metadata struct {
 				Labels map[string]string `json:"labels"`
 			} `json:"metadata"`
-			Status struct {
-				ReadyReplicas int `json:"readyReplicas"`
-			} `json:"status"`
 		} `json:"items"`
 	}
-	if json.Unmarshal(body, &list) != nil {
-		return nil
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode deployments: %w", err)
 	}
-	var ids []string
+	labels := make([]map[string]string, 0, len(list.Items))
 	for _, item := range list.Items {
-		wID := item.Metadata.Labels["warehouse-id"]
-		if wID == "" || item.Status.ReadyReplicas == 0 {
-			continue
-		}
-		ids = append(ids, wID)
+		labels = append(labels, item.Metadata.Labels)
 	}
-	return ids
+	return labels, nil
 }
 
 // checkS3CredentialsSecret refuses to start compute that reads the object store
