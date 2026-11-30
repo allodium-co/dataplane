@@ -11,10 +11,13 @@ import (
 // value per line: the warehouse's into Trino's config.properties, the Spark
 // cluster's into spark-defaults.conf. A value that is anything but a data
 // size could end its line and add one of its own, setting a property the
-// agent never chose (catalog.management=dynamic, a JVM option). The
-// contract's Validate is the check every reader of a spec shares; this one is
-// the agent's own, because it is the agent that writes the file. Go's $ only
-// matches at the end of the text, so a trailing newline does not match.
+// agent never chose (catalog.management=dynamic, a JVM option). A Spark
+// cluster's packages are written unquoted into the driver container's bash
+// command, where anything but a Maven coordinate could run a command of its
+// own beside the credentials the driver holds. The contract's Validate is the
+// check every reader of a spec shares; this one is the agent's own, because
+// it is the agent that writes the file and the command. Go's $ only matches
+// at the end of the text, so a trailing newline does not match.
 var (
 	// trinoDataSize is an airlift DataSize as Trino parses it: a number,
 	// optionally with a fraction, then a unit, case-sensitive, with no
@@ -24,6 +27,12 @@ var (
 	// number, bare (which spark.executor.memory reads as MiB) or with a unit
 	// letter of either case and an optional b.
 	sparkByteString = regexp.MustCompile(`^[0-9]+([kKmMgGtTpP][bB]?|[bB])?$`)
+	// mavenCoordinate is groupId:artifactId:version, each part starting with
+	// a letter or digit and holding nothing a shell treats specially. It is
+	// the only form Spark's --packages resolves: it requires exactly three
+	// colon-separated parts, so a JAR URL is refused rather than passed to a
+	// flag that would reject it at startup.
+	mavenCoordinate = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$`)
 )
 
 // validWarehouseSpec is the contract's Validate and the agent's own check of
@@ -59,9 +68,25 @@ func checkWarehouseSpecValues(w domain.WarehouseSpec) error {
 }
 
 // checkSparkClusterSpecValues refuses an executor memory that is not a Spark
-// byte string. It goes into spark-defaults.conf.
+// byte string, which goes into spark-defaults.conf, and a package that is not
+// a Maven coordinate, which goes into the driver's start command.
 func checkSparkClusterSpecValues(c domain.SparkClusterSpec) error {
-	return checkSpecValue("executorMemory", c.ExecutorMemory, sparkByteString, "a Spark byte string such as 4g")
+	if err := checkSpecValue("executorMemory", c.ExecutorMemory, sparkByteString, "a Spark byte string such as 4g"); err != nil {
+		return err
+	}
+	return checkSparkPackages(c.Packages)
+}
+
+// checkSparkPackages refuses the first package entry that is not a Maven
+// coordinate. An empty entry is refused too: unlike a memory size, a package
+// has no default for the agent to render in its place.
+func checkSparkPackages(packages []string) error {
+	for _, p := range packages {
+		if !mavenCoordinate.MatchString(p) {
+			return fmt.Errorf("packages entry %q is not a Maven coordinate groupId:artifactId:version", p)
+		}
+	}
+	return nil
 }
 
 // checkSpecValue refuses a value of field that pattern does not match. An

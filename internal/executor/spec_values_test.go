@@ -76,6 +76,63 @@ func TestCheckSparkClusterSpecValues(t *testing.T) {
 	}
 }
 
+// TestCheckSparkPackages checks that a Spark cluster's packages accept no
+// list, an empty one and Maven coordinates as users write them, and refuse any
+// entry that is not exactly groupId:artifactId:version: shell syntax that
+// would run in the driver's start command, a JAR URL, which --packages cannot
+// resolve, and an empty entry. The error names packages and quotes the
+// offending entry, not the list.
+func TestCheckSparkPackages(t *testing.T) {
+	valid := map[string][]string{
+		"nil":          nil,
+		"empty list":   {},
+		"iceberg":      {"org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.0"},
+		"delta":        {"io.delta:delta-core_2.12:3.0.0"},
+		"rc version":   {"org.example:lib:2.0.0-rc1"},
+		"several":      {"org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.0", "io.delta:delta-core_2.12:3.0.0"},
+		"single chars": {"g:a:1"},
+	}
+	for name, packages := range valid {
+		t.Run("valid/"+name, func(t *testing.T) {
+			if err := checkSparkPackages(packages); err != nil {
+				t.Errorf("packages %q refused: %v", packages, err)
+			}
+			if err := checkSparkClusterSpecValues(domain.SparkClusterSpec{Packages: packages}); err != nil {
+				t.Errorf("spark cluster with packages %q refused: %v", packages, err)
+			}
+		})
+	}
+	refused := []string{
+		"a:b:1;cat /tmp/spark-conf/*",
+		"a:b:1 && id",
+		"a:b:$(id)",
+		"a:b:`id`",
+		"a:b:1\nid",
+		"a:b:1\n",
+		"a:b",
+		"a:b:c:d",
+		"a::1",
+		":b:1",
+		"a:b:1 ",
+		"https://repo1.maven.org/x.jar",
+		"",
+		"-a:b:1",
+	}
+	for _, bad := range refused {
+		t.Run("refused/"+bad, func(t *testing.T) {
+			assertRefused(t, checkSparkClusterSpecValues(domain.SparkClusterSpec{Packages: []string{bad}}), "packages", bad)
+		})
+	}
+	t.Run("refused/valid entry then a bad one", func(t *testing.T) {
+		const good, bad = "io.delta:delta-core_2.12:3.0.0", "a:b:1;id"
+		err := checkSparkPackages([]string{good, bad})
+		assertRefused(t, err, "packages", bad)
+		if strings.Contains(err.Error(), good) {
+			t.Errorf("error %q names the valid entry %q, not only the refused one", err, good)
+		}
+	})
+}
+
 // TestPreflightWarehouse_RefusesANonSizeValue pins that a warehouse whose
 // memory size would add a line to config.properties is refused before any
 // k8s object is built, by an executor whose config passes every other check.
@@ -115,6 +172,22 @@ func TestPreflightSparkCluster_RefusesANonSizeValue(t *testing.T) {
 	injected := "1g\nspark.driver.extraJavaOptions=-Dx=y"
 	_, err := e.preflightSparkCluster(domain.SparkClusterSpec{ID: "abc12345", ExecutorMemory: injected})
 	assertRefused(t, err, "executorMemory", injected)
+	if !strings.HasPrefix(err.Error(), "invalid spark cluster spec: ") {
+		t.Errorf("error %q is not reported as an invalid spark cluster spec", err)
+	}
+}
+
+// TestPreflightSparkCluster_RefusesANonCoordinatePackage pins that a Spark
+// cluster whose package would run a command in the driver's start command is
+// refused before any k8s object is built.
+func TestPreflightSparkCluster_RefusesANonCoordinatePackage(t *testing.T) {
+	e := isolationTestExecutor()
+	if _, err := e.preflightSparkCluster(domain.SparkClusterSpec{ID: "abc12345", Packages: []string{"org.example:lib:1.0"}}); err != nil {
+		t.Fatalf("control: preflight refused a valid spark cluster: %v", err)
+	}
+	injected := "org.example:lib:1.0;cat /tmp/spark-conf/*"
+	_, err := e.preflightSparkCluster(domain.SparkClusterSpec{ID: "abc12345", Packages: []string{injected}})
+	assertRefused(t, err, "packages", injected)
 	if !strings.HasPrefix(err.Error(), "invalid spark cluster spec: ") {
 		t.Errorf("error %q is not reported as an invalid spark cluster spec", err)
 	}
