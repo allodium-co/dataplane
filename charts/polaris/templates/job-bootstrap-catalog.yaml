@@ -36,10 +36,14 @@
 {{- /* The catalog's full storage config, built once and sent both when the
        catalog is created and on every later run. stsUnavailable is always
        explicit: an omitted field would leave the mode to Polaris's default,
-       and switching modes must work in either direction. */}}
+       and switching modes must work in either direction.
+       allowedLocations is the warehouse itself: Polaris reads an allowed
+       location as a path prefix ending in "/", with no wildcards, so a
+       "<warehouse>/*" entry would hold nothing, not even the catalog's own
+       default-base-location, and Polaris refuses to create the catalog. */}}
 {{- $storage := dict
       "storageType" "S3"
-      "allowedLocations" (list (printf "%s/*" .Values.catalog.warehouse))
+      "allowedLocations" (list .Values.catalog.warehouse)
       "endpoint" $ext
       "endpointInternal" .Values.s3.endpoint
       "pathStyleAccess" .Values.s3.pathStyleAccess

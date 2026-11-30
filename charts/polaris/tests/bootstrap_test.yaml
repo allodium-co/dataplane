@@ -269,12 +269,12 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: STORAGE_CONFIG_JSON
-            value: '{"allowedLocations":["s3://lakehouse/*"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":false}'
+            value: '{"allowedLocations":["s3://lakehouse"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":false}'
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: CATALOG_CREATE_JSON
-            value: '{"catalog":{"name":"lakehouse","properties":{"default-base-location":"s3://lakehouse"},"storageConfigInfo":{"allowedLocations":["s3://lakehouse/*"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":false},"type":"INTERNAL"}}'
+            value: '{"catalog":{"name":"lakehouse","properties":{"default-base-location":"s3://lakehouse"},"storageConfigInfo":{"allowedLocations":["s3://lakehouse"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":false},"type":"INTERNAL"}}'
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?m)^\s*api POST "\$API/api/management/v1/catalogs" "\$CATALOG_CREATE_JSON" >/dev/null$'
@@ -288,7 +288,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: STORAGE_CONFIG_JSON
-            value: '{"allowedLocations":["s3://lakehouse/*"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":true}'
+            value: '{"allowedLocations":["s3://lakehouse"],"endpoint":"","endpointInternal":"","pathStyleAccess":true,"region":"us-east-1","storageType":"S3","stsUnavailable":true}'
       - matchRegex:
           path: spec.template.spec.containers[0].env[?(@.name == "CATALOG_CREATE_JSON")].value
           pattern: '"storageConfigInfo":\{[^}]*"stsUnavailable":true\}'
@@ -304,7 +304,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: STORAGE_CONFIG_JSON
-            value: '{"allowedLocations":["s3://lakehouse/*"],"endpoint":"http://rustfs:9000","endpointInternal":"http://rustfs:9000","pathStyleAccess":true,"region":"us-east-1","roleArn":"arn:aws:iam::123456789012:role/polaris","storageType":"S3","stsEndpoint":"https://sts.example.com:9443","stsUnavailable":false}'
+            value: '{"allowedLocations":["s3://lakehouse"],"endpoint":"http://rustfs:9000","endpointInternal":"http://rustfs:9000","pathStyleAccess":true,"region":"us-east-1","roleArn":"arn:aws:iam::123456789012:role/polaris","storageType":"S3","stsEndpoint":"https://sts.example.com:9443","stsUnavailable":false}'
 
   - it: keeps the catalog name and warehouse out of the script
     # They reach the create body JSON-encoded through the environment, so no
@@ -319,7 +319,7 @@ tests:
           pattern: 'my_catalog|my-bucket'
       - matchRegex:
           path: spec.template.spec.containers[0].env[?(@.name == "STORAGE_CONFIG_JSON")].value
-          pattern: '"allowedLocations":\["s3://my-bucket/wh/\*"\]'
+          pattern: '"allowedLocations":\["s3://my-bucket/wh"\]'
 
   - it: applies the storage config to an existing catalog on every run
     # The catalog is created once; without this, a mode change would never
