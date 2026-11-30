@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -117,7 +118,7 @@ func TestCheckMapsRequest(t *testing.T) {
 		DPoP:          testProof,
 		Origin:        "https://acme.example.com",
 	}
-	if fc.got != want {
+	if !reflect.DeepEqual(fc.got, want) {
 		t.Fatalf("request = %+v, want %+v", fc.got, want)
 	}
 }
@@ -334,7 +335,7 @@ func TestCheckMapsToolRequest(t *testing.T) {
 		ToolSessionID: "s1",
 		ToolOwnerSub:  "user-42",
 	}
-	if fc.got != want {
+	if !reflect.DeepEqual(fc.got, want) {
 		t.Fatalf("request = %+v, want %+v", fc.got, want)
 	}
 }
@@ -456,7 +457,7 @@ func TestCheckMapsToolKernelStatus(t *testing.T) {
 		ToolOwnerSub:     "user-42",
 		ToolKernelStatus: true,
 	}
-	if fc.got != want {
+	if !reflect.DeepEqual(fc.got, want) {
 		t.Fatalf("request = %+v, want %+v", fc.got, want)
 	}
 }
@@ -635,5 +636,100 @@ func TestCheckDecisionLogHasEmptyCauseOnDPoPDenials(t *testing.T) {
 	}
 	if line := logLine(t, logs); line["cause"] != "" {
 		t.Fatalf("log line = %v", line)
+	}
+}
+
+const catalogBody = `{"updates":[{"action":"set-properties","updates":{"secret-body-value":"x"}}]}`
+
+func catalogCheckRequest() *authv3.CheckRequest {
+	return &authv3.CheckRequest{Attributes: &authv3.AttributeContext{
+		Request: &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{
+			Method: "POST",
+			Host:   "catalog.example.com",
+			Path:   "/api/catalog/v1/acme/namespaces/sales/tables/orders",
+			Headers: map[string]string{
+				"authorization":             "DPoP " + sampleJWT,
+				"dpop":                      testProof,
+				"content-type":              "application/json",
+				"content-encoding":          "gzip",
+				"content-length":            "77",
+				"x-envoy-auth-partial-body": "true",
+			},
+			RawBody: []byte(catalogBody),
+		}},
+		ContextExtensions: map[string]string{gateway.GatewayCatalogGuardKey: "true"},
+	}}
+}
+
+// A catalog route's request reaches the checker with its body, the headers
+// that say how to read it, and the route's guard mark; the body is never
+// logged.
+func TestCheckMapsCatalogRequest(t *testing.T) {
+	s, fc, logs := newServer(domain.Decision{Status: 403, Reason: domain.ReasonCatalogWriteRefused})
+	if _, err := s.Check(t.Context(), catalogCheckRequest()); err != nil {
+		t.Fatal(err)
+	}
+	want := domain.Request{
+		Method:          "POST",
+		Host:            "catalog.example.com",
+		Path:            "/api/catalog/v1/acme/namespaces/sales/tables/orders",
+		Authorization:   "DPoP " + sampleJWT,
+		DPoP:            testProof,
+		ContentType:     "application/json",
+		ContentEncoding: "gzip",
+		ContentLength:   "77",
+		Body:            []byte(catalogBody),
+		BodyPartial:     true,
+		CatalogGuard:    true,
+	}
+	if !reflect.DeepEqual(fc.got, want) {
+		t.Fatalf("request = %+v, want %+v", fc.got, want)
+	}
+	if strings.Contains(logs.String(), "secret-body-value") {
+		t.Fatalf("log contains the body: %s", logs.String())
+	}
+}
+
+// Without raw_body, the body string a filter without pack_as_bytes sends is
+// the body; with both, raw_body wins; with neither there is none.
+func TestCheckMapsCatalogBodyFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		body string
+		want []byte
+	}{
+		{name: "body string only", body: catalogBody, want: []byte(catalogBody)},
+		{name: "raw body wins", raw: []byte(catalogBody), body: "other", want: []byte(catalogBody)},
+		{name: "neither", want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonCatalogWriteRefused})
+			req := catalogCheckRequest()
+			req.Attributes.Request.Http.RawBody = tc.raw
+			req.Attributes.Request.Http.Body = tc.body
+			if _, err := s.Check(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(fc.got.Body, tc.want) || (tc.want == nil) != (fc.got.Body == nil) {
+				t.Fatalf("body = %q, want %q", fc.got.Body, tc.want)
+			}
+		})
+	}
+}
+
+// The guard mark comes from the route's context extension alone, and a
+// partial body only from the header saying so.
+func TestCheckMapsCatalogGuardFromTheRouteOnly(t *testing.T) {
+	s, fc, _ := newServer(domain.Decision{Status: 403, Reason: domain.ReasonCatalogWriteRefused})
+	req := catalogCheckRequest()
+	req.Attributes.ContextExtensions = nil
+	req.Attributes.Request.Http.Headers[gateway.GatewayCatalogGuardKey] = "true"
+	req.Attributes.Request.Http.Headers["x-envoy-auth-partial-body"] = "false"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.CatalogGuard || fc.got.BodyPartial {
+		t.Fatalf("request = %+v, want no guard mark from a header and a whole body", fc.got)
 	}
 }

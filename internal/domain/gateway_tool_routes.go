@@ -213,8 +213,13 @@ type extAuthzDisabled struct {
 	Disabled bool   `json:"disabled"`
 }
 
+// checkSettings adds context extensions to a route's ext_authz check, and on
+// the catalog routes that forward to Polaris also has Envoy hand the verifier
+// the request body. Every other route leaves WithRequestBody nil, so the
+// listener's ext_authz filter, which buffers no body, never sends one.
 type checkSettings struct {
 	ContextExtensions map[string]string `json:"context_extensions"`
+	WithRequestBody   *bufferSettings   `json:"with_request_body,omitempty"`
 }
 
 type upgradeConfig struct {

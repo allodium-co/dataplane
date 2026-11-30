@@ -63,6 +63,22 @@ type Request struct {
 	// host's kernel status route, which the workspace reads with its DPoP
 	// credentials rather than a session cookie, and which forwards none.
 	ToolKernelStatus bool
+	// ContentType, ContentEncoding and ContentLength are the raw
+	// Content-Type, Content-Encoding and Content-Length header values. Only
+	// the catalog write guard reads them, to make sure the body it checks is
+	// the body Polaris will parse.
+	ContentType     string
+	ContentEncoding string
+	ContentLength   string
+	// Body is the request body as Envoy buffered it, on the routes that
+	// have it buffered; nil everywhere else. It is user data: it is never
+	// logged.
+	Body []byte
+	// BodyPartial is set when Envoy sent only the start of the body.
+	BodyPartial bool
+	// CatalogGuard is set by the context extension of a catalog route that
+	// forwards to Polaris: its writes must pass CheckCatalogWrite.
+	CatalogGuard bool
 }
 
 // Reason is a stable machine-readable code for why a request was denied. It
@@ -112,6 +128,11 @@ const (
 	// ReasonToolSignedIn is the redirect that follows a redeemed sign-in
 	// code; it is answered by the gateway, never forwarded.
 	ReasonToolSignedIn Reason = "tool_signed_in"
+
+	// ReasonCatalogWriteRefused is a write on the catalog host that is not
+	// one the workspace UI makes; see CheckCatalogWrite. It names no rule,
+	// and the rule that refused it goes to Decision.Cause.
+	ReasonCatalogWriteRefused Reason = "catalog_write_refused"
 )
 
 // HTTP statuses a Decision carries. Plain ints keep net/http out of the domain.
@@ -127,9 +148,11 @@ const (
 // dependency outage is a 503 so clients retry rather than re-authenticate;
 // every credential problem is a 401 with a DPoP challenge. A tool host
 // refusal is a 403 without a challenge: tool hosts take no DPoP credential.
+// A refused catalog write is a 403 without a challenge too: its credentials
+// verified, and no other credential would make the write acceptable.
 func (r Reason) Status() int {
 	switch r {
-	case ReasonOriginMismatch, ReasonToolAccessDenied:
+	case ReasonOriginMismatch, ReasonToolAccessDenied, ReasonCatalogWriteRefused:
 		return statusForbidden
 	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable, ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable:
 		return statusServiceUnavailable
@@ -145,6 +168,10 @@ func (r Reason) Status() int {
 // proof contents: those are bearer credentials and must not reach logs.
 type Error struct {
 	Reason Reason
+	// code is the specific check behind a Reason that deliberately names
+	// none, such as ReasonCatalogWriteRefused; "" when Reason says it all.
+	// It goes to Decision.Cause, never to a response.
+	code   Reason
 	detail string
 	// cause is an internal distinction the public Reason deliberately does
 	// not make, such as ErrUnknownKeyID. Callers reach it with errors.Is.
@@ -164,6 +191,16 @@ func (e *Error) Error() string {
 // Unwrap exposes the internal cause, if any, to errors.Is.
 func (e *Error) Unwrap() error {
 	return e.cause
+}
+
+// CauseOf returns the specific check behind err's Reason, or "" when err
+// carries none.
+func CauseOf(err error) Reason {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.code
+	}
+	return ""
 }
 
 // ReasonOf returns the Reason carried by err. An error without one is treated
@@ -214,6 +251,14 @@ func Deny(reason Reason, cfg Config) Decision {
 	if d.Status == statusUnauthorized {
 		d.WWWAuthenticate = challenge(reason, cfg)
 	}
+	return d
+}
+
+// DenyError is the Decision for a request that failed with err: Deny for
+// err's Reason, with the check behind it, if err names one, as the Cause.
+func DenyError(err error, cfg Config) Decision {
+	d := Deny(ReasonOf(err), cfg)
+	d.Cause = CauseOf(err)
 	return d
 }
 

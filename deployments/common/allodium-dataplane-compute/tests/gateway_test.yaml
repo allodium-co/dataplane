@@ -1089,7 +1089,28 @@ tests:
           pattern: "encode_raw_headers"
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\n"
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\s+- exact: content-type\\s+- exact: content-encoding\\s+- exact: content-length\\n"
+
+  - it: sends the verifier a body's media type, encoding and length but buffers no body itself
+    # The verifier checks a catalog write's body and refuses one Polaris
+    # might parse differently, so it needs these three headers. Only the
+    # catalog routes the agent serves buffer a body, per route: a filter-level
+    # with_request_body would send every warehouse statement to the verifier.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+(- exact: [a-z-]+\\s+)*- exact: content-type\\n"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+(- exact: [a-z-]+\\s+)*- exact: content-encoding\\n"
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+(- exact: [a-z-]+\\s+)*- exact: content-length\\n"
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?m)^\\s*with_request_body:"
 
   - it: re-resolves the route after an allow so a tool stream gets its deadline
     # The verifier names a tool stream's deadline in a request header;

@@ -126,6 +126,16 @@ const (
 	gatewayCatalogAccessDelegationHeader = "x-iceberg-access-delegation"
 )
 
+// The method-override headers some HTTP frameworks honour to treat a request
+// as another method than its :method. The verifier allows a catalog write by
+// its method and path, so every request forwarded to Polaris loses them: no
+// upstream may be talked into running an allowed POST as a DELETE or PUT.
+const (
+	gatewayHTTPMethodOverrideHeader = "x-http-method-override"
+	gatewayHTTPMethodHeader         = "x-http-method"
+	gatewayMethodOverrideHeader     = "x-method-override"
+)
+
 // The gateway's CORS policy. Envoy's CORS filter reads the policy from the
 // route configuration, so it is rendered onto every warehouse virtual host.
 const (
@@ -682,11 +692,54 @@ func gatewayQueryLogVirtualHost(domain, workspaceOrigin string) virtualHost {
 	}
 }
 
+// bufferSettings is ext_authz's BufferSettings: how much of a request body
+// Envoy holds back and hands the verifier with the check. AllowPartialMessage
+// has no omitempty, so the rendered config says false in so many words.
+type bufferSettings struct {
+	MaxRequestBytes     int  `json:"max_request_bytes"`
+	AllowPartialMessage bool `json:"allow_partial_message"`
+	PackAsBytes         bool `json:"pack_as_bytes"`
+}
+
+// gatewayCatalogForward forwards prefix to Polaris with the user's own token.
+// Polaris checks the locations a write sets but not the files a commit's
+// snapshots list, so a user who may write one table could otherwise point
+// it at another table's files. The verifier closes that by allowing only the
+// writes the workspace UI makes, and it decides on the body, so this route
+// marks its checks with GatewayCatalogGuardKey and has Envoy hand the
+// verifier the whole body.
+//
+// AllowPartialMessage is false on purpose: a body over
+// GatewayCatalogMaxBodyBytes gets Envoy's own 413 and is neither checked nor
+// forwarded, so the verifier never allows a write on the strength of its
+// first part. PackAsBytes hands the body over as raw bytes rather than a
+// UTF-8 string, so the verifier sees exactly the bytes Polaris will parse,
+// even ones that are not valid UTF-8.
+//
+// The route carries the ext_authz key alone. Envoy looks per-filter config
+// up per filter name, so the CORS filter still finds the virtual host's
+// policy.
 func gatewayCatalogForward(prefix string) route {
 	return route{
-		Match:                  routeMatch{Prefix: prefix},
-		Action:                 &routeAction{Cluster: gatewayCatalogName, Timeout: gatewayRouteTimeout},
-		RequestHeadersToRemove: []string{gatewayCatalogAccessDelegationHeader},
+		Match:  routeMatch{Prefix: prefix},
+		Action: &routeAction{Cluster: gatewayCatalogName, Timeout: gatewayRouteTimeout},
+		RequestHeadersToRemove: []string{
+			gatewayCatalogAccessDelegationHeader,
+			gatewayHTTPMethodOverrideHeader,
+			gatewayHTTPMethodHeader,
+			gatewayMethodOverrideHeader,
+		},
+		TypedPerFilterConfig: &routeFilters{ExtAuthz: extAuthzPerRoute{
+			Type: gatewayExtAuthzPerRouteTypeURL,
+			CheckSettings: checkSettings{
+				ContextExtensions: map[string]string{GatewayCatalogGuardKey: "true"},
+				WithRequestBody: &bufferSettings{
+					MaxRequestBytes:     GatewayCatalogMaxBodyBytes,
+					AllowPartialMessage: false,
+					PackAsBytes:         true,
+				},
+			},
+		}},
 	}
 }
 
