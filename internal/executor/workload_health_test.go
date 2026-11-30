@@ -303,6 +303,11 @@ func TestSparkClusterPhase_PodHealth(t *testing.T) {
 			pods:      onePod(containerJSON(driver, 0, runningForJSON(time.Minute), "")),
 			wantPhase: clusterspec.PhaseStarting,
 		},
+		{
+			name: "a failed driver pod list is starting", dep: notReadyDep,
+			pods:      fakeGetResp{status: http.StatusForbidden},
+			wantPhase: clusterspec.PhaseStarting,
+		},
 	}
 
 	for _, tc := range tests {

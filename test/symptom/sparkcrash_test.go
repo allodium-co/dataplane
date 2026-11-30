@@ -24,6 +24,7 @@ const (
 	// steadyClusterID is the control: a cluster nothing is wrong with, whose
 	// driver has simply not become ready yet.
 	steadyClusterID = "sc-steady-01"
+	sparkSteadyName = "spark-sc-stead"
 	// containerWrote stands for anything the driver container wrote into its
 	// own status, which must never reach the control plane.
 	containerWrote = "PLANTED-container-wrote-this"
@@ -38,7 +39,8 @@ const (
 // several short runs, or whose Deployment passed its progress deadline, must
 // be reported as error with the kubelet's or the Deployment controller's
 // reason, and nothing the container wrote. The control: a second cluster
-// whose driver is merely not ready yet is still starting, and the broken
+// whose driver crashed twice at startup and is running again, not yet ready,
+// is still starting, and the broken
 // cluster is left in place for the kubelet to keep retrying, never deleted.
 //
 // envtest has no kubelet and no controller manager, so the test creates the
@@ -46,30 +48,13 @@ const (
 func TestBrokenSparkClusterIsReportedAsError(t *testing.T) {
 	t.Run("crash-looping driver", func(t *testing.T) {
 		s := startSparkClusters(t)
-		pods := "/api/v1/namespaces/" + s.ns + "/pods"
-		createObject(s.ctx, t, s.k8s, pods, map[string]any{
-			"apiVersion": "v1", "kind": "Pod",
-			"metadata": map[string]any{"name": sparkBrokenName + "-0", "labels": map[string]string{
-				"app": "spark-cluster", "cluster-id": brokenClusterID, "managed-by": "platform-agent",
+		s.createDriverPod(t, brokenClusterID, sparkBrokenName, map[string]any{
+			"name": sparkBrokenName, "image": "spark:test", "imageID": "", "ready": false,
+			"restartCount": 4,
+			"state": map[string]any{"waiting": map[string]string{
+				"reason": "CrashLoopBackOff", "message": containerWrote,
 			}},
-			"spec": map[string]any{"containers": []map[string]any{{"name": sparkBrokenName, "image": "spark:test"}}},
-		})
-		finished := time.Now().Add(-10 * time.Second)
-		patchStatus(s.ctx, t, s.k8s, pods+"/"+sparkBrokenName+"-0", map[string]any{
-			"phase":      "Running",
-			"conditions": []map[string]string{{"type": "Ready", "status": "False", "reason": "ContainersNotReady"}},
-			"containerStatuses": []map[string]any{{
-				"name": sparkBrokenName, "image": "spark:test", "imageID": "", "ready": false,
-				"restartCount": 4,
-				"state": map[string]any{"waiting": map[string]string{
-					"reason": "CrashLoopBackOff", "message": containerWrote,
-				}},
-				"lastState": map[string]any{"terminated": map[string]any{
-					"reason": "Error", "exitCode": 3, "message": containerWrote,
-					"startedAt":  finished.Add(-5 * time.Second).UTC().Format(time.RFC3339),
-					"finishedAt": finished.UTC().Format(time.RFC3339),
-				}},
-			}},
+			"lastState": shortRun(containerWrote),
 		})
 
 		s.requireBrokenReported(t, func(message string) bool {
@@ -132,6 +117,17 @@ func startSparkClusters(t *testing.T) *sparkClusters {
 		t.Fatalf("decode %s: %v", sparkBrokenName, err)
 	}
 	s.brokenUID = dep.Metadata.UID
+	// The steady driver has crashed twice at startup and is running again,
+	// short of the restarts that make a crash loop: a dependency that was
+	// briefly unreachable, which must read as starting, not as broken.
+	s.createDriverPod(t, steadyClusterID, sparkSteadyName, map[string]any{
+		"name": sparkSteadyName, "image": "spark:test", "imageID": "", "ready": false,
+		"restartCount": 2,
+		"state": map[string]any{"running": map[string]string{
+			"startedAt": time.Now().Add(-5 * time.Second).UTC().Format(time.RFC3339),
+		}},
+		"lastState": shortRun(""),
+	})
 	s.agent.pass(s.ctx, t)
 	for _, id := range []string{brokenClusterID, steadyClusterID} {
 		if got := s.reported(t, id); got.Phase != clusterspec.PhaseStarting {
@@ -139,6 +135,42 @@ func startSparkClusters(t *testing.T) *sparkClusters {
 		}
 	}
 	return s
+}
+
+// createDriverPod creates the cluster's driver pod, named after name and
+// labelled as the agent's Deployment labels it, and writes the status its
+// kubelet would report for its one container.
+func (s *sparkClusters) createDriverPod(t *testing.T, clusterID, name string, container map[string]any) {
+	t.Helper()
+	pods := "/api/v1/namespaces/" + s.ns + "/pods"
+	createObject(s.ctx, t, s.k8s, pods, map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{"name": name + "-0", "labels": map[string]string{
+			"app": "spark-cluster", "cluster-id": clusterID, "managed-by": "platform-agent",
+		}},
+		"spec": map[string]any{"containers": []map[string]any{{"name": name, "image": "spark:test"}}},
+	})
+	patchStatus(s.ctx, t, s.k8s, pods+"/"+name+"-0", map[string]any{
+		"phase":             "Running",
+		"conditions":        []map[string]string{{"type": "Ready", "status": "False", "reason": "ContainersNotReady"}},
+		"containerStatuses": []map[string]any{container},
+	})
+}
+
+// shortRun is a container's lastState after a run that exited with Error
+// (exit code 3) five seconds after it started, a few seconds ago, carrying
+// message as what the container wrote.
+func shortRun(message string) map[string]any {
+	finished := time.Now().Add(-10 * time.Second)
+	terminated := map[string]any{
+		"reason": "Error", "exitCode": 3,
+		"startedAt":  finished.Add(-5 * time.Second).UTC().Format(time.RFC3339),
+		"finishedAt": finished.UTC().Format(time.RFC3339),
+	}
+	if message != "" {
+		terminated["message"] = message
+	}
+	return map[string]any{"terminated": terminated}
 }
 
 func (s *sparkClusters) deployment(name string) string {
