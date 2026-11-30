@@ -30,7 +30,11 @@ type WorkloadManager interface {
 	WarehouseConfigStale(ctx context.Context, spec domain.WarehouseSpec) (bool, error)
 
 	RunningSparkClusterIDs(ctx context.Context) []string
-	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, error)
+	// SparkClusterPhase is the observed phase of a Spark cluster. PhaseError
+	// with no error means the cluster cannot serve as it is, because its
+	// driver keeps crashing or never became ready, and the message says why;
+	// a failed lookup is an error.
+	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, string, error)
 	EnsureSparkClusterRunning(ctx context.Context, spec domain.SparkClusterSpec) error
 	EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
 	// SparkClusterConfigStale reports whether a running Spark cluster was

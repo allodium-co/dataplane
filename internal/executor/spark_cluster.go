@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/allodium-co/contract/clusterspec"
@@ -55,31 +57,67 @@ const sparkExecutorPodTemplate = `{
 }
 `
 
-func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (clusterspec.Phase, error) {
-	name := scShortName(clusterID)
-	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, name)
-	body, status, err := e.k8s.Get(ctx, path)
+// scDriver names a Spark cluster's driver pods in a status message. The
+// driver's container is named after the cluster, so the role is per cluster.
+func scDriver(clusterID string) workloadRole {
+	return workloadRole{subject: "the Spark driver", mainContainer: scShortName(clusterID)}
+}
+
+// SparkClusterPhase is the phase of a Spark cluster's driver: stopped when its
+// Deployment does not exist, running once a replica is ready, error when one
+// of its containers keeps crashing or its rollout passed the Deployment's
+// progress deadline, and starting otherwise. A ready driver is running
+// whatever it went through before, so the pods are read only for one that is
+// not.
+func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, string, error) {
+	dep, found, err := e.getScDeployment(ctx, clusterID)
 	if err != nil {
-		return clusterspec.PhaseError, err
+		return clusterspec.PhaseError, "", err
 	}
-	if status == http.StatusNotFound {
-		return clusterspec.PhaseStopped, nil
-	}
-	if status != http.StatusOK {
-		return clusterspec.PhaseError, fmt.Errorf("GET spark cluster deployment %s: HTTP %d", name, status)
-	}
-	var dep struct {
-		Status struct {
-			ReadyReplicas int `json:"readyReplicas"`
-		} `json:"status"`
-	}
-	if err := json.Unmarshal(body, &dep); err != nil {
-		return clusterspec.PhaseError, err
+	if !found {
+		return clusterspec.PhaseStopped, "", nil
 	}
 	if dep.Status.ReadyReplicas > 0 {
-		return clusterspec.PhaseRunning, nil
+		return clusterspec.PhaseRunning, "", nil
 	}
-	return clusterspec.PhaseStarting, nil
+	// A failed pod list only costs the diagnosis: the cluster reads as
+	// starting, or as a deadline error without its reason. The control plane
+	// stops polling a cluster in error, so a transient list failure must
+	// never be what puts it there.
+	pods, err := e.listWorkloadPods(ctx, scDriverPodSelector(clusterID))
+	if err != nil {
+		slog.Warn("spark cluster: cannot read driver pods", "cluster_id", clusterID, "err", err)
+	}
+	phase, message := unreadyWorkloadPhase(scDriver(clusterID), dep, pods, e.clock())
+	return phase, message, nil
+}
+
+// getScDeployment reads the Spark cluster's driver Deployment, with
+// found=false when it does not exist.
+func (e *Executor) getScDeployment(ctx context.Context, clusterID string) (workloadDeployment, bool, error) {
+	var dep workloadDeployment
+	name := scShortName(clusterID)
+	body, status, err := e.k8s.Get(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, name))
+	if err != nil {
+		return dep, false, err
+	}
+	if status == http.StatusNotFound {
+		return dep, false, nil
+	}
+	if status != http.StatusOK {
+		return dep, false, fmt.Errorf("GET spark cluster deployment %s: HTTP %d", name, status)
+	}
+	if err := json.Unmarshal(body, &dep); err != nil {
+		return dep, false, err
+	}
+	return dep, true, nil
+}
+
+// scDriverPodSelector selects the Spark cluster's driver pods. Executor pods
+// do not match it: their pod template carries no labels and Spark adds only
+// its own spark-* labels to them.
+func scDriverPodSelector(clusterID string) string {
+	return "app=" + scAppLabel + ",cluster-id=" + url.QueryEscape(clusterID)
 }
 
 func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {

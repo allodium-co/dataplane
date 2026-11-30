@@ -242,41 +242,51 @@ func TestRunningSparkClusterIDs(t *testing.T) {
 	}
 }
 
-// TestSparkClusterPhase mirrors TestWarehousePhase for the Spark cluster
-// deployment.
+// TestSparkClusterPhase mirrors TestWarehousePhase for the Spark cluster's
+// driver Deployment: no ready replica lists the driver pods by the cluster's
+// labels before it reads as starting. What the pods say is covered by
+// TestSparkClusterPhase_PodHealth.
 func TestSparkClusterPhase(t *testing.T) {
 	const id = "sc-abc12345"
-	wantPath := "/apis/apps/v1/namespaces/ns/deployments/" + scShortName(id)
+	depPath := "/apis/apps/v1/namespaces/ns/deployments/" + scShortName(id)
+	podsPath := "/api/v1/namespaces/ns/pods?labelSelector=app=spark-cluster,cluster-id=" + id
 
 	tests := []struct {
 		name      string
 		resp      fakeGetResp
 		wantPhase clusterspec.Phase
 		wantErr   bool
+		wantGets  []string
 	}{
-		{"k8s error", fakeGetResp{err: errors.New("boom")}, clusterspec.PhaseError, true},
-		{"not found", fakeGetResp{status: http.StatusNotFound}, clusterspec.PhaseStopped, false},
-		{"other non-200", fakeGetResp{status: http.StatusInternalServerError}, clusterspec.PhaseError, true},
-		{"unparseable body", fakeGetResp{status: http.StatusOK, body: []byte("not json")}, clusterspec.PhaseError, true},
-		{"ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":1}}`)}, clusterspec.PhaseRunning, false},
-		{"not yet ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":0}}`)}, clusterspec.PhaseStarting, false},
+		{"k8s error", fakeGetResp{err: errors.New("boom")}, clusterspec.PhaseError, true, []string{depPath}},
+		{"not found", fakeGetResp{status: http.StatusNotFound}, clusterspec.PhaseStopped, false, []string{depPath}},
+		{"other non-200", fakeGetResp{status: http.StatusInternalServerError}, clusterspec.PhaseError, true, []string{depPath}},
+		{"unparseable body", fakeGetResp{status: http.StatusOK, body: []byte("not json")}, clusterspec.PhaseError, true, []string{depPath}},
+		{"ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":1}}`)}, clusterspec.PhaseRunning, false, []string{depPath}},
+		{"not yet ready", fakeGetResp{status: http.StatusOK, body: []byte(`{"status":{"readyReplicas":0}}`)}, clusterspec.PhaseStarting, false, []string{depPath, podsPath}},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			fake := &fakeK8s{getDefault: tc.resp}
+			fake := &fakeK8s{
+				getByPath:  map[string]fakeGetResp{podsPath: {status: http.StatusOK, body: []byte(`{"items":[]}`)}},
+				getDefault: tc.resp,
+			}
 			e := newWithClient(Config{Namespace: "ns"}, fake)
 
-			phase, err := e.SparkClusterPhase(context.Background(), id)
+			phase, message, err := e.SparkClusterPhase(context.Background(), id)
 			if (err != nil) != tc.wantErr {
 				t.Errorf("err = %v, wantErr %v", err, tc.wantErr)
 			}
 			if phase != tc.wantPhase {
 				t.Errorf("phase = %v, want %v", phase, tc.wantPhase)
 			}
-			if len(fake.gets) != 1 || fake.gets[0] != wantPath {
-				t.Errorf("gets = %v, want exactly [%s]", fake.gets, wantPath)
+			if message != "" {
+				t.Errorf("message = %q, want none", message)
+			}
+			if !slices.Equal(fake.gets, tc.wantGets) {
+				t.Errorf("gets = %v, want exactly %v", fake.gets, tc.wantGets)
 			}
 		})
 	}

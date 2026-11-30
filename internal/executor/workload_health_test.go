@@ -259,6 +259,81 @@ func TestWarehousePhase_PodHealth(t *testing.T) {
 	}
 }
 
+// TestSparkClusterPhase_PodHealth pins that a Spark driver's pods are read
+// by the same rules as a warehouse's coordinator, named as the Spark driver.
+// The driver's container is named after the cluster, so the message leaves it
+// out only when it runs alone, without the auth-proxy sidecar.
+func TestSparkClusterPhase_PodHealth(t *testing.T) {
+	const id = "sc-abc12345"
+	driver := scShortName(id)
+	depPath := "/apis/apps/v1/namespaces/ns/deployments/" + driver
+	podsPath := "/api/v1/namespaces/ns/pods?labelSelector=app=spark-cluster,cluster-id=" + id
+	ok := func(body []byte) fakeGetResp { return fakeGetResp{status: http.StatusOK, body: body} }
+	onePod := func(containers ...string) fakeGetResp { return ok(podsJSON(podJSON("", containers...))) }
+	crashedDriver := containerJSON(driver, 4, waitingJSON("CrashLoopBackOff"), terminatedJSON("Error", 3, 2*time.Minute, 20*time.Second))
+	healthyProxy := containerJSON("auth-proxy", 0, runningForJSON(5*time.Minute), "")
+
+	tests := []struct {
+		name        string
+		dep         string
+		pods        fakeGetResp
+		wantPhase   clusterspec.Phase
+		wantMessage string
+	}{
+		{
+			name: "a crash-looping driver alone", dep: notReadyDep,
+			pods:        onePod(crashedDriver),
+			wantPhase:   clusterspec.PhaseError,
+			wantMessage: "the Spark driver keeps crashing: restarted 4 times, last exit Error (exit code 3)",
+		},
+		{
+			name: "a crash-looping driver beside the auth-proxy is named", dep: notReadyDep,
+			pods:        onePod(crashedDriver, healthyProxy),
+			wantPhase:   clusterspec.PhaseError,
+			wantMessage: "the Spark driver keeps crashing: container " + driver + " restarted 4 times, last exit Error (exit code 3)",
+		},
+		{
+			name: "deadline exceeded quotes a waiting reason", dep: deadlineDep,
+			pods:        onePod(containerJSON(driver, 0, waitingJSON("ImagePullBackOff"), "")),
+			wantPhase:   clusterspec.PhaseError,
+			wantMessage: "the Spark driver did not become ready within its 600s progress deadline (ImagePullBackOff)",
+		},
+		{
+			name: "a driver not yet ready is starting", dep: notReadyDep,
+			pods:      onePod(containerJSON(driver, 0, runningForJSON(time.Minute), "")),
+			wantPhase: clusterspec.PhaseStarting,
+		},
+		{
+			name: "a failed driver pod list is starting", dep: notReadyDep,
+			pods:      fakeGetResp{status: http.StatusForbidden},
+			wantPhase: clusterspec.PhaseStarting,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeK8s{getByPath: map[string]fakeGetResp{
+				depPath:  ok([]byte(tc.dep)),
+				podsPath: tc.pods,
+			}}
+			e := newWithClient(Config{Namespace: "ns"}, fake)
+			e.now = func() time.Time { return testNow }
+
+			phase, message, err := e.SparkClusterPhase(context.Background(), id)
+			if err != nil {
+				t.Fatalf("err = %v, want none: the pods only add a diagnosis", err)
+			}
+			if phase != tc.wantPhase || message != tc.wantMessage {
+				t.Errorf("got (%v, %q), want (%v, %q)", phase, message, tc.wantPhase, tc.wantMessage)
+			}
+			if strings.Contains(message, plantedText) {
+				t.Errorf("message %q carries text the container wrote", message)
+			}
+		})
+	}
+}
+
 // TestWarehousePhase_ReadyIgnoresPastCrashes pins that a coordinator which
 // is ready is running however often it restarted, and its pods are not read.
 func TestWarehousePhase_ReadyIgnoresPastCrashes(t *testing.T) {

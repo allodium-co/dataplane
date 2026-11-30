@@ -68,6 +68,7 @@ type mockWorkload struct {
 	staleCheckedIDs        []string
 
 	scPhases        map[string]clusterspec.Phase
+	scMessages      map[string]string
 	scPhaseErr      error
 	runningScIDs    []string
 	ensureScRunErr  error
@@ -121,14 +122,14 @@ func (m *mockWorkload) WarehouseConfigStale(_ context.Context, w domain.Warehous
 func (m *mockWorkload) RunningSparkClusterIDs(_ context.Context) []string {
 	return m.runningScIDs
 }
-func (m *mockWorkload) SparkClusterPhase(_ context.Context, id string) (clusterspec.Phase, error) {
+func (m *mockWorkload) SparkClusterPhase(_ context.Context, id string) (clusterspec.Phase, string, error) {
 	if m.scPhaseErr != nil {
-		return clusterspec.PhaseError, m.scPhaseErr
+		return clusterspec.PhaseError, "", m.scPhaseErr
 	}
 	if m.scPhases != nil {
-		return m.scPhases[id], nil
+		return m.scPhases[id], m.scMessages[id], nil
 	}
-	return clusterspec.PhaseStopped, nil
+	return clusterspec.PhaseStopped, "", nil
 }
 func (m *mockWorkload) EnsureSparkClusterRunning(_ context.Context, c domain.SparkClusterSpec) error {
 	m.startedScIDs = append(m.startedScIDs, c.ID)
@@ -959,6 +960,57 @@ func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 			}
 			if len(wl.startedScIDs) != tc.wantStarted {
 				t.Errorf("started = %v, want %d", wl.startedScIDs, tc.wantStarted)
+			}
+		})
+	}
+}
+
+// TestReconcileSparkCluster_ErrorPhase pins how a Spark cluster that cannot
+// serve is reported: in error with the executor's message, and left in place
+// so the kubelet's retries can still bring it back; unless its config is
+// stale, in which case it is restarted like any other, so a config fix
+// reaches it.
+func TestReconcileSparkCluster_ErrorPhase(t *testing.T) {
+	c := domain.SparkClusterSpec{ID: "sc-001", Name: "etl"}
+	const crashing = "the Spark driver keeps crashing: restarted 4 times, last exit Error (exit code 3)"
+	cases := []struct {
+		name        string
+		stale       bool
+		staleErr    error
+		want        domain.SparkClusterStatus
+		wantStopped int
+	}{
+		{name: "error is reported with its message and left in place",
+			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: crashing}},
+		{name: "a failed stale check still reports the error",
+			staleErr: errors.New("GET deployment: HTTP 500"),
+			want:     domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: crashing}},
+		{name: "error with a stale config is restarted", stale: true,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting, Message: restartingStaleMessage},
+			wantStopped: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			wl := &mockWorkload{
+				scPhases:   map[string]clusterspec.Phase{c.ID: clusterspec.PhaseError},
+				scMessages: map[string]string{c.ID: crashing},
+				staleScIDs: map[string]bool{c.ID: tc.stale},
+				scStaleErr: tc.staleErr,
+			}
+			r := newReconciler(&mockSpecStore{}, wl)
+
+			got := r.reconcileSparkCluster(context.Background(), c)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("status = %+v, want %+v", got, tc.want)
+			}
+			if len(wl.scStaleChecked) != 1 {
+				t.Errorf("stale checks = %v, want 1", wl.scStaleChecked)
+			}
+			if len(wl.stoppedScIDs) != tc.wantStopped {
+				t.Errorf("stopped = %v, want %d", wl.stoppedScIDs, tc.wantStopped)
+			}
+			if len(wl.startedScIDs) != 0 {
+				t.Errorf("started = %v, want none", wl.startedScIDs)
 			}
 		})
 	}
