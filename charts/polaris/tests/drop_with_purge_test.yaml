@@ -1,0 +1,92 @@
+suite: drop with purge
+templates:
+  - templates/configmap.yaml
+  - templates/deployment.yaml
+tests:
+  - it: lets a DROP purge by default, so SQL engines can drop tables and views
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["application.properties"]
+          pattern: '(?m)^polaris\.features\."DROP_WITH_PURGE_ENABLED"=true$'
+
+  - it: refuses purging when turned off
+    template: templates/configmap.yaml
+    set:
+      dropWithPurge: false
+    asserts:
+      - matchRegex:
+          path: data["application.properties"]
+          pattern: '(?m)^polaris\.features\."DROP_WITH_PURGE_ENABLED"=false$'
+
+  - it: refuses a value that is not a boolean, rather than passing it to Polaris
+    template: templates/deployment.yaml
+    set:
+      s3.credentialsSecret.name: s3
+      dropWithPurge: "yes"
+    asserts:
+      - failedTemplate:
+          errorMessage: dropWithPurge must be true or false
+
+  # Quarkus reads config/application.properties under Polaris's working
+  # directory, /deployments; anywhere else the flag would be silently ignored.
+  - it: mounts the config where Polaris reads it
+    template: templates/deployment.yaml
+    set:
+      s3.credentialsSecret.name: s3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            mountPath: /deployments/config
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            configMap:
+              name: RELEASE-NAME-polaris-config
+
+  # Polaris reads its config only at start, so the pod must roll when it
+  # changes: the two hashes below are of the file with true and with false.
+  - it: annotates the pod with a hash of the config, so turning purge on rolls Polaris
+    template: templates/deployment.yaml
+    set:
+      s3.credentialsSecret.name: s3
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 8dd9c44adf2a5d767212ec0a7fe96a854c342d7c3e1b3112e3d4ab1df88afb37
+
+  - it: carries a different hash when purge is turned off
+    template: templates/deployment.yaml
+    set:
+      s3.credentialsSecret.name: s3
+      dropWithPurge: false
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: 8dd9c44adf2a5d767212ec0a7fe96a854c342d7c3e1b3112e3d4ab1df88afb37
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
+
+  - it: keeps the OIDC CA mount alongside the config
+    template: templates/deployment.yaml
+    set:
+      s3.credentialsSecret.name: s3
+      oidc:
+        enabled: true
+        issuer: https://idp.example.com/realms/acme
+        audience: dataplane-ws
+        jwksUri: https://idp.example.com/realms/acme/certs
+        caSecretRef:
+          name: idp-ca
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.volumes
+          count: 2
+      - lengthEqual:
+          path: spec.template.spec.containers[0].volumeMounts
+          count: 2

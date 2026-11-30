@@ -519,6 +519,7 @@ resource "helm_release" "pl_compute" {
           warehouse  = local.warehouse
           adminGroup = var.catalog_admin_group
         }
+        dropWithPurge = var.drop_with_purge
         persistence = {
           type = "relational-jdbc"
           postgres = {
