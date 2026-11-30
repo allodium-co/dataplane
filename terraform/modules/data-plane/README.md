@@ -272,6 +272,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
 | `s3_sts_endpoint` | `""` (on AWS `https://sts.<s3_region>.amazonaws.com`, elsewhere STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
 | `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
+| `drop_with_purge` | `true` | Whether a DROP may purge, which is the only way SQL engines drop: `DROP TABLE` then deletes the table's files. `false` refuses every DROP sent through a warehouse. See "Dropping tables and views" below. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes. |
 | `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
@@ -795,6 +796,30 @@ and use the root credential in the `polaris-catalog-credentials` Secret.
 An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<revision>`
 means this Job failed. `kubectl logs -n <compute namespace> -l job-name=polaris-bootstrap-<revision> --prefix --tail=-1`
 shows why, one pod per attempt; the Job and its pods are kept for a day.
+
+## Dropping tables and views
+
+A SQL engine can drop a table or view only by asking Polaris to **purge**
+it: Trino asks to purge on every `DROP TABLE`, and Polaris drops a view only
+by purging its metadata. A purge of a table removes its catalog entry and
+then, in the background, deletes the table's data and metadata files with
+Polaris's own access to the bucket. They are gone for good: a dropped table
+cannot be restored from Iceberg snapshots or time travel. A dropped view's
+catalog entry goes, but Polaris leaves the view's small metadata file in
+the bucket.
+
+`drop_with_purge` (default `true`) allows purging for every catalog in the
+data plane. Who may drop what is still decided by Polaris grants
+(`TABLE_DROP`, `VIEW_DROP`, or `catalog_admin`). Set it to `false` if dropped
+data must never be deleted by the catalog. Polaris then refuses every DROP
+sent through a warehouse, including the ones dbt sends whenever it rebuilds
+a table, so tables and views can only be removed by an operator.
+
+To make one catalog differ from the rest, set its property
+`polaris.config.drop-with-purge.enabled` to `true` or `false` through the
+Polaris management API. It overrides `drop_with_purge` for that catalog, and
+upgrades leave it alone: the bootstrap Job writes only a catalog's storage
+config.
 
 ## Versioning
 

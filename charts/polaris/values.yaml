@@ -220,6 +220,19 @@ identitySync:
     enabled: true
     clientId: gateway-identity-sync
 
+# -----------------------------------------------------------------------
+# Whether a DROP may purge: remove the catalog entry and delete the dropped
+# table's files (a view's metadata file is left in the bucket). Polaris's
+# own default refuses that, and SQL engines cannot drop any other way: Trino
+# asks to purge on every DROP TABLE, and Polaris drops a view only by
+# purging its metadata. So with false, nothing can be dropped through a
+# warehouse. Who may drop is decided by Polaris grants either way.
+# Realm-wide: a single catalog overrides it with its own property
+# polaris.config.drop-with-purge.enabled, which the bootstrap job never
+# writes, so an override survives upgrades.
+# -----------------------------------------------------------------------
+dropWithPurge: true
+
 # Extra env vars (Quarkus/Polaris config). Use the SCREAMING_SNAKE form, e.g.
 #   QUARKUS_LOG_LEVEL: DEBUG
 extraEnv: {}

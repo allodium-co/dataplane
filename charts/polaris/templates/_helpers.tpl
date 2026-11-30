@@ -52,3 +52,20 @@ In-cluster base URL for the Polaris API (port 8181).
 {{- define "polaris.apiUrl" -}}
 {{- printf "http://%s:%d" (include "polaris.fullname" .) (.Values.service.apiPort | int) }}
 {{- end }}
+
+{{/*
+Polaris's config file, mounted at /deployments/config, which Quarkus reads as
+config/application.properties under Polaris's working directory. Feature
+flags go here rather than in the environment: Quarkus maps an environment
+variable onto polaris.features."<FLAG>" only when some config source already
+names that flag, and Polaris's own defaults name only a few. Naming the flag
+here also lets an operator override it from extraEnv as
+POLARIS_FEATURES__<FLAG>_. The deployment annotates its pod with a hash of
+this, since Polaris reads the file only at start.
+*/}}
+{{- define "polaris.applicationProperties" -}}
+{{- if not (kindIs "bool" .Values.dropWithPurge) }}
+{{- fail "dropWithPurge must be true or false" }}
+{{- end -}}
+polaris.features."DROP_WITH_PURGE_ENABLED"={{ .Values.dropWithPurge }}
+{{ end -}}

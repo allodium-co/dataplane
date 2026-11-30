@@ -59,10 +59,12 @@ spec:
       labels:
         {{- include "polaris.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: server
-      {{- with $pgChecksum }}
       annotations:
+        # Polaris reads its config file only at start.
+        checksum/config: {{ include "polaris.applicationProperties" . | sha256sum }}
+        {{- with $pgChecksum }}
         checksum/postgres-password: {{ . | quote }}
-      {{- end }}
+        {{- end }}
     spec:
       {{- with .Values.nodeSelector }}
       nodeSelector:
@@ -239,14 +241,20 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if and $oidc.enabled $oidcCA.name }}
           volumeMounts:
+            - name: config
+              mountPath: /deployments/config
+              readOnly: true
+          {{- if and $oidc.enabled $oidcCA.name }}
             - name: oidc-ca
               mountPath: {{ $oidcCADir }}
               readOnly: true
           {{- end }}
-      {{- if and $oidc.enabled $oidcCA.name }}
       volumes:
+        - name: config
+          configMap:
+            name: {{ include "polaris.fullname" . }}-config
+      {{- if and $oidc.enabled $oidcCA.name }}
         # Only the configured key is projected, so nothing else in that
         # Secret reaches the pod. A directory mount with items rather than
         # subPath, so the file on disk follows a rotated CA (Polaris reads
