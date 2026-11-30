@@ -534,7 +534,7 @@ twice. Deduplicate on `trino.query.id`.
 
 ### Query history
 
-The query-log service, in the compute namespace, stores every record the
+The query-log service, in the compute namespace, stores each query the
 Collector sends it as one row of the table `query_log.records`, in the
 database `query_history` of the data plane's Postgres. It receives records
 only from the Collector, which alone may reach its port, and connects to
@@ -587,7 +587,14 @@ period, never after.
 
 **At-least-once.** The service commits each batch before it answers the
 Collector, and the Collector retries a batch it got no answer for, from its
-disk queue, so a row can be stored twice. Deduplicate on `query_id`.
+disk queue, so the same record can arrive twice. The table keeps one row per
+query all the same: a record identical to a stored one (the same
+`query_id`, `warehouse_id`, query text, user, state, and start and end
+times) is skipped, in whichever monthly partition the first copy is.
+Records without a `query_id` are all kept. A trigger on the table does the
+check, running as `query_log_maintainer`, so `query_log_writer` stays
+insert-only. Once retention has dropped a query's partition, a late copy of
+it would be stored again.
 
 **Rotating a password.** Each role's password is a `random_password` in the
 module, kept in Terraform state. Replace it and apply:

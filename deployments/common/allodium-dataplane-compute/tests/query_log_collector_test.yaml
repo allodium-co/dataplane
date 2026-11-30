@@ -114,6 +114,20 @@ tests:
           path: data["config.yaml"]
           pattern: '\Q    header_attribute_regex: "(?i)^x-allodium-warehouse-id$"\E'
 
+  - it: answers a slow request instead of closing it, so Trino doesn't send the event twice
+    # The receiver replies after the record is on the disk queue. Its 500ms
+    # defaults cut off a reply that write delays, and Trino retries an event
+    # it got no answer for. 10s is the receiver's maximum.
+    set: *base
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\n  webhook_event/trino:\n(    .*\n)*    read_timeout: 10s\n    write_timeout: 10s\nprocessors:\n'
+
   # --- Mapping -----------------------------------------------------------------
 
   - it: refuses a body it cannot parse rather than storing a half-mapped record

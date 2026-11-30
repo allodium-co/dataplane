@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -20,6 +21,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	collogspb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -329,6 +332,233 @@ func TestReceiverStoresCollectorRecords(t *testing.T) {
 		requireEmptyResponse(t, protoGzip, r)
 		requireStored(t)
 	})
+}
+
+// withAttribute is a copy of rec with attribute key set to v, or removed
+// when v is nil.
+func withAttribute(rec *logspb.LogRecord, key string, v *commonpb.AnyValue) *logspb.LogRecord {
+	out, _ := proto.Clone(rec).(*logspb.LogRecord)
+	attrs := out.Attributes[:0]
+	for _, a := range out.Attributes {
+		if a.Key != key {
+			attrs = append(attrs, a)
+		}
+	}
+	if v != nil {
+		attrs = append(attrs, kv(key, v))
+	}
+	out.Attributes = attrs
+	return out
+}
+
+// storedKey is how storedKeys prints a row: query_id/warehouse_id/query_text,
+// NULL as "-".
+func storedKey(queryID, warehouseID, queryText string) string {
+	return queryID + "/" + warehouseID + "/" + queryText
+}
+
+// storedKeys lists every stored row's storedKey, sorted, read as the admin.
+func storedKeys(t *testing.T) []string {
+	t.Helper()
+	keys, err := queryStrings(t.Context(), pgtest.AdminConn(t, Database), `SELECT
+  concat_ws('/', coalesce(query_id, '-'), coalesce(warehouse_id, '-'), coalesce(query_text, '-'))
+FROM query_log.records ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+func requireKeys(t *testing.T, want ...string) {
+	t.Helper()
+	slices.Sort(want)
+	if got := storedKeys(t); !slices.Equal(got, want) {
+		t.Errorf("stored rows:\n got %q\nwant %q", got, want)
+	}
+}
+
+// The Collector delivers at least once: Trino's event listener posts an
+// event again after a timeout, and the Collector replays its disk queue
+// after a restart, so the service is sent records it already stored. The
+// query history still holds one row per query, and every delivery is
+// answered as a success, so the Collector drops the batch from its queue.
+func TestReceiverStoresARedeliveredQueryOnce(t *testing.T) {
+	installStore(t)
+	srv := receiverServer(t, writerPool(t))
+	exportTwice := func(t *testing.T, req *collogspb.ExportLogsServiceRequest) {
+		t.Helper()
+		for range 2 {
+			requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, req))
+		}
+	}
+	text := selectRow()["query_text"].(string)
+
+	t.Run("a batch sent again", func(t *testing.T) {
+		truncateRecords(t)
+		exportTwice(t, request(selectRecord(), failedRecord()))
+		requireStored(t, selectRow(), failedRow())
+	})
+
+	t.Run("a query sent again beside a new one", func(t *testing.T) {
+		truncateRecords(t)
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord())))
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord(), failedRecord())))
+		requireStored(t, selectRow(), failedRow())
+	})
+
+	t.Run("a query twice in one batch", func(t *testing.T) {
+		truncateRecords(t)
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord(), selectRecord())))
+		requireStored(t, selectRow())
+	})
+
+	t.Run("records without a query id are all kept", func(t *testing.T) {
+		truncateRecords(t)
+		noID := withAttribute(selectRecord(), "trino.query.id", nil)
+		other := withAttribute(noID, "db.query.text", str("SELECT 2"))
+		exportTwice(t, request(noID, noID, other))
+		requireKeys(t,
+			storedKey("-", "wh-7f3a", text), storedKey("-", "wh-7f3a", text),
+			storedKey("-", "wh-7f3a", text), storedKey("-", "wh-7f3a", text),
+			storedKey("-", "wh-7f3a", "SELECT 2"), storedKey("-", "wh-7f3a", "SELECT 2"))
+	})
+
+	t.Run("the same query id from another warehouse is kept", func(t *testing.T) {
+		truncateRecords(t)
+		elsewhere := withAttribute(selectRecord(), "allodium.warehouse.id", str("wh-other"))
+		nowhere := withAttribute(selectRecord(), "allodium.warehouse.id", nil)
+		exportTwice(t, request(selectRecord(), elsewhere, nowhere))
+		id := selectRow()["query_id"].(string)
+		requireKeys(t, storedKey(id, "wh-7f3a", text), storedKey(id, "wh-other", text), storedKey(id, "-", text))
+	})
+}
+
+// Only the same event is skipped, not another record under its query ID:
+// a writer that stores a row first under a predicted query ID cannot
+// suppress the real record without its exact content.
+func TestReceiverKeepsARealRecordBesideAForgedOne(t *testing.T) {
+	installStore(t)
+	srv := receiverServer(t, writerPool(t))
+	row := selectRow()
+	id, warehouse, text := row["query_id"].(string), row["warehouse_id"].(string), row["query_text"].(string)
+
+	t.Run("a row planted under the query's ID", func(t *testing.T) {
+		truncateRecords(t)
+		w := pgtest.MustConnect(t, WriterRole, writerPassword, Database)
+		if _, err := w.Exec(t.Context(), `INSERT INTO query_log.records
+  (query_id, warehouse_id, user_name, query_state, started_at, query_text, ended_at)
+  VALUES ($1, $2, $3, $4, $5, 'SELECT forged', $6)`,
+			id, warehouse, row["user_name"], row["query_state"], row["started_at"],
+			row["ended_at"].(time.Time).Add(time.Millisecond)); err != nil {
+			t.Fatalf("forge: %v", err)
+		}
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord())))
+		requireKeys(t, storedKey(id, warehouse, "SELECT forged"), storedKey(id, warehouse, text))
+	})
+
+	t.Run("the same query with another end time", func(t *testing.T) {
+		truncateRecords(t)
+		later := withAttribute(selectRecord(), "trino.query.end_time", str("2026-11-29T10:15:31.457Z"))
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord())))
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(later)))
+		requireKeys(t, storedKey(id, warehouse, text), storedKey(id, warehouse, text))
+	})
+}
+
+// A delivery is recognised as one even when the first copy is in an
+// earlier month's partition, as when the Collector replays its queue
+// across a month boundary.
+func TestReceiverSkipsAQueryStoredInAnotherPartition(t *testing.T) {
+	installStore(t)
+	ctx := t.Context()
+	lastMonth := monthStart(time.Now()).AddDate(0, -1, 0).Add(time.Hour)
+	maintainer := pgtest.MustConnect(t, MaintainerRole, maintainerPassword, Database)
+	if _, err := Maintain(ctx, maintainer, DefaultRetentionMonths, lastMonth); err != nil {
+		t.Fatalf("create last month's partition: %v", err)
+	}
+	// The first copy, the whole record as the service stores it, but last
+	// month. The service never sets recorded_at, so the maintainer writes it.
+	params := make([]string, len(insertColumns))
+	for i := range params {
+		params[i] = "$" + strconv.Itoa(i+2)
+	}
+	if _, err := maintainer.Exec(ctx, "INSERT INTO query_log.records (recorded_at, "+strings.Join(insertColumns, ", ")+
+		") VALUES ($1, "+strings.Join(params, ", ")+")", append([]any{lastMonth}, selectRow().args()...)...); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := receiverServer(t, writerPool(t))
+	requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord())))
+	want := map[string]int{PartitionName(lastMonth): 1}
+	if got := rowCounts(t, pgtest.AdminConn(t, Database)); !reflect.DeepEqual(got, want) {
+		t.Errorf("rows by partition %v, want %v", got, want)
+	}
+}
+
+// Two deliveries of one query in flight at once, as when the Collector
+// gives up on a request whose insert is still running and sends the batch
+// again, store one row: the second waits for the first to commit, then
+// sees its row.
+func TestStoreSkipsAQueryDeliveredTwiceAtOnce(t *testing.T) {
+	installStore(t)
+	ctx := t.Context()
+	args := selectRow().args()
+	first := pgtest.MustConnect(t, WriterRole, writerPassword, Database)
+	second := pgtest.MustConnect(t, WriterRole, writerPassword, Database)
+	tx1, err := first.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx1.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx1.Exec(ctx, insertSQL, args...); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	tx2, err := second.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx2.Rollback(context.WithoutCancel(ctx)) }()
+	inserted := make(chan error, 1)
+	go func() {
+		_, err := tx2.Exec(ctx, insertSQL, args...)
+		inserted <- err
+	}()
+
+	// The second insert either waits on a lock the first transaction holds
+	// or, if nothing makes it wait, finishes at once and stores a second
+	// row; either way the commits below tell which.
+	observer := pgtest.AdminConn(t, "postgres")
+	var secondErr error
+	finished := false
+	waitFor(t, "the second insert to wait or finish", func() bool {
+		select {
+		case secondErr = <-inserted:
+			finished = true
+			return true
+		default:
+		}
+		var n int
+		err := observer.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+WHERE usename = $1 AND wait_event_type = 'Lock'`, WriterRole).Scan(&n)
+		return err == nil && n == 1
+	})
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatalf("first commit: %v", err)
+	}
+	if !finished {
+		select {
+		case secondErr = <-inserted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the second insert never finished after the first committed")
+		}
+	}
+	if secondErr != nil {
+		t.Fatalf("second insert: %v", secondErr)
+	}
+	if err := tx2.Commit(ctx); err != nil {
+		t.Fatalf("second commit: %v", err)
+	}
+	requireStored(t, selectRow())
 }
 
 func TestReceiverRefusesBadRequests(t *testing.T) {

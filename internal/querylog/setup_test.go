@@ -90,7 +90,8 @@ INSERT INTO polaris_schema.entities (name) VALUES ('existing');
 
 // clusterState prints, from the catalogs, what Setup decides: database
 // owners and ACLs, the roles' attributes, and in query_history and
-// polaris_db every object's owner and ACL. Passwords are not in it.
+// polaris_db every object's owner and ACL, every routine's security
+// settings and every trigger. Passwords are not in it.
 func clusterState(t *testing.T) string {
 	t.Helper()
 	var b strings.Builder
@@ -105,7 +106,15 @@ FROM pg_roles WHERE rolname IN ('query_log_writer', 'query_log_reader', 'query_l
 SELECT format('schema %s owner=%s acl=%s', nspname, pg_get_userbyid(nspowner), nspacl) FROM pg_namespace
 UNION ALL
 SELECT format('relation %s.%s owner=%s acl=%s', n.nspname, c.relname, pg_get_userbyid(c.relowner), c.relacl)
-FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')`))
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+UNION ALL
+SELECT format('routine %s.%s owner=%s acl=%s secdef=%s config=%s', n.nspname, p.proname, pg_get_userbyid(p.proowner),
+  p.proacl, p.prosecdef, p.proconfig)
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+UNION ALL
+SELECT format('trigger %s on %s.%s function=%s enabled=%s', t.tgname, n.nspname, c.relname, t.tgfoid::regproc, t.tgenabled)
+FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE NOT t.tgisinternal OR t.tgparentid <> 0`))
 	}
 	return b.String()
 }
@@ -139,6 +148,7 @@ func TestSetup(t *testing.T) {
 	t.Run("no role crosses databases", requireNoRoleCrossesDatabases)
 	t.Run("polaris owns and uses its database", requirePolarisOwnsItsDatabase)
 	t.Run("no role has cluster-wide power", requireNoClusterPower)
+	t.Run("every partition skips a stored query as the maintainer", requireSkipTrigger)
 
 	t.Run("a second run changes nothing but passwords", func(t *testing.T) {
 		before := clusterState(t)
@@ -188,7 +198,48 @@ func requireWriterInsertOnly(t *testing.T, password string) {
 	denied(t, w,
 		"CREATE TABLE query_log.planted (i int)",
 		"CREATE TABLE public.planted (i int)",
+		// The trigger runs it on the writer's inserts, as the maintainer;
+		// the writer itself may not.
+		"SELECT query_log.skip_stored_query()",
 	)
+}
+
+// requireSkipTrigger checks the trigger that keeps one row per query: its
+// function runs as the maintainer with a pinned search_path, no other role
+// may execute it, and the parent and every partition fire it.
+func requireSkipTrigger(t *testing.T) {
+	admin := pgtest.AdminConn(t, Database)
+	var owner, config string
+	var secdef, writerExec, publicExec bool
+	if err := admin.QueryRow(t.Context(), `SELECT pg_get_userbyid(proowner), prosecdef,
+  coalesce(array_to_string(proconfig, ';'), ''),
+  has_function_privilege('query_log_writer', oid, 'EXECUTE'),
+  coalesce(aclcontains(proacl, makeaclitem(0, proowner, 'EXECUTE', false)), true)
+FROM pg_proc WHERE oid = 'query_log.skip_stored_query()'::regprocedure`).Scan(&owner, &secdef, &config, &writerExec, &publicExec); err != nil {
+		t.Fatal(err)
+	}
+	if owner != MaintainerRole || !secdef || writerExec || publicExec {
+		t.Errorf("skip_stored_query: owner=%s security definer=%v writer may execute=%v public may execute=%v",
+			owner, secdef, writerExec, publicExec)
+	}
+	// A security definer function that resolved names through the caller's
+	// search_path could be handed the caller's own objects, run with the
+	// owner's rights; pg_temp last keeps a temporary object from shadowing
+	// a name in pg_catalog.
+	if want := "search_path=pg_catalog, pg_temp"; config != want {
+		t.Errorf("skip_stored_query runs with settings %q, want %q", config, want)
+	}
+	without, err := queryStrings(t.Context(), admin, `SELECT c.relname FROM pg_class c
+WHERE c.oid = 'query_log.records'::regclass
+   OR c.oid IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = 'query_log.records'::regclass)
+EXCEPT SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+WHERE t.tgfoid = 'query_log.skip_stored_query()'::regprocedure AND t.tgenabled = 'O'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(without) != 0 {
+		t.Errorf("tables that store a redelivered query again: %v", without)
+	}
 }
 
 func requireReaderSelectOnly(t *testing.T) {
