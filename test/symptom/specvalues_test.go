@@ -100,6 +100,75 @@ func TestSpecValueCannotAddAPropertiesLine(t *testing.T) {
 	})
 }
 
+// Symptom: the control plane, relaying a user's form that it only splits on
+// commas and newlines, asks for a Spark cluster whose package is
+// "org.example:lib:1.0;cat /tmp/spark-conf/*", and the agent starts a driver
+// whose bash start command runs the user's command after start-connect-server.sh,
+// in the container whose spark-defaults.conf holds the catalog credential.
+// Through the agent's real reconcile loop against a real API server, the agent
+// must report that cluster in the ClusterSpec's observed status as an error
+// naming packages, and create no driver Deployment for it. The control: a
+// cluster whose package is a Maven coordinate starts, its driver's start
+// command passing it to --packages.
+func TestSparkPackageCannotRunInTheDriverShell(t *testing.T) {
+	t.Run("spark cluster with a shell command in a package", func(t *testing.T) {
+		const id = "sc-pkginject-1"
+		store, ns, k8s, ctx := runAgentWith(t, &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{{
+			ID: id, Name: "etl", Packages: []string{"org.example:lib:1.0;cat /tmp/spark-conf/*"},
+		}}})
+
+		status := waitForSparkClusterStatus(ctx, t, store, id)
+		if body, ok := getObject(ctx, t, k8s, sparkDriverDeployment(ns, id)); ok {
+			t.Fatalf("agent started the spark cluster: its driver runs:\n%s", driverArgs(t, body, id))
+		}
+		requireRefused(t, status.Phase, status.Message, "packages")
+	})
+
+	t.Run("control: spark cluster with a Maven coordinate", func(t *testing.T) {
+		const id, pkg = "sc-pkgmaven-1", "org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.5.0"
+		_, ns, k8s, ctx := runAgentWith(t, &clusterspec.ClusterSpec{SparkClusters: []clusterspec.SparkClusterSpec{{
+			ID: id, Name: "etl", Packages: []string{pkg},
+		}}})
+
+		args := driverArgs(t, waitForObject(ctx, t, k8s, sparkDriverDeployment(ns, id)), id)
+		if !strings.Contains(args, "--packages "+pkg) {
+			t.Errorf("driver start command does not pass --packages %s:\n%s", pkg, args)
+		}
+	})
+}
+
+// sparkDriverDeployment is the API path of the driver Deployment the agent
+// creates for Spark cluster id.
+func sparkDriverDeployment(ns, id string) string {
+	return "/apis/apps/v1/namespaces/" + ns + "/deployments/spark-" + id[:8]
+}
+
+// driverArgs is the args of the driver container, spark-<id[:8]>, in the
+// Deployment body, joined by newlines: the bash command it starts with.
+func driverArgs(t *testing.T, body []byte, id string) string {
+	t.Helper()
+	var d struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Name string   `json:"name"`
+						Args []string `json:"args"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	decodeInto(t, body, &d)
+	for _, c := range d.Spec.Template.Spec.Containers {
+		if c.Name == "spark-"+id[:8] {
+			return strings.Join(c.Args, "\n")
+		}
+	}
+	t.Fatalf("deployment has no driver container spark-%s", id[:8])
+	return ""
+}
+
 // runAgentWith has the control plane ask for spec and runs an agent whose
 // config passes every warehouse and Spark cluster check but the spec's own.
 // The Secrets it names are only referenced from pod specs, never read, so

@@ -524,6 +524,8 @@ func (e *Executor) sparkDriverStartCmd(packages []string) string {
 		"export SPARK_CONF_DIR=" + sparkWritableConfDir + " && " +
 		"/opt/spark/sbin/start-connect-server.sh --wait"
 	if len(packages) > 0 {
+		// Unquoted is safe: preflight admits only Maven coordinates
+		// (checkSparkPackages), which hold no character the shell interprets.
 		cmd += " --packages " + strings.Join(packages, ",")
 	}
 	return cmd
