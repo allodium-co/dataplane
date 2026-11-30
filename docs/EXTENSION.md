@@ -36,12 +36,12 @@ never talk to Kubernetes directly. The engine seam is one interface:
 ```go
 // internal/app/port.go
 type WorkloadManager interface {
-    RunningWarehouseIDs(ctx context.Context) []string
+    WarehouseIDs(ctx context.Context) []string
     WarehousePhase(ctx context.Context, warehouseID string) (domain.Phase, error)
     EnsureWarehouseRunning(ctx context.Context, spec domain.WarehouseSpec) error
     EnsureWarehouseStopped(ctx context.Context, warehouseID string) error
 
-    RunningSparkClusterIDs(ctx context.Context) []string
+    SparkClusterIDs(ctx context.Context) []string
     SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, error)
     EnsureSparkClusterRunning(ctx context.Context, spec domain.SparkClusterSpec) error
     EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
