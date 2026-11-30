@@ -215,22 +215,40 @@ func (r *Reconciler) reconcileSparkClusters(ctx context.Context, desired []domai
 }
 
 func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkClusterSpec) domain.SparkClusterStatus {
-	phase, err := r.workload.SparkClusterPhase(ctx, c.ID)
+	phase, message, err := r.workload.SparkClusterPhase(ctx, c.ID)
 	if err != nil {
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
 	}
 	if phase == clusterspec.PhaseStopped {
-		slog.Info("reconciler: starting spark cluster", "id", c.ID, "name", c.Name)
-		if err := r.workload.EnsureSparkClusterRunning(ctx, c); err != nil {
-			return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
-		}
-		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
+		return r.startSparkCluster(ctx, c)
 	}
+	// Checked for a cluster in error too: a crash-looping cluster whose
+	// config the agent has since changed is recreated with the new config,
+	// which is how a config fix reaches it.
 	if status, restarting := r.restartSparkClusterIfStale(ctx, c); restarting {
 		return status
 	}
-	if phase == clusterspec.PhaseRunning {
+	return existingSparkClusterStatus(c, phase, message)
+}
+
+func (r *Reconciler) startSparkCluster(ctx context.Context, c domain.SparkClusterSpec) domain.SparkClusterStatus {
+	slog.Info("reconciler: starting spark cluster", "id", c.ID, "name", c.Name)
+	if err := r.workload.EnsureSparkClusterRunning(ctx, c); err != nil {
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+	}
+	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
+}
+
+// existingSparkClusterStatus is the status of a Spark cluster that exists
+// with a current config. One in error is reported and left in place rather
+// than stopped: the kubelet keeps retrying it, so a cause outside the pod
+// that clears brings it back to running on its own, and the user can stop it.
+func existingSparkClusterStatus(c domain.SparkClusterSpec, phase domain.Phase, message string) domain.SparkClusterStatus {
+	switch phase {
+	case clusterspec.PhaseRunning:
 		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseRunning}
+	case clusterspec.PhaseError:
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: message}
 	}
 	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
 }
