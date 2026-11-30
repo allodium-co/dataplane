@@ -477,6 +477,8 @@ type ToolPodContext struct {
 	WorkspaceID string
 	Issuer      string
 	Audience    string
+	// ImagePullSecrets names the Secrets the pod pulls its images with.
+	ImagePullSecrets []string
 }
 
 // RenderToolPod is the session's pod. It runs as the catalog's non-root user
@@ -489,7 +491,7 @@ func RenderToolPod(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) map[stri
 		"apiVersion": "v1",
 		"kind":       "Pod",
 		"metadata":   toolSessionMetadata(s, c.Namespace),
-		"spec": map[string]any{
+		"spec": WithImagePullSecrets(map[string]any{
 			"automountServiceAccountToken": false,
 			"enableServiceLinks":           false,
 			"restartPolicy":                "Always",
@@ -501,8 +503,27 @@ func RenderToolPod(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) map[stri
 			},
 			"containers": toolContainers(s, t, c),
 			"volumes":    toolVolumes(s, t),
-		},
+		}, c.ImagePullSecrets),
 	}
+}
+
+// WithImagePullSecrets sets podSpec's imagePullSecrets to the Secrets named,
+// which the kubelet pulls the pod's images with, and returns podSpec. Every
+// pod the agent renders goes through it. With no names it leaves the key out
+// altogether, not null and not empty, so a pod rendered without pull secrets
+// is the same whether the list is unset or empty: turning the setting on is
+// the only thing that changes a running warehouse's or Spark cluster's config
+// hash and restarts it.
+func WithImagePullSecrets(podSpec map[string]any, names []string) map[string]any {
+	if len(names) == 0 {
+		return podSpec
+	}
+	refs := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		refs = append(refs, map[string]any{"name": n})
+	}
+	podSpec["imagePullSecrets"] = refs
+	return podSpec
 }
 
 // toolContainers is the tool, then its identity container when it has one.

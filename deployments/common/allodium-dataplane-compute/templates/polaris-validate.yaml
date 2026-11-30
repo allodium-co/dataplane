@@ -1,0 +1,10 @@
+{{- /*
+  Render-time check that the agent reaches the catalog at this release's
+  Polaris Service. This template never emits an object: it only fails the
+  render when allodium-agent.compute.icebergRestUrl disagrees with the
+  Polaris values, so the mistake surfaces at `helm template` /
+  `terraform apply` rather than as every warehouse and Spark cluster
+  failing to load a table. The rule is in
+  allodium-dataplane-compute.polaris.checkCatalogUrl (_polaris.tpl).
+*/}}
+{{- include "allodium-dataplane-compute.polaris.checkCatalogUrl" . }}

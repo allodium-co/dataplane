@@ -64,6 +64,9 @@ control-plane credential.
   (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
   read-only into the tool containers only. A ConfigMap, not a Secret: it
   holds public certificates only.
+- Only when `image_registry_credentials` is set: a Secret `image-pull` of
+  type `kubernetes.io/dockerconfigjson` in each namespace, holding those
+  pull credentials. See "Using a private mirror" below.
 - Not the cluster's CRDs (`clusterspecs.lakehouse.allodium.dev` and
   `tenantspecs.lakehouse.allodium.dev`) after the first install. They are
   shared by every tenant on the cluster; the `modules/crds` submodule applies
@@ -75,9 +78,11 @@ filesystem dependency on anything outside itself.
 
 ## Requirements
 
-- Kubernetes 1.30 or later, for `admissionregistration.k8s.io/v1`
-  ValidatingAdmissionPolicy. On an older cluster the install fails rather than
-  running Spark without the policy.
+- Kubernetes 1.30 or newer. The compute and agent charts declare
+  `kubeVersion: ">=1.30.0-0"`, because the Spark admission policy is a
+  ValidatingAdmissionPolicy (`admissionregistration.k8s.io/v1`), GA in 1.30.
+  On an older cluster Helm refuses the compute release, so the apply fails
+  before anything runs, rather than running Spark without the policy.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
   to create namespaces and ValidatingAdmissionPolicies and their bindings, all
   cluster-scoped.
@@ -110,8 +115,10 @@ filesystem dependency on anything outside itself.
   key that can read and write that bucket. Clients use path-style addressing.
   By default (`storage_credential_mode = "vended"`) the store must also
   support STS AssumeRole for that key; see "Storage credentials" below.
-- An ingress that serves `*.<dataplane_domain>` over HTTPS on port 443.
-  No other port is supported; see "Domain and TLS" below.
+- An ingress controller that serves `*.<dataplane_domain>` over HTTPS on
+  port 443, terminating TLS with the certificate from `tls`, and sets
+  `X-Forwarded-Proto: https` on what it forwards to the gateway. No other
+  port is supported. See "Ingress controller" and "Domain and TLS" below.
 - No service-mesh sidecar injection into the compute namespace. Istio and
   Linkerd add labels and volumes to every pod, and the Spark admission policy
   admits only plain executor pods, so injected executors are denied and Spark
@@ -268,7 +275,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | Name | Default | Description |
 |---|---|---|
 | `chart_registry` | `ghcr.io/allodium-co/dataplane/charts` | OCI registry + path hosting the published charts, no `oci://` prefix. One value is right for every install; override only to pull from a private mirror. |
-| `s3_region` | `us-east-1` | Region the object store expects in signed requests. Most S3-compatible stores accept the default. |
+| `s3_region` | `us-east-1` | Region the object store expects in signed requests, e.g. `eu-west-1`. Most S3-compatible stores accept the default. Must not be empty or contain whitespace. |
 | `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
 | `s3_sts_endpoint` | `""` (on AWS `https://sts.<s3_region>.amazonaws.com`, elsewhere STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
 | `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
@@ -283,8 +290,10 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `agent_image` | `{}` (published image) | Image for the agent, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/allodium-agent` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/allodium-agent`), without a tag or digest, and `tag` to pin a different version. |
 | `spark_image` | `{}` (published image) | Image for the Spark Connect clusters the agent spawns, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/spark-connect` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/spark-connect`), without a tag or digest, and `tag` to pin a different version. |
 | `tool_images` | `{}` (published images) | Images for the per-user tool sessions the agent starts, keyed by tool (`marimo` is the one tool today), each pinned by digest: `{ marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }`. A tool left out uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/marimo`, pinned by the digest built from the same tag). Tags are refused: the agent's tool catalog accepts digests only. Keys are DNS labels. |
-| `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. The port must be 443; the module rejects any other (see "Domain and TLS"). Tool pods may reach only the `ingress-nginx` namespace, which this module does not change, so the Service must run there; set this when it has another name. Empty: the kernel resolves `*.<dataplane_domain>` itself. |
+| `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. The port must be 443; the module rejects any other (see "Domain and TLS"). Tool pods may reach only `ingress_controller_namespace`, so the Service must run there: a Service name `<service>.<namespace>.svc[.<cluster domain>]` in any other namespace fails the plan. Set this when your controller's Service has another name or namespace, e.g. `my-ingress-controller.kube-system.svc.cluster.local:443`. An IP or another host name is not checked. Empty: the kernel resolves `*.<dataplane_domain>` itself. See "Ingress controller" below. |
 | `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
+| `ingress_controller_namespace` | `ingress-nginx` | Namespace your ingress controller's pods run in, e.g. `kube-system` on RKE2. The gateway admits traffic only from it, and tool pods may reach it on 443, so a wrong value drops every browser request. Both rules cover every pod in the namespace, so prefer one that holds only the controller. A DNS-1123 label. See "Ingress controller" below. |
+| `ingress_class_name` | `nginx` | IngressClass of the controller that serves the gateway's wildcard Ingress. The Ingress carries ingress-nginx annotations (timeouts, body size), which another controller ignores and needs equivalents for. A DNS subdomain of at most 253 characters. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 | `query_log_exporters` | `{}` | Extra destinations for the query log, as `{ <exporter ID> = <config> }`: each key an OpenTelemetry Collector exporter ID (`type[/name]`, e.g. `splunk_hec/audit`, `otlp_http/siem`) from the contrib distribution, each config passed as given. Add `sending_queue = { enabled = true, storage = "file_storage/queue" }` to queue on disk. No credentials here: reference `query_log_exporter_env` as `$${env:NAME}`. `debug` and `otlp_http/query-log` are refused. Every destination receives your users' query text. See "Query log" below. |
 | `query_log_exporter_env` | `[]` | Environment variables for the Collector, each `{ name, secret_name, secret_key }` read from a Secret you create in the compute namespace, so an exporter's credential never lands in a ConfigMap. |
@@ -294,9 +303,10 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `query_log_storage_class` | `""` (`storage_class`) | StorageClass for the Collector's disk-queue PVC. Empty uses `storage_class`. |
 | `query_history_retention_months` | `12` | Months of query history Postgres keeps, a whole number from 1 to 120. A row is kept at least this long and at most about a month longer, from when it was stored. See "Query history" below. |
 | `query_log_image` | `""` (published image) | Image for the query-log service and the storage chart's setup and retention Jobs, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/query-log@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/query-log`). |
+| `image_registry_credentials` | `{}` | Pull credentials for registries that require authentication, as `{ <registry> = { username, password } }`, keyed by the registry host with an optional port exactly as it starts an image reference (`registry.example.com`, `registry.example.com:5000`), with no scheme, path or trailing slash. Used for every image the module installs, or the agent starts, from that registry. Stored in Terraform state and in a Secret `image-pull` in each namespace. Sensitive; username and password must not be empty. See "Using a private mirror" below. |
 
 None of these defaults embed a secret — every credential-shaped input has no
-default and is marked sensitive.
+default, or an empty one, and is marked sensitive.
 
 ## Outputs
 
@@ -428,7 +438,8 @@ The allows around the auth gateway:
   namespace can query a coordinator directly.
 - Trino workers admit traffic only from warehouse pods.
 - The gateway admits traffic only from the ingress controller's namespace
-  (`ingress-nginx` by default), on its request port.
+  (`ingress_controller_namespace`, `ingress-nginx` by default), on its
+  request port.
 - Valkey admits traffic only from the gateway.
 
 The coordinator and Valkey policies are part of the gateway, not of the
@@ -760,6 +771,93 @@ request, because cookies are not isolated by port: a page on another port of
 a notebook's host would carry its session cookie. `tool_gateway_address`, the
 in-cluster address notebook kernels dial for the gateway, must use 443 as
 well, and the module rejects any other port.
+
+## Ingress controller
+
+The gateway's wildcard Ingress is served by an ingress controller you run;
+the module doesn't install one. It needs:
+
+- **TLS for `*.<dataplane_domain>`.** The controller terminates TLS on port
+  443 with the certificate from `tls`, which the Ingress names.
+- **`X-Forwarded-Proto: https`** on every request it forwards to the
+  gateway. Trino builds the `nextUri` it hands the browser, the URL the
+  browser fetches each query's next page of results from, from that header;
+  without it, the browser is sent `http://` URLs it won't fetch from an
+  `https` page. ingress-nginx sets it by default.
+- **Its namespace and class**, in `ingress_controller_namespace` (default
+  `ingress-nginx`) and `ingress_class_name` (default `nginx`). Under the
+  data plane's default-deny policies the gateway admits traffic only from
+  that namespace, so a wrong one drops every browser request.
+- **Equivalents of the Ingress's annotations** on a controller other than
+  ingress-nginx. The Ingress carries ingress-nginx's annotations for request
+  timeouts and body size, whatever its class; another controller ignores
+  them, so configure the same on it.
+
+Notebook kernels in tool sessions reach the gateway through the same
+controller, at `tool_gateway_address`, and tool pods may connect only to
+`ingress_controller_namespace`. So when you change the namespace, point
+`tool_gateway_address` at the controller's Service in it. When its host is
+an in-cluster Service name, `<service>.<namespace>.svc[.<cluster domain>]`,
+the plan fails unless that namespace is `ingress_controller_namespace`; an
+IP or any other host name can't be checked. For a controller in
+`kube-system` (where RKE2 runs its own), for example:
+
+```hcl
+ingress_controller_namespace = "kube-system"
+tool_gateway_address         = "my-ingress-controller.kube-system.svc.cluster.local:443"
+```
+
+Some distributions run the controller on host ports with no Service in
+front of it (RKE2 does by default). Then create a ClusterIP Service for the
+controller pods on 443 in that namespace and name it here, or set
+`tool_gateway_address = ""` when `*.<dataplane_domain>` resolves inside the
+cluster.
+
+Both of those NetworkPolicy rules select the whole namespace, not the
+controller's pods: the gateway admits traffic from every pod in it, and tool
+pods, which run your users' notebook code, may connect to every pod in it on
+443. So prefer a namespace that holds only the ingress controller, as the
+default `ingress-nginx` does. In a shared namespace such as `kube-system`,
+notebook code can also reach anything else there that listens on 443.
+
+## Using a private mirror
+
+To pull Allodium's images from a registry of your own, copy them there and
+point the image inputs at it:
+
+- `agent_image`: the agent.
+- `spark_image`: the Spark Connect clusters the agent starts.
+- `tool_images`: the tool sessions the agent starts, each pinned by digest.
+- `query_log_image`: the query-log service, and the storage chart's setup
+  Job, retention CronJob and query-log reader.
+
+When the registry requires authentication, also set
+`image_registry_credentials`, keyed by the registry exactly as it starts the
+image references:
+
+```hcl
+agent_image     = { repository = "registry.example.com/allodium/allodium-agent" }
+spark_image     = { repository = "registry.example.com/allodium/spark-connect" }
+tool_images     = { marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }
+query_log_image = "registry.example.com/allodium/query-log@sha256:<digest>"
+
+image_registry_credentials = {
+  "registry.example.com" = { username = "allodium-pull", password = var.registry_token }
+}
+```
+
+The module then creates a `kubernetes.io/dockerconfigjson` Secret named
+`image-pull` in each namespace and gives it to every pod that runs one of
+these images; the agent hands it on to the Trino, Spark and tool pods it
+starts. The credentials are stored in Terraform state and in those two
+Secrets, so use a token that can only pull. They stay in your cluster: the
+control plane never receives them.
+
+The other images the data plane runs, such as Polaris, Postgres, Trino,
+Envoy, Valkey and the OpenTelemetry Collector, come from their public
+registries, and these inputs don't repoint them. The charts themselves come
+from `chart_registry`; Terraform's Helm provider pulls them, so credentials
+for a private chart registry go in that provider's configuration, not here.
 
 ## Catalog administrator
 

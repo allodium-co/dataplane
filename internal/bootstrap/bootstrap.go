@@ -14,6 +14,9 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/dataplane/internal/executor"
@@ -209,7 +212,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		return executor.Config{}, err
 	}
 
-	sparkPullPolicy, err := envPullPolicy(getenv, "SPARK_IMAGE_PULL_POLICY")
+	pull, err := loadPullConfig(getenv)
 	if err != nil {
 		return executor.Config{}, err
 	}
@@ -228,9 +231,13 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 
 	return executor.Config{
 		SparkImage:           getenv("SPARK_IMAGE"),
-		SparkImagePullPolicy: sparkPullPolicy,
-		SparkServiceAccount:  getenv("SPARK_SERVICE_ACCOUNT"),
-		TrinoImage:           getenv("TRINO_IMAGE"),
+		SparkImagePullPolicy: pull.sparkPolicy,
+		// The pull Secrets every pod the agent creates names, for images
+		// served from a registry that needs credentials. Only the names
+		// travel; the kubelet reads the Secrets, the agent never does.
+		ImagePullSecrets:    pull.secrets,
+		SparkServiceAccount: getenv("SPARK_SERVICE_ACCOUNT"),
+		TrinoImage:          getenv("TRINO_IMAGE"),
 		// Where warehouse coordinators post their completed queries. Unset
 		// leaves the query log off and warehouses rendered without it.
 		QueryLogCollectorURL: queryLog.collector,
@@ -366,6 +373,46 @@ func envPullPolicy(getenv func(string) string, key string) (string, error) {
 		return "", fmt.Errorf("invalid image pull policy env var %s=%q: want one of %v", key, v, executor.ValidImagePullPolicies)
 	}
 	return v, nil
+}
+
+// pullConfig is how the pods the agent creates pull their images.
+type pullConfig struct {
+	sparkPolicy string
+	secrets     []string
+}
+
+// loadPullConfig reads SPARK_IMAGE_PULL_POLICY and IMAGE_PULL_SECRETS, both
+// optional and both an error at startup when malformed.
+func loadPullConfig(getenv func(string) string) (pullConfig, error) {
+	var pull pullConfig
+	var err error
+	if pull.sparkPolicy, err = envPullPolicy(getenv, "SPARK_IMAGE_PULL_POLICY"); err != nil {
+		return pullConfig{}, err
+	}
+	if pull.secrets, err = envSecretNames(getenv, "IMAGE_PULL_SECRETS"); err != nil {
+		return pullConfig{}, err
+	}
+	return pull, nil
+}
+
+// envSecretNames reads an optional comma-separated list of Secret names.
+// Blanks around a name are trimmed and empty entries dropped, so unset, empty
+// and "," all mean no Secrets, returned as nil. A name the API server would
+// refuse is an error at startup rather than a pod spec rejected on every
+// warehouse, Spark cluster and tool session the agent creates.
+func envSecretNames(getenv func(string) string, key string) ([]string, error) {
+	var names []string
+	for _, n := range strings.Split(getenv(key), ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if errs := validation.IsDNS1123Subdomain(n); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid env var %s: %q is not a Secret name: %s", key, n, strings.Join(errs, "; "))
+		}
+		names = append(names, n)
+	}
+	return names, nil
 }
 
 // queryLogURLs are the two in-cluster query-log URLs the agent hands on: the

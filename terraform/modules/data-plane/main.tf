@@ -63,8 +63,41 @@ locals {
   # query-log service. Passed
   # only when set, so an empty query_log_image keeps the image each chart was
   # published with instead of overriding it with "".
-  query_log_setup_values         = var.query_log_image != "" ? { setup = { image = var.query_log_image } } : {}
   query_log_service_image_values = var.query_log_image != "" ? { image = var.query_log_image } : {}
+
+  # The pull Secrets' content for image_registry_credentials, and the Secrets
+  # as the charts' imagePullSecrets lists: empty when the input is, and each
+  # list is then left out of the values, so the charts keep their default of
+  # none.
+  image_pull_dockerconfigjson = jsonencode({
+    auths = {
+      for host, c in var.image_registry_credentials : host => {
+        username = c.username
+        password = c.password
+        auth     = base64encode("${c.username}:${c.password}")
+      }
+    }
+  })
+  image_pull_secrets         = [for s in kubernetes_secret.image_pull : { name = s.metadata[0].name }]
+  storage_image_pull_secrets = [for s in kubernetes_secret.storage_image_pull : { name = s.metadata[0].name }]
+
+  # The storage chart's setup block: its image is the query-log image, and its
+  # imagePullSecrets cover everything that runs it (the setup Job, the
+  # retention CronJob and the query-log reader). The block is passed only when
+  # one of them is set.
+  postgres_setup = merge(
+    var.query_log_image != "" ? { image = var.query_log_image } : {},
+    length(local.storage_image_pull_secrets) > 0 ? { imagePullSecrets = local.storage_image_pull_secrets } : {},
+  )
+  postgres_setup_values = length(local.postgres_setup) > 0 ? { setup = local.postgres_setup } : {}
+
+  # The namespace in tool_gateway_address when its host is an in-cluster
+  # Service name, <service>.<namespace>.svc[.<cluster domain>]; empty for an
+  # IP, any other host, or an empty address, none of which can be checked.
+  tool_gateway_service_namespace = try(
+    regex("^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?\\.([a-z0-9](?:[-a-z0-9]*[a-z0-9])?)\\.svc(?:\\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*:[0-9]+$", lower(var.tool_gateway_address))[0],
+    "",
+  )
 
   # Changes whenever a role password does. The storage chart's setup hook,
   # which sets each role's password from its Secret, runs only when Helm
@@ -338,6 +371,50 @@ resource "kubernetes_secret" "storage_control_plane_ca" {
   }
 }
 
+# Pull credentials for the registries in image_registry_credentials, when it
+# is set, for images served from a mirror that requires authentication. Lives
+# in the compute namespace for the agent, the gateway, Valkey, the query-log
+# Collector and service, and the Trino, Spark and tool pods the agent starts;
+# the storage namespace gets the copy below. The agent only names it in the
+# pods it starts: its Role grants no access to Secrets. Customer-filled, and
+# never leaves the cluster.
+#
+# count can't take a sensitive value, so nonsensitive() reveals only whether
+# any credentials are set, never which registries or what credentials.
+resource "kubernetes_secret" "image_pull" {
+  count = nonsensitive(length(var.image_registry_credentials) > 0) ? 1 : 0
+
+  metadata {
+    name      = "image-pull"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  type = "kubernetes.io/dockerconfigjson"
+
+  data = {
+    ".dockerconfigjson" = local.image_pull_dockerconfigjson
+  }
+}
+
+# The same credentials in the storage namespace, for the storage chart's
+# setup Job, retention CronJob and query-log reader, which run
+# query_log_image. A copy, so no pod pulls with a Secret from another
+# namespace (the kubelet can't).
+resource "kubernetes_secret" "storage_image_pull" {
+  count = nonsensitive(length(var.image_registry_credentials) > 0) ? 1 : 0
+
+  metadata {
+    name      = "image-pull"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  type = "kubernetes.io/dockerconfigjson"
+
+  data = {
+    ".dockerconfigjson" = local.image_pull_dockerconfigjson
+  }
+}
+
 # The CA that signed the gateway's *.<dataplane_domain> certificate, when that
 # certificate is not publicly trusted, for the notebook kernels in tool pods.
 # Lives in the compute namespace because the tool pods run there. A ConfigMap,
@@ -420,14 +497,15 @@ resource "helm_release" "pl_storage" {
             caSecretRef = local.storage_control_plane_ca_ref
           }
         }
-      }, local.query_log_setup_values)
+      }, local.postgres_setup_values)
     })
   ]
 
   # The setup hook reads every role's password from these Secrets, and a
   # missing one fails the hook and with it the install. The query-log
   # reader mounts storage_control_plane_ca when it is set; installing before
-  # it exists would leave the pod stuck on a failed mount.
+  # it exists would leave the pod stuck on a failed mount. Its pods pull with
+  # storage_image_pull when that is set, and can't pull before it exists.
   depends_on = [
     kubernetes_namespace.pl_storage,
     kubernetes_secret.storage_polaris_db,
@@ -435,6 +513,7 @@ resource "helm_release" "pl_storage" {
     kubernetes_secret.storage_query_log_reader,
     kubernetes_secret.storage_query_log_maintainer,
     kubernetes_secret.storage_control_plane_ca,
+    kubernetes_secret.storage_image_pull,
   ]
 }
 
@@ -621,7 +700,10 @@ resource "helm_release" "pl_compute" {
             allowedPriorityClasses = var.spark_allowed_priority_classes
           }
         }, local.spark_image_values)
-      }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {}, local.tool_catalog_values)
+        # imagePullSecrets, when image_registry_credentials is set: the chart
+        # hands it to everything it runs from a mirrorable image, and the
+        # agent puts it on the Trino, Spark and tool pods it starts.
+      }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {}, length(local.image_pull_secrets) > 0 ? { imagePullSecrets = local.image_pull_secrets } : {}, local.tool_catalog_values)
       # The data plane runs default-deny egress. The agent may dial the control
       # plane, and Trino warehouse coordinators, Spark Connect drivers and the
       # auth gateway may fetch the JWKS from its Keycloak (only when jwks_uri
@@ -636,6 +718,10 @@ resource "helm_release" "pl_compute" {
       # objectStore opens the object store to the Polaris server, Trino
       # warehouses and Spark Connect clusters only, on s3_endpoint's port and
       # s3_sts_endpoint's when that is set.
+      #
+      # ingressController is the one namespace the gateway admits traffic from
+      # and tool pods may reach on 443, so it must be where the controller
+      # serving the gateway's Ingress runs (kube-system on RKE2, for one).
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
@@ -648,6 +734,9 @@ resource "helm_release" "pl_compute" {
           ports = local.object_store_ports
         }
         storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
+        ingressController = {
+          namespace = var.ingress_controller_namespace
+        }
       }
       # Browser access through the auth gateway at <name>.<dataplane_domain>:
       # the gateway (Envoy and the token verifier), its Valkey replay cache
@@ -655,10 +744,15 @@ resource "helm_release" "pl_compute" {
       # installs always run the gateway, and warehouse coordinators then
       # admit traffic only from it and from warehouse pods. certManager is
       # null when the certificate comes from an existing Secret; the chart
-      # treats an absent issuer as "not set".
+      # treats an absent issuer as "not set". The Ingress's annotations are
+      # ingress-nginx's whatever the class, so another controller needs
+      # equivalents of its own.
       gateway = {
         domain          = var.dataplane_domain
         workspaceOrigin = var.workspace_origin
+        ingress = {
+          className = var.ingress_class_name
+        }
         tls = {
           secretName = var.tls.secret_name
           certManager = var.tls.cert_manager == null ? null : {
@@ -729,6 +823,14 @@ resource "helm_release" "pl_compute" {
       condition     = !(local.vended && local.s3_endpoint_is_aws && var.s3_role_arn == "")
       error_message = "s3_endpoint is an AWS endpoint and storage_credential_mode is \"vended\", but s3_role_arn is empty. AWS STS vends credentials scoped to a table only by assuming a role: set s3_role_arn to an IAM role that can read and write s3_bucket and that s3_access_key may assume. For a store where Polaris cannot vend credentials, set storage_credential_mode = \"catalog_only\" instead; the warehouses then read files with the bucket-wide key, unscoped."
     }
+    # Tool pods may reach only the ingress controller's namespace, so a
+    # kernel dialling a Service in any other namespace never reaches the
+    # gateway. Only an in-cluster Service name says its namespace; an IP or
+    # any other host passes unchecked.
+    precondition {
+      condition     = local.tool_gateway_service_namespace == "" || local.tool_gateway_service_namespace == var.ingress_controller_namespace
+      error_message = "tool_gateway_address names a Service in namespace \"${local.tool_gateway_service_namespace}\", but ingress_controller_namespace is \"${var.ingress_controller_namespace}\". Tool pods may connect only to the ingress controller's namespace, so notebook kernels could not reach the gateway and every query from a notebook would fail. Point tool_gateway_address at your ingress controller's Service in that namespace, e.g. my-ingress-controller.kube-system.svc.cluster.local:443 with ingress_controller_namespace = \"kube-system\", or set it to \"\" if *.<dataplane_domain> resolves inside the cluster."
+    }
     # Helm never upgrades the CRDs, so an upgrade over a stale schema would
     # run the new agent against CRDs that drop its new fields. See
     # data.kubernetes_resources.crd.
@@ -741,12 +843,14 @@ resource "helm_release" "pl_compute" {
   # The agent pod mounts control_plane_ca, and every tool pod the agent starts
   # mounts tool_gateway_ca, when each is set; installing before they exist
   # would leave those pods stuck on a failed mount. The query-log service's
-  # pod likewise can't start without query_log_writer.
+  # pod likewise can't start without query_log_writer, and no pod pulling
+  # from a mirror can pull before image_pull exists.
   depends_on = [
     helm_release.pl_storage,
     kubernetes_secret.agent_token,
     kubernetes_secret.query_log_writer,
     kubernetes_secret.control_plane_ca,
     kubernetes_config_map.tool_gateway_ca,
+    kubernetes_secret.image_pull,
   ]
 }

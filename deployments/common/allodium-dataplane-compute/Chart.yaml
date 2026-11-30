@@ -6,6 +6,8 @@ version: 0.1.7
 # The gateway's verifier image tag defaults to this. scripts/publish-charts.sh
 # sets it to the release version, matching the agent chart's appVersion.
 appVersion: "latest"
+# The agent's ValidatingAdmissionPolicy v1 is GA in 1.30; -0 admits versions like v1.30.4-eks-….
+kubeVersion: ">=1.30.0-0"
 dependencies:
   - name: polaris
     version: "0.1.0"

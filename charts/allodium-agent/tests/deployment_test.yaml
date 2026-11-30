@@ -84,6 +84,37 @@ tests:
             name: SPARK_IMAGE_PULL_POLICY
             value: "Always"
 
+  - it: passes the imagePullSecrets names to the agent for the pods it creates
+    # A mirror that needs credentials must serve the Trino, Spark and tool
+    # pods the agent creates too, not only the agent's own pod. Names only.
+    set:
+      imagePullSecrets:
+        - name: a
+        - name: b
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IMAGE_PULL_SECRETS
+            value: "a,b"
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: a
+            - name: b
+
+  - it: renders no pull secrets for spawned pods by default
+    # No IMAGE_PULL_SECRETS env at all: the agent then renders its pods
+    # without imagePullSecrets, so running workloads are not restarted.
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IMAGE_PULL_SECRETS
+          any: true
+      - notExists:
+          path: spec.template.spec.imagePullSecrets
+
   - it: SPARK_SERVICE_ACCOUNT carries compute.sparkServiceAccount
     # spark-rbac.yaml names the driver ServiceAccount from the same value.
     set:

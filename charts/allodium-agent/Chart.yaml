@@ -4,3 +4,5 @@ description: Allodium Data Plane Agent — customer-cluster gRPC connector for h
 type: application
 version: 0.1.2
 appVersion: "latest"
+# The Spark admission policy's ValidatingAdmissionPolicy v1 is GA in 1.30; -0 admits v1.30.4-eks-….
+kubeVersion: ">=1.30.0-0"

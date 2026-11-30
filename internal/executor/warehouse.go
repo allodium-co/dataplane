@@ -774,10 +774,10 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, repl
 			"selector": map[string]any{"matchLabels": selector},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
-				"spec": map[string]any{
+				"spec": domain.WithImagePullSecrets(map[string]any{
 					"containers": []map[string]any{container},
 					"volumes":    append([]map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}}, volumes...),
-				},
+				}, e.cfg.ImagePullSecrets),
 			},
 		},
 	}
