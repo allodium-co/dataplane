@@ -530,6 +530,26 @@ func TestWarehouse_CatalogOnlyNeverVends(t *testing.T) {
 	}
 }
 
+// TestWarehouse_NoFileAdoptingProcedures pins that the warehouse never
+// enables Trino's add_files or register_table procedures, in either storage
+// mode. Both make a table's metadata list files it did not write, such as
+// another table's, and Polaris deletes every file a dropped table lists
+// when it purges, with the bucket-wide key in catalog-only mode. Trino ships
+// both disabled; this keeps them so.
+func TestWarehouse_NoFileAdoptingProcedures(t *testing.T) {
+	for _, vended := range []bool{true, false} {
+		cfg := testCfg()
+		cfg.WarehouseVendedCredentials = vended
+		props := newTestExecutor(cfg).whLakehouseProperties()
+		for _, line := range strings.Split(props, "\n") {
+			key, value, _ := strings.Cut(line, "=")
+			if strings.HasSuffix(strings.TrimSpace(key), "procedure.enabled") && strings.TrimSpace(value) != "false" {
+				t.Errorf("vended=%v: lakehouse.properties enables a procedure: %q", vended, line)
+			}
+		}
+	}
+}
+
 // TestStaticKeySecretRequiredWhereUsed pins which compute refuses to start
 // without the static-key Secret configured: a catalog-only warehouse and a
 // Spark cluster in either mode, but not a warehouse with vended credentials,

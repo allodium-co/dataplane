@@ -196,8 +196,10 @@ Polaris catalog, not by a second policy in the engine.
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino
 presents it to Polaris for the query's catalog calls, so your Polaris grants
-decide which tables each user can load through SQL. Reading a table's data
-needs `TABLE_READ_DATA`; metadata-only grants are not enough to query it. A
+decide which tables each user can load through SQL. With vended
+credentials (below), reading a table's data needs `TABLE_READ_DATA`, and
+metadata-only grants are not enough to query it, apart from the open gap
+described below. A
 write must commit while the user's token is still valid. The warehouses' own
 Polaris principal, which Trino needs to initialise the catalog, holds no
 grants: the data plane's bootstrap revokes any it finds on every install and
@@ -206,13 +208,35 @@ upgrade.
 By default the warehouses hold no storage key either. For each query,
 Polaris vends credentials scoped to the table, read-only unless the user may
 write it, so a user's grants decide which files they read as well as which
-tables they load. Trino renews those credentials near expiry with the
-warehouse's own principal, which holds no grants, so a single read that runs
-longer than the credentials' lifetime (about an hour) fails rather than
-continuing. Catalog-only mode, for object stores without STS, keeps a
+tables they load, apart from the open gap below. Trino renews those
+credentials near expiry with the warehouse's own principal, which holds no
+grants, so a single read that runs longer than the credentials' lifetime
+(about an hour) fails rather than continuing. Catalog-only mode, for object stores without STS, keeps a
 bucket-wide key in the warehouses: there Polaris still enforces which tables
 a user can load, but file reads are not scoped. Spark always holds a
 bucket-wide key and is not a boundary between users.
+
+A further gap is open today. A table commit can name files outside the
+table: Polaris checks the locations a commit sets, not the files its
+snapshots list. A user who can create and write a table in one namespace
+can commit a snapshot through the catalog route that lists another table's
+files. They need only those files' paths, which a metadata-only grant on
+the other table shows. What follows depends on the storage mode:
+
+- In catalog-only mode, the warehouses read those files with the
+  bucket-wide key, so the user can query the other table's data. If they
+  may also drop their own table, Polaris's purge deletes the listed files
+  with its own bucket-wide key, and the other table loses its data.
+- With vended credentials, the purge is scoped to the user's own table, and
+  the store refuses to delete the other table's files. Reads are refused
+  too, except that a warehouse can serve such files from its cache when
+  another user's query has just read them.
+
+Setting `drop_with_purge` to false removes the immediate delete in
+catalog-only mode, but not the read. Nor does it undo the commit, so
+maintenance on the user's table, such as `expire_snapshots` once its
+minimum retention has passed, may still reach those files. The gateway does
+not yet refuse such commits on the catalog route.
 
 The gateway also keeps Polaris's principals in step with your IdP: after
 verifying a request, its verifier creates the signed-in user's Polaris

@@ -346,7 +346,8 @@ table files.
   query, Polaris vends short-lived credentials scoped to the tables it
   reads: read-only for a user with `TABLE_READ_DATA`, read-write with write
   privileges. So a user's catalog grants decide which files they can read,
-  not only which tables they can load. Polaris gets those credentials
+  not only which tables they can load, apart from the known gap below.
+  Polaris gets those credentials
   through STS AssumeRole with `s3_access_key`. S3-compatible stores such as
   MinIO, RustFS and Ceph usually answer STS at `s3_endpoint` itself; if
   yours answers elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn`
@@ -361,6 +362,15 @@ table files.
   the warehouses read files with the bucket-wide `s3_access_key`, so file
   reads are not scoped per table or per user. `s3_sts_endpoint` and
   `s3_role_arn` are refused in this mode.
+
+A known gap, open today. A user who can create and write a table in one
+namespace, and who knows another table's file paths (a metadata-only grant
+on that table shows them), can point their own table at those files. In
+`catalog_only` mode they can then read that table's data, and if they may
+drop their own table, dropping it deletes the other table's files. In
+`vended` mode the store refuses both, except that a warehouse can serve
+such files from its cache when another user's query has just read them.
+See "Dropping tables and views" below.
 
 The Spark Connect clusters hold the bucket-wide key in both modes.
 
@@ -814,6 +824,17 @@ data plane. Who may drop what is still decided by Polaris grants
 data must never be deleted by the catalog. Polaris then refuses every DROP
 sent through a warehouse, including the ones dbt sends whenever it rebuilds
 a table, so tables and views can only be removed by an operator.
+
+A purge deletes every file the dropped table's metadata lists, wherever
+it lies. With `storage_credential_mode = "vended"`, Polaris deletes with
+credentials scoped to that table's location, so the object store refuses
+to delete any other table's files. With `catalog_only`, it deletes with
+the bucket-wide key. There, a user who has made their own table list
+another table's files (see "Storage credentials" above) deletes those
+files by dropping their table. Setting `drop_with_purge = false` removes
+that immediate delete, though not the read, and it also stops every DROP.
+Maintenance on the user's table, such as `expire_snapshots` once its
+minimum retention has passed, may still reach those files.
 
 To make one catalog differ from the rest, set its property
 `polaris.config.drop-with-purge.enabled` to `true` or `false` through the
