@@ -370,7 +370,7 @@ on that table shows them), can point their own table at those files. In
 drop their own table, dropping it deletes the other table's files. In
 `vended` mode the store refuses both, except that a warehouse can serve
 such files from its cache when another user's query has just read them.
-See "Dropping tables and views" below and `docs/TRUST-BOUNDARY.md`.
+See "Dropping tables and views" below.
 
 The Spark Connect clusters hold the bucket-wide key in both modes.
 

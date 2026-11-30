@@ -208,10 +208,10 @@ upgrade.
 By default the warehouses hold no storage key either. For each query,
 Polaris vends credentials scoped to the table, read-only unless the user may
 write it, so a user's grants decide which files they read as well as which
-tables they load, apart from the open gap below. Trino renews those credentials near expiry with the
-warehouse's own principal, which holds no grants, so a single read that runs
-longer than the credentials' lifetime (about an hour) fails rather than
-continuing. Catalog-only mode, for object stores without STS, keeps a
+tables they load, apart from the open gap below. Trino renews those
+credentials near expiry with the warehouse's own principal, which holds no
+grants, so a single read that runs longer than the credentials' lifetime
+(about an hour) fails rather than continuing. Catalog-only mode, for object stores without STS, keeps a
 bucket-wide key in the warehouses: there Polaris still enforces which tables
 a user can load, but file reads are not scoped. Spark always holds a
 bucket-wide key and is not a boundary between users.
