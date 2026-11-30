@@ -272,7 +272,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
 | `s3_sts_endpoint` | `""` (on AWS `https://sts.<s3_region>.amazonaws.com`, elsewhere STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
 | `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
-| `drop_with_purge` | `true` | Whether a DROP may purge, which is the only way SQL engines drop: `DROP TABLE` then deletes the table's files. `false` refuses every DROP sent through a warehouse. See "Dropping tables and views" below. |
+| `drop_with_purge` | `true` | Whether a `DROP TABLE` may purge, which is the only way SQL engines drop a table: it then deletes the table's files. `false` refuses every `DROP TABLE` sent through a warehouse; views can be dropped either way. See "Dropping tables and views" below. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes. |
 | `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
@@ -799,21 +799,24 @@ shows why, one pod per attempt; the Job and its pods are kept for a day.
 
 ## Dropping tables and views
 
-A SQL engine can drop a table or view only by asking Polaris to **purge**
-it: Trino asks to purge on every `DROP TABLE`, and Polaris drops a view only
-by purging its metadata. A purge of a table removes its catalog entry and
-then, in the background, deletes the table's data and metadata files with
-Polaris's own access to the bucket. They are gone for good: a dropped table
-cannot be restored from Iceberg snapshots or time travel. A dropped view's
-catalog entry goes, but Polaris leaves the view's small metadata file in
-the bucket.
+A SQL engine can drop a table only by asking Polaris to **purge** it: Trino
+asks to purge on every `DROP TABLE`. A purge of a table removes its catalog
+entry and then, in the background, deletes the table's data and metadata
+files with Polaris's own access to the bucket. They are gone for good: a
+dropped table cannot be restored from Iceberg snapshots or time travel.
 
-`drop_with_purge` (default `true`) allows purging for every catalog in the
-data plane. Who may drop what is still decided by Polaris grants
-(`TABLE_DROP`, `VIEW_DROP`, or `catalog_admin`). Set it to `false` if dropped
-data must never be deleted by the catalog. Polaris then refuses every DROP
-sent through a warehouse, including the ones dbt sends whenever it rebuilds
-a table, so tables and views can only be removed by an operator.
+Dropping a view does not depend on purging. Polaris removes the view's
+catalog entry and deletes its current metadata file. Metadata files left by
+earlier replacements of the view (`CREATE OR REPLACE VIEW` on an existing
+view) stay in the bucket; they hold the view's SQL text, never table data.
+
+`drop_with_purge` (default `true`) allows purging tables for every catalog
+in the data plane. Who may drop what is still decided by Polaris grants
+(`TABLE_DROP`, `VIEW_DROP`, or `catalog_admin`). Set it to `false` if
+dropped table data must never be deleted by the catalog. Polaris then
+refuses every `DROP TABLE` sent through a warehouse, including the ones dbt
+sends whenever it rebuilds a table, so tables can only be removed by an
+operator. Views can still be dropped through a warehouse.
 
 To make one catalog differ from the rest, set its property
 `polaris.config.drop-with-purge.enabled` to `true` or `false` through the
@@ -828,3 +831,37 @@ version number: module `0.1.0` is built and tested against charts `0.1.0`.
 Set `chart_version` to the same value as the module's `version`, and bump
 both together when you upgrade. Upgrade the cluster's `modules/crds` to the
 same version first (see "Cluster CRDs and upgrades").
+
+### Polaris upgrades
+
+The compute chart runs Polaris 1.9.1, whose catalog tables in Postgres are
+at schema version 6. Polaris does not migrate its own tables, so on every
+install and upgrade the chart's schema-bootstrap Job brings them to the
+version the new Polaris needs before the Polaris Deployment is rolled. The
+migration runs as Polaris's own Postgres role and in one transaction: if it
+fails, the tables stay as they were and the old Polaris keeps running. An
+apply that fails with `job is failed: <compute namespace>/polaris-schema-bootstrap`
+means this Job failed; `kubectl logs -n <compute namespace> -l job-name=polaris-schema-bootstrap --all-containers --prefix`
+shows why, for five minutes: then the failed Job is deleted. Two states
+refuse the upgrade on purpose:
+
+- tables older than schema version 4 (Polaris before 1.4), which this chart
+  cannot migrate;
+- tables newer than this Polaris uses, written by a newer Polaris: going
+  back to an older module version is not supported once a newer one has
+  run. Restore Postgres from a backup taken before that upgrade instead.
+
+Polaris refuses a user's request with `401` when the user's access token
+names a group that Polaris does not know as one of the user's principal
+roles. The auth gateway therefore gives every signed-in user a principal
+role for each group in their token whose name follows the
+`catalog_admin_group` rule (1 to 64 letters, digits, `.`, `_` and `-`,
+starting with a letter or digit, and none of `service_admin`, `ALL`,
+`trino-catalog-reader`, `spark-catalog-writer`), and Polaris ignores every
+other group in the token. A group whose name falls outside that rule
+therefore never carries catalog access: rename it in your IdP to use it in
+Polaris grants. A role the gateway creates holds no grants until someone
+grants it access. If a principal role of a group's name already exists and
+was not made for an IdP group (it lacks the `allodium.idp-group` property),
+the gateway never assigns it, since that would hand its grants to the group,
+and Polaris then refuses that group's members: rename the role or the group.

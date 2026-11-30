@@ -19,9 +19,11 @@ type fakeStore struct {
 	mu         sync.Mutex
 	principals map[string]bool
 	managed    []string
-	assigned   map[string][]string
-	errs       map[string]error
-	calls      []string
+	// unmanaged are principal roles that exist without the managed mark.
+	unmanaged []string
+	assigned  map[string][]string
+	errs      map[string]error
+	calls     []string
 	// block, when set, holds EnsurePrincipal until it is closed.
 	block chan struct{}
 }
@@ -55,7 +57,25 @@ func (f *fakeStore) ManagedRoles(_ context.Context) ([]string, error) {
 	if err := f.record("ManagedRoles"); err != nil {
 		return nil, err
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return slices.Clone(f.managed), nil
+}
+
+func (f *fakeStore) CreateManagedRole(_ context.Context, name string) (bool, error) {
+	if err := f.record("CreateManagedRole", name); err != nil {
+		return false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case slices.Contains(f.managed, name):
+		return false, nil
+	case slices.Contains(f.unmanaged, name):
+		return false, ErrRoleNotManaged
+	}
+	f.managed = append(f.managed, name)
+	return true, nil
 }
 
 func (f *fakeStore) AssignedRoles(_ context.Context, principal string) ([]string, error) {
@@ -184,26 +204,128 @@ func TestIdentitySyncGroupRemoved(t *testing.T) {
 	wantCalls(t, store.rolesOf("user-42"), "analysts")
 }
 
-func TestIdentitySyncUnknownGroupIgnored(t *testing.T) {
+// Polaris refuses a token naming a role the principal does not hold, so a
+// group with no role gets a managed one, once however often it repeats, and
+// is assigned it.
+func TestIdentitySyncCreatesRoleForGroup(t *testing.T) {
 	store := newFakeStore("analysts")
 	s := newTestSync(t, store, &fakeClock{t: now})
 
-	mustSync(t, s, "user-42", "analysts", "marketing")
+	mustSync(t, s, "user-42", "marketing", "analysts", "marketing")
 
-	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 analysts")
+	wantCalls(t, store.takeCalls(),
+		"EnsurePrincipal user-42",
+		"ManagedRoles",
+		"CreateManagedRole marketing",
+		"AssignedRoles user-42",
+		"AssignRole user-42 analysts",
+		"AssignRole user-42 marketing",
+	)
+	wantCalls(t, store.rolesOf("user-42"), "analysts", "marketing")
+}
+
+// Another replica created the group's role after this one listed the
+// managed roles: creating it finds it marked, and it is assigned.
+func TestIdentitySyncAssignsRoleCreatedElsewhere(t *testing.T) {
+	store := newFakeStore("analysts")
+	s := newTestSync(t, store, &fakeClock{t: now})
+	mustSync(t, s, "user-42", "analysts")
+	store.mu.Lock()
+	store.managed = append(store.managed, "marketing")
+	store.mu.Unlock()
+	store.takeCalls()
+
+	mustSync(t, s, "user-43", "marketing")
+
+	wantCalls(t, store.takeCalls(),
+		"EnsurePrincipal user-43",
+		"CreateManagedRole marketing",
+		"AssignedRoles user-43",
+		"AssignRole user-43 marketing",
+	)
+}
+
+// A group named like an unmarked role is never given that role, which would
+// hand it the role's grants. The sync still succeeds for the other groups;
+// Polaris then refuses the token.
+func TestIdentitySyncNeverAssignsUnmarkedRoleOfGroup(t *testing.T) {
+	store := newFakeStore("analysts")
+	store.unmanaged = []string{"engine_trino"}
+	s := newTestSync(t, store, &fakeClock{t: now})
+
+	mustSync(t, s, "user-42", "analysts", "engine_trino")
+
+	calls := store.takeCalls()
+	if countCalls(calls, "CreateManagedRole engine_trino") != 1 {
+		t.Fatalf("store calls = %q, want one attempt to create the group's role", calls)
+	}
+	wantCalls(t, writes(calls), "AssignRole user-42 analysts")
+	if slices.Contains(store.managed, "engine_trino") {
+		t.Fatal("the unmarked role was marked")
+	}
+}
+
+// Groups Polaris's mapper ignores get no role and no assignment.
+func TestIdentitySyncIgnoresInvalidGroups(t *testing.T) {
+	invalid := []string{
+		"ALL", "service_admin", "trino-catalog-reader", "spark-catalog-writer",
+		"/eng", "", "-eng", ".eng", "data eng", "eng/ops", strings.Repeat("a", 65),
+	}
+	store := newFakeStore("analysts")
+	s := newTestSync(t, store, &fakeClock{t: now})
+
+	mustSync(t, s, "user-42", append([]string{"analysts"}, invalid...)...)
+
+	wantCalls(t, store.takeCalls(),
+		"EnsurePrincipal user-42",
+		"ManagedRoles",
+		"AssignedRoles user-42",
+		"AssignRole user-42 analysts",
+	)
+	wantCalls(t, store.managed, "analysts")
 }
 
 // A token can neither grant nor take away a role the IdP does not manage,
 // even when a group carries the role's name.
 func TestIdentitySyncNeverTouchesUnmanagedRoles(t *testing.T) {
 	store := newFakeStore("analysts")
+	store.unmanaged = []string{"service_admin", "engine_trino"}
 	store.assigned["user-42"] = []string{"service_admin", "engine_trino", "analysts"}
 	s := newTestSync(t, store, &fakeClock{t: now})
 
-	mustSync(t, s, "user-42", "service_admin", "catalog_admin")
+	mustSync(t, s, "user-42", "service_admin", "engine_trino")
 
 	wantCalls(t, writes(store.takeCalls()), "RevokeRole user-42 analysts")
 	wantCalls(t, store.rolesOf("user-42"), "engine_trino", "service_admin")
+}
+
+// A role the sync created is managed from then on, without waiting for the
+// cached managed-role list to expire: it is not created again, and it is
+// revoked once its group leaves the token.
+func TestIdentitySyncCreatedRoleIsManagedAtOnce(t *testing.T) {
+	store := newFakeStore("analysts")
+	s := newTestSync(t, store, &fakeClock{t: now})
+	mustSync(t, s, "user-42", "analysts", "marketing")
+	store.takeCalls()
+
+	mustSync(t, s, "user-43", "marketing")
+	wantCalls(t, store.takeCalls(), "EnsurePrincipal user-43", "AssignedRoles user-43", "AssignRole user-43 marketing")
+
+	mustSync(t, s, "user-42", "analysts")
+	wantCalls(t, store.takeCalls(), "AssignedRoles user-42", "RevokeRole user-42 marketing")
+	wantCalls(t, store.rolesOf("user-42"), "analysts")
+}
+
+// A managed-role list a failed sync dropped while another sync was creating
+// a role stays dropped, so the next sync reads the whole list from the store.
+func TestIdentitySyncAddManagedLeavesDroppedListDropped(t *testing.T) {
+	s := newTestSync(t, newFakeStore(), &fakeClock{t: now})
+
+	s.addManaged([]string{"marketing"})
+
+	if s.managedOK || s.managed != nil {
+		t.Fatalf("a dropped list was revived: %v (cached %v)", s.managed, s.managedOK)
+	}
 }
 
 func TestIdentitySyncNoGroupsRevokesManagedRoles(t *testing.T) {
@@ -220,7 +342,7 @@ func TestIdentitySyncNoGroupsRevokesManagedRoles(t *testing.T) {
 // returned, and the caches are emptied, so the next call asks the store for
 // everything again.
 func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
-	for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "AssignedRoles", "AssignRole", "RevokeRole"} {
+	for _, method := range []string{"EnsurePrincipal", "ManagedRoles", "CreateManagedRole", "AssignedRoles", "AssignRole", "RevokeRole"} {
 		t.Run(method, func(t *testing.T) {
 			store := newFakeStore("analysts", "engineers")
 			store.assigned["user-42"] = []string{"engineers"} // to revoke
@@ -228,12 +350,14 @@ func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
 			store.errs[method] = outage
 			s := newTestSync(t, store, &fakeClock{t: now})
 
-			err := s.Sync(context.Background(), "user-42", []string{"analysts"})
+			err := s.Sync(context.Background(), "user-42", []string{"analysts", "marketing"})
 			if !errors.Is(err, outage) {
 				t.Fatalf("Sync error = %v, want the store's error wrapped", err)
 			}
-			if strings.Contains(err.Error(), "user-42") || strings.Contains(err.Error(), "analysts") {
-				t.Fatalf("error names the subject or groups: %v", err)
+			for _, name := range []string{"user-42", "analysts", "marketing"} {
+				if strings.Contains(err.Error(), name) {
+					t.Fatalf("error names the subject or groups: %v", err)
+				}
 			}
 			if len(s.principals) != 0 || s.managedOK {
 				t.Fatalf("a failed sync left the caches: principals %v, managed roles cached %v", s.principals, s.managedOK)
@@ -241,11 +365,11 @@ func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
 
 			delete(store.errs, method)
 			store.takeCalls()
-			mustSync(t, s, "user-42", "analysts")
+			mustSync(t, s, "user-42", "analysts", "marketing")
 			if calls := store.takeCalls(); len(calls) < 2 || calls[0] != "EnsurePrincipal user-42" || calls[1] != "ManagedRoles" {
 				t.Fatalf("retry after a failure calls = %q, want it to start from the store", calls)
 			}
-			wantCalls(t, store.rolesOf("user-42"), "analysts")
+			wantCalls(t, store.rolesOf("user-42"), "analysts", "marketing")
 		})
 	}
 }
@@ -336,8 +460,8 @@ func TestIdentitySyncSubjectsAreIndependent(t *testing.T) {
 	wantCalls(t, store.rolesOf("user-43"), "analysts")
 }
 
-// Polaris activates every assigned role when a token activates none, so
-// [] then [finance] then [] must revoke finance on the second [].
+// A group's grants reach only its current members, so [] then [finance]
+// then [] must revoke finance on the second [].
 func TestIdentitySyncEmptyGroupsAfterGrantRevokes(t *testing.T) {
 	store := newFakeStore("finance")
 	s := newTestSync(t, store, &fakeClock{t: now})
@@ -416,40 +540,44 @@ func TestIdentitySyncEnsurePrincipalCachedForTTL(t *testing.T) {
 }
 
 // ManagedRoles runs once within the TTL, for every subject, again after it,
-// and again after a store error. A stale list only delays honouring a newly
-// managed role until the TTL ends.
+// and again after a store error. A stale list only keeps honouring a role
+// just unmarked until the TTL ends.
 func TestIdentitySyncManagedRolesCachedForTTL(t *testing.T) {
-	store := newFakeStore("analysts")
+	store := newFakeStore("analysts", "finance")
 	clock := &fakeClock{t: now}
 	s := newTestSync(t, store, clock)
 
 	mustSync(t, s, "user-42", "analysts", "finance")
-	store.managed = append(store.managed, "finance") // marked managed now
+	store.mu.Lock()
+	store.managed, store.unmanaged = []string{"analysts"}, []string{"finance"} // unmarked now
+	store.mu.Unlock()
 	clock.advance(DefaultIdentitySyncTTL - time.Second)
 	mustSync(t, s, "user-43", "analysts", "finance")
 	calls := store.takeCalls()
 	if n := countCalls(calls, "ManagedRoles"); n != 1 {
 		t.Fatalf("ManagedRoles ran %d times within the TTL, want 1", n)
 	}
-	wantCalls(t, writes(calls), "AssignRole user-42 analysts", "AssignRole user-43 analysts")
+	wantCalls(t, writes(calls),
+		"AssignRole user-42 analysts", "AssignRole user-42 finance",
+		"AssignRole user-43 analysts", "AssignRole user-43 finance")
 
 	clock.advance(time.Second)
-	mustSync(t, s, "user-42", "analysts", "finance")
+	mustSync(t, s, "user-44", "analysts", "finance")
 	calls = store.takeCalls()
 	if n := countCalls(calls, "ManagedRoles"); n != 1 {
 		t.Fatalf("ManagedRoles ran %d times after the TTL, want 1", n)
 	}
-	wantCalls(t, writes(calls), "AssignRole user-42 finance")
+	wantCalls(t, writes(calls), "AssignRole user-44 analysts")
 
-	store.errs["RevokeRole"] = errors.New("polaris: 503 Service Unavailable")
-	if err := s.Sync(context.Background(), "user-42", []string{"analysts"}); err == nil {
+	store.errs["AssignRole"] = errors.New("polaris: 503 Service Unavailable")
+	if err := s.Sync(context.Background(), "user-45", []string{"analysts"}); err == nil {
 		t.Fatal("Sync succeeded despite the store error")
 	}
-	delete(store.errs, "RevokeRole")
+	delete(store.errs, "AssignRole")
 	if n := countCalls(store.takeCalls(), "ManagedRoles"); n != 0 {
 		t.Fatalf("ManagedRoles ran %d times with the list cached, want 0", n)
 	}
-	mustSync(t, s, "user-42", "analysts")
+	mustSync(t, s, "user-45", "analysts")
 	if n := countCalls(store.takeCalls(), "ManagedRoles"); n != 1 {
 		t.Fatalf("ManagedRoles ran %d times after a store error, want 1", n)
 	}

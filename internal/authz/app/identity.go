@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sync"
 	"time"
@@ -15,15 +16,16 @@ import (
 // IdentityStore is the catalog's record of principals and their principal
 // role assignments.
 //
-// It exists only because Polaris 1.5 authorizes nothing but principals stored
-// in Polaris, through their principal-role assignments: the groups in a
-// verified token grant nothing by themselves. Remove the sync and this port
-// once Polaris authorizes principals from the token.
+// It exists only because Polaris authorizes nothing but principals stored in
+// Polaris, through their principal-role assignments: the groups in a verified
+// token grant nothing by themselves. Remove the sync and this port once
+// Polaris authorizes principals from the token.
 //
-// An implementation needs Polaris's service_admin role, because Polaris 1.5
-// has no narrower privilege for managing principals and their roles. Only
-// roles the implementation reports from ManagedRoles are ever assigned or
-// revoked through it; every other assignment is left as it is.
+// An implementation needs Polaris's service_admin role, because Polaris has
+// no narrower privilege for managing principals and their roles. Only roles
+// the implementation reports from ManagedRoles are ever assigned or revoked
+// through it, and CreateManagedRole only ever creates such roles; every other
+// role and assignment is left as it is.
 //
 // Errors are logged, so they must not carry the store's own credential.
 type IdentityStore interface {
@@ -33,6 +35,11 @@ type IdentityStore interface {
 	// ManagedRoles returns the names of the principal roles marked as
 	// managed by the IdP. How a role is marked is the store's concern.
 	ManagedRoles(ctx context.Context) ([]string, error)
+	// CreateManagedRole creates principal role name, marked as managed and
+	// with no grants, and reports whether it did. A role that already exists
+	// is false when it is marked, and ErrRoleNotManaged when it is not; an
+	// unmarked role is never marked by it.
+	CreateManagedRole(ctx context.Context, name string) (bool, error)
 	// AssignedRoles returns the names of every principal role assigned to
 	// the principal, managed or not.
 	AssignedRoles(ctx context.Context, principal string) ([]string, error)
@@ -41,6 +48,37 @@ type IdentityStore interface {
 	// RevokeRole revokes role from principal. It is idempotent: a role that
 	// is not assigned is success.
 	RevokeRole(ctx context.Context, principal, role string) error
+}
+
+// ErrRoleNotManaged is IdentityStore.CreateManagedRole's answer for a
+// principal role that exists and is not marked as managed by the IdP.
+var ErrRoleNotManaged = errors.New("identity sync: the principal role exists and is not managed")
+
+// groupNamePattern and reservedGroupNames are the one rule for which IdP
+// groups may stand for a principal role, applied by the identity sync and by
+// the gateway's groups endpoint alike.
+//
+// The Polaris chart's OIDC principal-roles mapper filters the token's groups
+// with a regular expression that must stay equal to this rule. Polaris turns
+// each group the filter passes into a requested PRINCIPAL_ROLE:<group> and
+// refuses the whole token when one of them is not granted, and the sync
+// grants only the groups this rule passes. A group the filter passes and this
+// rule rejects would lock its members out of the catalog; a group this rule
+// passes and the filter drops would be assigned and never activated.
+var groupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// reservedGroupNames are the Polaris and chart principal roles the Polaris
+// chart refuses as catalog.adminGroup. A group of one of these names would
+// share that role's name, and so its grants; and the Polaris bootstrap deletes
+// trino-catalog-reader wherever it finds it, which would take the group's
+// role with it.
+var reservedGroupNames = []string{"service_admin", "ALL", "trino-catalog-reader", "spark-catalog-writer"}
+
+// ValidGroupName reports whether name may name an IdP group's principal
+// role: the shape the data-plane module accepts for catalog_admin_group,
+// and none of reservedGroupNames.
+func ValidGroupName(name string) bool {
+	return groupNamePattern.MatchString(name) && !slices.Contains(reservedGroupNames, name)
 }
 
 // DefaultIdentitySyncTTL is how long a principal is trusted to exist, and the
@@ -54,25 +92,39 @@ const DefaultIdentitySyncTTL = 5 * time.Minute
 const maxIdentitySyncEntries = 10_000
 
 // IdentitySync makes the catalog principal named by a token's subject exist
-// and hold exactly the managed principal roles named by its groups.
+// and hold exactly the managed principal roles named by its groups, and makes
+// every group that passes ValidGroupName such a role.
+//
+// Polaris turns each group in a token into a requested principal role and
+// answers 401 when any requested role is not assigned to the principal. So a
+// group with no role is given one: the sync creates it, marked as managed and
+// with no grants, which grants nothing until someone grants the role
+// something. A group whose name belongs to a principal role that is not
+// marked is never assigned, since that would hand the role's grants to
+// whoever is in the group; the sync leaves it out and succeeds, and Polaris
+// then refuses that user's token, which fails closed. Groups that fail
+// ValidGroupName are ignored, as Polaris's mapper ignores them.
 //
 // Every sync reads the principal's assignments from the store and applies
-// the diff; whether a subject is in sync is never cached. Polaris activates
-// every role assigned to a principal when a token activates none, so the
-// assignments must match the current token, and the gateway runs several
-// replicas, each with its own IdentitySync: any of them can change a
-// principal's assignments behind another's back, so no replica's memory of
-// "this subject is in sync" can be trusted. The cost is one read of the
-// assignments per synced request: each catalog request and each warehouse
-// statement.
+// the diff; whether a subject is in sync is never cached. Roles that left
+// the token are revoked, so a group's grants reach exactly its current
+// members, and the gateway runs several replicas, each with its own
+// IdentitySync: any of them can change a principal's assignments behind
+// another's back, so no replica's memory of "this subject is in sync" can be
+// trusted. The cost is one read of the assignments per synced request: each
+// catalog request and each warehouse statement.
 //
 // Only facts that are safe when stale are cached per replica, for the TTL:
 //   - principals known to exist, so EnsurePrincipal is skipped for them. Any
 //     failed sync forgets its subject, so a principal deleted out of band is
 //     recreated on the subject's next request.
-//   - the managed-role list. Any failed sync drops it. A stale list only
-//     delays honouring a role newly marked as managed, or keeps honouring one
-//     just unmarked, for up to the TTL.
+//   - the managed-role list, with the roles this replica's syncs created or
+//     found marked added to it. Any failed sync drops it. A stale list only
+//     costs a redundant CreateManagedRole for a role marked elsewhere, or
+//     keeps honouring a role just unmarked, for up to the TTL.
+//
+// Creating a group's role can race across replicas; the loser finds the role
+// marked, which is the same outcome.
 //
 // Syncs of one subject on one replica never interleave. Across replicas they
 // can: the same user sending two tokens with different groups at the same
@@ -90,7 +142,8 @@ type IdentitySync struct {
 	// that stops being trusted.
 	principals map[string]time.Time
 	// managed is the cached managed-role list, valid while managedOK is set
-	// and until managedExpiry. Never modified once stored.
+	// and until managedExpiry. Never modified once stored: adding a role
+	// stores a new slice.
 	managed       []string
 	managedOK     bool
 	managedExpiry time.Time
@@ -218,16 +271,22 @@ func (c *syncCall) settled(ctx context.Context) error {
 	}
 }
 
-// reconcile reads the principal's assignments from the store and applies the
-// diff. The assignments are read fresh every time; only the principal's
-// existence and the managed-role list may come from the caches.
+// reconcile creates the roles groups lack, reads the principal's assignments
+// from the store and applies the diff. The assignments are read fresh every
+// time; only the principal's existence and the managed-role list may come
+// from the caches.
 func (s *IdentitySync) reconcile(ctx context.Context, subject string, groups []string) error {
+	groups = slices.DeleteFunc(slices.Clone(groups), func(g string) bool { return !ValidGroupName(g) })
 	if err := s.ensurePrincipal(ctx, subject); err != nil {
 		return fmt.Errorf("identity sync: ensure principal: %w", err)
 	}
 	managed, err := s.managedRoles(ctx)
 	if err != nil {
 		return fmt.Errorf("identity sync: list managed roles: %w", err)
+	}
+	managed, err = s.ensureGroupRoles(ctx, groups, managed)
+	if err != nil {
+		return fmt.Errorf("identity sync: create group role: %w", err)
 	}
 	assigned, err := s.store.AssignedRoles(ctx, subject)
 	if err != nil {
@@ -313,6 +372,53 @@ func (s *IdentitySync) cachedManaged() ([]string, bool) {
 	return nil, false
 }
 
+// ensureGroupRoles creates a managed role for each of groups that has none
+// in managed, and returns managed with every role it created or found marked
+// added. A group whose role exists unmarked is left out, so it is never
+// assigned. Any other store error is returned.
+func (s *IdentitySync) ensureGroupRoles(ctx context.Context, groups, managed []string) ([]string, error) {
+	var added []string
+	for _, g := range missingRoles(groups, managed) {
+		_, err := s.store.CreateManagedRole(ctx, g)
+		if errors.Is(err, ErrRoleNotManaged) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		added = append(added, g)
+	}
+	if len(added) == 0 {
+		return managed, nil
+	}
+	s.addManaged(added)
+	return append(slices.Clone(managed), added...), nil
+}
+
+// missingRoles is the sorted, de-duplicated groups not in managed.
+func missingRoles(groups, managed []string) []string {
+	return difference(setOf(groups), setOf(managed))
+}
+
+// addManaged adds names to the cached managed-role list, so later syncs on
+// this replica treat them as managed without waiting for the TTL. A list
+// dropped by a failed sync meanwhile stays dropped: the next sync reads it
+// from the store, where the roles are.
+func (s *IdentitySync) addManaged(names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.managedOK {
+		return
+	}
+	merged := slices.Clone(s.managed)
+	for _, n := range names {
+		if !slices.Contains(merged, n) {
+			merged = append(merged, n)
+		}
+	}
+	s.managed = merged
+}
+
 // apply makes the writes. Revocations go before assignments, so a sync that
 // fails part-way leaves the principal with fewer roles, not more.
 func (s *IdentitySync) apply(ctx context.Context, subject string, assign, revoke []string) error {
@@ -330,8 +436,8 @@ func (s *IdentitySync) apply(ctx context.Context, subject string, assign, revoke
 }
 
 // roleChanges is the diff restricted to managed roles. desired is the groups
-// that name a managed role, current the managed roles assigned; a group with
-// no managed role and an unmanaged assignment are both outside the diff, so
+// that name a managed role, current the managed roles assigned; a group whose
+// role is not managed and an unmanaged assignment are both outside the diff, so
 // a token can never grant or take away a role the IdP does not manage. Both
 // results are sorted, for a deterministic order of writes.
 func roleChanges(groups, managed, assigned []string) (assign, revoke []string) {

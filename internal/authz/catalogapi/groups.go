@@ -7,8 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"slices"
+
+	"github.com/allodium-co/dataplane/internal/authz/app"
 )
 
 // GroupsPath lists and creates the principal roles that stand for IdP
@@ -19,20 +20,11 @@ const GroupsPath = "/api/allodium/v1/groups"
 // maxGroupBodyBytes caps a create request, which holds one name.
 const maxGroupBodyBytes = 4 << 10
 
-var groupNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-
-// reservedGroupNames are the Polaris and chart principal roles the Polaris
-// chart refuses as catalog.adminGroup. A group of one of these names would
-// share that role's name, and so its grants; and the Polaris bootstrap deletes
-// trino-catalog-reader wherever it finds it, which would take the group's
-// role with it.
-var reservedGroupNames = []string{"service_admin", "ALL", "trino-catalog-reader", "spark-catalog-writer"}
-
 // ValidGroupName reports whether name may name an IdP group's principal
-// role: the shape the data-plane module accepts for catalog_admin_group,
-// and none of reservedGroupNames.
+// role. It is app.ValidGroupName, so the groups endpoint creates exactly the
+// roles the identity sync would create for a token's groups.
 func ValidGroupName(name string) bool {
-	return groupNamePattern.MatchString(name) && !slices.Contains(reservedGroupNames, name)
+	return app.ValidGroupName(name)
 }
 
 // ErrRoleNotManaged is GroupDirectory.CreateManagedRole's answer for a

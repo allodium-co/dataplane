@@ -121,6 +121,14 @@ persistence:
     passwordSecret: ""
     # password: plain-text fallback for local dev only. Never commit real passwords.
     password: ""
+    # The psql client the schema-bootstrap Job uses to create polaris_schema
+    # and migrate its tables before Polaris starts. The storage chart runs
+    # this image for Postgres itself, so nodes usually have it already; any
+    # image with psql 14 or newer works.
+    clientImage:
+      repository: postgres
+      tag: "14"
+      pullPolicy: IfNotPresent
 
 # -----------------------------------------------------------------------
 # OIDC — let Polaris validate the tenant issuer's user access tokens itself.
@@ -135,12 +143,17 @@ persistence:
 #
 # A user token maps to the Polaris principal named by its `sub` claim, and its
 # `groups` claim (array of strings) maps one-to-one to PRINCIPAL_ROLE:<group>.
-# Polaris activates the roles that are both granted to that principal and
-# present in the token. A group named exactly ALL is ignored: Polaris reads
-# PRINCIPAL_ROLE:ALL as "every granted role", which would break that rule.
-# Caveat (Polaris 1.5 behaviour): when that intersection is empty (no groups,
-# or none of them granted), Polaris activates EVERY role granted to the
-# principal, so a principal's grants must never exceed what its groups allow.
+# Polaris activates exactly the roles the token requests, and only if every
+# one of them is granted to that principal: a request for a role the
+# principal does not hold is refused with 401, and a token that requests no
+# role activates none. So only groups the browser auth gateway's identity
+# sync turns into granted principal roles may reach Polaris: a group passes
+# when its name follows the gateway's group-role rule (1-64 letters, digits,
+# '.', '_' and '-', starting with a letter or digit) and is none of
+# service_admin, ALL, trino-catalog-reader and spark-catalog-writer. Every
+# other group is dropped before mapping, so it neither grants anything nor
+# fails the request. ALL matters most: Polaris reads PRINCIPAL_ROLE:ALL as
+# "every granted role".
 # The principals themselves are created elsewhere; a token whose `sub` names
 # no principal is rejected.
 #
@@ -208,7 +221,7 @@ spark:
 # compute umbrella mounts into the verifier container only.
 #
 # This principal holds service_admin, i.e. full Polaris administration.
-# Polaris 1.5 has no narrower grant for managing principals (its grants API
+# Polaris has no narrower grant for managing principals (its grants API
 # covers catalog roles only), so this is a bridge, to be removed once Polaris
 # authorizes principals from the user's own token. It is still not root:
 # Polaris generates its credential, it rotates independently, and its calls
@@ -221,12 +234,14 @@ identitySync:
     clientId: gateway-identity-sync
 
 # -----------------------------------------------------------------------
-# Whether a DROP may purge: remove the catalog entry and delete the dropped
-# table's files (a view's metadata file is left in the bucket). Polaris's
-# own default refuses that, and SQL engines cannot drop any other way: Trino
-# asks to purge on every DROP TABLE, and Polaris drops a view only by
-# purging its metadata. So with false, nothing can be dropped through a
-# warehouse. Who may drop is decided by Polaris grants either way.
+# Whether a DROP TABLE may purge: remove the catalog entry and delete the
+# dropped table's files. Polaris's own default refuses that, and Trino asks
+# to purge on every DROP TABLE, so with false no table can be dropped
+# through a warehouse. Views do not depend on this: Polaris drops a view
+# either way and, by its own PURGE_VIEW_METADATA_ON_DROP default, deletes
+# the view's current metadata file with it. Metadata files that an earlier
+# replacement of the view left behind stay in the bucket. Who may drop is
+# decided by Polaris grants either way.
 # Realm-wide: a single catalog overrides it with its own property
 # polaris.config.drop-with-purge.enabled, which the bootstrap job never
 # writes, so an override survives upgrades.

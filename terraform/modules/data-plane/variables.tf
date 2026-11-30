@@ -494,9 +494,9 @@ variable "catalog_admin_group" {
 }
 
 # What a DROP does to your data is your policy; the default is what SQL
-# engines need to drop anything at all.
+# engines need to drop a table at all.
 variable "drop_with_purge" {
-  description = "Whether a DROP may purge: remove the catalog entry and delete the dropped table's files. SQL engines drop no other way. true: tables and views can be dropped through a warehouse (and by dbt, which drops on every table rebuild), and a dropped table's files are deleted. false: Polaris refuses every DROP that asks to purge, which is every DROP Trino sends, so nothing can be dropped through SQL. Who may drop is decided by Polaris grants either way. One catalog can override it with its own property polaris.config.drop-with-purge.enabled (see README.md)."
+  description = "Whether a DROP TABLE may purge: remove the catalog entry and delete the dropped table's files. Trino asks to purge on every DROP TABLE, so false makes Polaris refuse every DROP TABLE sent through a warehouse (and dbt, which drops on every table rebuild, fails). Views are not affected: a DROP VIEW always works and deletes the view's current metadata file. Who may drop is decided by Polaris grants either way. One catalog can override it with its own property polaris.config.drop-with-purge.enabled (see README.md)."
   type        = bool
   default     = true
   nullable    = false

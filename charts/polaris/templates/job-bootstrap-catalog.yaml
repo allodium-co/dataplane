@@ -533,7 +533,7 @@ spec:
               # Identity-sync principal for the browser gateway's verifier, which
               # creates each signed-in user's Polaris principal and sets its
               # principal-role assignments. It holds service_admin, full Polaris
-              # administration: Polaris 1.5 offers no narrower grant for managing
+              # administration: Polaris offers no narrower grant for managing
               # principals (its grants API covers catalog roles only). This is a
               # bridge, to be removed once Polaris authorizes principals from the
               # user's own token. It is still not root: Polaris generates its

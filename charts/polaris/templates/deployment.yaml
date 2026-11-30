@@ -189,18 +189,22 @@ spec:
             # unset: Polaris principal ids are its own, not the IdP's.
             - name: POLARIS_OIDC_PRINCIPAL_MAPPER_NAME_CLAIM_PATH
               value: "sub"
-            # A group named exactly ALL is dropped before mapping. Mapped, it
-            # would become PRINCIPAL_ROLE:ALL, which Polaris treats as "activate
-            # every role granted to the principal", breaking the rule that only
-            # roles present in the current token are active. Polaris keeps the
-            # roles this regex matches, as a full match (String.matches).
-            # This does not cover an empty result: Polaris 1.5 then activates
-            # every granted role anyway (see oidc in values.yaml).
+            # Polaris keeps the groups this regex fully matches (Java
+            # String.matches on the raw group, before mapping) and drops the
+            # rest. It refuses with 401 a token that requests a role not
+            # granted to the principal, so the filter passes exactly the
+            # groups the gateway's identity sync creates and assigns a
+            # principal role for: the gateway's group-role name rule, minus
+            # its reserved names. The two must stay equal: a group this
+            # passes and the sync does not grant locks its members out of
+            # the catalog. Among the reserved names, ALL would become
+            # PRINCIPAL_ROLE:ALL, which Polaris reads as "every role granted
+            # to the principal"; the others are Polaris's and the engines'
+            # own roles, never a group's.
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER
-              value: "^(?!ALL$).*$"
-            # Every other group becomes PRINCIPAL_ROLE:<group>, the form
-            # Polaris activates. Polaris then drops any role that is not
-            # granted to the principal.
+              value: "^(?!(?:service_admin|ALL|trino-catalog-reader|spark-catalog-writer)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+            # Each group that passes becomes PRINCIPAL_ROLE:<group>, the form
+            # Polaris activates.
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REGEX
               value: "^.*$"
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT

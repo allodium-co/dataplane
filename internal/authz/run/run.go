@@ -27,7 +27,7 @@ import (
 // The adapter cannot assert these itself without importing the use case, so
 // the composition root, which imports both, does.
 var (
-	_ app.IdentityStore           = (*polaris.Client)(nil)
+	_ app.IdentityStore           = identityStore{}
 	_ app.CatalogDirectory        = catalogDirectory{}
 	_ catalogapi.GroupDirectory   = groupDirectory{}
 	_ catalogapi.TokenGroups      = (*catalogapi.Verifier)(nil)
@@ -36,6 +36,19 @@ var (
 	_ app.ToolSessionStore        = (*toolstore.Store)(nil)
 	_ activityapi.Source          = (*app.Checker)(nil)
 )
+
+// identityStore is the Polaris client as an app.IdentityStore.
+type identityStore struct {
+	*polaris.Client
+}
+
+func (s identityStore) CreateManagedRole(ctx context.Context, name string) (bool, error) {
+	created, err := s.Client.CreateManagedRole(ctx, name)
+	if errors.Is(err, polaris.ErrRoleNotManaged) {
+		return false, app.ErrRoleNotManaged
+	}
+	return created, err
+}
 
 // catalogDirectory is the Polaris client as an app.CatalogDirectory: the
 // same client, and so the same cached service token, as the identity sync.
@@ -257,7 +270,7 @@ func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, token
 	if err != nil {
 		return nil, wrap("AUTHZ_POLARIS_URL", err)
 	}
-	sync, err := app.NewIdentitySync(client, cfg.TTL, nil)
+	sync, err := app.NewIdentitySync(identityStore{client}, cfg.TTL, nil)
 	if err != nil {
 		return nil, wrap("AUTHZ_IDENTITY_SYNC_TTL", err)
 	}

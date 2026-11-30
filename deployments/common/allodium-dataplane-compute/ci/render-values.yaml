@@ -12,7 +12,9 @@
 # ci/agent-only-values.yaml renders the agent with both at the chart's
 # defaults (the in-cluster ingress address, no CA). It sets the checksums
 # of the polaris and query-log writer roles' passwords, which the module
-# always passes, so the render covers their pod-template annotations.
+# always passes, so the render covers their pod-template annotations. It
+# sets Polaris's relational-jdbc persistence, which the module always uses,
+# so the render covers the schema Job that creates and migrates its schema.
 # Placeholder values.
 allodium-agent:
   enabled: true
@@ -47,7 +49,10 @@ polaris:
       name: control-plane-ca
       key: ca.crt
   persistence:
+    type: relational-jdbc
     postgres:
+      host: postgres.render-check-storage.svc.cluster.local
+      passwordSecret: polaris-db-secret
       passwordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 
 queryLog:
