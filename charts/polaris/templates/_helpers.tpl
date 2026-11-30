@@ -91,10 +91,14 @@ already wrote the database (a downgrade).
 Polaris's role owns its database and every table the bootstrap created, so no
 step needs a superuser. psql runs it as one statement batch, so a failed step
 leaves the database as it was.
+
+It reaches psql through a container command, where Kubernetes reads $(NAME)
+as a variable and $$ as an escaped $. So the function body is quoted with a
+named tag, $migrate$, never $$, and nothing here may contain $$ or $(.
 */}}
 {{- define "polaris.schemaSQL" -}}
 CREATE SCHEMA IF NOT EXISTS polaris_schema;
-DO $$
+DO $migrate$
 DECLARE
   v integer;
 BEGIN
@@ -126,5 +130,5 @@ BEGIN
   END IF;
   RAISE NOTICE 'Polaris schema at version %', v;
 END
-$$;
+$migrate$;
 {{- end }}

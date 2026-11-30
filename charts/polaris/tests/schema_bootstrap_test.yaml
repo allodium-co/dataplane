@@ -141,6 +141,17 @@ tests:
           path: spec.template.spec.initContainers[0].command[5]
           pattern: '^CREATE SCHEMA IF NOT EXISTS polaris_schema;'
 
+  # Kubernetes turns $$ in a container command into $ and expands $(NAME),
+  # so a $$-quoted DO body would reach psql as a syntax error.
+  - it: passes the SQL through Kubernetes unchanged, with no $$ or $( in it
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '\$\$|\$\('
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[5]
+          pattern: '(?s)DO \$migrate\$.*\n\$migrate\$;'
+
   - it: leaves a fresh database to the bootstrap
     asserts:
       - matchRegex:
