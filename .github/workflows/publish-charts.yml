@@ -160,24 +160,20 @@ jobs:
             -f "${GITHUB_WORKSPACE}/deployments/common/allodium-dataplane-compute/ci/agent-only-values.yaml" \
             > rendered.yaml
 
-          # A published chart must never default to the localhost/*
-          # kind-only Spark Connect image or Never pull policy: no customer
-          # cluster can pull those. The agent's SPARK_IMAGE env var is what
-          # spawned Spark Connect clusters run, so it has to name the image
+          # The agent's SPARK_IMAGE env var is what spawned Spark Connect
+          # clusters run, so it has to name the image
           # .github/workflows/publish-spark-connect-image.yml published on
           # this same tag.
           if ! grep -q "ghcr.io/${{ github.repository }}/spark-connect:${VERSION}" rendered.yaml; then
             echo "::error::rendered compute umbrella does not reference the published spark-connect:${VERSION} image" >&2
             exit 1
           fi
-          if grep -q "localhost/" rendered.yaml; then
-            echo "::error::rendered compute umbrella references a localhost/* image" >&2
-            exit 1
-          fi
-          if grep -q "imagePullPolicy: Never" rendered.yaml; then
-            echo "::error::rendered compute umbrella sets imagePullPolicy: Never" >&2
-            exit 1
-          fi
+          # A published chart must never default to a localhost/* image or a
+          # Never pull policy, whether in a pod's own fields or in the ones
+          # the agent passes on to the pods it creates (SPARK_IMAGE_PULL_POLICY,
+          # the TOOL_CATALOG JSON): no customer cluster can pull those. The
+          # script comes from the checkout; CI runs it on every PR's renders.
+          "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" rendered.yaml
 
           # The agent reads its tool catalog from TOOL_CATALOG, a JSON env var.
           # The published chart's marimo entry must name the digest the
@@ -218,6 +214,9 @@ jobs:
           # Defaults, as the gate and CI render it. helm template includes
           # hooks, so the post-install setup Job is in the output.
           helm template smoke-test allodium-dataplane-storage > rendered.yaml
+          # Nothing a customer cluster cannot pull: no localhost/* image, no
+          # Never pull policy. Same check as the compute umbrella's above.
+          "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" rendered.yaml
 
           # The setup Job runs as the Postgres superuser and the retention
           # CronJob drops partitions, so both must run the build the

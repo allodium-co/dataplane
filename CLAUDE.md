@@ -43,7 +43,10 @@ builds, which run only in CI.
 - **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
   chart has `tests/`, and a render of both umbrellas with their defaults, then
   with each `ci/*-values.yaml` an umbrella has (`render-values` is what the
-  module sets, `agent-only` is what the release smoke test renders).
+  module sets, `agent-only` is what the release smoke test renders), each
+  render passing `scripts/check-pullable-render.sh` (no `localhost/*` image,
+  no `Never` pull policy, env-passed ones included), which must still refuse
+  a few known-unpullable overrides.
 - **tf** — `scripts/check-crds.sh` (the chart's CRDs and the module's
   `modules/crds` copy are byte-identical, and a changed CRD bumps its
   `schema-revision`), `terraform fmt -check`, then `init -backend=false` + `validate` on

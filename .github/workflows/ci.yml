@@ -3,7 +3,9 @@ name: CI
 # Pull-request and push-to-main checks for this repo: go build/vet/test/lint
 # (the tests include symptom tests against a real API server, via envtest)
 # and the CRAP gate, helm lint/unittest/template plus an evaluation of the
-# Spark admission policy's CEL, terraform fmt/validate plus a check that the
+# Spark admission policy's CEL and a check that every umbrella render names
+# only images a customer cluster can pull (and that the check still refuses
+# renders that do not), terraform fmt/validate plus a check that the
 # CRD copies in the chart and the module match, pytest on the marimo image's
 # kernel identity package, a push-less docker build of every image (agent,
 # spark-connect, marimo, query-log), actionlint on this directory, and
@@ -217,7 +219,10 @@ jobs:
           # defaults, and with every ci/*-values.yaml it has: render-values
           # is what the module always sets, agent-only is what the release
           # smoke test renders. A subchart change that breaks either shape
-          # fails here, not after the chart is pushed.
+          # fails here, not after the chart is pushed. Each render must also
+          # pass scripts/check-pullable-render.sh, the release smoke test's
+          # check that a customer cluster can pull everything it names.
+          rend="$(mktemp -d)"
           for u in deployments/common/*/; do
             name="$(basename "$u")"
             echo "::group::helm dependency build ${name}"
@@ -234,14 +239,42 @@ jobs:
               echo "::endgroup::"
             fi
             echo "::group::helm template ${name} (defaults)"
-            helm template ci "$u" >/dev/null
+            helm template ci "$u" >"$rend/${name}.yaml"
+            scripts/check-pullable-render.sh "$rend/${name}.yaml"
             echo "::endgroup::"
             for f in "${u}"ci/*-values.yaml; do
               [ -f "$f" ] || continue
               echo "::group::helm template ${name} (ci/$(basename "$f"))"
-              helm template ci "$u" -f "$f" >/dev/null
+              helm template ci "$u" -f "$f" >"$rend/${name}-$(basename "$f")"
+              scripts/check-pullable-render.sh "$rend/${name}-$(basename "$f")"
               echo "::endgroup::"
             done
+          done
+
+      # The release smoke test's pullability check runs only on a tag; this
+      # proves on every PR that it still refuses what it exists to refuse.
+      # Each override must render, and the check must then fail on it. Its
+      # findings are expected here, so they print as plain text rather than
+      # as error annotations. Same overrides as the helm section of gate.sh.
+      - name: Check the pullability check refuses unpullable renders
+        run: |
+          set -euo pipefail
+          compute=deployments/common/allodium-dataplane-compute
+          overrides=(
+            "allodium-agent.compute.sparkImagePullPolicy=Never"
+            "allodium-agent.image.pullPolicy=Never"
+            "allodium-agent.tools.catalog.marimo.image=ghcr.io/allodium-co/dataplane/marimo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,allodium-agent.tools.catalog.marimo.imagePullPolicy=Never"
+            "allodium-agent.compute.sparkImage=localhost/spark-connect:dev"
+          )
+          rendered="$(mktemp)"
+          for o in "${overrides[@]}"; do
+            echo "::group::check-pullable-render refuses --set ${o}"
+            helm template ci "$compute" -f "$compute/ci/agent-only-values.yaml" --set "$o" >"$rendered"
+            if GITHUB_ACTIONS=false scripts/check-pullable-render.sh "$rendered"; then
+              echo "::error::scripts/check-pullable-render.sh passed a compute render with --set ${o}" >&2
+              exit 1
+            fi
+            echo "::endgroup::"
           done
 
   terraform:

@@ -73,6 +73,18 @@ run_go() {
   rm -f "$cover"
 }
 
+# Renders scripts/check-pullable-render.sh must refuse: the compute umbrella
+# with ci/agent-only-values.yaml plus each of these, one at a time. The
+# release smoke test runs that check only on a tag; this proves on every run
+# that it still refuses what it exists to refuse. Same overrides as the helm
+# job in ci.yml.
+PULLABLE_REFUSE=(
+  "allodium-agent.compute.sparkImagePullPolicy=Never"
+  "allodium-agent.image.pullPolicy=Never"
+  "allodium-agent.tools.catalog.marimo.image=ghcr.io/allodium-co/dataplane/marimo@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,allodium-agent.tools.catalog.marimo.imagePullPolicy=Never"
+  "allodium-agent.compute.sparkImage=localhost/spark-connect:dev"
+)
+
 run_helm() {
   local c
   for c in charts/*/; do
@@ -127,8 +139,11 @@ run_helm() {
   # every ci/*-values.yaml it has: render-values is what the module always
   # sets, agent-only is what the release smoke test renders. A subchart change
   # that breaks either shape fails here, not at `terraform apply` or after the
-  # chart is pushed.
-  local u name f
+  # chart is pushed. Each render must also pass scripts/check-pullable-render.sh,
+  # the release smoke test's check that a customer cluster can pull everything
+  # it names.
+  local u name f out rend
+  rend="$(mktemp -d)"
   for u in deployments/common/*/; do
     name="$(basename "$u")"
     step "helm dependency build $name"
@@ -142,13 +157,36 @@ run_helm() {
       helm unittest "$u" || fail "helm unittest $name"
     fi
     step "helm template $name"
-    helm template gate "$u" >/dev/null || fail "helm template $name (defaults)"
+    out="$rend/$name.yaml"
+    if helm template gate "$u" >"$out"; then
+      scripts/check-pullable-render.sh "$out" || fail "pullable $name (defaults)"
+    else
+      fail "helm template $name (defaults)"
+    fi
     for f in "$u"ci/*-values.yaml; do
       [ -f "$f" ] || continue
-      helm template gate "$u" -f "$f" >/dev/null \
-        || fail "helm template $name (ci/$(basename "$f"))"
+      out="$rend/$name-$(basename "$f")"
+      if helm template gate "$u" -f "$f" >"$out"; then
+        scripts/check-pullable-render.sh "$out" || fail "pullable $name (ci/$(basename "$f"))"
+      else
+        fail "helm template $name (ci/$(basename "$f"))"
+      fi
     done
   done
+
+  # Each override must render; a render error is not the check refusing it.
+  # The expected findings print as plain text, as in ci.yml.
+  local compute=deployments/common/allodium-dataplane-compute o
+  for o in "${PULLABLE_REFUSE[@]}"; do
+    step "check-pullable-render refuses --set $o"
+    out="$rend/refuse.yaml"
+    if ! helm template gate "$compute" -f "$compute/ci/agent-only-values.yaml" --set "$o" >"$out"; then
+      fail "helm template allodium-dataplane-compute (--set $o)"
+    elif GITHUB_ACTIONS=false scripts/check-pullable-render.sh "$out"; then
+      fail "check-pullable-render passed --set $o"
+    fi
+  done
+  rm -rf "$rend"
 }
 
 # Root modules that cannot validate yet, with the issue that unblocks them.
