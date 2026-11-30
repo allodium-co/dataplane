@@ -136,8 +136,8 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 // shares it, so a spec or agent config that could not start a cluster never
 // reads as stale and never takes a running one down.
 func (e *Executor) preflightSparkCluster(c domain.SparkClusterSpec) (sparkClusterAuth, error) {
-	if err := c.Validate(); err != nil {
-		return sparkClusterAuth{}, fmt.Errorf("invalid spark cluster spec: %w", err)
+	if err := validSparkClusterSpec(c); err != nil {
+		return sparkClusterAuth{}, err
 	}
 	if e.cfg.TenantID != "" && c.TenantID != "" && c.TenantID != e.cfg.TenantID {
 		return sparkClusterAuth{}, fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", c.TenantID, e.cfg.TenantID)

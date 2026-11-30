@@ -111,8 +111,8 @@ func (e *Executor) EnsureWarehouseRunning(ctx context.Context, w domain.Warehous
 // spec or agent config that could not start a warehouse never reads as stale
 // and never takes a running one down.
 func (e *Executor) preflightWarehouse(w domain.WarehouseSpec) (warehouseAuth, error) {
-	if err := w.Validate(); err != nil {
-		return warehouseAuth{}, fmt.Errorf("invalid warehouse spec: %w", err)
+	if err := validWarehouseSpec(w); err != nil {
+		return warehouseAuth{}, err
 	}
 	if e.cfg.TenantID != "" && w.TenantID != "" && w.TenantID != e.cfg.TenantID {
 		return warehouseAuth{}, fmt.Errorf("tenant isolation: spec tenant_id %q does not match agent tenant_id %q", w.TenantID, e.cfg.TenantID)
