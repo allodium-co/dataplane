@@ -21,8 +21,8 @@ var (
 	// space, sign or exponent.
 	trinoDataSize = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(B|kB|MB|GB|TB|PB)$`)
 	// sparkByteString is a JVM byte string as Spark parses it: a whole
-	// number, bare (bytes) or with a unit letter of either case and an
-	// optional b.
+	// number, bare (which spark.executor.memory reads as MiB) or with a unit
+	// letter of either case and an optional b.
 	sparkByteString = regexp.MustCompile(`^[0-9]+([kKmMgGtTpP][bB]?|[bB])?$`)
 )
 

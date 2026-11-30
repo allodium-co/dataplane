@@ -58,7 +58,7 @@ func TestCheckWarehouseSpecValues(t *testing.T) {
 }
 
 // TestCheckSparkClusterSpecValues is TestCheckWarehouseSpecValues for the
-// Spark executor memory, a JVM byte string, where a bare number is bytes.
+// Spark executor memory, a JVM byte string, where a bare number is MiB.
 func TestCheckSparkClusterSpecValues(t *testing.T) {
 	valid := []string{"", "1g", "4g", "512m", "2G", "1024", "1gb", "1GB", "64k", "1t", "1p", "100b"}
 	refused := append([]string{"1.5g", "1x", "1 g", "1gbb"}, refusedSizes...)
