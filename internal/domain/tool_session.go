@@ -511,9 +511,9 @@ func RenderToolPod(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) map[stri
 // which the kubelet pulls the pod's images with, and returns podSpec. Every
 // pod the agent renders goes through it. With no names it leaves the key out
 // altogether, not null and not empty, so a pod rendered without pull secrets
-// is byte for byte what it was before the setting existed: the config hash of
-// a running warehouse or Spark cluster stays the same, and the workload is
-// not restarted.
+// is the same whether the list is unset or empty: turning the setting on is
+// the only thing that changes a running warehouse's or Spark cluster's config
+// hash and restarts it.
 func WithImagePullSecrets(podSpec map[string]any, names []string) map[string]any {
 	if len(names) == 0 {
 		return podSpec

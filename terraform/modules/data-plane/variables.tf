@@ -486,7 +486,7 @@ variable "tls" {
 # namespace, and tool pods may reach only that namespace, so a wrong value
 # drops every browser request and cuts notebook kernels off from SQL.
 variable "ingress_controller_namespace" {
-  description = "Namespace your ingress controller's pods run in. The gateway admits traffic only from this namespace, and tool pods may connect to it (on 443) and nowhere else outside the data plane, so it must be where the controller that serves *.<dataplane_domain> runs, or every browser request is dropped. tool_gateway_address must name a Service in it. A DNS-1123 label, e.g. ingress-nginx, or kube-system on RKE2."
+  description = "Namespace your ingress controller's pods run in. The gateway admits traffic only from this namespace, and tool pods may connect to it (on 443) and nowhere else outside the data plane, so it must be where the controller that serves *.<dataplane_domain> runs, or every browser request is dropped. The gateway admits traffic from every pod in this namespace, and tool pods may open port 443 to every pod in it, not only the controller's: prefer a namespace that holds only the ingress controller, as the default ingress-nginx does, over a shared one such as kube-system. tool_gateway_address must name a Service in it. A DNS-1123 label, e.g. ingress-nginx, or kube-system on RKE2."
   type        = string
   default     = "ingress-nginx"
   nullable    = false

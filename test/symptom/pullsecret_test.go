@@ -32,8 +32,8 @@ const (
 // it on the Trino coordinator's pod template, the Spark driver's pod template
 // and the tool session's pod, and have the driver name it on its executors
 // through spark-defaults. The control: an agent configured with no pull
-// secret names none anywhere, as it did before the setting existed, so an
-// upgrade does not restart a running workload.
+// secret names none anywhere, so an upgrade does not restart a running
+// workload.
 //
 // envtest runs no kubelet, so nothing is ever pulled; what the kubelet would
 // pull with is what the API server stores.

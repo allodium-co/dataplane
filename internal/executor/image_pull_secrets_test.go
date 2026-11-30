@@ -1,9 +1,8 @@
 package executor
 
 // Tests for ImagePullSecrets on the pods the agent renders: that each kind of
-// pod names them, and that an install without them renders every warehouse
-// and Spark cluster exactly as before the setting existed, so an upgrade
-// restarts nothing.
+// pod names them, and that an install without them renders no
+// imagePullSecrets anywhere, so an agent upgrade restarts nothing.
 
 import (
 	"encoding/json"
@@ -21,8 +20,8 @@ func withPullSecrets(cfg Config, names ...string) Config {
 	return cfg
 }
 
-// An install without pull secrets must render its warehouses exactly as it
-// did before the setting existed: no imagePullSecrets key anywhere, and the
+// An install without pull secrets must render its warehouses with no
+// imagePullSecrets key anywhere, and the
 // same config hash whether the list is unset or empty, so an agent upgrade
 // restarts no running warehouse. With pull secrets, the coordinator and the
 // workers both name them, and the hash moves so a running warehouse is
@@ -65,8 +64,8 @@ func TestWarehouse_ImagePullSecrets(t *testing.T) {
 	}
 }
 
-// The same for Spark clusters, where spark-defaults must also stay as it was
-// without pull secrets. With them, the driver names them, and spark-defaults
+// The same for Spark clusters, where spark-defaults must also carry no
+// pull-secret line without pull secrets. With them, the driver names them, and spark-defaults
 // has the driver name them on the executors it creates.
 func TestSparkCluster_ImagePullSecrets(t *testing.T) {
 	for name, cfg := range map[string]Config{"auth off": scHashTestCfg(), "auth on": sparkAuthCfg()} {

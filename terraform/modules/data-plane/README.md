@@ -292,7 +292,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `tool_images` | `{}` (published images) | Images for the per-user tool sessions the agent starts, keyed by tool (`marimo` is the one tool today), each pinned by digest: `{ marimo = "registry.example.com/allodium/marimo@sha256:<digest>" }`. A tool left out uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/marimo`, pinned by the digest built from the same tag). Tags are refused: the agent's tool catalog accepts digests only. Keys are DNS labels. |
 | `tool_gateway_address` | `"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443"` | `host:port` a notebook kernel dials for the gateway's public names (`wh-<id>.<dataplane_domain>`, `catalog.<dataplane_domain>`), sending the real name as SNI and Host: normally the ingress controller's in-cluster Service on 443, since `*.<dataplane_domain>` usually does not resolve inside the cluster. The port must be 443; the module rejects any other (see "Domain and TLS"). Tool pods may reach only `ingress_controller_namespace`, so the Service must run there: a Service name `<service>.<namespace>.svc[.<cluster domain>]` in any other namespace fails the plan. Set this when your controller's Service has another name or namespace, e.g. `my-ingress-controller.kube-system.svc.cluster.local:443`. An IP or another host name is not checked. Empty: the kernel resolves `*.<dataplane_domain>` itself. See "Ingress controller" below. |
 | `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
-| `ingress_controller_namespace` | `ingress-nginx` | Namespace your ingress controller's pods run in, e.g. `kube-system` on RKE2. The gateway admits traffic only from it, and tool pods may reach it on 443, so a wrong value drops every browser request. A DNS-1123 label. See "Ingress controller" below. |
+| `ingress_controller_namespace` | `ingress-nginx` | Namespace your ingress controller's pods run in, e.g. `kube-system` on RKE2. The gateway admits traffic only from it, and tool pods may reach it on 443, so a wrong value drops every browser request. Both rules cover every pod in the namespace, so prefer one that holds only the controller. A DNS-1123 label. See "Ingress controller" below. |
 | `ingress_class_name` | `nginx` | IngressClass of the controller that serves the gateway's wildcard Ingress. The Ingress carries ingress-nginx annotations (timeouts, body size), which another controller ignores and needs equivalents for. A DNS subdomain of at most 253 characters. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 | `query_log_exporters` | `{}` | Extra destinations for the query log, as `{ <exporter ID> = <config> }`: each key an OpenTelemetry Collector exporter ID (`type[/name]`, e.g. `splunk_hec/audit`, `otlp_http/siem`) from the contrib distribution, each config passed as given. Add `sending_queue = { enabled = true, storage = "file_storage/queue" }` to queue on disk. No credentials here: reference `query_log_exporter_env` as `$${env:NAME}`. `debug` and `otlp_http/query-log` are refused. Every destination receives your users' query text. See "Query log" below. |
@@ -812,6 +812,13 @@ front of it (RKE2 does by default). Then create a ClusterIP Service for the
 controller pods on 443 in that namespace and name it here, or set
 `tool_gateway_address = ""` when `*.<dataplane_domain>` resolves inside the
 cluster.
+
+Both of those NetworkPolicy rules select the whole namespace, not the
+controller's pods: the gateway admits traffic from every pod in it, and tool
+pods, which run your users' notebook code, may connect to every pod in it on
+443. So prefer a namespace that holds only the ingress controller, as the
+default `ingress-nginx` does. In a shared namespace such as `kube-system`,
+notebook code can also reach anything else there that listens on 443.
 
 ## Using a private mirror
 
