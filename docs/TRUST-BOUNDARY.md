@@ -207,7 +207,9 @@ upgrade.
 By default the warehouses hold no storage key either. For each query,
 Polaris vends credentials scoped to the table, read-only unless the user may
 write it, so a user's grants decide which files they read as well as which
-tables they load. Trino renews those
+tables they load. A warehouse with vended credentials caches no table
+files, since a cached file would be served without the credentials that
+scope the read. Trino renews those
 credentials near expiry with the warehouse's own principal, which holds no
 grants, so a single read that runs longer than the credentials' lifetime
 (about an hour) fails rather than continuing. Catalog-only mode, for object stores without STS, keeps a

@@ -356,7 +356,9 @@ table files.
   query, Polaris vends short-lived credentials scoped to the tables it
   reads: read-only for a user with `TABLE_READ_DATA`, read-write with write
   privileges. So a user's catalog grants decide which files they can read,
-  not only which tables they can load. Polaris gets those credentials
+  not only which tables they can load. The warehouses cache no table files
+  in this mode, since a cached file would be served without the credentials
+  that scope the read. Polaris gets those credentials
   through STS AssumeRole with `s3_access_key`. S3-compatible stores such as
   MinIO, RustFS and Ceph usually answer STS at `s3_endpoint` itself; if
   yours answers elsewhere, set `s3_sts_endpoint`. On AWS, set `s3_role_arn`
