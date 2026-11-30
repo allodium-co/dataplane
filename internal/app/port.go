@@ -26,7 +26,9 @@ type WorkloadManager interface {
 	EnsureWarehouseStopped(ctx context.Context, warehouseID string) error
 	// WarehouseConfigStale reports whether a running warehouse was created from
 	// a different rendering than the agent would produce for spec now. False,
-	// with no error, when the warehouse does not exist.
+	// with no error, when the warehouse does not exist. An error wrapping
+	// domain.ErrInvalidSpec means the spec itself was refused; any other
+	// means the check could not run.
 	WarehouseConfigStale(ctx context.Context, spec domain.WarehouseSpec) (bool, error)
 
 	RunningSparkClusterIDs(ctx context.Context) []string
@@ -39,7 +41,9 @@ type WorkloadManager interface {
 	EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
 	// SparkClusterConfigStale reports whether a running Spark cluster was
 	// created from a different rendering than the agent would produce for spec
-	// now. False, with no error, when the cluster does not exist.
+	// now. False, with no error, when the cluster does not exist. An error
+	// wrapping domain.ErrInvalidSpec means the spec itself was refused; any
+	// other means the check could not run.
 	SparkClusterConfigStale(ctx context.Context, spec domain.SparkClusterSpec) (bool, error)
 
 	// ToolSessionIDs is every tool session that has a pod, ready or not.
