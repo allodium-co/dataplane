@@ -14,6 +14,8 @@ const (
 		`"updates":[{"action":"set-properties","updates":{"comment":"x"}},{"action":"remove-properties","removals":["owner"]}]}`
 	uiNamespaceCreate    = `{"namespace":["sales"],"properties":{}}`
 	uiGenericTableCreate = `{"name":"g","format":"delta","doc":"d"}`
+	uiCatalogUpdate      = `{"currentEntityVersion":3,"properties":{"default-base-location":"s3://bucket/acme","polaris.config.drop-with-purge.enabled":"true"}}`
+	catalogPath          = "/api/management/v1/catalogs/acme"
 )
 
 const (
@@ -94,7 +96,7 @@ func TestCheckCatalogWriteAllowsTheWorkspacesWrites(t *testing.T) {
 		{name: "create generic table", req: catalogReq("POST", genericPath, uiGenericTableCreate)},
 		{name: "create generic table without doc", req: catalogReq("POST", genericPath, `{"name":"g","format":"delta"}`)},
 		{name: "drop generic table", req: catalogReq("DELETE", genericPath+"/g", "")},
-		{name: "update catalog", req: catalogReq("PUT", "/api/management/v1/catalogs/acme", "")},
+		{name: "update catalog", req: catalogReq("PUT", catalogPath, uiCatalogUpdate)},
 		{name: "create catalog role", req: catalogReq("POST", "/api/management/v1/catalogs/acme/catalog-roles", "")},
 		{name: "drop catalog role", req: catalogReq("DELETE", "/api/management/v1/catalogs/acme/catalog-roles/r", "")},
 		{name: "add grant", req: catalogReq("PUT", "/api/management/v1/catalogs/acme/catalog-roles/r/grants", "")},
@@ -206,6 +208,13 @@ func TestCheckCatalogWriteRefusesOtherBodyShapes(t *testing.T) {
 		{name: "action not a string", req: commit(`{"action":1,"updates":{}}`), cause: CauseCatalogBodySchema},
 		{name: "add-snapshot", req: commit(`{"action":"add-snapshot","snapshot":{"snapshot-id":1,` +
 			`"manifest-list":"s3://bucket/other_ns/other_table/metadata/snap-1.avro"}}`), cause: CauseCatalogUpdateAction},
+		{name: "add-snapshot with inline manifests", req: commit(`{"action":"add-snapshot","snapshot":{"snapshot-id":1,` +
+			`"manifests":["s3://bucket/other_ns/other_table/metadata/m0.avro"]}}`), cause: CauseCatalogUpdateAction},
+		{name: "catalog update with storage configuration", req: catalogReq("PUT", catalogPath,
+			`{"currentEntityVersion":3,"properties":{},"storageConfigInfo":{"storageType":"S3","allowedLocations":["s3://bucket/"]}}`), cause: CauseCatalogBodySchema},
+		{name: "catalog update without properties", req: catalogReq("PUT", catalogPath, `{"currentEntityVersion":3}`), cause: CauseCatalogBodySchema},
+		{name: "catalog update with a version string", req: catalogReq("PUT", catalogPath, `{"currentEntityVersion":"3","properties":{}}`), cause: CauseCatalogBodySchema},
+		{name: "catalog update with a non-string property", req: catalogReq("PUT", catalogPath, `{"currentEntityVersion":3,"properties":{"a":1}}`), cause: CauseCatalogBodySchema},
 		{name: "set-snapshot-ref", req: commit(`{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":1,"type":"branch"}`), cause: CauseCatalogUpdateAction},
 		{name: "set-location", req: commit(`{"action":"set-location","location":"s3://bucket/other"}`), cause: CauseCatalogUpdateAction},
 		{name: "upper-case SET-PROPERTIES", req: commit(`{"action":"SET-PROPERTIES","updates":{"a":"b"}}`), cause: CauseCatalogUpdateAction},

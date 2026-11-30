@@ -220,8 +220,10 @@ makes. It forwards a table commit only when the commit changes table
 properties, and never the properties that set where a table writes its
 files. A snapshot commit, a multi-table transaction, a table register or an
 Iceberg table create through that host is refused, and so is any endpoint
-the gateway doesn't know. The gateway checks each write's whole body, up to
-256 KiB, and refuses a larger one unread. Warehouses commit to Polaris
+the gateway doesn't know. For the writes whose body names locations or file
+references (a table commit, a namespace or generic-table create, a catalog
+update) the gateway checks the whole body against what the UI sends, and
+it refuses any body over 256 KiB unread. Warehouses commit to Polaris
 inside the data plane, and their Trino enables no procedure that adopts
 existing files (`add_files`, `register_table`); a test pins that. So no path
 through the gateway or a warehouse can point a table at another table's

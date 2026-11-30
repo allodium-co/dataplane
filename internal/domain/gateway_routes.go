@@ -712,9 +712,11 @@ type bufferSettings struct {
 // AllowPartialMessage is false on purpose: a body over
 // GatewayCatalogMaxBodyBytes gets Envoy's own 413 and is neither checked nor
 // forwarded, so the verifier never allows a write on the strength of its
-// first part. PackAsBytes hands the body over as raw bytes rather than a
-// UTF-8 string, so the verifier sees exactly the bytes Polaris will parse,
-// even ones that are not valid UTF-8.
+// first part. PackAsBytes asks for the body as raw bytes rather than a UTF-8
+// string. Should Envoy send it as a string instead, the bytes of a valid
+// UTF-8 body are the same and the verifier reads that, and a body that is not
+// valid UTF-8 is refused either way: the verifier refuses it, or Envoy's
+// check request fails and Envoy, failing closed, answers 503.
 //
 // The route carries the ext_authz key alone. Envoy looks per-filter config
 // up per filter name, so the CORS filter still finds the virtual host's

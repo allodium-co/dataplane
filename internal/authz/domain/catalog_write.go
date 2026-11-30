@@ -17,9 +17,10 @@ import (
 // The gateway forwards a catalog request to Polaris with the user's own
 // token, and Polaris authorizes it with the user's grants. Those grants are
 // not enough on their own: Polaris checks the locations a table commit sets,
-// not the files its snapshots list. A user who may write to a table in their
-// own namespace could otherwise commit an add-snapshot whose manifest list
-// names another table's files, then read that table's rows through their
+// and a snapshot's manifest-list location, but not the manifests a snapshot
+// lists inline nor the files a manifest lists. A user who may write to a
+// table in their own namespace could otherwise commit an add-snapshot that
+// lists another table's manifests, then read that table's rows through their
 // own, and have Polaris's purge delete the other table's files when they drop
 // theirs. So on the catalog host the verifier lets a write through only if
 // it is one the workspace UI makes: a method and path on the allowlist below
@@ -103,11 +104,14 @@ var catalogWriteRoutes = []catalogRoute{
 	// Polaris generic tables: create and drop one.
 	route("POST", "/api/catalog/polaris/v1/*/namespaces/*/generic-tables", checkGenericTableCreate),
 	route("DELETE", "/api/catalog/polaris/v1/*/namespaces/*/generic-tables/*", nil),
-	// Polaris management, the workspace's admin pages: update a catalog,
-	// manage its catalog roles and their grants, and assign catalog roles to
-	// principal roles. Polaris allows these only to admins, who are trusted
-	// with the catalog's storage settings, so their bodies are not checked.
-	route("PUT", "/api/management/v1/catalogs/*", nil),
+	// Polaris management, the workspace's admin pages: update a catalog's
+	// properties, manage its catalog roles and their grants, and assign
+	// catalog roles to principal roles. Granting is Polaris's own access
+	// control, and a grant names no file, so those bodies are not checked.
+	// A catalog update is open to anyone Polaris gives CATALOG_WRITE_PROPERTIES,
+	// which CATALOG_MANAGE_CONTENT includes, so its body is held to the
+	// properties the UI edits: no storage configuration.
+	route("PUT", "/api/management/v1/catalogs/*", checkCatalogUpdate),
 	route("POST", "/api/management/v1/catalogs/*/catalog-roles", nil),
 	route("DELETE", "/api/management/v1/catalogs/*/catalog-roles/*", nil),
 	route("PUT", "/api/management/v1/catalogs/*/catalog-roles/*/grants", nil),
@@ -619,6 +623,38 @@ func checkNamespaceCreate(v jsonValue) error {
 		"namespace":  checkNonEmptyStringArray,
 		"properties": checkEmptyObject,
 	}, "namespace")
+}
+
+// checkCatalogUpdate is the catalog update the UI's properties editor
+// sends: the entity version it read and the properties, string valued. No
+// storageConfigInfo: changing where a catalog may store files is the
+// install's job, and a catalog's storage settings decide which files its
+// tables may name. The properties themselves are not checked, because the
+// UI sends back every property the catalog already has.
+func checkCatalogUpdate(v jsonValue) error {
+	return checkFields(v, fields{
+		"currentEntityVersion": checkNumber,
+		"properties":           checkStringMap,
+	}, "currentEntityVersion", "properties")
+}
+
+func checkNumber(v jsonValue) error {
+	if v.kind != jsonNumber {
+		return errBodySchema()
+	}
+	return nil
+}
+
+func checkStringMap(v jsonValue) error {
+	if v.kind != jsonObject {
+		return errBodySchema()
+	}
+	for _, m := range v.members {
+		if err := checkString(m.value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkGenericTableCreate is the generic table the UI creates: a name, a

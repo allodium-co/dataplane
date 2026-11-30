@@ -928,8 +928,9 @@ it lies. With `storage_credential_mode = "vended"`, Polaris deletes with
 credentials scoped to that table's location, so the object store refuses
 to delete any other table's files. With `catalog_only`, it deletes with
 the bucket-wide key, so it relies on no table listing another table's
-files, which the auth gateway and the warehouses refuse to let a user
-commit (see "Storage credentials" above).
+files. The auth gateway and the warehouses refuse to let a user commit
+such a table (see "Storage credentials" above); the Spark Connect
+clusters hold the bucket-wide key and can.
 
 To make one catalog differ from the rest, set its property
 `polaris.config.drop-with-purge.enabled` to `true` or `false` through the

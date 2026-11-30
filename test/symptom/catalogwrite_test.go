@@ -158,27 +158,35 @@ func (g *catalogGateway) send(t *testing.T, method, path, body string) *authv3.C
 // Symptom: a workspace user, signed in with their own DPoP-bound token and
 // allowed to write to tables in their own namespace, sends through the
 // gateway's catalog host a commit to one of their own tables whose
-// add-snapshot update names a manifest list inside another table's
-// directory. The gateway forwards it to Polaris, which checks the locations
-// a commit sets but not the files its snapshots list, so the user can then
-// read the other table's rows and, by dropping their own table, have its
-// files purged. The gateway must answer 403 catalog_write_refused and never
-// forward it.
+// add-snapshot update lists another table's manifests, inline or through a
+// manifest list in that table's directory. Polaris refuses a foreign
+// manifest-list location but checks neither inline manifests nor what a
+// manifest lists, so once the gateway forwards such a commit the user can
+// read the other table's rows through their own and, by dropping it, have
+// the other table's files purged. The gateway must answer 403
+// catalog_write_refused and never forward it.
 func TestCatalogWriteRefusesAForeignSnapshotCommit(t *testing.T) {
 	g := newCatalogGateway(t)
-	attack := `{"identifier":{"namespace":["user_42"],"name":"mine"},"requirements":[],"updates":[` +
-		`{"action":"add-snapshot","snapshot":{"snapshot-id":7,"timestamp-ms":1,"summary":{"operation":"append"},` +
-		`"manifest-list":"s3://warehouse/finance/salaries/metadata/snap-7-1-abc.avro"}},` +
-		`{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":7,"type":"branch"}]}`
+	for _, tc := range []struct{ name, snapshot string }{
+		{"inline manifests", `"manifests":["s3://warehouse/finance/salaries/metadata/f447b68e-m0.avro"]`},
+		{"manifest list", `"manifest-list":"s3://warehouse/finance/salaries/metadata/snap-7-1-abc.avro"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attack := `{"identifier":{"namespace":["user_42"],"name":"mine"},"requirements":[],"updates":[` +
+				`{"action":"add-snapshot","snapshot":{"snapshot-id":7,"timestamp-ms":1,"summary":{"operation":"append"},` +
+				tc.snapshot + `}},` +
+				`{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":7,"type":"branch"}]}`
 
-	resp := g.send(t, "POST", ownTablePath, attack)
+			resp := g.send(t, "POST", ownTablePath, attack)
 
-	if resp.GetStatus().GetCode() == int32(codes.OK) {
-		t.Fatal("the gateway forwards a commit naming another table's files to Polaris, want it refused")
-	}
-	denied := resp.GetDeniedResponse()
-	if status, body := denied.GetStatus().GetCode(), denied.GetBody(); status != 403 || body != "catalog_write_refused" {
-		t.Fatalf("the browser sees %d %q, want 403 \"catalog_write_refused\"", status, body)
+			if resp.GetStatus().GetCode() == int32(codes.OK) {
+				t.Fatal("the gateway forwards a commit naming another table's files to Polaris, want it refused")
+			}
+			denied := resp.GetDeniedResponse()
+			if status, body := denied.GetStatus().GetCode(), denied.GetBody(); status != 403 || body != "catalog_write_refused" {
+				t.Fatalf("the browser sees %d %q, want 403 \"catalog_write_refused\"", status, body)
+			}
+		})
 	}
 }
 
