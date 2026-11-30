@@ -54,10 +54,10 @@ var codecs = map[string]codec{
 // errBodyTooLarge is a body over MaxBodyBytes, sent or gunzipped.
 var errBodyTooLarge = errors.New("body too large")
 
-// NewHandler is the OTLP/HTTP logs receiver: POST /v1/logs stores every log
-// record of the request as one row, in one transaction, and answers 200
-// only once it is committed; GET /healthz answers 200 while the process
-// serves, without touching the database. It never logs query text,
+// NewHandler is the OTLP/HTTP logs receiver: POST /v1/logs stores the
+// request's log records, one row per query, in one transaction, and
+// answers 200 only once it is committed; GET /healthz answers 200 while the
+// process serves, without touching the database. It never logs query text,
 // attribute values or bodies, only counts and error classes.
 func NewHandler(store Inserter, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()

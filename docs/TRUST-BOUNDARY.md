@@ -131,11 +131,19 @@ authentication, so a NetworkPolicy admits only the Collector's pods to it,
 with or without the namespace lockdown, and with the lockdown on it is the
 one pod besides Polaris that may leave the namespace for Postgres. It
 answers only once a batch has committed, and the Collector retries anything
-unanswered from its disk queue, so a restart of the service loses nothing;
-a retried batch can be stored twice. It connects as `query_log_writer`, a
-role that may insert into that table and do nothing else: it can't read,
-update, delete or truncate rows. `query_log_reader` may only read them,
-and only the query-log reader connects as it. `query_log_maintainer` owns the
+unanswered from its disk queue, so a restart of the service loses nothing.
+A retried record is still stored once: a trigger on the table skips a
+record identical to one already stored, and its function runs as
+`query_log_maintainer`, which owns the table, so it can look for the first
+copy. The service connects as `query_log_writer`, a role that may insert
+into that table and do nothing else: it can't read, update, delete or
+truncate rows, or call the trigger's function. The trigger compares the
+query's text, user, state and start and end times as well as its ID, so
+a row that role inserts first under a predicted query ID can't suppress the
+real record without its exact content; the real one is stored beside it.
+An insert's row count does tell that role whether an identical record is
+already stored. `query_log_reader` may only read the rows, and only the
+query-log reader connects as it. `query_log_maintainer` owns the
 table and its monthly partitions. A daily job in the storage namespace
 connects as it to create the coming months' partitions and to drop each
 month whole once every row in it is older than the retention you set

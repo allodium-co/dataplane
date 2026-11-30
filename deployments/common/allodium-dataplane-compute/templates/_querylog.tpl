@@ -285,6 +285,14 @@ receivers:
     # 100 KB, a CREATE TABLE AS event alone runs to about 200 KB, and Trino
     # drops an event it got a 4xx for instead of retrying it.
     max_request_body_size: 16777216
+    # The receiver answers only once the record is on the disk queue, and
+    # that write can take most of a second, the first one after a start
+    # especially. Its 500ms defaults close the connection before the answer,
+    # so Trino sends the same event again. 10s is the most the receiver
+    # accepts. read_timeout bounds reading the request headers; write_timeout
+    # bounds the rest of the request, handling included.
+    read_timeout: 10s
+    write_timeout: 10s
 processors:
   # First, so an overloaded Collector refuses events (Trino retries them)
   # before it parses any. No batch processor: it would hold records in

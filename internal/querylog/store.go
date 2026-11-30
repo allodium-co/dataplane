@@ -24,7 +24,9 @@ var insertColumns = func() []string {
 }()
 
 // insertSQL is a plain INSERT with no RETURNING: the writer may INSERT into
-// query_log.records and nothing else, not even read back what it wrote.
+// query_log.records and nothing else, not even read back what it wrote. It
+// inserts 0 rows, without an error, when the table's trigger finds the
+// same record already stored.
 var insertSQL = func() string {
 	params := make([]string, len(insertColumns))
 	for i := range params {
@@ -46,9 +48,12 @@ func NewStore(db TxBeginner) *Store {
 }
 
 // Insert stores every row in one transaction: all of them once it returns
-// nil, none of them otherwise. Every error is the database's (unreachable,
-// refusing the login, or refusing a row), so the caller can tell the
-// Collector to send the batch again.
+// nil, none of them otherwise. A row identical to one already stored, from
+// an earlier delivery or earlier in the same batch, is skipped by the
+// database rather than refused, so a redelivered batch commits and returns
+// nil like a new one. Every error is the database's (unreachable, refusing
+// the login, or refusing a row), so the caller can tell the Collector to
+// send the batch again.
 func (s *Store) Insert(ctx context.Context, rows []Row) error {
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		b := &pgx.Batch{}

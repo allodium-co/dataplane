@@ -84,11 +84,12 @@ func monthNames(first, last time.Time) []string {
 func month(y int, m time.Month) time.Time { return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC) }
 
 // insertAt stores one row recorded at ts and returns the partition it went to.
+// ts is also its query ID, since the store keeps one row per query.
 func insertAt(t *testing.T, c *pgx.Conn, ts string) string {
 	t.Helper()
 	var part string
 	err := c.QueryRow(t.Context(), `WITH ins AS (
-  INSERT INTO query_log.records (recorded_at, query_id) VALUES ($1::timestamptz, 'q') RETURNING tableoid)
+  INSERT INTO query_log.records (recorded_at, query_id) VALUES ($1::text::timestamptz, $1::text) RETURNING tableoid)
 SELECT relname FROM pg_class WHERE oid = (SELECT tableoid FROM ins)`, ts).Scan(&part)
 	if err != nil {
 		t.Fatalf("insert row at %s: %v", ts, err)
