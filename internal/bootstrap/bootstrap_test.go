@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -240,6 +241,60 @@ func TestLoadConfig_ToolCatalog(t *testing.T) {
 			t.Fatalf("LoadConfig() err = %v, want one naming TOOL_CATALOG", err)
 		}
 	})
+}
+
+// IMAGE_PULL_SECRETS is a comma-separated list of Secret names, as the chart
+// renders it. Unset, empty and nothing but separators all mean no pull
+// secrets, which must come out as nil so the pods are rendered exactly as
+// without the setting. A name the API server would refuse must stop the
+// agent, naming the variable, rather than fail every pod it creates.
+func TestLoadConfig_ImagePullSecrets(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string // "" means unset
+		set     bool   // set the var even when value is ""
+		want    []string
+		wantErr bool
+	}{
+		{name: "unset is none", value: ""},
+		{name: "empty is none", value: "", set: true},
+		{name: "only separators and blanks are none", value: " , ,"},
+		{name: "one name", value: "mirror-pull", want: []string{"mirror-pull"}},
+		{name: "two names in order", value: "a,b", want: []string{"a", "b"}},
+		{name: "blanks trimmed, empty entries dropped", value: " a , ,b.example ,", want: []string{"a", "b.example"}},
+		{name: "longest name", value: strings.Repeat("a", 253), want: []string{strings.Repeat("a", 253)}},
+		{name: "too long is an error", value: strings.Repeat("a", 254), wantErr: true},
+		{name: "uppercase is an error", value: "Mirror", wantErr: true},
+		{name: "underscore is an error", value: "mirror_pull", wantErr: true},
+		{name: "leading dash is an error", value: "-mirror", wantErr: true},
+		{name: "trailing dot is an error", value: "mirror.", wantErr: true},
+		{name: "one bad name among good ones is an error", value: "a,b c", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" || tt.set {
+				env["IMAGE_PULL_SECRETS"] = tt.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "IMAGE_PULL_SECRETS") {
+					t.Fatalf("LoadConfig() with IMAGE_PULL_SECRETS=%q: err = %v, want one naming IMAGE_PULL_SECRETS", tt.value, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			got := cfg.Executor.ImagePullSecrets
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("Executor.ImagePullSecrets = %q, want %q", got, tt.want)
+			}
+			if tt.want == nil && got != nil {
+				t.Errorf("Executor.ImagePullSecrets = %#v, want nil", got)
+			}
+		})
+	}
 }
 
 // QUERY_LOG_COLLECTOR_URL is optional, and a value that is not an absolute

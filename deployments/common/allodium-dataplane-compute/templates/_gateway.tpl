@@ -184,22 +184,16 @@ Polaris itself has no enable switch in this umbrella; it always renders. Off
 fails the render whenever the gateway renders; see checkCatalogIdentitySync.
 
 The Polaris values are read defensively, defaulting to the subchart's own
-defaults. The Service name follows polaris.fullname: fullnameOverride (this
-umbrella sets "polaris"), else the release-derived name.
+defaults. polarisUrl is allodium-dataplane-compute.polaris.url
+(_polaris.tpl), the same address the agent's catalog URL is checked against.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.identitySync" -}}
 {{- $gw := .Values.gateway | default dict -}}
 {{- $sync := $gw.identitySync | default dict -}}
 {{- $polaris := .Values.polaris | default dict -}}
 {{- if and (dig "enabled" true $sync) (dig "catalog" "enabled" true $polaris) (dig "identitySync" "principal" "enabled" true $polaris) -}}
-{{- $name := $polaris.fullnameOverride | default "" -}}
-{{- if not $name -}}
-{{- $chartName := $polaris.nameOverride | default "polaris" -}}
-{{- $name = ternary .Release.Name (printf "%s-%s" .Release.Name $chartName) (contains $chartName .Release.Name) -}}
-{{- end -}}
-{{- $port := dig "service" "apiPort" 8181 $polaris | int -}}
 catalogHost: {{ printf "catalog.%s" $gw.domain | quote }}
-polarisUrl: {{ printf "http://%s:%d" ($name | trunc 63 | trimSuffix "-") $port | quote }}
+polarisUrl: {{ include "allodium-dataplane-compute.polaris.url" . | quote }}
 secretName: {{ dig "catalogCredentials" "secretName" "polaris-catalog-credentials" $polaris | quote }}
 {{- end -}}
 {{- end -}}

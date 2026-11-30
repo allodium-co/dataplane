@@ -27,8 +27,14 @@ polaris:
 allodium-agent:
   enabled: false
   fullnameOverride: agent
-  # Polaris is installed by this chart as Service polaris in the agent's namespace.
   compute:
+    # Where the agent, and every warehouse and Spark cluster it starts, reach
+    # the catalog: the Polaris this chart installs, in the agent's namespace.
+    # Helm can't pass Polaris's address down to the agent, so the render
+    # fails unless this equals
+    # http://<polaris Service>:<polaris.service.apiPort>/api/catalog, where
+    # the Service is polaris.fullnameOverride. Change it together with
+    # polaris.fullnameOverride or polaris.service.apiPort.
     icebergRestUrl: "http://polaris:8181/api/catalog"
     icebergScope: "PRINCIPAL_ROLE:ALL"
     # Where warehouses post each finished query's event: the query-log

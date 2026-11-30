@@ -1,10 +1,12 @@
 suite: agent iceberg catalog
 templates:
   - charts/allodium-agent/templates/deployment.yaml
+  - templates/polaris-validate.yaml
 tests:
   - it: points the agent at this chart's Polaris by default
     set:
       allodium-agent.enabled: true
+    template: charts/allodium-agent/templates/deployment.yaml
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -17,19 +19,67 @@ tests:
             name: ICEBERG_SCOPE
             value: PRINCIPAL_ROLE:ALL
 
-  - it: lets an install override the catalog URL and scope
+  - it: lets an install override the catalog scope
     set:
       allodium-agent.enabled: true
-      allodium-agent.compute.icebergRestUrl: https://catalog.acme.internal/api/catalog
       allodium-agent.compute.icebergScope: PRINCIPAL_ROLE:engines
+    template: charts/allodium-agent/templates/deployment.yaml
     asserts:
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: ICEBERG_REST_URL
-            value: https://catalog.acme.internal/api/catalog
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: ICEBERG_SCOPE
             value: PRINCIPAL_ROLE:engines
+
+  - it: refuses a catalog URL other than this chart's Polaris, naming the one it must be
+    # Every warehouse and Spark cluster the agent starts reads the catalog
+    # at this URL; this chart only serves its own Polaris.
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.icebergRestUrl: https://catalog.acme.internal/api/catalog
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.compute.icebergRestUrl "https://catalog.acme.internal/api/catalog" must equal "http://polaris:8181/api/catalog"'
+
+  - it: fails when Polaris's port changes but the agent's URL does not
+    set:
+      allodium-agent.enabled: true
+      polaris.service.apiPort: 9181
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'allodium-agent.compute.icebergRestUrl "http://polaris:8181/api/catalog" must equal "http://polaris:9181/api/catalog"'
+
+  - it: renders when Polaris's port and the agent's URL change together
+    set:
+      allodium-agent.enabled: true
+      polaris.service.apiPort: 9181
+      allodium-agent.compute.icebergRestUrl: http://polaris:9181/api/catalog
+    template: charts/allodium-agent/templates/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ICEBERG_REST_URL
+            value: http://polaris:9181/api/catalog
+
+  - it: follows the release-derived Polaris name when fullnameOverride is unset
+    release:
+      name: tenant-a
+    set:
+      allodium-agent.enabled: true
+      polaris.fullnameOverride: ""
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: 'must equal "http://tenant-a-polaris:8181/api/catalog"'
+
+  - it: does not check the catalog URL without the agent
+    set:
+      allodium-agent.enabled: false
+      allodium-agent.compute.icebergRestUrl: https://catalog.acme.internal/api/catalog
+    template: templates/polaris-validate.yaml
+    asserts:
+      - hasDocuments:
+          count: 0

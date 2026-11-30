@@ -345,6 +345,30 @@ func TestRenderToolPod(t *testing.T) {
 	}
 }
 
+// A session's pod pulls its images with the agent's pull secrets, so a tool
+// served from a mirror that needs credentials starts. Without any, the pod
+// has no imagePullSecrets key at all.
+func TestRenderToolPod_ImagePullSecrets(t *testing.T) {
+	s := testToolSession()
+	tool := resolveTest(t, testToolCatalog(t), s)
+
+	c := testToolPodContext
+	c.ImagePullSecrets = []string{"mirror-pull", "other-pull"}
+	want := []any{map[string]any{"name": "mirror-pull"}, map[string]any{"name": "other-pull"}}
+	if got := at(t, asJSON(t, RenderToolPod(s, tool, c)), "spec", "imagePullSecrets"); !reflect.DeepEqual(got, want) {
+		t.Errorf("spec.imagePullSecrets = %v, want %v", got, want)
+	}
+
+	for name, names := range map[string][]string{"unset": nil, "empty": {}} {
+		c := testToolPodContext
+		c.ImagePullSecrets = names
+		spec := at(t, asJSON(t, RenderToolPod(s, tool, c)), "spec").(map[string]any)
+		if v, ok := spec["imagePullSecrets"]; ok {
+			t.Errorf("%s: spec.imagePullSecrets = %v, want no key", name, v)
+		}
+	}
+}
+
 // A writable root filesystem needs no scratch volumes or HOME override, and
 // a tool without a trusted-proxies variable gets none.
 func TestRenderToolPod_WritableRootAndNoTrustedProxies(t *testing.T) {

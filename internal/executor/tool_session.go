@@ -140,6 +140,9 @@ func (c Config) toolPodContext() domain.ToolPodContext {
 		WorkspaceID:   c.WorkspaceID,
 		Issuer:        c.TrinoJWTIssuer,
 		Audience:      c.TrinoJWTAudience,
+		// A tool's image may come from the same authenticated mirror as
+		// the engines'.
+		ImagePullSecrets: c.ImagePullSecrets,
 	}
 }
 

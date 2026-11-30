@@ -32,7 +32,17 @@ type Config struct {
 	// SparkImagePullPolicy is the imagePullPolicy of the Spark driver and,
 	// through spark-defaults, of its executors. Empty means IfNotPresent.
 	SparkImagePullPolicy string
-	SparkServiceAccount  string
+	// ImagePullSecrets names the docker-registry Secrets in Namespace that
+	// every pod the agent creates pulls its images with: Trino coordinators
+	// and workers, Spark drivers and, through spark-defaults, their
+	// executors, and tool sessions. It is for images served from a registry
+	// that needs credentials. The agent only names the Secrets in pod specs;
+	// the kubelet reads them, the agent never does. Empty renders every pod
+	// exactly as without the setting, with no imagePullSecrets key, so
+	// running warehouses and Spark clusters are not restarted.
+	// Corresponds to the IMAGE_PULL_SECRETS environment variable.
+	ImagePullSecrets    []string
+	SparkServiceAccount string
 	// SparkExecutorServiceAccount is the ServiceAccount Spark executor pods
 	// run as. It must differ from SparkServiceAccount and hold no RBAC: user
 	// code (UDFs) runs on the executors, while the driver's account may

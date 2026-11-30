@@ -137,6 +137,18 @@ spec:
               value: {{ .Values.compute.sparkImage | default (printf "%s:%s" .Values.compute.sparkImageRepository (.Values.compute.sparkImageTag | default .Chart.AppVersion)) | quote }}
             - name: SPARK_IMAGE_PULL_POLICY
               value: {{ .Values.compute.sparkImagePullPolicy | quote }}
+            {{- with .Values.imagePullSecrets }}
+            # The same pull Secrets as this pod's, comma-separated and by name
+            # only, for the agent to put on every Trino, Spark and tool pod it
+            # creates. Left out when there are none, which the agent reads as
+            # no pull secrets.
+            {{- $pullSecretNames := list }}
+            {{- range . }}
+            {{- $pullSecretNames = append $pullSecretNames .name }}
+            {{- end }}
+            - name: IMAGE_PULL_SECRETS
+              value: {{ join "," $pullSecretNames | quote }}
+            {{- end }}
             - name: SPARK_SERVICE_ACCOUNT
               value: {{ .Values.compute.sparkServiceAccount | quote }}
             # Executors run as their own ServiceAccount, with no RBAC, so tenant

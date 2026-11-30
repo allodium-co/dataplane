@@ -71,8 +71,9 @@ is.
   polaris.selectorLabels (name, instance) plus a component label: server for
   the Deployment, bootstrap for the catalog bootstrap Job, schema-bootstrap
   for the schema bootstrap Job. The fallbacks
-  mirror the subchart's defaults, as the gateway's polarisUrl does
-  (_gateway.tpl), so the policy and the gateway agree on the port.
+  mirror the subchart's defaults, as allodium-dataplane-compute.polaris.url
+  (_polaris.tpl) does, so the policy, the gateway and the agent's catalog URL
+  agree on the port.
 */}}
 {{- $polaris := .Values.polaris | default dict }}
 {{- $polarisName := $polaris.nameOverride | default "polaris" | trunc 63 | trimSuffix "-" }}

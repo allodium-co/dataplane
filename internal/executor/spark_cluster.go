@@ -388,7 +388,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 	)
 
 	data := map[string]string{
-		"spark-defaults.conf":       sparkDefaults + sparkRedactionConf + e.sparkExecutorIsolationConf(),
+		"spark-defaults.conf":       sparkDefaults + sparkRedactionConf + e.sparkExecutorIsolationConf() + e.sparkPullSecretsConf(),
 		sparkExecutorPodTemplateKey: sparkExecutorPodTemplate,
 	}
 	if auth.enabled {
@@ -425,6 +425,17 @@ func (e *Executor) sparkExecutorIsolationConf() string {
 		"spark.kubernetes.executor.disableConfigMap=true\n" +
 		"spark.kubernetes.driver.service.deleteOnTermination=false\n" +
 		"spark.kubernetes.driver.ownPersistentVolumeClaim=false\n"
+}
+
+// sparkPullSecretsConf has the driver name ImagePullSecrets on every executor
+// pod it creates, since the agent never renders those pods itself. Without
+// pull secrets it is empty, so spark-defaults, and with it the config hash of
+// a running cluster, stay as they were.
+func (e *Executor) sparkPullSecretsConf() string {
+	if len(e.cfg.ImagePullSecrets) == 0 {
+		return ""
+	}
+	return "spark.kubernetes.container.image.pullSecrets=" + strings.Join(e.cfg.ImagePullSecrets, ",") + "\n"
 }
 
 // sparkRedactionConf widens the pattern Spark masks conf values by in its UI,
@@ -654,11 +665,11 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 			"selector": map[string]any{"matchLabels": selector},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
-				"spec": map[string]any{
+				"spec": domain.WithImagePullSecrets(map[string]any{
 					"serviceAccountName": e.cfg.SparkServiceAccount,
 					"containers":         containers,
 					"volumes":            volumes,
-				},
+				}, e.cfg.ImagePullSecrets),
 			},
 		},
 	}

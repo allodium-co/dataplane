@@ -14,10 +14,15 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# imagePullSecrets: only needed if the agent image is served from a PRIVATE
+# imagePullSecrets: only needed if images are served from a PRIVATE
 # registry/package. GHCR packages published by this pipeline are public, so a
-# customer pull needs no credentials. For a private mirror, create a
-# docker-registry Secret and list its name here:
+# customer pull needs no credentials. The Secrets listed here go on the agent's
+# own pod and, by name through the agent's IMAGE_PULL_SECRETS env, on every
+# Trino, Spark (driver and executors) and tool pod the agent creates, so a
+# mirror that needs credentials serves all of them. The agent only names the
+# Secrets; the kubelet reads them. Empty keeps every spawned pod as it is, so
+# running warehouses and Spark clusters are not restarted. For a private
+# mirror, create a docker-registry Secret in k8sNamespace and list its name here:
 #   kubectl create secret docker-registry ghcr-pull \
 #     --docker-server=ghcr.io --docker-username=<user> --docker-password=<token> \
 #     -n allodium-dataplane-compute
