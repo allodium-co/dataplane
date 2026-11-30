@@ -209,17 +209,25 @@ func requireWriterInsertOnly(t *testing.T, password string) {
 // may execute it, and the parent and every partition fire it.
 func requireSkipTrigger(t *testing.T) {
 	admin := pgtest.AdminConn(t, Database)
-	var owner string
+	var owner, config string
 	var secdef, writerExec, publicExec bool
 	if err := admin.QueryRow(t.Context(), `SELECT pg_get_userbyid(proowner), prosecdef,
+  coalesce(array_to_string(proconfig, ';'), ''),
   has_function_privilege('query_log_writer', oid, 'EXECUTE'),
   coalesce(aclcontains(proacl, makeaclitem(0, proowner, 'EXECUTE', false)), true)
-FROM pg_proc WHERE oid = 'query_log.skip_stored_query()'::regprocedure`).Scan(&owner, &secdef, &writerExec, &publicExec); err != nil {
+FROM pg_proc WHERE oid = 'query_log.skip_stored_query()'::regprocedure`).Scan(&owner, &secdef, &config, &writerExec, &publicExec); err != nil {
 		t.Fatal(err)
 	}
 	if owner != MaintainerRole || !secdef || writerExec || publicExec {
 		t.Errorf("skip_stored_query: owner=%s security definer=%v writer may execute=%v public may execute=%v",
 			owner, secdef, writerExec, publicExec)
+	}
+	// A security definer function that resolved names through the caller's
+	// search_path could be handed the caller's own objects, run with the
+	// owner's rights; pg_temp last keeps a temporary object from shadowing
+	// a name in pg_catalog.
+	if want := "search_path=pg_catalog, pg_temp"; config != want {
+		t.Errorf("skip_stored_query runs with settings %q, want %q", config, want)
 	}
 	without, err := queryStrings(t.Context(), admin, `SELECT c.relname FROM pg_class c
 WHERE c.oid = 'query_log.records'::regclass

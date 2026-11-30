@@ -142,7 +142,9 @@ query's text, user, state and start and end times as well as its ID, so
 a row that role inserts first under a predicted query ID can't suppress the
 real record without its exact content; the real one is stored beside it.
 An insert's row count does tell that role whether an identical record is
-already stored. `query_log_reader` may only read the rows, and only the
+already stored, and by holding the lock the trigger takes for a query ID it
+can delay that query's record: the service answers 503 after its insert
+timeout and the Collector retries, so the record is late, never lost. `query_log_reader` may only read the rows, and only the
 query-log reader connects as it. `query_log_maintainer` owns the
 table and its monthly partitions. A daily job in the storage namespace
 connects as it to create the coming months' partitions and to drop each
