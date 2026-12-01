@@ -58,7 +58,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
-            value: /etc/polaris/oidc-ca/bundle.pem
+            value: /etc/pki/tls/certs/ca-bundle.crt,/etc/polaris/oidc-ca/bundle.pem
       - contains:
           path: spec.template.spec.volumes
           content:

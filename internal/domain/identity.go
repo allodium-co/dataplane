@@ -202,10 +202,12 @@ type TrinoJWTAuth struct {
 	// KeyDir is the directory every KeyFiles entry must be mounted into
 	// (as KeyDir/<Name>) for key-file to resolve. Empty in URI mode.
 	KeyDir string
-	// JWKSTrustStorePath is the PEM CA bundle file Trino's JWKS fetch client
-	// trusts, which the caller must mount at exactly this path. Set only in URI
-	// mode and only when the caller supplied one; empty otherwise, meaning the
-	// fetch uses the JVM's default trust and nothing needs mounting.
+	// JWKSTrustStorePath is the PEM trust file Trino's JWKS fetch client
+	// trusts, which the caller must provide at exactly this path, holding the
+	// image's system roots plus the control-plane CA bundle: the client trusts
+	// that one file alone. Set only in URI mode and only when the caller
+	// supplied one; empty otherwise, meaning the fetch uses the JVM's default
+	// trust and nothing needs mounting.
 	JWKSTrustStorePath string
 }
 
@@ -253,11 +255,13 @@ type SparkConnectAuth struct {
 	// UpstreamPort is the loopback port the Spark Connect server binds to; only
 	// Envoy (same pod, via 127.0.0.1) reaches it.
 	UpstreamPort int
-	// JWKSCAPath is the PEM CA bundle file Envoy's live JWKS fetch trusts,
-	// which the caller must mount at exactly this path. Set only in URI mode
-	// and only when the caller supplied one; empty otherwise, meaning the fetch
-	// trusts the Envoy image's system bundle (or, in static mode, nothing is
-	// fetched) and nothing needs mounting.
+	// JWKSCAPath is the PEM trust file Envoy's live JWKS fetch trusts, which
+	// the caller must provide at exactly this path, holding the Envoy image's
+	// system roots plus the control-plane CA bundle: Envoy trusts that one
+	// file alone. Set only in URI mode and only when the caller supplied one;
+	// empty otherwise, meaning the fetch trusts the Envoy image's system
+	// bundle (or, in static mode, nothing is fetched) and nothing needs
+	// mounting.
 	JWKSCAPath string
 }
 
@@ -265,10 +269,17 @@ type SparkConnectAuth struct {
 // through. Shared by the provider's http_uri and the cluster definition.
 const jwksClusterName = "tenant_jwks"
 
-// systemCABundlePath is the Debian/Ubuntu system trust bundle inside the
-// pinned Envoy image. The live JWKS fetch trusts it when no control-plane CA
-// bundle is mounted, i.e. when the JWKS endpoint has a publicly-trusted cert.
-const systemCABundlePath = "/etc/ssl/certs/ca-certificates.crt"
+// SystemCABundlePath is the system trust bundle inside both images that fetch
+// JWKS live: the pinned Envoy image (Debian/Ubuntu layout) and the Trino image
+// (a link into its distribution's extracted bundle). A control-plane CA bundle
+// is appended to a copy of this file, never used in its place, so supplying
+// one never stops the fetch trusting public CAs.
+const SystemCABundlePath = "/etc/ssl/certs/ca-certificates.crt"
+
+// systemCABundlePath is what Envoy's live JWKS fetch trusts when the caller
+// supplies no trust file, i.e. when the JWKS endpoint has a publicly-trusted
+// cert.
+const systemCABundlePath = SystemCABundlePath
 
 // defaultHTTPSPort is the JWKS endpoint port when the URI names none.
 const defaultHTTPSPort = 443
@@ -300,10 +311,12 @@ const payloadInMetadataKey = "jwt_payload"
 // The key source follows DeriveTrinoJWTAuth's precedence so both engines agree:
 // a JWKSURI makes Envoy fetch keys live (remote_jwks) through a TLS cluster to
 // the URI's host; otherwise the embedded JWKS is inlined (local_jwks).
-// jwksCAPath, when non-empty, is the PEM CA bundle inside the sidecar that the
-// live fetch trusts — needed when the endpoint's certificate chains to a
-// private CA; without it the fetch trusts the image's system bundle. Static
-// mode fetches nothing, so it ignores the path.
+// jwksCAPath, when non-empty, is the PEM trust file inside the sidecar that
+// the live fetch trusts in place of the image's system bundle — needed when
+// the endpoint's certificate chains to a private CA. The caller fills it with
+// the system roots plus the private bundle, so public CAs stay trusted;
+// without it the fetch trusts the system bundle alone. Static mode fetches
+// nothing, so it ignores the path.
 //
 // The rendered access log also surfaces (never enforces) the
 // idp_alias/amr login-provenance claims a control-plane-issued token may carry
@@ -347,8 +360,8 @@ type envoyJWKSSource struct {
 	field   string
 	config  map[string]any
 	cluster map[string]any
-	// caPath is the caller-supplied CA bundle the cluster trusts; empty when
-	// the caller must mount nothing (static mode, or the system bundle).
+	// caPath is the caller-supplied trust file the cluster trusts; empty when
+	// the caller must provide nothing (static mode, or the system bundle).
 	caPath string
 }
 
@@ -367,7 +380,9 @@ func sparkJWKSSource(ti TenantIdentity, jwksCAPath string) (envoyJWKSSource, err
 }
 
 // remoteJWKSSource renders remote_jwks for uri and the TLS cluster that
-// reaches its host, trusting caPath or, when empty, the system bundle.
+// reaches its host, trusting caPath or, when empty, the system bundle. Envoy's
+// trusted_ca takes one file and trusts nothing outside it, so caPath must
+// already hold the system roots plus any private bundle.
 func remoteJWKSSource(uri, caPath string) (envoyJWKSSource, error) {
 	host, port, err := jwksEndpoint(uri)
 	if err != nil {
@@ -629,10 +644,12 @@ func sparkConnectCluster(upstreamPort int) map[string]any {
 // DeriveTrinoJWTAuth turns a tenant identity into Trino JWT authenticator
 // configuration. keyDir is the directory inside the Trino container where the
 // agent mounts one `<kid>.pem` file per signing key (static-JWKS mode).
-// jwksTrustStorePath, when non-empty, is a PEM CA bundle inside the container
-// that the live JWKS fetch (URI mode) trusts instead of the JVM defaults — needed
-// when the JWKS endpoint's certificate chains to a private CA. Static mode
-// fetches nothing, so it ignores the path. It returns (zero, nil) when the
+// jwksTrustStorePath, when non-empty, is a PEM trust file inside the container
+// that the live JWKS fetch (URI mode) trusts instead of the JVM defaults —
+// needed when the JWKS endpoint's certificate chains to a private CA. The
+// caller fills it with the image's system roots plus the private bundle, so
+// public CAs stay trusted. Static mode fetches nothing, so it ignores the
+// path. It returns (zero, nil) when the
 // identity is not configured — the caller decides whether that is allowed.
 // Property names follow Trino's JWT authenticator (verified against Trino's
 // http-server.authentication conventions and mirrored on Polaris' own JWKS/OIDC
@@ -647,8 +664,9 @@ func sparkConnectCluster(upstreamPort int) map[string]any {
 //
 // The trust-store property belongs to the HTTP client Trino binds for JWK
 // fetches (config prefix `jwk`), so it affects that fetch alone. It replaces
-// rather than extends the default trust for that client: the bundle must
-// contain every CA the JWKS endpoint's chain can terminate at.
+// rather than extends the default trust for that client, so the file must hold
+// every CA the JWKS endpoint's chain can terminate at: the system roots plus
+// the private bundle, never the bundle alone.
 //
 // required-issuer + required-audience are what make a structurally-valid JWT
 // from a *different* tenant/realm fail even though its signature might verify

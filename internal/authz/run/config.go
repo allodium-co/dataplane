@@ -48,8 +48,8 @@ type Config struct {
 	// Exactly one of JWKSURI (live) and JWKSJSON (static) is set.
 	JWKSURI  string
 	JWKSJSON string
-	// JWKSCAFile is an optional PEM bundle that replaces the system roots
-	// for the JWKSURI fetch and, the IdP being the same, for the kernel IdP
+	// JWKSCAFile is an optional PEM bundle added to the system roots for
+	// the JWKSURI fetch and, the IdP being the same, for the kernel IdP
 	// route's token requests.
 	JWKSCAFile string
 

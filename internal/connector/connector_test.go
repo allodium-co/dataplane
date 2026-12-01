@@ -55,10 +55,9 @@ func TestTransportCredentialsTLS(t *testing.T) {
 }
 
 // TestTLSConfig covers both the fallback-to-system-CA path (no bundle, or an
-// unparseable one) and the custom-CA-pool path: once the control plane adds a
-// TLS controlplane agentserver ingress with a locally-trusted/self-signed
-// cert, the agent needs RootCAs set to a pool built from the mounted CA
-// bundle instead of the (unchanged) default system root pool.
+// unparseable one) and the CA-bundle path: a control-plane endpoint behind a
+// private CA or a TLS-intercepting proxy needs the mounted bundle trusted on
+// top of the system root CAs, not instead of them.
 func TestTLSConfig(t *testing.T) {
 	t.Run("no bundle falls back to system root CAs", func(t *testing.T) {
 		cfg := tlsConfig(nil)
@@ -74,24 +73,53 @@ func TestTLSConfig(t *testing.T) {
 		}
 	})
 
-	t.Run("valid bundle builds and uses a custom cert pool", func(t *testing.T) {
+	t.Run("valid bundle is added to the system root CAs", func(t *testing.T) {
+		publicPEM := mustSelfSignedCertPEM(t)
+		stubSystemCertPool(t, func() (*x509.CertPool, error) { return poolOf(t, publicPEM), nil })
 		certPEM := mustSelfSignedCertPEM(t)
 
 		cfg := tlsConfig(certPEM)
 		if cfg.RootCAs == nil {
 			t.Fatal("RootCAs is nil: custom CA bundle was not applied to the TLS config")
 		}
-		want := x509.NewCertPool()
-		if !want.AppendCertsFromPEM(certPEM) {
-			t.Fatal("test setup: failed to build comparison pool from the same PEM bytes")
-		}
-		// A pool built from the exact same PEM bytes should be a byte-for-byte
-		// match — a cheap way to confirm the pool holds *our* cert (not merged
-		// with, or replaced by, the system pool).
-		if !cfg.RootCAs.Equal(want) {
-			t.Fatal("RootCAs does not match the pool built from the supplied CA bundle")
+		// Pools built from the same certificates are Equal, so this pins
+		// exactly what the dial trusts: the stand-in public root and the
+		// bundle, neither dropped.
+		if !cfg.RootCAs.Equal(poolOf(t, publicPEM, certPEM)) {
+			t.Fatal("RootCAs is not the system roots plus the supplied CA bundle")
 		}
 	})
+
+	t.Run("valid bundle alone when the system roots are unavailable", func(t *testing.T) {
+		stubSystemCertPool(t, func() (*x509.CertPool, error) { return nil, errors.New("no system roots") })
+		certPEM := mustSelfSignedCertPEM(t)
+
+		cfg := tlsConfig(certPEM)
+		if !cfg.RootCAs.Equal(poolOf(t, certPEM)) {
+			t.Fatal("RootCAs is not the supplied CA bundle")
+		}
+	})
+}
+
+// stubSystemCertPool replaces the system root source for the rest of the
+// test. Tests calling it must not run in parallel.
+func stubSystemCertPool(t *testing.T, stub func() (*x509.CertPool, error)) {
+	t.Helper()
+	orig := systemCertPool
+	t.Cleanup(func() { systemCertPool = orig })
+	systemCertPool = stub
+}
+
+// poolOf builds a fresh pool from PEM certificates.
+func poolOf(t *testing.T, pems ...[]byte) *x509.CertPool {
+	t.Helper()
+	pool := x509.NewCertPool()
+	for _, p := range pems {
+		if !pool.AppendCertsFromPEM(p) {
+			t.Fatal("test setup: PEM holds no certificate")
+		}
+	}
+	return pool
 }
 
 // mustSelfSignedCertPEM generates a throwaway self-signed cert (PEM-encoded)

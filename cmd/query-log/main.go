@@ -188,8 +188,9 @@ type readConfig struct {
 	issuer   string
 	audience string
 	jwksURI  string
-	// caFile is optional: a PEM bundle that replaces the system roots for
-	// the jwks_uri fetch, for an issuer behind a private CA.
+	// caFile is optional: a PEM bundle added to the system roots for the
+	// jwks_uri fetch, for an issuer behind a private CA or a TLS-intercepting
+	// proxy.
 	caFile string
 }
 

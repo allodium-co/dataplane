@@ -106,10 +106,10 @@ spec:
             - name: CONTROL_PLANE_TLS
               value: {{ .Values.controlPlaneTls | quote }}
             {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
-            # Custom CA bundle to validate the control-plane server cert against
-            # mounted below from
-            # controlPlaneTlsCaBundleSecretRef. Unset by default — system root
-            # CA validation, no mount, no env var (zero behavior change).
+            # Custom CA bundle the agent trusts for the control-plane server
+            # cert in addition to the system roots, mounted below from
+            # controlPlaneTlsCaBundleSecretRef. Unset by default: system root
+            # CA validation, no mount, no env var.
             - name: CONTROL_PLANE_TLS_CA_FILE
               value: {{ printf "/etc/agent/tls/control-plane-ca/%s" .Values.controlPlaneTlsCaBundleSecretRef.key | quote }}
             {{- end }}

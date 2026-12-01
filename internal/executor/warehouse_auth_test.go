@@ -9,6 +9,9 @@ package executor
 import (
 	"context"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -584,19 +587,121 @@ func podSpecOf(t *testing.T, dep map[string]any) map[string]any {
 
 // findJWKSCA returns the volume or mount in list named jwksCAVolumeName, or nil.
 func findJWKSCA(list []map[string]any) map[string]any {
+	return findNamed(list, jwksCAVolumeName)
+}
+
+// findNamed returns the entry in list whose name is name, or nil.
+func findNamed(list []map[string]any, name string) map[string]any {
 	for _, m := range list {
-		if m["name"] == jwksCAVolumeName {
+		if m["name"] == name {
 			return m
 		}
 	}
 	return nil
 }
 
-// TestBuildWhCoordDeployment_JWKSCABundle verifies the control-plane CA bundle
-// reaches the coordinator exactly when Trino fetches JWKS live and a CA Secret
-// is configured: the Secret volume (one key only), its read-only mount and the
-// trust-store property appear together, and never in static mode, without a
-// Secret, or on workers.
+// imageSystemBundle is where the Trino and Envoy images both keep their system
+// trust bundle. Spelled out rather than taken from the code under test, so a
+// changed path fails here.
+const imageSystemBundle = "/etc/ssl/certs/ca-certificates.crt"
+
+// assertNoJWKSCATrust fails if the pod carries any part of the merged trust
+// file: no init container, neither CA volume, no CA mount on any container.
+func assertNoJWKSCATrust(t *testing.T, podSpec map[string]any) {
+	t.Helper()
+	if inits, ok := podSpec["initContainers"]; ok {
+		t.Errorf("expected no initContainers key, got %v", inits)
+	}
+	volumes := podSpec["volumes"].([]map[string]any)
+	for _, name := range []string{jwksCAVolumeName, jwksCAMergedVolumeName} {
+		if v := findNamed(volumes, name); v != nil {
+			t.Errorf("expected no %s volume, got %v", name, v)
+		}
+		for _, c := range podSpec["containers"].([]map[string]any) {
+			if m := findNamed(c["volumeMounts"].([]map[string]any), name); m != nil {
+				t.Errorf("container %v must not mount %s: %v", c["name"], name, m)
+			}
+		}
+	}
+}
+
+// assertJWKSCATrust checks the pod builds the trust file consumer reads from
+// dir: one init container, on consumer's image, that concatenates the image's
+// system bundle and the Secret's one projected key into an in-memory emptyDir;
+// the Secret mounted into that init container only; consumer mounting the
+// emptyDir read-only.
+func assertJWKSCATrust(t *testing.T, podSpec map[string]any, consumer, dir, wantSecret, wantKey string) {
+	t.Helper()
+	containers := podSpec["containers"].([]map[string]any)
+	cons := containerByName(containers, consumer)
+	inits, _ := podSpec["initContainers"].([]map[string]any)
+	if len(inits) != 1 {
+		t.Fatalf("want exactly one init container, got %v", podSpec["initContainers"])
+	}
+	init := inits[0]
+	if init["name"] != jwksCAInitName {
+		t.Errorf("init container name = %v, want %s", init["name"], jwksCAInitName)
+	}
+	if init["image"] != cons["image"] || init["image"] == "" {
+		t.Errorf("init container image = %v, want the %s container's %v", init["image"], consumer, cons["image"])
+	}
+	wantArgs := []string{imageSystemBundle, jwksCASecretDir + "/" + wantKey, dir + "/" + jwksCAMergedFile}
+	if !reflect.DeepEqual(init["args"], wantArgs) {
+		t.Errorf("init container args = %v, want %v", init["args"], wantArgs)
+	}
+	if cmd := init["command"].([]string); len(cmd) != 3 || cmd[0] != "sh" || cmd[1] != "-ec" {
+		t.Errorf("init container command = %v, want sh -ec <script>", cmd)
+	}
+	sc := init["securityContext"].(map[string]any)
+	if sc["allowPrivilegeEscalation"] != false || sc["readOnlyRootFilesystem"] != true ||
+		!reflect.DeepEqual(sc["capabilities"], map[string]any{"drop": []string{"ALL"}}) {
+		t.Errorf("init container securityContext not restrictive: %v", sc)
+	}
+	if init["resources"].(map[string]any)["limits"].(map[string]any)["memory"] == nil {
+		t.Error("init container must set a memory limit")
+	}
+
+	volumes := podSpec["volumes"].([]map[string]any)
+	secretVol := findNamed(volumes, jwksCAVolumeName)
+	if secretVol == nil {
+		t.Fatalf("pod missing %s volume", jwksCAVolumeName)
+	}
+	secret := secretVol["secret"].(map[string]any)
+	if secret["secretName"] != wantSecret {
+		t.Errorf("secretName = %v, want %q", secret["secretName"], wantSecret)
+	}
+	if items := secret["items"].([]map[string]any); len(items) != 1 || items[0]["key"] != wantKey || items[0]["path"] != wantKey {
+		t.Errorf("volume must project exactly key %q, got items %v", wantKey, items)
+	}
+	mergedVol := findNamed(volumes, jwksCAMergedVolumeName)
+	if mergedVol == nil || !reflect.DeepEqual(mergedVol["emptyDir"], map[string]any{"medium": "Memory", "sizeLimit": "1Mi"}) {
+		t.Errorf("want an in-memory, size-limited %s emptyDir, got %v", jwksCAMergedVolumeName, mergedVol)
+	}
+
+	initMounts := init["volumeMounts"].([]map[string]any)
+	if m := findNamed(initMounts, jwksCAVolumeName); m == nil || m["mountPath"] != jwksCASecretDir || m["readOnly"] != true {
+		t.Errorf("init container must mount the Secret read-only at %s, got %v", jwksCASecretDir, m)
+	}
+	if m := findNamed(initMounts, jwksCAMergedVolumeName); m == nil || m["mountPath"] != dir || m["readOnly"] == true {
+		t.Errorf("init container must mount the emptyDir writable at %s, got %v", dir, m)
+	}
+	for _, c := range containers {
+		if m := findJWKSCA(c["volumeMounts"].([]map[string]any)); m != nil {
+			t.Errorf("container %v must not mount the CA Secret: %v", c["name"], m)
+		}
+	}
+	if m := findNamed(cons["volumeMounts"].([]map[string]any), jwksCAMergedVolumeName); m == nil || m["mountPath"] != dir || m["readOnly"] != true {
+		t.Errorf("%s must mount the emptyDir read-only at %s, got %v", consumer, dir, m)
+	}
+}
+
+// TestBuildWhCoordDeployment_JWKSCABundle verifies the coordinator's JWKS
+// fetch trusts the Trino image's system roots plus the control-plane CA
+// bundle exactly when Trino fetches JWKS live and a CA Secret is configured:
+// an init container on the Trino image merges them into an emptyDir the trino
+// container mounts read-only, and the trust-store property names the merged
+// file. None of it appears in static mode, without a Secret, with auth off, or
+// on workers, where the pods render as they always have.
 func TestBuildWhCoordDeployment_JWKSCABundle(t *testing.T) {
 	const property = "jwk.http-client.trust-store-path"
 	withCA := func(cfg Config, name, key string) Config {
@@ -607,7 +712,7 @@ func TestBuildWhCoordDeployment_JWKSCABundle(t *testing.T) {
 	tests := []struct {
 		name     string
 		cfg      Config
-		wantKey  string // "" means no volume, mount or property
+		wantKey  string // "" means no init container, volume, mount or property
 		wantName string
 	}{
 		{name: "uri mode with secret and key", cfg: withCA(authURICfg(), "cp-ca", "bundle.pem"), wantName: "cp-ca", wantKey: "bundle.pem"},
@@ -628,48 +733,96 @@ func TestBuildWhCoordDeployment_JWKSCABundle(t *testing.T) {
 			pre := whShortName(spec.ID)
 			coord := e.buildWhCoordDeployment(spec, pre, "cm", auth)
 			podSpec := podSpecOf(t, coord)
-			volume := findJWKSCA(podSpec["volumes"].([]map[string]any))
-			mount := findJWKSCA(coordVolumeMounts(t, coord))
 			cfgProps := configMapData(t, e.buildWhConfigMap(spec, pre, "cm", auth))["config.properties"]
 
 			if tt.wantKey == "" {
-				if volume != nil || mount != nil {
-					t.Errorf("expected no CA volume/mount, got volume=%v mount=%v", volume, mount)
-				}
+				assertNoJWKSCATrust(t, podSpec)
 				if strings.Contains(cfgProps, property) {
 					t.Errorf("config.properties must not set %s:\n%s", property, cfgProps)
 				}
 				return
 			}
 
-			if volume == nil {
-				t.Fatalf("coordinator missing %s volume", jwksCAVolumeName)
+			assertJWKSCATrust(t, podSpec, "trino", jwksCADir, tt.wantName, tt.wantKey)
+			if img := containerByName(podSpec["initContainers"].([]map[string]any), jwksCAInitName)["image"]; img != tt.cfg.TrinoImage {
+				t.Errorf("init container image = %v, want the Trino image %q", img, tt.cfg.TrinoImage)
 			}
-			secret := volume["secret"].(map[string]any)
-			if secret["secretName"] != tt.wantName {
-				t.Errorf("secretName = %v, want %q", secret["secretName"], tt.wantName)
-			}
-			items := secret["items"].([]map[string]any)
-			if len(items) != 1 || items[0]["key"] != tt.wantKey || items[0]["path"] != tt.wantKey {
-				t.Errorf("volume must project exactly key %q, got items %v", tt.wantKey, items)
-			}
-			if mount == nil || mount["mountPath"] != jwksCADir || mount["readOnly"] != true {
-				t.Errorf("want read-only mount at %s, got %v", jwksCADir, mount)
-			}
-			wantLine := property + "=" + jwksCADir + "/" + tt.wantKey + "\n"
+			wantLine := property + "=" + jwksCADir + "/" + jwksCAMergedFile + "\n"
 			if !strings.Contains(cfgProps, wantLine) {
 				t.Errorf("config.properties missing %q:\n%s", wantLine, cfgProps)
 			}
 
 			// Only the coordinator authenticates users, so workers never get it.
-			worker := e.buildWhWorkerDeployment(spec, pre, "cm", auth)
-			if findJWKSCA(podSpecOf(t, worker)["volumes"].([]map[string]any)) != nil ||
-				findJWKSCA(coordVolumeMounts(t, worker)) != nil {
-				t.Error("worker deployment must not mount the JWKS CA bundle")
-			}
+			assertNoJWKSCATrust(t, podSpecOf(t, e.buildWhWorkerDeployment(spec, pre, "cm", auth)))
 			workerProps := configMapData(t, e.buildWhConfigMap(spec, pre, "cm", auth))["worker-config.properties"]
 			if strings.Contains(workerProps, property) {
 				t.Errorf("worker-config.properties must not set %s:\n%s", property, workerProps)
+			}
+		})
+	}
+}
+
+// TestJWKSCAMergeScript runs the init container's command against files on
+// disk: the trust file is the system bundle, a newline, then the Secret's
+// bundle, so neither replaces the other; a missing system bundle fails the
+// command instead of leaving a bundle-only trust file; and paths reach the
+// script as arguments, so shell metacharacters in them are inert.
+func TestJWKSCAMergeScript(t *testing.T) {
+	const sys = "-----BEGIN CERTIFICATE-----\nSYSTEM\n-----END CERTIFICATE-----" // no trailing newline
+	const bundle = "-----BEGIN CERTIFICATE-----\nPRIVATE\n-----END CERTIFICATE-----\n"
+	command := jwksCASecret{name: "cp-ca", key: "ca.crt"}.mergedTrust("img", jwksCADir).initContainer["command"].([]string)
+	// Run below with literals, so the shell is the one the pod would run.
+	if !reflect.DeepEqual(command, []string{"sh", "-ec", jwksCAMergeScript}) {
+		t.Fatalf("init container command = %v, want sh -ec and the merge script", command)
+	}
+	tests := []struct {
+		name      string
+		writeSys  bool
+		subdir    string
+		wantErr   bool
+		wantTrust string
+	}{
+		{name: "system roots then bundle", writeSys: true, subdir: "plain", wantTrust: sys + "\n" + bundle},
+		{name: "metacharacters in paths stay inert", writeSys: true, subdir: `a b;$(touch pwned)"'`, wantTrust: sys + "\n" + bundle},
+		{name: "missing system bundle fails", writeSys: false, subdir: "plain", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, tt.subdir)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			sysPath, secretPath, mergedPath := filepath.Join(dir, "system.crt"), filepath.Join(dir, "ca.crt"), filepath.Join(dir, "merged.pem")
+			if tt.writeSys {
+				if err := os.WriteFile(sysPath, []byte(sys), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(secretPath, []byte(bundle), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), "sh", "-ec", jwksCAMergeScript, sysPath, secretPath, mergedPath)
+			cmd.Dir = root
+			out, err := cmd.CombinedOutput()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("want the merge to fail without a system bundle, it succeeded")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("merge failed: %v\n%s", err, out)
+			}
+			got, err := os.ReadFile(mergedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.wantTrust {
+				t.Errorf("trust file = %q, want %q", got, tt.wantTrust)
+			}
+			if _, err := os.Stat(filepath.Join(root, "pwned")); err == nil {
+				t.Error("a path was interpreted by the shell")
 			}
 		})
 	}

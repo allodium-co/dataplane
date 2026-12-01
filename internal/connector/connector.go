@@ -165,13 +165,13 @@ func logRunOnceExit(err error, backoff time.Duration) {
 // stream metadata is never exposed to a passive eavesdropper). By default this
 // validates against the host's system root CAs — the decided CA strategy for
 // a publicly-trusted cert on the external control-plane endpoint. When
-// caBundlePEM is non-empty (e.g. a locally-trusted/self-signed cert for a kind
-// dev cluster), it is parsed into a custom x509.CertPool and used as
-// tls.Config.RootCAs instead, so the client trusts that CA in addition to
-// nothing else — system roots are not merged in, matching how RootCAs works.
+// caBundlePEM is non-empty (a private CA, a self-signed cert for a kind dev
+// cluster, or a TLS-intercepting proxy), its certificates are added to the
+// system roots, so the client trusts that CA and every publicly-trusted one:
+// a bundle set for a proxy must not silently drop public trust.
 // If the bundle contains no valid certificates, this falls back to system
-// root CAs and logs a warning rather than dialling with a pool that can never
-// validate anything. Without useTLS the historical plaintext transport is kept
+// root CAs and logs a warning rather than failing the dial on a
+// misconfigured bundle. Without useTLS the plaintext transport is kept
 // for in-cluster / kind dev against a non-TLS agentserver; there is
 // deliberately no skip-verify middle ground (it is not meaningfully safer than
 // plaintext for token leakage).
@@ -185,19 +185,35 @@ func transportCredentials(useTLS bool, caBundlePEM []byte) credentials.Transport
 // tlsConfig builds the *tls.Config for the control-plane dial, split out from
 // transportCredentials so the RootCAs decision is directly testable —
 // credentials.TransportCredentials does not expose the tls.Config it wraps.
-// An empty caBundlePEM (or one with no valid certificates) leaves RootCAs nil,
-// which makes crypto/tls fall back to the system root pool.
+// A non-empty caBundlePEM sets RootCAs to the system roots plus the bundle;
+// when the system roots cannot be loaded, to the bundle alone, with a
+// warning. An empty caBundlePEM (or one with no valid certificates) leaves
+// RootCAs nil, which makes crypto/tls use the system root pool alone.
+//
+// This mirrors the auth gateway's jwks client roots rather than sharing a
+// package with it: the query-log service builds from that package, and it
+// must share no package with the agent.
 func tlsConfig(caBundlePEM []byte) *tls.Config {
 	if len(caBundlePEM) == 0 {
 		return &tls.Config{}
 	}
-	pool := x509.NewCertPool()
+	pool, err := systemCertPool()
+	if err != nil {
+		slog.Warn("connector: system root CAs unavailable, trusting the CA bundle only", "err", err)
+		pool = x509.NewCertPool()
+	}
+	// Appending is safe: SystemCertPool returns a copy, so the bundle never
+	// reaches the process-wide pool a nil RootCAs uses.
 	if !pool.AppendCertsFromPEM(caBundlePEM) {
 		slog.Warn("connector: CA bundle has no valid certificates, falling back to system root CAs")
 		return &tls.Config{}
 	}
 	return &tls.Config{RootCAs: pool}
 }
+
+// systemCertPool is the source of the system roots, a variable so the tests
+// can stand in a known root instead of depending on the host's store.
+var systemCertPool = x509.SystemCertPool
 
 // dial opens the gRPC client connection to the control plane. grpc.NewClient
 // is lazy (no network I/O happens here); a dial "failure" at this point is a

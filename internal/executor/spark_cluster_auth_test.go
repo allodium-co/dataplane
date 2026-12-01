@@ -293,14 +293,16 @@ func TestResolveSparkClusterAuth_PartialIdentityRejected(t *testing.T) {
 	}
 }
 
-// TestBuildScDeployment_JWKSCABundle verifies the control-plane CA bundle
-// reaches the auth-proxy exactly when the sidecar fetches JWKS live and a CA
-// Secret is configured: the Secret volume (one key only), its read-only mount
-// on the auth-proxy and Envoy's trusted_ca appear together, and never in
-// static mode, without a Secret, or on the Spark container. Without a Secret
-// the fetch trusts the Envoy image's system bundle.
+// TestBuildScDeployment_JWKSCABundle verifies the auth-proxy's JWKS fetch
+// trusts the Envoy image's system roots plus the control-plane CA bundle
+// exactly when the sidecar fetches JWKS live and a CA Secret is configured: an
+// init container on the auth-proxy's image merges them into an emptyDir the
+// auth-proxy mounts read-only, and Envoy's trusted_ca names the merged file.
+// None of it appears in static mode or without a Secret, and the Spark
+// container never sees any of it. Without a Secret the fetch trusts the
+// Envoy image's system bundle directly.
 func TestBuildScDeployment_JWKSCABundle(t *testing.T) {
-	const systemBundle = "/etc/ssl/certs/ca-certificates.crt"
+	const merged = sparkJWKSCADir + "/" + jwksCAMergedFile
 	withCA := func(cfg Config, name, key string) Config {
 		cfg.TrinoJWTJWKSCASecretName = name
 		cfg.TrinoJWTJWKSCASecretKey = key
@@ -308,18 +310,21 @@ func TestBuildScDeployment_JWKSCABundle(t *testing.T) {
 	}
 	both := sparkAuthCfg()
 	both.TrinoJWTJWKSURI = authTestJWKSURI
+	pinnedProxy := withCA(sparkAuthURICfg(), "cp-ca", "ca.crt")
+	pinnedProxy.SparkAuthProxyImage = "registry.example.com/envoy:mirrored"
 	tests := []struct {
 		name      string
 		cfg       Config
 		wantName  string
-		wantKey   string // "" means no volume or mount
+		wantKey   string // "" means no init container, volume or mount
 		wantTrust string // trusted_ca filename; "" means no fetch cluster (static mode)
 	}{
-		{name: "uri mode with secret and key", cfg: withCA(sparkAuthURICfg(), "cp-ca", "bundle.pem"), wantName: "cp-ca", wantKey: "bundle.pem", wantTrust: sparkJWKSCADir + "/bundle.pem"},
-		{name: "uri mode with secret defaults key", cfg: withCA(sparkAuthURICfg(), "cp-ca", ""), wantName: "cp-ca", wantKey: defaultJWKSCASecretKey, wantTrust: sparkJWKSCADir + "/" + defaultJWKSCASecretKey},
-		{name: "uri wins over static jwks", cfg: withCA(both, "cp-ca", "ca.crt"), wantName: "cp-ca", wantKey: "ca.crt", wantTrust: sparkJWKSCADir + "/ca.crt"},
-		{name: "uri mode without secret", cfg: sparkAuthURICfg(), wantTrust: systemBundle},
-		{name: "uri mode key without secret", cfg: withCA(sparkAuthURICfg(), "", "bundle.pem"), wantTrust: systemBundle},
+		{name: "uri mode with secret and key", cfg: withCA(sparkAuthURICfg(), "cp-ca", "bundle.pem"), wantName: "cp-ca", wantKey: "bundle.pem", wantTrust: merged},
+		{name: "uri mode with secret defaults key", cfg: withCA(sparkAuthURICfg(), "cp-ca", ""), wantName: "cp-ca", wantKey: defaultJWKSCASecretKey, wantTrust: merged},
+		{name: "uri wins over static jwks", cfg: withCA(both, "cp-ca", "ca.crt"), wantName: "cp-ca", wantKey: "ca.crt", wantTrust: merged},
+		{name: "overridden auth-proxy image", cfg: pinnedProxy, wantName: "cp-ca", wantKey: "ca.crt", wantTrust: merged},
+		{name: "uri mode without secret", cfg: sparkAuthURICfg(), wantTrust: imageSystemBundle},
+		{name: "uri mode key without secret", cfg: withCA(sparkAuthURICfg(), "", "bundle.pem"), wantTrust: imageSystemBundle},
 		{name: "static mode with secret", cfg: withCA(sparkAuthCfg(), "cp-ca", "ca.crt")},
 	}
 	for _, tt := range tests {
@@ -332,13 +337,7 @@ func TestBuildScDeployment_JWKSCABundle(t *testing.T) {
 			c := domain.SparkClusterSpec{ID: "abc12345"}
 			pre := scShortName(c.ID)
 			dep := e.buildScDeployment(c, pre, pre+"-conf", auth)
-			containers := scContainers(t, dep)
-			proxy := containerByName(containers, "auth-proxy")
-			volume := findJWKSCA(scPodSpec(t, dep)["volumes"].([]map[string]any))
-			mount := findJWKSCA(proxy["volumeMounts"].([]map[string]any))
-			if findJWKSCA(containerByName(containers, pre)["volumeMounts"].([]map[string]any)) != nil {
-				t.Error("the Spark container must never mount the JWKS CA bundle")
-			}
+			podSpec := scPodSpec(t, dep)
 			if tt.wantTrust == "" {
 				if strings.Contains(auth.spark.EnvoyConfig, "trusted_ca") {
 					t.Error("static mode must not render a JWKS fetch cluster")
@@ -348,24 +347,15 @@ func TestBuildScDeployment_JWKSCABundle(t *testing.T) {
 			}
 
 			if tt.wantKey == "" {
-				if volume != nil || mount != nil {
-					t.Errorf("expected no CA volume/mount, got volume=%v mount=%v", volume, mount)
-				}
+				assertNoJWKSCATrust(t, podSpec)
 				return
 			}
-			if volume == nil {
-				t.Fatalf("spark pod missing %s volume", jwksCAVolumeName)
+			assertJWKSCATrust(t, podSpec, "auth-proxy", sparkJWKSCADir, tt.wantName, tt.wantKey)
+			if img := podSpec["initContainers"].([]map[string]any)[0]["image"]; img != e.sparkAuthProxyImage() {
+				t.Errorf("init container image = %v, want the auth-proxy image %q", img, e.sparkAuthProxyImage())
 			}
-			secret := volume["secret"].(map[string]any)
-			if secret["secretName"] != tt.wantName {
-				t.Errorf("secretName = %v, want %q", secret["secretName"], tt.wantName)
-			}
-			items := secret["items"].([]map[string]any)
-			if len(items) != 1 || items[0]["key"] != tt.wantKey || items[0]["path"] != tt.wantKey {
-				t.Errorf("volume must project exactly key %q, got items %v", tt.wantKey, items)
-			}
-			if mount == nil || mount["mountPath"] != sparkJWKSCADir || mount["readOnly"] != true {
-				t.Errorf("want read-only auth-proxy mount at %s, got %v", sparkJWKSCADir, mount)
+			if m := findNamed(containerByName(scContainers(t, dep), pre)["volumeMounts"].([]map[string]any), jwksCAMergedVolumeName); m != nil {
+				t.Errorf("the Spark container must never mount the trust file: %v", m)
 			}
 		})
 	}
@@ -383,9 +373,7 @@ func TestBuildScDeployment_NoCAWhenAuthOff(t *testing.T) {
 	c := domain.SparkClusterSpec{ID: "abc12345"}
 	pre := scShortName(c.ID)
 	dep := e.buildScDeployment(c, pre, pre+"-conf", auth)
-	if findJWKSCA(scPodSpec(t, dep)["volumes"].([]map[string]any)) != nil {
-		t.Error("auth-off spark pod must not reference the CA Secret")
-	}
+	assertNoJWKSCATrust(t, scPodSpec(t, dep))
 }
 
 // TestSparkAuthProxyImage_DefaultAndOverride verifies the sidecar image falls back

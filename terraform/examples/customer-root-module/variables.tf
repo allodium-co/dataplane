@@ -76,7 +76,7 @@ variable "api_server_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM CA certificate(s) to trust for the control plane's endpoints (the warehouses' JWKS fetch from Keycloak and the agent's gRPC connection); a heredoc in tfvars, or TF_VAR_control_plane_ca_bundle=\"$(cat ca.pem)\". Replaces the default root CAs for those connections, so include every CA in their chains. Leave empty when the control plane uses publicly trusted certificates."
+  description = "PEM CA certificate(s) to trust for the control plane's endpoints (the warehouses' JWKS fetch from Keycloak and the agent's gRPC connection); a heredoc in tfvars, or TF_VAR_control_plane_ca_bundle=\"$(cat ca.pem)\". Trusted in addition to the system root CAs for those connections, so include only the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA). Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS."
   type        = string
   default     = ""
 }
