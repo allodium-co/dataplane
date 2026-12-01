@@ -83,13 +83,19 @@ type StatusReporter interface {
 	ObservedStatus(ctx context.Context) (*clusterspec.ClusterStatus, error)
 }
 
-// UsageDrainer flushes durably-buffered usage samples to the stream while
-// connected. Drain runs for the life of ctx (one stream connection): it calls
-// send for each buffered sample oldest-first and must delete a sample only after
-// send returns nil, so a dropped connection loses nothing (billing epic cff.1.2).
-// The durable buffer (usagebuffer.Buffer) implements this; nil disables usage.
+// UsageDrainer delivers durably-buffered usage samples to the control plane.
+// Drain runs for the life of ctx (one stream connection) and calls send for
+// each buffered sample oldest-first. send returning nil only means the frame
+// was handed to the stream, so a sample must stay buffered until the control
+// plane acknowledges it has stored it: the connector routes each UsageAck
+// frame to Ack, which deletes the sample. Drain resends every unacknowledged
+// sample when a new connection begins and any sample whose ack is overdue, so
+// neither a dropped connection nor a failed store on the control plane loses
+// usage. The durable buffer (usagebuffer.Buffer) implements this; nil disables
+// usage.
 type UsageDrainer interface {
 	Drain(ctx context.Context, send func(*agentpb.UsageReport) error) error
+	Ack(sampleID string) error
 }
 
 // New constructs a Connector for the given control-plane dial target and

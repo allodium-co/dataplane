@@ -295,8 +295,14 @@ func TestStreamMetadata(t *testing.T) {
 
 // fakeUsageDrainer sends one fixed UsageReport then blocks until ctx is done,
 // standing in for usagebuffer.Buffer.Drain (which keeps polling for newly
-// appended samples for the life of the connection).
-type fakeUsageDrainer struct{ rep *agentpb.UsageReport }
+// appended samples for the life of the connection), and records the sample
+// IDs Ack is called with.
+type fakeUsageDrainer struct {
+	rep *agentpb.UsageReport
+
+	mu    sync.Mutex
+	acked []string
+}
 
 func (f *fakeUsageDrainer) Drain(ctx context.Context, send func(*agentpb.UsageReport) error) error {
 	if err := send(f.rep); err != nil {
@@ -304,6 +310,60 @@ func (f *fakeUsageDrainer) Drain(ctx context.Context, send func(*agentpb.UsageRe
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+func (f *fakeUsageDrainer) Ack(sampleID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.acked = append(f.acked, sampleID)
+	return nil
+}
+
+func (f *fakeUsageDrainer) gotAcks() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.acked...)
+}
+
+// TestRunOnceRoutesUsageAckToDrainer verifies a UsageAck frame off the stream
+// reaches the UsageDrainer's Ack with its SampleID — the only signal on which
+// the usage buffer may delete a sample.
+func TestRunOnceRoutesUsageAckToDrainer(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	handler := func(_ interface{}, stream grpc.ServerStream) error {
+		if err := stream.SendMsg(&agentpb.AgentMessage{UsageAck: &agentpb.UsageAck{SampleID: "s-1"}}); err != nil {
+			return err
+		}
+		return status.Error(codes.Unavailable, "simulated disconnect")
+	}
+	desc := grpc.ServiceDesc{
+		ServiceName: "agent.v1.AgentService",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "StreamCommands",
+			Handler:       handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		}},
+	}
+	grpcServer := grpc.NewServer()
+	grpcServer.RegisterService(&desc, nil)
+	go func() { _ = grpcServer.Serve(lis) }()
+	defer grpcServer.Stop()
+
+	drainer := &fakeUsageDrainer{rep: &agentpb.UsageReport{SampleID: "s-1"}}
+	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, drainer, nil, nil)
+
+	// runOnce returns once the stream errors, after the ack frame is processed.
+	_ = c.runOnce(context.Background())
+
+	if got := drainer.gotAcks(); len(got) != 1 || got[0] != "s-1" {
+		t.Fatalf("Ack calls = %v, want [s-1]", got)
+	}
 }
 
 // TestRunOnceDrainsUsageToStream verifies a buffered usage sample reaches the
