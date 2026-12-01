@@ -125,8 +125,8 @@ func TestSessionSendObserved(t *testing.T) {
 
 // TestSessionSendUsageFrame verifies a successful send both reaches the
 // stream as a Usage frame and reports a nil outcome on resp before
-// returning — the signal sendUsage (and the usage buffer behind it) needs to
-// know it is safe to delete the sample.
+// returning, so sendUsage (and the usage buffer behind it) can go on to the
+// next sample.
 func TestSessionSendUsageFrame(t *testing.T) {
 	sess, got, _ := newTestSession(t)
 
@@ -156,9 +156,8 @@ func TestSessionSendUsageFrame(t *testing.T) {
 }
 
 // TestSessionSendUsageFrameReportsSendError verifies a failed Send is
-// reported back through us.resp — the at-least-once contract usagebuffer.Buffer
-// depends on: it must learn the send failed so it keeps (does not delete) the
-// sample for the next connection to replay.
+// reported back through us.resp, so usagebuffer.Buffer learns the stream has
+// broken and stops sending until the next connection replays.
 func TestSessionSendUsageFrameReportsSendError(t *testing.T) {
 	sess, _, closeConn := newTestSession(t)
 	closeConn() // breaks the underlying transport so the next Send fails

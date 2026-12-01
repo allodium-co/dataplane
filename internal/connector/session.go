@@ -38,11 +38,13 @@ type session struct {
 	streamCtx context.Context
 	cancel    context.CancelFunc
 
-	// usageSendCh carries usage sends that need a delivery result: gRPC
-	// streams permit only one concurrent sender, so the usage-drain goroutine
-	// routes each frame through sendLoop (the only goroutine allowed to call
-	// stream.Send) and waits for the outcome before the buffer deletes the
-	// sample (at-least-once; control plane dedups on idempotency key).
+	// usageSendCh carries usage sends that need a send result: gRPC streams
+	// permit only one concurrent sender, so the usage-drain goroutine routes
+	// each frame through sendLoop (the only goroutine allowed to call
+	// stream.Send) and waits for the outcome, so the buffer stops sending once
+	// the stream breaks. A successful send only hands the frame to the stream;
+	// the buffer keeps the sample until the control plane's UsageAck
+	// (at-least-once; the control plane dedups on SampleID).
 	usageSendCh chan usageSend
 
 	// observedCh carries observed-status frames from the status-reporter
@@ -76,7 +78,7 @@ func (c *Connector) newSession(ctx context.Context, stream agentpb.AgentService_
 // startUsageDrain runs the usage-buffer drain goroutine for the life of the
 // session, if a UsageDrainer is configured. Sampling itself runs elsewhere on
 // the agent's own clock (usagereporter.RunSampler), so a dropped stream never
-// pauses metering — only delivery (billing epic cff.1.2).
+// pauses metering — only delivery.
 func (s *session) startUsageDrain() {
 	if s.usage == nil {
 		return
@@ -88,9 +90,10 @@ func (s *session) startUsageDrain() {
 	}()
 }
 
-// sendUsage routes one usage frame through sendLoop and waits for the
-// delivery outcome, so the usage buffer only deletes a sample after a
-// confirmed send.
+// sendUsage routes one usage frame through sendLoop and waits for the send
+// outcome, so the usage buffer learns when the stream has broken and stops
+// sending. Success only means the frame reached the stream; the buffer
+// deletes the sample when its UsageAck arrives (see dispatch).
 func (s *session) sendUsage(rep *agentpb.UsageReport) error {
 	resp := make(chan error, 1)
 	select {
@@ -216,9 +219,9 @@ func (s *session) sendHeartbeat() error {
 	return nil
 }
 
-// recvLoop reads Desired frames off the stream until Recv errors (disconnect),
-// routing each to the DesiredApplier. On exit it cancels streamCtx and waits
-// for sendLoop to finish, so nothing calls stream.Send after this returns.
+// recvLoop reads frames off the stream until Recv errors (disconnect),
+// handing each to dispatch. On exit it cancels streamCtx and waits for
+// sendLoop to finish, so nothing calls stream.Send after this returns.
 func (s *session) recvLoop() error {
 	for {
 		msg, err := s.stream.Recv()
@@ -227,10 +230,38 @@ func (s *session) recvLoop() error {
 			<-s.sendDone
 			return err
 		}
-		if msg.Desired != nil && s.applier != nil {
-			if err := s.applier.ApplySpec(s.ctx, msg.Desired); err != nil {
-				slog.Warn("connector: apply desired state failed", "err", err)
-			}
-		}
+		s.dispatch(msg)
+	}
+}
+
+// dispatch routes one control-plane frame: desired state to the
+// DesiredApplier, a usage ack to the UsageDrainer. It runs on the receive
+// goroutine, so nothing it calls may wait on the send path: a receive loop
+// blocked behind a send can deadlock against gRPC flow control.
+func (s *session) dispatch(msg *agentpb.AgentMessage) {
+	s.applyDesired(msg.Desired)
+	s.ackUsage(msg.UsageAck)
+}
+
+// applyDesired hands pushed desired state to the DesiredApplier, if both are
+// present.
+func (s *session) applyDesired(spec *clusterspec.ClusterSpec) {
+	if spec == nil || s.applier == nil {
+		return
+	}
+	if err := s.applier.ApplySpec(s.ctx, spec); err != nil {
+		slog.Warn("connector: apply desired state failed", "err", err)
+	}
+}
+
+// ackUsage tells the usage buffer the control plane has stored a sample, so
+// it may delete it. A failed Ack leaves the sample buffered; it is resent and
+// acked again later, which the control plane's idempotent store absorbs.
+func (s *session) ackUsage(ack *agentpb.UsageAck) {
+	if ack == nil || s.usage == nil {
+		return
+	}
+	if err := s.usage.Ack(ack.SampleID); err != nil {
+		slog.Warn("connector: usage ack failed", "sample_id", ack.SampleID, "err", err)
 	}
 }
