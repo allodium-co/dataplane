@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -203,11 +204,7 @@ func loadMisc(cfg *Config, getenv func(string) string) {
 // other places (the usage reporter and reconciler configs), rather than
 // re-reading the same two env vars here.
 func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
-	requireWarehouseAuth, err := envBool(getenv, "WAREHOUSE_REQUIRE_AUTH")
-	if err != nil {
-		return executor.Config{}, err
-	}
-	requireSparkClusterAuth, err := envBool(getenv, "SPARK_REQUIRE_AUTH")
+	requireAuth, err := loadRequireAuth(getenv)
 	if err != nil {
 		return executor.Config{}, err
 	}
@@ -225,6 +222,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		return executor.Config{}, fmt.Errorf("invalid TOOL_CATALOG: %w", err)
 	}
 	queryLog, err := loadQueryLogURLs(getenv)
+	if err != nil {
+		return executor.Config{}, err
+	}
+	sparkExecutorQuota, err := loadSparkExecutorQuota(getenv)
 	if err != nil {
 		return executor.Config{}, err
 	}
@@ -291,7 +292,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 			Name: getenv("TRINO_INTERNAL_SECRET_NAME"),
 			Key:  getenv("TRINO_INTERNAL_SECRET_KEY"),
 		},
-		RequireWarehouseAuth: requireWarehouseAuth,
+		RequireWarehouseAuth: requireAuth.warehouse,
 		// gRPC-path auth for agent-spawned Spark Connect clusters. The
 		// identity is the same TenantSpec.identity.* data as Trino
 		// (TRINO_JWT_* above) — enforced by an Envoy jwt_authn sidecar
@@ -299,7 +300,7 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// RequireSparkClusterAuth=true fails Spark cluster creation closed
 		// when no identity is configured — set it in production.
 		SparkAuthProxyImage:     getenv("SPARK_AUTH_PROXY_IMAGE"),
-		RequireSparkClusterAuth: requireSparkClusterAuth,
+		RequireSparkClusterAuth: requireAuth.sparkCluster,
 		// The executors' own ServiceAccount, separate from the driver's
 		// SPARK_SERVICE_ACCOUNT and without RBAC. Spark cluster creation
 		// fails while it is unset.
@@ -308,6 +309,11 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// admission requires on every executor pod. Spark cluster creation
 		// fails while it is unset.
 		SparkExecutorPriorityClass: getenv("SPARK_EXECUTOR_PRIORITY_CLASS"),
+		// The hard limits of that quota, rendered from the same chart
+		// values as the quota itself. The agent sizes a cluster's
+		// executors against them, never reading the ResourceQuota. Unset
+		// skips every quota check.
+		SparkExecutorQuota: sparkExecutorQuota,
 		// The data-plane domain the browser gateway serves warehouses
 		// under. Empty leaves the gateway off: no xDS server.
 		GatewayDomain: getenv("GATEWAY_DOMAIN"),
@@ -322,6 +328,96 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// for it, so a bad entry fails that tool's sessions, not startup.
 		ToolCatalog: toolCatalog,
 	}, nil
+}
+
+// requireAuth is whether warehouse and Spark cluster creation fail closed
+// without a tenant identity.
+type requireAuth struct {
+	warehouse, sparkCluster bool
+}
+
+// loadRequireAuth reads WAREHOUSE_REQUIRE_AUTH and SPARK_REQUIRE_AUTH, both
+// optional booleans.
+func loadRequireAuth(getenv func(string) string) (requireAuth, error) {
+	var req requireAuth
+	var err error
+	if req.warehouse, err = envBool(getenv, "WAREHOUSE_REQUIRE_AUTH"); err != nil {
+		return requireAuth{}, err
+	}
+	if req.sparkCluster, err = envBool(getenv, "SPARK_REQUIRE_AUTH"); err != nil {
+		return requireAuth{}, err
+	}
+	return req, nil
+}
+
+// The env vars carrying the Spark executor quota's hard limits, which the
+// chart renders together from one set of values.
+const (
+	sparkExecutorQuotaPodsEnv   = "SPARK_EXECUTOR_QUOTA_PODS"
+	sparkExecutorQuotaCPUEnv    = "SPARK_EXECUTOR_QUOTA_CPU"
+	sparkExecutorQuotaMemoryEnv = "SPARK_EXECUTOR_QUOTA_MEMORY"
+)
+
+// loadSparkExecutorQuota reads the executor quota's hard limits. All three
+// unset is no quota configured. Only some of them set, or one that does not
+// parse, fails startup naming the variable: an agent sizing executors against
+// half a quota would report refusals the quota never made, or miss the ones
+// it does.
+func loadSparkExecutorQuota(getenv func(string) string) (executor.SparkExecutorQuota, error) {
+	if getenv(sparkExecutorQuotaPodsEnv)+getenv(sparkExecutorQuotaCPUEnv)+getenv(sparkExecutorQuotaMemoryEnv) == "" {
+		return executor.SparkExecutorQuota{}, nil
+	}
+	var q executor.SparkExecutorQuota
+	var err error
+	if q.Pods, err = envQuotaPods(getenv, sparkExecutorQuotaPodsEnv); err != nil {
+		return executor.SparkExecutorQuota{}, err
+	}
+	if q.CPU, err = envQuotaQuantity(getenv, sparkExecutorQuotaCPUEnv, "40"); err != nil {
+		return executor.SparkExecutorQuota{}, err
+	}
+	if q.Memory, err = envQuotaQuantity(getenv, sparkExecutorQuotaMemoryEnv, "160Gi"); err != nil {
+		return executor.SparkExecutorQuota{}, err
+	}
+	return q, nil
+}
+
+// requireQuotaEnv reads one of the executor quota's env vars, which must be
+// set once any of them is.
+func requireQuotaEnv(getenv func(string) string, key string) (string, error) {
+	v := getenv(key)
+	if v == "" {
+		return "", fmt.Errorf("required env var not set: %s (the Spark executor quota needs %s, %s and %s together)",
+			key, sparkExecutorQuotaPodsEnv, sparkExecutorQuotaCPUEnv, sparkExecutorQuotaMemoryEnv)
+	}
+	return v, nil
+}
+
+// envQuotaPods reads the executor quota's pod limit, a whole number of at
+// least zero.
+func envQuotaPods(getenv func(string) string, key string) (int, error) {
+	v, err := requireQuotaEnv(getenv, key)
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid env var %s=%q: want a whole number of pods, such as 20", key, v)
+	}
+	return n, nil
+}
+
+// envQuotaQuantity reads one of the executor quota's resource limits, a
+// non-negative Kubernetes quantity, as a ResourceQuota's hard limit is.
+func envQuotaQuantity(getenv func(string) string, key, example string) (resource.Quantity, error) {
+	v, err := requireQuotaEnv(getenv, key)
+	if err != nil {
+		return resource.Quantity{}, err
+	}
+	q, err := resource.ParseQuantity(v)
+	if err != nil || q.Sign() < 0 {
+		return resource.Quantity{}, fmt.Errorf("invalid env var %s=%q: want a Kubernetes quantity, such as %s", key, v, example)
+	}
+	return q, nil
 }
 
 // requireEnv returns getenv(key), or an error naming key when unset.

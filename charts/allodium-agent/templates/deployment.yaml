@@ -162,6 +162,20 @@ spec:
             # spark-executor-quota.yaml counts the pods that carry it.
             - name: SPARK_EXECUTOR_PRIORITY_CLASS
               value: {{ include "agent.sparkExecutorPriorityClass" . | quote }}
+            # The hard limits of that executor quota, rendered from the same
+            # values as spark-executor-quota.yaml, so the agent and the quota
+            # always agree. A quota refusal leaves no Pod and no Event, so the
+            # agent compares a cluster's executor size with these to report a
+            # cluster the quota starves, without reading the ResourceQuota
+            # itself. A changed quota changes this env, which restarts the
+            # agent with the new limits.
+            {{- $executorQuota := .Values.compute.sparkExecutorQuota | default dict }}
+            - name: SPARK_EXECUTOR_QUOTA_PODS
+              value: {{ $executorQuota.pods | quote }}
+            - name: SPARK_EXECUTOR_QUOTA_CPU
+              value: {{ $executorQuota.cpu | quote }}
+            - name: SPARK_EXECUTOR_QUOTA_MEMORY
+              value: {{ $executorQuota.memory | quote }}
             - name: ICEBERG_REST_URL
               value: {{ .Values.compute.icebergRestUrl | quote }}
             {{- if .Values.compute.catalogCredentialSecret.name }}

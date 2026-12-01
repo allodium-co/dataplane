@@ -59,7 +59,17 @@ type Config struct {
 	// refuses to start without it, since its executors would all be refused.
 	// Corresponds to the SPARK_EXECUTOR_PRIORITY_CLASS environment variable.
 	SparkExecutorPriorityClass string
-	TrinoImage                 string
+	// SparkExecutorQuota is the hard limits of that executor ResourceQuota,
+	// as the chart renders it. The quota refuses an executor without leaving
+	// a Pod or an Event, so the agent compares a cluster's executor size
+	// with these limits: a spec whose single executor exceeds them is
+	// refused, and a ready cluster the quota has no room for is reported
+	// with the numbers. The agent never reads the ResourceQuota object. The
+	// zero value means not configured, and no quota check is made.
+	// Corresponds to the SPARK_EXECUTOR_QUOTA_PODS, SPARK_EXECUTOR_QUOTA_CPU
+	// and SPARK_EXECUTOR_QUOTA_MEMORY environment variables.
+	SparkExecutorQuota SparkExecutorQuota
+	TrinoImage         string
 	// QueryLogCollectorURL is the in-cluster URL of the data plane's
 	// OpenTelemetry Collector that keeps the query log. When set, every
 	// warehouse coordinator loads Trino's HTTP event listener and posts each

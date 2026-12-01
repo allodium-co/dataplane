@@ -317,7 +317,10 @@ clusters hold at once (module input `spark_executor_quota`; drivers,
 warehouses and tool sessions are not counted). The quota refuses an executor
 beyond it, and since every executor must carry the class, none escapes it.
 Requests equal to limits mean an executor never uses more than it is
-counted and metered for.
+counted and metered for. When the quota keeps a cluster from its executors,
+the agent says so in the cluster's status with executor counts and the
+quota's limits, which it takes from its own config rather than by reading the
+quota: compute shape, like the rest of the status.
 
 To start those executors the driver needs the Kubernetes API over the
 network, so it may reach the API server, but only at the endpoint addresses

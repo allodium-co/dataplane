@@ -122,12 +122,12 @@ func (m *mockWorkload) WarehouseConfigStale(_ context.Context, w domain.Warehous
 func (m *mockWorkload) SparkClusterIDs(_ context.Context) []string {
 	return m.scIDs
 }
-func (m *mockWorkload) SparkClusterPhase(_ context.Context, id string) (clusterspec.Phase, string, error) {
+func (m *mockWorkload) SparkClusterPhase(_ context.Context, c domain.SparkClusterSpec) (clusterspec.Phase, string, error) {
 	if m.scPhaseErr != nil {
 		return clusterspec.PhaseError, "", m.scPhaseErr
 	}
 	if m.scPhases != nil {
-		return m.scPhases[id], m.scMessages[id], nil
+		return m.scPhases[c.ID], m.scMessages[c.ID], nil
 	}
 	return clusterspec.PhaseStopped, "", nil
 }
@@ -1030,6 +1030,31 @@ func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 			}
 			if len(wl.startedScIDs) != tc.wantStarted {
 				t.Errorf("started = %v, want %d", wl.startedScIDs, tc.wantStarted)
+			}
+		})
+	}
+}
+
+// TestReconcileSparkCluster_PassesMessageThrough pins that a running or
+// starting Spark cluster is reported with the executor's message, as one in
+// error is: a cluster the executor quota starves of executors says so, and
+// the control plane shows the message beside the phase.
+func TestReconcileSparkCluster_PassesMessageThrough(t *testing.T) {
+	c := domain.SparkClusterSpec{ID: "sc-001", Name: "etl"}
+	const starved = "the Spark driver has 1 of 2 executors: the tenant's Spark executor quota has no room for another"
+	for _, phase := range []clusterspec.Phase{clusterspec.PhaseRunning, clusterspec.PhaseStarting} {
+		t.Run(string(phase), func(t *testing.T) {
+			wl := &mockWorkload{
+				scPhases:   map[string]clusterspec.Phase{c.ID: phase},
+				scMessages: map[string]string{c.ID: starved},
+			}
+			got := newReconciler(&mockSpecStore{}, wl).reconcileSparkCluster(context.Background(), c)
+			want := domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: phase, Message: starved}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("status = %+v, want %+v", got, want)
+			}
+			if len(wl.stoppedScIDs)+len(wl.startedScIDs) != 0 {
+				t.Errorf("stopped %v, started %v, want neither", wl.stoppedScIDs, wl.startedScIDs)
 			}
 		})
 	}

@@ -277,7 +277,7 @@ func TestSparkClusterPhase(t *testing.T) {
 			}
 			e := newWithClient(Config{Namespace: "ns"}, fake)
 
-			phase, message, err := e.SparkClusterPhase(context.Background(), id)
+			phase, message, err := e.SparkClusterPhase(context.Background(), domain.SparkClusterSpec{ID: id})
 			if (err != nil) != tc.wantErr {
 				t.Errorf("err = %v, wantErr %v", err, tc.wantErr)
 			}

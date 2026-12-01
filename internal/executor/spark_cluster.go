@@ -74,9 +74,12 @@ func scDriver(clusterID string) workloadRole {
 // Deployment does not exist, running once a replica is ready, error when one
 // of its containers keeps crashing or its rollout passed the Deployment's
 // progress deadline, and starting otherwise. A ready driver is running
-// whatever it went through before, so the pods are read only for one that is
-// not.
-func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, string, error) {
+// whatever it went through before, so the driver pods are read only for one
+// that is not. A ready driver whose missing executors the executor quota has
+// no room for says so, and is starting while it has none
+// (readySparkClusterPhase).
+func (e *Executor) SparkClusterPhase(ctx context.Context, c domain.SparkClusterSpec) (domain.Phase, string, error) {
+	clusterID := c.ID
 	dep, found, err := e.getScDeployment(ctx, clusterID)
 	if err != nil {
 		return clusterspec.PhaseError, "", err
@@ -85,7 +88,8 @@ func (e *Executor) SparkClusterPhase(ctx context.Context, clusterID string) (dom
 		return clusterspec.PhaseStopped, "", nil
 	}
 	if dep.Status.ReadyReplicas > 0 {
-		return clusterspec.PhaseRunning, "", nil
+		phase, message := e.readySparkClusterPhase(ctx, c)
+		return phase, message, nil
 	}
 	// A failed pod list only costs the diagnosis: the cluster reads as
 	// starting, or as a deadline error without its reason. The control plane
@@ -127,9 +131,18 @@ func scDriverPodSelector(clusterID string) string {
 	return "app=" + scAppLabel + ",cluster-id=" + url.QueryEscape(clusterID)
 }
 
+// EnsureSparkClusterRunning creates the cluster's resources. A spec whose
+// single executor the executor quota could never admit is refused here, on
+// the start path only, never by SparkClusterConfigStale: a quota lowered
+// under a running cluster evicts none of its executors, so stopping it would
+// end work that is still running, and once it loses an executor its phase
+// reports the quota instead.
 func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {
 	auth, err := e.preflightSparkCluster(c)
 	if err != nil {
+		return err
+	}
+	if err := e.checkSparkExecutorFitsQuota(c); err != nil {
 		return err
 	}
 	return e.createSparkClusterResources(ctx, c, auth)
@@ -331,15 +344,9 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 	region := orDef(e.cfg.S3Region, "us-east-1")
 	k8sMaster := "k8s://https://kubernetes.default.svc"
 
-	instances := c.ExecutorInstances
-	if instances <= 0 {
-		instances = 1
-	}
-	memory := orDef(c.ExecutorMemory, "1g")
-	cores := c.ExecutorCores
-	if cores <= 0 {
-		cores = 1
-	}
+	instances := sparkExecutorInstances(c)
+	memory := sparkExecutorMemory(c)
+	cores := sparkExecutorCores(c)
 
 	sparkDefaults := fmt.Sprintf(
 		"spark.master=%s\n"+

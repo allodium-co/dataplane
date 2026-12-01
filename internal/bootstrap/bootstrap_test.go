@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -456,6 +457,9 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_SERVICE_ACCOUNT"] = "spark-sa"
 	env["SPARK_EXECUTOR_SERVICE_ACCOUNT"] = "spark-executor-sa"
 	env["SPARK_EXECUTOR_PRIORITY_CLASS"] = "allodium-spark-executor.tenant-a"
+	env["SPARK_EXECUTOR_QUOTA_PODS"] = "20"
+	env["SPARK_EXECUTOR_QUOTA_CPU"] = "40"
+	env["SPARK_EXECUTOR_QUOTA_MEMORY"] = "160Gi"
 	env["TRINO_IMAGE"] = "trino:1"
 	env["ICEBERG_REST_URL"] = "https://rest.example"
 	env["CATALOG_CREDENTIALS_SECRET"] = "polaris-catalog-credentials"
@@ -552,6 +556,9 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.SparkExecutorPriorityClass != env["SPARK_EXECUTOR_PRIORITY_CLASS"] {
 		t.Errorf("Executor.SparkExecutorPriorityClass = %q, want %q", cfg.Executor.SparkExecutorPriorityClass, env["SPARK_EXECUTOR_PRIORITY_CLASS"])
+	}
+	if q := cfg.Executor.SparkExecutorQuota; q.Pods != 20 || q.CPU.String() != "40" || q.Memory.String() != "160Gi" {
+		t.Errorf("Executor.SparkExecutorQuota = {Pods: %d, CPU: %s, Memory: %s}, want {20, 40, 160Gi}", q.Pods, q.CPU.String(), q.Memory.String())
 	}
 	if cfg.Executor.TrinoImage != env["TRINO_IMAGE"] {
 		t.Errorf("Executor.TrinoImage = %q, want %q", cfg.Executor.TrinoImage, env["TRINO_IMAGE"])
@@ -710,5 +717,72 @@ func TestLoadConfig_GatewayDomainUnsetMeansOff(t *testing.T) {
 	}
 	if cfg.Executor.GatewayDomain != "" {
 		t.Errorf("Executor.GatewayDomain = %q, want empty", cfg.Executor.GatewayDomain)
+	}
+}
+
+// The Spark executor quota's three hard limits are set together or not at
+// all. All unset is no quota; a value that does not parse, or only some of
+// them set, must stop the agent naming the variable, since sizing executors
+// against half a quota would report refusals the quota never made.
+func TestLoadConfig_SparkExecutorQuota(t *testing.T) {
+	full := map[string]string{
+		"SPARK_EXECUTOR_QUOTA_PODS":   "8",
+		"SPARK_EXECUTOR_QUOTA_CPU":    "12500m",
+		"SPARK_EXECUTOR_QUOTA_MEMORY": "48Gi",
+	}
+	with := func(overrides map[string]string) map[string]string {
+		env := maps.Clone(full)
+		for k, v := range overrides {
+			env[k] = v
+		}
+		return env
+	}
+	tests := []struct {
+		name       string
+		quota      map[string]string
+		wantPods   int
+		wantCPU    string
+		wantMemory string
+		wantErr    string // the variable the error must name
+	}{
+		{name: "all unset is not configured", quota: nil},
+		{name: "all set", quota: full, wantPods: 8, wantCPU: "12500m", wantMemory: "48Gi"},
+		{name: "zero pods is a limit", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_PODS": "0"}), wantPods: 0, wantCPU: "12500m", wantMemory: "48Gi"},
+		{name: "pods unset", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_PODS": ""}), wantErr: "SPARK_EXECUTOR_QUOTA_PODS"},
+		{name: "cpu unset", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_CPU": ""}), wantErr: "SPARK_EXECUTOR_QUOTA_CPU"},
+		{name: "memory unset", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_MEMORY": ""}), wantErr: "SPARK_EXECUTOR_QUOTA_MEMORY"},
+		{name: "pods not a number", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_PODS": "twenty"}), wantErr: "SPARK_EXECUTOR_QUOTA_PODS"},
+		{name: "negative pods", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_PODS": "-1"}), wantErr: "SPARK_EXECUTOR_QUOTA_PODS"},
+		{name: "cpu not a quantity", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_CPU": "40 cores"}), wantErr: "SPARK_EXECUTOR_QUOTA_CPU"},
+		{name: "negative cpu", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_CPU": "-4"}), wantErr: "SPARK_EXECUTOR_QUOTA_CPU"},
+		{name: "memory not a quantity", quota: with(map[string]string{"SPARK_EXECUTOR_QUOTA_MEMORY": "160 GiB"}), wantErr: "SPARK_EXECUTOR_QUOTA_MEMORY"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			for k, v := range tt.quota {
+				env[k] = v
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("LoadConfig() error = %v, want one naming %s", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			q := cfg.Executor.SparkExecutorQuota
+			if tt.quota == nil {
+				if q.Pods != 0 || !q.CPU.IsZero() || !q.Memory.IsZero() {
+					t.Errorf("Executor.SparkExecutorQuota = %+v, want the zero value", q)
+				}
+				return
+			}
+			if q.Pods != tt.wantPods || q.CPU.String() != tt.wantCPU || q.Memory.String() != tt.wantMemory {
+				t.Errorf("Executor.SparkExecutorQuota = {%d, %s, %s}, want {%d, %s, %s}", q.Pods, q.CPU.String(), q.Memory.String(), tt.wantPods, tt.wantCPU, tt.wantMemory)
+			}
+		})
 	}
 }

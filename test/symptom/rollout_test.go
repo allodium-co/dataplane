@@ -29,6 +29,8 @@ type rolloutCase struct {
 	container          string
 	setImage           func(cfg *executor.Config, image string)
 	oldImage, newImage string
+	// configure, if not nil, sets any other agent config the case needs.
+	configure func(cfg *executor.Config)
 }
 
 // Symptom: an agent upgrade changes what the agent renders for a workload,
@@ -128,6 +130,9 @@ func newAgent(t *testing.T, ns string, store *reconciler.SpecStore, tc rolloutCa
 		CatalogCredentialsSecret:    executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
 	}
 	tc.setImage(&cfg, image)
+	if tc.configure != nil {
+		tc.configure(&cfg)
+	}
 	counting := &countingStore{SpecStore: store}
 	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
 	return &agent{

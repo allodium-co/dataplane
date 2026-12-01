@@ -138,6 +138,48 @@ tests:
             name: SPARK_EXECUTOR_PRIORITY_CLASS
             value: "allodium-spark-executor.tenant-acme"
 
+  - it: SPARK_EXECUTOR_QUOTA_* carry the executor quota's default hard limits
+    # spark-executor-quota.yaml renders the quota from the same values; the
+    # agent compares a cluster's executor size with them.
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_QUOTA_PODS
+            value: "20"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_QUOTA_CPU
+            value: "40"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_QUOTA_MEMORY
+            value: "160Gi"
+
+  - it: SPARK_EXECUTOR_QUOTA_* follow an overridden compute.sparkExecutorQuota
+    set:
+      compute.sparkExecutorQuota.pods: 8
+      compute.sparkExecutorQuota.cpu: "12500m"
+      compute.sparkExecutorQuota.memory: "48Gi"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_QUOTA_PODS
+            value: "8"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_QUOTA_CPU
+            value: "12500m"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_QUOTA_MEMORY
+            value: "48Gi"
+
   - it: QUERY_LOG_COLLECTOR_URL is empty by default, leaving the query log off
     asserts:
       - contains:
