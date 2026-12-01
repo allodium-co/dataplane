@@ -1,5 +1,6 @@
-# Rendered with allowedPriorityClasses: [spark-batch]; the Priority plugin has
-# resolved the class's value.
+# No priorityClassName: the executor ResourceQuota would not count the pod.
+# On a cluster without a globalDefault PriorityClass the Priority plugin sets
+# priority 0 and preemptionPolicy PreemptLowerPriority.
 operation: CREATE
 username: system:serviceaccount:tenant-a:spark
 extra:
@@ -66,6 +67,7 @@ object:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -83,7 +85,7 @@ object:
     enableServiceLinks: true
     hostname: spark-connect-7f3a-exec-1
     preemptionPolicy: PreemptLowerPriority
-    priority: 1000
+    priority: 0
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}
@@ -102,6 +104,6 @@ object:
     volumes:
       - name: spark-local-dir-1
         emptyDir: {}
-    priorityClassName: spark-batch
 expect:
-  admitted: true
+  denied:
+    - "must set priorityClassName to allodium-spark-executor.tenant-a"

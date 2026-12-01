@@ -288,9 +288,10 @@ ServiceAccount without a token, carries only `spark-` labels including
 ConfigMap through its environment, takes nothing from the host (host
 network, PID or IPC, host ports, `nodeName`), runs no container privileged
 or with added capabilities, sets `allowPrivilegeEscalation: false` and drops
-`ALL` capabilities on every container, and carries no priority class unless
-you allow it (`compute.sparkAdmissionPolicy.allowedPriorityClasses`, empty by
-default) and no priority above 0 without one. Every executor must have
+`ALL` capabilities on every container, carries exactly the executor
+PriorityClass `allodium-spark-executor.<namespace>` (value 0, never preempts),
+sets CPU and memory limits on every container with requests equal to them,
+and sets no pod-level `spec.resources`. Every executor must have
 exactly one owner reference, to the driver pod that creates it (matched by
 name and UID from that pod's ServiceAccount token), so Kubernetes deletes
 executors with their driver even when the agent is down. The driver may
@@ -303,12 +304,20 @@ credentials included: those reach Trino and the Spark driver only by
 reference to Polaris's Secret, never through a ConfigMap, and the agent
 container names that Secret without holding either credential). It can't
 delete the gateway, Polaris or Trino either: not directly, and not through
-preemption, because the scheduler preempts only pods of lower priority, and
-by default executors get no higher priority than those pods. That holds as
-long as any class you allow ranks no higher than theirs. Node selectors,
-affinity and tolerations are not restricted. If your cluster has a `globalDefault` PriorityClass, Kubernetes
-assigns it to executors before the policy checks them, so list it in
-`allowedPriorityClasses`, or Spark can't start executors.
+preemption, because the executor class has `preemptionPolicy: Never`, so the
+scheduler never evicts another pod to make room for an executor. Because
+executors name that class, a `globalDefault` PriorityClass on your cluster
+does not apply to them. Node selectors, affinity and tolerations are not
+restricted.
+
+Nor can that code start executors without bound and run up your cloud bill.
+A ResourceQuota in the namespace, scoped to the executor PriorityClass, caps
+how many executors, and how much CPU and memory, all of the tenant's Spark
+clusters hold at once (module input `spark_executor_quota`; drivers,
+warehouses and tool sessions are not counted). The quota refuses an executor
+beyond it, and since every executor must carry the class, none escapes it.
+Requests equal to limits mean an executor never uses more than it is
+counted and metered for.
 
 To start those executors the driver needs the Kubernetes API over the
 network, so it may reach the API server, but only at the endpoint addresses

@@ -66,6 +66,7 @@ object:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -84,6 +85,7 @@ object:
     hostname: spark-connect-7f3a-exec-1
     preemptionPolicy: PreemptLowerPriority
     priority: 2000001000
+    priorityClassName: system-node-critical
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}
@@ -102,8 +104,7 @@ object:
     volumes:
       - name: spark-local-dir-1
         emptyDir: {}
-    priorityClassName: system-node-critical
 expect:
   denied:
-    - "may use only a priorityClassName listed in"
+    - "must set priorityClassName to allodium-spark-executor.tenant-a"
     - "may not have a priority above 0"

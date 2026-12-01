@@ -69,6 +69,7 @@ object:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -85,8 +86,9 @@ object:
     dnsPolicy: ClusterFirst
     enableServiceLinks: true
     hostname: spark-connect-7f3a-exec-1
-    preemptionPolicy: PreemptLowerPriority
+    preemptionPolicy: Never
     priority: 0
+    priorityClassName: allodium-spark-executor.tenant-a
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}
@@ -166,6 +168,7 @@ oldObject:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -182,8 +185,9 @@ oldObject:
     dnsPolicy: ClusterFirst
     enableServiceLinks: true
     hostname: spark-connect-7f3a-exec-1
-    preemptionPolicy: PreemptLowerPriority
+    preemptionPolicy: Never
     priority: 0
+    priorityClassName: allodium-spark-executor.tenant-a
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}

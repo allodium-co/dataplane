@@ -155,6 +155,7 @@ func startSparkCluster(t *testing.T) (string, podTemplate) {
 		SparkImage:                  sparkExecutorImage,
 		SparkServiceAccount:         sparkDriverSA,
 		SparkExecutorServiceAccount: sparkExecutorSA,
+		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		CatalogName:                 "lakehouse",
 		// What a cluster refuses to start without. The Secrets are only named
 		// in the pod spec, never read, so none is created.

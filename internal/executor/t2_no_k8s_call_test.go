@@ -44,6 +44,7 @@ func testCfg() Config {
 		TrinoImage:                  "trino:test",
 		SparkImage:                  "spark:test",
 		SparkExecutorServiceAccount: "spark-executor",
+		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		S3CredentialsSecret:         testS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 	}

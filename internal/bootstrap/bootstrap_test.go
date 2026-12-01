@@ -455,6 +455,7 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["SPARK_IMAGE"] = "spark:1"
 	env["SPARK_SERVICE_ACCOUNT"] = "spark-sa"
 	env["SPARK_EXECUTOR_SERVICE_ACCOUNT"] = "spark-executor-sa"
+	env["SPARK_EXECUTOR_PRIORITY_CLASS"] = "allodium-spark-executor.tenant-a"
 	env["TRINO_IMAGE"] = "trino:1"
 	env["ICEBERG_REST_URL"] = "https://rest.example"
 	env["CATALOG_CREDENTIALS_SECRET"] = "polaris-catalog-credentials"
@@ -548,6 +549,9 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.SparkExecutorServiceAccount != env["SPARK_EXECUTOR_SERVICE_ACCOUNT"] {
 		t.Errorf("Executor.SparkExecutorServiceAccount = %q, want %q", cfg.Executor.SparkExecutorServiceAccount, env["SPARK_EXECUTOR_SERVICE_ACCOUNT"])
+	}
+	if cfg.Executor.SparkExecutorPriorityClass != env["SPARK_EXECUTOR_PRIORITY_CLASS"] {
+		t.Errorf("Executor.SparkExecutorPriorityClass = %q, want %q", cfg.Executor.SparkExecutorPriorityClass, env["SPARK_EXECUTOR_PRIORITY_CLASS"])
 	}
 	if cfg.Executor.TrinoImage != env["TRINO_IMAGE"] {
 		t.Errorf("Executor.TrinoImage = %q, want %q", cfg.Executor.TrinoImage, env["TRINO_IMAGE"])

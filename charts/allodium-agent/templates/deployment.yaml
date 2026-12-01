@@ -157,6 +157,11 @@ spec:
             # it, from the same value.
             - name: SPARK_EXECUTOR_SERVICE_ACCOUNT
               value: {{ .Values.compute.sparkExecutorServiceAccount | quote }}
+            # The agent puts this class on the executor pod template:
+            # spark-admission.yaml admits driver-created pods only with it, and
+            # spark-executor-quota.yaml counts the pods that carry it.
+            - name: SPARK_EXECUTOR_PRIORITY_CLASS
+              value: {{ include "agent.sparkExecutorPriorityClass" . | quote }}
             - name: ICEBERG_REST_URL
               value: {{ .Values.compute.icebergRestUrl | quote }}
             {{- if .Values.compute.catalogCredentialSecret.name }}

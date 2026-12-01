@@ -1,0 +1,159 @@
+suite: spark executor quota
+templates:
+  - templates/spark-executor-quota.yaml
+  - templates/spark-admission.yaml
+  - templates/deployment.yaml
+tests:
+  - it: renders a cluster-scoped PriorityClass named after the release namespace
+    # Several tenant namespaces can share a cluster; each gets its own class.
+    template: templates/spark-executor-quota.yaml
+    release:
+      namespace: tenant-acme
+    documentIndex: 0
+    asserts:
+      - isKind:
+          of: PriorityClass
+      - isAPIVersion:
+          of: scheduling.k8s.io/v1
+      - equal:
+          path: metadata.name
+          value: allodium-spark-executor.tenant-acme
+      - notExists:
+          path: metadata.namespace
+
+  - it: puts executors at priority 0, never preempting and never the cluster default
+    template: templates/spark-executor-quota.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: value
+          value: 0
+      - equal:
+          path: globalDefault
+          value: false
+      - equal:
+          path: preemptionPolicy
+          value: Never
+      - exists:
+          path: description
+
+  - it: scopes the quota in the release namespace to the executor PriorityClass
+    template: templates/spark-executor-quota.yaml
+    release:
+      namespace: tenant-acme
+    documentIndex: 1
+    asserts:
+      - isKind:
+          of: ResourceQuota
+      - isAPIVersion:
+          of: v1
+      - equal:
+          path: metadata.name
+          value: allodium-spark-executors
+      - equal:
+          path: metadata.namespace
+          value: tenant-acme
+      - equal:
+          path: spec.scopeSelector
+          value:
+            matchExpressions:
+              - scopeName: PriorityClass
+                operator: In
+                values: [allodium-spark-executor.tenant-acme]
+
+  - it: caps executor pods, CPU and memory from the defaults
+    template: templates/spark-executor-quota.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.hard
+          value:
+            pods: "20"
+            requests.cpu: "40"
+            limits.cpu: "40"
+            requests.memory: "160Gi"
+            limits.memory: "160Gi"
+
+  - it: takes the caps from compute.sparkExecutorQuota, CPU and memory for both requests and limits
+    template: templates/spark-executor-quota.yaml
+    set:
+      compute.sparkExecutorQuota:
+        pods: 5
+        cpu: "2500m"
+        memory: "12Gi"
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.hard
+          value:
+            pods: "5"
+            requests.cpu: "2500m"
+            limits.cpu: "2500m"
+            requests.memory: "12Gi"
+            limits.memory: "12Gi"
+
+  - it: fails the render without a pods cap
+    template: templates/spark-executor-quota.yaml
+    set:
+      compute.sparkExecutorQuota.pods: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkExecutorQuota.pods must be set"
+
+  - it: fails the render without a CPU cap
+    template: templates/spark-executor-quota.yaml
+    set:
+      compute.sparkExecutorQuota.cpu: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkExecutorQuota.cpu must be set"
+
+  - it: fails the render without a memory cap
+    template: templates/spark-executor-quota.yaml
+    set:
+      compute.sparkExecutorQuota.memory: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkExecutorQuota.memory must be set"
+
+  - it: renders whether or not the admission policy and the RBAC are rendered
+    # The agent puts the class on every executor either way, so the quota
+    # counts them either way.
+    template: templates/spark-executor-quota.yaml
+    set:
+      compute.sparkAdmissionPolicy.enabled: false
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: names one class in the PriorityClass, the quota, the admission policy and the agent
+    # The quota counts only pods that carry the class, the policy denies
+    # executors without it, and the agent sets it on the executor pod
+    # template: a mismatch anywhere would deny every executor or count none.
+    release:
+      namespace: tenant-acme
+    asserts:
+      - equal:
+          path: metadata.name
+          value: allodium-spark-executor.tenant-acme
+        template: templates/spark-executor-quota.yaml
+        documentIndex: 0
+      - equal:
+          path: spec.scopeSelector.matchExpressions[0].values[0]
+          value: allodium-spark-executor.tenant-acme
+        template: templates/spark-executor-quota.yaml
+        documentIndex: 1
+      - contains:
+          path: spec.variables
+          content:
+            name: executorPriorityClass
+            expression: '"allodium-spark-executor.tenant-acme"'
+        template: templates/spark-admission.yaml
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_PRIORITY_CLASS
+            value: allodium-spark-executor.tenant-acme
+        template: templates/deployment.yaml

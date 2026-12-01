@@ -51,7 +51,15 @@ type Config struct {
 	// create and delete pods. Spark cluster creation refuses to start without
 	// it rather than let executors inherit the driver's account.
 	SparkExecutorServiceAccount string
-	TrinoImage                  string
+	// SparkExecutorPriorityClass is the PriorityClass every executor pod
+	// carries, through the executor pod template. The tenant-wide executor
+	// ResourceQuota is scoped to it, and admission refuses any pod a driver
+	// creates without exactly this class, so it is what keeps user code
+	// from scheduling executors past the quota. Spark cluster creation
+	// refuses to start without it, since its executors would all be refused.
+	// Corresponds to the SPARK_EXECUTOR_PRIORITY_CLASS environment variable.
+	SparkExecutorPriorityClass string
+	TrinoImage                 string
 	// QueryLogCollectorURL is the in-cluster URL of the data plane's
 	// OpenTelemetry Collector that keeps the query log. When set, every
 	// warehouse coordinator loads Trino's HTTP event listener and posts each

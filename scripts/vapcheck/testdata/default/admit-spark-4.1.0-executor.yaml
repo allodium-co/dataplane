@@ -1,6 +1,10 @@
-# The executor pod Spark 4.1.0 creates from the agent's pod template, as
-# validating admission sees it: after API defaulting, the Priority plugin
-# (priority 0, preemptionPolicy) and DefaultTolerationSeconds (tolerations).
+# The executor pod Spark 4.1.0 creates from the agent's pod template (which
+# sets priorityClassName), with spark.kubernetes.executor.request.cores=1 and
+# spark.kubernetes.executor.limit.cores=1, as validating admission sees it:
+# after API defaulting, the Priority plugin (priority 0 and preemptionPolicy
+# Never, from the class) and DefaultTolerationSeconds (tolerations). Spark sets
+# the memory request and limit both to executor memory plus overhead (1g +
+# 384Mi = 1408Mi).
 operation: CREATE
 username: system:serviceaccount:tenant-a:spark
 extra:
@@ -67,6 +71,7 @@ object:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -83,8 +88,9 @@ object:
     dnsPolicy: ClusterFirst
     enableServiceLinks: true
     hostname: spark-connect-7f3a-exec-1
-    preemptionPolicy: PreemptLowerPriority
+    preemptionPolicy: Never
     priority: 0
+    priorityClassName: allodium-spark-executor.tenant-a
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}

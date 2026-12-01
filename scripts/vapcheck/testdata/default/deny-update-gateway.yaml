@@ -16,9 +16,18 @@ object:
     serviceAccount: spark-executor
     automountServiceAccountToken: false
     priority: 0
+    priorityClassName: allodium-spark-executor.tenant-a
+    preemptionPolicy: Never
     containers:
       - name: spark-kubernetes-executor
         image: ghcr.io/allodium-co/dataplane/spark-connect:0.1.2
+        resources:
+          limits:
+            cpu: "1"
+            memory: 1408Mi
+          requests:
+            cpu: "1"
+            memory: 1408Mi
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
