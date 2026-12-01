@@ -693,11 +693,13 @@ resource "helm_release" "pl_compute" {
           spark = {
             requireAuth = var.require_auth
           }
-          # The priority classes Spark drivers may give the executor pods
-          # they start. A cluster's globalDefault class must be listed, or
-          # every executor is denied.
-          sparkAdmissionPolicy = {
-            allowedPriorityClasses = var.spark_allowed_priority_classes
+          # The tenant-wide cap on Spark executors. Users' code in a driver
+          # starts them through the API, so only a quota bounds the CPU and
+          # memory that code can claim.
+          sparkExecutorQuota = {
+            pods   = var.spark_executor_quota.pods
+            cpu    = var.spark_executor_quota.cpu
+            memory = var.spark_executor_quota.memory
           }
         }, local.spark_image_values)
         # imagePullSecrets, when image_registry_credentials is set: the chart

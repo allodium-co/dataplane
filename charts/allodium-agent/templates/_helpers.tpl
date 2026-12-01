@@ -150,3 +150,15 @@ ConfigMap volume, so it must be a valid ConfigMap name.
 {{- end }}
 {{- end }}
 {{- end }}
+
+{{- /*
+Name of the PriorityClass every Spark executor carries. PriorityClasses are
+cluster-scoped, so the name carries the release namespace and each tenant
+namespace on a cluster gets its own. spark-executor-quota.yaml creates it and
+scopes the executor ResourceQuota to it, spark-admission.yaml requires it on
+every pod a driver creates, and the agent puts it on the executor pod template
+(SPARK_EXECUTOR_PRIORITY_CLASS), so the three cannot drift apart.
+*/ -}}
+{{- define "agent.sparkExecutorPriorityClass" -}}
+{{- printf "allodium-spark-executor.%s" .Release.Namespace }}
+{{- end }}

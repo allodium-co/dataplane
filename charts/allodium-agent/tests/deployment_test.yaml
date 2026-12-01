@@ -126,6 +126,18 @@ tests:
             name: SPARK_SERVICE_ACCOUNT
             value: "custom-spark"
 
+  - it: SPARK_EXECUTOR_PRIORITY_CLASS names the executor PriorityClass of the release namespace
+    # spark-executor-quota.yaml creates the class and counts the pods that
+    # carry it; spark-admission.yaml requires it on every executor.
+    release:
+      namespace: tenant-acme
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_PRIORITY_CLASS
+            value: "allodium-spark-executor.tenant-acme"
+
   - it: QUERY_LOG_COLLECTOR_URL is empty by default, leaving the query log off
     asserts:
       - contains:

@@ -1,5 +1,7 @@
-# A cluster globalDefault PriorityClass is set on the pod before this policy
-# runs, so executors are denied until it is listed in allowedPriorityClasses.
+# A pod that names no class gets the cluster's globalDefault PriorityClass
+# before this policy runs. It isn't the executor class, so the pod is denied:
+# the executor ResourceQuota would not count it. This default sits above 0, so
+# the priority rule fails too.
 operation: CREATE
 username: system:serviceaccount:tenant-a:spark
 extra:
@@ -66,6 +68,7 @@ object:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -83,7 +86,8 @@ object:
     enableServiceLinks: true
     hostname: spark-connect-7f3a-exec-1
     preemptionPolicy: PreemptLowerPriority
-    priority: 0
+    priority: 1000
+    priorityClassName: cluster-default
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}
@@ -102,7 +106,7 @@ object:
     volumes:
       - name: spark-local-dir-1
         emptyDir: {}
-    priorityClassName: cluster-default
 expect:
   denied:
-    - "may use only a priorityClassName listed in"
+    - "must set priorityClassName to allodium-spark-executor.tenant-a"
+    - "may not have a priority above 0"

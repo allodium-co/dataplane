@@ -28,6 +28,7 @@ func scHashTestCfg() Config {
 		SparkImage:                  "spark:test",
 		SparkServiceAccount:         "spark-sa",
 		SparkExecutorServiceAccount: "spark-executor",
+		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		S3CredentialsSecret:         testS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 		CatalogName:                 "lakehouse",
@@ -76,10 +77,15 @@ func TestSparkClusterConfigHash(t *testing.T) {
 		image.SparkImage = "spark:other"
 		memory := scHashTestSpec()
 		memory.ExecutorMemory = "4g"
+		// A cluster whose executors were templated without the current
+		// PriorityClass gets each new executor refused, so it is recreated.
+		priority := scHashTestCfg()
+		priority.SparkExecutorPriorityClass = "allodium-spark-executor.other"
 		for name, got := range map[string]string{
-			"spark image":     mustSparkConfigHash(t, image, scHashTestSpec()),
-			"executor memory": mustSparkConfigHash(t, scHashTestCfg(), memory),
-			"auth on":         mustSparkConfigHash(t, sparkAuthCfg(), scHashTestSpec()),
+			"spark image":             mustSparkConfigHash(t, image, scHashTestSpec()),
+			"executor memory":         mustSparkConfigHash(t, scHashTestCfg(), memory),
+			"executor priority class": mustSparkConfigHash(t, priority, scHashTestSpec()),
+			"auth on":                 mustSparkConfigHash(t, sparkAuthCfg(), scHashTestSpec()),
 		} {
 			if got == base {
 				t.Errorf("%s: hash unchanged by a change to the rendered config", name)

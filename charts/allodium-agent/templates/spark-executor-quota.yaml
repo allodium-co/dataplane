@@ -1,0 +1,73 @@
+{{- /*
+Caps how much tenant code can schedule as Spark executors.
+
+A Spark driver runs tenant code and can create executor pods through the API
+(spark-rbac.yaml, spark-admission.yaml). The admission policy limits what an
+executor looks like, not how many there are or how large: without a cap,
+tenant code could fill the cluster, and the customer pays for whatever gets
+scheduled.
+
+The quota is scoped to a PriorityClass that only executors carry, not to the
+whole namespace: a namespace-wide quota would also count the warehouses, tool
+sessions, drivers, Polaris and the agent itself, so a busy Spark job could
+keep a warehouse from starting. The admission policy requires every pod a
+driver creates to carry this class, and the agent puts it on the executor pod
+template, so every executor is counted and nothing else is.
+
+The cap is tenant-wide: one quota for every Spark cluster in this namespace
+together, not per cluster. It counts pods and both requests and limits of CPU
+and memory; the admission policy forces each executor container's requests to
+equal its limits, so the two always agree. A ResourceQuota on limits also
+makes the API server refuse any pod in its scope without them.
+
+Rendered always, not only with compute.sparkAdmissionPolicy.enabled or
+rbac.create: the quota counts every executor that carries the class, which
+the agent sets whether or not the policy is there to require it.
+
+The PriorityClass is cluster-scoped, so installing needs the right to create
+it, as for the admission policy.
+*/}}
+{{- $class := include "agent.sparkExecutorPriorityClass" . }}
+{{- $quota := .Values.compute.sparkExecutorQuota | default dict }}
+{{- $pods := required "compute.sparkExecutorQuota.pods must be set: the most Spark executor pods the tenant may run at once, across all its Spark clusters" $quota.pods }}
+{{- $cpu := required "compute.sparkExecutorQuota.cpu must be set: the most CPU all the tenant's Spark executors together may request and be limited to" $quota.cpu }}
+{{- $memory := required "compute.sparkExecutorQuota.memory must be set: the most memory all the tenant's Spark executors together may request and be limited to" $quota.memory }}
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: {{ $class }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-executor
+# 0 is the priority of every pod without a class on a cluster with no
+# globalDefault, the gateway, Polaris and Trino included. Never: an executor
+# never preempts another pod, whatever priorities the cluster's other pods
+# carry, so tenant code can't have the scheduler delete anything to make room
+# for it. It waits for capacity instead.
+value: 0
+globalDefault: false
+preemptionPolicy: Never
+description: >-
+  Spark executors of the Allodium tenant in namespace {{ .Release.Namespace }}.
+  Scopes the tenant's executor ResourceQuota; never preempts.
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: allodium-spark-executors
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "agent.labels" . | nindent 4 }}
+    app.kubernetes.io/component: spark-executor
+spec:
+  scopeSelector:
+    matchExpressions:
+      - scopeName: PriorityClass
+        operator: In
+        values: [{{ $class | quote }}]
+  hard:
+    pods: {{ $pods | quote }}
+    requests.cpu: {{ $cpu | quote }}
+    limits.cpu: {{ $cpu | quote }}
+    requests.memory: {{ $memory | quote }}
+    limits.memory: {{ $memory | quote }}

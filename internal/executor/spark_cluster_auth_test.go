@@ -24,6 +24,7 @@ func sparkAuthCfg() Config {
 		SparkImage:                  "spark:test",
 		SparkServiceAccount:         "spark-sa",
 		SparkExecutorServiceAccount: "spark-executor",
+		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		TrinoJWTIssuer:              "https://kc/realms/tenant-a",
 		TrinoJWTAudience:            "spark-tenant-a",
 		TrinoJWTJWKS:                `{"keys":[` + authTestJWK + `]}`,

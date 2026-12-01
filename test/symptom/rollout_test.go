@@ -123,6 +123,7 @@ func newAgent(t *testing.T, ns string, store *reconciler.SpecStore, tc rolloutCa
 		// named in the pod specs, never read, so none is created.
 		SparkServiceAccount:         "spark-driver",
 		SparkExecutorServiceAccount: "spark-executor",
+		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		S3CredentialsSecret:         executor.S3CredentialsSecret{Name: "object-store-credentials"},
 		CatalogCredentialsSecret:    executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
 	}

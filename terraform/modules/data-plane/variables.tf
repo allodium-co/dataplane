@@ -289,14 +289,29 @@ variable "require_auth" {
   default     = false
 }
 
-variable "spark_allowed_priority_classes" {
-  description = "PriorityClass names that Spark executor pods, which run your users' code, may use. Empty (the default) lets them use no priority class, so they run at priority 0 and can't preempt any pod at priority 0 or above, which includes the data plane's own pods. They can still preempt pods with a negative priority, such as autoscaler overprovisioning placeholders. If your cluster has a globalDefault PriorityClass, list it, or every Spark executor is refused. Any class listed lets users' code preempt every pod of lower priority on the cluster, in any namespace."
-  type        = list(string)
-  default     = []
+variable "spark_executor_quota" {
+  description = "Cap on the executor pods that all Spark Connect clusters in this data plane hold at once: at most `pods` executors, `cpu` CPU and `memory` memory between them. It covers the whole tenant, not each cluster. Your users' code in the Spark drivers starts these executors, so the cap bounds the compute that code can claim on your cluster and your cloud bill. When it is reached, Kubernetes refuses further executors, and Spark jobs run with fewer executors or wait for running ones to finish. Spark drivers, Trino warehouses and tool sessions are not counted. Every executor sets its CPU and memory requests equal to its limits. cpu and memory are Kubernetes quantities. Example: { pods = 50, cpu = \"100\", memory = \"400Gi\" }."
+  type = object({
+    pods   = optional(number, 20)
+    cpu    = optional(string, "40")
+    memory = optional(string, "160Gi")
+  })
+  default  = {}
+  nullable = false
 
   validation {
-    condition     = alltrue([for c in var.spark_allowed_priority_classes : can(regex("^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$", c))])
-    error_message = "Each spark_allowed_priority_classes entry must be a PriorityClass name: lowercase letters, digits, '-' and '.', starting and ending with a letter or digit."
+    condition     = var.spark_executor_quota.pods >= 1 && floor(var.spark_executor_quota.pods) == var.spark_executor_quota.pods
+    error_message = "spark_executor_quota.pods must be a whole number of at least 1, e.g. 20."
+  }
+
+  validation {
+    condition     = can(regex("^([0-9]+(\\.[0-9]+)?|[0-9]+m)$", var.spark_executor_quota.cpu)) && try(tonumber(trimsuffix(var.spark_executor_quota.cpu, "m")) > 0, false)
+    error_message = "spark_executor_quota.cpu must be a Kubernetes CPU quantity above zero: whole or decimal cores, or millicores with an 'm' suffix, e.g. \"40\", \"12.5\" or \"500m\"."
+  }
+
+  validation {
+    condition     = can(regex("^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$", var.spark_executor_quota.memory)) && try(tonumber(regex("^[0-9.]+", var.spark_executor_quota.memory)) > 0, false)
+    error_message = "spark_executor_quota.memory must be a Kubernetes memory quantity above zero: a number with an optional suffix Ki, Mi, Gi, Ti, Pi, Ei, k, M, G, T, P or E, e.g. \"160Gi\" or \"512Mi\"."
   }
 }
 

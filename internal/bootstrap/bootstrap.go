@@ -304,6 +304,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		// SPARK_SERVICE_ACCOUNT and without RBAC. Spark cluster creation
 		// fails while it is unset.
 		SparkExecutorServiceAccount: getenv("SPARK_EXECUTOR_SERVICE_ACCOUNT"),
+		// The PriorityClass the executor quota is scoped to, which
+		// admission requires on every executor pod. Spark cluster creation
+		// fails while it is unset.
+		SparkExecutorPriorityClass: getenv("SPARK_EXECUTOR_PRIORITY_CLASS"),
 		// The data-plane domain the browser gateway serves warehouses
 		// under. Empty leaves the gateway off: no xDS server.
 		GatewayDomain: getenv("GATEWAY_DOMAIN"),

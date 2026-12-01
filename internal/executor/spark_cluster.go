@@ -30,32 +30,39 @@ const (
 	sparkExecutorPodTemplateKey = "executor-pod-template.json"
 )
 
-// sparkExecutorPodTemplate is the base Spark builds every executor pod on.
-// The executor ServiceAccount has no RBAC, so its token is not mounted.
+// sparkExecutorPodTemplate renders the base Spark builds every executor pod
+// on. The executor ServiceAccount has no RBAC, so its token is not mounted.
 // Without a token the API server's ServiceAccount admission adds no projected
 // volume either, which keeps the pod inside the admission policy that allows
-// the driver's ServiceAccount to create emptyDir-only pods. The container
-// name is Spark's default executor container name; Spark fills in image,
-// command, env, resources and the local-dir emptyDir. runAsUser stays unset
-// so the image's non-root user applies. Labels, volumes, env sources and
-// host settings must not be added here: the admission policy rejects them.
-const sparkExecutorPodTemplate = `{
-  "apiVersion": "v1",
-  "kind": "Pod",
-  "spec": {
-    "automountServiceAccountToken": false,
-    "containers": [
-      {
-        "name": "spark-kubernetes-executor",
-        "securityContext": {
-          "allowPrivilegeEscalation": false,
-          "capabilities": {"drop": ["ALL"]}
-        }
-      }
-    ]
-  }
+// the driver's ServiceAccount to create emptyDir-only pods. The
+// priorityClassName is the class the tenant-wide executor ResourceQuota is
+// scoped to; admission refuses a driver-created pod without exactly that
+// class, so an executor can never escape the quota. The container name is
+// Spark's default executor container name; Spark fills in image, command,
+// env, resources and the local-dir emptyDir. runAsUser stays unset so the
+// image's non-root user applies. Labels, volumes, env sources and host
+// settings must not be added here: the admission policy rejects them.
+func (e *Executor) sparkExecutorPodTemplate() string {
+	tmpl := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"spec": map[string]any{
+			"automountServiceAccountToken": false,
+			"priorityClassName":            e.cfg.SparkExecutorPriorityClass,
+			"containers": []map[string]any{{
+				"name": "spark-kubernetes-executor",
+				"securityContext": map[string]any{
+					"allowPrivilegeEscalation": false,
+					"capabilities":             map[string]any{"drop": []string{"ALL"}},
+				},
+			}},
+		},
+	}
+	// A map of strings, bools and slices of them always marshals, and the
+	// encoder escapes the class name, so config cannot break out of the JSON.
+	b, _ := json.MarshalIndent(tmpl, "", "  ")
+	return string(b) + "\n"
 }
-`
 
 // scDriver names a Spark cluster's driver pods in a status message. The
 // driver's container is named after the cluster, so the role is per cluster.
@@ -181,10 +188,14 @@ func (e *Executor) SparkClusterConfigStale(ctx context.Context, c domain.SparkCl
 }
 
 // checkSparkConfig refuses agent config a Spark cluster cannot safely start
-// with: executors sharing the driver's ServiceAccount, no object-store key
-// Secret, or no catalog credentials Secret.
+// with: executors sharing the driver's ServiceAccount, no executor
+// PriorityClass, no object-store key Secret, or no catalog credentials
+// Secret.
 func (e *Executor) checkSparkConfig() error {
 	if err := e.checkSparkExecutorServiceAccount(); err != nil {
+		return err
+	}
+	if err := e.checkSparkExecutorPriorityClass(); err != nil {
 		return err
 	}
 	if err := e.checkS3CredentialsSecret(); err != nil {
@@ -204,6 +215,17 @@ func (e *Executor) checkSparkExecutorServiceAccount() error {
 	}
 	if sa == e.cfg.SparkServiceAccount {
 		return fmt.Errorf("spark executor service account %q must differ from the driver's (SPARK_SERVICE_ACCOUNT)", sa)
+	}
+	return nil
+}
+
+// checkSparkExecutorPriorityClass refuses a configuration with no executor
+// PriorityClass. Admission refuses every driver-created pod that does not
+// carry the class the executor quota is scoped to, so a cluster started
+// without it would run a driver that never gets an executor.
+func (e *Executor) checkSparkExecutorPriorityClass() error {
+	if e.cfg.SparkExecutorPriorityClass == "" {
+		return errors.New("spark executor priority class not configured (SPARK_EXECUTOR_PRIORITY_CLASS): admission refuses every executor pod without it, so the cluster would never get executors")
 	}
 	return nil
 }
@@ -329,6 +351,14 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 			"spark.executor.instances=%d\n"+
 			"spark.executor.memory=%s\n"+
 			"spark.executor.cores=%d\n"+
+			// Executor CPU requests equal limits, as Spark already makes
+			// them for memory (memory plus overhead). The executor
+			// ResourceQuota counts limits, so every executor needs one, and
+			// the usage reporter bills requests, so a limit above the
+			// request would let an executor burn CPU nobody is billed for.
+			// Admission refuses an executor whose requests and limits differ.
+			"spark.kubernetes.executor.request.cores=%d\n"+
+			"spark.kubernetes.executor.limit.cores=%d\n"+
 			"spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions\n"+
 			"spark.sql.catalog.%s=org.apache.iceberg.spark.SparkCatalog\n"+
 			"spark.sql.catalog.%s.type=rest\n"+
@@ -354,7 +384,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 			"spark.driver.extraJavaOptions=-Divy.cache.dir=/tmp/.ivy -Divy.home=/tmp/.ivy -Daws.region=%s\n",
 		k8sMaster,
 		e.cfg.SparkImage, e.cfg.sparkImagePullPolicy(), e.cfg.SparkServiceAccount, e.cfg.Namespace,
-		instances, memory, cores,
+		instances, memory, cores, cores, cores,
 		cat, cat, cat, e.cfg.IcebergRestURL, cat, cat,
 		cat, e.cfg.IcebergScope,
 		cat, cat, e.cfg.S3Endpoint, cat, cat, region,
@@ -364,7 +394,7 @@ func (e *Executor) buildScConfigMap(c domain.SparkClusterSpec, cmName string, au
 
 	data := map[string]string{
 		"spark-defaults.conf":       sparkDefaults + sparkRedactionConf + e.sparkExecutorIsolationConf() + e.sparkPullSecretsConf(),
-		sparkExecutorPodTemplateKey: sparkExecutorPodTemplate,
+		sparkExecutorPodTemplateKey: e.sparkExecutorPodTemplate(),
 	}
 	if auth.enabled {
 		// Rebind the Spark Connect gRPC server to a loopback-facing internal port so

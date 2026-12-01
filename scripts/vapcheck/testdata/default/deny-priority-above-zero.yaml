@@ -1,4 +1,5 @@
-# An allow-list doesn't make a class required.
+# The executor class with a priority above its value of 0. The Priority plugin
+# already rejects this; the rule holds without it.
 operation: CREATE
 username: system:serviceaccount:tenant-a:spark
 extra:
@@ -65,6 +66,7 @@ object:
             protocol: TCP
         resources:
           limits:
+            cpu: "1"
             memory: 1408Mi
           requests:
             cpu: "1"
@@ -81,8 +83,9 @@ object:
     dnsPolicy: ClusterFirst
     enableServiceLinks: true
     hostname: spark-connect-7f3a-exec-1
-    preemptionPolicy: PreemptLowerPriority
-    priority: 0
+    preemptionPolicy: Never
+    priority: 1000
+    priorityClassName: allodium-spark-executor.tenant-a
     restartPolicy: Never
     schedulerName: default-scheduler
     securityContext: {}
@@ -102,4 +105,5 @@ object:
       - name: spark-local-dir-1
         emptyDir: {}
 expect:
-  admitted: true
+  denied:
+    - "may not have a priority above 0"

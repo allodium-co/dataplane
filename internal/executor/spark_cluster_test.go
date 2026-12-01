@@ -22,7 +22,7 @@ import (
 // no networkpolicies access, so any such call would fail with 403.
 func TestSparkCluster_NoNetworkPolicyCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}, fake)
+	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", SparkExecutorPriorityClass: "allodium-spark-executor", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}, fake)
 
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"}); err != nil {
 		t.Fatalf("EnsureSparkClusterRunning: %v", err)
@@ -118,11 +118,14 @@ func isolationTestExecutor() *Executor {
 		SparkImage:                  "spark:test",
 		SparkServiceAccount:         "spark-sa",
 		SparkExecutorServiceAccount: "spark-executor",
+		SparkExecutorPriorityClass:  isolationTestPriorityClass,
 		S3CredentialsSecret:         testS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 		CatalogName:                 "lakehouse",
 	})
 }
+
+const isolationTestPriorityClass = "allodium-spark-executor.tenant-a"
 
 func scConfigMapData(t *testing.T, e *Executor) map[string]string {
 	t.Helper()
@@ -157,6 +160,33 @@ func TestBuildScConfigMap_ExecutorIsolation(t *testing.T) {
 		t.Run(line, func(t *testing.T) {
 			if !strings.Contains("\n"+defaults, "\n"+line+"\n") {
 				t.Errorf("spark-defaults.conf lacks line %q:\n%s", line, defaults)
+			}
+		})
+	}
+}
+
+// TestBuildScConfigMap_ExecutorCoresRequestEqualsLimit pins that every
+// executor asks for and is capped at the same CPU, the cores it runs tasks
+// on: the executor quota counts limits, the usage reporter bills requests,
+// and admission refuses an executor whose two differ.
+func TestBuildScConfigMap_ExecutorCoresRequestEqualsLimit(t *testing.T) {
+	cases := []struct {
+		name  string
+		cores int
+		want  string
+	}{
+		{"default", 0, "1"},
+		{"set", 4, "4"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := domain.SparkClusterSpec{ID: "abc12345", ExecutorCores: tc.cores}
+			cm := isolationTestExecutor().buildScConfigMap(c, scShortName(c.ID)+"-conf", sparkClusterAuth{})
+			defaults := cm["data"].(map[string]string)["spark-defaults.conf"]
+			for _, key := range []string{"spark.executor.cores", "spark.kubernetes.executor.request.cores", "spark.kubernetes.executor.limit.cores"} {
+				if line := key + "=" + tc.want; !strings.Contains("\n"+defaults, "\n"+line+"\n") {
+					t.Errorf("spark-defaults.conf lacks line %q:\n%s", line, defaults)
+				}
 			}
 		})
 	}
@@ -222,26 +252,15 @@ func TestBuildScDeployment_DriverPodName(t *testing.T) {
 
 // TestBuildScConfigMap_ExecutorPodTemplate parses the shipped template as a
 // Pod and allows only the fields the executor admission policy tolerates:
-// automount off and an unprivileged container. Labels, volumes, env sources,
-// a ServiceAccount or host settings in the template would break the policy
-// or bypass spark.kubernetes.authenticate.executor.serviceAccountName.
+// automount off, the executor PriorityClass and an unprivileged container.
+// Labels, volumes, env sources, a ServiceAccount or host settings in the
+// template would break the policy or bypass
+// spark.kubernetes.authenticate.executor.serviceAccountName.
 func TestBuildScConfigMap_ExecutorPodTemplate(t *testing.T) {
-	raw, ok := scConfigMapData(t, isolationTestExecutor())[sparkExecutorPodTemplateKey]
-	if !ok {
-		t.Fatalf("ConfigMap lacks %s", sparkExecutorPodTemplateKey)
+	spec := executorPodTemplateSpec(t, isolationTestExecutor())
+	if spec["priorityClassName"] != isolationTestPriorityClass {
+		t.Errorf("spec.priorityClassName = %v, want %q", spec["priorityClassName"], isolationTestPriorityClass)
 	}
-
-	var pod map[string]any
-	if err := json.Unmarshal([]byte(raw), &pod); err != nil {
-		t.Fatalf("template is not valid JSON: %v", err)
-	}
-	if pod["apiVersion"] != "v1" || pod["kind"] != "Pod" {
-		t.Errorf("template must be a v1 Pod, got %v/%v", pod["apiVersion"], pod["kind"])
-	}
-	assertOnlyKeys(t, "template", pod, "apiVersion", "kind", "spec")
-
-	spec := pod["spec"].(map[string]any)
-	assertOnlyKeys(t, "spec", spec, "automountServiceAccountToken", "containers")
 	if v, ok := spec["automountServiceAccountToken"].(bool); !ok || v {
 		t.Errorf("spec.automountServiceAccountToken must be false, got %v", spec["automountServiceAccountToken"])
 	}
@@ -264,6 +283,59 @@ func TestBuildScConfigMap_ExecutorPodTemplate(t *testing.T) {
 	want := map[string]any{"drop": []any{"ALL"}}
 	if !reflect.DeepEqual(sc["capabilities"], want) {
 		t.Errorf("capabilities = %v, want %v", sc["capabilities"], want)
+	}
+}
+
+// TestBuildScConfigMap_ExecutorPodTemplateEscapesPriorityClass pins that the
+// configured class lands in the template as one string value, whatever it
+// holds, so agent config cannot add fields the admission policy rejects.
+func TestBuildScConfigMap_ExecutorPodTemplateEscapesPriorityClass(t *testing.T) {
+	const class = `x", "hostNetwork": true, "y": "`
+	e := isolationTestExecutor()
+	e.cfg.SparkExecutorPriorityClass = class
+	if got := executorPodTemplateSpec(t, e)["priorityClassName"]; got != class {
+		t.Errorf("spec.priorityClassName = %v, want %q", got, class)
+	}
+}
+
+// executorPodTemplateSpec parses the executor pod template e renders as a v1
+// Pod carrying only the keys the admission policy allows, and returns its
+// spec.
+func executorPodTemplateSpec(t *testing.T, e *Executor) map[string]any {
+	t.Helper()
+	raw, ok := scConfigMapData(t, e)[sparkExecutorPodTemplateKey]
+	if !ok {
+		t.Fatalf("ConfigMap lacks %s", sparkExecutorPodTemplateKey)
+	}
+	var pod map[string]any
+	if err := json.Unmarshal([]byte(raw), &pod); err != nil {
+		t.Fatalf("template is not valid JSON: %v", err)
+	}
+	if pod["apiVersion"] != "v1" || pod["kind"] != "Pod" {
+		t.Errorf("template must be a v1 Pod, got %v/%v", pod["apiVersion"], pod["kind"])
+	}
+	assertOnlyKeys(t, "template", pod, "apiVersion", "kind", "spec")
+	spec := pod["spec"].(map[string]any)
+	assertOnlyKeys(t, "spec", spec, "automountServiceAccountToken", "priorityClassName", "containers")
+	return spec
+}
+
+// TestEnsureSparkClusterRunning_ExecutorPriorityClassRequired pins that a
+// missing executor PriorityClass stops creation before any k8s call: the
+// admission policy would refuse every executor, leaving a driver that never
+// gets one.
+func TestEnsureSparkClusterRunning_ExecutorPriorityClassRequired(t *testing.T) {
+	fake := &recordingK8s{}
+	cfg := isolationTestExecutor().cfg
+	cfg.SparkExecutorPriorityClass = ""
+	e := newWithClient(cfg, fake)
+
+	err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+	if err == nil || !strings.Contains(err.Error(), "SPARK_EXECUTOR_PRIORITY_CLASS") {
+		t.Fatalf("want error naming SPARK_EXECUTOR_PRIORITY_CLASS, got %v", err)
+	}
+	if len(fake.posts) != 0 || len(fake.deletes) != 0 || len(fake.patches) != 0 {
+		t.Errorf("rejected config must make no k8s calls: posts=%v deletes=%v patches=%v", fake.posts, fake.deletes, fake.patches)
 	}
 }
 
@@ -294,6 +366,7 @@ func TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired(t *testing.T) 
 				SparkImage:                  "spark:test",
 				SparkServiceAccount:         tc.driverSA,
 				SparkExecutorServiceAccount: tc.executorSA,
+				SparkExecutorPriorityClass:  "allodium-spark-executor",
 			}, fake)
 
 			err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})

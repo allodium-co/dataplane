@@ -128,30 +128,32 @@ compute:
   # (templates/spark-admission.yaml) that let the driver's ServiceAccount
   # create only executor-shaped pods (sparkExecutorServiceAccount, no API
   # token, spark-* labels, emptyDir volumes, no Secret or ConfigMap reads,
-  # nothing on the host, no privilege, ALL capabilities dropped, no priority
-  # class outside allowedPriorityClasses) and update or delete only executor
-  # pods. RBAC can't express that, and without it tenant code in a driver
-  # could start pods that pass as the auth gateway, mount the namespace's
-  # Secrets, or preempt the gateway, Polaris or Trino. Rendered whether or
-  # not rbac.create is set: an externally managed driver Role needs the same
-  # limit. Both objects are cluster-scoped, named after the release
-  # namespace, so installing needs rights to create them. Needs Kubernetes
-  # 1.30+: on an older cluster the install fails rather than skipping it.
-  # Disable only where an equivalent admission control is in place.
+  # nothing on the host, no privilege, ALL capabilities dropped, the executor
+  # PriorityClass, CPU and memory requests equal to limits) and update or
+  # delete only executor pods. RBAC can't express that, and without it tenant
+  # code in a driver could start pods that pass as the auth gateway, mount the
+  # namespace's Secrets, preempt the gateway, Polaris or Trino, or escape
+  # sparkExecutorQuota. Rendered whether or not rbac.create is set: an
+  # externally managed driver Role needs the same limit. Both objects are
+  # cluster-scoped, named after the release namespace, so installing needs
+  # rights to create them. Needs Kubernetes 1.30+: on an older cluster the
+  # install fails rather than skipping it. Disable only where an equivalent
+  # admission control is in place.
   sparkAdmissionPolicy:
     enabled: true
-    # allowedPriorityClasses: the PriorityClass names Spark executors may
-    # carry. A pod with a higher priority than another can have the scheduler
-    # preempt (delete) it, and the gateway, Polaris and Trino run at the
-    # default priority, so by default executors may carry no class and no
-    # priority above 0. Kubernetes applies a cluster's globalDefault
-    # PriorityClass to every pod that names none, before this policy sees
-    # it: on a cluster with one, executors are denied until that class is
-    # listed here. Preemption is not limited to a namespace: listing a class
-    # lets tenant code preempt any pod on the cluster with a lower priority,
-    # so list only classes no higher than the lowest of the pods it must not
-    # displace.
-    allowedPriorityClasses: []
+  # sparkExecutorQuota: a tenant-wide cap on Spark executors, across all of
+  # the tenant's Spark clusters together (templates/spark-executor-quota.yaml).
+  # A ResourceQuota scoped to a PriorityClass only executors carry, so
+  # drivers, warehouses and tool sessions are not counted. pods is the most
+  # executor pods at once; cpu and memory cap both the requests and the limits
+  # of all executors together, which the admission policy forces equal. When
+  # an executor would go over, the API server refuses it and the driver log
+  # shows a quota error; running clusters keep the executors they have. All
+  # three are required.
+  sparkExecutorQuota:
+    pods: 20
+    cpu: "40"
+    memory: "160Gi"
   icebergRestUrl: ""
   icebergScope: ""
   # Catalog credentials for agent-spawned compute come from the Polaris

@@ -424,6 +424,7 @@ func specValuesConfig(ns string) executor.Config {
 		SparkImage:                  "spark:test",
 		SparkServiceAccount:         "spark-driver",
 		SparkExecutorServiceAccount: "spark-executor",
+		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		CatalogName:                 "lakehouse",
 		S3CredentialsSecret:         executor.S3CredentialsSecret{Name: "object-store-credentials"},
 		CatalogCredentialsSecret:    executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
