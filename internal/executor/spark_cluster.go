@@ -131,9 +131,18 @@ func scDriverPodSelector(clusterID string) string {
 	return "app=" + scAppLabel + ",cluster-id=" + url.QueryEscape(clusterID)
 }
 
+// EnsureSparkClusterRunning creates the cluster's resources. A spec whose
+// single executor the executor quota could never admit is refused here, on
+// the start path only, never by SparkClusterConfigStale: a quota lowered
+// under a running cluster evicts none of its executors, so stopping it would
+// end work that is still running, and once it loses an executor its phase
+// reports the quota instead.
 func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {
 	auth, err := e.preflightSparkCluster(c)
 	if err != nil {
+		return err
+	}
+	if err := e.checkSparkExecutorFitsQuota(c); err != nil {
 		return err
 	}
 	return e.createSparkClusterResources(ctx, c, auth)
@@ -148,7 +157,7 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 // stale, and a spec it refuses comes back as domain.ErrInvalidSpec for the
 // reconciler to stop.
 func (e *Executor) preflightSparkCluster(c domain.SparkClusterSpec) (sparkClusterAuth, error) {
-	if err := e.checkSparkClusterSpec(c); err != nil {
+	if err := validSparkClusterSpec(c); err != nil {
 		return sparkClusterAuth{}, err
 	}
 	if e.cfg.TenantID != "" && c.TenantID != "" && c.TenantID != e.cfg.TenantID {
@@ -162,16 +171,6 @@ func (e *Executor) preflightSparkCluster(c domain.SparkClusterSpec) (sparkCluste
 		return sparkClusterAuth{}, err
 	}
 	return auth, nil
-}
-
-// checkSparkClusterSpec refuses a spec whose values the agent will not render
-// (validSparkClusterSpec), and one whose single executor the executor quota
-// could never admit.
-func (e *Executor) checkSparkClusterSpec(c domain.SparkClusterSpec) error {
-	if err := validSparkClusterSpec(c); err != nil {
-		return err
-	}
-	return e.checkSparkExecutorFitsQuota(c)
 }
 
 // SparkClusterConfigStale reports whether a Spark cluster's driver was created

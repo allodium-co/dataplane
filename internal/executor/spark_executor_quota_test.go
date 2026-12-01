@@ -173,11 +173,11 @@ func TestSparkQuotaPhase(t *testing.T) {
 	}
 }
 
-// TestPreflightSparkCluster_ExecutorQuota pins that a spec whose single
-// executor the quota could never admit is refused as an invalid spec naming
-// the quota and the numbers, before any k8s call, and that without a
-// configured quota the same spec is not checked at all.
-func TestPreflightSparkCluster_ExecutorQuota(t *testing.T) {
+// TestEnsureSparkClusterRunning_ExecutorQuota pins that starting a cluster
+// whose single executor the quota could never admit is refused as an invalid
+// spec naming the quota and the numbers, before any k8s call, and that
+// without a configured quota the same spec is not checked at all.
+func TestEnsureSparkClusterRunning_ExecutorQuota(t *testing.T) {
 	tests := []struct {
 		name    string
 		quota   SparkExecutorQuota
@@ -199,10 +199,10 @@ func TestPreflightSparkCluster_ExecutorQuota(t *testing.T) {
 			fake := &recordingK8s{}
 			e := newWithClient(cfg, fake)
 
-			_, err := e.preflightSparkCluster(tc.spec)
+			err := e.EnsureSparkClusterRunning(context.Background(), tc.spec)
 			if tc.wantErr == "" {
 				if err != nil {
-					t.Fatalf("preflight refused %+v: %v", tc.spec, err)
+					t.Fatalf("start refused %+v: %v", tc.spec, err)
 				}
 				return
 			}
@@ -219,15 +219,16 @@ func TestPreflightSparkCluster_ExecutorQuota(t *testing.T) {
 	}
 }
 
-// TestSparkClusterConfigStale_ExecutorQuota pins that a running cluster whose
-// executor the quota could never admit is refused by the stale check too, so
-// the reconciler stops it.
+// TestSparkClusterConfigStale_ExecutorQuota pins that the stale check never
+// refuses a running cluster for an executor bigger than the quota: lowering
+// the quota evicts none of its executors, so the reconciler must not stop it
+// and end the work they are still doing.
 func TestSparkClusterConfigStale_ExecutorQuota(t *testing.T) {
 	cfg := testCfg()
 	cfg.SparkExecutorQuota = testQuota()
 	_, err := newWithClient(cfg, &recordingK8s{}).SparkClusterConfigStale(context.Background(), domain.SparkClusterSpec{ID: "sc-1", ExecutorCores: 8})
-	if !errors.Is(err, domain.ErrInvalidSpec) || !strings.Contains(err.Error(), "executor quota") {
-		t.Fatalf("err = %v, want an invalid spec naming the executor quota", err)
+	if errors.Is(err, domain.ErrInvalidSpec) {
+		t.Fatalf("err = %v, want the stale check not to refuse a running cluster over the quota", err)
 	}
 }
 
