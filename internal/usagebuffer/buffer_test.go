@@ -165,6 +165,19 @@ func TestAck_DeleteErrorPropagates(t *testing.T) {
 	}
 }
 
+// An ack for a sample not in flight opens no write transaction — Ack runs on
+// the connector's receive goroutine — so it succeeds even on a closed db.
+func TestAck_UnknownSampleTouchesNoDB(t *testing.T) {
+	b := openTemp(t)
+	_ = b.Append(sample("s1"))
+	_ = flushIDs(t, b)
+	_ = b.Close()
+
+	if err := b.Ack("never-sent"); err != nil {
+		t.Fatalf("Ack of a sample not in flight = %v, want nil without touching the db", err)
+	}
+}
+
 // An unacked sample is sent again once its ack is overdue: after ackTimeout,
 // then after a deadline that doubles per send, capped at maxResendInterval —
 // and not a moment before each deadline.

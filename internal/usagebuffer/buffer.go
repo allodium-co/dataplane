@@ -210,12 +210,16 @@ func (b *Buffer) Len() int {
 // plane stores them as one, so one ack removes all of them. An ack for an ID
 // that is not in flight — already acked, dropped at the capacity bound, or
 // sent before an agent restart — is ignored; the control plane has the sample
-// either way.
+// either way. Such an ack returns before opening a write transaction: Ack runs
+// on the connector's receive goroutine, and bbolt syncs even an empty commit.
 func (b *Buffer) Ack(sampleID string) error {
-	acked := 0
+	keys := b.keysFor(sampleID)
+	if len(keys) == 0 {
+		slog.Debug("usagebuffer: ack for a sample not in flight, ignored", "sample_id", sampleID)
+		return nil
+	}
 	err := b.db.Update(func(tx *bbolt.Tx) error {
 		bk := tx.Bucket(bucketName)
-		keys := b.keysFor(sampleID)
 		for _, k := range keys {
 			if err := bk.Delete([]byte(k)); err != nil {
 				return err
@@ -224,14 +228,10 @@ func (b *Buffer) Ack(sampleID string) error {
 		for _, k := range keys {
 			b.forget(k)
 		}
-		acked = len(keys)
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("ack usage sample %s: %w", sampleID, err)
-	}
-	if acked == 0 {
-		slog.Debug("usagebuffer: ack for a sample not in flight, ignored", "sample_id", sampleID)
 	}
 	return nil
 }
