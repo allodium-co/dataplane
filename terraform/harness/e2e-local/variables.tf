@@ -146,7 +146,7 @@ variable "api_server_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM CA bundle the data plane trusts for the control plane's endpoints (agent gRPC, Keycloak JWKS). Empty = system root CAs. scripts/tenant-tf.sh sets it to the controlplane's agent-gateway cert plus mkcert's rootCA.pem."
+  description = "PEM CA bundle the data plane trusts for the control plane's endpoints (agent gRPC, Keycloak JWKS), in addition to the system root CAs. Empty = system root CAs only. scripts/tenant-tf.sh sets it to the controlplane's agent-gateway cert plus mkcert's rootCA.pem."
   type        = string
   default     = ""
 }

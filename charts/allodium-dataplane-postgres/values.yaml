@@ -153,7 +153,8 @@ queryHistory:
     audience: ""
     jwksUri: ""
     # Optional Secret in this namespace holding the CA that signed the JWKS
-    # endpoint's certificate, under key. Empty name: the system roots.
+    # endpoint's certificate, under key, trusted in addition to the system
+    # roots. Empty name: the system roots only.
     caSecretRef:
       name: ""
       key: ca.crt

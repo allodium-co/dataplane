@@ -106,10 +106,10 @@ spec:
             - name: CONTROL_PLANE_TLS
               value: {{ .Values.controlPlaneTls | quote }}
             {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
-            # Custom CA bundle to validate the control-plane server cert against
-            # mounted below from
-            # controlPlaneTlsCaBundleSecretRef. Unset by default — system root
-            # CA validation, no mount, no env var (zero behavior change).
+            # Custom CA bundle the agent trusts for the control-plane server
+            # cert in addition to the system roots, mounted below from
+            # controlPlaneTlsCaBundleSecretRef. Unset by default: system root
+            # CA validation, no mount, no env var.
             - name: CONTROL_PLANE_TLS_CA_FILE
               value: {{ printf "/etc/agent/tls/control-plane-ca/%s" .Values.controlPlaneTlsCaBundleSecretRef.key | quote }}
             {{- end }}
@@ -234,8 +234,10 @@ spec:
             # The live JWKS endpoint is served by the control plane, so its cert
             # chains to the same CA the agent trusts for gRPC. The agent passes
             # only the Secret's name and key; each warehouse coordinator and
-            # Spark Connect driver (its Envoy auth-proxy) mounts it and points
-            # its JWKS fetch at it (live-URI mode only). The Secret must
+            # Spark Connect driver (its Envoy auth-proxy) mounts it into an
+            # init container that joins it to the image's system roots, and
+            # points its JWKS fetch at the joined file (live-URI mode only).
+            # The Secret must
             # therefore also exist in k8sNamespace, where warehouses and Spark
             # clusters run.
             - name: TRINO_JWT_JWKS_CA_SECRET_NAME

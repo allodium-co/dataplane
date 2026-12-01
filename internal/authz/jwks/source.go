@@ -10,7 +10,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,16 +122,16 @@ func ValidateURI(uri string) error {
 	return nil
 }
 
-// NewHTTPClient returns the client for live fetches. A non-empty caPEM
-// replaces the system roots rather than adding to them, so a private issuer
-// CA is the only thing trusted for this endpoint; empty caPEM keeps the
-// system roots.
+// NewHTTPClient returns the client for live fetches. A non-empty caPEM is
+// added to the system roots, so an issuer behind a private CA or a
+// TLS-intercepting proxy is trusted without dropping the publicly trusted
+// CAs; empty caPEM keeps the system roots alone.
 func NewHTTPClient(caPEM []byte) (*http.Client, error) {
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if len(caPEM) > 0 {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(caPEM) {
-			return nil, errors.New("jwks: CA bundle contains no PEM certificate")
+		pool, err := systemPlus(caPEM)
+		if err != nil {
+			return nil, err
 		}
 		tlsCfg.RootCAs = pool
 	}

@@ -209,7 +209,7 @@ variable "api_server_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection to control_plane_endpoint. It REPLACES the default root CAs for those connections, so it must include every CA in those certificate chains. Leave empty when the control plane uses publicly trusted certificates. When set, the module stores it in a Secret in the compute namespace."
+  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection to control_plane_endpoint. It is trusted IN ADDITION to the system root CAs for those connections, never instead of them, so it only needs the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA), and a missing or rotated public CA cannot cut the data plane off. Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS. When set, the module stores it in a Secret in the compute namespace."
   type        = string
   default     = ""
   nullable    = false
