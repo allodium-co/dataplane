@@ -47,11 +47,11 @@ type Config struct {
 	// externally exposed with a publicly-trusted cert (mirrors the opt-in
 	// server side).
 	ControlPlaneTLS bool
-	// CABundlePEM optionally holds a mounted PEM CA bundle used to validate
-	// the control-plane server cert instead of the system root CAs
+	// CABundlePEM optionally holds a mounted PEM CA bundle trusted for the
+	// control-plane server cert in addition to the system root CAs
 	// — e.g. a locally-trusted/self-signed cert for a kind dev
-	// cluster's agentserver ingress. nil keeps today's default:
-	// system root CA validation. Only meaningful when ControlPlaneTLS is
+	// cluster's agentserver ingress. nil keeps the default:
+	// system root CA validation alone. Only meaningful when ControlPlaneTLS is
 	// set; the Helm-side wiring of the mount/values lives in the agent chart.
 	// Sourced from CONTROL_PLANE_TLS_CA_FILE.
 	CABundlePEM []byte

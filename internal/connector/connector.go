@@ -41,10 +41,10 @@ type Connector struct {
 	// kind dev against a non-TLS agentserver; true dials with real TLS validated
 	// against the host's system root CAs (see transportCredentials).
 	useTLS bool
-	// caBundlePEM is an optional custom CA bundle (PEM-encoded) used to validate
-	// the control-plane server certificate instead of the system root CAs — e.g.
-	// a locally-trusted/self-signed cert for a kind dev cluster. Nil
-	// or empty keeps the default system-root-CA validation.
+	// caBundlePEM is an optional custom CA bundle (PEM-encoded) trusted for the
+	// control-plane server certificate in addition to the system root CAs —
+	// e.g. a locally-trusted/self-signed cert for a kind dev cluster, or a
+	// TLS-intercepting proxy's CA. Nil or empty keeps the system root CAs alone.
 	caBundlePEM []byte
 	usage       UsageDrainer
 	applier     DesiredApplier

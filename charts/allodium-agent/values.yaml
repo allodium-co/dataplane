@@ -82,6 +82,9 @@ controlPlaneTokenSecret:
 
 # Optional Spark / Iceberg / S3 config passed to the executor.
 compute:
+  # With controlPlaneTlsCaBundleSecretRef set, this image also runs the init
+  # container that joins its system roots to that bundle for the coordinator's
+  # JWKS fetch, so it needs sh, cat and /etc/ssl/certs/ca-certificates.crt.
   trinoImage: "trinodb/trino:484"
   # queryLogCollectorUrl: the in-cluster URL of the data plane's OpenTelemetry
   # Collector that keeps the query log, passed to the agent as
@@ -250,7 +253,10 @@ compute:
   # no identity is set, so a production data plane can never start an
   # unauthenticated Spark Connect endpoint. authProxyImage overrides the Envoy
   # sidecar image (pin a digest / mirror it in a private registry); empty uses the
-  # built-in default.
+  # built-in default. With controlPlaneTlsCaBundleSecretRef set, the image also
+  # runs the init container that joins its system roots to that bundle, so it
+  # needs sh, cat and /etc/ssl/certs/ca-certificates.crt (not a distroless
+  # variant).
   spark:
     authProxyImage: ""
     requireAuth: false
