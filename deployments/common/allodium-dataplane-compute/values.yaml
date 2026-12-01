@@ -55,8 +55,10 @@ allodium-agent:
   gatewayQueryLogUrl: "http://query-log-reader.allodium-dataplane-storage.svc.cluster.local:8080"
 
 # NetworkPolicy: enforce the cp/dp boundary. Requires a CNI that enforces it,
-# including on pod-to-own-node traffic (e.g. Calico or Cilium); kind's kindnet
-# does not enforce the latter.
+# including on pod-to-own-node traffic (e.g. Calico or Cilium). kind's kindnet
+# fails open, unpoliced pods and pod-to-own-node traffic included, so it does
+# not enforce these; `make verify-lockdown` in the controlplane repo proves
+# them on a CNI that does.
 networkPolicy:
   enabled: true
   # The customer's S3-compatible object store. With cidrs set, the Polaris
