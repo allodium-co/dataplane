@@ -147,9 +147,11 @@ compute:
   # drivers, warehouses and tool sessions are not counted. pods is the most
   # executor pods at once; cpu and memory cap both the requests and the limits
   # of all executors together, which the admission policy forces equal. When
-  # an executor would go over, the API server refuses it and the driver log
-  # shows a quota error; running clusters keep the executors they have. All
-  # three are required.
+  # an executor would go over, the API server refuses it; running clusters
+  # keep the executors they have. The agent gets the same three values as env
+  # and reports a cluster the quota keeps from its executors in that cluster's
+  # status, and refuses a cluster whose one executor is bigger than the whole
+  # quota. All three are required.
   sparkExecutorQuota:
     pods: 20
     cpu: "40"

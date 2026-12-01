@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/domain"
 )
 
 // plantedText stands for anything a container wrote into its own status. It
@@ -320,7 +321,7 @@ func TestSparkClusterPhase_PodHealth(t *testing.T) {
 			e := newWithClient(Config{Namespace: "ns"}, fake)
 			e.now = func() time.Time { return testNow }
 
-			phase, message, err := e.SparkClusterPhase(context.Background(), id)
+			phase, message, err := e.SparkClusterPhase(context.Background(), domain.SparkClusterSpec{ID: id})
 			if err != nil {
 				t.Fatalf("err = %v, want none: the pods only add a diagnosis", err)
 			}

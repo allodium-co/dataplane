@@ -38,8 +38,11 @@ type WorkloadManager interface {
 	// SparkClusterPhase is the observed phase of a Spark cluster. PhaseError
 	// with no error means the cluster cannot serve as it is, because its
 	// driver keeps crashing or never became ready, and the message says why;
-	// a failed lookup is an error.
-	SparkClusterPhase(ctx context.Context, clusterID string) (domain.Phase, string, error)
+	// a failed lookup is an error. It takes the spec because a ready driver
+	// is read against the executors the spec asks for: when the executor
+	// quota has no room for the missing ones, the message says so, with the
+	// phase starting while the cluster has none and running otherwise.
+	SparkClusterPhase(ctx context.Context, spec domain.SparkClusterSpec) (domain.Phase, string, error)
 	EnsureSparkClusterRunning(ctx context.Context, spec domain.SparkClusterSpec) error
 	EnsureSparkClusterStopped(ctx context.Context, clusterID string) error
 	// SparkClusterConfigStale reports whether a running Spark cluster was
