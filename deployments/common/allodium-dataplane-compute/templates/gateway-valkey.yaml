@@ -31,8 +31,10 @@ data:
 {{- /*
   The password reaches Valkey only through a config file the init container
   writes from the Secret, never as an argument or an environment variable:
-  an argument is readable by anyone on the node in /proc/<pid>/cmdline. The
-  file lives in memory and only uid 999 can read it.
+  the kubelet expands both into the container's process spec, which the
+  runtime keeps on the node, and an argument is in /proc/<pid>/cmdline
+  until Valkey rewrites its process title. The file lives in memory and only
+  uid 999 can read it.
 */}}
 {{- $passwordDir := "/etc/valkey-password" }}
 {{- $confDir := "/run/valkey" }}

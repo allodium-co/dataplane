@@ -1047,7 +1047,8 @@ tests:
           value: Recreate
 
   - it: keeps the Valkey password out of every argument and environment variable
-    # Arguments are readable by anyone on the node in /proc/<pid>/cmdline.
+    # Arguments and env are expanded into the process spec the runtime keeps
+    # on the node.
     set: *base
     template: templates/gateway-valkey.yaml
     documentSelector:
