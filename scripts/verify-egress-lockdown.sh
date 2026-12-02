@@ -11,7 +11,7 @@
 #   startup      — unlabelled, probing from its first instant rather than after
 #                  the others' settling sleep: no connection out, ever, since
 #                  tenant code runs as soon as a pod starts
-#   polaris     — Polaris schema bootstrap: reaches Postgres in the storage namespace
+#   polaris      — Polaris schema bootstrap: reaches Postgres in the storage namespace
 #   object-store — Trino warehouse pod: reaches the object store
 #   coordinator  — a warehouse coordinator: posts to the query-log Collector,
 #                  not to the query-log service
@@ -62,9 +62,9 @@
 # kind runs the API server and the kubelet, never is. There the BLOCKED checks
 # are reported but not counted, and a passing ALLOWED check shows reachability,
 # not that the policy is what admits it. Its startup window, in which a new
-# pod's first connections get out, is reported as a warning. The lockdown is proven on a throwaway
-# kind cluster whose CNI enforces it, by `make verify-lockdown` in the
-# controlplane repo.
+# pod's first connections get out, is reported as a warning. The lockdown is
+# proven on a throwaway kind cluster whose CNI enforces it, by
+# `make verify-lockdown` in the controlplane repo.
 #
 # Usage: scripts/verify-egress-lockdown.sh <tenant-name>
 #        STORAGE_NS=<ns> COMPUTE_NS=<ns> scripts/verify-egress-lockdown.sh
@@ -223,7 +223,9 @@ check_startup_blocked() {
   elif [ "$ctl" -ne 0 ]; then
     fail "$desc — control failed: kube-dns (TCP 53) unreachable from the same pod (exit $ctl), so a block proves nothing"
   elif [ "$KINDNET" = 1 ]; then
-    warn "$desc → $hits of $samples sample(s) CONNECTED — kindnet lets a new pod out until it polices it, so this is reported, not counted"
+    local seen="blocked in all $samples samples"
+    [ "$hits" -eq 0 ] || seen="$hits of $samples sample(s) CONNECTED"
+    warn "$desc → $seen — kindnet lets a new pod out until it polices it, so this is reported, not counted"
     UNCOUNTED=$((UNCOUNTED + 1))
   elif [ "$hits" -eq 0 ]; then
     pass "$desc → blocked in all $samples samples"
