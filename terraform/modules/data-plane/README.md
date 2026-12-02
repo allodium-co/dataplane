@@ -463,10 +463,20 @@ kept. Both certificates last ten years and rotate by themselves: any
 changed input) within a year of their expiry replaces both. An apply with
 nothing to change leaves the chart alone and rotates nothing. To rotate on
 demand, delete `gateway-valkey-tls` just before such an apply: until it runs,
-a Valkey pod that has to start again can't, for want of the Secret. Valkey
-restarts on rotation and its cache empties, so for about one replay window,
-plus the minute or so the new CA takes to reach the gateway pods, requests
-with a DPoP proof get a 503. A replay never gets through.
+neither a Valkey pod nor a gateway pod that has to start again can, for want
+of the Secret.
+
+A rotation costs a short outage, never a replay. Valkey restarts with the new
+certificate at once, but the new CA takes a minute or so to reach the running
+gateway pods. Until it does, the gateway can't verify Valkey, takes itself out
+of service, and every request through it gets a 503, not only those with a
+DPoP proof. After that, Valkey's cache is empty, so requests with a DPoP proof
+get a 503 for one more replay window.
+
+The certificates are valid from the moment the apply generates them, by the
+clock of the machine running Terraform. If that clock is ahead of the
+cluster's, the gateway rejects the new certificate as not yet valid, and the
+outage above lasts that much longer.
 
 ## Query log
 

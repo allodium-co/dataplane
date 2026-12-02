@@ -280,8 +280,12 @@ gateway:
   # its own into the Secret gateway-valkey-tls, and the gateway verifies
   # Valkey against that CA. Both last ten years; any upgrade within a year
   # of the leaf's expiry (the allodium.co/not-after annotation) replaces both,
-  # and deleting the Secret before an upgrade rotates them on demand. A
-  # rotation restarts Valkey, emptying the cache. There is nothing to set.
+  # and deleting the Secret just before an upgrade rotates them on demand
+  # (until the upgrade, neither Valkey nor a gateway pod can start again). A
+  # rotation restarts Valkey, emptying the cache. Until the kubelet brings the
+  # new CA to the gateway pods, the gateway can't verify Valkey and answers
+  # 503 to everything. Certificates are valid from the moment Helm generates
+  # them, on the clock of the machine running it. There is nothing to set.
   valkey:
     # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
     image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
