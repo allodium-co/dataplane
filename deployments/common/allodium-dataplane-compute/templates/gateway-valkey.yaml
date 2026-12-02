@@ -28,9 +28,23 @@ data:
   password: {{ $password }}
 ---
 {{- end }}
+{{- /*
+  The password reaches Valkey only through a config file the init container
+  writes from the Secret, never as an argument or an environment variable:
+  the kubelet expands both into the container's process spec, which the
+  runtime keeps on the node, and an argument is in /proc/<pid>/cmdline
+  until Valkey rewrites its process title. The file lives in memory and only
+  uid 999 can read it.
+*/}}
+{{- $passwordDir := "/etc/valkey-password" }}
+{{- $confDir := "/run/valkey" }}
 # The gateway's DPoP replay cache: each proof ID is written once with a TTL
 # and a second sight of it is a replay. One replica, shared by every gateway
-# pod, so a proof replayed against another pod is still caught.
+# pod, so a proof replayed against another pod is still caught. One replica
+# and no PodDisruptionBudget on purpose: Valkey replicates asynchronously, so
+# a promoted replica would lack the newest proof IDs, and a PDB on a single
+# replica would block the cluster owner's node drains. A restart costs DPoP
+# 503s for one replay TTL, never a replay.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -63,16 +77,71 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        # Writes the password into Valkey's config file as a quoted
+        # requirepass line. An existingSecret may hold any value, so a
+        # password that is empty or holds a control character (a newline
+        # would start a config line of its own) is refused, and \ and " are
+        # escaped, the two characters Valkey's parser treats specially inside
+        # double quotes. The error names the Secret, never its value. The old
+        # file is removed first: the emptyDir outlives a rerun of this
+        # container, and its 0400 file cannot be overwritten in place.
+        - name: valkey-config
+          image: {{ $valkey.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              umask 077
+              src={{ printf "%s/password" $passwordDir }}
+              conf={{ printf "%s/valkey.conf" $confDir }}
+              secret={{ include "allodium-dataplane-compute.gateway.valkeySecretName" . | squote }}
+              if [ ! -s "$src" ]; then
+                echo "refusing to configure Valkey: key password of Secret $secret is empty" >&2
+                exit 1
+              fi
+              if ! tr -d '\000-\037\177' < "$src" | cmp -s - "$src"; then
+                echo "refusing to configure Valkey: key password of Secret $secret contains a newline, carriage return or other control character" >&2
+                exit 1
+              fi
+              escaped=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$src")
+              rm -f "$conf"
+              printf 'requirepass "%s"\n' "$escaped" > "$conf"
+              chmod 0400 "$conf"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: password
+              mountPath: {{ $passwordDir }}
+              readOnly: true
+            - name: config
+              mountPath: {{ $confDir }}
       containers:
         - name: valkey
           image: {{ $valkey.image | quote }}
           imagePullPolicy: IfNotPresent
           # valkey-server directly, bypassing the image's entrypoint, which
-          # expects to start as root and drop privileges.
-          command: ["valkey-server"]
+          # expects to start as root and drop privileges. The config file
+          # holds only the password; the arguments after it set the rest.
+          command: ["valkey-server", {{ printf "%s/valkey.conf" $confDir | quote }}]
           args:
-            # Nothing on disk: the entries only matter while their proofs are
-            # young, so a restart loses nothing worth keeping.
+            # Nothing on disk, and that is a security invariant. The gateway
+            # takes an empty cache (its warm marker missing) to mean Valkey
+            # just restarted, and denies DPoP proofs for one replay TTL. With
+            # RDB or AOF on, the marker would survive a restart that lost the
+            # newest proof IDs, and their replays would get through.
+            # Persistence must stay off.
             - --save
             - ""
             - --appendonly
@@ -86,14 +155,6 @@ spec:
             - noeviction
             - --protected-mode
             - "yes"
-            - --requirepass
-            - $(VALKEY_PASSWORD)
-          env:
-            - name: VALKEY_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
-                  key: password
           ports:
             - name: valkey
               containerPort: 6379
@@ -117,12 +178,31 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: config
+              mountPath: {{ $confDir }}
+              readOnly: true
       volumes:
         # Valkey's working directory. Nothing is persisted, but it must be
         # writable under a read-only root filesystem.
         - name: data
           emptyDir:
             sizeLimit: 64Mi
+        # Only the password key, for the init container. 0440 because the
+        # kubelet owns the file as root with group fsGroup, so uid 999 reads
+        # it through the group bit.
+        - name: password
+          secret:
+            secretName: {{ include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        # The generated config file, in memory so the password never reaches
+        # the node's disk.
+        - name: config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
 ---
 apiVersion: v1
 kind: Service

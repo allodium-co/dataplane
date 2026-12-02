@@ -802,22 +802,28 @@ func ToolRedirect(subject string, s ToolSignIn, sessionID string) Decision {
 // ToolDeny is the Decision for a tool host request that failed with err. A
 // dependency outage, the session store's or, on the kernel status route,
 // the key source's or the replay store's, is a 503 under its own reason,
-// which says nothing about any session. Every other failure is the same
-// 403, whatever its cause, a credential problem included, so a refusal
-// reveals neither whose host it is nor whether a session or code exists
-// and never challenges for a credential; the cause goes to Cause for the
-// log. An error without a Reason is still a 403 (fail closed).
+// which says nothing about any session; so is the replay quota's 429, which
+// is about the caller's own subject. Both send the Retry-After err names.
+// Every other failure is the same 403, whatever its cause, a credential
+// problem included, so a refusal reveals neither whose host it is nor
+// whether a session or code exists and never challenges for a credential;
+// the cause goes to Cause for the log. An error without a Reason is still a
+// 403 (fail closed).
 func ToolDeny(err error) Decision {
 	cause := ReasonOf(err)
 	reason := ReasonToolAccessDenied
-	if cause.Status() == statusServiceUnavailable {
+	headers := map[string]string{"cache-control": "no-store"}
+	if s := cause.Status(); s == statusServiceUnavailable || s == statusTooManyRequests {
 		reason = cause
+		if after := retryAfterOf(err); after > 0 {
+			headers["retry-after"] = retryAfterSeconds(after)
+		}
 	}
 	return Decision{
 		Status:          reason.Status(),
 		Reason:          reason,
 		Cause:           cause,
-		ResponseHeaders: map[string]string{"cache-control": "no-store"},
+		ResponseHeaders: headers,
 	}
 }
 

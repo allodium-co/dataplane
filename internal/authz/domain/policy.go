@@ -24,6 +24,15 @@ const (
 	// DefaultLeeway is the clock skew tolerated on the token's exp and nbf.
 	// The issuer's clock is a server clock, so this is small.
 	DefaultLeeway = 10 * time.Second
+	// DefaultProofsPerSubject is how many proofs one subject may spend in a
+	// replay window (ReplayTTL, two minutes by default), 25 a second
+	// sustained. A browser mints one proof per request, and a workspace
+	// paging through results or polling a few warehouses sends a handful a
+	// second, so a person never meets it. Each spent proof is a key the
+	// replay store keeps for the window, so a subject at the limit holds a
+	// few thousand keys, well under a megabyte, and filling the store takes
+	// dozens of subjects rather than one token holder with a loop.
+	DefaultProofsPerSubject = 3000
 )
 
 // Size caps, enforced before any parsing so a hostile header cannot make the
@@ -73,6 +82,10 @@ type Config struct {
 	ProofMaxFuture time.Duration
 	// Leeway is the clock skew tolerated on the token's exp and nbf.
 	Leeway time.Duration
+	// ProofsPerSubject is how many proofs one subject (the token's sub) may
+	// spend per replay window; a proof beyond it is refused until the
+	// window ends. Replays do not count.
+	ProofsPerSubject int
 }
 
 // WithDefaults returns c with every zero-valued optional field set to its
@@ -84,6 +97,9 @@ func (c Config) WithDefaults() Config {
 	c.ProofMaxAge = durationOr(c.ProofMaxAge, DefaultProofMaxAge)
 	c.ProofMaxFuture = durationOr(c.ProofMaxFuture, DefaultProofMaxFuture)
 	c.Leeway = durationOr(c.Leeway, DefaultLeeway)
+	if c.ProofsPerSubject == 0 {
+		c.ProofsPerSubject = DefaultProofsPerSubject
+	}
 	return c
 }
 
@@ -113,6 +129,7 @@ func (c Config) Validate() error {
 		validateAlgs("token", c.TokenAlgs),
 		validateAlgs("proof", c.ProofAlgs),
 		validateDurations(c),
+		validateProofsPerSubject(c.ProofsPerSubject),
 	)
 }
 
@@ -163,10 +180,21 @@ func validateDurations(c Config) error {
 	return nil
 }
 
+// validateProofsPerSubject requires a quota of at least one proof: zero
+// would refuse every request, and a negative number is a typo.
+func validateProofsPerSubject(n int) error {
+	if n < 1 {
+		return fmt.Errorf("authz config: proofs per subject must be at least 1, got %d", n)
+	}
+	return nil
+}
+
 // ReplayTTL is how long a proof's replay key must be remembered. A proof is
 // accepted while now is in [iat−ProofMaxFuture, iat+ProofMaxAge], a window of
 // ProofMaxAge+ProofMaxFuture, so after that long from its first use it can
-// no longer pass the iat check and the key can be forgotten.
+// no longer pass the iat check and the key can be forgotten. It is also the
+// window ProofsPerSubject counts over, so a subject's quota bounds the proof
+// keys it holds in the store at any time.
 func ReplayTTL(cfg Config) time.Duration {
 	return cfg.ProofMaxAge + cfg.ProofMaxFuture
 }

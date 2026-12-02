@@ -957,6 +957,27 @@ func TestToolDenyDependencyOutage(t *testing.T) {
 	}
 }
 
+// The replay store's own denials on the kernel status route keep their
+// status and Retry-After: a warming store is an outage like any other, and a
+// subject over its proof quota learns only about itself. The workspace is to
+// wait, not to treat the tool as closed to it.
+func TestToolDenyReplayWaits(t *testing.T) {
+	for _, tc := range []struct {
+		reason Reason
+		status int
+	}{
+		{ReasonReplayStoreWarming, 503},
+		{ReasonReplayQuotaExceeded, 429},
+	} {
+		d := ToolDeny(NewRetryError(tc.reason, "wait", 1500*time.Millisecond))
+		want := Decision{Status: tc.status, Reason: tc.reason, Cause: tc.reason,
+			ResponseHeaders: map[string]string{"cache-control": "no-store", "retry-after": "2"}}
+		if !reflect.DeepEqual(d, want) {
+			t.Errorf("%s: decision = %+v, want %+v", tc.reason, d, want)
+		}
+	}
+}
+
 // kernelStatusRequest is a request on the identity host's kernel status
 // route of session s1.
 func kernelStatusRequest(mod func(r *Request)) Request {

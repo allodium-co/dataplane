@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPrecheck(t *testing.T) {
@@ -59,6 +60,8 @@ func TestDeny(t *testing.T) {
 		{reason: ReasonOriginMismatch, status: 403},
 		{reason: ReasonKeySourceUnavailable, status: 503},
 		{reason: ReasonReplayStoreUnavailable, status: 503},
+		{reason: ReasonReplayStoreWarming, status: 503},
+		{reason: ReasonReplayQuotaExceeded, status: 429},
 		{reason: ReasonMissingToken, status: 401, challenge: `DPoP algs="ES256"`},
 		{reason: ReasonBadAuthScheme, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
 		{reason: ReasonTokenExpired, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
@@ -75,6 +78,35 @@ func TestDeny(t *testing.T) {
 			}
 			if d.SetHeaders != nil || d.RemoveHeaders != nil || d.Subject != "" {
 				t.Fatalf("deny must not rewrite headers: %+v", d)
+			}
+		})
+	}
+}
+
+// A denial that ends by itself tells the browser when, in whole seconds
+// rounded up and never 0; any other denial sends no Retry-After.
+func TestDenyErrorRetryAfter(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string // "" means no Retry-After
+	}{
+		{name: "whole seconds", err: NewRetryError(ReasonReplayStoreWarming, "x", 125*time.Second), want: "125"},
+		{name: "rounded up", err: NewRetryError(ReasonReplayQuotaExceeded, "x", 1001*time.Millisecond), want: "2"},
+		{name: "under a second", err: NewRetryError(ReasonReplayQuotaExceeded, "x", time.Millisecond), want: "1"},
+		{name: "zero", err: NewRetryError(ReasonReplayStoreWarming, "x", 0), want: "1"},
+		{name: "wrapped", err: fmt.Errorf("outer: %w", NewRetryError(ReasonReplayStoreWarming, "x", 3*time.Second)), want: "3"},
+		{name: "plain error", err: NewError(ReasonReplayStoreUnavailable, "x")},
+		{name: "no reason", err: errors.New("x")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := DenyError(tc.err, testConfig())
+			if got := d.ResponseHeaders["retry-after"]; got != tc.want {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.want)
+			}
+			if tc.want == "" && d.ResponseHeaders != nil {
+				t.Fatalf("ResponseHeaders = %v, want none", d.ResponseHeaders)
 			}
 		})
 	}

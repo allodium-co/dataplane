@@ -38,6 +38,35 @@ func (p Proof) ReplayKey() string {
 	return hex.EncodeToString(sum[:])
 }
 
+// ClaimOutcome is what the replay store found when a proof was claimed. The
+// zero value is no outcome, so a claim left unset is never mistaken for a
+// first use.
+type ClaimOutcome int
+
+const (
+	// ClaimFirstUse is a proof not seen before: it is now recorded, and
+	// counted against its subject's quota.
+	ClaimFirstUse ClaimOutcome = iota + 1
+	// ClaimReplayed is a proof already recorded. A replay is not counted, so
+	// whoever holds a captured proof cannot spend its owner's quota with it.
+	ClaimReplayed
+	// ClaimOverQuota is a proof whose subject has spent its quota for the
+	// window; it is not recorded.
+	ClaimOverQuota
+	// ClaimWarming is a proof the store cannot judge: it came back empty
+	// less than a replay window ago, so a proof used before then would look
+	// unused. It is not recorded.
+	ClaimWarming
+)
+
+// ProofClaim is the replay store's answer to a claim.
+type ProofClaim struct {
+	Outcome ClaimOutcome
+	// RetryAfter is when the denial ends, for ClaimOverQuota (the quota
+	// window's end) and ClaimWarming (the warming window's end); 0 otherwise.
+	RetryAfter time.Duration
+}
+
 type proofHeader struct {
 	Typ string `json:"typ"`
 	Alg string `json:"alg"`

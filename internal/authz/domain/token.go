@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -97,6 +99,25 @@ const WorkspaceAdminRole = "workspace_admin"
 // and anything else a request carries never make the caller an admin.
 func (t AccessToken) WorkspaceAdmin() bool {
 	return slices.Contains(t.Roles, WorkspaceAdminRole)
+}
+
+// noSubject stands in for the sub of a token that has none. Every such
+// token is one subject to the replay quota, so leaving sub out of a token
+// cannot buy a budget of its own.
+const noSubject = "\x00nosub"
+
+// SubjectHash is the hex SHA-256 of the token's sub: the subject the replay
+// store counts proofs against, and the name logs give a subject without
+// recording the sub itself. Tokens without a sub share one hash. It is never
+// the key thumbprint: a fresh sign-in brings a fresh browser key, and would
+// bring a fresh quota with it.
+func (t AccessToken) SubjectHash() string {
+	sub := t.Subject
+	if sub == "" {
+		sub = noSubject
+	}
+	sum := sha256.Sum256([]byte(sub))
+	return hex.EncodeToString(sum[:])
 }
 
 // accessTokenType is the typ claim Keycloak gives an access token issued with

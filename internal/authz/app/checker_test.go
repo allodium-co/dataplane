@@ -52,26 +52,38 @@ func (f *fakeRefresher) RefreshKeySet(_ context.Context) (jose.JSONWebKeySet, er
 	return f.refreshed, f.refreshErr
 }
 
-// fakeReplay behaves like SET NX: a key is a first use only once.
+// fakeReplay behaves like SET NX: a key is a first use only once. claim,
+// when set, is the answer to every claim instead.
 type fakeReplay struct {
-	seen map[string]bool
-	err  error
-	keys []string
-	ttls []time.Duration
+	seen   map[string]bool
+	err    error
+	claim  *domain.ProofClaim
+	keys   []string
+	owners []string
+	ttls   []time.Duration
+	limits []int
 }
 
-func (f *fakeReplay) FirstUse(_ context.Context, key string, ttl time.Duration) (bool, error) {
+func (f *fakeReplay) Claim(_ context.Context, key, owner string, ttl time.Duration, limit int) (domain.ProofClaim, error) {
 	f.keys = append(f.keys, key)
+	f.owners = append(f.owners, owner)
 	f.ttls = append(f.ttls, ttl)
+	f.limits = append(f.limits, limit)
 	if f.err != nil {
-		return false, f.err
+		return domain.ProofClaim{}, f.err
+	}
+	if f.claim != nil {
+		return *f.claim, nil
 	}
 	if f.seen == nil {
 		f.seen = map[string]bool{}
 	}
-	first := !f.seen[key]
+	outcome := domain.ClaimFirstUse
+	if f.seen[key] {
+		outcome = domain.ClaimReplayed
+	}
 	f.seen[key] = true
-	return first, nil
+	return domain.ProofClaim{Outcome: outcome}, nil
 }
 
 // --- fixtures: real keys, real signed tokens and proofs ---
@@ -381,6 +393,158 @@ func TestCheckReplayedJTI(t *testing.T) {
 	}
 	if d.WWWAuthenticate != `DPoP algs="ES256", error="invalid_dpop_proof"` {
 		t.Fatalf("WWW-Authenticate = %q", d.WWWAuthenticate)
+	}
+}
+
+// Each claim outcome maps to its denial: a replay is the proof's 401 with a
+// challenge, a subject over quota a 429 and a warming store a 503, both
+// with a Retry-After of whole seconds, at least one, and no challenge.
+func TestCheckClaimOutcomes(t *testing.T) {
+	cases := []struct {
+		name       string
+		claim      domain.ProofClaim
+		reason     domain.Reason
+		status     int
+		retryAfter string // "" means no Retry-After
+	}{
+		{name: "replayed", claim: domain.ProofClaim{Outcome: domain.ClaimReplayed}, reason: domain.ReasonProofReplayed, status: 401},
+		{name: "over quota", claim: domain.ProofClaim{Outcome: domain.ClaimOverQuota, RetryAfter: 42300 * time.Millisecond},
+			reason: domain.ReasonReplayQuotaExceeded, status: 429, retryAfter: "43"},
+		{name: "warming", claim: domain.ProofClaim{Outcome: domain.ClaimWarming, RetryAfter: 125 * time.Second},
+			reason: domain.ReasonReplayStoreWarming, status: 503, retryAfter: "125"},
+		{name: "warming almost over", claim: domain.ProofClaim{Outcome: domain.ClaimWarming, RetryAfter: 200 * time.Millisecond},
+			reason: domain.ReasonReplayStoreWarming, status: 503, retryAfter: "1"},
+		{name: "warming with no time left", claim: domain.ProofClaim{Outcome: domain.ClaimWarming},
+			reason: domain.ReasonReplayStoreWarming, status: 503, retryAfter: "1"},
+		{name: "unknown outcome", claim: domain.ProofClaim{}, reason: domain.ReasonReplayStoreUnavailable, status: 503},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{claim: &tc.claim})
+			c.log = slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+
+			d := c.Check(context.Background(), scenario{}.build(t))
+
+			if d.Allow || d.Reason != tc.reason || d.Status != tc.status {
+				t.Fatalf("decision = %+v, want deny %d %s", d, tc.status, tc.reason)
+			}
+			if got := d.ResponseHeaders["retry-after"]; got != tc.retryAfter {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.retryAfter)
+			}
+			if (d.Status == 401) != (d.WWWAuthenticate != "") {
+				t.Fatalf("WWW-Authenticate %q on status %d", d.WWWAuthenticate, d.Status)
+			}
+		})
+	}
+}
+
+// The claim counts against the token's subject, by its hash, with the
+// policy's quota; every token without a sub is one subject.
+func TestCheckClaimsAgainstTheSubject(t *testing.T) {
+	hashOf := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:])
+	}
+	cases := []struct {
+		name  string
+		token func(c map[string]any)
+		owner string
+	}{
+		{name: "sub", owner: hashOf("user-42")},
+		{name: "no sub", token: func(c map[string]any) { delete(c, "sub") }, owner: hashOf("\x00nosub")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rs := &fakeReplay{}
+			newTestChecker(t, &fakeKeys{set: keySet()}, rs).Check(context.Background(), scenario{token: tc.token}.build(t))
+			if len(rs.owners) != 1 || rs.owners[0] != tc.owner {
+				t.Fatalf("owners = %v, want [%s]", rs.owners, tc.owner)
+			}
+			if rs.limits[0] != domain.DefaultProofsPerSubject {
+				t.Fatalf("limit = %d, want the default quota", rs.limits[0])
+			}
+		})
+	}
+}
+
+// A dependency outage, a warming store and a flood of quota denials each
+// deny every request; each is logged on its first event, then at most once
+// per logEvery, with the count of events dropped since the last line.
+func TestCheckRateLimitsItsLogs(t *testing.T) {
+	cases := []struct {
+		name  string
+		rs    *fakeReplay
+		level string
+		want  string
+	}{
+		{name: "replay store outage", rs: &fakeReplay{err: errors.New("replay: claim: i/o timeout")},
+			level: "level=ERROR", want: "reason=replay_store_unavailable"},
+		{name: "over quota", rs: &fakeReplay{claim: &domain.ProofClaim{Outcome: domain.ClaimOverQuota, RetryAfter: time.Minute}},
+			level: "level=WARN", want: "reason=replay_quota_exceeded"},
+		{name: "warming", rs: &fakeReplay{claim: &domain.ProofClaim{Outcome: domain.ClaimWarming, RetryAfter: time.Minute}},
+			level: "level=WARN", want: "reason=replay_store_warming"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := &clock{t: now}
+			c, err := NewChecker(domain.Config{Issuer: issuer, Audience: audience, AllowedOrigin: origin}, &fakeKeys{set: keySet()}, tc.rs, clk.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			c.log = slog.New(slog.NewTextHandler(&buf, nil))
+			req := scenario{}.build(t)
+
+			for range 5 {
+				c.Check(context.Background(), req)
+				clk.t = clk.t.Add(time.Second)
+			}
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if len(lines) != 1 || !strings.Contains(lines[0], tc.level) || !strings.Contains(lines[0], tc.want) ||
+				!strings.Contains(lines[0], "suppressed=0") {
+				t.Fatalf("log after 5 denials = %q, want one %s line with %s and suppressed=0", buf.String(), tc.level, tc.want)
+			}
+
+			buf.Reset()
+			clk.t = clk.t.Add(logEvery)
+			c.Check(context.Background(), req)
+			if out := buf.String(); strings.Count(out, "\n") != 1 || !strings.Contains(out, tc.want) || !strings.Contains(out, "suppressed=4") {
+				t.Fatalf("log after the window = %q, want one line with %s and suppressed=4", out, tc.want)
+			}
+			if strings.Contains(buf.String(), "user-42") {
+				t.Fatalf("log names the raw sub: %q", buf.String())
+			}
+		})
+	}
+}
+
+// The window is per reason: one outage's lines do not hold back another's.
+func TestLogLimiterIsPerReason(t *testing.T) {
+	var l logLimiter
+	if ok, _ := l.allow(domain.ReasonKeySourceUnavailable, now); !ok {
+		t.Fatal("the first event must be logged")
+	}
+	if ok, _ := l.allow(domain.ReasonKeySourceUnavailable, now.Add(logEvery-time.Nanosecond)); ok {
+		t.Fatal("a repeat inside the window must not be logged")
+	}
+	if ok, n := l.allow(domain.ReasonReplayStoreUnavailable, now); !ok || n != 0 {
+		t.Fatalf("another reason = %v, %d; want logged with nothing suppressed", ok, n)
+	}
+	if ok, n := l.allow(domain.ReasonKeySourceUnavailable, now.Add(logEvery)); !ok || n != 1 {
+		t.Fatalf("after the window = %v, %d; want logged with 1 suppressed", ok, n)
+	}
+}
+
+// The quota log names the subject by its hash so an operator can find the
+// flood's source, but never by its sub.
+func TestCheckLogsTheOverQuotaSubjectByHash(t *testing.T) {
+	var buf bytes.Buffer
+	c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{claim: &domain.ProofClaim{Outcome: domain.ClaimOverQuota, RetryAfter: time.Minute}})
+	c.log = slog.New(slog.NewTextHandler(&buf, nil))
+	c.Check(context.Background(), scenario{}.build(t))
+	sum := sha256.Sum256([]byte("user-42"))
+	if out := buf.String(); !strings.Contains(out, "subject_hash="+hex.EncodeToString(sum[:])) || strings.Contains(out, "user-42") {
+		t.Fatalf("log = %q, want the subject's hash and not its sub", out)
 	}
 }
 
