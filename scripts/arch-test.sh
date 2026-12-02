@@ -142,6 +142,9 @@ _section "T5 — Egress lockdown (P0)"
 if [ "$MODE" = "integration" ]; then
   if [ -z "$TENANT" ]; then
     _skip "T5: egress probe (set TENANT=<name>)"
+  elif kubectl get daemonset kindnet -n kube-system >/dev/null 2>&1; then
+    # kindnet fails open, so the probe's exit status cannot prove the lockdown.
+    _skip "T5: CNI is kindnet, which fails open; prove the lockdown with 'make verify-lockdown' in the controlplane repo"
   elif bash "$REPO_ROOT/scripts/verify-egress-lockdown.sh" "$TENANT" >/dev/null 2>&1; then
     _pass "T5: egress lockdown verified"
   else

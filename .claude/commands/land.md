@@ -118,7 +118,9 @@ deploy produces or needs a running node to show:
   not policed, and a pod's traffic to its own node (the API server, the
   kubelet) never is. So on the shared stack these targets prove only that
   required egress still works (the ALLOWED checks), never that anything is
-  blocked. A NetworkPolicy change's enforcement proof is controlplane's
+  blocked. kindnet also polices some pods some of the time, so rerun a lone
+  ALLOWED failure there before treating it as a regression. A NetworkPolicy
+  change's enforcement proof is controlplane's
   `make verify-lockdown` on a throwaway cluster whose CNI enforces it, with
   `DATAPLANE_REF` set to the pushed branch:
   `DATAPLANE_REF=origin/<branch> make -C "$ALLODIUM_ROOT/controlplane" verify-lockdown`.

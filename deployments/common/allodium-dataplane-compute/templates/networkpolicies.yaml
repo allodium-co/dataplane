@@ -86,8 +86,8 @@ is.
 # its own node's address. kind's default CNI, kindnet, fails open: a pod it has
 # not caught up with is not policed at all, and a pod's traffic to its own node,
 # where kind runs the API server and the kubelet, never is. So these policies
-# are not enforced on a kindnet cluster; `make verify-lockdown` in the
-# controlplane repo proves them on a CNI that enforces them.
+# are not enforced on a kindnet cluster; verify them on a CNI that enforces
+# them.
 
 # 1. Default-deny all egress — baseline; specific rules below open only what's needed.
 apiVersion: networking.k8s.io/v1

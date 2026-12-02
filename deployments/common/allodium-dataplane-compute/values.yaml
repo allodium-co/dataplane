@@ -57,8 +57,7 @@ allodium-agent:
 # NetworkPolicy: enforce the cp/dp boundary. Requires a CNI that enforces it,
 # including on pod-to-own-node traffic (e.g. Calico or Cilium). kind's kindnet
 # fails open, unpoliced pods and pod-to-own-node traffic included, so it does
-# not enforce these; `make verify-lockdown` in the controlplane repo proves
-# them on a CNI that does.
+# not enforce these.
 networkPolicy:
   enabled: true
   # The customer's S3-compatible object store. With cidrs set, the Polaris

@@ -274,8 +274,9 @@ verify-agent-rbac:
 # Requires: the tenant deployed + the shared cluster already running.
 # On the shared kind stack the CNI is kindnet, which does not reliably enforce
 # NetworkPolicy: it fails open, so the BLOCKED checks are reported but not
-# counted and only the ALLOWED ones (required egress still works) count. The
-# lockdown is proven on a throwaway kind cluster whose CNI enforces it, by
+# counted and only the ALLOWED ones (required egress still works) count. kindnet
+# also polices some pods some of the time, so rerun a lone ALLOWED failure there
+# before believing it. The lockdown is proven on a throwaway kind cluster whose CNI enforces it, by
 # `make verify-lockdown` in the controlplane repo (DATAPLANE_REF=<ref> picks
 # the dataplane commit; no stack lock needed).
 # ---------------------------------------------------------------------------
