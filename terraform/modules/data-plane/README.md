@@ -455,6 +455,19 @@ namespace lockdown, so they apply even if the chart's own lockdown is turned
 off. A NetworkPolicy can't tell one warehouse from another, so any
 warehouse's pods can reach any coordinator in the namespace.
 
+The gateway and Valkey talk TLS only, and the gateway verifies Valkey's
+certificate against a CA the compute chart generates for it, in the Secret
+`gateway-valkey-tls` in the compute namespace. The CA's private key is never
+kept. Both certificates last ten years and rotate by themselves: any
+`terraform apply` that upgrades the compute chart (a new `chart_version` or a
+changed input) within a year of their expiry replaces both. An apply with
+nothing to change leaves the chart alone and rotates nothing. To rotate on
+demand, delete `gateway-valkey-tls` just before such an apply: until it runs,
+a Valkey pod that has to start again can't, for want of the Secret. Valkey
+restarts on rotation and its cache empties, so for about one replay window,
+plus the minute or so the new CA takes to reach the gateway pods, requests
+with a DPoP proof get a 503. A replay never gets through.
+
 ## Query log
 
 Every query a Trino warehouse finishes, successful or failed, is recorded as

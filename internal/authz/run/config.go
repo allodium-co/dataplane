@@ -56,6 +56,11 @@ type Config struct {
 
 	ValkeyAddr     string
 	ValkeyPassword string
+	// ValkeyCAFile is the PEM bundle of the CA that signs Valkey's
+	// certificate. It is required: the gateway speaks only TLS to Valkey,
+	// trusting this file alone, and reads it again for every new connection
+	// so a rotated CA needs no restart.
+	ValkeyCAFile string
 
 	GRPCAddr   string
 	HealthAddr string
@@ -148,6 +153,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		JWKSCAFile:     l.get("AUTHZ_JWKS_CA_FILE"),
 		ValkeyAddr:     l.hostPort("AUTHZ_VALKEY_ADDR", ""),
 		ValkeyPassword: l.secret("AUTHZ_VALKEY_PASSWORD"),
+		ValkeyCAFile:   l.required("AUTHZ_VALKEY_CA_FILE"),
 		GRPCAddr:       l.hostPort("AUTHZ_GRPC_ADDR", defaultGRPCAddr),
 		HealthAddr:     l.hostPort("AUTHZ_HEALTH_ADDR", defaultHealthAddr),
 		ActivityAddr:   l.hostPort("AUTHZ_ACTIVITY_ADDR", defaultActivityAddr),

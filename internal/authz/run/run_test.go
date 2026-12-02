@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -28,6 +27,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
+	"github.com/allodium-co/dataplane/internal/authz/valkeytls/valkeytlstest"
 )
 
 type fakeReady bool
@@ -171,11 +171,15 @@ func TestServeWithoutTheCatalogList(t *testing.T) {
 	}
 }
 
+// runEnv is a full environment on a Valkey that serves TLS only, as the
+// chart runs it, with the CA that signs its certificate mounted.
 func runEnv(t *testing.T) map[string]string {
 	t.Helper()
-	mr := miniredis.RunT(t)
+	ca := valkeytlstest.NewCA(t, "valkey-ca")
+	mr := valkeytlstest.Run(t, ca)
 	env := baseEnv()
 	env["AUTHZ_VALKEY_ADDR"] = mr.Addr()
+	env["AUTHZ_VALKEY_CA_FILE"] = ca.WriteFile(t)
 	env["AUTHZ_GRPC_ADDR"] = "127.0.0.1:0"
 	env["AUTHZ_HEALTH_ADDR"] = "127.0.0.1:0"
 	env["AUTHZ_ACTIVITY_ADDR"] = "127.0.0.1:0"
@@ -210,12 +214,23 @@ func TestRunWiringErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	valid.ValkeyCAFile = valkeytlstest.NewCA(t, "valkey-ca").WriteFile(t)
 	tests := []struct {
 		name string
 		edit func(cfg *Config)
 		want string
 	}{
 		{name: "unusable static keys", edit: func(cfg *Config) { cfg.JWKSJSON = `{"keys":[]}` }, want: "AUTHZ_JWKS_JSON"},
+		{
+			name: "valkey CA file missing",
+			edit: func(cfg *Config) { cfg.ValkeyCAFile = filepath.Join(t.TempDir(), "nope") },
+			want: "AUTHZ_VALKEY_CA_FILE",
+		},
+		{
+			name: "valkey CA file without a certificate",
+			edit: func(cfg *Config) { cfg.ValkeyCAFile = writeFile(t, "not a certificate\n") },
+			want: "AUTHZ_VALKEY_CA_FILE",
+		},
 		{name: "invalid policy", edit: func(cfg *Config) { cfg.Policy.Issuer = "" }, want: "issuer is required"},
 		{
 			name: "invalid catalog host",
@@ -283,6 +298,35 @@ func TestRunWiringErrors(t *testing.T) {
 			tc.edit(&cfg)
 			if err := Run(t.Context(), cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Run err = %v, want containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// Both stores reach Valkey over TLS when the CA file holds the CA that
+// signs its certificate, and neither does when it holds another.
+func TestNewValkeyStores(t *testing.T) {
+	ca := valkeytlstest.NewCA(t, "valkey-ca")
+	mr := valkeytlstest.Run(t, ca)
+	tests := []struct {
+		name   string
+		caFile string
+		wantOK bool
+	}{
+		{name: "the signing CA", caFile: ca.WriteFile(t), wantOK: true},
+		{name: "another CA", caFile: valkeytlstest.NewCA(t, "valkey-ca").WriteFile(t)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stores, err := newValkeyStores(Config{ValkeyAddr: mr.Addr(), ValkeyCAFile: tc.caFile})
+			if err != nil {
+				t.Fatalf("newValkeyStores: %v", err)
+			}
+			defer stores.close()
+			for name, p := range map[string]pinger{"replay": stores.replay, "tools": stores.tools} {
+				if err := p.Ping(t.Context()); (err == nil) != tc.wantOK {
+					t.Errorf("%s store ping: err = %v, want ok %v", name, err, tc.wantOK)
+				}
 			}
 		})
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
+	"github.com/allodium-co/dataplane/internal/authz/valkeytls"
 )
 
 // A warehouse statement endpoint behind the gateway, and the replay store's
@@ -47,11 +48,21 @@ type replayGateway struct {
 
 // newReplayGateway wires the gateway with a quota of proofsPerSubject, the
 // policy default when 0, and lets its replay store warm up, as a gateway
-// that has been running for a while has.
+// that has been running for a while has. Its Valkey is plaintext, which
+// lets the test restart it.
 func newReplayGateway(t *testing.T, proofsPerSubject int) *replayGateway {
 	t.Helper()
-	g := &replayGateway{mr: miniredis.RunT(t), issuer: newP256(t), now: time.Unix(1_800_000_000, 0)}
-	g.store = replay.New(g.mr.Addr(), "", replayKeyPrefix)
+	g := newReplayGatewayOn(t, miniredis.RunT(t), "", plaintextValkey, proofsPerSubject)
+	g.warm(t)
+	return g
+}
+
+// newReplayGatewayOn wires the gateway on the Valkey mr, authenticating
+// with password and connecting through dial, without warming it.
+func newReplayGatewayOn(t *testing.T, mr *miniredis.Miniredis, password string, dial valkeytls.Dial, proofsPerSubject int) *replayGateway {
+	t.Helper()
+	g := &replayGateway{mr: mr, issuer: newP256(t), now: time.Unix(1_800_000_000, 0)}
+	g.store = replay.New(g.mr.Addr(), password, replayKeyPrefix, dial)
 	t.Cleanup(func() { _ = g.store.Close() })
 	keys := staticKeys{set: jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
 		{Key: &g.issuer.PublicKey, KeyID: catalogIssuerKID, Algorithm: "ES256", Use: "sig"},
@@ -66,11 +77,17 @@ func newReplayGateway(t *testing.T, proofsPerSubject int) *replayGateway {
 		t.Fatalf("NewChecker: %v", err)
 	}
 	g.server = extauthz.New(checker, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	return g
+}
+
+// warm lets the replay store warm up, as a gateway that has been running
+// for a while has.
+func (g *replayGateway) warm(t *testing.T) {
+	t.Helper()
 	if _, err := g.store.Arm(t.Context(), g.ttl); err != nil {
 		t.Fatalf("Arm: %v", err)
 	}
 	g.advance(g.ttl + 5*time.Second)
-	return g
 }
 
 // advance moves the gateway's clock and Valkey's TTLs forward together.

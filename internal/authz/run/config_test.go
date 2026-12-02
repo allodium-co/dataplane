@@ -19,6 +19,7 @@ func baseEnv() map[string]string {
 		"AUTHZ_JWKS_JSON":       testJWKS,
 		"AUTHZ_VALKEY_ADDR":     "valkey.authz.svc:6379",
 		"AUTHZ_VALKEY_PASSWORD": " pass word ",
+		"AUTHZ_VALKEY_CA_FILE":  "/etc/valkey-ca/ca.crt",
 	}
 }
 
@@ -45,6 +46,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	}
 	if cfg.ValkeyPassword != " pass word " {
 		t.Fatalf("password must be taken verbatim, got %q", cfg.ValkeyPassword)
+	}
+	if cfg.ValkeyCAFile != "/etc/valkey-ca/ca.crt" {
+		t.Fatalf("valkey CA file = %q", cfg.ValkeyCAFile)
 	}
 	if cfg.JWKSJSON != testJWKS || cfg.JWKSURI != "" {
 		t.Fatalf("jwks = %q / %q", cfg.JWKSJSON, cfg.JWKSURI)
@@ -94,6 +98,7 @@ func TestLoadConfigErrors(t *testing.T) {
 			want: []string{
 				"AUTHZ_ISSUER is required", "AUTHZ_AUDIENCE is required", "AUTHZ_ALLOWED_ORIGIN is required",
 				"AUTHZ_VALKEY_ADDR is required", "AUTHZ_VALKEY_PASSWORD is required",
+				"AUTHZ_VALKEY_CA_FILE is required",
 				"one of AUTHZ_JWKS_URI and AUTHZ_JWKS_JSON is required",
 			},
 		},
@@ -166,6 +171,12 @@ func TestLoadConfigErrors(t *testing.T) {
 			name: "origin in upper case",
 			edit: func(env map[string]string) { env["AUTHZ_ALLOWED_ORIGIN"] = "https://ACME.app.example.com" },
 			want: []string{"AUTHZ_ALLOWED_ORIGIN:"},
+		},
+		{
+			// There is no plaintext mode to fall back to without it.
+			name: "no valkey CA file",
+			edit: func(env map[string]string) { env["AUTHZ_VALKEY_CA_FILE"] = " " },
+			want: []string{"AUTHZ_VALKEY_CA_FILE is required"},
 		},
 		{
 			name: "whitespace-only issuer",

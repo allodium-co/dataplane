@@ -39,7 +39,7 @@ func newStore(t *testing.T) (*Store, *miniredis.Miniredis) {
 	t.Helper()
 	mr := miniredis.RunT(t)
 	mr.RequireAuth("s3cret")
-	s := New(mr.Addr(), "s3cret", "authz:tool:")
+	s := New(mr.Addr(), "s3cret", "authz:tool:", plaintext)
 	t.Cleanup(func() { _ = s.Close() })
 	return s, mr
 }
@@ -280,10 +280,25 @@ func TestServerDown(t *testing.T) {
 	}
 }
 
+// plaintext dials Valkey without TLS, for the tests whose subject is the
+// store rather than the transport; test/symptom covers the store over TLS.
+var plaintext = (&net.Dialer{}).DialContext
+
+// A store given no dialer connects nowhere rather than falling back to
+// plaintext.
+func TestNoDialerConnectsNowhere(t *testing.T) {
+	mr := miniredis.RunT(t)
+	s := New(mr.Addr(), "", "p:", nil)
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.Ping(t.Context()); err == nil {
+		t.Fatal("ping without a dialer reached Valkey")
+	}
+}
+
 func TestWrongPassword(t *testing.T) {
 	mr := miniredis.RunT(t)
 	mr.RequireAuth("right")
-	s := New(mr.Addr(), "wrong", "p:")
+	s := New(mr.Addr(), "wrong", "p:", plaintext)
 	t.Cleanup(func() { _ = s.Close() })
 	if err := s.Ping(t.Context()); err == nil {
 		t.Fatal("ping must fail with the wrong password")
@@ -303,7 +318,7 @@ const slowDial = 300 * time.Millisecond
 func TestLoadSessionBurstOnAColdPool(t *testing.T) {
 	mr := seeded(t)
 	p := newProxy(t, mr.Addr(), slowDial, "")
-	s := New(p.addr(), "s3cret", "authz:tool:")
+	s := New(p.addr(), "s3cret", "authz:tool:", plaintext)
 	t.Cleanup(func() { _ = s.Close() })
 
 	start := time.Now()
@@ -324,7 +339,7 @@ func TestLoadSessionBurstOnAColdPool(t *testing.T) {
 func TestPoolDialsAheadOfTheFirstCall(t *testing.T) {
 	mr := miniredis.RunT(t)
 	p := newProxy(t, mr.Addr(), 0, "")
-	s := New(p.addr(), "", "authz:tool:")
+	s := New(p.addr(), "", "authz:tool:", plaintext)
 	t.Cleanup(func() { _ = s.Close() })
 	waitFor(t, "idle connections", func() bool {
 		return s.client.PoolStats().TotalConns >= minIdleConns && p.accepted.Load() >= minIdleConns
@@ -370,7 +385,7 @@ func TestOnlyTheSessionReadIsTriedAgain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mr := seeded(t)
 			p := newProxy(t, mr.Addr(), 0, "authz:tool:")
-			s := New(p.addr(), "s3cret", "authz:tool:")
+			s := New(p.addr(), "s3cret", "authz:tool:", plaintext)
 			t.Cleanup(func() { _ = s.Close() })
 
 			err := tc.op(t.Context(), s)

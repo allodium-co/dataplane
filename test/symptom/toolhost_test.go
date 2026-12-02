@@ -38,8 +38,13 @@ type toolGateway struct {
 
 func newToolGateway(t *testing.T) *toolGateway {
 	t.Helper()
-	mr := miniredis.RunT(t)
-	store := toolstore.New(mr.Addr(), "", "authz:tool:")
+	return newToolGatewayOn(t, toolstore.New(miniredis.RunT(t).Addr(), "", "authz:tool:", plaintextValkey))
+}
+
+// newToolGatewayOn wires the gateway on store, which it closes when the
+// test ends.
+func newToolGatewayOn(t *testing.T, store *toolstore.Store) *toolGateway {
+	t.Helper()
 	t.Cleanup(func() { _ = store.Close() })
 	checker, err := app.NewChecker(domain.Config{
 		Issuer:        "https://idp.example.com/realms/acme",

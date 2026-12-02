@@ -10,6 +10,8 @@
 {{- /* Where the verifier finds its Polaris identity-sync credential. */}}
 {{- $syncDir := "/etc/authz/polaris" }}
 {{- $syncKey := "identity-sync-credential" }}
+{{- /* Where the verifier finds the CA of Valkey's certificate. */}}
+{{- $valkeyCADir := "/etc/valkey-ca" }}
 {{- /*
   The kernel IdP route: the verifier relays tool pods' kernel sign-in and
   refresh token requests to the tenant IdP, for the one public client named
@@ -164,8 +166,13 @@ spec:
             - name: AUTHZ_JWKS_CA_FILE
               value: {{ printf "%s/%s" $caDir $ca.key | quote }}
             {{- end }}
+            # Valkey serves TLS only (gateway-valkey.yaml). The verifier
+            # checks its certificate against AUTHZ_VALKEY_CA_FILE and this
+            # host name, one of the names the chart puts on it.
             - name: AUTHZ_VALKEY_ADDR
-              value: "gateway-valkey:6379"
+              value: {{ printf "gateway-valkey.%s.svc:6379" .Release.Namespace | quote }}
+            - name: AUTHZ_VALKEY_CA_FILE
+              value: {{ printf "%s/ca.crt" $valkeyCADir | quote }}
             - name: AUTHZ_VALKEY_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -269,8 +276,11 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml ($authz.resources | default dict) | nindent 12 }}
-          {{- if or $ca.name $sync.catalogHost }}
           volumeMounts:
+            # The verifier only: Envoy never talks to Valkey.
+            - name: valkey-ca
+              mountPath: {{ $valkeyCADir }}
+              readOnly: true
             {{- if $ca.name }}
             - name: control-plane-ca
               mountPath: {{ $caDir }}
@@ -283,7 +293,6 @@ spec:
               mountPath: {{ $syncDir }}
               readOnly: true
             {{- end }}
-          {{- end }}
       volumes:
         - name: envoy-config
           configMap:
@@ -317,6 +326,18 @@ spec:
               - key: {{ $syncKey }}
                 path: {{ $syncKey }}
         {{- end }}
+        # The CA that signed Valkey's certificate, and nothing else from that
+        # Secret: its tls.key never reaches these pods. A directory mount with
+        # items rather than subPath, so a rotated CA reaches running pods.
+        # No checksum annotation rolls the gateway on rotation: the verifier
+        # re-reads the file on every dial to Valkey, so the kubelet's
+        # in-place update is enough.
+        - name: valkey-ca
+          secret:
+            secretName: gateway-valkey-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
 ---
 # At most one gateway pod down at a time for voluntary disruptions (node
 # drains), so browser access survives them with the default two replicas.

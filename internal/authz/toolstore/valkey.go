@@ -21,6 +21,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/authz/valkeytls"
 )
 
 // opTimeout bounds every Valkey call but a session read. The store sits on
@@ -46,10 +47,10 @@ const (
 // for one rather than opening more. minIdleConns are dialled in the
 // background as soon as the store is made, and again after every burst, so
 // the first burst on a new gateway finds connections open; go-redis still
-// sends each its handshake on first use. Dials run in the background whether or not a
-// call is waiting, bounded by dialTimeout alone: it is longer than a call's
-// budget so that a dial slower than one call still completes and serves the
-// next.
+// sends each its handshake on first use. Dials, TLS handshake included, run
+// in the background whether or not a call is waiting, bounded by dialTimeout
+// alone: it is longer than a call's budget so that a dial slower than one
+// call still completes and serves the next.
 const (
 	poolSize     = 64
 	minIdleConns = 16
@@ -73,10 +74,16 @@ type Store struct {
 // prefix+"session:", so the gateway can share a Valkey without colliding
 // with anything else in it. It starts dialling Valkey in the background and
 // never waits for it.
-func New(addr, password, prefix string) *Store {
+//
+// dial opens each connection. The gateway passes valkeytls.NewDialer's, so
+// every connection is TLS verified against the mounted CA; tests whose
+// subject is not the transport may pass a plaintext one. A nil dial
+// connects nowhere, so leaving it out cannot fall back to plaintext.
+func New(addr, password, prefix string, dial valkeytls.Dial) *Store {
 	client := redis.NewClient(&redis.Options{
 		Addr:     addr,
 		Password: password,
+		Dialer:   valkeytls.OrRefuse(dial),
 		// Without this go-redis ignores the per-call deadline and waits out
 		// its own socket timeouts.
 		ContextTimeoutEnabled: true,
