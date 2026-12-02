@@ -467,6 +467,10 @@ spec:
 #    values list the endpoint's own addresses (the control-plane node in kind;
 #    the control-plane endpoint in production), not the service ClusterIP, and
 #    not a subnet around them: #8b opens the same CIDRs to tenant code.
+#    Cilium matches an ipBlock against a node's address, where a self-managed
+#    API server listens, only when its policy-cidr-match-mode includes nodes;
+#    without it Cilium sees the host identity and no NetworkPolicy rule can
+#    select it, so the module README makes that setting a prerequisite.
 #    Only the agent (#7), the Polaris bootstrap Job (#8) and Spark Connect
 #    drivers (#8b) get this — all other data-plane pods stay denied, where the
 #    CNI polices pod-to-own-node traffic (see the note at the top of this
