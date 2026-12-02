@@ -1,6 +1,8 @@
 package domain
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -141,6 +143,29 @@ func TestVerifyAccessToken(t *testing.T) {
 				t.Fatalf("unexpected token %+v", got)
 			}
 		})
+	}
+}
+
+// The replay quota's subject is the sub's hash; every token without a sub
+// is the same subject, distinct from any with one.
+func TestAccessTokenSubjectHash(t *testing.T) {
+	a := AccessToken{Subject: "user-42", JKT: "k1"}.SubjectHash()
+	sum := sha256.Sum256([]byte("user-42"))
+	if a != hex.EncodeToString(sum[:]) {
+		t.Fatalf("SubjectHash = %q, want the hex SHA-256 of the sub", a)
+	}
+	if b := (AccessToken{Subject: "user-42", JKT: "k2"}).SubjectHash(); b != a {
+		t.Fatal("a fresh browser key must not make a fresh subject")
+	}
+	if b := (AccessToken{Subject: "user-43"}).SubjectHash(); b == a {
+		t.Fatal("two subs must not share a subject")
+	}
+	none1, none2 := AccessToken{JKT: "k1"}.SubjectHash(), AccessToken{JKT: "k2"}.SubjectHash()
+	if none1 != none2 {
+		t.Fatal("tokens without a sub must share one subject")
+	}
+	if none1 == (AccessToken{Subject: "nosub"}).SubjectHash() {
+		t.Fatal("the no-sub subject must not be a plain sub's")
 	}
 }
 

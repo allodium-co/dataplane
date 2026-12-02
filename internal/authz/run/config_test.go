@@ -36,7 +36,8 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatalf("policy = %+v", cfg.Policy)
 	}
 	if cfg.Policy.ProofMaxAge != domain.DefaultProofMaxAge || cfg.Policy.ProofMaxFuture != domain.DefaultProofMaxFuture ||
-		cfg.Policy.Leeway != domain.DefaultLeeway || len(cfg.Policy.ProofAlgs) == 0 {
+		cfg.Policy.Leeway != domain.DefaultLeeway || len(cfg.Policy.ProofAlgs) == 0 ||
+		cfg.Policy.ProofsPerSubject != domain.DefaultProofsPerSubject {
 		t.Fatalf("policy defaults not applied: %+v", cfg.Policy)
 	}
 	if cfg.GRPCAddr != "127.0.0.1:9191" || cfg.HealthAddr != ":9192" || cfg.ActivityAddr != ":9195" {
@@ -58,6 +59,7 @@ func TestLoadConfigOverrides(t *testing.T) {
 	env["AUTHZ_PROOF_MAX_AGE"] = "30s"
 	env["AUTHZ_PROOF_MAX_FUTURE"] = "2m"
 	env["AUTHZ_LEEWAY"] = "5s"
+	env["AUTHZ_PROOFS_PER_SUBJECT"] = " 50 "
 	env["AUTHZ_GRPC_ADDR"] = "127.0.0.1:7000"
 	env["AUTHZ_HEALTH_ADDR"] = "0.0.0.0:7001"
 	env["AUTHZ_ACTIVITY_ADDR"] = " 0.0.0.0:7002 "
@@ -71,6 +73,9 @@ func TestLoadConfigOverrides(t *testing.T) {
 	}
 	if cfg.Policy.ProofMaxAge != 30*time.Second || cfg.Policy.ProofMaxFuture != 2*time.Minute || cfg.Policy.Leeway != 5*time.Second {
 		t.Fatalf("durations = %+v", cfg.Policy)
+	}
+	if cfg.Policy.ProofsPerSubject != 50 {
+		t.Fatalf("proofs per subject = %d, want 50", cfg.Policy.ProofsPerSubject)
 	}
 	if cfg.GRPCAddr != "127.0.0.1:7000" || cfg.HealthAddr != "0.0.0.0:7001" || cfg.ActivityAddr != "0.0.0.0:7002" {
 		t.Fatalf("addrs = %q, %q, %q", cfg.GRPCAddr, cfg.HealthAddr, cfg.ActivityAddr)
@@ -121,6 +126,21 @@ func TestLoadConfigErrors(t *testing.T) {
 				"AUTHZ_PROOF_MAX_AGE:", "not a Go duration",
 				"AUTHZ_PROOF_MAX_FUTURE must be positive", "AUTHZ_LEEWAY must be positive",
 			},
+		},
+		{
+			name: "zero proofs per subject",
+			edit: func(env map[string]string) { env["AUTHZ_PROOFS_PER_SUBJECT"] = "0" },
+			want: []string{`AUTHZ_PROOFS_PER_SUBJECT: "0" is not a positive integer`},
+		},
+		{
+			name: "negative proofs per subject",
+			edit: func(env map[string]string) { env["AUTHZ_PROOFS_PER_SUBJECT"] = "-3" },
+			want: []string{`AUTHZ_PROOFS_PER_SUBJECT: "-3" is not a positive integer`},
+		},
+		{
+			name: "proofs per subject not a number",
+			edit: func(env map[string]string) { env["AUTHZ_PROOFS_PER_SUBJECT"] = "1.5" },
+			want: []string{`AUTHZ_PROOFS_PER_SUBJECT: "1.5" is not a positive integer`},
 		},
 		{
 			name: "bad addresses",

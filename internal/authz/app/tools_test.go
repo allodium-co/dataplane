@@ -1169,6 +1169,8 @@ func TestToolStoreOutage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r.logs.Reset()
+			// Past the window in which a repeated outage is logged once.
+			r.clock.t = r.clock.t.Add(logEvery)
 			d := r.checker.Check(t.Context(), req)
 			if d.Allow || d.Status != 503 || d.Reason != domain.ReasonToolStoreUnavailable {
 				t.Fatalf("decision = %+v, want 503", d)

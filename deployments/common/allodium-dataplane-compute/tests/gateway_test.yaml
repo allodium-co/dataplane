@@ -269,6 +269,12 @@ tests:
           content:
             name: AUTHZ_PROOF_MAX_AGE
           any: true
+      # So does an empty per-subject proof limit.
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_PROOFS_PER_SUBJECT
+          any: true
 
   - it: prefers a live JWKS URI and mounts only the CA key when configured
     set:
@@ -282,6 +288,7 @@ tests:
       polaris.oidc.caSecretRef.key: bundle.pem
       gateway.authz.proofMaxAge: 30s
       gateway.authz.proofMaxFuture: 10s
+      gateway.authz.proofsPerSubject: 500
     template: templates/gateway-deployment.yaml
     documentSelector:
       path: kind
@@ -328,6 +335,12 @@ tests:
           content:
             name: AUTHZ_PROOF_MAX_FUTURE
             value: 10s
+      # An integer value still renders as the string an env value must be.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_PROOFS_PER_SUBJECT
+            value: "500"
 
   - it: mounts no CA in URI mode when none is configured
     set: *base
@@ -996,14 +1009,146 @@ tests:
             - noeviction
             - --protected-mode
             - "yes"
-            - --requirepass
-            - $(VALKEY_PASSWORD)
       - matchRegex:
           path: spec.template.spec.containers[0].image
           pattern: "^valkey/valkey@sha256:[0-9a-f]{64}$"
       - equal:
           path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
+
+  - it: keeps persistence off, since a restored cache would let replays through
+    # The gateway takes an empty cache to mean Valkey restarted and denies
+    # proofs for one replay TTL. A persisted warm marker would survive a
+    # restart that lost the newest proof IDs.
+    set: *base
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args[0]
+          value: --save
+      - equal:
+          path: spec.template.spec.containers[0].args[1]
+          value: ""
+      - equal:
+          path: spec.template.spec.containers[0].args[2]
+          value: --appendonly
+      - equal:
+          path: spec.template.spec.containers[0].args[3]
+          value: "no"
+      # One replica and no PDB: a replica would lag on the newest proof IDs.
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+
+  - it: keeps the Valkey password out of every argument and environment variable
+    # Arguments are readable by anyone on the node in /proc/<pid>/cmdline.
+    set: *base
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value: ["valkey-server", "/run/valkey/valkey.conf"]
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --requirepass
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: $(VALKEY_PASSWORD)
+      - notExists:
+          path: spec.template.spec.containers[0].env
+      - notExists:
+          path: spec.template.spec.containers[0].envFrom
+      - notExists:
+          path: spec.template.spec.initContainers[0].env
+      - notExists:
+          path: spec.template.spec.initContainers[0].envFrom
+      # The init script reads the password from the mounted file, never
+      # from a variable the kubelet would expand into its arguments.
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: "VALKEY_PASSWORD"
+
+  - it: writes Valkey's config from the Secret file in a locked-down init container
+    set: *base
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: valkey-config
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].image
+          pattern: "^valkey/valkey@sha256:[0-9a-f]{64}$"
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      - equal:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          value:
+            - name: password
+              mountPath: /etc/valkey-password
+              readOnly: true
+            - name: config
+              mountPath: /run/valkey
+      # Refuses an empty password or one with a control character, which
+      # would inject config lines; escapes \ and " for the quoted value.
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: "\\[ ! -s \"\\$src\" \\]"
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: "tr -d '\\\\000-\\\\037\\\\177' < \"\\$src\" \\| cmp -s - \"\\$src\""
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: "printf 'requirepass \"%s\"\\\\n' \"\\$escaped\" > \"\\$conf\""
+      # Valkey reads the file it wrote, and cannot change it.
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: config
+            mountPath: /run/valkey
+            readOnly: true
+
+  - it: keeps the Valkey config in memory and mounts only the password key
+    set: *base
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: config
+            emptyDir:
+              medium: Memory
+              sizeLimit: 1Mi
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: password
+            secret:
+              secretName: gateway-valkey
+              # Group-readable: fsGroup gives uid 999 the file's group.
+              defaultMode: 0440
+              items:
+                - key: password
+                  path: password
 
   - it: generates a long random Valkey password
     set: *base
@@ -1032,9 +1177,23 @@ tests:
       - notEqual:
           path: kind
           value: Secret
-      - equal:
-          path: spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name
-          value: my-valkey
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: password
+            secret:
+              secretName: my-valkey
+              defaultMode: 0440
+              items:
+                - key: password
+                  path: password
+        documentSelector:
+          path: kind
+          value: Deployment
+      # A refusal names the Secret the operator has to fix.
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: "secret='my-valkey'"
         documentSelector:
           path: kind
           value: Deployment

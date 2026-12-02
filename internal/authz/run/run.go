@@ -93,6 +93,11 @@ const (
 	// shutdownTimeout bounds the drain of in-flight checks and probes after
 	// SIGTERM; past it the gRPC server is stopped hard.
 	shutdownTimeout = 10 * time.Second
+	// armInterval is how often the gateway arms the replay store, so that
+	// after a Valkey restart its warming window starts within seconds,
+	// rather than at the first request, which on a quiet data plane could
+	// be much later and would then refuse requests for a whole window.
+	armInterval = 5 * time.Second
 
 	// kernelUpstreamTimeout bounds one token request to the IdP, connect to
 	// last byte. The identity container retries a failed refresh well
@@ -142,7 +147,8 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // and returns nil. It returns an error when wiring fails, a port cannot be
 // bound, or a server stops on its own. Neither the issuer nor Valkey has to
 // be reachable to start: until both are, /readyz reports 503 and checks
-// deny with 503. Polaris, when the identity sync is enabled, need not be
+// deny with 503. While the replay store warms after losing its data, checks
+// deny with 503 too, but /readyz stays 200: see Store.Ping. Polaris, when the identity sync is enabled, need not be
 // reachable either, and /readyz ignores it: its outage denies catalog
 // requests and fails the catalog list, groups and tool sign-in codes only,
 // and must not take warehouse routes out of service. The same holds for the
@@ -178,7 +184,72 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	keys.Start(ctx)
+	defer startArming(ctx, store, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
 	return serve(ctx, ls, checker, keys, store, catalogs, kernelIdP, activityapi.NewHandler(checker))
+}
+
+// armer is satisfied by *replay.Store.
+type armer interface {
+	Arm(ctx context.Context, ttl time.Duration) (time.Duration, error)
+}
+
+// startArming arms store with the replay TTL ttl now and every interval,
+// in the background, until the returned stop is called; stop waits for the
+// last call to return, so the store can be closed after it.
+func startArming(ctx context.Context, store armer, ttl, every time.Duration, log *slog.Logger) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		keepArmed(ctx, store, ttl, every, log)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// keepArmed arms store until ctx is done. A failure changes nothing: every
+// claim arms the store as well, and fails closed while Valkey is down.
+func keepArmed(ctx context.Context, store armer, ttl, every time.Duration, log *slog.Logger) {
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	var w armWatch
+	for {
+		left, err := store.Arm(ctx, ttl)
+		if ctx.Err() != nil {
+			return
+		}
+		w.observe(log, left, err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// armWatch logs what arming finds when it changes, not on every tick: the
+// first failure of a run of them, and the start of a warming window, which
+// says Valkey lost its data and DPoP requests are refused until it ends.
+type armWatch struct {
+	failing, warming bool
+}
+
+func (w *armWatch) observe(log *slog.Logger, left time.Duration, err error) {
+	if err != nil {
+		if !w.failing {
+			log.Warn("authz: cannot arm the replay store; requests arm it as they come", "err", err)
+		}
+		w.failing = true
+		return
+	}
+	w.failing = false
+	warming := left > 0
+	if warming && !w.warming {
+		log.Warn("authz: replay store is warming after losing its data; DPoP requests are refused until it is warm", "retry_after", left)
+	}
+	w.warming = warming
 }
 
 // newKernelIdP builds the kernel IdP route when cfg enables it, and returns
@@ -492,7 +563,8 @@ func healthzHandler(w http.ResponseWriter, _ *http.Request) {
 }
 
 // readyzHandler is the readiness probe: 200 only while the gateway holds a
-// usable key set and Valkey answers, the two things every allow needs.
+// usable key set and Valkey answers, the two things every allow needs. A
+// warming replay store does not make it 503; see Store.Ping.
 func readyzHandler(keys readiness, store pinger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !keys.Ready() {

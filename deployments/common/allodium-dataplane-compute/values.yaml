@@ -230,6 +230,12 @@ gateway:
     # captured proof is usable in.
     proofMaxAge: ""
     proofMaxFuture: ""
+    # The most DPoP proofs one token subject may have accepted per replay
+    # TTL, as a positive integer. Empty uses the verifier's default (3000).
+    # Past it, that subject's requests are refused with 429 until the window
+    # rolls over; other subjects are unaffected, so one subject cannot fill
+    # the shared replay cache and deny everyone.
+    proofsPerSubject: ""
     resources:
       requests:
         cpu: 50m

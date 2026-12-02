@@ -63,7 +63,9 @@ func (noKeys) KeySet(context.Context) (jose.JSONWebKeySet, error) { return jose.
 
 type noReplay struct{}
 
-func (noReplay) FirstUse(context.Context, string, time.Duration) (bool, error) { return true, nil }
+func (noReplay) Claim(context.Context, string, string, time.Duration, int) (domain.ProofClaim, error) {
+	return domain.ProofClaim{Outcome: domain.ClaimFirstUse}, nil
+}
 
 // issue is a sign-in code for the session's owner, as the workspace gets one.
 func (g *toolGateway) issue(t *testing.T) string {

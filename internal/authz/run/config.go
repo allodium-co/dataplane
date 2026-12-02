@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -137,6 +138,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ProofMaxAge:    l.duration("AUTHZ_PROOF_MAX_AGE"),
 		ProofMaxFuture: l.duration("AUTHZ_PROOF_MAX_FUTURE"),
 		Leeway:         l.duration("AUTHZ_LEEWAY"),
+		// The chart sets it, so the name is part of the chart's contract.
+		ProofsPerSubject: l.positiveInt("AUTHZ_PROOFS_PER_SUBJECT"),
 	}.WithDefaults()
 	cfg := Config{
 		Policy:         policy,
@@ -154,7 +157,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	l.check(validateKeySource(cfg))
 	if len(l.errs) == 0 {
 		// Only the origin's shape is left for Validate to catch: presence,
-		// durations and algorithms were checked above or are defaults.
+		// durations, the proof quota and algorithms were checked above or
+		// are defaults.
 		l.check(wrap("AUTHZ_ALLOWED_ORIGIN", policy.Validate()))
 	}
 	if err := errors.Join(l.errs...); err != nil {
@@ -338,6 +342,21 @@ func (l *loader) duration(name string) time.Duration {
 		l.check(fmt.Errorf("%s must be positive, got %s", name, v))
 	}
 	return d
+}
+
+// positiveInt reads an optional positive integer; unset leaves the policy
+// default.
+func (l *loader) positiveInt(name string) int {
+	v := l.get(name)
+	if v == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		l.check(fmt.Errorf("%s: %q is not a positive integer", name, v))
+		return 0
+	}
+	return n
 }
 
 // hostPort reads a host:port listen or dial address. An empty def makes it

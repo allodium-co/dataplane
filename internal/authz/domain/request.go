@@ -12,7 +12,9 @@ package domain
 
 import (
 	"errors"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Request is what the ext_authz adapter extracts from Envoy's CheckRequest.
@@ -113,6 +115,17 @@ const (
 	ReasonProofReplayed          Reason = "proof_replayed"
 	ReasonReplayStoreUnavailable Reason = "replay_store_unavailable"
 	ReasonKeySourceUnavailable   Reason = "key_source_unavailable"
+	// ReasonReplayStoreWarming is a request that arrived while the replay
+	// store cannot vouch for what it has seen: it came back empty, and a
+	// proof used before that could pass as unused until every such proof is
+	// too old to verify. The name has no "proof_" prefix because the proof is
+	// not at fault: a challenge would send the browser to re-authenticate.
+	ReasonReplayStoreWarming Reason = "replay_store_warming"
+	// ReasonReplayQuotaExceeded is a proof beyond the number one subject may
+	// spend in a replay window, so that a single token holder cannot fill the
+	// shared replay store. Not a "proof_" reason either: the proof is valid,
+	// and only waiting fixes it.
+	ReasonReplayQuotaExceeded Reason = "replay_quota_exceeded"
 	// ReasonIdentitySyncUnavailable is a request bound for Polaris, a catalog
 	// request or a warehouse statement, whose principal and role assignments
 	// could not be brought in line with the token.
@@ -140,6 +153,7 @@ const (
 	statusFound              = 302
 	statusUnauthorized       = 401
 	statusForbidden          = 403
+	statusTooManyRequests    = 429
 	statusServiceUnavailable = 503
 )
 
@@ -149,12 +163,18 @@ const (
 // every credential problem is a 401 with a DPoP challenge. A tool host
 // refusal is a 403 without a challenge: tool hosts take no DPoP credential.
 // A refused catalog write is a 403 without a challenge too: its credentials
-// verified, and no other credential would make the write acceptable.
+// verified, and no other credential would make the write acceptable. A
+// subject over its replay quota is a 429 and a warming replay store a 503,
+// neither with a challenge: the credentials are fine, and the client is to
+// wait out the Retry-After and send a fresh proof.
 func (r Reason) Status() int {
 	switch r {
 	case ReasonOriginMismatch, ReasonToolAccessDenied, ReasonCatalogWriteRefused:
 		return statusForbidden
-	case ReasonReplayStoreUnavailable, ReasonKeySourceUnavailable, ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable:
+	case ReasonReplayQuotaExceeded:
+		return statusTooManyRequests
+	case ReasonReplayStoreUnavailable, ReasonReplayStoreWarming, ReasonKeySourceUnavailable,
+		ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable:
 		return statusServiceUnavailable
 	case ReasonToolSignedIn:
 		return statusFound
@@ -176,12 +196,23 @@ type Error struct {
 	// cause is an internal distinction the public Reason deliberately does
 	// not make, such as ErrUnknownKeyID. Callers reach it with errors.Is.
 	cause error
+	// retryAfter is how long the caller should wait before trying again,
+	// for a denial that ends on its own; 0 for every other denial.
+	retryAfter time.Duration
 }
 
 // NewError returns an Error for reason. detail must be a fixed description,
 // never request contents.
 func NewError(reason Reason, detail string) *Error {
 	return &Error{Reason: reason, detail: detail}
+}
+
+// NewRetryError returns an Error for a denial that ends by itself after
+// retryAfter, which the denial sends as Retry-After. A retryAfter under a
+// second is raised to one: the header counts whole seconds, and a 0 would
+// tell the client to retry at once into the same denial.
+func NewRetryError(reason Reason, detail string, retryAfter time.Duration) *Error {
+	return &Error{Reason: reason, detail: detail, retryAfter: max(retryAfter, time.Second)}
 }
 
 func (e *Error) Error() string {
@@ -203,6 +234,16 @@ func CauseOf(err error) Reason {
 	return ""
 }
 
+// retryAfterOf returns how long err says to wait before retrying, or 0 when
+// err says nothing.
+func retryAfterOf(err error) time.Duration {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.retryAfter
+	}
+	return 0
+}
+
 // ReasonOf returns the Reason carried by err. An error without one is treated
 // as malformed input, so an unexpected failure still denies (fail closed).
 func ReasonOf(err error) Reason {
@@ -216,7 +257,7 @@ func ReasonOf(err error) Reason {
 // Decision is the verdict handed back to Envoy.
 type Decision struct {
 	Allow bool
-	// Status is 0 on allow; on deny 401, 403 or 503, or 302 for the
+	// Status is 0 on allow; on deny 401, 403, 429 or 503, or 302 for the
 	// redirect a tool host answers once a sign-in code is redeemed.
 	Status int
 	// Reason is the public reason code, sent as a denial's body unless the
@@ -236,7 +277,8 @@ type Decision struct {
 	// forwarding.
 	RemoveHeaders []string
 	// ResponseHeaders are the lower-case headers a denial sends to the
-	// browser besides its content type, e.g. location and set-cookie.
+	// browser besides its content type, e.g. location, set-cookie and
+	// retry-after.
 	ResponseHeaders map[string]string
 	// Body and ContentType are a denial's own response body and its media
 	// type. A denial without a Body answers with Reason as text/plain.
@@ -255,11 +297,22 @@ func Deny(reason Reason, cfg Config) Decision {
 }
 
 // DenyError is the Decision for a request that failed with err: Deny for
-// err's Reason, with the check behind it, if err names one, as the Cause.
+// err's Reason, with the check behind it, if err names one, as the Cause,
+// and the wait it names, if any, as Retry-After.
 func DenyError(err error, cfg Config) Decision {
 	d := Deny(ReasonOf(err), cfg)
 	d.Cause = CauseOf(err)
+	if after := retryAfterOf(err); after > 0 {
+		d.ResponseHeaders = map[string]string{"retry-after": retryAfterSeconds(after)}
+	}
 	return d
+}
+
+// retryAfterSeconds is d as a Retry-After delay (RFC 9110 §10.2.3): whole
+// seconds, rounded up so a client that waits exactly that long does not
+// arrive a fraction early.
+func retryAfterSeconds(d time.Duration) string {
+	return strconv.FormatInt(int64((d+time.Second-1)/time.Second), 10)
 }
 
 // challenge builds the DPoP WWW-Authenticate value. A request with no

@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -44,8 +45,13 @@ type KeyRefresher interface {
 
 // ReplayStore remembers DPoP proofs that have been used.
 type ReplayStore interface {
-	// FirstUse records key and reports whether this is its first use within ttl. Implementations must be atomic across replicas (SET NX EX).
-	FirstUse(ctx context.Context, key string, ttl time.Duration) (bool, error)
+	// Claim records the proof key for ttl unless it is already recorded,
+	// and counts each first use against owner, a token's SubjectHash, which
+	// may spend limit proofs per ttl; a replay is not counted. It must be
+	// atomic across replicas, so two racing on one proof cannot both see a
+	// first use. A store that has lost what it recorded within the last ttl
+	// must answer ClaimWarming until that is over, never ClaimFirstUse.
+	Claim(ctx context.Context, key, owner string, ttl time.Duration, limit int) (domain.ProofClaim, error)
 }
 
 // Checker decides requests for one data plane.
@@ -55,7 +61,10 @@ type Checker struct {
 	replay ReplayStore
 	now    func() time.Time
 	// log records why a port failed; the Decision carries only the reason.
-	log *slog.Logger
+	// logs keeps an outage, or a flood of quota denials, from writing a
+	// line per request to it.
+	log  *slog.Logger
+	logs logLimiter
 	// identity, when set, syncs the catalog principal for every request
 	// to catalogHost (lower case, no port) and every statement submitted to
 	// a warehouse; see reachesCatalog.
@@ -241,7 +250,7 @@ func (c *Checker) verify(ctx context.Context, req domain.Request) (domain.Access
 	if err != nil {
 		return domain.AccessToken{}, err
 	}
-	if err := c.claimProof(ctx, proof); err != nil {
+	if err := c.claimProof(ctx, proof, token); err != nil {
 		return domain.AccessToken{}, err
 	}
 	return token, nil
@@ -281,23 +290,100 @@ func (c *Checker) keySourceUnavailable(ctx context.Context, err error) error {
 // Decision carries only the reason code, so without this log an operator
 // sees a 503 and nothing about its cause. Port errors come from the key set
 // fetch, whose inputs are the jwks_uri and public keys; the replay store,
-// whose input is a hash of the proof's jkt and jti; and the identity store,
-// whose errors IdentitySync wraps without the token's sub or groups. So err
-// never carries a credential.
+// whose inputs are hashes of the proof's jkt and jti and of the token's sub;
+// and the identity store, whose errors IdentitySync wraps without the
+// token's sub or groups. So err never carries a credential. An outage fails
+// every request, so the log is rate-limited per reason.
 func (c *Checker) portFailed(ctx context.Context, reason domain.Reason, detail string, err error) error {
-	c.log.ErrorContext(ctx, "authz: dependency failed", "reason", string(reason), "err", err)
+	c.logLimited(ctx, slog.LevelError, reason, "authz: dependency failed", "err", err)
 	return domain.NewError(reason, detail)
 }
 
-// claimProof records the proof as used. A store error denies: without it a
-// captured proof could be replayed for its whole lifetime (fail closed).
-func (c *Checker) claimProof(ctx context.Context, proof domain.Proof) error {
-	first, err := c.replay.FirstUse(ctx, proof.ReplayKey(), domain.ReplayTTL(c.cfg))
+// claimProof records the proof as used, against the token's subject. A
+// store error denies: without it a captured proof could be replayed for its
+// whole lifetime (fail closed).
+func (c *Checker) claimProof(ctx context.Context, proof domain.Proof, token domain.AccessToken) error {
+	owner := token.SubjectHash()
+	claim, err := c.replay.Claim(ctx, proof.ReplayKey(), owner, domain.ReplayTTL(c.cfg), c.cfg.ProofsPerSubject)
 	if err != nil {
 		return c.portFailed(ctx, domain.ReasonReplayStoreUnavailable, "replay store is unavailable", err)
 	}
-	if !first {
+	return c.claimDenial(ctx, claim, owner)
+}
+
+// claimDenial is the denial for a claim's outcome, nil for a first use. The
+// quota and warming denials are logged, rate-limited, since the response
+// alone does not tell an operator which subject is flooding or that Valkey
+// came back empty; the subject is named by its hash, never its sub. An
+// outcome the checker does not know denies like a store failure.
+func (c *Checker) claimDenial(ctx context.Context, claim domain.ProofClaim, owner string) error {
+	switch claim.Outcome {
+	case domain.ClaimFirstUse:
+		return nil
+	case domain.ClaimReplayed:
 		return domain.NewError(domain.ReasonProofReplayed, "proof has been used before")
+	case domain.ClaimOverQuota:
+		c.logLimited(ctx, slog.LevelWarn, domain.ReasonReplayQuotaExceeded, "authz: subject is over its proof quota",
+			"subject_hash", owner, "retry_after", claim.RetryAfter)
+		return domain.NewRetryError(domain.ReasonReplayQuotaExceeded, "subject has spent its proofs for this window", claim.RetryAfter)
+	case domain.ClaimWarming:
+		c.logLimited(ctx, slog.LevelWarn, domain.ReasonReplayStoreWarming, "authz: replay store is warming after losing its data",
+			"retry_after", claim.RetryAfter)
+		return domain.NewRetryError(domain.ReasonReplayStoreWarming, "replay store is warming", claim.RetryAfter)
+	default:
+		return c.portFailed(ctx, domain.ReasonReplayStoreUnavailable, "replay store is unavailable",
+			fmt.Errorf("replay store returned unknown outcome %d", claim.Outcome))
 	}
-	return nil
+}
+
+// logEvery is how often an event that repeats per request is logged: the
+// first, then at most one line per reason per logEvery.
+const logEvery = 30 * time.Second
+
+// logLimited logs msg at level with reason and attrs, unless a line for
+// reason was logged less than logEvery ago. A line carries suppressed, the
+// number of events dropped since the line before it.
+func (c *Checker) logLimited(ctx context.Context, level slog.Level, reason domain.Reason, msg string, attrs ...any) {
+	ok, suppressed := c.logs.allow(reason, c.now())
+	if !ok {
+		return
+	}
+	attrs = append([]any{"reason", string(reason)}, attrs...)
+	c.log.Log(ctx, level, msg, append(attrs, "suppressed", suppressed)...)
+}
+
+// logLimiter decides which events logLimited writes. Its zero value is ready
+// to use. It holds one entry per reason, so it stays small.
+type logLimiter struct {
+	mu   sync.Mutex
+	last map[domain.Reason]*logWindow
+}
+
+// logWindow is when reason was last logged and how many events have been
+// dropped since.
+type logWindow struct {
+	at         time.Time
+	suppressed int
+}
+
+// allow reports whether an event for reason at now is logged and, if so,
+// how many were dropped since the last line.
+func (l *logLimiter) allow(reason domain.Reason, now time.Time) (bool, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	w, seen := l.last[reason]
+	if seen && now.Sub(w.at) < logEvery {
+		w.suppressed++
+		return false, 0
+	}
+	if !seen {
+		if l.last == nil {
+			l.last = map[domain.Reason]*logWindow{}
+		}
+		w = &logWindow{}
+		l.last[reason] = w
+	}
+	suppressed := w.suppressed
+	w.at, w.suppressed = now, 0
+	return true, suppressed
 }

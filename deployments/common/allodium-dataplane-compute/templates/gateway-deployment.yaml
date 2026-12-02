@@ -179,6 +179,10 @@ spec:
             - name: AUTHZ_PROOF_MAX_FUTURE
               value: {{ . | quote }}
             {{- end }}
+            {{- with $authz.proofsPerSubject }}
+            - name: AUTHZ_PROOFS_PER_SUBJECT
+              value: {{ . | quote }}
+            {{- end }}
             # Loopback only: Envoy in this pod is the verifier's one client.
             # Must equal the authz cluster in gateway-envoy-config.yaml.
             - name: AUTHZ_GRPC_ADDR

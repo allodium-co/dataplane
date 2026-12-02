@@ -1,9 +1,12 @@
 package run
 
 import (
+	"bytes"
 	"context"
 	"encoding/pem"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -431,7 +435,99 @@ func (noTokens) Groups(context.Context, string) ([]string, error) {
 
 type fakeReplay struct{}
 
-func (fakeReplay) FirstUse(context.Context, string, time.Duration) (bool, error) { return true, nil }
+// fakeArmer counts Arm calls and answers each with left and err.
+type fakeArmer struct {
+	mu    sync.Mutex
+	calls int
+	ttls  []time.Duration
+	left  time.Duration
+	err   error
+}
+
+func (f *fakeArmer) Arm(_ context.Context, ttl time.Duration) (time.Duration, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.ttls = append(f.ttls, ttl)
+	return f.left, f.err
+}
+
+func (f *fakeArmer) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// Arming starts at once, repeats every interval with the replay TTL, and
+// stop returns only once it has stopped calling the store, so the store can
+// be closed after.
+func TestStartArming(t *testing.T) {
+	store := &fakeArmer{}
+	stop := startArming(t.Context(), store, 2*time.Minute, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	deadline := time.Now().Add(5 * time.Second)
+	for store.count() < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("Arm called %d times in 5s, want it repeated", store.count())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stop()
+	after := store.count()
+	time.Sleep(10 * time.Millisecond)
+	if store.count() != after {
+		t.Fatal("Arm called after stop returned")
+	}
+	if store.ttls[0] != 2*time.Minute {
+		t.Fatalf("Arm ttl = %v, want the replay TTL", store.ttls[0])
+	}
+}
+
+// Arming stops with the context it was started with, without logging the
+// cancellation as a failure.
+func TestKeepArmedStopsWithItsContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var buf bytes.Buffer
+	store := &fakeArmer{err: context.Canceled}
+	keepArmed(ctx, store, time.Minute, time.Hour, slog.New(slog.NewTextHandler(&buf, nil)))
+	if store.count() != 1 || buf.Len() != 0 {
+		t.Fatalf("calls = %d, log = %q; want one call and no log", store.count(), buf.String())
+	}
+}
+
+// Arming logs what changes, not every tick: the first of a run of
+// failures, and the start of a warming window.
+func TestArmWatchLogsChanges(t *testing.T) {
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	var w armWatch
+	steps := []struct {
+		left time.Duration
+		err  error
+		want string // "" means no line
+	}{
+		{left: 0},
+		{err: errors.New("replay: arm: i/o timeout"), want: "cannot arm the replay store"},
+		{err: errors.New("replay: arm: i/o timeout")},
+		{left: 125 * time.Second, want: "replay store is warming"},
+		{left: 120 * time.Second},
+		{err: errors.New("replay: arm: i/o timeout"), want: "cannot arm the replay store"},
+		{left: 100 * time.Second},
+		{left: 0},
+		{left: 125 * time.Second, want: "replay store is warming"},
+	}
+	for i, s := range steps {
+		buf.Reset()
+		w.observe(log, s.left, s.err)
+		if got := buf.String(); (s.want == "") != (got == "") || !strings.Contains(got, s.want) {
+			t.Fatalf("step %d: log = %q, want %q", i, got, s.want)
+		}
+	}
+}
+
+func (fakeReplay) Claim(context.Context, string, string, time.Duration, int) (domain.ProofClaim, error) {
+	return domain.ProofClaim{Outcome: domain.ClaimFirstUse}, nil
+}
 
 func TestMainStartsWithIdentitySyncBeforeTheCredentialExists(t *testing.T) {
 	cancelled, cancel := context.WithCancel(t.Context())

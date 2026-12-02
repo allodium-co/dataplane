@@ -14,6 +14,12 @@ func TestConfigWithDefaults(t *testing.T) {
 	if got.ProofMaxAge != 60*time.Second || got.ProofMaxFuture != 60*time.Second || got.Leeway != 10*time.Second {
 		t.Fatalf("default durations = %v / %v / %v", got.ProofMaxAge, got.ProofMaxFuture, got.Leeway)
 	}
+	if got.ProofsPerSubject != 3000 {
+		t.Fatalf("default proofs per subject = %d, want 3000", got.ProofsPerSubject)
+	}
+	if set := (Config{ProofsPerSubject: 7}).WithDefaults(); set.ProofsPerSubject != 7 {
+		t.Fatalf("explicit proofs per subject overridden: %d", set.ProofsPerSubject)
+	}
 
 	algs := []string{"PS256"}
 	set := Config{TokenAlgs: algs, ProofAlgs: []string{"EdDSA"}, ProofMaxAge: time.Second, ProofMaxFuture: 2 * time.Second, Leeway: 3 * time.Second}.WithDefaults()
@@ -54,6 +60,9 @@ func TestConfigValidate(t *testing.T) {
 		{name: "proof alg unknown", mutate: func(c *Config) { c.ProofAlgs = []string{"ES257"} }, wantErr: `proof algorithm "ES257"`},
 		{name: "negative max age", mutate: func(c *Config) { c.ProofMaxAge = -time.Second }, wantErr: "must not be negative"},
 		{name: "negative leeway", mutate: func(c *Config) { c.Leeway = -time.Second }, wantErr: "must not be negative"},
+		{name: "one proof per subject", mutate: func(c *Config) { c.ProofsPerSubject = 1 }},
+		{name: "no proofs per subject", mutate: func(c *Config) { c.ProofsPerSubject = 0 }, wantErr: "proofs per subject must be at least 1"},
+		{name: "negative proofs per subject", mutate: func(c *Config) { c.ProofsPerSubject = -5 }, wantErr: "proofs per subject must be at least 1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
