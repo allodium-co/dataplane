@@ -8,6 +8,9 @@
 #   unlabelled   — any pod: DNS only; no internet, no control-plane internals,
 #                  no Kubernetes API server, not the query-log service, the
 #                  query-log Collector or the query-log reader
+#   startup      — unlabelled, probing from its first instant rather than after
+#                  the others' settling sleep: no connection out, ever, since
+#                  tenant code runs as soon as a pod starts
 #   polaris      — Polaris schema bootstrap: reaches Postgres in the storage namespace
 #   object-store — Trino warehouse pod: reaches the object store
 #   coordinator  — a warehouse coordinator: posts to the query-log Collector,
@@ -58,9 +61,10 @@
 # up with, is not policed at all, and a pod's traffic to its own node, where
 # kind runs the API server and the kubelet, never is. There the BLOCKED checks
 # are reported but not counted, and a passing ALLOWED check shows reachability,
-# not that the policy is what admits it. The lockdown is proven on a throwaway
-# kind cluster whose CNI enforces it, by `make verify-lockdown` in the
-# controlplane repo.
+# not that the policy is what admits it. Its startup window, in which a new
+# pod's first connections get out, is reported as a warning. The lockdown is
+# proven on a throwaway kind cluster whose CNI enforces it, by
+# `make verify-lockdown` in the controlplane repo.
 #
 # Usage: scripts/verify-egress-lockdown.sh <tenant-name>
 #        STORAGE_NS=<ns> COMPUTE_NS=<ns> scripts/verify-egress-lockdown.sh
@@ -136,20 +140,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# probe <namespace> <name> <labels> <sh script> — run the script in a busybox
-# pod in <namespace> carrying <labels> (comma-separated, may be empty) and
-# append its KEY=EXIT lines to RAW. Keys must be unique across all probes.
-# nc -w3: 3-second connect timeout; exit 0 on success, non-zero on failure.
-# The pod sleeps before probing because a CNI may start policing a new pod a
-# few seconds after it starts (kindnet lets its first connections through), and
-# these checks are about the policy every running pod is held to.
+# probe <namespace> <name> <labels> <sh script> [<delay>] — run the script in
+# a busybox pod in <namespace> carrying <labels> (comma-separated, may be
+# empty) and append its KEY=EXIT lines to RAW. Keys must be unique across all
+# probes. nc -w3: 3-second connect timeout; exit 0 on success, non-zero on
+# failure.
+# The pod sleeps <delay> seconds (10 by default) before probing because a CNI
+# may start policing a new pod a few seconds after it starts (kindnet lets its
+# first connections through), and these checks are about the policy every
+# running pod is held to. The startup probe passes 0: the window is its
+# subject.
 # The overrides merge into the container by name. The readiness probe never
 # passes, so a probe carrying a Service's selector labels never becomes one of
 # its endpoints and takes none of the workload's real traffic. The security
 # context meets the restricted Pod Security Standard, so a namespace that
 # enforces it still admits the pod.
 probe() {
-  local ns="$1" name="$2" labels="egress-probe=$$${3:+,$3}" script="$4" pod out err overrides
+  local ns="$1" name="$2" labels="egress-probe=$$${3:+,$3}" script="$4" delay="${5:-10}" pod out err overrides
   pod="${PROBE_PREFIX}-${name}"
   overrides=$(printf '{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"%s","readinessProbe":{"exec":{"command":["false"]},"periodSeconds":5},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' "$pod")
   if ! err=$(kubectl run "$pod" \
@@ -159,7 +166,7 @@ probe() {
     --override-type=strategic \
     --overrides="$overrides" \
     -n "$ns" \
-    --command -- sh -c "sleep 10; $script" 2>&1 >/dev/null); then
+    --command -- sh -c "sleep $delay; $script" 2>&1 >/dev/null); then
     warn "could not start probe pod $pod in $ns: $err"
   fi
   kubectl wait pod "$pod" -n "$ns" --for=jsonpath='{.status.phase}'=Succeeded --timeout=2m >/dev/null 2>&1 || true
@@ -198,6 +205,32 @@ check_allowed() {
     pass "$desc → reachable (exit 0)"
   else
     fail "$desc → blocked (exit $code) — required egress is not working!"
+  fi
+}
+
+# check_startup_blocked <desc> — evaluate the startup probe: how many of its
+# samples got out from a fresh pod, against its control. The control is an
+# allowed connection made the same way, so a zero count from a pod whose nc or
+# network does not work cannot pass. On kindnet, which is known to let a new
+# pod out until it polices it, the count is a warning, not a failure.
+check_startup_blocked() {
+  local desc="$1" samples hits ctl
+  samples=$(parse startup_samples)
+  hits=$(parse startup_external)
+  ctl=$(parse startup_dns)
+  if [ -z "$samples" ] || [ -z "$hits" ] || [ -z "$ctl" ]; then
+    fail "$desc — probe result missing (pod may have failed to run)"
+  elif [ "$ctl" -ne 0 ]; then
+    fail "$desc — control failed: kube-dns (TCP 53) unreachable from the same pod (exit $ctl), so a block proves nothing"
+  elif [ "$KINDNET" = 1 ]; then
+    local seen="blocked in all $samples samples"
+    [ "$hits" -eq 0 ] || seen="$hits of $samples sample(s) CONNECTED"
+    warn "$desc → $seen — kindnet lets a new pod out until it polices it, so this is reported, not counted"
+    UNCOUNTED=$((UNCOUNTED + 1))
+  elif [ "$hits" -eq 0 ]; then
+    pass "$desc → blocked in all $samples samples"
+  else
+    fail "$desc → $hits of $samples sample(s) CONNECTED — a new pod got out in its first 10 s!"
   fi
 }
 
@@ -398,6 +431,17 @@ probe "$COMPUTE_NS" any "" "
   ${reader_any}
 "
 
+# From the container's first instant: an attempt every 0.25 s for 10 s, each
+# in the background with a 1 s timeout, so a dropped packet does not stretch
+# the window. The command substitution waits for every attempt. The control
+# comes last, so the first packets are the ones under test.
+probe "$COMPUTE_NS" startup "" "
+  hits=\$(i=0; while [ \$i -lt 40 ]; do { nc -z -w 1 1.1.1.1 80 >/dev/null 2>&1 && echo out; } & sleep 0.25; i=\$((i + 1)); done; wait)
+  echo \"startup_samples=40\"
+  echo \"startup_external=\$(echo \"\$hits\" | grep -c out)\"
+  nc -z -w 3 kube-dns.kube-system.svc.cluster.local 53 >/dev/null 2>&1; echo \"startup_dns=\$?\"
+" 0
+
 if [ -n "$POLARIS_INSTANCE" ]; then
   other_pg=""
   [ -z "$OTHER_STORAGE_NS" ] \
@@ -531,6 +575,7 @@ fi
 section "Egress BLOCKED (expect: non-zero exit)"
 
 check_blocked external_ip "External internet (1.1.1.1:80)"
+check_startup_blocked     "External internet (1.1.1.1:80) from a new pod's first instant"
 check_blocked pg_core     "allodium-controlplane Postgres (postgres.allodium-controlplane:5432)"
 check_blocked gw_nonagent "allodium-controlplane Agent Gateway (allodium-workspace:50051) from non-agent pod"
 check_blocked pg_agent    "Postgres (${PG_HOST}:5432) from agent pod"
