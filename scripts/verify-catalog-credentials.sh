@@ -35,9 +35,12 @@ SECRET="polaris-catalog-credentials"
 # egress policies into a hard failure here instead of only surfacing on a real
 # tenant deploy. Requires a CNI that enforces NetworkPolicy, including on traffic
 # from a pod to its own node, for the egress to actually be enforced. kind's
-# default CNI (kindnet) does not police that traffic, so on kind a missing
-# apiserver-egress policy does not fail here. The apiserver CIDRs are the
-# kubernetes Endpoints' addresses.
+# default CNI (kindnet) fails open: a pod it has not caught up with is not
+# policed, and a pod's traffic to its own node, where kind runs the API server,
+# never is. So on the shared kind stack a missing apiserver-egress policy does
+# not fail here; the lockdown is proven by `make verify-lockdown` in the
+# controlplane repo. The apiserver CIDRs are the kubernetes Endpoints'
+# addresses.
 LOCKDOWN="${LOCKDOWN:-0}"
 API_SERVER_SET=()
 if [ "$LOCKDOWN" = "1" ]; then

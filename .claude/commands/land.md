@@ -113,11 +113,18 @@ deploy produces or needs a running node to show:
 - Kubernetes RBAC — the agent's Role, bindings and ServiceAccount, proven by
   `verify-agent-rbac`;
 - NetworkPolicy and default-deny egress — `verify-egress-lockdown`,
-  `verify-catalog-credentials-lockdown`. On kind's CNI (kindnet), a pod's
-  traffic to its own node — the API server, the kubelet — is never evaluated
-  by NetworkPolicy, so on kind these targets prove neither that such traffic
-  is blocked nor that a missing allow rule for it would break anything. They
-  are real evidence only for traffic that leaves the node;
+  `verify-catalog-credentials-lockdown`. The shared stack's CNI, kindnet,
+  fails open: a pod missing from its nft set or not yet seen by its watch is
+  not policed, and a pod's traffic to its own node (the API server, the
+  kubelet) never is. So on the shared stack these targets prove only that
+  required egress still works (the ALLOWED checks), never that anything is
+  blocked. kindnet also polices some pods some of the time, so rerun a lone
+  ALLOWED failure there before treating it as a regression. A NetworkPolicy
+  change's enforcement proof is controlplane's
+  `make verify-lockdown` on a throwaway cluster whose CNI enforces it, with
+  `DATAPLANE_REF` set to the pushed branch:
+  `DATAPLANE_REF=origin/<branch> make -C "$ALLODIUM_ROOT/controlplane" verify-lockdown`.
+  It never touches the shared stack and needs no stack lock;
 - the catalog credentials as installed and their grants —
   `verify-catalog-credentials`;
 - the images — `images/` and the agent's Dockerfile: what a pod actually runs;

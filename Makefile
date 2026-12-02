@@ -266,9 +266,19 @@ verify-agent-rbac:
 #   BLOCKED: the reader from an unlabelled pod (both namespaces) and the
 #            agent; Postgres from the gateway; the internet from the reader
 #   BLOCKED: Postgres in other tenant-*-storage namespaces (when a second tenant exists)
+# A missing allow-agent-/allow-spark-driver-apiserver-egress policy fails
+# wherever the installed release renders it (read with helm); override with
+# REQUIRE_APISERVER_POLICIES=1|0.
 # The object store comes from S3_ENDPOINT in the environment:
 #   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
 # Requires: the tenant deployed + the shared cluster already running.
+# On the shared kind stack the CNI is kindnet, which does not reliably enforce
+# NetworkPolicy: it fails open, so the BLOCKED checks are reported but not
+# counted and only the ALLOWED ones (required egress still works) count. kindnet
+# also polices some pods some of the time, so rerun a lone ALLOWED failure there
+# before believing it. The lockdown is proven on a throwaway kind cluster whose CNI enforces it, by
+# `make verify-lockdown` in the controlplane repo (DATAPLANE_REF=<ref> picks
+# the dataplane commit; no stack lock needed).
 # ---------------------------------------------------------------------------
 verify-egress-lockdown:
 	@test -n "$(TENANT)" || { echo "usage: make verify-egress-lockdown TENANT=<name>" >&2; exit 1; }
@@ -292,9 +302,11 @@ verify-catalog-credentials:
 # path so a regression in the bootstrap/agent apiserver-egress policies
 # fails here instead of only on a live tenant deploy. Requires
 # a cluster whose CNI enforces NetworkPolicy, including on traffic from a pod to
-# its own node, for enforcement to be real. kind's default CNI (kindnet) does not
-# police that traffic, so on kind the API server is reachable from every pod and a
-# missing apiserver-egress policy does not fail here.
+# its own node, for enforcement to be real. kind's default CNI (kindnet) fails
+# open: an unpoliced pod and a pod's traffic to its own node, where kind runs the
+# API server, get through, so on the shared stack a missing apiserver-egress
+# policy does not fail here. The lockdown is proven by `make verify-lockdown` in
+# the controlplane repo.
 # ---------------------------------------------------------------------------
 verify-catalog-credentials-lockdown:
 	@LOCKDOWN=1 bash scripts/verify-catalog-credentials.sh

@@ -83,9 +83,11 @@ is.
 # Enforce the cp/dp boundary for this tenant namespace.
 # Applied automatically by 'make up-tenant' via the allodium-dataplane-compute umbrella chart.
 # Requires a CNI that enforces NetworkPolicy, including on traffic from a pod to
-# its own node's address. kind's default CNI, kindnet, does not police that
-# traffic, so on kind every pod reaches the API server and the kubelet on its
-# node regardless of these policies.
+# its own node's address. kind's default CNI, kindnet, fails open: a pod it has
+# not caught up with is not policed at all, and a pod's traffic to its own node,
+# where kind runs the API server and the kubelet, never is. So these policies
+# are not enforced on a kindnet cluster; verify them on a CNI that enforces
+# them.
 
 # 1. Default-deny all egress — baseline; specific rules below open only what's needed.
 apiVersion: networking.k8s.io/v1

@@ -13,15 +13,15 @@
 #   coordinator  — a warehouse coordinator: posts to the query-log Collector,
 #                  not to the query-log service
 #   agent        — the agent: reaches neither Postgres nor the object store, nor
-#                  the query-log service or reader; reaches the API server when
-#                  allow-agent-apiserver-egress is rendered
+#                  the query-log service or reader; reaches the API server
+#                  through allow-agent-apiserver-egress
 #   query-log    — the query-log service: reaches Postgres
 #   collector    — the query-log Collector: reaches the query-log service, not
 #                  Postgres
 #   gateway      — the auth gateway: reaches the query-log reader, not Postgres
-#   driver       — a Spark Connect driver: reaches the API server when
-#                  allow-spark-driver-apiserver-egress is rendered; no internet,
-#                  no control-plane Postgres
+#   driver       — a Spark Connect driver: reaches the API server through
+#                  allow-spark-driver-apiserver-egress; no internet, no
+#                  control-plane Postgres
 #   executor     — a Spark executor: no API server, no internet
 # In the storage namespace, which has no namespace-wide lockdown, so what these
 # reach is decided by Postgres's and the reader's own policies alone:
@@ -43,6 +43,23 @@
 # The query-log checks run when the query log is installed, the reader and
 # gateway checks when the storage chart runs the reader.
 #
+# The two apiserver-egress policies render only with
+# networkPolicy.apiServer.cidrs set, which the customer Terraform module always
+# sets. A missing one fails the run wherever the installed release renders it:
+# the script reads the Helm release that owns the compute namespace's
+# NetworkPolicies (their meta.helm.sh/release-name annotation) and looks for
+# the policy in `helm get manifest`, which still lists it after the live object
+# is deleted.
+#
+# On kindnet, kind's default CNI, the BLOCKED checks prove nothing: kindnet
+# fails open. A pod missing from its nft set, or one its watch has not caught
+# up with, is not policed at all, and a pod's traffic to its own node, where
+# kind runs the API server and the kubelet, never is. There the BLOCKED checks
+# are reported but not counted, and a passing ALLOWED check shows reachability,
+# not that the policy is what admits it. The lockdown is proven on a throwaway
+# kind cluster whose CNI enforces it, by `make verify-lockdown` in the
+# controlplane repo.
+#
 # Usage: scripts/verify-egress-lockdown.sh <tenant-name>
 #        STORAGE_NS=<ns> COMPUTE_NS=<ns> scripts/verify-egress-lockdown.sh
 #        make verify-egress-lockdown TENANT=acme
@@ -50,6 +67,11 @@
 # Namespaces default to tenant-<name>-storage and tenant-<name>-compute.
 # The object store's host and port come from S3_ENDPOINT:
 #   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
+# REQUIRE_APISERVER_POLICIES decides whether a missing apiserver-egress policy
+# fails: 1 = both are required, 0 = neither is (a missing one is skipped),
+# unset = required where the release's manifest renders it. Reading the
+# manifest needs helm on PATH with access to the compute namespace's release;
+# when it cannot be read, a missing policy fails until this is set.
 
 set -euo pipefail
 
@@ -58,6 +80,10 @@ if [ -z "$TENANT" ] && { [ -z "${STORAGE_NS:-}" ] || [ -z "${COMPUTE_NS:-}" ]; }
   echo "usage: $0 <tenant-name>  (or set STORAGE_NS and COMPUTE_NS)" >&2
   exit 1
 fi
+case "${REQUIRE_APISERVER_POLICIES:-}" in
+  ""|0|1) ;;
+  *) echo "usage: REQUIRE_APISERVER_POLICIES must be 1, 0 or unset, got '${REQUIRE_APISERVER_POLICIES}'" >&2; exit 1 ;;
+esac
 STORAGE_NS="${STORAGE_NS:-tenant-${TENANT}-storage}"
 COMPUTE_NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
 
@@ -89,11 +115,15 @@ fi
 PG_HOST="postgres.${STORAGE_NS}.svc.cluster.local"
 PROBE_PREFIX="egress-probe-$$"
 FAILURES=0
+UNCOUNTED=0
+KINDNET=0
 RAW=""
 
 pass()    { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
 fail()    { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1)); }
 warn()    { printf "  \033[33mWARN\033[0m  %s\n" "$*"; }
+# A result that neither passes nor fails the run.
+uncounted() { printf "  \033[33mNOT COUNTED\033[0m  %s\n" "$*"; UNCOUNTED=$((UNCOUNTED + 1)); }
 section() { echo "" && echo "── $* ──"; }
 
 cleanup() {
@@ -138,29 +168,22 @@ probe() {
 
 parse() { { echo "$RAW" | grep "^${1}=" || true; } | cut -d= -f2 | tr -d '[:space:]'; }
 
+# On kindnet a block may be the policy or chance and a connection may be
+# kindnet failing open, so neither counts. A missing result still fails: the
+# probe pod did not run, whatever the CNI.
 check_blocked() {
   local key="$1" desc="$2"
   local code; code=$(parse "$key")
   if [ -z "$code" ]; then
     fail "$desc — probe result missing (pod may have failed to run)"
+  elif [ "$KINDNET" = 1 ]; then
+    local seen="blocked (exit $code)"
+    [ "$code" -ne 0 ] || seen="CONNECTED (exit 0)"
+    uncounted "$desc → $seen — kindnet fails open, so this result does not count"
   elif [ "$code" -ne 0 ]; then
     pass "$desc → blocked (exit $code)"
   else
     fail "$desc → CONNECTED (exit 0) — egress not blocked!"
-  fi
-}
-
-# check_blocked_unless_kindnet <key> <desc> — check_blocked, except that a
-# connection on a kindnet cluster is a warning. kindnet evaluates policy only on
-# forwarded traffic, so it never polices a pod's traffic to its own node's
-# address — where kind runs the API server and the kubelet.
-check_blocked_unless_kindnet() {
-  local key="$1" desc="$2"
-  local code; code=$(parse "$key")
-  if [ "$KINDNET" = 1 ] && [ "$code" = 0 ]; then
-    warn "$desc → CONNECTED (exit 0) — known kindnet limitation: its policy engine does not evaluate traffic to the pod's own node, where kind runs the API server; this check is only meaningful on a CNI that polices it"
-  else
-    check_blocked "$key" "$desc"
   fi
 }
 
@@ -173,6 +196,61 @@ check_allowed() {
     pass "$desc → reachable (exit 0)"
   else
     fail "$desc → blocked (exit $code) — required egress is not working!"
+  fi
+}
+
+# read_release_manifest — read, once, the manifests of the Helm releases that
+# own the compute namespace's NetworkPolicies into RELEASE_MANIFEST, naming
+# them in RELEASES. On failure leaves the reason in MANIFEST_ERR and returns 1.
+MANIFEST_STATE=unread RELEASE_MANIFEST="" RELEASES="" MANIFEST_ERR=""
+read_release_manifest() {
+  local rel out
+  case "$MANIFEST_STATE" in
+    ok) return 0 ;;
+    err) return 1 ;;
+  esac
+  MANIFEST_STATE=err
+  if ! command -v helm >/dev/null 2>&1; then
+    MANIFEST_ERR="helm is not on PATH"
+    return 1
+  fi
+  RELEASES=$(kubectl get networkpolicy -n "$COMPUTE_NS" \
+    -o jsonpath='{range .items[*]}{.metadata.annotations.meta\.helm\.sh/release-name}{"\n"}{end}' 2>/dev/null \
+    | sed '/^$/d' | sort -u | tr '\n' ' ' || true)
+  RELEASES="${RELEASES% }"
+  if [ -z "$RELEASES" ]; then
+    MANIFEST_ERR="no NetworkPolicy in $COMPUTE_NS carries a meta.helm.sh/release-name annotation"
+    return 1
+  fi
+  for rel in $RELEASES; do
+    if ! out=$(helm get manifest "$rel" -n "$COMPUTE_NS" 2>&1); then
+      MANIFEST_ERR="helm get manifest $rel -n $COMPUTE_NS failed: $out"
+      return 1
+    fi
+    RELEASE_MANIFEST+="$out"$'\n'
+  done
+  MANIFEST_STATE=ok
+}
+
+# apiserver_policy_missing <policy> — report an apiserver-egress policy absent
+# from the compute namespace: a failure wherever the chart rendered it, so a
+# deleted policy cannot pass, and a skip where the release renders none.
+apiserver_policy_missing() {
+  local np="$1"
+  case "${REQUIRE_APISERVER_POLICIES:-}" in
+    1)
+      fail "no $np NetworkPolicy in $COMPUTE_NS, and REQUIRE_APISERVER_POLICIES=1 requires it (the chart renders it whenever networkPolicy.apiServer.cidrs is set, which the customer module always does)"
+      return ;;
+    0)
+      echo "  (skip — no $np policy in $COMPUTE_NS; REQUIRE_APISERVER_POLICIES=0)"
+      return ;;
+  esac
+  if ! read_release_manifest; then
+    fail "no $np NetworkPolicy in $COMPUTE_NS, and cannot tell whether the chart rendered it ($MANIFEST_ERR) — set REQUIRE_APISERVER_POLICIES=1 or 0"
+  elif grep -qE "^[[:space:]]*name:[[:space:]]*['\"]?${np}['\"]?[[:space:]]*$" <<<"$RELEASE_MANIFEST"; then
+    fail "no $np NetworkPolicy in $COMPUTE_NS, but release $RELEASES renders it (networkPolicy.apiServer.cidrs is set; the customer module always sets it) — the live policy was deleted"
+  else
+    echo "  (skip — no $np policy in $COMPUTE_NS, and release $RELEASES does not render it: networkPolicy.apiServer.cidrs is empty or networkPolicy.enabled is false)"
   fi
 }
 
@@ -209,16 +287,16 @@ else
   fail "No Polaris server pod in $COMPUTE_NS — Postgres reachability cannot be probed"
 fi
 
-# kindnet (kind's default CNI) does not police pod-to-own-node traffic; the
-# apiserver check reports that as a warning rather than a failure.
-KINDNET=0
+# kindnet (kind's default CNI) fails open, so on it the BLOCKED checks are
+# reported but not counted (see check_blocked).
 if kubectl get daemonset kindnet -n kube-system >/dev/null 2>&1; then
   KINDNET=1
-  warn "CNI is kindnet — pod-to-own-node traffic (API server, kubelet) is not policed"
+  warn "CNI is kindnet, which fails open: BLOCKED checks are reported but not counted, and an ALLOWED pass shows reachability, not that the policy is what admits it. Enforcement is proven by 'make verify-lockdown' in the controlplane repo."
 fi
 
 # Apiserver egress for the agent and Spark drivers renders only when
-# networkPolicy.apiServer.cidrs is set.
+# networkPolicy.apiServer.cidrs is set; whether a missing one fails is decided
+# at evaluation (apiserver_policy_missing).
 AGENT_APISERVER_NP=0
 if kubectl get networkpolicy allow-agent-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
   AGENT_APISERVER_NP=1
@@ -445,11 +523,11 @@ check_blocked pg_core     "allodium-controlplane Postgres (postgres.allodium-con
 check_blocked gw_nonagent "allodium-controlplane Agent Gateway (allodium-workspace:50051) from non-agent pod"
 check_blocked pg_agent    "Postgres (${PG_HOST}:5432) from agent pod"
 check_blocked s3_agent    "Object store (${S3_HOST}:${S3_PORT}) from agent pod"
-check_blocked_unless_kindnet apiserver_any "Kubernetes API server (kubernetes.default:443) from non-agent pod"
+check_blocked apiserver_any "Kubernetes API server (kubernetes.default:443) from non-agent pod"
 check_blocked external_ip_driver "External internet (1.1.1.1:80) from Spark driver pod"
 check_blocked pg_core_driver     "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from Spark driver pod"
 check_blocked external_ip_executor "External internet (1.1.1.1:80) from Spark executor pod"
-check_blocked_unless_kindnet apiserver_executor "Kubernetes API server (kubernetes.default:443) from Spark executor pod"
+check_blocked apiserver_executor "Kubernetes API server (kubernetes.default:443) from Spark executor pod"
 
 section "Egress ALLOWED (expect: zero exit)"
 
@@ -458,20 +536,14 @@ check_allowed dns         "kube-dns (nslookup kubernetes.default)"
   || check_allowed pg_polaris "Postgres (${PG_HOST}:5432) from Polaris pod"
 check_allowed s3_selected "Object store (${S3_HOST}:${S3_PORT}) from Trino warehouse pod"
 if [ "$AGENT_APISERVER_NP" = 1 ]; then
-  agent_api_desc="Kubernetes API server (kubernetes.default:443) from agent pod"
-  # On kindnet every pod reaches the API server, so a pass there says nothing
-  # about the agent's policy; only a block would.
-  [ "$KINDNET" = 0 ] || agent_api_desc+=" (kindnet: every pod reaches it, so a pass does not prove the policy)"
-  check_allowed apiserver_agent "$agent_api_desc"
+  check_allowed apiserver_agent "Kubernetes API server (kubernetes.default:443) from agent pod"
 else
-  echo "  (skip — no allow-agent-apiserver-egress policy in $COMPUTE_NS; networkPolicy.apiServer.cidrs is empty)"
+  apiserver_policy_missing allow-agent-apiserver-egress
 fi
 if [ "$DRIVER_APISERVER_NP" = 1 ]; then
-  driver_api_desc="Kubernetes API server (kubernetes.default:443) from Spark driver pod"
-  [ "$KINDNET" = 0 ] || driver_api_desc+=" (kindnet: every pod reaches it, so a pass does not prove the policy)"
-  check_allowed apiserver_driver "$driver_api_desc"
+  check_allowed apiserver_driver "Kubernetes API server (kubernetes.default:443) from Spark driver pod"
 else
-  echo "  (skip — no allow-spark-driver-apiserver-egress policy in $COMPUTE_NS; the chart predates it, or networkPolicy.apiServer.cidrs is empty)"
+  apiserver_policy_missing allow-spark-driver-apiserver-egress
 fi
 
 # ── Postgres from the storage namespace ──────────────────────────────────────
@@ -542,8 +614,15 @@ fi
 
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""
+if [ "$KINDNET" = 1 ]; then
+  echo "==> This run does NOT prove enforcement: the CNI is kindnet, which fails open, so $UNCOUNTED BLOCKED check(s) were not counted. Prove the lockdown with 'make verify-lockdown' in the controlplane repo."
+fi
 if [ "$FAILURES" -eq 0 ]; then
-  echo "==> Egress lockdown verification PASSED  (0 failures)"
+  if [ "$KINDNET" = 1 ]; then
+    echo "==> Required egress works  (0 failures in the counted checks)"
+  else
+    echo "==> Egress lockdown verification PASSED  (0 failures)"
+  fi
 else
   echo "==> Egress lockdown verification FAILED  ($FAILURES failure(s))" >&2
   exit 1

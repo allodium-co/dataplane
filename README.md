@@ -72,6 +72,13 @@ This repo does **not** own the shared local-kind cluster — the
 monitoring). Check both repos out side by side and bring the cluster and control plane
 up from the control-plane repo first.
 
+The shared stack's CNI is kindnet, which does not enforce NetworkPolicy reliably: it
+fails open, so a "blocked" result there proves nothing, and `make verify-egress-lockdown`
+on it shows only that required egress still works. The egress lockdown is proven on a
+throwaway kind cluster whose CNI enforces it, by `make verify-lockdown` in the control-plane
+repo; `DATAPLANE_REF=origin/<branch>` points it at a pushed branch of this repo. It never
+touches the shared stack.
+
 A local tenant installs the way a customer's does: `terraform apply` of the data-plane
 module, through `terraform/harness/e2e-local`, with the tfvars file the control plane
 issues for the workspace. Create the workspace in the accounts UI, download its
