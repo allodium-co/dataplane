@@ -560,7 +560,10 @@ tool pod.
     its proof as it does for a warehouse, refusing any Origin but the
     workspace's, and admits the request only when the token's subject is the owner the
     session's route names. Every refusal is the same 403 as the rest of
-    the host, and a key set or replay store outage is a 503. It never reads
+    the host, a key set or replay store outage is a 503, and a subject
+    over its proof quota is a 429. A 429, or a warming replay store's 503,
+    names its wait in Retry-After, the one response header the route
+    exposes to the workspace's origin. It never reads
     a cookie or a sign-in code on that path, and forwards no credential or
     cookie to the container. The answer is `{"signed_in": true}` or
     `{"signed_in": false}` and nothing else: no token, no expiry, no key,
