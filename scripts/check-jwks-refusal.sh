@@ -11,7 +11,8 @@
 # that. Each case plans a throwaway root that calls the module with one
 # jwks_json, whose secret values are a canary string, and checks:
 #   - a secret input fails a precondition with the expected problem, and the
-#     canary appears nowhere in the output;
+#     canary appears nowhere in the output, also when the caller passes it
+#     as a sensitive value (Terraform would otherwise hide the message);
 #   - a public key set, and an empty jwks_json, are not refused.
 # The providers point at an address nothing listens on, so every plan fails
 # for want of a cluster; the precondition fails before that matters, and is
@@ -57,6 +58,11 @@ variable "jwks_json" {
   type = string
 }
 
+variable "jwks_json_sensitive" {
+  type    = bool
+  default = false
+}
+
 provider "kubernetes" {
   host = "https://127.0.0.1:1"
 }
@@ -85,7 +91,7 @@ module "data_plane" {
   jwt_issuer             = "https://kc.example.com/realms/t"
   jwt_audience           = "aud"
   jwks_uri               = "https://kc.example.com/realms/t/protocol/openid-connect/certs"
-  jwks_json              = var.jwks_json
+  jwks_json              = var.jwks_json_sensitive ? sensitive(var.jwks_json) : var.jwks_json
   dataplane_domain       = "dp.example.com"
   workspace_origin       = "https://app.example.com"
   tls                    = { secret_name = "tls" }
@@ -102,9 +108,11 @@ fi
 failed=0
 
 # plan_case <name> <jwks_json> <expected problem, or empty for a control>
+#           [sensitive: pass jwks_json to the module marked sensitive]
 plan_case() {
-  local name="$1" json="$2" want="$3" out problems=()
-  out="$(TF_VAR_jwks_json="$json" terraform -chdir="$root" plan -input=false -no-color 2>&1)" || true
+  local name="$1" json="$2" want="$3" sensitive=false out problems=()
+  [ "${4:-}" != sensitive ] || sensitive=true
+  out="$(TF_VAR_jwks_json="$json" TF_VAR_jwks_json_sensitive="$sensitive" terraform -chdir="$root" plan -input=false -no-color 2>&1)" || true
   if [ -n "$want" ]; then
     [[ "$out" == *"Resource precondition failed"* ]] || problems+=("no precondition failure")
     [[ "$out" == *"$want"* ]] || problems+=("missing: $want")
@@ -137,6 +145,9 @@ plan_case "private member with a null value" \
 plan_case "mixed keys array: a private key and a string" \
   '{"keys":[{"kty":"EC","crv":"P-256","x":"f83O","y":"x_FE","d":"'"$CANARY"'"},"'"$CANARY"'"]}' \
   'key 0 carries private member "d"; key 1 is not a JSON object'
+plan_case "RSA key with its private exponent, from a sensitive value" \
+  '{"keys":[{"kty":"RSA","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB","d":"'"$CANARY"'"}]}' \
+  'key 0 carries private member "d"' sensitive
 plan_case "public RSA key set (control)" \
   '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB"}]}' \
   ''

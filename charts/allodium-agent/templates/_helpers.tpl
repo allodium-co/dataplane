@@ -153,9 +153,10 @@ ConfigMap volume, so it must be a valid ConfigMap name.
 
 {{- /*
 Fails the render on a compute.jwt.jwksJson the agent would refuse, before the
-key set is stored in the release or the agent's Deployment. The same rules as
-the agent's own check: the document must be a JSON object with a "keys"
-array of JSON objects, and a symmetric (oct) key, or a key carrying any
+key set is stored in the release or the agent's Deployment. The document
+must be the documented JSON object with a "keys" array of JSON objects,
+stricter than the agent, which also reads a few other shapes. Each key is held
+to the agent's own rules: a symmetric (oct) key, or a key carrying any
 RFC 7518 secret member whatever its value (even null or empty), is refused
 outright. The message names the key's index and the member, never a value,
 and never the parse error, which can quote the input. Empty means unset.

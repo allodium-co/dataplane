@@ -175,9 +175,11 @@ locals {
   ]
 
   # What is wrong with jwks_json, one entry per problem, naming the key's
-  # index and the member but never a value. The same rules as the agent's
-  # own check: a symmetric (oct) key, or a key carrying any RFC 7518 secret
+  # index and the member but never a value. Each key is held to the agent's
+  # own rules: a symmetric (oct) key, or a key carrying any RFC 7518 secret
   # member, whatever its value (even null or empty), is refused outright.
+  # The document must be the documented {"keys":[...]} object, which is
+  # stricter than the agent, so a shape it would also read is refused here.
   # Checking at plan time means a pasted private key never reaches the
   # state, the Helm release or the agent's Deployment. Empty means unset.
   jwks_secret_members = ["k", "d", "p", "q", "dp", "dq", "qi", "oth"]
@@ -223,8 +225,11 @@ resource "kubernetes_namespace" "pl_compute" {
     # and nothing of the value. It sits on this resource because it depends
     # on no data source or other resource, so every plan reaches it.
     precondition {
-      condition     = length(local.jwks_json_problems) == 0
-      error_message = "jwks_json: ${join("; ", local.jwks_json_problems)}. jwks_json holds public signing keys only: remove every private member and symmetric (oct) key, or leave jwks_json empty and rely on jwks_uri."
+      condition = length(local.jwks_json_problems) == 0
+      # The list holds only indices and member names. A caller passing a
+      # sensitive jwks_json marks it too, and Terraform then hides the whole
+      # message; nonsensitive() errors on a value that is not marked.
+      error_message = "jwks_json: ${join("; ", try(nonsensitive(local.jwks_json_problems), local.jwks_json_problems))}. jwks_json holds public signing keys only: remove every private member and symmetric (oct) key, or leave jwks_json empty and rely on jwks_uri."
     }
   }
 }
