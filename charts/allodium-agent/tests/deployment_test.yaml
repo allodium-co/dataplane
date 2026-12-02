@@ -495,3 +495,62 @@ tests:
                 path: t-cred
               - key: s-cred
                 path: s-cred
+
+  # compute.jwt.jwksJson holds public signing keys only. A key set carrying
+  # secret material fails the render, so it is never stored in the release or
+  # the Deployment. Each secret value below is the canary SECRETCANARY, and
+  # the errors are matched exactly, so these cases also prove the error names
+  # the key and member but never the value.
+  - it: passes a public JWKS through to TRINO_JWT_JWKS unchanged
+    set:
+      compute.jwt.jwksJson: '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB"},{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]}'
+    asserts:
+      - notFailedTemplate: {}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS
+            value: '{"keys":[{"kty":"RSA","kid":"k1","use":"sig","alg":"RS256","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB"},{"kty":"EC","crv":"P-256","x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU","y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]}'
+
+  - it: refuses an RSA key carrying its private exponent
+    set:
+      compute.jwt.jwksJson: '{"keys":[{"kty":"RSA","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB","d":"SECRETCANARY"}]}'
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.jwt.jwksJson: key 0 carries private member "d". compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'
+
+  - it: refuses a symmetric (oct) key
+    set:
+      compute.jwt.jwksJson: '{"keys":[{"kty":"RSA","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB"},{"kty":"oct","k":"SECRETCANARY"}]}'
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.jwt.jwksJson: key 1 is a symmetric (oct) key. compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'
+
+  - it: refuses a private member whatever its value, even null
+    set:
+      compute.jwt.jwksJson: '{"keys":[{"kty":"RSA","n":"0vx7agoebGcQSuuPiLJXZpt","e":"AQAB","dp":null}]}'
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.jwt.jwksJson: key 0 carries private member "dp". compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'
+
+  - it: refuses a key that is not a JSON object, naming every problem
+    set:
+      compute.jwt.jwksJson: '{"keys":[{"kty":"EC","crv":"P-256","x":"f83O","y":"x_FE","d":"SECRETCANARY"},"SECRETCANARY"]}'
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.jwt.jwksJson: key 0 carries private member "d"; key 1 is not a JSON object. compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'
+
+  - it: refuses invalid JSON without quoting it
+    # The parse error can quote the input, so it is not in the message.
+    set:
+      compute.jwt.jwksJson: '{"keys":[{"kty":"RSA","d":"SECRETCANARY"'
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.jwt.jwksJson: is not a JSON object with a "keys" array. compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'
+
+  - it: refuses a document that is not an object with a keys array
+    set:
+      compute.jwt.jwksJson: '{"keys":{"kty":"RSA","d":"SECRETCANARY"}}'
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.jwt.jwksJson: is not a JSON object with a "keys" array. compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'

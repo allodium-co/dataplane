@@ -266,7 +266,7 @@ variable "jwt_audience" {
 }
 
 variable "jwks_json" {
-  description = "Optional raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, alongside jwks_uri. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. It cannot replace jwks_uri: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. jwks_uri takes precedence wherever both could be used."
+  description = "Optional raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, alongside jwks_uri. A key carrying private material, or a symmetric (oct) key, is refused at plan time, before anything is stored. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. It cannot replace jwks_uri: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. jwks_uri takes precedence wherever both could be used."
   type        = string
   default     = ""
   nullable    = false

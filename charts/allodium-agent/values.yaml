@@ -233,6 +233,7 @@ compute:
   #
   # jwt.jwksJson is a RAW JSON STRING (RFC 7517 `{"keys":[…]}`) — a string, not a
   # YAML structure, so JWK field names like `n` are not coerced to YAML booleans.
+  # A key carrying private material, or a symmetric (oct) key, fails the render.
   # jwt.jwksUri is the tenant's live JWKS endpoint URL (must be https://). When
   # set, Trino fetches keys from this URI on rotation instead of reading the
   # static key-file; it takes precedence over jwksJson. requireAuth=true makes
