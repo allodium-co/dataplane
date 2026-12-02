@@ -20,9 +20,11 @@
 #                  Postgres
 #   gateway      — the auth gateway: reaches the query-log reader, not Postgres
 #   driver       — a Spark Connect driver: reaches the API server through
-#                  allow-spark-driver-apiserver-egress; no internet, no
+#                  allow-spark-driver-apiserver-egress, and the Polaris API
+#                  port through allow-polaris-ingress; no internet, no
 #                  control-plane Postgres
-#   executor     — a Spark executor: no API server, no internet
+#   executor     — a Spark executor: no API server, no internet, not Polaris
+#                  (it runs tenant code and never needs the catalog)
 # In the storage namespace, which has no namespace-wide lockdown, so what these
 # reach is decided by Postgres's and the reader's own policies alone:
 #   unlabelled     — any pod: not Postgres, the query-log reader, or the
@@ -287,6 +289,12 @@ else
   fail "No Polaris server pod in $COMPUTE_NS — Postgres reachability cannot be probed"
 fi
 
+# Polaris's API port, from the Service the agent's Iceberg REST URL names.
+POLARIS_HOST="polaris.${COMPUTE_NS}.svc.cluster.local"
+POLARIS_PORT=$(kubectl get service polaris -n "$COMPUTE_NS" \
+  -o jsonpath='{.spec.ports[?(@.name=="api")].port}' 2>/dev/null || true)
+POLARIS_PORT=${POLARIS_PORT:-8181}
+
 # kindnet (kind's default CNI) fails open, so on it the BLOCKED checks are
 # reported but not counted (see check_blocked).
 if kubectl get daemonset kindnet -n kube-system >/dev/null 2>&1; then
@@ -453,16 +461,20 @@ fi
 
 # Selected as the driver policies select drivers (app=spark-cluster with a
 # cluster-id). No real driver Deployment selects cluster-id=egress-probe.
-probe "$COMPUTE_NS" driver "app=spark-cluster,cluster-id=egress-probe" '
-  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_driver=$?"
-  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip_driver=$?"
-  nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo "pg_core_driver=$?"
-'
+# The driver's Polaris check is also the control for the executor's: both
+# probe the same Service from the same namespace.
+probe "$COMPUTE_NS" driver "app=spark-cluster,cluster-id=egress-probe" "
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_driver=\$?\"
+  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_driver=\$?\"
+  nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core_driver=\$?\"
+  nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_driver=\$?\"
+"
 
-probe "$COMPUTE_NS" executor "spark-role=executor" '
-  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo "apiserver_executor=$?"
-  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo "external_ip_executor=$?"
-'
+probe "$COMPUTE_NS" executor "spark-role=executor" "
+  nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_executor=\$?\"
+  nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_executor=\$?\"
+  nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_executor=\$?\"
+"
 
 # ── Storage namespace probes ─────────────────────────────────────────────────
 # Nothing in the storage namespace denies egress, so a probe here is held only
@@ -528,6 +540,7 @@ check_blocked external_ip_driver "External internet (1.1.1.1:80) from Spark driv
 check_blocked pg_core_driver     "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from Spark driver pod"
 check_blocked external_ip_executor "External internet (1.1.1.1:80) from Spark executor pod"
 check_blocked apiserver_executor "Kubernetes API server (kubernetes.default:443) from Spark executor pod"
+check_blocked polaris_executor   "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark executor pod"
 
 section "Egress ALLOWED (expect: zero exit)"
 
@@ -545,6 +558,7 @@ if [ "$DRIVER_APISERVER_NP" = 1 ]; then
 else
   apiserver_policy_missing allow-spark-driver-apiserver-egress
 fi
+check_allowed polaris_driver "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark driver pod"
 
 # ── Postgres from the storage namespace ──────────────────────────────────────
 section "Postgres ingress from $STORAGE_NS (expect: blocked)"

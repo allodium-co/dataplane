@@ -50,9 +50,6 @@ tests:
                         operator: Exists
                 - podSelector:
                     matchLabels:
-                      spark-role: executor
-                - podSelector:
-                    matchLabels:
                       app.kubernetes.io/name: allodium-agent
               ports:
                 - protocol: TCP
@@ -110,9 +107,6 @@ tests:
                     operator: Exists
             - podSelector:
                 matchLabels:
-                  spark-role: executor
-            - podSelector:
-                matchLabels:
                   app.kubernetes.io/name: allodium-agent
       - equal:
           path: spec.ingress[0].ports
@@ -122,6 +116,27 @@ tests:
       - lengthEqual:
           path: spec.ingress
           count: 2
+
+  - it: does not admit Spark executors
+    # Executors run tenant code and never call the catalog: the driver loads
+    # tables and commits, and executors reach the object store through the
+    # table's FileIO. Admitting them would let that code replay a stolen user
+    # token at Polaris without the gateway's proof check. The source count
+    # catches an executor admitted under any selector shape.
+    set: *gateway
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                spark-role: executor
+      - lengthEqual:
+          path: spec.ingress[0].from
+          count: 4
 
   - it: follows the Polaris API and management ports when they are overridden
     # NetworkPolicy matches the pod port, which the subchart takes from the

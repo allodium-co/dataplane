@@ -104,14 +104,26 @@ validate the token again themselves, but both accept it without its proof,
 so they are reachable only through the gateway and from inside the data
 plane. NetworkPolicies admit traffic to the Trino coordinators only from the
 gateway and the warehouses' own pods, and to Polaris only from the gateway,
-the warehouses, Spark, the agent's catalog-credential check and Polaris's own
-bootstrap job. Polaris has no Ingress, and nothing outside the namespace
-reaches it, the control plane included. From outside the namespace, a stolen
-token without its key can't be replayed against an engine or the catalog
-directly. Inside it, that holds only partly today: Spark drivers and executors
-run your users' code and may reach Polaris, so code running there that gets
-hold of another user's access token could present it to Polaris without the
-proof. This is a known gap, not a guarantee.
+the warehouses, Spark Connect drivers, the agent's catalog-credential check
+and Polaris's own bootstrap job. Polaris has no Ingress, and nothing outside
+the namespace reaches it, the control plane included. So a stolen token
+without its key can't be replayed against an engine or the catalog from
+outside the namespace.
+
+Inside the namespace, your users' code runs in three places, and only one of
+them reaches Polaris. Spark executors don't: the driver loads tables, plans
+scans and commits, and executors read and write data files with the
+object-store key alone. Spark hands its whole configuration to executors,
+the Spark principal's catalog credential included, so this also keeps
+executor code from using that credential against Polaris. Tool sessions don't either, and reach no Trino
+coordinator except through the gateway. A Spark Connect driver does, because
+it is Spark's catalog client, and it runs your users' code too: a Python
+UDTF's `analyze` method or a streaming `foreachBatch` function runs in a
+Python process on the driver. Code running there can read the Spark
+principal's credential and act as that principal, which shares nothing
+between users that Spark doesn't already (see below). And if it gets hold of
+another user's access token, it can present it to Polaris without the proof,
+the management API included. This is a known gap, not a guarantee.
 
 The query-log Collector accepts the coordinators' posts without
 authentication, so a pod that could reach it could forge audit records. A
