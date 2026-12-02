@@ -228,7 +228,7 @@ check_startup_blocked() {
   elif [ "$hits" -eq 0 ]; then
     pass "$desc → blocked in all $samples samples"
   else
-    fail "$desc → $hits of $samples sample(s) CONNECTED — a new pod gets out before its policy applies!"
+    fail "$desc → $hits of $samples sample(s) CONNECTED — a new pod got out in its first 10 s!"
   fi
 }
 
