@@ -927,9 +927,16 @@ spec:
 #         Iceberg REST catalog connector, with the Trino principal's
 #         credential;
 #       - Spark Connect drivers (app: spark-cluster with a cluster-id,
-#         selected as #10 selects them) and executors (spark-role:
-#         executor): Spark's Iceberg REST catalog client, with the Spark
-#         principal's credential;
+#         selected as #10 selects them): Spark's Iceberg REST catalog
+#         client, with the Spark principal's credential. Only the driver
+#         talks to the catalog: it loads tables, plans scans and commits.
+#         Executors read and write data files through the S3FileIO in the
+#         table the driver serializes to them, with the static object-store
+#         keys, and never call Polaris, so they are not admitted. They run
+#         tenant code, which would otherwise reach the server directly and
+#         replay any user token it got hold of. The admission policy keeps
+#         every pod a driver starts to spark- labels, so an executor can
+#         never carry app or cluster-id and pass for a driver here (#8b);
 #       - the agent (app.kubernetes.io/name: allodium-agent): its
 #         wait-for-catalog-credentials init container checks the Trino and
 #         Spark credentials at the token endpoint before the agent starts.
@@ -979,9 +986,6 @@ spec:
             matchExpressions:
               - key: cluster-id
                 operator: Exists
-        - podSelector:
-            matchLabels:
-              spark-role: executor
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: allodium-agent
