@@ -440,17 +440,23 @@ policyCIDRMatchMode:
 That sets `policy-cidr-match-mode: nodes` in the `cilium-config` ConfigMap.
 Restart the Cilium agents afterwards
 (`kubectl -n kube-system rollout restart daemonset/cilium`). To check the
-current setting:
+current setting (it prints `nodes` when set, nothing by default):
 
 ```bash
 kubectl -n kube-system get configmap cilium-config \
   -o jsonpath='{.data.policy-cidr-match-mode}'
 ```
 
+The setting applies to every CIDR rule in the cluster, not only this one: a
+node's address then matches any ipBlock that covers it. So list addresses,
+not node subnets, in `api_server_cidrs`, `object_store_cidrs` and any other
+CIDR input, as above.
+
 We tested this on Cilium 1.19 with the API server on a node. Without the
-setting, Cilium dropped the bootstrap Job's and the agent's connections to
-the API server ("Policy denied"). With it, the same install passed. A managed
-control plane, whose API server runs off your nodes, does not need it.
+setting, Cilium dropped connections to the API server from the bootstrap Job
+and from a pod with the agent's labels ("Policy denied"). With it, the same
+install passed. A managed control plane, whose API server runs off your
+nodes, does not need it.
 
 Only the pods that read and write table data may reach the object store
 (see "Egress" above).
