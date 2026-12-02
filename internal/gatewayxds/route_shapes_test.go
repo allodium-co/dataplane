@@ -166,8 +166,8 @@ func TestDecode_QueryLogShape(t *testing.T) {
 		t.Errorf("query-log host CORS origins = %v, want exactly %s", origins, testOrigin)
 	}
 	if cors.GetAllowMethods() != "GET, OPTIONS" || cors.GetAllowHeaders() != "authorization, dpop" ||
-		cors.GetExposeHeaders() != "www-authenticate" || cors.GetMaxAge() != "600" || cors.GetAllowCredentials().GetValue() {
-		t.Errorf("query-log host CORS policy = %v, want GET with the token and its proof, www-authenticate exposed, no credentials", &cors)
+		cors.GetExposeHeaders() != "www-authenticate, retry-after" || cors.GetMaxAge() != "600" || cors.GetAllowCredentials().GetValue() {
+		t.Errorf("query-log host CORS policy = %v, want GET with the token and its proof, www-authenticate and retry-after exposed, no credentials", &cors)
 	}
 }
 
@@ -339,8 +339,8 @@ func assertDecodedKernelStatusRoute(t *testing.T, r *routev3.Route) {
 		t.Errorf("kernel status route CORS origins = %v, want exactly %s", origins, testOrigin)
 	}
 	if cors.GetAllowMethods() != "GET, OPTIONS" || cors.GetAllowHeaders() != "authorization, dpop" ||
-		cors.GetExposeHeaders() != "" || cors.GetAllowCredentials().GetValue() {
-		t.Errorf("kernel status route CORS policy = %v, want GET with the token and its proof, nothing exposed, no credentials", &cors)
+		cors.GetExposeHeaders() != "retry-after" || cors.GetAllowCredentials().GetValue() {
+		t.Errorf("kernel status route CORS policy = %v, want GET with the token and its proof, only retry-after exposed, no credentials", &cors)
 	}
 }
 
