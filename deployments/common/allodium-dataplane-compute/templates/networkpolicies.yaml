@@ -934,9 +934,11 @@ spec:
 #         table the driver serializes to them, with the static object-store
 #         keys, and never call Polaris, so they are not admitted. They run
 #         tenant code, which would otherwise reach the server directly and
-#         replay any user token it got hold of. The admission policy keeps
-#         every pod a driver starts to spark- labels, so an executor can
-#         never carry app or cluster-id and pass for a driver here (#8b);
+#         replay any user token it got hold of. While the Spark admission
+#         policy is enabled (allodium-agent.compute.sparkAdmissionPolicy),
+#         it keeps every pod a driver starts to spark- labels, so an
+#         executor can never carry app or cluster-id and pass for a driver
+#         here (#8b);
 #       - the agent (app.kubernetes.io/name: allodium-agent): its
 #         wait-for-catalog-credentials init container checks the Trino and
 #         Spark credentials at the token endpoint before the agent starts.

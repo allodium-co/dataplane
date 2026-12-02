@@ -113,13 +113,17 @@ outside the namespace.
 Inside the namespace, your users' code runs in three places, and only one of
 them reaches Polaris. Spark executors don't: the driver loads tables, plans
 scans and commits, and executors read and write data files with the
-object-store key alone. Tool sessions don't either, and reach no Trino
+object-store key alone. Spark hands its whole configuration to executors,
+the Spark principal's catalog credential included, so this also keeps
+executor code from using that credential against Polaris. Tool sessions don't either, and reach no Trino
 coordinator except through the gateway. A Spark Connect driver does, because
 it is Spark's catalog client, and it runs your users' code too: a Python
 UDTF's `analyze` method or a streaming `foreachBatch` function runs in a
-Python process on the driver. Code running there that gets hold of another
-user's access token can present it to Polaris without the proof, the
-management API included. This is a known gap, not a guarantee.
+Python process on the driver. Code running there can read the Spark
+principal's credential and act as that principal, which shares nothing
+between users that Spark doesn't already (see below). And if it gets hold of
+another user's access token, it can present it to Polaris without the proof,
+the management API included. This is a known gap, not a guarantee.
 
 The query-log Collector accepts the coordinators' posts without
 authentication, so a pod that could reach it could forge audit records. A
