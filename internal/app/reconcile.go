@@ -119,10 +119,10 @@ func (r *Reconciler) watchTick(ctx context.Context, watchErr <-chan error, recon
 	case <-ctx.Done():
 		return true, ctx.Err()
 	case err := <-watchErr:
-		// A watch ends when its context is cancelled, with nil or with
-		// whatever the HTTP client made of the cancel. Once the context is
-		// done the end is a cancellation, and select picks at random when
-		// both cases are ready, so the context's error wins.
+		// Once the context is done, whatever ended the watch (the HTTP
+		// client's view of the cancel, or nil from a store that returns
+		// cleanly) is a cancellation. select picks at random when both
+		// cases are ready, so the context's error wins.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return true, ctxErr
 		}
