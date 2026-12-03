@@ -396,8 +396,8 @@ say so in the PR body and on the issue, and name what a human must verify. Never
 didn't happen.
 
 **g. Proof another repo owes.** When the symptom is seen by a user or the
-control plane and controlplane's journey can't prove this change yet — no
-journey covers the symptom, the journey needs controlplane code, or it can
+control plane and no e2e journey can prove this change yet — no journey
+covers the symptom, the journey needs new code in the `e2e` repo, or it can
 only run against a released data plane — land the PR on this repo's proof
 anyway, and record what is owed:
 
@@ -408,8 +408,8 @@ anyway, and record what is owed:
   follow-up issue there, with that repo's label, blocked by this one:
 
   ```bash
-  linear i create "Prove <symptom> from the control plane" --team ALL \
-    --labels controlplane --project "<this issue's project>" --blocked-by <id> -d -
+  linear i create "Prove <symptom> in an e2e journey" --team ALL \
+    --labels e2e --project "<this issue's project>" --blocked-by <id> -d -
   ```
 
   Add `--parent <id>` with this issue's parent when it has one.
@@ -446,8 +446,8 @@ lock if it took it. Give it:
 ## 5. Act on the verdict
 
 - **PASS** / **PASS WITH NOTES**, this repo's step 3 proof green, and every
-  controlplane journey that ran green → go to step 6. I merge.
-- **A step 3 check failed** — any proof that ran, a controlplane journey
+  e2e journey that ran green → go to step 6. I merge.
+- **A step 3 check failed** — any proof that ran, an e2e journey
   included — → a BLOCK whatever the reviewer said: local fix or rework, as
   the cause dictates. Never step 6.
 - **BLOCK, local fix** → apply it yourself, re-run the gate, push, update the
