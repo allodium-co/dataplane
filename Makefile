@@ -82,7 +82,7 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
 .PHONY: up-tenant down-tenant build-dataplane-images prune-dataplane-images \
         seed-data seed-polaris \
-        verify-agent-rbac verify-egress-lockdown \
+        verify-agent-rbac verify-spark-connect-auth verify-egress-lockdown \
         verify-catalog-credentials verify-catalog-credentials-lockdown \
         verify-controlplane-egress \
         dp-deps dp-unit-test chart-registry push-local-charts \
@@ -243,6 +243,25 @@ seed-polaris:
 verify-agent-rbac:
 	@test -n "$(TENANT)" || { echo "usage: make verify-agent-rbac TENANT=<name>" >&2; exit 1; }
 	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-agent-rbac.sh "$(TENANT)"
+
+# ---------------------------------------------------------------------------
+# verify-spark-connect-auth — live check of the Envoy jwt_authn auth-proxy in
+#   front of a Spark Connect cluster started by the agent's own executor:
+#   a valid tenant token reaches Spark Connect; no token, a malformed,
+#   tampered, expired, alg:none, wrong-issuer, wrong-audience or foreign-key
+#   token is refused by the auth-proxy. Runs once with the tenant's keys inline
+#   (local_jwks) and once fetched from an HTTPS endpoint behind a private CA
+#   (remote_jwks, through the CA-merge init container).
+# The Spark and auth-proxy images come from the tenant's agent, so the tenant
+# must be installed. The check runs in a namespace of its own, starts one
+# Spark driver at a time and no executors, and deletes the namespace after.
+# KUBE_CONTEXT=<kind-context> picks a context other than the current one;
+# anything but kind-* is refused.
+# Requires: make up-tenant TENANT=<name> already done.
+# ---------------------------------------------------------------------------
+verify-spark-connect-auth:
+	@test -n "$(TENANT)" || { echo "usage: make verify-spark-connect-auth TENANT=<name>" >&2; exit 1; }
+	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-spark-connect-auth.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-egress-lockdown — live T5 NetworkPolicy probe.
