@@ -89,10 +89,9 @@ func (e *Executor) getWhCoordDeployment(ctx context.Context, warehouseID string)
 	return dep, true, nil
 }
 
-// whCoordPodSelector selects the warehouse's coordinator pods, the same pods
-// the coordinator Deployment's selector matches. It names the role because a
-// coordinator created with an older selector may still be running, and its
-// selector alone would match the workers too.
+// whCoordPodSelector selects the warehouse's coordinator pods: exactly the
+// pods its coordinator Deployment and Service select. It names the role
+// because worker pods carry the other two labels too.
 func whCoordPodSelector(warehouseID string) string {
 	return "app=" + appLabel + ",warehouse-id=" + url.QueryEscape(warehouseID) + ",role=coordinator"
 }
