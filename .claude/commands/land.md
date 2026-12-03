@@ -127,6 +127,10 @@ deploy produces or needs a running node to show:
   It never touches the shared stack and needs no stack lock;
 - the catalog credentials as installed and their grants —
   `verify-catalog-credentials`;
+- the Spark Connect auth-proxy as it runs — the Envoy `jwt_authn` bootstrap
+  and the driver pod the executor renders for it, proven by
+  `verify-spark-connect-auth`, which starts a cluster through the executor
+  on kind in a namespace of its own;
 - the images — `images/` and the agent's Dockerfile: what a pod actually runs;
 - the cluster scripts and the Makefile's cluster targets — `up-tenant`,
   `verify-*`, `build-dataplane-images`, `prune-dataplane-images`, and the

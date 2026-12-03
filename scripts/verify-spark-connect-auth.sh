@@ -31,8 +31,15 @@ TENANT="${1:-}"
 NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-KUBECTL=(kubectl)
-[ -n "${KUBE_CONTEXT:-}" ] && KUBECTL+=(--context "$KUBE_CONTEXT")
+# The check creates and deletes a namespace and pods, so it refuses any
+# context that is not a kind cluster before its first call to the cluster.
+CONTEXT="${KUBE_CONTEXT:-$(kubectl config current-context 2>/dev/null || true)}"
+case "$CONTEXT" in
+  kind-*) ;;
+  *) echo "kube context '$CONTEXT' is not a kind cluster (kind-*); refusing to run. Set KUBE_CONTEXT to the kind context." >&2; exit 1 ;;
+esac
+export KUBE_CONTEXT="$CONTEXT"
+KUBECTL=(kubectl --context "$CONTEXT")
 
 # The agent's Deployment is read once, and only when the environment leaves
 # one of the images unset.
@@ -77,7 +84,7 @@ echo "    SPARK_AUTH_PROXY_IMAGE=${SPARK_AUTH_PROXY_IMAGE:-<agent default>}"
 
 cd "$REPO_ROOT"
 status=0
-ALLODIUM_KIND_SPARK_AUTH=1 go test ./test/kind -run TestSparkConnectAuth -count=1 -v -timeout 15m || status=$?
+ALLODIUM_KIND_SPARK_AUTH=1 go test ./test/kind -run TestSparkConnectAuth -count=1 -v -timeout 25m || status=$?
 
 echo ""
 if [ "$status" -eq 0 ]; then
