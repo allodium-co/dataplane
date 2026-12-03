@@ -621,6 +621,7 @@ func wantKernelStatusCORSPolicy() map[string]any {
 		"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
 		"allow_methods":             "GET, OPTIONS",
 		"allow_headers":             "authorization, dpop",
+		"expose_headers":            "retry-after",
 		"allow_credentials":         false,
 		"max_age":                   "600",
 	}
@@ -1222,4 +1223,56 @@ func TestGatewayDuration(t *testing.T) {
 			t.Errorf("gatewayDuration(%v) = %q, want %q", d, got, want)
 		}
 	}
+}
+
+// Every CORS policy the gateway renders lets the workspace read
+// Retry-After. A subject over its proof quota (429) or a warming replay
+// store (503) is denied on any host that takes a DPoP proof, and without
+// the header exposed a browser script sees the denial but not how long to
+// wait, so it retries into the same denial.
+func TestRenderGatewayRoutes_EveryCORSPolicyExposesRetryAfter(t *testing.T) {
+	d := renderWithServices(t,
+		[]WarehouseUpstream{upstream(testWarehouseA), upstream(testWarehouseB)},
+		GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	var seen []string
+	check := func(where string, cfg any) {
+		filters, _ := cfg.(map[string]any)
+		cors, ok := filters["envoy.filters.http.cors"].(map[string]any)
+		if !ok {
+			return
+		}
+		seen = append(seen, where)
+		exposed, _ := cors["expose_headers"].(string)
+		if !slices.Contains(strings.Split(exposed, ", "), "retry-after") {
+			t.Errorf("%s CORS policy exposes %q, want retry-after among them", where, exposed)
+		}
+	}
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		name := vh["name"].(string)
+		check(name, vh["typed_per_filter_config"])
+		for _, r := range vh["routes"].([]any) {
+			match := r.(map[string]any)["match"].(map[string]any)
+			path, _ := match["path"].(string)
+			if path == "" {
+				path, _ = match["prefix"].(string)
+			}
+			check(name+" "+path, r.(map[string]any)["typed_per_filter_config"])
+		}
+	}
+	want := []string{
+		"wh-" + testWarehouseA, "wh-" + testWarehouseB, "catalog", "query-log",
+		"k-" + testToolA + " " + ToolKernelStatusPath, "default",
+	}
+	if !sameElements(seen, want) {
+		t.Errorf("CORS policies found on %v, want %v", seen, want)
+	}
+}
+
+func sameElements(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }

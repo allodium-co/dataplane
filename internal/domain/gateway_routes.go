@@ -159,10 +159,12 @@ const (
 		"x-trino-resource-estimate, x-trino-query-data-encoding"
 	// gatewayCORSExposeHeaders are the response headers a browser script may
 	// read. www-authenticate carries the DPoP error (such as a nonce or an
-	// expired token) the client needs to refresh and retry; the x-trino-set-*,
+	// expired token) the client needs to refresh and retry; retry-after is
+	// how long to wait out a denial that ends by itself, such as a subject
+	// over its proof quota or a warming replay store; the x-trino-set-*,
 	// clear-*, prepare and transaction headers are how Trino tells the client
 	// to update its session state between requests.
-	gatewayCORSExposeHeaders = "www-authenticate, " +
+	gatewayCORSExposeHeaders = "www-authenticate, retry-after, " +
 		"x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, " +
 		"x-trino-set-session, x-trino-clear-session, x-trino-set-role, " +
 		"x-trino-added-prepare, x-trino-deallocated-prepare, " +
@@ -199,8 +201,9 @@ const (
 	// proof. A GET carries no body, so no content type.
 	gatewayQueryLogCORSAllowHeaders = "authorization, dpop"
 	// gatewayQueryLogCORSExposeHeaders: www-authenticate carries the DPoP
-	// error the client needs to refresh and retry.
-	gatewayQueryLogCORSExposeHeaders = "www-authenticate"
+	// error the client needs to refresh and retry, and retry-after how long
+	// to wait out a quota or warming denial.
+	gatewayQueryLogCORSExposeHeaders = "www-authenticate, retry-after"
 )
 
 // The catalog virtual host's CORS policy: the same single workspace origin,
@@ -216,9 +219,10 @@ const (
 	// invite a browser to ask for storage credentials.
 	gatewayCatalogCORSAllowHeaders = "authorization, dpop, content-type, if-none-match"
 	// gatewayCatalogCORSExposeHeaders: www-authenticate carries the DPoP
-	// error the client needs to refresh and retry, and etag lets the UI make
+	// error the client needs to refresh and retry, retry-after how long to
+	// wait out a quota or warming denial, and etag lets the UI make
 	// conditional table loads.
-	gatewayCatalogCORSExposeHeaders = "www-authenticate, etag"
+	gatewayCatalogCORSExposeHeaders = "www-authenticate, retry-after, etag"
 )
 
 // gatewayWarehouseIDPattern is an RFC 1123 label: an ID that matches it can sit

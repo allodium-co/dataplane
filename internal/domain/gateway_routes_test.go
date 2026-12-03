@@ -442,7 +442,7 @@ func wantCORSPolicy() map[string]any {
 			"x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, " +
 			"x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, " +
 			"x-trino-resource-estimate, x-trino-query-data-encoding",
-		"expose_headers": "www-authenticate, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, " +
+		"expose_headers": "www-authenticate, retry-after, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, " +
 			"x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, " +
 			"x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, " +
 			"x-trino-set-authorization-user, x-trino-reset-authorization-user",
@@ -577,7 +577,7 @@ func wantCatalogVirtualHost() map[string]any {
 			"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
 			"allow_methods":             "GET, HEAD, POST, PUT, DELETE, OPTIONS",
 			"allow_headers":             "authorization, dpop, content-type, if-none-match",
-			"expose_headers":            "www-authenticate, etag",
+			"expose_headers":            "www-authenticate, retry-after, etag",
 			"allow_credentials":         false,
 			"max_age":                   "600",
 		}},
@@ -1143,7 +1143,7 @@ func wantQueryLogVirtualHost() map[string]any {
 			"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
 			"allow_methods":             "GET, OPTIONS",
 			"allow_headers":             "authorization, dpop",
-			"expose_headers":            "www-authenticate",
+			"expose_headers":            "www-authenticate, retry-after",
 			"allow_credentials":         false,
 			"max_age":                   "600",
 		}},

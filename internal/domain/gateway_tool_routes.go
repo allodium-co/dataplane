@@ -112,9 +112,14 @@ const (
 	// preflight itself.
 	gatewayToolKernelStatusCORSAllowMethods = "GET, OPTIONS"
 	// gatewayToolKernelStatusCORSAllowHeaders are the bearer token and its
-	// DPoP proof, the only credential the route admits. No response header
-	// is exposed: the body's signed-in flag is all the workspace reads.
+	// DPoP proof, the only credential the route admits.
 	gatewayToolKernelStatusCORSAllowHeaders = "authorization, dpop"
+	// gatewayToolKernelStatusCORSExposeHeaders is retry-after alone: the
+	// route runs the replay claim, so a subject over its proof quota or a
+	// warming replay store is denied there too, and the workspace needs to
+	// know how long to wait. Otherwise the body's signed-in flag is all it
+	// reads.
+	gatewayToolKernelStatusCORSExposeHeaders = "retry-after"
 )
 
 // The context extensions a tool route hands the verifier with every check.
@@ -432,8 +437,8 @@ func gatewayToolKernelStatusFilters(t ToolUpstream, workspaceOrigin string) *ker
 }
 
 // gatewayToolKernelStatusCORSPolicy admits the workspace origin only, to a
-// GET with the bearer token and its DPoP proof, and exposes no response
-// header. Credentials stay off: the route admits no cookie, so there is
+// GET with the bearer token and its DPoP proof, and exposes only
+// retry-after. Credentials stay off: the route admits no cookie, so there is
 // nothing ambient for a cross-origin request to carry along.
 func gatewayToolKernelStatusCORSPolicy(workspaceOrigin string) corsPolicy {
 	return corsPolicy{
@@ -441,6 +446,7 @@ func gatewayToolKernelStatusCORSPolicy(workspaceOrigin string) corsPolicy {
 		AllowOriginStringMatch: []stringMatch{{Exact: workspaceOrigin}},
 		AllowMethods:           gatewayToolKernelStatusCORSAllowMethods,
 		AllowHeaders:           gatewayToolKernelStatusCORSAllowHeaders,
+		ExposeHeaders:          gatewayToolKernelStatusCORSExposeHeaders,
 		AllowCredentials:       false,
 		MaxAge:                 gatewayCORSMaxAge,
 	}
