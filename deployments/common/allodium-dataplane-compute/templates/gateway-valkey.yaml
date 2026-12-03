@@ -29,6 +29,81 @@ data:
 ---
 {{- end }}
 {{- /*
+  Valkey serves TLS only, with a certificate from a CA the chart makes, so
+  the replay cache's password and proof IDs never cross the pod network in
+  the clear, and the gateway can tell the real Valkey from anything else
+  answering at its address. Generated once and then read back from the live
+  Secret on every upgrade, like the password. The CA's private key is never
+  kept: the CA exists only to sign this one leaf, and a regeneration makes a
+  fresh CA and leaf together. The gateway trusts whatever ca.crt the Secret
+  holds, re-reading it on every dial.
+
+  Regenerated when the live Secret is missing, lacks a key or the expiry
+  annotation, or when the leaf has less than a year left. Both certificates
+  last ten years, so any upgrade in the last year of one rotates it, and
+  deleting the Secret before an upgrade rotates it on demand. A garbled
+  annotation parses as the zero time, so it regenerates too. Under `helm
+  template` lookup finds nothing, so each render shows fresh material.
+*/}}
+{{- $tlsSecret := "gateway-valkey-tls" }}
+{{- $notAfterKey := "allodium.co/not-after" }}
+{{- $tlsDays := 3650 }}
+{{- $renewBeforeSeconds := mul 365 24 3600 }}
+{{- $rfc3339 := "2006-01-02T15:04:05Z07:00" }}
+{{- $live := lookup "v1" "Secret" .Release.Namespace $tlsSecret }}
+{{- $liveData := dig "data" dict $live }}
+{{- $liveNotAfter := dig "metadata" "annotations" $notAfterKey "" $live }}
+{{- $reuse := and (index $liveData "ca.crt") (index $liveData "tls.crt") (index $liveData "tls.key") $liveNotAfter }}
+{{- if $reuse }}
+{{- $secondsLeft := sub (toDate $rfc3339 $liveNotAfter | unixEpoch | atoi) (now | unixEpoch | atoi) }}
+{{- if lt $secondsLeft $renewBeforeSeconds }}
+{{- $reuse = false }}
+{{- end }}
+{{- end }}
+{{- $caCrt := "" }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- $notAfter := "" }}
+{{- if $reuse }}
+{{- $caCrt = index $liveData "ca.crt" }}
+{{- $tlsCrt = index $liveData "tls.crt" }}
+{{- $tlsKey = index $liveData "tls.key" }}
+{{- $notAfter = $liveNotAfter }}
+{{- else }}
+{{- /*
+  Taken before generating, so the recorded expiry is never later than the
+  leaf's real one and a renewal never comes late.
+*/}}
+{{- $start := now }}
+{{- $ns := .Release.Namespace }}
+{{- $names := list "gateway-valkey" (printf "gateway-valkey.%s" $ns) (printf "gateway-valkey.%s.svc" $ns) (printf "gateway-valkey.%s.svc.cluster.local" $ns) }}
+{{- $ca := genCA "gateway-valkey-ca" $tlsDays }}
+{{- $leaf := genSignedCert "gateway-valkey" nil $names $tlsDays $ca }}
+{{- $caCrt = $ca.Cert | b64enc }}
+{{- $tlsCrt = $leaf.Cert | b64enc }}
+{{- $tlsKey = $leaf.Key | b64enc }}
+{{- $notAfter = dateInZone $rfc3339 (dateModify (printf "+%dh" (mul $tlsDays 24)) $start) "UTC" }}
+{{- end }}
+# Valkey's TLS certificate and the CA that signed it. Valkey reads all three
+# keys; the gateway pods get ca.crt alone.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $tlsSecret }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
+  annotations:
+    # The leaf's expiry, which the next upgrade compares against to decide
+    # whether to rotate: Helm cannot read it from the certificate.
+    {{ $notAfterKey }}: {{ $notAfter | quote }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caCrt }}
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+---
+{{- /*
   The password reaches Valkey only through a config file the init container
   writes from the Secret, never as an argument or an environment variable:
   the kubelet expands both into the container's process spec, which the
@@ -38,6 +113,7 @@ data:
 */}}
 {{- $passwordDir := "/etc/valkey-password" }}
 {{- $confDir := "/run/valkey" }}
+{{- $tlsDir := "/etc/valkey-tls" }}
 # The gateway's DPoP replay cache: each proof ID is written once with a TTL
 # and a second sight of it is a replay. One replica, shared by every gateway
 # pod, so a proof replayed against another pod is still caught. One replica
@@ -65,6 +141,11 @@ spec:
     metadata:
       labels:
         {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 8 }}
+      annotations:
+        # Valkey loads its certificate only at start, so a rotated one must
+        # restart it. Hashed from the value written to the Secret above, not
+        # from a second generation, which would differ on every render.
+        checksum/tls: {{ $tlsCrt | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -155,6 +236,26 @@ spec:
             - noeviction
             - --protected-mode
             - "yes"
+            # TLS only: no plaintext listener at all. Valkey proves itself
+            # with the chart's certificate; the gateway authenticates with
+            # the password rather than a client certificate. TLS 1.3 alone,
+            # since both ends are ours.
+            - --port
+            - "0"
+            - --tls-port
+            - "6379"
+            - --tls-cert-file
+            - {{ printf "%s/tls.crt" $tlsDir }}
+            - --tls-key-file
+            - {{ printf "%s/tls.key" $tlsDir }}
+            - --tls-ca-cert-file
+            - {{ printf "%s/ca.crt" $tlsDir }}
+            - --tls-auth-clients
+            - "no"
+            - --tls-protocols
+            - TLSv1.3
+          # The TLS port. The tcpSocket probes only connect, which still
+          # shows Valkey is listening without a TLS handshake.
           ports:
             - name: valkey
               containerPort: 6379
@@ -181,6 +282,9 @@ spec:
             - name: config
               mountPath: {{ $confDir }}
               readOnly: true
+            - name: tls
+              mountPath: {{ $tlsDir }}
+              readOnly: true
       volumes:
         # Valkey's working directory. Nothing is persisted, but it must be
         # writable under a read-only root filesystem.
@@ -197,6 +301,19 @@ spec:
             items:
               - key: password
                 path: password
+        # The certificate, its key and the CA, 0440 for the same reason as
+        # the password: uid 999 reads them through the fsGroup bit.
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret }}
+            defaultMode: 0440
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
         # The generated config file, in memory so the password never reaches
         # the node's disk.
         - name: config

@@ -485,6 +485,29 @@ namespace lockdown, so they apply even if the chart's own lockdown is turned
 off. A NetworkPolicy can't tell one warehouse from another, so any
 warehouse's pods can reach any coordinator in the namespace.
 
+The gateway and Valkey talk TLS only, and the gateway verifies Valkey's
+certificate against a CA the compute chart generates for it, in the Secret
+`gateway-valkey-tls` in the compute namespace. The CA's private key is never
+kept. Both certificates last ten years and rotate by themselves: any
+`terraform apply` that upgrades the compute chart (a new `chart_version` or a
+changed input) within a year of their expiry replaces both. An apply with
+nothing to change leaves the chart alone and rotates nothing. To rotate on
+demand, delete `gateway-valkey-tls` just before such an apply: until it runs,
+neither a Valkey pod nor a gateway pod that has to start again can, for want
+of the Secret.
+
+A rotation costs a short outage, never a replay. Valkey restarts with the new
+certificate at once, but the new CA takes a minute or so to reach the running
+gateway pods. Until it does, the gateway can't verify Valkey, takes itself out
+of service, and every request through it gets a 503, not only those with a
+DPoP proof. After that, Valkey's cache is empty, so requests with a DPoP proof
+get a 503 for one more replay window.
+
+The certificates are valid from the moment the apply generates them, by the
+clock of the machine running Terraform. If that clock is ahead of the
+cluster's, the gateway rejects the new certificate as not yet valid, and the
+outage above lasts that much longer.
+
 ## Query log
 
 Every query a Trino warehouse finishes, successful or failed, is recorded as

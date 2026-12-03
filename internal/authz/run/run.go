@@ -22,6 +22,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
 	"github.com/allodium-co/dataplane/internal/authz/toolstore"
+	"github.com/allodium-co/dataplane/internal/authz/valkeytls"
 )
 
 // The adapter cannot assert these itself without importing the use case, so
@@ -145,9 +146,10 @@ func Main(ctx context.Context, getenv func(string) string) int {
 
 // Run wires the gateway from cfg and serves until ctx is done, then drains
 // and returns nil. It returns an error when wiring fails, a port cannot be
-// bound, or a server stops on its own. Neither the issuer nor Valkey has to
-// be reachable to start: until both are, /readyz reports 503 and checks
-// deny with 503. While the replay store warms after losing its data, checks
+// bound, the Valkey CA file is unusable, or a server stops on its own.
+// Neither the issuer nor Valkey has to be reachable to start: until both
+// are, /readyz reports 503 and checks deny with 503. A Valkey whose
+// certificate the CA file does not verify counts as unreachable. While the replay store warms after losing its data, checks
 // deny with 503 too, but /readyz stays 200: see Store.Ping. Polaris, when the identity sync is enabled, need not be
 // reachable either, and /readyz ignores it: its outage denies catalog
 // requests and fails the catalog list, groups and tool sign-in codes only,
@@ -158,20 +160,16 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	store := replay.New(cfg.ValkeyAddr, cfg.ValkeyPassword, replayPrefix)
-	defer func() { _ = store.Close() }()
-	tools := toolstore.New(cfg.ValkeyAddr, cfg.ValkeyPassword, toolPrefix)
-	defer func() { _ = tools.Close() }()
-	checker, err := newChecker(cfg.Policy, keys, store, tools)
+	stores, err := newValkeyStores(cfg)
 	if err != nil {
 		return err
 	}
-	tokens, err := catalogapi.NewVerifier(keys, cfg.Policy, nil)
+	defer stores.close()
+	checker, err := newChecker(cfg.Policy, keys, stores.replay, stores.tools)
 	if err != nil {
 		return err
 	}
-	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
-	catalogs, err := enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn)
+	catalogs, err := newCatalogs(checker, keys, cfg)
 	if err != nil {
 		return err
 	}
@@ -184,8 +182,47 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	keys.Start(ctx)
-	defer startArming(ctx, store, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
-	return serve(ctx, ls, checker, keys, store, catalogs, kernelIdP, activityapi.NewHandler(checker))
+	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
+	return serve(ctx, ls, checker, keys, stores.replay, catalogs, kernelIdP, activityapi.NewHandler(checker))
+}
+
+// valkeyStores are the replay store and the tool session store, on the
+// same Valkey.
+type valkeyStores struct {
+	replay *replay.Store
+	tools  *toolstore.Store
+}
+
+func (s valkeyStores) close() {
+	_ = s.replay.Close()
+	_ = s.tools.Close()
+}
+
+// newValkeyStores builds both stores on a TLS dialer that trusts only the
+// CA in cfg.ValkeyCAFile. The file is read here once, so a gateway without
+// a usable CA refuses to start instead of serving 503s; the dialer reads it
+// again for every new connection, so a rotated CA reaches a running gateway.
+func newValkeyStores(cfg Config) (valkeyStores, error) {
+	if _, err := valkeytls.LoadRoots(cfg.ValkeyCAFile); err != nil {
+		return valkeyStores{}, wrap("AUTHZ_VALKEY_CA_FILE", err)
+	}
+	dial := valkeytls.NewDialer(cfg.ValkeyCAFile)
+	return valkeyStores{
+		replay: replay.New(cfg.ValkeyAddr, cfg.ValkeyPassword, replayPrefix, dial),
+		tools:  toolstore.New(cfg.ValkeyAddr, cfg.ValkeyPassword, toolPrefix, dial),
+	}, nil
+}
+
+// newCatalogs builds the verifier for the gateway's own endpoints and, on
+// it, the handler enableIdentitySync returns: the catalog list, the groups
+// endpoint and the tool sign-in code endpoint, or nil without the sync.
+func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config) (http.Handler, error) {
+	tokens, err := catalogapi.NewVerifier(keys, cfg.Policy, nil)
+	if err != nil {
+		return nil, err
+	}
+	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
+	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn)
 }
 
 // armer is satisfied by *replay.Store.
