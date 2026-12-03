@@ -203,8 +203,8 @@ This repo's own stack proof — the tenant install and its `verify-*` target —
 must pass here; it is what makes the PR landable. For a control-plane symptom
 with no `verify-*` target, it is the broken/fixed/control check from **a**,
 run in the tenant's namespaces (agent and gateway logs, `kubectl` state). An
-`up-tenant` that succeeds is not a proof on its own. The control plane's
-journey is a second proof, of what a user or the control plane sees. Run it
+`up-tenant` that succeeds is not a proof on its own. The e2e journey is a
+second proof, of what a user or the control plane sees. Run it
 when it exists and covers the symptom; when it can't prove this change from
 this branch, see **g**.
 
