@@ -25,6 +25,7 @@ set: &live
   polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
   polaris.oidc.caSecretRef.name: controlplane-ca
   polaris.oidc.caSecretRef.key: bundle.pem
+  polaris.identitySync.principal.enabled: true
 tests:
   # --- Live JWKS ---------------------------------------------------------------
 

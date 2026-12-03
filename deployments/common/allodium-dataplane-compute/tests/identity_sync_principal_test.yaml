@@ -1,0 +1,125 @@
+suite: identity-sync principal follows the gateway's identity sync
+templates:
+  - templates/polaris-validate.yaml
+  - templates/gateway-valkey.yaml
+  - charts/polaris/templates/job-bootstrap-catalog.yaml
+# The gateway-identity-sync principal holds service_admin, full Polaris
+# administration, and the gateway verifier's identity sync is its only
+# consumer. Helm can't derive the subchart's switch from the gateway's
+# values, so the render fails whenever the two disagree, in either direction.
+tests:
+  # --- No gateway, no principal -----------------------------------------------
+
+  - it: mints no identity-sync principal with the umbrella's defaults
+    asserts:
+      - notFailedTemplate: {}
+        template: templates/polaris-validate.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_SYNC_CLIENT_ID
+          any: true
+        template: charts/polaris/templates/job-bootstrap-catalog.yaml
+
+  - it: mints no identity-sync principal for the agent alone, without the gateway
+    # The shape ci/agent-only-values.yaml renders: the agent on, everything
+    # else at its default.
+    set:
+      allodium-agent.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+        template: templates/polaris-validate.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_SYNC_CLIENT_ID
+          any: true
+        template: charts/polaris/templates/job-bootstrap-catalog.yaml
+
+  # --- Gateway and principal agree --------------------------------------------
+
+  - it: mints the identity-sync principal when the gateway's identity sync renders
+    # A complete, valid gateway configuration with a live JWKS, Polaris
+    # trusting the same identity, and the principal on. The tests below
+    # override single values on top of it.
+    set: &gateway
+      allodium-agent.enabled: true
+      allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+      allodium-agent.compute.jwt.audience: dataplane-acme
+      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.audience: dataplane-acme
+      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      polaris.identitySync.principal.enabled: true
+    asserts:
+      - notFailedTemplate: {}
+        template: templates/polaris-validate.yaml
+      - notFailedTemplate: {}
+        template: templates/gateway-valkey.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: IDENTITY_SYNC_CLIENT_ID
+            value: gateway-identity-sync
+        template: charts/polaris/templates/job-bootstrap-catalog.yaml
+
+  - it: mints nothing and does not fail with the principal on but the bootstrap job off
+    # The bootstrap job is the only thing that mints the principal.
+    set:
+      polaris.identitySync.principal.enabled: true
+      polaris.catalog.enabled: false
+    asserts:
+      - notFailedTemplate: {}
+        template: templates/polaris-validate.yaml
+      - hasDocuments:
+          count: 0
+        template: charts/polaris/templates/job-bootstrap-catalog.yaml
+
+  # --- Principal on, gateway's identity sync off ------------------------------
+
+  - it: fails with the principal on and no gateway domain
+    set:
+      <<: *gateway
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    template: templates/polaris-validate.yaml
+    asserts: &principalWithoutSyncFails
+      - failedTemplate:
+          errorPattern: "polaris.identitySync.principal.enabled is true but the gateway's identity sync does not render"
+
+  - it: fails with the principal on and the agent disabled
+    set:
+      <<: *gateway
+      allodium-agent.enabled: false
+    template: templates/polaris-validate.yaml
+    asserts: *principalWithoutSyncFails
+
+  - it: fails with the principal on and the gateway's identity sync turned off
+    set:
+      <<: *gateway
+      gateway.identitySync.enabled: false
+    template: templates/polaris-validate.yaml
+    asserts: *principalWithoutSyncFails
+
+  - it: fails with the principal on and nothing else configured
+    set:
+      polaris.identitySync.principal.enabled: true
+    template: templates/polaris-validate.yaml
+    asserts: *principalWithoutSyncFails
+
+  # --- Gateway's identity sync on, principal off ------------------------------
+
+  - it: fails when the gateway renders but the principal is off
+    set:
+      <<: *gateway
+      polaris.identitySync.principal.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.oidc.enabled is true but the gateway's Polaris identity sync is off"

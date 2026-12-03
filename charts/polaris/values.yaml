@@ -225,12 +225,19 @@ spark:
 # covers catalog roles only), so this is a bridge, to be removed once Polaris
 # authorizes principals from the user's own token. It is still not root:
 # Polaris generates its credential, it rotates independently, and its calls
-# are audited under its own name. Set enabled=false when the gateway does not
-# run, so no admin credential is minted for nothing.
+# are audited under its own name.
+#
+# Off by default, because the credential grants full Polaris administration
+# and its only consumer is the compute umbrella's gateway verifier. Turn it
+# on exactly when that verifier runs; the compute umbrella refuses to render
+# when the two disagree, so no admin credential is minted for nothing.
+# Turning it off stops the bootstrap job provisioning the principal, but one
+# an earlier install minted stays in Polaris, and its credential in the
+# catalogCredentials Secret, until removed by hand.
 # -----------------------------------------------------------------------
 identitySync:
   principal:
-    enabled: true
+    enabled: false
     clientId: gateway-identity-sync
 
 # -----------------------------------------------------------------------

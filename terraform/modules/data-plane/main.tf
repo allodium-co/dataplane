@@ -671,6 +671,16 @@ resource "helm_release" "pl_compute" {
           jwksUri     = trimspace(var.jwks_uri)
           caSecretRef = local.control_plane_ca_ref
         }
+        # The gateway-identity-sync principal holds service_admin, and the
+        # gateway's verifier is its only consumer. Always on: every module
+        # install renders the gateway, since dataplane_domain is required,
+        # and the chart refuses to render when the gateway's identity sync
+        # and this principal disagree.
+        identitySync = {
+          principal = {
+            enabled = true
+          }
+        }
       }
       "allodium-agent" = merge({
         enabled         = true

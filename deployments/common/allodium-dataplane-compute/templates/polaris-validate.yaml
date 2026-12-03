@@ -1,10 +1,19 @@
 {{- /*
-  Render-time check that the agent reaches the catalog at this release's
-  Polaris Service. This template never emits an object: it only fails the
-  render when allodium-agent.compute.icebergRestUrl disagrees with the
-  Polaris values, so the mistake surfaces at `helm template` /
-  `terraform apply` rather than as every warehouse and Spark cluster
-  failing to load a table. The rule is in
-  allodium-dataplane-compute.polaris.checkCatalogUrl (_polaris.tpl).
+  Render-time checks of the Polaris values against the rest of the release.
+  This template never emits an object: it only fails the render, so a
+  mistake surfaces at `helm template` / `terraform apply` rather than at
+  runtime.
+
+  - allodium-agent.compute.icebergRestUrl must point at this release's
+    Polaris Service, or every warehouse and Spark cluster fails to load a
+    table. The rule is in allodium-dataplane-compute.polaris.checkCatalogUrl
+    (_polaris.tpl).
+  - polaris.identitySync.principal.enabled must be off unless the gateway's
+    identity sync renders, or the bootstrap job mints a service_admin
+    credential nothing uses. The rule is in
+    allodium-dataplane-compute.gateway.checkIdentitySyncPrincipal
+    (_gateway.tpl). It lives here, not in a gateway template, because the
+    case it catches is the gateway not rendering.
 */}}
 {{- include "allodium-dataplane-compute.polaris.checkCatalogUrl" . }}
+{{- include "allodium-dataplane-compute.gateway.checkIdentitySyncPrincipal" . }}

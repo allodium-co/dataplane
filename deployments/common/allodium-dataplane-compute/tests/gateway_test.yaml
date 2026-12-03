@@ -22,6 +22,7 @@ set: &base
   polaris.oidc.issuer: https://idp.acme.internal/realms/acme
   polaris.oidc.audience: dataplane-acme
   polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  polaris.identitySync.principal.enabled: true
 tests:
   # --- When the gateway renders ---------------------------------------------
 
