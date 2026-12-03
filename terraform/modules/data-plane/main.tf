@@ -173,6 +173,28 @@ locals {
       }
     }
   ]
+
+  # What is wrong with jwks_json, one entry per problem, naming the key's
+  # index and the member but never a value. Each key is held to the agent's
+  # own rules: a symmetric (oct) key, or a key carrying any RFC 7518 secret
+  # member, whatever its value (even null or empty), is refused outright.
+  # The document must be the documented {"keys":[...]} object, which is
+  # stricter than the agent, so a shape it would also read is refused here.
+  # Checking at plan time means a pasted private key never reaches the
+  # state, the Helm release or the agent's Deployment. Empty means unset.
+  jwks_secret_members = ["k", "d", "p", "q", "dp", "dq", "qi", "oth"]
+  jwks_json_keys      = try(jsondecode(var.jwks_json).keys, null)
+  # Any JSON array counts, mixed element types included (a tuple, which
+  # tolist would refuse). A for walks an object too, so keys() tells the two
+  # apart; null, a string or a number fails the for.
+  jwks_json_keys_is_array = can([for k in local.jwks_json_keys : k]) && !can(keys(local.jwks_json_keys))
+  jwks_json_problems = var.jwks_json == "" ? [] : !local.jwks_json_keys_is_array ? ["is not a JSON object with a \"keys\" array"] : flatten([
+    for i, k in local.jwks_json_keys : (
+      !can(keys(k)) ? ["key ${i} is not a JSON object"] :
+      try(k.kty, null) == "oct" ? ["key ${i} is a symmetric (oct) key"] :
+      [for m in local.jwks_secret_members : "key ${i} carries private member \"${m}\"" if contains(keys(k), m)]
+    )
+  ])
 }
 
 resource "kubernetes_namespace" "pl_storage" {
@@ -194,6 +216,20 @@ resource "kubernetes_namespace" "pl_compute" {
     precondition {
       condition     = var.storage_namespace != var.compute_namespace
       error_message = "storage_namespace and compute_namespace must differ. Postgres must not share a namespace with the agent and your users' Trino and Spark pods."
+    }
+
+    # A precondition, not a validation on var.jwks_json: a failing variable
+    # validation prints the variable's whole value in its diagnostic, which
+    # here would be the private key it refuses. A precondition whose
+    # condition reads only local.jwks_json_problems shows that list's length
+    # and nothing of the value. It sits on this resource because it depends
+    # on no data source or other resource, so every plan reaches it.
+    precondition {
+      condition = length(local.jwks_json_problems) == 0
+      # The list holds only indices and member names. A caller passing a
+      # sensitive jwks_json marks it too, and Terraform then hides the whole
+      # message; nonsensitive() errors on a value that is not marked.
+      error_message = "jwks_json: ${join("; ", try(nonsensitive(local.jwks_json_problems), local.jwks_json_problems))}. jwks_json holds public signing keys only: remove every private member and symmetric (oct) key, or leave jwks_json empty and rely on jwks_uri."
     }
   }
 }

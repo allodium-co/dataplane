@@ -152,6 +152,45 @@ ConfigMap volume, so it must be a valid ConfigMap name.
 {{- end }}
 
 {{- /*
+Fails the render on a compute.jwt.jwksJson the agent would refuse, before the
+key set is stored in the release or the agent's Deployment. The document
+must be the documented JSON object with a "keys" array of JSON objects,
+stricter than the agent, which also reads a few other shapes. Each key is held
+to the agent's own rules: a symmetric (oct) key, or a key carrying any
+RFC 7518 secret member whatever its value (even null or empty), is refused
+outright. The message names the key's index and the member, never a value,
+and never the parse error, which can quote the input. Empty means unset.
+Renders nothing; deployment.yaml includes it so every render of the agent
+runs it.
+*/ -}}
+{{- define "agent.validateJwksJson" -}}
+{{- with .Values.compute.jwt.jwksJson }}
+{{- $keys := get (fromJson (toString .)) "keys" }}
+{{- $problems := list }}
+{{- if not (kindIs "slice" $keys) }}
+{{- $problems = append $problems "is not a JSON object with a \"keys\" array" }}
+{{- else }}
+{{- range $i, $k := $keys }}
+{{- if not (kindIs "map" $k) }}
+{{- $problems = append $problems (printf "key %d is not a JSON object" $i) }}
+{{- else if and (kindIs "string" (get $k "kty")) (eq (get $k "kty") "oct") }}
+{{- $problems = append $problems (printf "key %d is a symmetric (oct) key" $i) }}
+{{- else }}
+{{- range $m := list "k" "d" "p" "q" "dp" "dq" "qi" "oth" }}
+{{- if hasKey $k $m }}
+{{- $problems = append $problems (printf "key %d carries private member %q" $i $m) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with $problems }}
+{{- fail (printf "compute.jwt.jwksJson: %s. compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri." (join "; " .)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /*
 Name of the PriorityClass every Spark executor carries. PriorityClasses are
 cluster-scoped, so the name carries the release namespace and each tenant
 namespace on a cluster gets its own. spark-executor-quota.yaml creates it and
