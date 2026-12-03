@@ -19,6 +19,7 @@ set: &base
   polaris.oidc.issuer: https://idp.acme.internal/realms/acme
   polaris.oidc.audience: dataplane-acme
   polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  polaris.identitySync.principal.enabled: true
 tests:
   # A tool pod runs user code holding the user's identity: only the gateway
   # may reach it, and it may reach only the ingress controller (the gateway's

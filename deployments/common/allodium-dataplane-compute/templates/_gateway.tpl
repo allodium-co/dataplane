@@ -136,7 +136,36 @@ requests are refused.
 {{- define "allodium-dataplane-compute.gateway.checkCatalogIdentitySync" -}}
 {{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
 {{- if and $oidc.enabled (not (include "allodium-dataplane-compute.gateway.identitySync" .)) -}}
-{{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false). Polaris would accept browser tokens while their users' principal-role assignments stay as an earlier sync left them, and it refuses a token that requests a role the principal is not assigned, so a new user, or one the IdP has put in a new group, would be refused. Set all three to true so the sync keeps the assignments current: warehouses read the catalog as each user, so the gateway cannot run without it." -}}
+{{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false; the principal is off unless set). Polaris would accept browser tokens while their users' principal-role assignments stay as an earlier sync left them, and it refuses a token that requests a role the principal is not assigned, so a new user, or one the IdP has put in a new group, would be refused. Set all three to true so the sync keeps the assignments current: warehouses read the catalog as each user, so the gateway cannot run without it." -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Fails the render when the Polaris bootstrap job would mint the
+gateway-identity-sync principal while the gateway's identity sync does not
+render; renders nothing otherwise. The other direction, the sync rendering
+without the principal, is checkCatalogIdentitySync's.
+
+That principal holds service_admin, full Polaris administration, and the
+verifier's identity sync is its only consumer. Minted without it, the
+credential sits in the catalog-credentials Secret with nothing using it: an
+admin credential to leak or steal, for no purpose. Helm can't derive the
+subchart's polaris.identitySync.principal.enabled from the gateway's values,
+so every caller sets both, and this check makes them agree.
+
+Nothing is minted when the bootstrap job is off (polaris.catalog.enabled),
+so then there is nothing to check. Called from polaris-validate.yaml rather
+than a gateway template, since the case it catches is the gateway not
+rendering. The Polaris values are read defensively, defaulting to the
+subchart's own defaults.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.checkIdentitySyncPrincipal" -}}
+{{- $polaris := .Values.polaris | default dict -}}
+{{- if and (dig "identitySync" "principal" "enabled" false $polaris) (dig "catalog" "enabled" true $polaris) -}}
+{{- /* The sync first: with it off, the gateway would fail on checkCatalogIdentitySync and hide this message. */ -}}
+{{- if not (and (include "allodium-dataplane-compute.gateway.identitySync" .) (include "allodium-dataplane-compute.gateway.enabled" .)) -}}
+{{- fail "allodium-dataplane-compute: polaris.identitySync.principal.enabled is true but the gateway's identity sync does not render (gateway.domain is empty, allodium-agent is disabled, or gateway.identitySync.enabled is false). The Polaris bootstrap job would mint a service_admin principal, full Polaris administration, whose credential nothing uses. Set polaris.identitySync.principal.enabled to false, or configure the gateway so its identity sync renders." -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -182,16 +211,19 @@ will never write that credential: the bootstrap job is off
 (polaris.catalog.enabled) or the principal is (polaris.identitySync.principal.enabled).
 Polaris itself has no enable switch in this umbrella; it always renders. Off
 fails the render whenever the gateway renders; see checkCatalogIdentitySync.
+The principal on while this is off, or while the gateway does not render,
+fails it too; see checkIdentitySyncPrincipal.
 
 The Polaris values are read defensively, defaulting to the subchart's own
-defaults. polarisUrl is allodium-dataplane-compute.polaris.url
-(_polaris.tpl), the same address the agent's catalog URL is checked against.
+defaults: the bootstrap job on, the principal off. polarisUrl is
+allodium-dataplane-compute.polaris.url (_polaris.tpl), the same address the
+agent's catalog URL is checked against.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.identitySync" -}}
 {{- $gw := .Values.gateway | default dict -}}
 {{- $sync := $gw.identitySync | default dict -}}
 {{- $polaris := .Values.polaris | default dict -}}
-{{- if and (dig "enabled" true $sync) (dig "catalog" "enabled" true $polaris) (dig "identitySync" "principal" "enabled" true $polaris) -}}
+{{- if and (dig "enabled" true $sync) (dig "catalog" "enabled" true $polaris) (dig "identitySync" "principal" "enabled" false $polaris) -}}
 catalogHost: {{ printf "catalog.%s" $gw.domain | quote }}
 polarisUrl: {{ include "allodium-dataplane-compute.polaris.url" . | quote }}
 secretName: {{ dig "catalogCredentials" "secretName" "polaris-catalog-credentials" $polaris | quote }}

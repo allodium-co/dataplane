@@ -150,6 +150,8 @@ tests:
 
   - it: tolerates only 404 when deleting a principal before recreating it
     template: templates/job-bootstrap-catalog.yaml
+    set:
+      identitySync.principal.enabled: true
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
@@ -198,6 +200,8 @@ tests:
     # was recreated, so the retry provisions the principal and its grants
     # again instead of skipping it.
     template: templates/job-bootstrap-catalog.yaml
+    set:
+      identitySync.principal.enabled: true
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
@@ -219,6 +223,8 @@ tests:
     # A Polaris blip (000, 5xx, a timeout) must fail the attempt, not rotate a
     # credential that may still work.
     template: templates/job-bootstrap-catalog.yaml
+    set:
+      identitySync.principal.enabled: true
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
@@ -381,8 +387,10 @@ tests:
 
   # --- Gateway identity-sync principal ------------------------------------------
 
-  - it: provisions the identity-sync principal with service_admin by default
+  - it: provisions the identity-sync principal with service_admin when enabled
     template: templates/job-bootstrap-catalog.yaml
+    set:
+      identitySync.principal.enabled: true
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -416,6 +424,7 @@ tests:
     set:
       trino.principal.enabled: false
       spark.principal.enabled: false
+      identitySync.principal.enabled: true
     asserts:
       - equal:
           path: spec.template.spec.serviceAccountName
@@ -431,9 +440,9 @@ tests:
           count: 3
         template: templates/bootstrap-rbac.yaml
 
-  - it: skips the identity-sync principal when it is disabled
-    set:
-      identitySync.principal.enabled: false
+  - it: skips the identity-sync principal by default
+    # It holds service_admin, and only the compute umbrella's gateway
+    # verifier uses it, so a standalone install mints no admin credential.
     template: templates/job-bootstrap-catalog.yaml
     asserts:
       - notContains:
@@ -441,6 +450,9 @@ tests:
           content:
             name: IDENTITY_SYNC_CLIENT_ID
           any: true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ensure_principal_role "\$IDENTITY_SYNC_CLIENT_ID"'
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: service_admin
@@ -514,6 +526,7 @@ tests:
     template: templates/job-bootstrap-catalog.yaml
     set:
       catalog.adminGroup: data-admins
+      identitySync.principal.enabled: true
     asserts:
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]

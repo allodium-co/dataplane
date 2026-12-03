@@ -15,6 +15,8 @@
 # always passes, so the render covers their pod-template annotations. It
 # sets Polaris's relational-jdbc persistence, which the module always uses,
 # so the render covers the schema Job that creates and migrates its schema.
+# It turns on the gateway-identity-sync principal, which the module always
+# does alongside the gateway, since the gateway's identity sync uses it.
 # Placeholder values.
 allodium-agent:
   enabled: true
@@ -40,6 +42,9 @@ polaris:
     credentialVending: true
   catalog:
     adminGroup: lakehouse-admins
+  identitySync:
+    principal:
+      enabled: true
   oidc:
     enabled: true
     issuer: https://keycloak.example.com/realms/render-check

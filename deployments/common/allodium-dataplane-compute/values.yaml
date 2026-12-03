@@ -15,6 +15,13 @@ polaris:
   #   every user's token, and it can only fetch keys from a URL: a static
   #   jwksJson may accompany jwksUri but cannot replace it.
   # Without the gateway there is no constraint.
+  # The gateway-identity-sync principal holds service_admin, full Polaris
+  # administration, and only the gateway's verifier uses it. Set this true
+  # exactly when the gateway renders (see gateway.identitySync): the render
+  # fails when the gateway's identity sync and the principal disagree.
+  identitySync:
+    principal:
+      enabled: false
   # This chart owns the policy for who may reach Polaris
   # (templates/networkpolicies.yaml #14), because only it knows the auth
   # gateway's labels. The subchart's own same-namespace policy would admit
@@ -256,10 +263,13 @@ gateway:
   # polaris.catalog.adminGroup only, /api/allodium/v1/groups, which lists
   # and creates the principal roles that stand for IdP groups. Also off when
   # polaris.catalog.enabled or polaris.identitySync.principal.enabled is false,
-  # since nothing then provisions the credential. Required whenever the
+  # since nothing then provisions the credential, so the principal, off by
+  # default, must be turned on alongside the gateway. Required whenever the
   # gateway renders (gateway.domain set): warehouses read the catalog as each
   # user, which needs the user's principal and assignments to be current, so
-  # turning it off then fails the render.
+  # turning it off then fails the render. The other way round, the principal
+  # on while this sync does not render fails it too, since nothing would use
+  # the admin credential the bootstrap job mints.
   identitySync:
     enabled: true
   ingress:
