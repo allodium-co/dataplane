@@ -148,8 +148,9 @@ What is specific to this repo:
   Terraform, a tenant's install and upgrade (`make up-tenant`), and what needs
   a real CNI and kubelet — agent RBAC, egress lockdown and catalog
   credentials, via the `verify-*` targets. Anything a user or the control
-  plane observes across the planes is proven by controlplane's e2e journeys,
-  run from here against your deploy. Step 3 of `/land` is the procedure and
+  plane observes across the planes is proven by the e2e journeys, which live
+  in the `e2e` repo; run them from here against your deploy through
+  controlplane's `e2e-*` make targets. Step 3 of `/land` is the procedure and
   lists what counts as deploy-class.
 
 A correctly claimed issue reads "Unassigned", because agent-mode OAuth puts the
@@ -179,7 +180,7 @@ all of `.claude/commands/land.md` (`/land`, once per PR): the outcome of
 `/work` is a PR that passed the gate, PR CI, this repo's own proof (an
 envtest symptom test by default, the stack for a deploy-class change, or
 render/validate where nothing runs) and one review — ready to merge. Proof
-only controlplane can give (its e2e journeys)
+only the `e2e` repo's journeys can give
 is recorded on the PR and the issue as an open action, never assumed.
 
 - **Briefs are specs.** Subagents start cold. Give the issue intent, an explicit
