@@ -235,6 +235,7 @@ func TestWarehouseConfigStale(t *testing.T) {
 	renamedCatalogSecret.CatalogCredentialsSecret.Name = "other-catalog-credentials"
 	noCatalogSecret := hashTestCfg()
 	noCatalogSecret.CatalogCredentialsSecret = CatalogCredentialsSecret{}
+	workerMatching := workerMatchingSelectorHash(t)
 
 	cases := []struct {
 		name     string
@@ -259,6 +260,7 @@ func TestWarehouseConfigStale(t *testing.T) {
 		{name: "no catalog credentials Secret makes no k8s call", cfg: noCatalogSecret, wantErr: true},
 		{name: "a coordinator referencing another catalog credentials Secret is stale", cfg: renamedCatalogSecret, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: current})}, want: true, wantGets: 1},
 		{name: "vended credentials need no object-store Secret", cfg: vendedNoS3, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: vendedCurrent})}, wantGets: 1},
+		{name: "a coordinator whose selector also matches the workers is stale", resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: workerMatching})}, want: true, wantGets: 1},
 		{name: "a catalog-only coordinator is stale under vended credentials", cfg: vendedNoS3, resp: fakeGetResp{status: http.StatusOK, body: coordWith(map[string]string{configHashAnnotation: current})}, want: true, wantGets: 1},
 	}
 	for _, tc := range cases {
@@ -287,4 +289,28 @@ func TestWarehouseConfigStale(t *testing.T) {
 			}
 		})
 	}
+}
+
+// workerMatchingSelectorHash is the config hash of hashTestSpec("")'s
+// rendering with the coordinator selecting on app and warehouse-id alone, a
+// selector the workers' pods also match. A Deployment's selector cannot be
+// changed in place, so a coordinator created from such a rendering is
+// replaced only if WarehouseConfigStale reports it.
+func workerMatchingSelectorHash(t *testing.T) string {
+	t.Helper()
+	spec := hashTestSpec("")
+	e := newTestExecutor(hashTestCfg())
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := e.renderWarehouse(spec, auth)
+	r.coord["spec"].(map[string]any)["selector"] = map[string]any{
+		"matchLabels": map[string]string{"app": appLabel, "warehouse-id": spec.ID},
+	}
+	h, err := configHash(r.cm, r.svc, r.coord, r.worker, r.scaled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
 }

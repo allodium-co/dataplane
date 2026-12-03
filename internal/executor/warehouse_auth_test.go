@@ -8,6 +8,7 @@ package executor
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -829,8 +830,8 @@ func TestJWKSCAMergeScript(t *testing.T) {
 }
 
 // TestBuildWhCoordDeployment_RoleLabel verifies the coordinator pod carries
-// role=coordinator (the label a NetworkPolicy selects it by) while the
-// Deployment selector keeps its original, immutable shape.
+// role=coordinator (the label a NetworkPolicy selects it by) and that the
+// Deployment selects its pods by it, whatever the auth mode.
 func TestBuildWhCoordDeployment_RoleLabel(t *testing.T) {
 	for name, cfg := range map[string]Config{
 		"auth off":    {Namespace: "ns", TrinoImage: "trino:test"},
@@ -851,9 +852,9 @@ func TestBuildWhCoordDeployment_RoleLabel(t *testing.T) {
 				t.Errorf("coordinator pod labels = %v, want role=coordinator app=%s warehouse-id=%s", podLabels, appLabel, spec.ID)
 			}
 			selector := depSpec["selector"].(map[string]any)["matchLabels"].(map[string]string)
-			want := map[string]string{"app": appLabel, "warehouse-id": spec.ID}
-			if len(selector) != len(want) || selector["app"] != want["app"] || selector["warehouse-id"] != want["warehouse-id"] {
-				t.Errorf("coordinator selector = %v, want unchanged %v", selector, want)
+			want := map[string]string{"app": appLabel, "warehouse-id": spec.ID, "role": "coordinator"}
+			if !maps.Equal(selector, want) {
+				t.Errorf("coordinator selector = %v, want %v", selector, want)
 			}
 		})
 	}

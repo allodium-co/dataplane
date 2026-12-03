@@ -89,8 +89,9 @@ func (e *Executor) getWhCoordDeployment(ctx context.Context, warehouseID string)
 	return dep, true, nil
 }
 
-// whCoordPodSelector selects the warehouse's coordinator pods by the role
-// label they carry, which the coordinator Deployment's own selector lacks.
+// whCoordPodSelector selects the warehouse's coordinator pods: exactly the
+// pods its coordinator Deployment and Service select. It names the role
+// because worker pods carry the other two labels too.
 func whCoordPodSelector(warehouseID string) string {
 	return "app=" + appLabel + ",warehouse-id=" + url.QueryEscape(warehouseID) + ",role=coordinator"
 }
@@ -707,12 +708,16 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		extras = whPodExtras{volumes: trust.volumes, initContainers: []map[string]any{trust.initContainer}}
 	}
 	// role=coordinator lets a NetworkPolicy single out the pod that terminates
-	// client requests. It is a pod label only: the selector stays as it was,
-	// because Deployment selectors are immutable and already-running warehouses
-	// must keep reconciling in place.
+	// client requests, and it is in the selector because workers carry the same
+	// app and warehouse-id labels: without it the coordinator Deployment would
+	// claim every worker pod as its own. A Deployment's selector is immutable,
+	// so a warehouse whose coordinator has another one cannot be updated in
+	// place. The selector is part of warehouseConfigHash, so such a warehouse
+	// reads as stale and the reconciler recreates it under the same names, the
+	// one way it can take a new selector.
 	labels := whLabels(w.ID)
 	labels["role"] = "coordinator"
-	selector := map[string]string{"app": appLabel, "warehouse-id": w.ID}
+	selector := map[string]string{"app": appLabel, "warehouse-id": w.ID, "role": "coordinator"}
 	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, 1, labels, selector, mounts, extras, env)
 }
 
