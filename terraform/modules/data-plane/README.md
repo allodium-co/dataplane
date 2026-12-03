@@ -421,12 +421,42 @@ addresses (`/32`, `/128`), not a node or VPC subnet, where an ingress
 controller's host port, another cluster's API server or a load balancer could
 be listening on the same ports.
 
-On Cilium, CIDR rules by default don't match addresses that belong to cluster
-nodes unless its `policy-cidr-match-mode` includes `nodes`. If your API server
-runs on the cluster's own nodes (a self-managed control plane), set it to
-include `nodes`, or the agent, the bootstrap Job and the drivers are denied
-the API server. A managed control plane, whose API server runs off your
-nodes, is not affected.
+On Cilium, if your API server runs on the cluster's own nodes (a
+self-managed control plane, kubeadm or kind), Cilium's `policy-cidr-match-mode`
+must include `nodes`. By default Cilium treats a node's address as the node
+(the `host` and `kube-apiserver` identities), not as a CIDR, so the ipBlock on
+`api_server_cidrs` never matches it, and no standard NetworkPolicy rule can
+select it. Without the setting, the Polaris bootstrap Job cannot store the
+catalog's credentials, the compute release times out and `terraform apply`
+fails. The agent then waits for those credentials and never starts. Spark
+Connect drivers reach the API server through the same kind of rule, so they
+would be denied too. Set it in Cilium's Helm values:
+
+```yaml
+policyCIDRMatchMode:
+  - nodes
+```
+
+That sets `policy-cidr-match-mode: nodes` in the `cilium-config` ConfigMap.
+Restart the Cilium agents afterwards
+(`kubectl -n kube-system rollout restart daemonset/cilium`). To check the
+current setting (it prints `nodes` when set, nothing by default):
+
+```bash
+kubectl -n kube-system get configmap cilium-config \
+  -o jsonpath='{.data.policy-cidr-match-mode}'
+```
+
+The setting applies to every CIDR rule in the cluster, not only this one: a
+node's address then matches any ipBlock that covers it. So list addresses,
+not node subnets, in `api_server_cidrs`, `object_store_cidrs` and any other
+CIDR input, as above.
+
+We tested this on Cilium 1.19 with the API server on a node. Without the
+setting, Cilium dropped connections to the API server from the bootstrap Job
+and from a pod with the agent's labels ("Policy denied"). With it, the same
+install passed. A managed control plane, whose API server runs off your
+nodes, does not need it.
 
 Only the pods that read and write table data may reach the object store
 (see "Egress" above).
