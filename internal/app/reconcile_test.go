@@ -277,6 +277,26 @@ func TestWatchTick_WatchErrReturnsDone(t *testing.T) {
 	}
 }
 
+// With the context cancelled and the watch already ended, both select cases
+// are ready and Go picks one at random; every pick must report the cancel.
+func TestWatchTick_WatchEndedAfterCancelReturnsCtxErr(t *testing.T) {
+	r := newReconciler(&mockSpecStore{}, &mockWorkload{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, watchResult := range []error{nil, errors.New("read: connection reset")} {
+		for i := 0; i < 100; i++ {
+			watchErr := make(chan error, 1)
+			watchErr <- watchResult
+
+			done, err := r.watchTick(ctx, watchErr, nil, nil)
+			if !done || !errors.Is(err, context.Canceled) {
+				t.Fatalf("watch ended with %v: watchTick = (%v, %v), want (true, context.Canceled)", watchResult, done, err)
+			}
+		}
+	}
+}
+
 func TestWatchTick_ResyncTriggersReconcileAndContinues(t *testing.T) {
 	store := &mockSpecStore{spec: domain.ClusterSpec{Warehouses: []domain.WarehouseSpec{{ID: "abc123"}}}}
 	wl := &mockWorkload{warehousePhases: map[string]clusterspec.Phase{"abc123": clusterspec.PhaseStopped}}
