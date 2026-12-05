@@ -222,6 +222,29 @@ Polaris principal, which Trino needs to initialise the catalog, holds no
 grants: the data plane's bootstrap revokes any it finds on every install and
 upgrade.
 
+What reaches Polaris as the user, precisely. Every catalog call a query
+makes carries that query's user's token: listing schemas, tables and views,
+loading a table with its storage credentials, loading a view, and creating,
+committing to, renaming and dropping tables and views. Trino keeps a
+separate catalog session for each query, named by the user and the query,
+so no query uses the token of another, not even an earlier query of the
+same user, and a table loaded from Polaris is kept for that query alone. Three
+kinds of call carry no user's token. The catalog's start-up authenticates
+as the warehouse principal and reads only the catalog's configuration. A
+definer view's body is run with no token (see below). A Trino worker renews
+a table's storage credentials as the warehouse principal (see vended
+credentials below). Token refresh is turned off, so the user's token is
+never swapped for another identity partway through a query. All three, and
+any future Trino release that falls back to the catalog's own credential
+when a query has no token, rest on the same defence: the warehouse principal
+holds no grants, so Polaris refuses whatever it asks for. **Never grant that
+principal anything**, including a future privilege that marks an engine as
+trusted: every call above would then read as the warehouse, with no user's
+grants applied. The `sql-access` journey reads Polaris's own access log to
+check that each catalog call a user's query makes reaches Polaris under that
+user's principal and never the warehouse's, and that Polaris refuses the
+warehouse principal's credential on the same tables.
+
 Views follow the same rule. A view created with `SECURITY INVOKER` runs
 with the reader's token, so through it a reader sees exactly what their own
 grants let them read directly, and anyone whose grants cover the view and
