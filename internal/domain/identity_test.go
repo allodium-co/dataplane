@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -390,13 +391,17 @@ func TestDeriveSparkConnectAuth_DriverCannotTakeTokens(t *testing.T) {
 	}
 }
 
-// TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced covers login-provenance surfacing: the
-// idp_alias/amr login-provenance claims a control-plane-issued token may carry
-// are surfaced into the sidecar's access log via Envoy's
-// payload_in_metadata + DYNAMIC_METADATA access log formatter, but never
-// consulted by jwt_authn's own accept/reject "requires" rule — so a token
-// without the claim (e.g. any older token) still authenticates.
-func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
+// TestDeriveSparkConnectAuth_AccessLogNamesCaller covers what the sidecar's
+// access log records of the verified token: the caller's preferred_username
+// and sub, which are the only truthful record of who used a cluster since
+// Spark Connect takes its user_id from the client, and the idp_alias/amr
+// login-provenance claims a control-plane-issued token may carry. All four
+// come from Envoy's payload_in_metadata through the DYNAMIC_METADATA
+// formatter, and the log carries nothing else: no other claim, no request
+// header, never the token. None is consulted by jwt_authn's accept/reject
+// "requires" rule, so a token without a claim (e.g. any older token) still
+// authenticates.
+func TestDeriveSparkConnectAuth_AccessLogNamesCaller(t *testing.T) {
 	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x", "")
 	if err != nil {
 		t.Fatal(err)
@@ -414,27 +419,35 @@ func TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced(t *testing.T) {
 		t.Errorf("provider must set payload_in_metadata so claims are available to the access log, got %v", provider["payload_in_metadata"])
 	}
 
-	// ...and the access log format reads idp_alias/amr back out of that metadata.
+	// ...and the access log reads exactly these claims back out of that
+	// metadata, beside the request's outcome and timing. The whole map is
+	// pinned: a further field would be another claim, the whole payload, a
+	// request header such as authorization, or the token itself.
 	accessLogs, ok := hcm["access_log"].([]any)
-	if !ok || len(accessLogs) == 0 {
-		t.Fatal("expected at least one access_log entry surfacing login provenance")
+	if !ok || len(accessLogs) != 1 {
+		t.Fatalf("want exactly one access_log entry, got %v", hcm["access_log"])
 	}
 	jsonFormat := accessLogs[0].(map[string]any)["typed_config"].(map[string]any)["log_format"].(map[string]any)["json_format"].(map[string]any)
-	for claim, want := range map[string]string{
-		"idp_alias": "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:idp_alias)%",
-		"amr":       "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:amr)%",
-	} {
-		if got := jsonFormat[claim]; got != want {
-			t.Errorf("access log field %q = %q, want %q", claim, got, want)
-		}
+	want := map[string]any{
+		"start_time":         "%START_TIME%",
+		"response_code":      "%RESPONSE_CODE%",
+		"response_flags":     "%RESPONSE_FLAGS%",
+		"duration_ms":        "%DURATION%",
+		"preferred_username": "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:preferred_username)%",
+		"sub":                "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:sub)%",
+		"idp_alias":          "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:idp_alias)%",
+		"amr":                "%DYNAMIC_METADATA(envoy.filters.http.jwt_authn:jwt_payload:amr)%",
+	}
+	if !reflect.DeepEqual(jsonFormat, want) {
+		t.Errorf("access log json_format = %v\nwant exactly %v", jsonFormat, want)
 	}
 
 	// Non-enforcement: the "requires" rule only names the provider, never a
-	// claim — a request lacking idp_alias/amr is not rejected for that reason.
+	// claim — a request lacking any logged claim is not rejected for that reason.
 	rules := hcm["http_filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)["rules"].([]any)
 	requires := rules[0].(map[string]any)["requires"].(map[string]any)
 	if len(requires) != 1 || requires["provider_name"] != "tenant" {
-		t.Errorf("requires rule must only gate on provider_name (never idp_alias/amr): %v", requires)
+		t.Errorf("requires rule must only gate on provider_name (never a logged claim): %v", requires)
 	}
 }
 

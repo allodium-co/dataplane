@@ -23,6 +23,7 @@ const (
 	otherIssuer   = "https://kc.spark-auth-check.local/realms/other-tenant"
 	otherAudience = "spark-other-tenant"
 	checkSubject  = "spark-auth-check-user"
+	checkUsername = "spark-auth-check@example.com"
 )
 
 // signingKey is an RSA key and the kid its tokens name in their header.
@@ -79,11 +80,12 @@ func (c claims) payload() map[string]any {
 		iat = exp.Add(-tokenLifetime)
 	}
 	return map[string]any{
-		"iss": c.issuer,
-		"aud": c.audience,
-		"sub": checkSubject,
-		"iat": iat.Unix(),
-		"exp": exp.Unix(),
+		"iss":                c.issuer,
+		"aud":                c.audience,
+		"sub":                checkSubject,
+		"preferred_username": checkUsername,
+		"iat":                iat.Unix(),
+		"exp":                exp.Unix(),
 	}
 }
 

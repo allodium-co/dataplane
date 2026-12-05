@@ -15,6 +15,8 @@
 # container sees no Envoy hot-restart socket, and a valid
 # request reaches the upstream without its authorization header, shown by a
 # copy of the driver's auth-proxy with a recorder in Spark Connect's place.
+# The driver's auth-proxy access log must name the caller by the token's
+# preferred_username and sub, and log neither the token nor other claims.
 # One driver at a time, no executors; the test deletes its
 # namespace, and this script deletes it again if the test is killed first.
 #
