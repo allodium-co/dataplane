@@ -9,7 +9,11 @@
 # The Connect server is started via sbin/start-connect-server.sh which
 # reads spark-defaults.conf for catalog / S3 configuration.
 
-FROM apache/spark:4.1.0
+# 4.1.4 is the floor: before it, the Spark Connect Config RPC hands any
+# client the settings spark.redaction.regex marks secret, the catalog
+# credential and object-store keys among them, through spark.conf.get.
+# internal/executor/spark_image_test.go enforces it.
+FROM apache/spark:4.1.4
 
 USER root
 
@@ -58,7 +62,7 @@ RUN apt-get update -qq && \
 # Install all PySpark Connect runtime dependencies in one shot.
 # pyspark[connect] pulls pandas, pyarrow, grpcio, grpcio-status, protobuf,
 # google-auth and their transitive requirements at the correct versions.
-RUN pip3 install --no-cache-dir "pyspark[connect]==4.1.0"
+RUN pip3 install --no-cache-dir "pyspark[connect]==4.1.4"
 
 ENV SPARK_HOME=/opt/spark
 

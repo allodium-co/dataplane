@@ -17,7 +17,7 @@ name: Publish Spark Connect image
 #   - spark-<spark ver>   — a convenience tag keyed to the upstream Spark
 #     version baked into the image (parsed from the Dockerfile's
 #     `FROM apache/spark:<ver>` line, not hard-coded — it moves independently
-#     of our release semver, e.g. 4.1.0 today though the local dev tag still
+#     of our release semver, e.g. 4.1.4 today though the local dev tag still
 #     says 4.0.0). This tag DOES move: every release that still bundles the
 #     same Spark version overwrites it, so it always points at our latest
 #     build for that Spark version. Never pin to it in production.

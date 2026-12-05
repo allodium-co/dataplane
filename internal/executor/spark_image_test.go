@@ -3,6 +3,7 @@ package executor
 import (
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -80,6 +81,32 @@ func TestSparkImage_IcebergRuntimeMatchesSparkMinor(t *testing.T) {
 	}
 	if got, want := rt[1]+"."+rt[2], sparkMinor(img.sparkVersion); got != want {
 		t.Errorf("Iceberg runtime is built for Spark %s but the base image is Spark %s", got, img.sparkVersion)
+	}
+}
+
+// TestSparkImage_ConfigRPCWithholdsRedactedSettings pins the base image at or
+// above the first Spark release whose Spark Connect Config RPC withholds the
+// settings spark.redaction.regex matches. Below it, any client of a cluster
+// reads the catalog credential and the object-store keys the driver holds
+// with spark.conf.get, without running any code on the cluster.
+func TestSparkImage_ConfigRPCWithholdsRedactedSettings(t *testing.T) {
+	img := loadSparkImage(t)
+	floor := [3]int{4, 1, 4}
+	var got [3]int
+	for i, p := range strings.Split(img.sparkVersion, ".") {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			t.Fatalf("Spark version %q: %v", img.sparkVersion, err)
+		}
+		got[i] = n
+	}
+	for i := range got {
+		if got[i] != floor[i] {
+			if got[i] < floor[i] {
+				t.Errorf("base image is Spark %s, whose Config RPC returns redacted settings; want 4.1.4 or later", img.sparkVersion)
+			}
+			return
+		}
 	}
 }
 
