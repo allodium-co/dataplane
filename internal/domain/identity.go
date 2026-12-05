@@ -501,13 +501,21 @@ func jwksCluster(host string, port int, caFile string) map[string]any {
 // Connect server on 127.0.0.1:upstreamPort over HTTP/2. A request with no
 // token, an expired token, or a token whose iss/aud/signature does not match
 // is rejected by Envoy before it can reach Spark Connect (fail-closed).
+//
+// The driver Envoy fronts runs users' code, and every container in the pod
+// shares its network namespace, so the bootstrap gives that code nothing to
+// take: the verified token is stripped before the request goes upstream, and
+// there is no admin interface for it to reach.
 func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, upstreamPort int) map[string]any {
 	provider := map[string]any{
 		"issuer":    issuer,
 		"audiences": []string{audience},
-		// Forward the token upstream so Spark Connect still sees the caller's
-		// bearer credential; Envoy has already validated it.
-		"forward": true,
+		// Strip the token once it verifies. The driver runs users' code, so a
+		// token that reached it could be read by another user's code on the
+		// same cluster and replayed against the catalog as its owner. Spark
+		// Connect never needs it: it does not authenticate callers, and Envoy
+		// already has.
+		"forward": false,
 		"from_headers": []map[string]any{
 			{"name": "authorization", "value_prefix": "Bearer "},
 		},
@@ -588,13 +596,13 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 	if keys.cluster != nil {
 		clusters = append(clusters, keys.cluster)
 	}
+	// No admin block. Envoy's admin interface is unauthenticated, and a TCP
+	// address, loopback included, is reachable from every container in the
+	// pod: code on the driver could POST /quitquitquit to stop the
+	// auth-proxy and bind its listen port itself, receiving every caller's
+	// token, or raise the log level until request headers are logged. The
+	// probes are tcpSocket on listenPort, so nothing needs it.
 	return map[string]any{
-		// Admin bound to loopback only — never exposed on the pod network.
-		"admin": map[string]any{
-			"address": map[string]any{
-				"socket_address": map[string]any{"address": "127.0.0.1", "port_value": 9901},
-			},
-		},
 		"static_resources": map[string]any{
 			"listeners": []map[string]any{{
 				"name": "spark_connect_listener",

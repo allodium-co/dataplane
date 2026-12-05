@@ -127,9 +127,13 @@ it is Spark's catalog client, and it runs your users' code too: a Python
 UDTF's `analyze` method or a streaming `foreachBatch` function runs in a
 Python process on the driver. Code running there can read the Spark
 principal's credential and act as that principal, which shares nothing
-between users that Spark doesn't already (see below). And if it gets hold of
-another user's access token, it can present it to Polaris without the proof,
-the management API included. This is a known gap, not a guarantee.
+between users that Spark doesn't already (see below). It never sees the
+tokens of the users it serves: the driver's auth-proxy verifies each
+caller's token and removes it before the request reaches Spark Connect, and
+it has no admin interface through which code in the pod could stop it and
+take over its port. If that code gets hold of another user's access token
+some other way, it can present it to Polaris without the proof, the
+management API included. This is a known gap, not a guarantee.
 
 The query-log Collector accepts the coordinators' posts without
 authentication, so a pod that could reach it could forge audit records. A
