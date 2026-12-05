@@ -52,8 +52,9 @@ not by a promise to behave:
   forward query data, catalog metadata, grants, or storage credentials.
 - **Data access is authorized by tokens our sign-in service issues**, one
   audience per workspace, each DPoP-bound to a key the user's browser holds,
-  and verified in the data plane. Your IdP authenticates the user at sign-in;
-  the data plane does not trust your IdP directly. What that asks you to trust
+  and verified in the data plane. When you connect your IdP, it authenticates
+  the user at sign-in; either way, the data plane does not trust your IdP
+  directly. What that asks you to trust
   us with is set out in
   [What you trust us with: who issues data-plane tokens](#what-you-trust-us-with-who-issues-data-plane-tokens).
 
@@ -696,10 +697,14 @@ the data plane accepts. This section says what follows from that.
 
 ### The chain as built
 
-- **Your IdP authenticates the user.** Our sign-in service keeps one realm
-  per tenant, and that realm brokers the sign-in: your IdP vouches for the
-  user to the realm, and the realm signs the user in. No token from your IdP
-  reaches the data plane.
+- **The realm signs the user in.** Our sign-in service keeps one realm per
+  tenant. When you connect your IdP, the realm brokers the sign-in to it:
+  your IdP vouches for the user to the realm, and the realm signs the user
+  in. The realm also holds password sign-ins of its own: the first account
+  admin it issues when your tenant is approved, every user until you require
+  sign-in through your IdP, and, once you do, an operator break-glass, which
+  turns password sign-in back on for an account admin for a limited time and
+  is audited. No token from your IdP reaches the data plane.
 - **The control plane exchanges the session for a data-plane token.** The
   workspace's browser generates a DPoP key it can't export. The control
   plane exchanges the user's realm session for an access token with this one
@@ -738,6 +743,8 @@ If the control plane were compromised, or we acted against you, it could:
   any groups and roles, catalog admin and `workspace_admin` included, for any
   of the tenant's workspaces. DPoP doesn't prevent it: the control plane
   binds such a token to a key of its own.
+- **Turn password sign-in back on**, as the break-glass does, and sign in
+  as a realm user without your IdP.
 - **Change a user's realm groups**, which needs no forged token at all. The
   user's next token carries the new groups, and the gateway gives their
   principal the matching roles, catalog admin included.
@@ -769,9 +776,11 @@ only its confidentiality.
   with a table load, refuses the catalog endpoints that hand out storage
   access or a principal's credentials, and never forwards to Polaris's token
   endpoint. With vended credentials, the default, the warehouses hold no
-  object-store key. The bucket-wide key is held by Spark, which nothing
-  outside its namespace reaches, and in catalog-only mode by the warehouses,
-  which use it to read files for each query.
+  object-store key. The bucket-wide key is held by Polaris, which uses it to
+  issue scoped credentials and is reached only through the gateway's
+  filtered catalog host and from inside the data plane; by Spark, which
+  nothing outside its namespace reaches; and in catalog-only mode by the
+  warehouses, which use it to read files for each query.
 - **Detection is limited.** Its queries run as the user its token names, so
   your query log records them under that user's subject, where they look
   like the user's own. A catalog grant change through the gateway is not a
