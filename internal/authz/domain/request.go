@@ -347,8 +347,18 @@ func challenge(reason Reason, cfg Config) string {
 // credential survives, whatever its name. It is set on every allowed request,
 // whatever the host: one that is not a warehouse ignores it, and it carries
 // nothing the request's Authorization header does not.
+//
+// Trino's trace token is set to the token's sub, for the query log. Trino
+// runs a query as the token's username, and its query-completed event names
+// nothing else about who sent it, but a username can change and can later
+// belong to someone else, so the log keys a user's own queries on the sub,
+// which it reads from the event's trace token. Only the gateway may set it,
+// like the extra credential, so a user cannot file a query under another
+// user's sub; a token without a sub strips the header instead. The sub is
+// not a secret, and SQL cannot read the trace token, so current_user stays
+// the only identity a query sees.
 func Allow(token AccessToken) Decision {
-	return Decision{
+	d := Decision{
 		Allow:   true,
 		Subject: token.Subject,
 		SetHeaders: map[string]string{
@@ -361,7 +371,17 @@ func Allow(token AccessToken) Decision {
 			"x-trino-original-user",
 		},
 	}
+	if token.Subject != "" {
+		d.SetHeaders[trinoTraceTokenHeader] = token.Subject
+	} else {
+		d.RemoveHeaders = append(d.RemoveHeaders, trinoTraceTokenHeader)
+	}
+	return d
 }
+
+// trinoTraceTokenHeader is the header Trino records as a query's trace
+// token, in its query events.
+const trinoTraceTokenHeader = "x-trino-trace-token" //nolint:gosec // a header name, not a credential value
 
 // trinoExtraCredentialHeader carries Trino's per-query extra credentials as
 // comma-separated name=value pairs. The gateway's value is a single pair, and

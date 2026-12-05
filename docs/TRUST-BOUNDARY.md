@@ -194,8 +194,7 @@ the origin, as it does for a warehouse, and forwards one read-only path and
 nothing else; CORS admits the workspace's origin alone, with credentials
 off. The reader verifies the forwarded token again against the issuer's
 keys and decides from the token alone whose queries it may return: the
-caller's own, matched on the token's subject, which is the user Trino ran
-the query as, or every user's when the token's `allodium_roles` claim names
+caller's own, matched on the token's subject, or every user's when the token's `allodium_roles` claim names
 `workspace_admin`. No filter, cursor or header widens that, and every page
 is bounded in size and time span. NetworkPolicies isolate the reader's pods:
 only the gateway's pods may reach it, and it may reach only Postgres, the
@@ -210,6 +209,15 @@ history of every workspace of the tenant.
 
 With warehouse authentication on, which the Terraform module always sets
 up, a warehouse runs each query as the user its token names, and no one else.
+Trino takes that user's name from the token's `preferred_username`, the
+username a user can't change themselves: their email for a password user,
+or their login at your identity provider, normally the UPN. It is what
+`current_user` returns, so it is what your row rules compare against; a token
+without one is refused. The query log records each query under that name and
+under the token's subject, which the gateway hands Trino as the query's trace
+token, and a user's own history is matched on the subject, so it stays theirs
+when their username changes, and doesn't pass to a later user who gets the
+same name.
 The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
 another user. Apart from that, and from shutting a node down, Trino allows
@@ -824,7 +832,7 @@ only its confidentiality.
   nothing outside its namespace reaches; and in catalog-only mode by the
   warehouses, which use it to read files for each query.
 - **Detection is limited.** Its queries run as the user its token names, so
-  your query log records them under that user's subject, where they look
+  your query log records them under that user's name and subject, where they look
   like the user's own. A catalog grant change through the gateway is not a
   query and never reaches the query log. It leaves the verifier's decision
   log line, which names the subject, the method and the catalog host but not

@@ -456,6 +456,14 @@ func TestReceiverKeepsARealRecordBesideAForgedOne(t *testing.T) {
 		requireKeys(t, storedKey(id, warehouse, "SELECT forged"), storedKey(id, warehouse, text))
 	})
 
+	t.Run("the same query under another subject", func(t *testing.T) {
+		truncateRecords(t)
+		other := withAttribute(selectRecord(), "user.id", str("another-subject"))
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(other)))
+		requireEmptyResponse(t, protoGzip, export(t, srv, protoGzip, request(selectRecord())))
+		requireKeys(t, storedKey(id, warehouse, text), storedKey(id, warehouse, text))
+	})
+
 	t.Run("the same query with another end time", func(t *testing.T) {
 		truncateRecords(t)
 		later := withAttribute(selectRecord(), "trino.query.end_time", str("2026-11-29T10:15:31.457Z"))

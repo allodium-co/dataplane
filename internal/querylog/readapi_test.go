@@ -22,6 +22,8 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/jackc/pgx/v5"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	logspb "go.opentelemetry.io/proto/otlp/logs/v1"
 
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/pgtest"
@@ -291,6 +293,130 @@ func TestReadAPIShowsAnAdminEveryonesQueries(t *testing.T) {
 	}
 }
 
+// Subjects as the issuer writes them, unlike any username.
+const (
+	aliceSub   = "7d6f2b0e-5a41-4c1e-9b3a-a11ce0000001"
+	bobSub     = "7d6f2b0e-5a41-4c1e-9b3a-b0b000000002"
+	mallorySub = "7d6f2b0e-5a41-4c1e-9b3a-3a1100000003"
+)
+
+// queryEvent is a query-completed event as the Collector maps it, with
+// Trino's user as userName and, when the query came through the gateway
+// with a trace token, the token's sub as userID; an empty userID leaves
+// user.id out, as on events recorded before Trino ran queries as the
+// username.
+func queryEvent(id, userName, userID string) *logspb.LogRecord {
+	rec := withAttribute(selectRecord(), "trino.query.id", str(id))
+	rec = withAttribute(rec, "user.name", str(userName))
+	var sub *commonpb.AnyValue
+	if userID != "" {
+		sub = str(userID)
+	}
+	return withAttribute(rec, "user.id", sub)
+}
+
+// historyServer is a fresh store holding events, delivered by the Collector
+// through the real receiver and writer, and the read API over it.
+func historyServer(t *testing.T, events ...*logspb.LogRecord) *httptest.Server {
+	t.Helper()
+	installStore(t)
+	requireEmptyResponse(t, protoGzip, export(t, receiverServer(t, writerPool(t)), protoGzip, request(events...)))
+	return readServer(t, pool(t, pgtest.Config(t, ReaderRole, readerPassword, Database)))
+}
+
+// sortedIDs are the page's query ids in sorted order: the events are
+// stored in one transaction, so they share a recorded_at.
+func sortedIDs(p Page) []string {
+	out := ids(p)
+	slices.Sort(out)
+	return out
+}
+
+// Trino records a query's user as the username, and the gateway's trace
+// token as its subject, while rows stored before Trino ran queries as the
+// username hold the subject as the user. A user who is not an admin reads
+// their own queries of both kinds and nobody else's, and the filters the
+// workspace sends still find a user's queries by subject.
+func TestReadAPIShowsAUserTheirQueriesFromBeforeAndAfterTrinoRanThemAsTheUsername(t *testing.T) {
+	srv := historyServer(t,
+		queryEvent("alice-before", aliceSub, ""),
+		queryEvent("alice-after", "alice@acme.test", aliceSub),
+		queryEvent("bob-before", bobSub, ""),
+		queryEvent("bob-after", "bob@acme.test", bobSub),
+	)
+	alice := tokenFor(t, aliceSub, nil)
+	admin := adminToken(t)
+	both := []string{"alice-after", "alice-before"}
+	for _, tc := range []struct {
+		name, token, query, scope string
+		want                      []string
+	}{
+		{"alice, no filter", alice, "", "own", both},
+		{"alice by her username", alice, "user=alice%40acme.test", "own", []string{"alice-after"}},
+		{"alice naming bob's sub as the user", alice, "user=" + bobSub, "own", nil},
+		{"alice naming bob's sub as the subject", alice, "subject=" + bobSub, "own", nil},
+		{"alice naming bob's username", alice, "user=bob%40acme.test", "own", nil},
+		{"an admin, no filter", admin, "", "all", []string{"alice-after", "alice-before", "bob-after", "bob-before"}},
+		{"an admin naming alice's sub as the user", admin, "user=" + aliceSub, "all", both},
+		{"an admin naming alice's sub as the subject", admin, "subject=" + aliceSub, "all", both},
+		{"an admin naming alice's username", admin, "user=alice%40acme.test", "all", []string{"alice-after"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := requirePage(t, getQueries(t, srv, tc.token, tc.query))
+			if p.Scope != tc.scope {
+				t.Errorf("scope %q, want %s", p.Scope, tc.scope)
+			}
+			want := tc.want
+			if want == nil {
+				want = []string{}
+			}
+			if got := sortedIDs(p); !slices.Equal(got, want) {
+				t.Errorf("query ids %q, want %q", got, want)
+			}
+		})
+	}
+
+	t.Run("each record names its subject, null where none was recorded", func(t *testing.T) {
+		r := getQueries(t, srv, alice, "")
+		requirePage(t, r)
+		var got struct {
+			Queries []map[string]any `json:"queries"`
+		}
+		if err := json.Unmarshal(r.body, &got); err != nil {
+			t.Fatal(err)
+		}
+		subjects := map[string]any{}
+		for _, q := range got.Queries {
+			subjects[q["query_id"].(string)] = q["subject"]
+		}
+		want := map[string]any{"alice-after": aliceSub, "alice-before": nil}
+		if diff := mapDiff(subjects, want); diff != "" {
+			t.Errorf("subjects differ:\n%s", diff)
+		}
+	})
+}
+
+// A row with a subject is its subject's alone: a user name that equals
+// someone's sub does not make the row theirs.
+func TestReadAPINeverGivesAUserARowByAUsernameEqualToTheirSub(t *testing.T) {
+	srv := historyServer(t,
+		queryEvent("alice-after", "alice@acme.test", aliceSub),
+		queryEvent("mallory-named-as-alice", aliceSub, mallorySub),
+	)
+	for _, tc := range []struct {
+		name, token, query string
+	}{
+		{"alice", tokenFor(t, aliceSub, nil), ""},
+		{"an admin asking for alice's subject", adminToken(t), "subject=" + aliceSub},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sortedIDs(requirePage(t, getQueries(t, srv, tc.token, tc.query))); !slices.Equal(got, []string{"alice-after"}) {
+				t.Errorf("query ids %q, want only alice's", got)
+			}
+		})
+	}
+}
+
 // Nothing but the role claim makes a caller an admin, and a role claim the
 // reader cannot read refuses the token rather than demoting it.
 func TestReadAPINeverMakesAnAdminOtherwise(t *testing.T) {
@@ -478,10 +604,10 @@ func TestReadAPIReturnsEveryColumn(t *testing.T) {
 	w := pgtest.MustConnect(t, WriterRole, writerPassword, Database)
 	at := base.Add(-30 * time.Second)
 	if _, err := w.Exec(t.Context(), `INSERT INTO query_log.records (recorded_at, query_id, db_system, query_text,
-  operation, namespace, user_name, warehouse_id, query_state, query_type, severity, error_type, status_code,
+  operation, namespace, user_name, user_id, warehouse_id, query_state, query_type, severity, error_type, status_code,
   error_message, started_at, ended_at, returned_rows, output_bytes, read_rows, read_bytes, written_rows,
   written_bytes, tables_read, tables_written, tables_read_truncated, attributes) VALUES
-  ($1, 'd-01', 'trino', 'INSERT INTO t SELECT 1', 'INSERT', 'iceberg.sales', 'dave', 'wh-3', 'FAILED', 'INSERT',
+  ($1, 'd-01', 'trino', 'INSERT INTO t SELECT 1', 'INSERT', 'iceberg.sales', 'dave@acme.test', 'dave', 'wh-3', 'FAILED', 'INSERT',
    'ERROR', 'USER_ERROR', 'TABLE_NOT_FOUND', 'Table t does not exist', '2026-11-29T10:00:00.5Z',
    '2026-11-29T10:00:02Z', 1, 2, 3, 4, 5, 6, '{iceberg.sales.a}', '{iceberg.sales.t}', true,
    '{"log": {"secret": "x"}}')`, at); err != nil {
@@ -497,7 +623,7 @@ func TestReadAPIReturnsEveryColumn(t *testing.T) {
 		t.Fatalf("page %s: %v", r.body, err)
 	}
 	want := map[string]any{
-		"query_id": "d-01", "user": "dave", "warehouse_id": "wh-3", "query_text": "INSERT INTO t SELECT 1",
+		"query_id": "d-01", "user": "dave@acme.test", "subject": "dave", "warehouse_id": "wh-3", "query_text": "INSERT INTO t SELECT 1",
 		"state": "FAILED", "query_type": "INSERT", "operation": "INSERT", "namespace": "iceberg.sales",
 		"error_type": "USER_ERROR", "error_code": "TABLE_NOT_FOUND", "error_message": "Table t does not exist",
 		"started_at": "2026-11-29T10:00:00.5Z", "ended_at": "2026-11-29T10:00:02Z",
@@ -515,7 +641,7 @@ func TestReadAPIReturnsEveryColumn(t *testing.T) {
 		Queries []map[string]any `json:"queries"`
 	}
 	_ = json.Unmarshal(mustJSON(t, p), &sparse)
-	for _, k := range []string{"query_type", "error_code", "started_at", "returned_rows", "tables_read"} {
+	for _, k := range []string{"subject", "query_type", "error_code", "started_at", "returned_rows", "tables_read"} {
 		if v, ok := sparse.Queries[0][k]; !ok || v != nil {
 			t.Errorf("%s = %v (present %v), want null", k, v, ok)
 		}
@@ -571,6 +697,9 @@ func TestReadAPIRefusesBadParameters(t *testing.T) {
 		{"empty user", "user=", "user"},
 		{"user too long", "user=" + long, "user"},
 		{"user holding NUL", "user=a%00b", "user"},
+		{"repeated subject", "subject=a&subject=a", "subject"},
+		{"empty subject", "subject=", "subject"},
+		{"subject too long", "subject=" + long, "subject"},
 		{"warehouse too long", "warehouse=" + long, "warehouse"},
 		{"empty warehouse", "warehouse=", "warehouse"},
 		{"status running", "status=running", "status"},

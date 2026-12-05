@@ -669,7 +669,7 @@ func sparkConnectCluster(upstreamPort int) map[string]any {
 //	http-server.authentication.jwt.key-file=<keyDir>/${KID}.pem   (static mode; or the jwks_uri in URI mode)
 //	http-server.authentication.jwt.required-issuer=<issuer>   (rejects a token whose iss differs)
 //	http-server.authentication.jwt.required-audience=<audience> (rejects a token minted for another context)
-//	http-server.authentication.jwt.principal-field=sub
+//	http-server.authentication.jwt.principal-field=preferred_username
 //	jwk.http-client.trust-store-path=<jwksTrustStorePath>   (URI mode, only when a path is given)
 //
 // The trust-store property belongs to the HTTP client Trino binds for JWK
@@ -677,6 +677,17 @@ func sparkConnectCluster(upstreamPort int) map[string]any {
 // rather than extends the default trust for that client, so the file must hold
 // every CA the JWKS endpoint's chain can terminate at: the system roots plus
 // the private bundle, never the bundle alone.
+//
+// The principal is the token's preferred_username, the user's username:
+// Trino runs the query as it, and SQL's current_user returns it, so it is
+// what a customer's row rules compare against. It is the email for a
+// password user and the upstream IdP's login, normally the UPN, for a
+// federated one, and a user cannot change it themselves. The sub, a
+// Keycloak ID, means nothing to a customer, and the email claim is not used
+// because a user can edit their own. A token without preferred_username
+// fails authentication: Trino's JWT authenticator finds no principal and
+// answers 401, so a token that names no username never runs a query under
+// some other name.
 //
 // required-issuer + required-audience are what make a structurally-valid JWT
 // from a *different* tenant/realm fail even though its signature might verify
@@ -713,7 +724,7 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 				"http-server.authentication.jwt.key-file":          jwksURI,
 				"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 				"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
-				"http-server.authentication.jwt.principal-field":   "sub",
+				"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
 			},
 			// KeyFiles and KeyDir remain zero — no static file to mount or embed.
 		}
@@ -737,12 +748,16 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 			"http-server.authentication.jwt.key-file":          strings.TrimSuffix(keyDir, "/") + "/" + trinoKeyIDPlaceholder + pemKeyFileSuffix,
 			"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 			"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
-			"http-server.authentication.jwt.principal-field":   "sub",
+			"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
 		},
 		KeyFiles: files,
 		KeyDir:   keyDir,
 	}, nil
 }
+
+// trinoPrincipalClaim is the token claim Trino takes as the user's name; see
+// DeriveTrinoJWTAuth for why it is the username.
+const trinoPrincipalClaim = "preferred_username"
 
 // trinoKeyIDPlaceholder is the token Trino replaces with the JWT header's `kid`
 // in http-server.authentication.jwt.key-file before loading the file. Trino's

@@ -34,8 +34,10 @@ const statementTimeout = "SET LOCAL statement_timeout = '10s'"
 type Scope struct {
 	// All is true only for a workspace admin.
 	All bool
-	// Subject is the caller's sub, which is Trino's user name. Unless All,
-	// every read has user_name = Subject ANDed in.
+	// Subject is the caller's sub, which the query log records as each
+	// query's user_id, and as its user_name on rows recorded before Trino
+	// ran queries as the username. Unless All, every read has
+	// ownedBy(Subject) ANDed in.
 	Subject string
 }
 
@@ -57,8 +59,15 @@ var errNoScope = errors.New("querylog: a read needs a subject or the all scope")
 // seconds of the query's end, except for records the Collector replayed
 // after an outage.
 type Filter struct {
-	// User and Warehouse match user_name and warehouse_id exactly.
-	User      string
+	// User matches user_name or user_id exactly, so a client may name a
+	// user by username or by subject: the workspace's pages name a user by
+	// subject, and must find that user's queries whichever column holds it.
+	// It never widens a read, since the scope is ANDed in on its own.
+	User string
+	// Subject matches the queries ownedBy it, as the own scope does, so an
+	// admin can ask for their own queries alone.
+	Subject string
+	// Warehouse matches warehouse_id exactly.
 	Warehouse string
 	// State matches query_state exactly: FINISHED or FAILED.
 	State string
@@ -136,6 +145,7 @@ func (c cursorJSON) cursor() (Cursor, error) {
 type QueryRecord struct {
 	QueryID             *string    `json:"query_id"`
 	User                *string    `json:"user"`
+	Subject             *string    `json:"subject"`
 	WarehouseID         *string    `json:"warehouse_id"`
 	QueryText           *string    `json:"query_text"`
 	State               *string    `json:"state"`
@@ -160,13 +170,13 @@ type QueryRecord struct {
 }
 
 // selectColumns are QueryRecord's columns in its field order.
-const selectColumns = "query_id, user_name, warehouse_id, query_text, query_state, query_type, operation, namespace, " +
+const selectColumns = "query_id, user_name, user_id, warehouse_id, query_text, query_state, query_type, operation, namespace, " +
 	"error_type, status_code, error_message, started_at, ended_at, recorded_at, returned_rows, output_bytes, " +
 	"read_rows, read_bytes, written_rows, written_bytes, tables_read, tables_written, tables_read_truncated"
 
 func scanRecord(row pgx.CollectableRow) (QueryRecord, error) {
 	var r QueryRecord
-	err := row.Scan(&r.QueryID, &r.User, &r.WarehouseID, &r.QueryText, &r.State, &r.QueryType, &r.Operation,
+	err := row.Scan(&r.QueryID, &r.User, &r.Subject, &r.WarehouseID, &r.QueryText, &r.State, &r.QueryType, &r.Operation,
 		&r.Namespace, &r.ErrorType, &r.ErrorCode, &r.ErrorMessage, &r.StartedAt, &r.EndedAt, &r.RecordedAt,
 		&r.ReturnedRows, &r.OutputBytes, &r.ReadRows, &r.ReadBytes, &r.WrittenRows, &r.WrittenBytes,
 		&r.TablesRead, &r.TablesWritten, &r.TablesReadTruncated)
@@ -239,10 +249,11 @@ func buildQuery(scope Scope, f Filter) (string, []any, error) {
 func whereClauses(scope Scope, f Filter, args *sqlArgs) []string {
 	conds := []string{"recorded_at >= " + args.bind(f.From), "recorded_at < " + args.bind(f.To)}
 	if !scope.All {
-		conds = append(conds, "user_name = "+args.bind(scope.Subject))
+		conds = append(conds, ownedBy(scope.Subject, args))
 	}
+	conds = append(conds, userClauses(f, args)...)
 	for _, eq := range []struct{ column, value string }{
-		{"user_name", f.User}, {"warehouse_id", f.Warehouse}, {"query_state", f.State},
+		{"warehouse_id", f.Warehouse}, {"query_state", f.State},
 	} {
 		if eq.value != "" {
 			conds = append(conds, eq.column+" = "+args.bind(eq.value))
@@ -254,6 +265,29 @@ func whereClauses(scope Scope, f Filter, args *sqlArgs) []string {
 	if f.After != nil {
 		conds = append(conds, "(recorded_at, coalesce(query_id, '')) < ("+
 			args.bind(f.After.RecordedAt)+", "+args.bind(f.After.QueryID)+")")
+	}
+	return conds
+}
+
+// ownedBy is the condition for the queries of the user whose sub is
+// subject. Rows recorded before Trino ran queries as the username have no
+// user_id and hold the sub in user_name; a row with a user_id is matched on
+// it alone, so a username that happens to equal someone's sub never makes
+// that user's row theirs.
+func ownedBy(subject string, args *sqlArgs) string {
+	sub := args.bind(subject)
+	return "(user_id = " + sub + " OR (user_id IS NULL AND user_name = " + sub + "))"
+}
+
+// userClauses are the conditions of the filters that name a user.
+func userClauses(f Filter, args *sqlArgs) []string {
+	var conds []string
+	if f.User != "" {
+		v := args.bind(f.User)
+		conds = append(conds, "(user_name = "+v+" OR user_id = "+v+")")
+	}
+	if f.Subject != "" {
+		conds = append(conds, ownedBy(f.Subject, args))
 	}
 	return conds
 }

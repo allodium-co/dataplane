@@ -111,7 +111,7 @@ func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
 		"http-server.authentication.jwt.key-file":          "/etc/trino/jwt/${KID}.pem",
 		"http-server.authentication.jwt.required-issuer":   "https://kc/realms/t1",
 		"http-server.authentication.jwt.required-audience": "trino-t1",
-		"http-server.authentication.jwt.principal-field":   "sub",
+		"http-server.authentication.jwt.principal-field":   "preferred_username",
 	}
 	for k, v := range want {
 		if auth.Properties[k] != v {

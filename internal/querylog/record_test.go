@@ -64,7 +64,8 @@ func unixNano(s string) uint64 {
 }
 
 // selectRecord is what the Collector's transform/trino processor makes of
-// a successful SELECT that read two tables.
+// a successful SELECT that read two tables, run through the gateway, which
+// sets the trace token user.id is taken from.
 func selectRecord() *logspb.LogRecord {
 	return &logspb.LogRecord{
 		TimeUnixNano:         unixNano("2026-11-29T10:15:31.456Z"),
@@ -81,6 +82,7 @@ func selectRecord() *logspb.LogRecord {
 			kv("trino.query.state", str("FINISHED")),
 			kv("trino.query.type", str("SELECT")),
 			kv("user.name", str("alice@example.com")),
+			kv("user.id", str("2f0c5c1e-alice")),
 			kv("allodium.warehouse.id", str("wh-7f3a")),
 			kv("trino.query.start_time", str("2026-11-29T10:15:30.123Z")),
 			kv("trino.query.end_time", str("2026-11-29T10:15:31.456Z")),
@@ -105,6 +107,7 @@ func selectRow() Row {
 		"query_state":           "FINISHED",
 		"query_type":            "SELECT",
 		"user_name":             "alice@example.com",
+		"user_id":               "2f0c5c1e-alice",
 		"warehouse_id":          "wh-7f3a",
 		"started_at":            time.Date(2026, 11, 29, 10, 15, 30, 123e6, time.UTC),
 		"ended_at":              time.Date(2026, 11, 29, 10, 15, 31, 456e6, time.UTC),
@@ -126,6 +129,8 @@ func selectRow() Row {
 
 // failedRecord is what the processor makes of a query Trino failed: an
 // ERROR record with the failure's code, name and message, and no tables.
+// It has no user.id, as an event Trino posts for a query without a trace
+// token.
 func failedRecord() *logspb.LogRecord {
 	return &logspb.LogRecord{
 		TimeUnixNano:         unixNano("2026-11-29T10:20:00.010Z"),
@@ -225,6 +230,8 @@ func TestRowFromAttributes(t *testing.T) {
 		logged any
 	}{
 		{"text", kv("user.name", str("alice")), "user_name", "alice", nil},
+		{"subject", kv("user.id", str("2f0c5c1e-alice")), "user_id", "2f0c5c1e-alice", nil},
+		{"subject that is an int", kv("user.id", i64(7)), "user_id", nil, int64(7)},
 		{"text that is an int", kv("trino.query.id", i64(7)), "query_id", nil, int64(7)},
 		{"int", kv("trino.query.read_bytes", i64(-1)), "read_bytes", int64(-1), nil},
 		{"int that is a string", kv("db.response.returned_rows", str("42")), "returned_rows", nil, "42"},
