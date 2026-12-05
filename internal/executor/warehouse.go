@@ -503,11 +503,19 @@ func (e *Executor) checkQueryLogWarehouseID(warehouseID string) error {
 // the extra credential "token", which the gateway sets to the user's verified
 // access token, as the bearer for the query's Polaris calls, so the user's own
 // grants decide what they read. oauth2.credential is the Trino principal,
-// which holds no grants: Trino uses it only to initialise the catalog. A query
-// without the user's token reaches Polaris with an unsigned token Polaris
-// refuses, so it fails rather than falling back to a shared identity. The
-// credential's value is never written here: Trino substitutes it from the pod
-// env, which whPodEnv sources from the catalog credentials Secret.
+// which holds no grants: Trino uses it only to initialise the catalog. A
+// catalog session without the user's token, such as a definer view's body
+// run under its owner's name, asks the token endpoint to exchange an unsigned
+// token naming that user. Polaris refuses, and the Iceberg client fails the
+// call rather than retrying with oauth2.credential, so nothing falls back to
+// a shared identity. The credential's value is never written here: Trino
+// substitutes it from the pod env, which whPodEnv sources from the catalog
+// credentials Secret.
+//
+// oauth2.server-uri stays unset, so the token endpoint is the catalog URI's
+// v1/oauth/tokens: Polaris's own. Pointed at an identity provider that
+// honoured that exchange, a definer view would run with the grants of
+// whichever owner it records, for every reader.
 //
 // Token refresh is off, so a query holds the user's token for every catalog
 // call it makes, and a call after that token expires fails rather than
