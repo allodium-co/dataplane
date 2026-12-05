@@ -128,6 +128,7 @@ func TestAllow(t *testing.T) {
 	wantSet := map[string]string{ //nolint:gosec // a test token, not a credential
 		"authorization":            "Bearer a.b.c",
 		"x-trino-extra-credential": "token=a.b.c",
+		"x-trino-trace-token":      "user-42",
 	}
 	if !maps.Equal(d.SetHeaders, wantSet) {
 		t.Fatalf("SetHeaders = %v, want %v", d.SetHeaders, wantSet)
@@ -141,6 +142,19 @@ func TestAllow(t *testing.T) {
 	want := []string{"dpop", "x-trino-user", "x-trino-original-user"}
 	if !slices.Equal(d.RemoveHeaders, want) {
 		t.Fatalf("RemoveHeaders = %v, want %v", d.RemoveHeaders, want)
+	}
+}
+
+// TestAllowWithoutSubjectStripsTraceToken: the query log files a query under
+// the trace token Trino records, so a token that names no sub must not let
+// the client's own trace token through.
+func TestAllowWithoutSubjectStripsTraceToken(t *testing.T) {
+	d := Allow(AccessToken{JKT: "k", raw: "a.b.c"})
+	if _, set := d.SetHeaders["x-trino-trace-token"]; set {
+		t.Fatalf("SetHeaders = %v sets a trace token for a token without a sub", d.SetHeaders)
+	}
+	if !slices.Contains(d.RemoveHeaders, "x-trino-trace-token") {
+		t.Fatalf("RemoveHeaders = %v, want the client's trace token stripped", d.RemoveHeaders)
 	}
 }
 

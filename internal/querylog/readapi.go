@@ -25,12 +25,13 @@ const QueriesPath = "/api/query-log/v1/queries"
 const readTimeout = 15 * time.Second
 
 // maxFilterBytes bounds a text filter's value. Longer is never a real user
-// name, warehouse id or search, and would only cost a scan.
+// name, subject, warehouse id or search, and would only cost a scan.
 const maxFilterBytes = 256
 
 // Caller is who sent a request, as their verified token says.
 type Caller struct {
-	// Subject is the token's sub, which is Trino's user name.
+	// Subject is the token's sub, which the query log records as the
+	// subject of each query the user ran.
 	Subject string
 	// Admin is true only for a workspace admin, who reads every user's
 	// queries.
@@ -196,6 +197,7 @@ type params struct {
 // the value is valid.
 var paramSetters = map[string]func(p *params, v string) bool{
 	"user":      func(p *params, v string) bool { p.User = v; return validFilterText(v) },
+	"subject":   func(p *params, v string) bool { p.Subject = v; return validFilterText(v) },
 	"warehouse": func(p *params, v string) bool { p.Warehouse = v; return validFilterText(v) },
 	"q":         func(p *params, v string) bool { p.Text = v; return validFilterText(v) },
 	"status":    setStatus,
