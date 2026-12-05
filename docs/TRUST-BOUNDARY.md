@@ -231,7 +231,9 @@ so no query uses the token of another, not even an earlier query of the
 same user, and a table loaded from Polaris is kept for that query alone. Three
 kinds of call carry no user's token. The catalog's start-up authenticates
 as the warehouse principal and reads only the catalog's configuration. A
-definer view's body is run with no token (see below). A Trino worker renews
+definer view's body is run with no token (see below): Trino asks Polaris to
+exchange an unsigned token naming the owner for a real one, Polaris refuses,
+and the body makes no catalog call at all. A Trino worker renews
 a table's storage credentials as the warehouse principal (see vended
 credentials below). Token refresh is turned off, so the user's token is
 never swapped for another identity partway through a query. All three, and
