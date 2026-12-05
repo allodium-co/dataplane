@@ -22,6 +22,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/pgtest"
 	"github.com/allodium-co/dataplane/internal/querylog"
 )
@@ -77,10 +78,11 @@ func libpqEnv(t *testing.T, cfg *pgx.ConnConfig) {
 
 // passwords are the store roles' passwords on a throwaway test server.
 var passwords = map[string]string{ //nolint:gosec // a throwaway test server's passwords
-	"QUERY_LOG_WRITER_PASSWORD":     "writer-pw",
-	"QUERY_LOG_READER_PASSWORD":     "reader-pw",
-	"QUERY_LOG_MAINTAINER_PASSWORD": "maintainer-pw",
-	"POLARIS_DB_PASSWORD":           "polaris-pw",
+	"QUERY_LOG_WRITER_PASSWORD":      "writer-pw",
+	"QUERY_LOG_READER_PASSWORD":      "reader-pw",
+	"QUERY_LOG_MAINTAINER_PASSWORD":  "maintainer-pw",
+	"POLARIS_DB_PASSWORD":            "polaris-pw",
+	"ACCESS_RULES_VERIFIER_PASSWORD": "access-rules-pw",
 }
 
 func TestSetupRefusesAMissingPassword(t *testing.T) {
@@ -93,6 +95,30 @@ func TestSetupRefusesAMissingPassword(t *testing.T) {
 	}
 	if code := run(t.Context(), []string{"setup"}, env, &bytes.Buffer{}); code != exitFailed {
 		t.Errorf("setup without a Polaris password: exit %d, want %d", code, exitFailed)
+	}
+}
+
+// Without the access-rule store's password, setup fails before it touches
+// either store, and says which variable is missing.
+func TestSetupRefusesAMissingAccessRulesPassword(t *testing.T) {
+	admin := pgtest.Admin(t)
+	admin.Database = ""
+	libpqEnv(t, admin)
+	env := func(k string) string {
+		if k == "ACCESS_RULES_VERIFIER_PASSWORD" {
+			return ""
+		}
+		return passwords[k]
+	}
+	if code := run(t.Context(), []string{"setup"}, env, &bytes.Buffer{}); code != exitFailed {
+		t.Errorf("setup without an access-rule password: exit %d, want %d", code, exitFailed)
+	}
+	// Nothing listens on port 1: an error naming the variable, not a
+	// connection error, shows setup never tried to connect.
+	t.Setenv("PGPORT", "1")
+	err := setup(t.Context(), querylog.SetupConfig{}, "")
+	if err == nil || err.Error() != "ACCESS_RULES_VERIFIER_PASSWORD is empty" {
+		t.Errorf("setup without an access-rule password: %v, want it to name the variable", err)
 	}
 }
 
@@ -175,6 +201,12 @@ func TestSubcommandsAsTheChartsRunThem(t *testing.T) {
 	var id string
 	if err := reader.QueryRow(ctx, "SELECT query_id FROM query_log.records").Scan(&id); err != nil || id != "q1" {
 		t.Errorf("stored query_id %q, %v; want q1", id, err)
+	}
+
+	verifier := pgtest.MustConnect(t, rulestore.VerifierRole, passwords["ACCESS_RULES_VERIFIER_PASSWORD"], rulestore.Database)
+	var n int
+	if err := verifier.QueryRow(ctx, "SELECT count(*) FROM access_rules.rules").Scan(&n); err != nil {
+		t.Errorf("the verifier reads the rules setup created: %v", err)
 	}
 }
 

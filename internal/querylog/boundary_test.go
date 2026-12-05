@@ -34,19 +34,21 @@ func allodium(deps []string) []string {
 }
 
 // The query-log service shares no code path with the agent. Its binary is
-// built from this package and the auth gateway's token verification
+// built from this package, the auth gateway's token verification
 // (internal/authz/domain and internal/authz/jwks), which it needs to check
-// the tokens the read API is called with, and from nothing else of the
-// repository or its sibling modules: none of the agent's packages and not
-// the control-plane contract. Neither of those two authz packages builds
-// from the agent's packages, and neither the agent nor the auth gateway
-// builds from this package or pgtest. Query text then never passes through
-// code the control-plane connection uses.
+// the tokens the read API is called with, and the access-rule store
+// (internal/authz/rulestore), whose database its setup creates, and from
+// nothing else of the repository or its sibling modules: none of the
+// agent's packages and not the control-plane contract. None of those three
+// authz packages builds from the agent's packages, and neither the agent
+// nor the auth gateway builds from this package or pgtest. Query text then
+// never passes through code the control-plane connection uses.
 func TestQueryLogSharesNoPackageWithTheAgent(t *testing.T) {
 	queryLog := allodium(deps(t, module+"/cmd/query-log"))
 	want := []string{
 		module + "/internal/authz/domain",
 		module + "/internal/authz/jwks",
+		module + "/internal/authz/rulestore",
 		module + "/internal/querylog",
 		module + "/cmd/query-log",
 	}
