@@ -277,17 +277,20 @@ The definer view rests instead on that refused exchange, and so on two
 conditions:
 
 1. **Polaris refuses the exchange.** Polaris exchanges only an access token
-   it issued and signed itself. The token Trino sends is unsigned, so
-   Polaris answers `invalid_request`. **Never let Polaris trust the
+   it issued and signed itself. The token Trino sends is typed as a plain
+   JWT, not an access token, and is unsigned, so Polaris answers
+   `invalid_request`. **Never let Polaris trust the
    warehouse to speak for users**, by token exchange or by a future
    privilege that marks an engine as trusted.
 2. **The exchange goes to Polaris.** The warehouse's catalog configuration
-   sets no `iceberg.rest-catalog.oauth2.server-uri`, so the client uses the
-   catalog's own token endpoint, `<catalog URI>/v1/oauth/tokens`, which is
-   Polaris. **Never point it at an identity provider or proxy** that would
-   honour the exchange. A unit test on the rendered catalog configuration
-   fails if the endpoint moves. Iceberg means to drop that default in a
-   future release, and then the setting must name Polaris's endpoint.
+   sets `iceberg.rest-catalog.oauth2.server-uri` to Polaris's own token
+   endpoint, `<catalog URI>/v1/oauth/tokens`. It is set rather than left to
+   the client's default because Polaris hands the catalog's properties to
+   the client as defaults, so without it whoever may edit the catalog in
+   Polaris could move the endpoint; the warehouse's setting takes
+   precedence. **Never point it at an identity provider or proxy** that
+   would honour the exchange. A unit test on the rendered catalog
+   configuration fails if the endpoint moves or is left unset.
 
 If either condition broke, a definer view's body would run with its owner's
 grants for every reader, and the owner is only a name the view records:

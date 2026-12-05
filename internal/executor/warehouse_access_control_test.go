@@ -352,18 +352,23 @@ func TestWarehouse_CatalogRunsAsTheQueryingUser(t *testing.T) {
 }
 
 // TestWarehouse_CatalogTokenEndpointIsPolaris checks, in every auth mode and
-// with and without vended credentials, that the lakehouse catalog's OAuth2
-// token endpoint is Polaris's own: the catalog URI's v1/oauth/tokens, which
-// the Iceberg client uses when oauth2.server-uri is unset.
+// with and without vended credentials, that the lakehouse catalog names
+// Polaris's own OAuth2 token endpoint, the catalog URI's v1/oauth/tokens, as
+// its oauth2.server-uri, and names it once.
 //
 // A definer view read by anyone but its owner runs under the owner's name
 // with no token, and the Iceberg client asks the token endpoint to exchange
 // an unsigned token naming that owner. Polaris refuses, so the view's body
 // fails closed. An endpoint that honoured the exchange would give the body a
 // token for whichever owner the view records, a name anyone who can write the
-// view may set, and every reader would read with that owner's grants.
+// view may set, and every reader would read with that owner's grants. Left
+// unset, the endpoint would come from the catalog's properties in Polaris
+// before the client's default, so the key must be set here. Any other line
+// mentioning server-uri fails too, since a Java properties file also accepts
+// "key: value" and "key value".
 func TestWarehouse_CatalogTokenEndpointIsPolaris(t *testing.T) {
 	const catalogURI = "http://polaris:8181/api/catalog"
+	const want = "iceberg.rest-catalog.oauth2.server-uri=" + catalogURI + "/v1/oauth/tokens"
 	cfgs := map[string]Config{
 		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds},
 		"auth static": authCfg(),
@@ -382,35 +387,16 @@ func TestWarehouse_CatalogTokenEndpointIsPolaris(t *testing.T) {
 				w := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
 				pre := whShortName(w.ID)
 				lakehouse := configMapData(t, e.buildWhConfigMap(w, pre, pre+"-config", auth))["lakehouse.properties"]
-				if got, want := catalogTokenEndpoint(t, lakehouse), catalogURI+"/v1/oauth/tokens"; got != want {
-					t.Errorf("the catalog's token endpoint is %q, want Polaris's own %q:\n%s", got, want, lakehouse)
+				var got []string
+				for _, line := range strings.Split(lakehouse, "\n") {
+					if strings.Contains(line, "server-uri") {
+						got = append(got, line)
+					}
+				}
+				if len(got) != 1 || got[0] != want {
+					t.Errorf("the catalog's token endpoint lines are %q, want exactly %q:\n%s", got, want, lakehouse)
 				}
 			})
 		}
 	}
-}
-
-// catalogTokenEndpoint returns the token endpoint the Iceberg REST client
-// derives from a Trino catalog file: oauth2.server-uri when set, otherwise
-// the catalog URI's v1/oauth/tokens. A key set twice fails the test, since
-// which value Trino keeps is not this test's to guess.
-func catalogTokenEndpoint(t *testing.T, properties string) string {
-	t.Helper()
-	const prefix = "iceberg.rest-catalog."
-	values := map[string]string{}
-	for _, line := range strings.Split(properties, "\n") {
-		key, value, ok := strings.Cut(line, "=")
-		if !ok || !strings.HasPrefix(key, prefix) {
-			continue
-		}
-		key = strings.TrimSpace(strings.TrimPrefix(key, prefix))
-		if _, dup := values[key]; dup {
-			t.Fatalf("%s%s is set more than once:\n%s", prefix, key, properties)
-		}
-		values[key] = strings.TrimSpace(value)
-	}
-	if uri, ok := values["oauth2.server-uri"]; ok {
-		return uri
-	}
-	return strings.TrimSuffix(values["uri"], "/") + "/v1/oauth/tokens"
 }
