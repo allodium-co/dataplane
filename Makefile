@@ -82,7 +82,8 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
 .PHONY: up-tenant down-tenant build-dataplane-images prune-dataplane-images \
         seed-data seed-polaris \
-        verify-agent-rbac verify-spark-connect-auth verify-egress-lockdown \
+        verify-agent-rbac verify-spark-connect-auth verify-spark-connect-config \
+        verify-egress-lockdown \
         verify-catalog-credentials verify-catalog-credentials-lockdown \
         verify-controlplane-egress \
         dp-deps dp-unit-test chart-registry push-local-charts \
@@ -262,6 +263,26 @@ verify-agent-rbac:
 verify-spark-connect-auth:
 	@test -n "$(TENANT)" || { echo "usage: make verify-spark-connect-auth TENANT=<name>" >&2; exit 1; }
 	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-spark-connect-auth.sh "$(TENANT)"
+
+# ---------------------------------------------------------------------------
+# verify-spark-connect-config — live check that Spark Connect's Config RPC
+#   (spark.conf.get / getAll) does not return the credentials the driver
+#   holds: with a valid tenant token, GetAll leaves out the catalog
+#   credential and object-store keys, GetOption returns them without a value,
+#   and Get does not return one. The catalog URI is the control that each
+#   answer is the driver's conf. Spark releases before 4.1.4 return the real
+#   values, so the check fails on their images.
+# The Spark and auth-proxy images come from the tenant's agent, so the tenant
+# must be installed; SPARK_IMAGE=<image> checks another Spark image. The check
+# runs in a namespace of its own, starts one Spark driver and no executors,
+# and deletes the namespace after.
+# KUBE_CONTEXT=<kind-context> picks a context other than the current one;
+# anything but kind-* is refused.
+# Requires: make up-tenant TENANT=<name> already done.
+# ---------------------------------------------------------------------------
+verify-spark-connect-config:
+	@test -n "$(TENANT)" || { echo "usage: make verify-spark-connect-config TENANT=<name>" >&2; exit 1; }
+	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-spark-connect-config.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-egress-lockdown — live T5 NetworkPolicy probe.
