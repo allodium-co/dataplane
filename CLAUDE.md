@@ -31,7 +31,7 @@ the same things.** A check added to one goes into the other, except the docker
 builds, which run only in CI.
 
 ```bash
-.claude/scripts/gate.sh             # all: go, helm, tf, py, lint (~30s)
+.claude/scripts/gate.sh             # all: go, helm, tf, py, rego, lint (~30s)
 .claude/scripts/gate.sh helm tf     # just the sections you touched
 ```
 
@@ -57,6 +57,10 @@ builds, which run only in CI.
 - **py** — `pytest` on `images/marimo/tests` (the tool image's identity
   sidecar and kernel helper), run by `uv` against
   `images/marimo/requirements-test.txt`, so nothing is installed globally.
+- **rego** — `opa fmt`, `opa check --strict` and `opa test` at 100% coverage
+  on `internal/executor/opa`, the policy every Trino warehouse coordinator
+  consults through its OPA sidecar. The gate uses the `opa` on `PATH`; CI pins
+  the version of the sidecar image, and the two pins move together.
 - **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
   `scripts/*.sh`.
 - **crap** (inside **go**) — [allodium-co/crap](https://github.com/allodium-co/crap),

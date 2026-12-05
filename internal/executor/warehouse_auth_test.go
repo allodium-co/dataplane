@@ -372,6 +372,14 @@ func TestWarehouseLifecycle_AuthOn_NoSecretRequests(t *testing.T) {
 				dep := postedName(t, body)
 				pods[dep] = true
 				for _, c := range deploymentContainers(t, body) {
+					// The coordinator's OPA sidecar is not a Trino node and
+					// gets no env at all.
+					if c.Name == whOPAContainerName {
+						if len(c.Env) != 0 {
+							t.Errorf("%s container %s has env %v, want none", dep, c.Name, c.Env)
+						}
+						continue
+					}
 					assertInternalSecretRef(t, dep, c, testTrinoInternalSecret.Name, testTrinoInternalSecret.Key)
 				}
 			}

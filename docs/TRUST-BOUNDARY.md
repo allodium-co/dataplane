@@ -222,7 +222,12 @@ The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
 another user. Apart from that, and from shutting a node down, Trino allows
 every operation, because what a user may read or write is decided in your
-Polaris catalog, not by a second policy in the engine.
+Polaris catalog, not by a second policy in the engine. That rule is a fixed
+policy, built into the agent, which Trino asks for every decision from an OPA
+sidecar inside the warehouse's coordinator pod. The sidecar receives the
+user's token with each request, so the policy can read the user's groups, but
+only over the pod's loopback; it logs no request, and when it cannot answer,
+Trino fails the query rather than run it unchecked.
 
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino

@@ -1,26 +1,76 @@
 package executor
 
 import (
+	"encoding/json"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// TestWarehouse_AccessControlOnCoordinator checks, in every auth mode and
-// worker mode, that the coordinator runs Trino's "default" system access
-// control, which refuses impersonation and allows everything else, and that it
-// mounts the file where Trino reads it (etc/access-control.properties). It
-// also checks that every config mount on any node refers to a key the
-// ConfigMap actually has, so a renamed key cannot leave a pod mounting an
-// empty file.
-func TestWarehouse_AccessControlOnCoordinator(t *testing.T) {
-	cfgs := map[string]Config{
+// wantAccessControl is the coordinator's access-control.properties, spelled
+// out rather than taken from the code under test, so any changed line fails
+// here: Trino's OPA plugin asking the loopback sidecar for each decision,
+// forwarding the user's token, logging no request, and leaving permission
+// management to the connector as "default" did.
+const wantAccessControl = "access-control.name=opa\n" +
+	"opa.policy.uri=http://127.0.0.1:8181/v1/data/allodium/trino/allow\n" +
+	"opa.policy.batched-uri=http://127.0.0.1:8181/v1/data/allodium/trino/batch\n" +
+	"opa.policy.row-filters-uri=http://127.0.0.1:8181/v1/data/allodium/trino/rowFilters\n" +
+	"opa.policy.batch-column-masking-uri=http://127.0.0.1:8181/v1/data/allodium/trino/batchColumnMasks\n" +
+	"opa.identity.extra-credentials-keys=token\n" +
+	"opa.log-requests=false\n" +
+	"opa.log-responses=false\n" +
+	"opa.allow-permission-management-operations=true\n"
+
+// wantOPAArgs is the sidecar's command line: the API on loopback only, the
+// probes' diagnostic listener, error-level logs and no decision log, so no
+// request body, which carries the token, is ever logged.
+var wantOPAArgs = []string{
+	"run", "--server",
+	"--addr=127.0.0.1:8181",
+	"--diagnostic-addr=0.0.0.0:8282",
+	"--log-level=error",
+	"--disable-telemetry",
+	"/etc/opa/policy/allodium.rego",
+	"/etc/opa/policy/data.json",
+}
+
+// acTestConfigs are the three auth modes a warehouse renders in.
+func acTestConfigs() map[string]Config {
+	return map[string]Config{
 		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds},
 		"auth static": authCfg(),
 		"auth uri":    authURICfg(),
 	}
-	for name, cfg := range cfgs {
+}
+
+// podContainers returns a rendered Deployment's pod containers.
+func podContainers(t *testing.T, dep map[string]any) []map[string]any {
+	t.Helper()
+	return podSpecOf(t, dep)["containers"].([]map[string]any)
+}
+
+// containerNames lists containers' names in order.
+func containerNames(containers []map[string]any) []string {
+	names := make([]string, 0, len(containers))
+	for _, c := range containers {
+		names = append(names, c["name"].(string))
+	}
+	return names
+}
+
+// TestWarehouse_AccessControlOnCoordinator checks, in every auth mode and
+// worker mode, that the coordinator runs Trino's OPA access control against
+// a sidecar in its own pod, mounted where Trino reads it
+// (etc/access-control.properties), and that workers get neither. It also
+// checks that every config mount of every container on any node refers to a
+// key the ConfigMap actually has, so a renamed key cannot leave a pod
+// mounting an empty file.
+func TestWarehouse_AccessControlOnCoordinator(t *testing.T) {
+	for name, cfg := range acTestConfigs() {
 		for _, mode := range []string{"", "static", "keda"} {
 			t.Run(name+"/"+orDef(mode, "none"), func(t *testing.T) {
 				e := newTestExecutor(cfg)
@@ -32,30 +82,204 @@ func TestWarehouse_AccessControlOnCoordinator(t *testing.T) {
 				pre := whShortName(w.ID)
 				data := configMapData(t, e.buildWhConfigMap(w, pre, pre+"-config", auth))
 
-				// Exactly this one line: "allow-all" would permit impersonation,
-				// and any other policy would make Trino a second policy store.
-				if got := data["access-control.properties"]; got != "access-control.name=default\n" {
-					t.Errorf("access-control.properties = %q, want exactly %q", got, "access-control.name=default\n")
+				if got := data["access-control.properties"]; got != wantAccessControl {
+					t.Errorf("access-control.properties =\n%s\nwant exactly\n%s", got, wantAccessControl)
+				}
+				if got := data["opa-policy.rego"]; got != whOPAPolicy || got == "" {
+					t.Errorf("opa-policy.rego is not the embedded policy verbatim:\n%s", got)
 				}
 
-				coord := coordVolumeMounts(t, e.buildWhCoordDeployment(w, pre, pre+"-config", auth))
+				coord := podContainers(t, e.buildWhCoordDeployment(w, pre, pre+"-config", auth))
+				if got := containerNames(coord); !reflect.DeepEqual(got, []string{"trino", "opa"}) {
+					t.Fatalf("coordinator containers = %v, want [trino opa]", got)
+				}
 				var mountedAt []string
-				for _, m := range coord {
+				for _, m := range coord[0]["volumeMounts"].([]map[string]any) {
 					if m["subPath"] == "access-control.properties" {
 						mountedAt = append(mountedAt, m["mountPath"].(string))
 					}
 				}
 				if len(mountedAt) != 1 || mountedAt[0] != "/etc/trino/access-control.properties" {
-					t.Errorf("coordinator mounts access-control.properties at %v, want [/etc/trino/access-control.properties]", mountedAt)
+					t.Errorf("trino mounts access-control.properties at %v, want [/etc/trino/access-control.properties]", mountedAt)
+				}
+				assertOPASidecar(t, coord[1])
+				for _, c := range coord {
+					assertConfigMountsExist(t, "coordinator container "+c["name"].(string), c["volumeMounts"].([]map[string]any), data)
 				}
 
-				assertConfigMountsExist(t, "coordinator", coord, data)
 				if mode != "" {
-					worker := coordVolumeMounts(t, e.buildWhWorkerDeployment(w, pre, pre+"-config", auth))
-					assertConfigMountsExist(t, "worker", worker, data)
+					worker := podContainers(t, e.buildWhWorkerDeployment(w, pre, pre+"-config", auth))
+					if got := containerNames(worker); !reflect.DeepEqual(got, []string{"trino"}) {
+						t.Errorf("worker containers = %v, want only [trino]: workers analyse no queries", got)
+					}
+					for _, c := range worker {
+						assertConfigMountsExist(t, "worker container "+c["name"].(string), c["volumeMounts"].([]map[string]any), data)
+					}
 				}
 			})
 		}
+	}
+}
+
+// assertOPASidecar checks the OPA container: exactly the expected args, a
+// readiness and liveness probe on /health of the diagnostic port, which is
+// its one container port, no env, and a locked-down security context.
+func assertOPASidecar(t *testing.T, opa map[string]any) {
+	t.Helper()
+	args, _ := opa["args"].([]string)
+	if !reflect.DeepEqual(args, wantOPAArgs) {
+		t.Errorf("opa args = %v, want %v", args, wantOPAArgs)
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "--log-level") && a != "--log-level=error" {
+			t.Errorf("opa args set another log level: %q", a)
+		}
+		if strings.Contains(a, "decision_logs") || strings.HasPrefix(a, "--set") || strings.HasPrefix(a, "--config-file") {
+			t.Errorf("opa args configure logging or plugins: %q", a)
+		}
+	}
+	if _, ok := opa["env"]; ok {
+		t.Errorf("opa container has env %v, want none", opa["env"])
+	}
+	wantPorts := []map[string]any{{"name": "opa-diag", "containerPort": 8282, "protocol": "TCP"}}
+	if !reflect.DeepEqual(opa["ports"], wantPorts) {
+		t.Errorf("opa ports = %v, want only %v (the API on 8181 is loopback, never a container port)", opa["ports"], wantPorts)
+	}
+	for _, probe := range []string{"readinessProbe", "livenessProbe"} {
+		p, _ := opa[probe].(map[string]any)
+		if get, _ := p["httpGet"].(map[string]any); get["path"] != "/health" || get["port"] != "opa-diag" {
+			t.Errorf("opa %s = %v, want httpGet /health on opa-diag", probe, p)
+		}
+	}
+	sc, _ := opa["securityContext"].(map[string]any)
+	if sc["runAsNonRoot"] != true || sc["allowPrivilegeEscalation"] != false || sc["readOnlyRootFilesystem"] != true ||
+		!reflect.DeepEqual(sc["capabilities"], map[string]any{"drop": []string{"ALL"}}) {
+		t.Errorf("opa securityContext not restrictive: %v", sc)
+	}
+	if opa["resources"].(map[string]any)["limits"].(map[string]any)["memory"] == nil {
+		t.Error("opa container must set a memory limit")
+	}
+}
+
+// TestWarehouse_OPAData checks the identity document the policy verifies
+// tokens with, in every auth mode: empty with auth off; the issuer, audience
+// and static public keys by kid, and no endpoint, in static mode; the issuer,
+// audience and live endpoint in URI mode, with the trust file only when a CA
+// Secret is configured. The OPA container mounts the merged CA exactly when
+// the trino container does, at the same path, so caFile resolves in both.
+func TestWarehouse_OPAData(t *testing.T) {
+	withCA := func(cfg Config) Config {
+		cfg.TrinoJWTJWKSCASecretName = "cp-ca"
+		return cfg
+	}
+	const issuer, audience = "https://kc/realms/tenant-a", "trino-tenant-a"
+	tests := []struct {
+		name   string
+		cfg    Config
+		want   map[string]any
+		wantCA bool
+	}{
+		{name: "auth off", cfg: acTestConfigs()["auth off"], want: map[string]any{}},
+		{name: "auth off with CA", cfg: withCA(acTestConfigs()["auth off"]), want: map[string]any{}},
+		{name: "static", cfg: authCfg(), want: map[string]any{"identity": map[string]any{
+			"issuer": issuer, "audience": audience, "keys": map[string]any{"k1": "<pem of k1>"},
+		}}},
+		{name: "static with CA", cfg: withCA(authCfg()), want: map[string]any{"identity": map[string]any{
+			"issuer": issuer, "audience": audience, "keys": map[string]any{"k1": "<pem of k1>"},
+		}}},
+		{name: "uri", cfg: authURICfg(), want: map[string]any{"identity": map[string]any{
+			"issuer": issuer, "audience": audience, "jwksUri": authTestJWKSURI,
+		}}},
+		{name: "uri with CA", cfg: withCA(authURICfg()), wantCA: true, want: map[string]any{"identity": map[string]any{
+			"issuer": issuer, "audience": audience, "jwksUri": authTestJWKSURI,
+			"caFile": "/etc/trino/control-plane-ca/ca-bundle.pem",
+		}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestExecutor(tt.cfg)
+			auth, err := e.resolveWarehouseAuth()
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+			pre := whShortName(w.ID)
+			raw := configMapData(t, e.buildWhConfigMap(w, pre, pre+"-config", auth))["opa-data.json"]
+			var got map[string]any
+			if err := json.Unmarshal([]byte(raw), &got); err != nil {
+				t.Fatalf("opa-data.json is not JSON: %v\n%s", err, raw)
+			}
+			// The static key is the vetted PEM Trino mounts, never the raw JWK.
+			if id, ok := got["identity"].(map[string]any); ok {
+				if keys, ok := id["keys"].(map[string]any); ok {
+					if pem, _ := keys["k1"].(string); strings.HasPrefix(pem, "-----BEGIN PUBLIC KEY-----\n") && pem == auth.trino.KeyFiles[0].PEM {
+						keys["k1"] = "<pem of k1>"
+					}
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("opa-data.json = %s, want %v", raw, tt.want)
+			}
+
+			coord := podContainers(t, e.buildWhCoordDeployment(w, pre, pre+"-config", auth))
+			trinoCA := findNamed(coord[0]["volumeMounts"].([]map[string]any), jwksCAMergedVolumeName)
+			opaCA := findNamed(coord[1]["volumeMounts"].([]map[string]any), jwksCAMergedVolumeName)
+			if (opaCA != nil) != tt.wantCA || !reflect.DeepEqual(opaCA, trinoCA) {
+				t.Errorf("opa CA mount = %v, trino CA mount = %v; want both %v", opaCA, trinoCA, map[bool]string{true: "present and equal", false: "absent"}[tt.wantCA])
+			}
+			if opaCA != nil && (opaCA["mountPath"] != jwksCADir || opaCA["readOnly"] != true) {
+				t.Errorf("opa must mount the merged CA read-only at %s, got %v", jwksCADir, opaCA)
+			}
+		})
+	}
+}
+
+// TestWarehouse_OPADataStable checks the identity document renders byte for
+// byte the same every time, since it feeds the warehouse's config hash.
+func TestWarehouse_OPADataStable(t *testing.T) {
+	cfg := authCfg()
+	cfg.TrinoJWTJWKS = `{"keys":[` + authTestJWK + `,` + strings.Replace(authTestJWK, `"k1"`, `"k0"`, 1) + `]}`
+	e := newTestExecutor(cfg)
+	auth, err := e.resolveWarehouseAuth()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := whOPAData(auth)
+	for range 20 {
+		if got := whOPAData(auth); got != first {
+			t.Fatalf("opa-data.json changed between renders:\n%s\n%s", first, got)
+		}
+	}
+	if i0, i1 := strings.Index(first, `"k0"`), strings.Index(first, `"k1"`); i0 < 0 || i1 < 0 || i0 > i1 {
+		t.Errorf("keys must be sorted by kid: %s", first)
+	}
+}
+
+// TestWarehouse_OPAImage checks the sidecar runs the pinned OPA image by
+// default and a configured one when set.
+func TestWarehouse_OPAImage(t *testing.T) {
+	for _, tt := range []struct{ name, configured, want string }{
+		{"default", "", defaultTrinoOPAImage},
+		{"blank", "  ", defaultTrinoOPAImage},
+		{"configured", " registry.example/mirror/opa@sha256:abc ", "registry.example/mirror/opa@sha256:abc"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := acTestConfigs()["auth off"]
+			cfg.TrinoOPAImage = tt.configured
+			e := newTestExecutor(cfg)
+			w := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+			coord := podContainers(t, e.buildWhCoordDeployment(w, whShortName(w.ID), "cm", warehouseAuth{}))
+			i := slices.IndexFunc(coord, func(c map[string]any) bool { return c["name"] == "opa" })
+			if i < 0 {
+				t.Fatal("coordinator has no opa container")
+			}
+			if coord[i]["image"] != tt.want || coord[i]["imagePullPolicy"] != "IfNotPresent" {
+				t.Errorf("opa image = %v (%v), want %q (IfNotPresent)", coord[i]["image"], coord[i]["imagePullPolicy"], tt.want)
+			}
+		})
+	}
+	if !strings.Contains(defaultTrinoOPAImage, "@sha256:") {
+		t.Errorf("default OPA image %q must be pinned by digest", defaultTrinoOPAImage)
 	}
 }
 
@@ -78,12 +302,7 @@ func assertConfigMountsExist(t *testing.T, node string, mounts []map[string]any,
 // credential, not as the Trino principal. The Trino principal holds no grants,
 // so a catalog without the user session could read nothing at all.
 func TestWarehouse_CatalogRunsAsTheQueryingUser(t *testing.T) {
-	cfgs := map[string]Config{
-		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds},
-		"auth static": authCfg(),
-		"auth uri":    authURICfg(),
-	}
-	for name, cfg := range cfgs {
+	for name, cfg := range acTestConfigs() {
 		t.Run(name, func(t *testing.T) {
 			e := newTestExecutor(cfg)
 			auth, err := e.resolveWarehouseAuth()

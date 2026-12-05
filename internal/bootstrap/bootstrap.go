@@ -239,6 +239,9 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 		ImagePullSecrets:    pull.secrets,
 		SparkServiceAccount: getenv("SPARK_SERVICE_ACCOUNT"),
 		TrinoImage:          getenv("TRINO_IMAGE"),
+		// The coordinators' access-control sidecar; unset runs the
+		// agent's pinned OPA image.
+		TrinoOPAImage: getenv("TRINO_OPA_IMAGE"),
 		// Where warehouse coordinators post their completed queries. Unset
 		// leaves the query log off and warehouses rendered without it.
 		QueryLogCollectorURL: queryLog.collector,

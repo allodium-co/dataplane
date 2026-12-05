@@ -70,6 +70,11 @@ type Config struct {
 	// and SPARK_EXECUTOR_QUOTA_MEMORY environment variables.
 	SparkExecutorQuota SparkExecutorQuota
 	TrinoImage         string
+	// TrinoOPAImage is the OPA image run as a sidecar in every warehouse
+	// coordinator pod, where Trino's OPA access-control plugin asks it for
+	// each access decision. Empty falls back to defaultTrinoOPAImage.
+	// Corresponds to the TRINO_OPA_IMAGE environment variable.
+	TrinoOPAImage string
 	// QueryLogCollectorURL is the in-cluster URL of the data plane's
 	// OpenTelemetry Collector that keeps the query log. When set, every
 	// warehouse coordinator loads Trino's HTTP event listener and posts each
