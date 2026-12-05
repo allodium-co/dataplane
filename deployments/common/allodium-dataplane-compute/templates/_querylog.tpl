@@ -321,10 +321,13 @@ processors:
       - 'set(log.attributes["trino.query.state"], log.cache["metadata"]["queryState"]) where log.cache["metadata"]["queryState"] != nil'
       - 'set(log.attributes["trino.query.type"], log.cache["context"]["queryType"]) where log.cache["context"]["queryType"] != nil'
       - 'set(log.attributes["user.name"], log.cache["context"]["user"]) where log.cache["context"]["user"] != nil'
+      {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
       # The gateway sets Trino's trace token to the verified token's sub on
       # every query it forwards, so this is the subject of the user the query
-      # ran as. The query log keys a user's own reads on it.
+      # ran as. The query log keys a user's own reads on it. Without the
+      # gateway, a client chooses its own trace token, so none is recorded.
       - 'set(log.attributes["user.id"], log.cache["context"]["traceToken"]) where log.cache["context"]["traceToken"] != nil'
+      {{- end }}
       - 'set(log.attributes["allodium.warehouse.id"], log.attributes["header.X-Allodium-Warehouse-Id"][0]) where log.attributes["header.X-Allodium-Warehouse-Id"] != nil'
       - 'set(log.attributes["trino.query.start_time"], log.cache["createTime"]) where log.cache["createTime"] != nil'
       - 'set(log.attributes["trino.query.end_time"], log.cache["endTime"]) where log.cache["endTime"] != nil'

@@ -281,7 +281,10 @@ dbt does the same unless a model sets `view_security: invoker`. A definer
 view runs as its owner, but Trino starts that run under the owner's name
 alone, without a token. Polaris refuses to issue it one, so it makes no
 catalog call and every reader but the owner gets `INVALID_VIEW`. The owner's own queries still
-work, because the catalog session of their query already holds their token.
+work, because the catalog session of their query already holds their token,
+but only while their username is still the name the view recorded when it
+was created: after a rename, the owner gets `INVALID_VIEW` too, until the
+view is created again.
 This fails closed on purpose: a definer view never lets a reader borrow its
 owner's grants, and a reader's query never picks up a token from any query
 the owner ran. So create views with `SECURITY INVOKER`, and set

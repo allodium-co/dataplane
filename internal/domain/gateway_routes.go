@@ -147,13 +147,14 @@ const (
 	// gatewayCORSAllowHeaders are the request headers a browser may send: the
 	// bearer token and its DPoP proof, the JSON content type, and every Trino
 	// client request header spelled out, since CORS has no prefix wildcard.
-	// x-trino-user, x-trino-original-user and x-trino-extra-credential are
-	// deliberately absent: the gateway strips the first two and overwrites the
-	// third with the verified token, so identity only ever comes from the
-	// token, and advertising them would invite clients to send them.
+	// x-trino-user, x-trino-original-user, x-trino-extra-credential and
+	// x-trino-trace-token are deliberately absent: the gateway strips the
+	// first two, overwrites the third with the verified token and the fourth
+	// with its subject, so identity only ever comes from the token, and
+	// advertising them would invite clients to send them.
 	gatewayCORSAllowHeaders = "authorization, dpop, content-type, " +
 		"x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, " +
-		"x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, " +
+		"x-trino-time-zone, x-trino-language, x-trino-session, " +
 		"x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, " +
 		"x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, " +
 		"x-trino-resource-estimate, x-trino-query-data-encoding"

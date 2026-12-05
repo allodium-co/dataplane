@@ -141,16 +141,16 @@ tests:
           path: data["config.yaml"]
           pattern: '\n  transform/trino:\n    error_mode: propagate\n    log_statements:\n      - ''set\(log\.cache, ParseJSON\(log\.body\)\)''\n'
 
-  - it: records the trace token the gateway sets to the token's sub as the user's id, beside the user name
+  - it: records no user id without the gateway, since a client then chooses its own trace token
     set: *base
     template: templates/query-log-collector.yaml
     documentSelector:
       path: kind
       value: ConfigMap
     asserts:
-      - matchRegex:
+      - notMatchRegex:
           path: data["config.yaml"]
-          pattern: '\Q      - ''set(log.attributes["user.name"], log.cache["context"]["user"]) where log.cache["context"]["user"] != nil''\E\n(      #.*\n)*\Q      - ''set(log.attributes["user.id"], log.cache["context"]["traceToken"]) where log.cache["context"]["traceToken"] != nil''\E\n'
+          pattern: 'user\.id'
 
   - it: empties the body after mapping, so the plan and statistics never land in the record
     set: *base
@@ -601,3 +601,14 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: 'extraExporters has an exporter named "debug"'
+
+  - it: with the gateway, records the trace token it sets to the token's sub as the user's id, beside the user name
+    set: *gatewayBase
+    template: templates/query-log-collector.yaml
+    documentSelector:
+      path: kind
+      value: ConfigMap
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Q      - ''set(log.attributes["user.name"], log.cache["context"]["user"]) where log.cache["context"]["user"] != nil''\E\n(      #.*\n)*\Q      - ''set(log.attributes["user.id"], log.cache["context"]["traceToken"]) where log.cache["context"]["traceToken"] != nil''\E\n'
