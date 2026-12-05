@@ -36,8 +36,8 @@ const (
 // recorderConfig is an Envoy bootstrap listening on 127.0.0.1:port over
 // HTTP/2 that answers every request itself, as a gRPC trailers-only
 // Unimplemented whose message holds the request's authorization header. It
-// has no admin interface, and runs with its own --base-id, since the pod's
-// containers share one IPC namespace with the auth-proxy's Envoy.
+// has no admin interface, and runs without hot restart, whose sockets the
+// pod's containers share with the auth-proxy's Envoy.
 func recorderConfig(port int) string {
 	return `static_resources:
   listeners:
@@ -323,7 +323,7 @@ func recorder(proxy corev1.Container) corev1.Container {
 		Image:           proxy.Image,
 		ImagePullPolicy: proxy.ImagePullPolicy,
 		Command:         []string{"envoy"},
-		Args:            []string{"-c", recorderConfigDir + "/" + recorderConfigKey, "--base-id", "1"},
+		Args:            []string{"-c", recorderConfigDir + "/" + recorderConfigKey, "--disable-hot-restart"},
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
 				corev1.ResourceCPU:    resource.MustParse("10m"),

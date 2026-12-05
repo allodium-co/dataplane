@@ -251,9 +251,10 @@ verify-agent-rbac:
 #   tampered, expired, alg:none, wrong-issuer, wrong-audience or foreign-key
 #   token is refused by the auth-proxy. Code on the driver cannot read other
 #   users' tokens: nothing listens on Envoy's admin port inside the driver
-#   pod, and the caller's token never reaches the upstream (a copy of the
-#   driver's auth-proxy in front of a recorder). Runs once with the tenant's
-#   keys inline (local_jwks) and once fetched from an HTTPS endpoint behind a
+#   pod, the Spark container sees no Envoy hot-restart socket, and the
+#   caller's token never reaches the upstream (a copy of the driver's
+#   auth-proxy in front of a recorder). Runs once with the tenant's keys
+#   inline (local_jwks) and once fetched from an HTTPS endpoint behind a
 #   private CA (remote_jwks, through the CA-merge init container).
 # The Spark and auth-proxy images come from the tenant's agent, so the tenant
 # must be installed. The check runs in a namespace of its own, starts one

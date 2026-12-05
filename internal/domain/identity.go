@@ -601,7 +601,9 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 	// pod: code on the driver could POST /quitquitquit to stop the
 	// auth-proxy and bind its listen port itself, receiving every caller's
 	// token, or raise the log level until request headers are logged. The
-	// probes are tcpSocket on listenPort, so nothing needs it.
+	// probes are tcpSocket on listenPort, so nothing needs it. The executor
+	// also runs Envoy with --disable-hot-restart, whose sockets are reachable
+	// from the pod the same way.
 	return map[string]any{
 		"static_resources": map[string]any{
 			"listeners": []map[string]any{{

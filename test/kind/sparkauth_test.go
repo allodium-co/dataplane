@@ -14,9 +14,9 @@
 // cluster shares, cannot read the tokens of the cluster's other users: a
 // valid request reaches the upstream with its authorization header stripped,
 // shown by a copy of the driver's auth-proxy with a recorder in place of
-// Spark Connect; and nothing listens on Envoy's admin port inside the driver
-// pod, through which that code could stop the auth-proxy and take over its
-// port.
+// Spark Connect; and neither Envoy's admin port nor its hot-restart sockets
+// are reachable inside the driver pod, through which that code could stop
+// the auth-proxy and take over its port.
 //
 // The cluster is started by the agent's own executor, through
 // executor.Executor.EnsureSparkClusterRunning, the call the reconciler
@@ -219,6 +219,9 @@ func (h *harness) check(t *testing.T, keySource func(*executor.Config)) {
 	h.probeAll(t, fw)
 	t.Run("no-admin-interface-in-driver-pod", func(t *testing.T) {
 		h.checkNoAdminInterface(t, pod, fw)
+	})
+	t.Run("no-hot-restart-socket-in-driver-pod", func(t *testing.T) {
+		h.checkNoHotRestartSockets(t, pod)
 	})
 	t.Run("token-not-forwarded-to-driver", func(t *testing.T) {
 		h.checkTokenNotForwarded(t, spec.ID)
