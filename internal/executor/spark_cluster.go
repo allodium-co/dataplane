@@ -710,7 +710,12 @@ func (e *Executor) buildScAuthProxyContainer(auth sparkClusterAuth) map[string]a
 		// Explicit command bypasses the image's entrypoint wrapper so the config
 		// path is unambiguous across Envoy image variants.
 		"command": []string{"envoy"},
-		"args":    []string{"-c", auth.spark.ConfigPath},
+		// Hot restart binds abstract unix sockets, which belong to the pod's
+		// network namespace and have no permission check, so code on the
+		// driver could send Envoy a Terminate, or ask for its listen socket,
+		// and take over the port every caller's token arrives on. A pod
+		// restarts by replacing the container, never by hot restart.
+		"args": []string{"-c", auth.spark.ConfigPath, "--disable-hot-restart"},
 		"ports": []map[string]any{
 			{"name": "grpc", "containerPort": auth.spark.ListenPort, "protocol": "TCP"},
 		},

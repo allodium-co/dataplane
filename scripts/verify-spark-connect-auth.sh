@@ -9,8 +9,13 @@
 # tenant token reaches Spark Connect and that a missing, malformed, tampered,
 # expired, alg:none, wrong-issuer, wrong-audience or foreign-key token is
 # refused by the auth-proxy (Unauthenticated; PermissionDenied for the
-# audience, which Envoy answers with 403). One driver at a time, no
-# executors; the test deletes its
+# audience, which Envoy answers with 403). It also checks that code on the
+# driver, which the cluster's users share, cannot read their tokens: nothing
+# listens on Envoy's admin port (9901) inside the driver pod, the Spark
+# container sees no Envoy hot-restart socket, and a valid
+# request reaches the upstream without its authorization header, shown by a
+# copy of the driver's auth-proxy with a recorder in Spark Connect's place.
+# One driver at a time, no executors; the test deletes its
 # namespace, and this script deletes it again if the test is killed first.
 #
 # Usage: scripts/verify-spark-connect-auth.sh <tenant-name>

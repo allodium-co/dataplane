@@ -350,6 +350,46 @@ func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
 	}
 }
 
+// TestDeriveSparkConnectAuth_DriverCannotTakeTokens covers what the bootstrap
+// leaves to the users' code the driver runs, which shares the sidecar's
+// network namespace: the provider strips the verified token rather than
+// forwarding it to Spark Connect, and there is no admin interface, through
+// which that code could stop the sidecar and take over its port. Both hold
+// whichever way the keys arrive.
+func TestDeriveSparkConnectAuth_DriverCannotTakeTokens(t *testing.T) {
+	const issuer = "https://kc/realms/tenant-a"
+	for _, tt := range []struct {
+		name   string
+		ti     TenantIdentity
+		caPath string
+		keys   string // the provider field the identity renders
+	}{
+		{name: "local_jwks", ti: identity(issuer, "spark-a", testJWK), keys: "local_jwks"},
+		{name: "remote_jwks", ti: TenantIdentity{Issuer: issuer, Audience: "spark-a", JWKSURI: "https://kc.example.com/certs"}, caPath: "/etc/envoy/control-plane-ca/ca.crt", keys: "remote_jwks"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			auth, err := DeriveSparkConnectAuth(tt.ti, 15002, 15003, "/etc/envoy/envoy.json", tt.caPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var boot map[string]any
+			if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
+				t.Fatalf("Envoy config is not valid JSON: %v", err)
+			}
+			provider := jwtProvider(t, boot)
+			if _, ok := provider[tt.keys]; !ok {
+				t.Fatalf("provider has no %s: %v", tt.keys, provider)
+			}
+			if fwd, ok := provider["forward"]; !ok || fwd != false {
+				t.Errorf("provider forward = %v (set: %t), want false: the caller's token must not reach the driver", fwd, ok)
+			}
+			if admin, ok := boot["admin"]; ok {
+				t.Errorf("bootstrap has an admin interface %v, want none: the driver's code could reach it", admin)
+			}
+		})
+	}
+}
+
 // TestDeriveSparkConnectAuth_ProvenanceClaimSurfaced covers login-provenance surfacing: the
 // idp_alias/amr login-provenance claims a control-plane-issued token may carry
 // are surfaced into the sidecar's access log via Envoy's

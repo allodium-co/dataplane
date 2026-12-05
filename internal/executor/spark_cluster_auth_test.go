@@ -11,6 +11,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -170,6 +171,12 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	liveness := spark["livenessProbe"].(map[string]any)["tcpSocket"].(map[string]any)
 	if liveness["port"] != sparkConnectPort {
 		t.Errorf("spark container livenessProbe must target sparkConnectPort (%d), got %v", sparkConnectPort, liveness["port"])
+	}
+	// Envoy runs without hot restart: its abstract unix sockets are reachable
+	// from the driver's code, which could stop the sidecar or take its listen
+	// socket through them.
+	if args, _ := proxy["args"].([]string); !slices.Contains(args, "--disable-hot-restart") {
+		t.Errorf("auth-proxy must run Envoy with --disable-hot-restart: %v", proxy["args"])
 	}
 	// The Envoy config must be mounted into the sidecar.
 	mounts := proxy["volumeMounts"].([]map[string]any)
