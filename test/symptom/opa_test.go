@@ -3,33 +3,52 @@ package symptom
 import (
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/allodium-co/contract/clusterspec"
 )
+
+// opaContainer is the part of a warehouse pod's container this test reads.
+type opaContainer struct {
+	Name           string         `json:"name"`
+	Args           []string       `json:"args"`
+	ReadinessProbe map[string]any `json:"readinessProbe"`
+	VolumeMounts   []struct {
+		MountPath string `json:"mountPath"`
+		SubPath   string `json:"subPath"`
+	} `json:"volumeMounts"`
+}
 
 // opaDeployment is the part of a warehouse Deployment this test reads.
 type opaDeployment struct {
 	Spec struct {
 		Template struct {
 			Spec struct {
-				Containers []struct {
-					Name           string         `json:"name"`
-					ReadinessProbe map[string]any `json:"readinessProbe"`
-				} `json:"containers"`
+				Containers []opaContainer `json:"containers"`
 			} `json:"spec"`
 		} `json:"template"`
 	} `json:"spec"`
 }
 
-// containers lists the Deployment's pod containers by name, with whether
-// each has a readiness probe.
-func (d opaDeployment) containers() map[string]bool {
-	out := map[string]bool{}
+// containers lists the Deployment's pod containers by name.
+func (d opaDeployment) containers() map[string]opaContainer {
+	out := map[string]opaContainer{}
 	for _, c := range d.Spec.Template.Spec.Containers {
-		out[c.Name] = c.ReadinessProbe != nil
+		out[c.Name] = c
 	}
 	return out
+}
+
+// loadsConfigKey reports whether the container mounts ConfigMap key key at a
+// path its command line loads.
+func (c opaContainer) loadsConfigKey(key string) bool {
+	for _, m := range c.VolumeMounts {
+		if m.SubPath == key && slices.Contains(c.Args, m.MountPath) {
+			return true
+		}
+	}
+	return false
 }
 
 // Symptom: the control plane asks the agent for a warehouse, and its
@@ -41,7 +60,10 @@ func (d opaDeployment) containers() map[string]bool {
 // (127.0.0.1:8181), forward the user's token, and log neither requests nor
 // responses, which carry that token. The coordinator Deployment must run an
 // opa container with a readiness probe, so the pod is not Ready, and takes no
-// queries, without it. Workers analyse no queries, so a warehouse with static
+// queries, without it. That sidecar must authorize every request to its own
+// API (--authorization=basic) with the system.authz policy the ConfigMap
+// carries, so another container in the coordinator pod cannot replace the
+// access policy or read its data over loopback. Workers analyse no queries, so a warehouse with static
 // workers gives the worker Deployment no opa container. The control: the
 // trino container is still in both pods, and the catalog still runs as the
 // querying user.
@@ -92,10 +114,18 @@ func TestWarehouseCoordinatorEnforcesAccessThroughOPA(t *testing.T) {
 			var coord opaDeployment
 			decodeInto(t, waitForObject(ctx, t, k8s, deployments+pre), &coord)
 			containers := coord.containers()
-			if probed, ok := containers["opa"]; !ok {
+			if opa, ok := containers["opa"]; !ok {
 				t.Errorf("coordinator pod has no opa sidecar; containers: %v", slices.Sorted(maps.Keys(containers)))
-			} else if !probed {
-				t.Error("coordinator's opa sidecar has no readiness probe, so the pod is Ready without it")
+			} else {
+				if opa.ReadinessProbe == nil {
+					t.Error("coordinator's opa sidecar has no readiness probe, so the pod is Ready without it")
+				}
+				if !slices.Contains(opa.Args, "--authorization=basic") {
+					t.Errorf("coordinator's opa sidecar serves its API unauthorized, so any container in the pod can rewrite the policy: args %v", opa.Args)
+				}
+				if !strings.Contains(cm.Data["opa-authz.rego"], "package system.authz") || !opa.loadsConfigKey("opa-authz.rego") {
+					t.Errorf("coordinator's opa sidecar does not load the system.authz policy from opa-authz.rego: args %v, mounts %v", opa.Args, opa.VolumeMounts)
+				}
 			}
 			if _, ok := containers["trino"]; !ok {
 				t.Errorf("control: coordinator pod has no trino container; containers: %v", slices.Sorted(maps.Keys(containers)))

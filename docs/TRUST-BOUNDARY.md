@@ -227,7 +227,9 @@ policy, built into the agent, which Trino asks for every decision from an OPA
 sidecar inside the warehouse's coordinator pod. The sidecar receives the
 user's token with each request, so the policy can read the user's groups, but
 only over the pod's loopback; it logs no request, and when it cannot answer,
-Trino fails the query rather than run it unchecked.
+Trino fails the query rather than run it unchecked. The sidecar answers only
+Trino's decision queries, so another container in the pod can neither change
+the policy nor read its data.
 
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino

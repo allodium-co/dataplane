@@ -27,15 +27,26 @@ const wantAccessControl = "access-control.name=opa\n" +
 
 // wantOPAArgs is the sidecar's command line: the API on loopback only, the
 // probes' diagnostic listener, error-level logs and no decision log, so no
-// request body, which carries the token, is ever logged.
+// request body, which carries the token, is ever logged, and every request
+// authorized by the sidecar's own policy, loaded beside the access policy.
 var wantOPAArgs = []string{
 	"run", "--server",
 	"--addr=127.0.0.1:8181",
 	"--diagnostic-addr=0.0.0.0:8282",
 	"--log-level=error",
 	"--disable-telemetry",
+	"--authorization=basic",
 	"/etc/opa/policy/allodium.rego",
+	"/etc/opa/policy/system_authz.rego",
 	"/etc/opa/policy/data.json",
+}
+
+// wantOPAMounts is where the sidecar finds each file it loads, by ConfigMap
+// key: exactly the paths wantOPAArgs names.
+var wantOPAMounts = map[string]string{
+	"opa-policy.rego": "/etc/opa/policy/allodium.rego",
+	"opa-authz.rego":  "/etc/opa/policy/system_authz.rego",
+	"opa-data.json":   "/etc/opa/policy/data.json",
 }
 
 // acTestConfigs are the three auth modes a warehouse renders in.
@@ -85,8 +96,10 @@ func TestWarehouse_AccessControlOnCoordinator(t *testing.T) {
 				if got := data["access-control.properties"]; got != wantAccessControl {
 					t.Errorf("access-control.properties =\n%s\nwant exactly\n%s", got, wantAccessControl)
 				}
-				if got := data["opa-policy.rego"]; got != whOPAPolicy || got == "" {
-					t.Errorf("opa-policy.rego is not the embedded policy verbatim:\n%s", got)
+				for key, want := range map[string]string{"opa-policy.rego": whOPAPolicy, "opa-authz.rego": whOPAAuthzPolicy} {
+					if got := data[key]; got != want || got == "" {
+						t.Errorf("%s is not the embedded policy verbatim:\n%s", key, got)
+					}
 				}
 
 				coord := podContainers(t, e.buildWhCoordDeployment(w, pre, pre+"-config", auth))
@@ -137,6 +150,15 @@ func assertOPASidecar(t *testing.T, opa map[string]any) {
 		if strings.Contains(a, "decision_logs") || strings.HasPrefix(a, "--set") || strings.HasPrefix(a, "--config-file") {
 			t.Errorf("opa args configure logging or plugins: %q", a)
 		}
+	}
+	got := map[string]string{}
+	for _, m := range opa["volumeMounts"].([]map[string]any) {
+		if m["name"] == "config" {
+			got[m["subPath"].(string)] = m["mountPath"].(string)
+		}
+	}
+	if !reflect.DeepEqual(got, wantOPAMounts) {
+		t.Errorf("opa config mounts = %v, want %v", got, wantOPAMounts)
 	}
 	if _, ok := opa["env"]; ok {
 		t.Errorf("opa container has env %v, want none", opa["env"])

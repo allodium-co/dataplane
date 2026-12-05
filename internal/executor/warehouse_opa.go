@@ -16,6 +16,13 @@ import (
 //go:embed opa/allodium.rego
 var whOPAPolicy string
 
+// whOPAAuthzPolicy is the sidecar's own authorization policy, which lets its
+// API answer only Trino's decision queries and the kubelet's probes. It ships
+// and reaches the pod the same way as whOPAPolicy.
+//
+//go:embed opa/system_authz.rego
+var whOPAAuthzPolicy string
+
 // defaultTrinoOPAImage is the OPA image run as the coordinator's access-control
 // sidecar when Config.TrinoOPAImage is empty. Overridable via config so
 // deployments can mirror it into a private registry.
@@ -34,16 +41,19 @@ const (
 	// containers of the coordinator's own pod can query it, and it is no
 	// container port and in no Service.
 	whOPAAddr = "127.0.0.1:8181"
-	// whOPADiagPort serves only /health and /metrics, for the kubelet's probes.
+	// whOPADiagPort is the diagnostic listener, for the kubelet's probes of
+	// /health; the authorization policy refuses everything else on it.
 	whOPADiagPort = 8282
 	// whOPADiagPortName names whOPADiagPort for the probes.
 	whOPADiagPortName = "opa-diag"
-	// whOPAPolicyKey and whOPADataKey are the ConfigMap keys of the policy and
-	// the identity data it reads; whOPAPolicyFile and whOPADataFile are where
-	// the sidecar mounts them.
+	// whOPAPolicyKey, whOPAAuthzKey and whOPADataKey are the ConfigMap keys
+	// of the access policy, the sidecar's authorization policy and the
+	// identity data; the *File constants are where the sidecar mounts them.
 	whOPAPolicyKey  = "opa-policy.rego"
+	whOPAAuthzKey   = "opa-authz.rego"
 	whOPADataKey    = "opa-data.json"
 	whOPAPolicyFile = "/etc/opa/policy/allodium.rego"
+	whOPAAuthzFile  = "/etc/opa/policy/system_authz.rego"
 	whOPADataFile   = "/etc/opa/policy/data.json"
 )
 
@@ -149,27 +159,37 @@ func whOPAKeys(auth warehouseAuth) map[string]string {
 	return keys
 }
 
-// whCoordOPAData is the coordinator's ConfigMap entries for the sidecar: the
-// embedded policy verbatim and the identity data.
+// whCoordOPAData is the coordinator's ConfigMap entries for the sidecar: both
+// embedded policies verbatim and the identity data.
 func whCoordOPAData(auth warehouseAuth) map[string]string {
-	return map[string]string{whOPAPolicyKey: whOPAPolicy, whOPADataKey: whOPAData(auth)}
+	return map[string]string{
+		whOPAPolicyKey: whOPAPolicy,
+		whOPAAuthzKey:  whOPAAuthzPolicy,
+		whOPADataKey:   whOPAData(auth),
+	}
 }
 
-// whOPAMounts is the sidecar's mounts of its policy and data from the
+// whOPAMounts is the sidecar's mounts of its policies and data from the
 // warehouse ConfigMap.
 func whOPAMounts() []map[string]any {
 	return []map[string]any{
 		{"name": "config", "mountPath": whOPAPolicyFile, "subPath": whOPAPolicyKey},
+		{"name": "config", "mountPath": whOPAAuthzFile, "subPath": whOPAAuthzKey},
 		{"name": "config", "mountPath": whOPADataFile, "subPath": whOPADataKey},
 	}
 }
 
 // whOPAContainer is the coordinator's OPA sidecar.
 //
-// The API listens on loopback only; the diagnostic listener, which serves
-// only /health and /metrics, is the one container port, for the kubelet's
-// probes. The readiness probe keeps the coordinator pod out of its Service
-// while OPA is not serving. --log-level=error and no decision-log config mean
+// The API listens on loopback only, which keeps other pods out; the
+// diagnostic listener is the one container port, for the kubelet's probes.
+// Loopback does not keep out the other containers of the coordinator pod, so
+// the sidecar runs with --authorization=basic and its own policy
+// (system_authz.rego): on either listener it answers only Trino's decision
+// queries and the probes' GET /health, so nothing else in the pod can replace
+// the policy, change its data, or read anything beyond a decision. The
+// readiness probe keeps the coordinator pod out of its Service while OPA is
+// not serving. --log-level=error and no decision-log config mean
 // OPA never logs a request body, each of which carries the user's token.
 // Telemetry is off; the pod's egress is default-deny anyway. It gets no env,
 // so no Secret reaches it.
@@ -184,7 +204,8 @@ func (e *Executor) whOPAContainer(mounts []map[string]any) map[string]any {
 			"--diagnostic-addr=0.0.0.0:" + strconv.Itoa(whOPADiagPort),
 			"--log-level=error",
 			"--disable-telemetry",
-			whOPAPolicyFile, whOPADataFile,
+			"--authorization=basic",
+			whOPAPolicyFile, whOPAAuthzFile, whOPADataFile,
 		},
 		"ports":          []map[string]any{{"name": whOPADiagPortName, "containerPort": whOPADiagPort, "protocol": "TCP"}},
 		"readinessProbe": map[string]any{"httpGet": health, "initialDelaySeconds": 2, "periodSeconds": 5},
