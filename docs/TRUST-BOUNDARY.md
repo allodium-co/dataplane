@@ -50,8 +50,12 @@ not by a promise to behave:
 - The **agent streams upward only compute usage + observed state.** It reconciles
   a compute-shape desired state; it has no channel and no code path to read or
   forward query data, catalog metadata, grants, or storage credentials.
-- The **data-path trust root is your own IdP.** Data access is authorized by
-  tokens from your identity provider, verified in the data plane.
+- **Data access is authorized by tokens our sign-in service issues**, one
+  audience per workspace, each DPoP-bound to a key the user's browser holds,
+  and verified in the data plane. Your IdP authenticates the user at sign-in;
+  the data plane does not trust your IdP directly. What that asks you to trust
+  us with is set out in
+  [What you trust us with: who issues data-plane tokens](#what-you-trust-us-with-who-issues-data-plane-tokens).
 
 **Rendered, never received.** The workspace app is served by the control
 plane, but it runs in your user's browser, and the browser fetches query
@@ -91,7 +95,8 @@ ours, served from our domain, and it sees what it renders, as any web UI does.
 The control plane's servers are code you trust too: they hold your users'
 sign-in sessions and the key that exchanges a session for a data-plane token,
 so what keeps them from obtaining one of their own is their code, not the
-wiring.
+wiring. [What you trust us with](#what-you-trust-us-with-who-issues-data-plane-tokens)
+says what such a token could do, and what bounds it.
 A notebook's UI is the tool's own, served by its pod in your data plane from
 an image built in this repository.
 
@@ -266,15 +271,19 @@ because Spark holds a bucket-wide key and is not a boundary between users.
 If Spark moved to scoped credentials, the gateway's guard alone would not be
 enough.
 
-The gateway also keeps Polaris's principals in step with your IdP: after
-verifying a request, its verifier creates the signed-in user's Polaris
-principal and sets that principal's role assignments. For a group in the
-user's token that has no principal role yet, it also creates one, marked as
-standing for an IdP group and holding no grants, so the group grants nothing
-until someone grants its role. The catalog admin
+The gateway also keeps Polaris's principals in step with the groups in each
+user's token: after verifying a request, its verifier creates the signed-in
+user's Polaris principal and sets that principal's role assignments from the
+token's `groups` claim. For a group in the user's token that has no principal
+role yet, it also creates one, marked as standing for that group and
+holding no grants, so the group grants nothing until someone grants its
+role. The catalog admin
 group, the one group with a role from the first install, is chosen in your
 own Terraform configuration and its role created by the data plane's Polaris
-bootstrap job; the control plane neither stores nor issues it. The gateway also answers the
+bootstrap job; the control plane neither stores nor issues it. That is true
+of the group's name. Who is in it comes from the `groups` claim, which the
+sign-in realm writes (see
+[What you trust us with](#what-you-trust-us-with-who-issues-data-plane-tokens)). The gateway also answers the
 workspace UI's catalog list: Polaris lets only `service_admin` list
 catalogs, so the verifier lists them and returns only those the user's own
 token may browse, asking Polaris once per catalog with that token. If any
@@ -511,19 +520,20 @@ tool pod.
     sets the identity host's own `__Host-` cookie. Every request to the
     identity host gets the same owner and Origin checks as the tool host,
     except the kernel status, which is checked by the owner's token.
-    A framed code is never chained this way: the identity host and the IdP
-    refuse framing, so the kernel signs in in a top-level window instead,
-    with an ordinary code (see signing in from a popup, below).
+    A framed code is never chained this way: the identity host and the
+    sign-in service refuse framing, so the kernel signs in in a top-level
+    window instead, with an ordinary code (see signing in from a popup,
+    below).
   - **The code request.** The identity container redirects the browser to
-    the tenant's IdP: an authorization code request with PKCE and `dpop_jkt`
-    set to its own key, as the workspace's public kernel client
-    `dataplane-kernel-<workspace id>`. The browser's IdP session cookie stays
-    on the IdP's origin.
-  - **The callback.** The IdP redirects to the one callback host,
+    the tenant's sign-in realm: an authorization code request with PKCE and
+    `dpop_jkt` set to its own key, as the workspace's public kernel client
+    `dataplane-kernel-<workspace id>`, a client in that realm. The browser's
+    sign-in session cookie stays on the sign-in service's origin.
+  - **The callback.** The sign-in service redirects to the one callback host,
     `tools-callback.<domain>/<sid>`. While the session is live, the gateway
     bounces that to `k-<sid>/_allodium/kernel/callback`. On that path the
     gateway admits by cookie alone and never redeems a sign-in code, so the
-    IdP's `code` parameter reaches the container.
+    sign-in service's `code` parameter reaches the container.
   - **Why a separate origin.** Notebook output runs script on the tool host,
     and script can't read a cross-origin page's URL. So code in the tool
     can't intercept an authorization code: not the identity container's,
@@ -542,8 +552,8 @@ tool pod.
     still goes on to the tool, with the kernel signed out.
   - **Signing in from a popup.** When the workspace shows the tool in a
     frame, the kernel can't sign in inside it: the identity host and the
-    IdP refuse to be framed, and keep refusing. So the workspace opens the
-    identity host in a top-level window, with a sign-in code for the same
+    sign-in service refuse to be framed, and keep refusing. So the
+    workspace opens the identity host in a top-level window, with a sign-in code for the same
     session and owner, at `k-<sid>/_allodium/kernel/popup-login`. That runs
     the same code flow as above, but ends on a short page on the identity
     host that says whether the kernel is now signed in and closes itself
@@ -579,10 +589,10 @@ tool pod.
   `Authorization` header and a fresh DPoP proof for each request, and only
   for https URLs under `<domain>`. User code can therefore act as its owner,
   which is the point, but it can't copy out a credential that outlives the
-  access token. The refresh tokens are ordinary IdP session tokens. The
-  kernel's refreshes keep the user's IdP session from idling out while the
-  tool runs. The session's maximum lifetime still bounds them, and logging
-  out at the IdP ends them.
+  access token. The refresh tokens are ordinary tokens of the user's session
+  in the sign-in realm. The kernel's refreshes keep that session from idling
+  out while the tool runs. The session's maximum lifetime still bounds them,
+  and signing out of the sign-in service ends them.
 - **What it can reach.** A tool pod admits only the gateway, on the tool's
   port and the identity container's port, and the agent, on the identity
   container's activity port (see below). It may connect to only three
@@ -590,25 +600,25 @@ tool pod.
   - the ingress controller on 443, the same way a browser reaches the
     gateway, with TLS and the same token and proof checks, so a kernel's
     query is checked like a browser's;
-  - the gateway's IdP route (`gateway-idp`, port 9194);
+  - the gateway's sign-in route (`gateway-idp`, port 9194);
   - DNS.
 
   It can't reach Polaris, the Trino coordinators, the gateway's Valkey, the
-  agent, other tool pods, the IdP, the control plane or the internet
-  directly.
-- **The gateway's IdP route** is a separate port on the gateway pods. Only
+  agent, other tool pods, the sign-in service or the rest of the control
+  plane, or the internet directly.
+- **The gateway's sign-in route** is a separate port on the gateway pods. Only
   tool pods may connect to it, and the Ingress never routes to it. It relays
   exactly two grants, `authorization_code` and `refresh_token`, for exactly
   one client: this workspace's kernel client. It refuses every other grant,
   any client authentication and any extra parameter. It forwards only the
   grant's parameters and the pod's own DPoP header, and it adds no credential
-  of its own: the gateway holds none for the IdP. These requests cross the
-  pod network in plain HTTP between the tool pod and the gateway, like the
-  gateway's own hop to Trino. Everything on them is either bound to the pod's
+  of its own: the gateway holds none for the sign-in service. These requests
+  cross the pod network in plain HTTP between the tool pod and the gateway,
+  like the gateway's own hop to Trino. Everything on them is either bound to the pod's
   key or spent on first use.
 - **The callback host is the one host without the cookie check.** The
-  browser arrives there from the IdP. Cookies are bound to their own host,
-  so the browser has none to present there. That host only redirects: it
+  browser arrives there from the sign-in service. Cookies are bound to their
+  own host, so the browser has none to present there. That host only redirects: it
   reaches no upstream, and an unknown session ID matches no route. Its one
   difference from the "every refusal looks the same" rule above is that a
   live session's ID gets a redirect rather than a 404. Learning that requires
@@ -616,7 +626,7 @@ tool pod.
   to the owner-checked identity host.
 - **`X-Forwarded-Proto` stays trustworthy.** A tool pod reaches Envoy's
   router only through the ingress controller, which sets the header itself.
-  The IdP port is the verifier, not Envoy.
+  The sign-in route's port is the verifier, not Envoy.
 
 #### When a tool session stops on its own
 
@@ -677,6 +687,124 @@ redirect URI, and the kernel builds its DPoP `htu`. Serving the data plane
 on another port would need a configured port carried through all of those,
 in both planes, never one taken from a request.
 
+## What you trust us with: who issues data-plane tokens
+
+Every token the data plane accepts is issued by our sign-in service, not by
+your identity provider. The structure above keeps your data out of the
+control plane, but it does not stop the control plane from obtaining a token
+the data plane accepts. This section says what follows from that.
+
+### The chain as built
+
+- **Your IdP authenticates the user.** Our sign-in service keeps one realm
+  per tenant, and that realm brokers the sign-in: your IdP vouches for the
+  user to the realm, and the realm signs the user in. No token from your IdP
+  reaches the data plane.
+- **The control plane exchanges the session for a data-plane token.** The
+  workspace's browser generates a DPoP key it can't export. The control
+  plane exchanges the user's realm session for an access token with this one
+  workspace's data-plane audience, bound to that key. It does so as the
+  realm's `dataplane-exchanger` client, authenticated with a private key the
+  control plane holds.
+- **A notebook's kernel gets its own token from the same realm**, through
+  the workspace's kernel client, bound to a key born in its pod (see
+  [What a tool pod holds](#what-a-tool-pod-holds-and-what-it-can-reach)).
+- **The data plane checks the realm's signature.** The gateway, Polaris, the
+  warehouses, Spark Connect drivers and the query-log reader each check the
+  token's issuer, audience and signature against the realm's key set, which
+  they fetch live from `jwks_uri`. The realm's signing key lives in our
+  sign-in service. `jwt_issuer`, `jwt_audience` and `jwks_uri` all come from
+  the tfvars file the control plane issues, so changing any of them takes a
+  `terraform apply` of yours.
+
+### The realm writes the authorization claims
+
+The data plane takes what a user may do from the token's claims, and the
+realm writes them.
+
+- **`groups`** is the user's realm group membership. The gateway's identity
+  sync turns it into the user's Polaris principal roles, so it decides which
+  catalog grants apply. Membership of your `catalog_admin_group` makes the
+  user catalog admin. You choose the group's name; the realm decides who is
+  in it.
+- **`allodium_roles`** naming `workspace_admin` lets the user read every
+  user's query history, in every workspace of the tenant.
+
+### What a compromised control plane could do
+
+If the control plane were compromised, or we acted against you, it could:
+
+- **Obtain a token the data plane accepts** for any user of the tenant, with
+  any groups and roles, catalog admin and `workspace_admin` included, for any
+  of the tenant's workspaces. DPoP doesn't prevent it: the control plane
+  binds such a token to a key of its own.
+- **Change a user's realm groups**, which needs no forged token at all. The
+  user's next token carries the new groups, and the gateway gives their
+  principal the matching roles, catalog admin included.
+- **Add a signing key to the realm.** The data plane trusts it with no
+  notice. The gateway fetches the key set again when a token names a key it
+  doesn't know, at most every 30 seconds, and every five minutes regardless,
+  and it logs nothing when the set changes.
+
+A catalog-admin token can grant any principal role access to any table in
+the catalog, through the same grant writes the gateway forwards for the
+workspace's admin pages. It can read, overwrite or drop those tables
+through the warehouses. What is at stake is the integrity of your data, not
+only its confidentiality.
+
+### What bounds it today
+
+- **It has to come in like a browser**, through your ingress and the gateway.
+  Nothing in the data plane accepts a connection from the control plane: the
+  agent dials out to it, and the gateway is the only pod your ingress
+  controller may reach. The gateway checks every request: its token and DPoP
+  proof, or on a tool host the session a token opened. Polaris, the Trino
+  coordinators and Postgres admit no traffic from outside the data plane. Spark Connect drivers admit connections only from
+  pods in their own namespace, never from the ingress controller or another
+  namespace, and tool pods can't connect to them. A notebook opened as a
+  user is no way around this: code in a tool pod reaches the engines only
+  through your ingress and the gateway.
+- **It acts through the engines, as a user.** Storage credentials aren't
+  handed out. The gateway strips the header that asks Polaris to vend them
+  with a table load, refuses the catalog endpoints that hand out storage
+  access or a principal's credentials, and never forwards to Polaris's token
+  endpoint. With vended credentials, the default, the warehouses hold no
+  object-store key. The bucket-wide key is held by Spark, which nothing
+  outside its namespace reaches, and in catalog-only mode by the warehouses,
+  which use it to read files for each query.
+- **Detection is limited.** Its queries run as the user its token names, so
+  your query log records them under that user's subject, where they look
+  like the user's own. A catalog grant change through the gateway is not a
+  query and never reaches the query log. It leaves the verifier's decision
+  log line, which names the subject, the method and the catalog host but not
+  the path, so not which grant changed; a line in the gateway's access log,
+  with the time and status but no path; and the changed grant itself, in
+  Polaris. Your ingress controller's access log, in your cluster, can record
+  the source address and the path.
+
+### What you can do today
+
+- **Restrict which source addresses reach your ingress**, at your load
+  balancer, firewall or ingress controller. The module has no setting for
+  this; it is your infrastructure's. It works only if your users come from
+  networks you know. If you restrict at the ingress controller itself, admit
+  the addresses your tool pods connect from too: notebooks reach the gateway
+  through the controller from inside the cluster.
+- **Keep the gateway's and the ingress controller's logs in your own
+  store.** Both write to their pods' output in your cluster. Shipped to a
+  store you keep, they let you trace a token's use to a source address and a
+  time after the pods are gone.
+- **Watch the realm's key set.** `jwks_uri` is a public URL. Poll it from
+  your own monitoring and alert when a key appears that you haven't seen.
+  Our own key rotations add keys too, so an alert is a reason to ask, not
+  proof of a compromise.
+
+### An open question
+
+Whether the data plane should trust your IdP directly instead, or a key the
+data plane holds, is an open design question. It is not a plan, and nothing
+here promises that it will change.
+
 ## Honest framing (we will not overstate this)
 
 "The vendor sees only compute usage" would be **too strong**, and we won't say
@@ -692,6 +820,9 @@ The correct, complete statement is:
 > transit, beyond the names a bookmark from an older workspace carries in its
 > path — but yes, user identities and management actions, as any managed
 > control plane must.**
+
+Authorization to your data is rooted in our sign-in service; see
+[What you trust us with](#what-you-trust-us-with-who-issues-data-plane-tokens).
 
 ## Why you can believe it: it is source-available and testable
 
