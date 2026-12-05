@@ -96,6 +96,15 @@ func TestWarehouse_CatalogRunsAsTheQueryingUser(t *testing.T) {
 			if n := strings.Count(lakehouse, "iceberg.rest-catalog.session="); n != 1 || !strings.Contains(lakehouse, "\niceberg.rest-catalog.session=USER\n") {
 				t.Errorf("lakehouse.properties must set iceberg.rest-catalog.session=USER exactly once:\n%s", lakehouse)
 			}
+			// A refresh near the token's expiry would replace the user's
+			// token with the Trino principal's for the rest of the query.
+			if n := strings.Count(lakehouse, "iceberg.rest-catalog.oauth2.token-refresh-enabled="); n != 1 ||
+				!strings.Contains(lakehouse, "\niceberg.rest-catalog.oauth2.token-refresh-enabled=false\n") {
+				t.Errorf("lakehouse.properties must set iceberg.rest-catalog.oauth2.token-refresh-enabled=false exactly once:\n%s", lakehouse)
+			}
+			if strings.Contains(lakehouse, "iceberg.rest-catalog.oauth2.token-exchange-enabled=false") {
+				t.Errorf("lakehouse.properties turns token exchange off, which sends any refresh straight to the Trino principal's credentials:\n%s", lakehouse)
+			}
 		})
 	}
 }

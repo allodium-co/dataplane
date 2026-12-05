@@ -529,6 +529,16 @@ const whAccessControlProperties = "access-control.name=default\n"
 // credential's value is never written here: Trino substitutes it from the pod
 // env, which whPodEnv sources from the catalog credentials Secret.
 //
+// Token refresh is off, so a query holds the user's token for every catalog
+// call it makes, and a call after that token expires fails rather than
+// running as anyone else. Refresh is on by default: shortly before the token
+// expires, the Iceberg client tries to exchange the user's token at Polaris's
+// token endpoint and, when that is refused, retries with oauth2.credential.
+// Polaris answers that retry with a token for the Trino principal, so the
+// rest of the query would run as the Trino principal. Token exchange stays at
+// its default because only a refresh uses it: turned off, a refresh would go
+// straight to the Trino principal's client credentials instead.
+//
 // With vended credentials the warehouse holds no storage key. Polaris vends a
 // credential scoped to each table it loads for the user, read-only with
 // TABLE_READ_DATA and read-write with write privileges, so the same grants
@@ -547,7 +557,7 @@ func (e *Executor) whLakehouseProperties() string {
 	catalog := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
 		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=${ENV:%s}\niceberg.rest-catalog.oauth2.scope=%s\n"+
-		"iceberg.rest-catalog.session=USER\n",
+		"iceberg.rest-catalog.session=USER\niceberg.rest-catalog.oauth2.token-refresh-enabled=false\n",
 		e.cfg.IcebergRestURL, e.cfg.CatalogName, trinoCatalogCredentialEnv, e.cfg.IcebergScope)
 	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
 	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
