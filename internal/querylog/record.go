@@ -45,6 +45,7 @@ var columns = []column{
 	{"query_state", "trino.query.state", parseText},
 	{"query_type", "trino.query.type", parseText},
 	{"user_name", "user.name", parseText},
+	{"user_id", "user.id", parseText},
 	{"warehouse_id", "allodium.warehouse.id", parseText},
 	{"started_at", "trino.query.start_time", parseTime},
 	{"ended_at", "trino.query.end_time", parseTime},

@@ -2,6 +2,7 @@ package querylog
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -394,4 +395,116 @@ func TestSetupConfigValidate(t *testing.T) {
 			}
 		})
 	}
+}
+
+// schemaWithoutSubject is the schema as it was before the store recorded a
+// query's subject: every line naming user_id taken out.
+func schemaWithoutSubject(t *testing.T) string {
+	t.Helper()
+	var kept []string
+	for line := range strings.Lines(schemaSQL) {
+		if !strings.Contains(line, "user_id") {
+			kept = append(kept, line)
+		}
+	}
+	old := strings.Join(kept, "")
+	if old == schemaSQL {
+		t.Fatal("the schema names no user_id; nothing to upgrade from")
+	}
+	return old
+}
+
+// An install whose records table predates the subject column gains it,
+// its index and the trigger that compares it when Setup runs again on
+// upgrade, and keeps every row it stored.
+func TestSetupAddsTheSubjectToAnEarlierStore(t *testing.T) {
+	ctx := t.Context()
+	resetInstall(t)
+	admin := pgtest.Admin(t)
+	admin.Database = ""
+	if _, err := Setup(ctx, admin, setupConfig(), time.Now()); err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+	// Rebuild the store as the earlier schema made it, owned by the
+	// maintainer as Setup leaves it.
+	maintainer := pgtest.MustConnect(t, MaintainerRole, maintainerPassword, Database)
+	if _, err := maintainer.Exec(ctx, "DROP TABLE query_log.records"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := maintainer.Exec(ctx, schemaWithoutSubject(t)); err != nil {
+		t.Fatalf("apply the earlier schema: %v", err)
+	}
+	if _, err := Maintain(ctx, maintainer, DefaultRetentionMonths, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if n := subjectColumns(t); n != 0 {
+		t.Fatalf("the earlier store has %d user_id columns", n)
+	}
+	w := pgtest.MustConnect(t, WriterRole, writerPassword, Database)
+	if _, err := w.Exec(ctx, `INSERT INTO query_log.records (query_id, query_text, user_name)
+  VALUES ('q-earlier', 'SELECT 1', '2f0c5c1e-alice')`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := Setup(ctx, admin, setupConfig(), time.Now()); err != nil {
+		t.Fatalf("setup on upgrade: %v", err)
+	}
+
+	tables := 1 + len(partitionNames(t))
+	if n := subjectColumns(t); n != tables {
+		t.Errorf("%d of %d tables have user_id", n, tables)
+	}
+	var indexed bool
+	if err := pgtest.AdminConn(t, Database).QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes
+WHERE schemaname = 'query_log' AND indexname = 'records_user_id_recorded_at_idx')`).Scan(&indexed); err != nil || !indexed {
+		t.Errorf("records_user_id_recorded_at_idx exists = %v, %v", indexed, err)
+	}
+	var earlier int
+	if err := pgtest.AdminConn(t, Database).QueryRow(ctx, `SELECT count(*) FROM query_log.records
+WHERE query_id = 'q-earlier' AND user_name = '2f0c5c1e-alice' AND user_id IS NULL`).Scan(&earlier); err != nil || earlier != 1 {
+		t.Errorf("the earlier row survives %d times, %v; want once, with no subject", earlier, err)
+	}
+
+	// The trigger compares the subject: the same query under two subjects
+	// is two rows, and either sent again is skipped.
+	alice, other := selectRow(), selectRow()
+	other["user_id"] = "another-subject"
+	for _, r := range []Row{alice, other, alice, other} {
+		if _, err := w.Exec(ctx, insertSQL, r.args()...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keys, err := queryStrings(ctx, pgtest.AdminConn(t, Database),
+		`SELECT coalesce(user_id, '-') FROM query_log.records WHERE query_id = $1 ORDER BY 1`, alice["query_id"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"2f0c5c1e-alice", "another-subject"}; !slices.Equal(keys, want) {
+		t.Errorf("stored subjects %q, want %q", keys, want)
+	}
+}
+
+// subjectColumns counts the tables of the store, the parent and each
+// partition, that have a user_id column.
+func subjectColumns(t *testing.T) int {
+	t.Helper()
+	var n int
+	if err := pgtest.AdminConn(t, Database).QueryRow(t.Context(), `SELECT count(*) FROM pg_attribute
+WHERE attname = 'user_id' AND NOT attisdropped
+  AND (attrelid = 'query_log.records'::regclass
+    OR attrelid IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = 'query_log.records'::regclass))`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// partitionNames lists the store's partitions.
+func partitionNames(t *testing.T) []string {
+	t.Helper()
+	names, err := queryStrings(t.Context(), pgtest.AdminConn(t, Database),
+		`SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'query_log.records'::regclass`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
 }

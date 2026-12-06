@@ -496,25 +496,11 @@ func (e *Executor) checkQueryLogWarehouseID(warehouseID string) error {
 	return nil
 }
 
-// whAccessControlProperties pins the coordinator to Trino's built-in "default"
-// system access control: every operation is allowed except running as another
-// user and shutting a node down.
-//
-// Impersonation is what matters here. A user who authenticated with their own
-// token must not run a query as someone else, by the X-Trino-User header or by
-// SET SESSION AUTHORIZATION; the gateway strips the header but cannot see SQL,
-// so Trino has to refuse both. Naming yourself is not impersonation and still
-// works. Everything else stays allowed because what a user may read or write
-// is decided by Polaris, through the catalog, and Trino must not become a
-// second policy store. "default" is also what Trino runs with no
-// access-control file at all; it is rendered explicitly so the guarantee shows
-// in the config and cannot change without this line changing. "allow-all"
-// would permit impersonation, and a "file" policy would have to restate
-// Trino's defaults by hand.
-//
-// Coordinator only: access control is checked where queries are analysed, and
-// workers analyse none.
-const whAccessControlProperties = "access-control.name=default\n"
+// polarisTokenEndpoint is the OAuth2 token endpoint of the Polaris catalog at
+// catalogURI: the path the Iceberg REST client would otherwise derive itself.
+func polarisTokenEndpoint(catalogURI string) string {
+	return strings.TrimSuffix(catalogURI, "/") + "/v1/oauth/tokens"
+}
 
 // whLakehouseProperties is the Iceberg catalog Trino queries the lakehouse
 // through.
@@ -523,11 +509,22 @@ const whAccessControlProperties = "access-control.name=default\n"
 // the extra credential "token", which the gateway sets to the user's verified
 // access token, as the bearer for the query's Polaris calls, so the user's own
 // grants decide what they read. oauth2.credential is the Trino principal,
-// which holds no grants: Trino uses it only to initialise the catalog. A query
-// without the user's token reaches Polaris with an unsigned token Polaris
-// refuses, so it fails rather than falling back to a shared identity. The
-// credential's value is never written here: Trino substitutes it from the pod
-// env, which whPodEnv sources from the catalog credentials Secret.
+// which holds no grants: Trino uses it only to initialise the catalog. A
+// catalog session without the user's token, such as a definer view's body
+// run under its owner's name, asks the token endpoint to exchange an unsigned
+// token naming that user. Polaris refuses, and the Iceberg client fails the
+// call rather than retrying with oauth2.credential, so nothing falls back to
+// a shared identity. The credential's value is never written here: Trino
+// substitutes it from the pod env, which whPodEnv sources from the catalog
+// credentials Secret.
+//
+// oauth2.server-uri names Polaris's own token endpoint, the catalog URI's
+// v1/oauth/tokens. Pointed at an identity provider that honoured that
+// exchange, a definer view would run with the grants of whichever owner it
+// records, for every reader. It is set here rather than left to the Iceberg
+// client's default because Polaris hands a catalog's properties to the client
+// as defaults, so anyone who may edit the catalog could otherwise move it;
+// a property set here takes precedence over those defaults.
 //
 // Token refresh is off, so a query holds the user's token for every catalog
 // call it makes, and a call after that token expires fails rather than
@@ -557,8 +554,10 @@ func (e *Executor) whLakehouseProperties() string {
 	catalog := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
 		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=${ENV:%s}\niceberg.rest-catalog.oauth2.scope=%s\n"+
-		"iceberg.rest-catalog.session=USER\niceberg.rest-catalog.oauth2.token-refresh-enabled=false\n",
-		e.cfg.IcebergRestURL, e.cfg.CatalogName, trinoCatalogCredentialEnv, e.cfg.IcebergScope)
+		"iceberg.rest-catalog.session=USER\niceberg.rest-catalog.oauth2.token-refresh-enabled=false\n"+
+		"iceberg.rest-catalog.oauth2.server-uri=%s\n",
+		e.cfg.IcebergRestURL, e.cfg.CatalogName, trinoCatalogCredentialEnv, e.cfg.IcebergScope,
+		polarisTokenEndpoint(e.cfg.IcebergRestURL))
 	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
 	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
 	if e.cfg.WarehouseVendedCredentials {
@@ -638,6 +637,9 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	}
 	// Coordinator only, see buildWhCoordDeployment.
 	maps.Copy(data, queryLogData)
+	// The coordinator's OPA sidecar, which decides access for
+	// access-control.properties; workers analyse no queries.
+	maps.Copy(data, whCoordOPAData(auth))
 	if hasWorkers {
 		wh := w.WorkerHeapSizeGb
 		if wh <= 0 {
@@ -713,10 +715,17 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 		}
 	}
 	var extras whPodExtras
+	// The OPA sidecar reads the same trust file as trino, at the same path,
+	// when its policy fetches the live JWKS.
+	opaMounts := whOPAMounts()
 	if trust, ok := e.coordJWKSCATrust(auth); ok {
 		mounts = append(mounts, trust.mount)
+		opaMounts = append(opaMounts, trust.mount)
 		extras = whPodExtras{volumes: trust.volumes, initContainers: []map[string]any{trust.initContainer}}
 	}
+	// Workers never get the sidecar: access control is checked where queries
+	// are analysed, and workers analyse none.
+	extras.sidecars = []map[string]any{e.whOPAContainer(opaMounts)}
 	// role=coordinator lets a NetworkPolicy single out the pod that terminates
 	// client requests, and it is in the selector because workers carry the same
 	// app and warehouse-id labels: without it the coordinator Deployment would
@@ -784,6 +793,9 @@ type whPodExtras struct {
 	// initContainers run before trino; the pod spec has no initContainers key
 	// when there are none.
 	initContainers []map[string]any
+	// sidecars run beside trino, after it in the pod's containers, so trino
+	// stays the first container.
+	sidecars []map[string]any
 }
 
 // buildWhPodDeployment renders a Trino Deployment.
@@ -817,7 +829,7 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, repl
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
 				"spec": domain.WithImagePullSecrets(withInitContainers(map[string]any{
-					"containers": []map[string]any{container},
+					"containers": append([]map[string]any{container}, extras.sidecars...),
 					"volumes":    append([]map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}}, extras.volumes...),
 				}, extras.initContainers), e.cfg.ImagePullSecrets),
 			},

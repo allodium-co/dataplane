@@ -127,9 +127,17 @@ it is Spark's catalog client, and it runs your users' code too: a Python
 UDTF's `analyze` method or a streaming `foreachBatch` function runs in a
 Python process on the driver. Code running there can read the Spark
 principal's credential and act as that principal, which shares nothing
-between users that Spark doesn't already (see below). And if it gets hold of
-another user's access token, it can present it to Polaris without the proof,
-the management API included. This is a known gap, not a guarantee.
+between users that Spark doesn't already (see below). That code never sees
+the tokens of the cluster's users: the driver's auth-proxy verifies each
+caller's token and removes it before the request reaches Spark Connect, and
+it runs with no admin interface and no hot-restart socket, through which
+code in the pod could stop it and take over its port. Spark Connect itself
+knows a caller only by the user name the client chose, so the auth-proxy's
+access log, in the driver pod's log, is the record of who called: each line
+names the verified token's username and subject, never the token. If that code gets
+hold of another user's access token some other way, it can present it to
+Polaris without the proof, the management API included. This is a known
+gap, not a guarantee.
 
 The query-log Collector accepts the coordinators' posts without
 authentication, so a pod that could reach it could forge audit records. A
@@ -190,8 +198,7 @@ the origin, as it does for a warehouse, and forwards one read-only path and
 nothing else; CORS admits the workspace's origin alone, with credentials
 off. The reader verifies the forwarded token again against the issuer's
 keys and decides from the token alone whose queries it may return: the
-caller's own, matched on the token's subject, which is the user Trino ran
-the query as, or every user's when the token's `allodium_roles` claim names
+caller's own, matched on the token's subject, or every user's when the token's `allodium_roles` claim names
 `workspace_admin`. No filter, cursor or header widens that, and every page
 is bounded in size and time span. NetworkPolicies isolate the reader's pods:
 only the gateway's pods may reach it, and it may reach only Postgres, the
@@ -206,11 +213,27 @@ history of every workspace of the tenant.
 
 With warehouse authentication on, which the Terraform module always sets
 up, a warehouse runs each query as the user its token names, and no one else.
+Trino takes that user's name from the token's `preferred_username`, the
+username a user can't change themselves: their email for a password user,
+or their login at your identity provider, normally the UPN. It is what
+`current_user` returns, so it is what your row rules compare against; a token
+without one is refused. The query log records each query under that name and
+under the token's subject, which the gateway hands Trino as the query's trace
+token, and a user's own history is matched on the subject, so it stays theirs
+when their username changes, and doesn't pass to a later user who gets the
+same name.
 The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
 another user. Apart from that, and from shutting a node down, Trino allows
 every operation, because what a user may read or write is decided in your
-Polaris catalog, not by a second policy in the engine.
+Polaris catalog, not by a second policy in the engine. That rule is a fixed
+policy, built into the agent, which Trino asks for every decision from an OPA
+sidecar inside the warehouse's coordinator pod. The sidecar receives the
+user's token with each request, so the policy can read the user's groups, but
+only over the pod's loopback; it logs no request, and when it cannot answer,
+Trino fails the query rather than run it unchecked. The sidecar answers only
+Trino's decision queries, so another container in the pod can neither change
+the policy nor read its data.
 
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino
@@ -242,23 +265,51 @@ Three cases carry no user's token, and each fails closed:
   files does near their expiry, uses the warehouse principal (see vended
   credentials below).
 - **A definer view's body**, when anyone but its owner reads the view (see
-  below), has no token: Trino asks Polaris to exchange an unsigned token
-  naming the owner for a real one, Polaris refuses, and the body makes no
-  catalog call at all.
+  below), has no token. Trino runs it under the owner's name alone, and the
+  catalog client asks the catalog's token endpoint to exchange an unsigned
+  token naming the owner for a real one. Polaris refuses, and the client
+  fails the call there: it does not retry with the warehouse principal's
+  credential, so the body makes no catalog call at all.
 
 The first two, and any future Trino release that falls back to the
 catalog's own credential when a query has no token, rest on the warehouse
 principal holding no grants, so Polaris refuses whatever it asks for.
 **Never grant that principal anything**: those calls would then read as the
-warehouse, with no user's grants applied. The definer view rests on Polaris
-refusing to issue a token for an unsigned one. **Never let Polaris trust the
-warehouse to speak for users**, by token exchange or by a future privilege
-that marks an engine as trusted: a definer view's body would then run with
-its owner's grants for every reader. The `sql-access` journey reads
-Polaris's own access log to check that each call a user's query makes on
-the journey's tables reaches Polaris under that user's principal and never
-the warehouse's, and that Polaris refuses the warehouse principal's
-credential on the same tables.
+warehouse, with no user's grants applied.
+
+The definer view rests instead on that refused exchange, and so on two
+conditions:
+
+1. **Polaris refuses the exchange.** Polaris exchanges only an access token
+   it issued and signed itself. The token Trino sends is typed as a plain
+   JWT, not an access token, and is unsigned, so Polaris answers
+   `invalid_request`. **Never let Polaris trust the
+   warehouse to speak for users**, by token exchange or by a future
+   privilege that marks an engine as trusted.
+2. **The exchange goes to Polaris.** The warehouse's catalog configuration
+   sets `iceberg.rest-catalog.oauth2.server-uri` to Polaris's own token
+   endpoint, `<catalog URI>/v1/oauth/tokens`. It is set rather than left to
+   the client's default because Polaris hands the catalog's properties to
+   the client as defaults, so without it whoever may edit the catalog in
+   Polaris could move the endpoint; the warehouse's setting takes
+   precedence. **Never point it at an identity provider or proxy** that
+   would honour the exchange. A unit test on the rendered catalog
+   configuration fails if the endpoint moves or is left unset.
+
+If either condition broke, a definer view's body would run with its owner's
+grants for every reader, and the owner is only a name the view records:
+anyone who can write the view can set it to any user. Today nothing else
+stops that run: the warehouse's OPA policy (above) does not yet treat a
+definer view's run differently from any other query. A second layer is
+planned, not built: that policy is to refuse a definer view's run outright,
+whatever Polaris answers.
+
+The `sql-access` journey reads Polaris's own access log to check that each
+call a user's query makes on the journey's tables reaches Polaris under that
+user's principal and never the warehouse's, and that Polaris refuses the
+warehouse principal's credential on the same tables. The journey reads its
+definer view as users other than its owner, so a client that fell back to
+the warehouse principal after the refused exchange would fail that check.
 
 Views follow the same rule. A view created with `SECURITY INVOKER` runs
 with the reader's token, so through it a reader sees exactly what their own
@@ -267,9 +318,13 @@ its tables can query it. Trino creates a view as `SECURITY DEFINER` unless
 the statement says otherwise, and has no setting to change that default;
 dbt does the same unless a model sets `view_security: invoker`. A definer
 view runs as its owner, but Trino starts that run under the owner's name
-alone, without a token. Polaris refuses to issue it one, so it makes no
-catalog call and every reader but the owner gets `INVALID_VIEW`. The owner's own queries still
-work, because the catalog session of their query already holds their token.
+alone, without a token. Polaris refuses to exchange one for it (see
+above), so it makes no catalog call and every reader but the owner gets
+`INVALID_VIEW`. The owner's own queries still
+work, because the catalog session of their query already holds their token,
+but only while their username is still the name the view recorded when it
+was created: after a rename, the owner gets `INVALID_VIEW` too, until the
+view is created again.
 This fails closed on purpose: a definer view never lets a reader borrow its
 owner's grants, and a reader's query never picks up a token from any query
 the owner ran. So create views with `SECURITY INVOKER`, and set
@@ -853,7 +908,7 @@ only its confidentiality.
   nothing outside its namespace reaches; and in catalog-only mode by the
   warehouses, which use it to read files for each query.
 - **Detection is limited.** Its queries run as the user its token names, so
-  your query log records them under that user's subject, where they look
+  your query log records them under that user's name and subject, where they look
   like the user's own. A catalog grant change through the gateway is not a
   query and never reaches the query log. It leaves the verifier's decision
   log line, which names the subject, the method and the catalog host but not

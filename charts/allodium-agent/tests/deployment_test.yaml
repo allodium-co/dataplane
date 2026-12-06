@@ -66,6 +66,27 @@ tests:
             name: SPARK_IMAGE
             value: "ghcr.io/example/custom-spark:1.2.3"
 
+  - it: TRINO_OPA_IMAGE is empty by default
+    # Empty makes the agent run its own digest-pinned OPA image as every
+    # warehouse coordinator's access-control sidecar.
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_OPA_IMAGE
+            value: ""
+
+  - it: compute.trinoOpaImage sets the coordinators' OPA sidecar image
+    # A private registry mirrors the sidecar image like the Trino image.
+    set:
+      compute.trinoOpaImage: "registry.local:5000/mirror/opa@sha256:abc"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_OPA_IMAGE
+            value: "registry.local:5000/mirror/opa@sha256:abc"
+
   - it: SPARK_IMAGE_PULL_POLICY defaults to IfNotPresent
     asserts:
       - contains:

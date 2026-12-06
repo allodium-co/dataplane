@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS query_log.records (
   operation              text,         -- db.operation.name
   namespace              text,         -- db.namespace
   user_name              text,         -- user.name
+  user_id                text,         -- user.id
   warehouse_id           text,         -- allodium.warehouse.id
   query_state            text,         -- trino.query.state
   query_type             text,         -- trino.query.type
@@ -42,7 +43,14 @@ CREATE TABLE IF NOT EXISTS query_log.records (
   attributes             jsonb NOT NULL DEFAULT '{}'      -- {"log": {unmapped log attrs}, "resource": {resource attrs}}
 ) PARTITION BY RANGE (recorded_at);
 
+-- CREATE TABLE IF NOT EXISTS leaves the table of an earlier install as it
+-- was, so a column the table gained after its first release is also added
+-- here. Added to the partitioned parent, it reaches every partition, and
+-- the rows already stored hold NULL in it.
+ALTER TABLE query_log.records ADD COLUMN IF NOT EXISTS user_id text;
+
 CREATE INDEX IF NOT EXISTS records_user_recorded_at_idx ON query_log.records (user_name, recorded_at);
+CREATE INDEX IF NOT EXISTS records_user_id_recorded_at_idx ON query_log.records (user_id, recorded_at);
 CREATE INDEX IF NOT EXISTS records_warehouse_recorded_at_idx ON query_log.records (warehouse_id, recorded_at);
 -- Not unique: a unique index on a partitioned table must include the
 -- partition key, and a redelivery is stored later than the first copy, so
@@ -55,13 +63,13 @@ CREATE INDEX IF NOT EXISTS records_query_id_idx ON query_log.records (query_id);
 -- Collector replays its disk queue after a restart, so the service is sent
 -- records it already stored. This keeps one row per query: a record is
 -- skipped when a row in any partition has the same query_id and
--- warehouse_id and the same query text, user, state, start and end time,
--- and its INSERT reports 0 rows rather than failing, so the rest of the
--- batch commits. Records without a query ID are all kept. The advisory lock
--- makes two transactions delivering the same query take turns: the second
--- waits for the first to end, and its lookup then sees the first's
--- committed row. A hash collision between two queries only makes them take
--- turns too.
+-- warehouse_id and the same query text, user name, subject, state, start
+-- and end time, and its INSERT reports 0 rows rather than failing, so the
+-- rest of the batch commits. Records without a query ID are all kept. The
+-- advisory lock makes two transactions delivering the same query take
+-- turns: the second waits for the first to end, and its lookup then sees
+-- the first's committed row. A hash collision between two queries only
+-- makes them take turns too.
 --
 -- The content is compared, not the query ID alone, so a row the writer
 -- inserts ahead of time under a predicted query ID cannot suppress the real
@@ -91,6 +99,7 @@ BEGIN
                AND started_at IS NOT DISTINCT FROM NEW.started_at
                AND query_text IS NOT DISTINCT FROM NEW.query_text
                AND user_name IS NOT DISTINCT FROM NEW.user_name
+               AND user_id IS NOT DISTINCT FROM NEW.user_id
                AND query_state IS NOT DISTINCT FROM NEW.query_state) THEN
     RETURN NULL;
   END IF;

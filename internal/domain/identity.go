@@ -297,6 +297,12 @@ const jwtAuthnFilterName = "envoy.filters.http.jwt_authn"
 // below and read back by the access log format in envoyBootstrap.
 const payloadInMetadataKey = "jwt_payload"
 
+// jwtClaimFormat is the Envoy access-log command that prints claim from the
+// verified token's payload, which jwt_authn stores as dynamic metadata.
+func jwtClaimFormat(claim string) string {
+	return fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:%s)%%", jwtAuthnFilterName, payloadInMetadataKey, claim)
+}
+
 // DeriveSparkConnectAuth turns a tenant identity into an Envoy jwt_authn sidecar
 // configuration for the Spark Connect gRPC endpoint. It returns (zero, nil) when
 // the identity is not configured — the caller decides whether that is allowed
@@ -318,14 +324,16 @@ const payloadInMetadataKey = "jwt_payload"
 // without it the fetch trusts the system bundle alone. Static mode fetches
 // nothing, so it ignores the path.
 //
-// The rendered access log also surfaces (never enforces) the
-// idp_alias/amr login-provenance claims a control-plane-issued token may carry
-// (set by the control plane's protocol mappers): forensic/detection value
-// distinguishing a federated-IdP login from a bootstrap local-user one, per the decision
+// The rendered access log names each caller by the verified token's
+// preferred_username and sub, and surfaces the idp_alias/amr
+// login-provenance claims a control-plane-issued token may carry (set by the
+// control plane's protocol mappers): forensic/detection value distinguishing
+// a federated-IdP login from a bootstrap local-user one, per the decision
 // that broker-realm-key compromise, not upstream-IdP chaining, is the actual
-// trust boundary. A token without the claim (issued before the mappers existed, or any token source
-// that never set it) still authenticates normally — the access log field is
-// simply empty; jwt_authn's accept/reject decision never looks at it.
+// trust boundary. None of these is enforced. A token without a claim (issued
+// before the mappers existed, or any token source that never set it) still
+// authenticates normally — the access log field is simply empty;
+// jwt_authn's accept/reject decision never looks at it.
 func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath, jwksCAPath string) (SparkConnectAuth, error) {
 	if !ti.Configured() {
 		return SparkConnectAuth{}, nil
@@ -501,18 +509,26 @@ func jwksCluster(host string, port int, caFile string) map[string]any {
 // Connect server on 127.0.0.1:upstreamPort over HTTP/2. A request with no
 // token, an expired token, or a token whose iss/aud/signature does not match
 // is rejected by Envoy before it can reach Spark Connect (fail-closed).
+//
+// The driver Envoy fronts runs users' code, and every container in the pod
+// shares its network namespace, so the bootstrap gives that code nothing to
+// take: the verified token is stripped before the request goes upstream, and
+// there is no admin interface for it to reach.
 func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, upstreamPort int) map[string]any {
 	provider := map[string]any{
 		"issuer":    issuer,
 		"audiences": []string{audience},
-		// Forward the token upstream so Spark Connect still sees the caller's
-		// bearer credential; Envoy has already validated it.
-		"forward": true,
+		// Strip the token once it verifies. The driver runs users' code, so a
+		// token that reached it could be read by another user's code on the
+		// same cluster and replayed against the catalog as its owner. Spark
+		// Connect never needs it: it does not authenticate callers, and Envoy
+		// already has.
+		"forward": false,
 		"from_headers": []map[string]any{
 			{"name": "authorization", "value_prefix": "Bearer "},
 		},
-		// Stash the verified token's decoded claims (incl. idp_alias/amr, when
-		// present) as dynamic metadata so the access log below can surface them
+		// Stash the verified token's decoded claims as dynamic metadata so the
+		// access log below can name the caller and their login provenance
 		// — detection/forensics only; never consulted by jwt_authn's
 		// own accept/reject decision, so a token without these claims still
 		// authenticates normally.
@@ -556,15 +572,18 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 			},
 		},
 		// Stdout access log (captured as container logs, same as every other
-		// workload here) recording, per request, whether the caller authenticated
-		// via a federated upstream IdP or the bootstrap local-user realm
-		// (idp_alias/amr — the control plane's provenance claims, surfaced via
-		// payload_in_metadata above). This is the data-plane half of provenance surfacing:
-		// forensic/detection value distinguishing login provenance, analogous to
-		// the control plane's logLoginProvenance — NOT an authorization gate. A
-		// request whose token carries no such claim (older tokens, or any
-		// token source that never set it) is authenticated identically; the log
-		// fields are simply empty for it.
+		// workload here) recording, per request, who the verified token says
+		// called and how they logged in. Spark Connect takes the caller's
+		// user_id from the client, which picks it freely, so this line is the
+		// only truthful record of who used a cluster: preferred_username is
+		// the name the user's SQL runs as on Trino, and sub the IdP subject it
+		// belongs to. idp_alias/amr are the control plane's provenance claims,
+		// telling a federated-IdP login from a bootstrap local-user one,
+		// analogous to its logLoginProvenance. All four are read back from
+		// payload_in_metadata above and named one by one: the whole payload
+		// would log every claim the IdP adds later, and the token itself
+		// never appears. None of them is an authorization gate; a token
+		// lacking one authenticates identically and its field is simply empty.
 		"access_log": []map[string]any{
 			{
 				"name": "envoy.access_loggers.stdout",
@@ -572,12 +591,14 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 					"@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
 					"log_format": map[string]any{
 						"json_format": map[string]any{
-							"start_time":     "%START_TIME%",
-							"response_code":  "%RESPONSE_CODE%",
-							"response_flags": "%RESPONSE_FLAGS%",
-							"duration_ms":    "%DURATION%",
-							"idp_alias":      fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:idp_alias)%%", jwtAuthnFilterName, payloadInMetadataKey),
-							"amr":            fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:amr)%%", jwtAuthnFilterName, payloadInMetadataKey),
+							"start_time":         "%START_TIME%",
+							"response_code":      "%RESPONSE_CODE%",
+							"response_flags":     "%RESPONSE_FLAGS%",
+							"duration_ms":        "%DURATION%",
+							"preferred_username": jwtClaimFormat("preferred_username"),
+							"sub":                jwtClaimFormat("sub"),
+							"idp_alias":          jwtClaimFormat("idp_alias"),
+							"amr":                jwtClaimFormat("amr"),
 						},
 					},
 				},
@@ -588,13 +609,15 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 	if keys.cluster != nil {
 		clusters = append(clusters, keys.cluster)
 	}
+	// No admin block. Envoy's admin interface is unauthenticated, and a TCP
+	// address, loopback included, is reachable from every container in the
+	// pod: code on the driver could POST /quitquitquit to stop the
+	// auth-proxy and bind its listen port itself, receiving every caller's
+	// token, or raise the log level until request headers are logged. The
+	// probes are tcpSocket on listenPort, so nothing needs it. The executor
+	// also runs Envoy with --disable-hot-restart, whose sockets are reachable
+	// from the pod the same way.
 	return map[string]any{
-		// Admin bound to loopback only — never exposed on the pod network.
-		"admin": map[string]any{
-			"address": map[string]any{
-				"socket_address": map[string]any{"address": "127.0.0.1", "port_value": 9901},
-			},
-		},
 		"static_resources": map[string]any{
 			"listeners": []map[string]any{{
 				"name": "spark_connect_listener",
@@ -659,7 +682,7 @@ func sparkConnectCluster(upstreamPort int) map[string]any {
 //	http-server.authentication.jwt.key-file=<keyDir>/${KID}.pem   (static mode; or the jwks_uri in URI mode)
 //	http-server.authentication.jwt.required-issuer=<issuer>   (rejects a token whose iss differs)
 //	http-server.authentication.jwt.required-audience=<audience> (rejects a token minted for another context)
-//	http-server.authentication.jwt.principal-field=sub
+//	http-server.authentication.jwt.principal-field=preferred_username
 //	jwk.http-client.trust-store-path=<jwksTrustStorePath>   (URI mode, only when a path is given)
 //
 // The trust-store property belongs to the HTTP client Trino binds for JWK
@@ -667,6 +690,17 @@ func sparkConnectCluster(upstreamPort int) map[string]any {
 // rather than extends the default trust for that client, so the file must hold
 // every CA the JWKS endpoint's chain can terminate at: the system roots plus
 // the private bundle, never the bundle alone.
+//
+// The principal is the token's preferred_username, the user's username:
+// Trino runs the query as it, and SQL's current_user returns it, so it is
+// what a customer's row rules compare against. It is the email for a
+// password user and the upstream IdP's login, normally the UPN, for a
+// federated one, and a user cannot change it themselves. The sub, a
+// Keycloak ID, means nothing to a customer, and the email claim is not used
+// because a user can edit their own. A token without preferred_username
+// fails authentication: Trino's JWT authenticator finds no principal and
+// answers 401, so a token that names no username never runs a query under
+// some other name.
 //
 // required-issuer + required-audience are what make a structurally-valid JWT
 // from a *different* tenant/realm fail even though its signature might verify
@@ -703,7 +737,7 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 				"http-server.authentication.jwt.key-file":          jwksURI,
 				"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 				"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
-				"http-server.authentication.jwt.principal-field":   "sub",
+				"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
 			},
 			// KeyFiles and KeyDir remain zero — no static file to mount or embed.
 		}
@@ -727,12 +761,16 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 			"http-server.authentication.jwt.key-file":          strings.TrimSuffix(keyDir, "/") + "/" + trinoKeyIDPlaceholder + pemKeyFileSuffix,
 			"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 			"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
-			"http-server.authentication.jwt.principal-field":   "sub",
+			"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
 		},
 		KeyFiles: files,
 		KeyDir:   keyDir,
 	}, nil
 }
+
+// trinoPrincipalClaim is the token claim Trino takes as the user's name; see
+// DeriveTrinoJWTAuth for why it is the username.
+const trinoPrincipalClaim = "preferred_username"
 
 // trinoKeyIDPlaceholder is the token Trino replaces with the JWT header's `kid`
 // in http-server.authentication.jwt.key-file before loading the file. Trino's

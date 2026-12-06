@@ -7,7 +7,8 @@ name: CI
 # only images a customer cluster can pull (and that the check still refuses
 # renders that do not), terraform fmt/validate plus a check that the
 # CRD copies in the chart and the module match, pytest on the marimo image's
-# kernel identity package, a push-less docker build of every image (agent,
+# kernel identity package, opa fmt/check/test on the Trino warehouses' access
+# policy, a push-less docker build of every image (agent,
 # spark-connect, marimo, query-log), actionlint on this directory, and
 # shellcheck on scripts/ and the images' entrypoint scripts. One job per area,
 # so a failure points at the right place.
@@ -26,6 +27,7 @@ on:
     branches: [main]
     paths:
       - "**.go"
+      - "**.rego"
       - "**.md"
       - "go.mod"
       - "go.sum"
@@ -45,6 +47,7 @@ on:
     branches: [main]
     paths:
       - "**.go"
+      - "**.rego"
       - "**.md"
       - "go.mod"
       - "go.sum"
@@ -371,6 +374,34 @@ jobs:
           uv run --no-project --python 3.12 \
             --with-requirements images/marimo/requirements-test.txt \
             -- python -m pytest -q -p no:cacheprovider images/marimo/tests
+
+  rego:
+    name: rego
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # setup-opa publishes no moving major tag, so this pins a full release.
+      # The OPA version is the one the agent renders for the warehouse
+      # coordinator's OPA sidecar (openpolicyagent/opa:<version>-static): the
+      # two move together, so the policy is tested on the evaluator that
+      # serves it.
+      - uses: open-policy-agent/setup-opa@v2.4.0
+        with:
+          version: 1.22.4
+
+      # The policy every Trino warehouse coordinator consults: formatted,
+      # compiled strictly, and its tests passing with every line covered
+      # (opa prints the report only when the threshold is met). Same commands
+      # as the rego section of gate.sh.
+      - name: opa fmt
+        run: opa fmt --list --fail internal/executor/opa
+      - name: opa check --strict
+        run: opa check --strict internal/executor/opa
+      - name: opa test
+        run: opa test internal/executor/opa
+      - name: opa test coverage 100%
+        run: opa test --coverage --threshold 100 internal/executor/opa >/dev/null
 
   docker:
     name: docker

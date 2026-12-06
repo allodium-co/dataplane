@@ -130,6 +130,10 @@ spec:
                   optional: true
             - name: TRINO_IMAGE
               value: {{ .Values.compute.trinoImage | quote }}
+            # The coordinators' OPA access-control sidecar; empty runs the
+            # agent's pinned default.
+            - name: TRINO_OPA_IMAGE
+              value: {{ .Values.compute.trinoOpaImage | quote }}
             # Where warehouse coordinators post completed queries; empty
             # leaves the query log off.
             - name: QUERY_LOG_COLLECTOR_URL

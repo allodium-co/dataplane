@@ -438,7 +438,7 @@ func wantCORSPolicy() map[string]any {
 		"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
 		"allow_methods":             "GET, POST, DELETE, OPTIONS",
 		"allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, " +
-			"x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, " +
+			"x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, " +
 			"x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, " +
 			"x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, " +
 			"x-trino-resource-estimate, x-trino-query-data-encoding",

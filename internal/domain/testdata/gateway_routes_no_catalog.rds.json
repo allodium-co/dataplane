@@ -1,5 +1,5 @@
 {
-  "version_info": "f4cb8e5eb7761275ab1d40a9f7053ef6f8598b31a810508501cc65d3f56bba6a",
+  "version_info": "94d5331636ddf8c7a0d72554d206005db85b4c71e803f8eecd8bc0242ac2ad5e",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -30,7 +30,7 @@
                 }
               ],
               "allow_methods": "GET, POST, DELETE, OPTIONS",
-              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
+              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
               "expose_headers": "www-authenticate, retry-after, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, x-trino-set-authorization-user, x-trino-reset-authorization-user",
               "allow_credentials": false,
               "max_age": "600"
@@ -62,7 +62,7 @@
                 }
               ],
               "allow_methods": "GET, POST, DELETE, OPTIONS",
-              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
+              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
               "expose_headers": "www-authenticate, retry-after, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, x-trino-set-authorization-user, x-trino-reset-authorization-user",
               "allow_credentials": false,
               "max_age": "600"
@@ -94,7 +94,7 @@
                 }
               ],
               "allow_methods": "GET, POST, DELETE, OPTIONS",
-              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-trace-token, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
+              "allow_headers": "authorization, dpop, content-type, x-trino-source, x-trino-catalog, x-trino-schema, x-trino-path, x-trino-time-zone, x-trino-language, x-trino-session, x-trino-role, x-trino-prepared-statement, x-trino-transaction-id, x-trino-client-info, x-trino-client-tags, x-trino-client-capabilities, x-trino-resource-estimate, x-trino-query-data-encoding",
               "expose_headers": "www-authenticate, retry-after, x-trino-set-catalog, x-trino-set-schema, x-trino-set-path, x-trino-set-session, x-trino-clear-session, x-trino-set-role, x-trino-added-prepare, x-trino-deallocated-prepare, x-trino-started-transaction-id, x-trino-clear-transaction-id, x-trino-set-authorization-user, x-trino-reset-authorization-user",
               "allow_credentials": false,
               "max_age": "600"

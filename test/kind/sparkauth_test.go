@@ -8,8 +8,21 @@
 // auth-proxy sidecar (Envoy jwt_authn) answers a missing, malformed,
 // tampered, expired, unsigned, wrong-issuer or foreign-key token with
 // Unauthenticated and a wrong-audience one with PermissionDenied, and
-// forwards a valid one. The cluster is
-// started by the agent's own executor, through
+// forwards a valid one.
+//
+// The auth-proxy's access log names each caller by the verified token's
+// preferred_username and sub, and logs neither the token nor any claim
+// besides those and the login-provenance ones.
+//
+// It also proves that code running on the driver, which every user of a
+// cluster shares, cannot read the tokens of the cluster's other users: a
+// valid request reaches the upstream with its authorization header stripped,
+// shown by a copy of the driver's auth-proxy with a recorder in place of
+// Spark Connect; and neither Envoy's admin port nor its hot-restart sockets
+// are reachable inside the driver pod, through which that code could stop
+// the auth-proxy and take over its port.
+//
+// The cluster is started by the agent's own executor, through
 // executor.Executor.EnsureSparkClusterRunning, the call the reconciler
 // makes, so the driver pod, the Envoy bootstrap and the CA-merge init
 // container are the ones a tenant gets: once with the tenant's keys inline
@@ -28,7 +41,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +55,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 
 	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/dataplane/internal/executor"
@@ -205,6 +221,18 @@ func (h *harness) check(t *testing.T, keySource func(*executor.Config)) {
 
 	fw := newForwarder(t, h.c, h.ns, pod, sparkConnectPort)
 	h.probeAll(t, fw)
+	t.Run("no-admin-interface-in-driver-pod", func(t *testing.T) {
+		h.checkNoAdminInterface(t, pod, fw)
+	})
+	t.Run("no-hot-restart-socket-in-driver-pod", func(t *testing.T) {
+		h.checkNoHotRestartSockets(t, pod)
+	})
+	t.Run("token-not-forwarded-to-driver", func(t *testing.T) {
+		h.checkTokenNotForwarded(t, spec.ID)
+	})
+	t.Run("access-log-names-caller", func(t *testing.T) {
+		h.checkAccessLogNamesCaller(t, pod)
+	})
 }
 
 // probeAll is the check itself. It first waits for a valid token to reach
@@ -215,24 +243,12 @@ func (h *harness) probeAll(t *testing.T, fw *forwarder) {
 	ctx := t.Context()
 	valid := h.tenant.sign(t, validClaims)
 
-	deadline := time.Now().Add(acceptTimeout)
-	var last *status.Status
-	for {
-		last = probe(ctx, fw, valid)
-		if accepted(last) {
-			break
-		}
-		if time.Now().After(deadline) {
-			// Every pod in the namespace is the check's: the driver, and in
-			// the remote case the JWKS endpoint the auth-proxy fetches from.
-			dumpPods(t, h.c, h.ns, "")
-			t.Fatalf("a valid tenant token never reached Spark Connect within %s; last answer %s: %q", acceptTimeout, last.Code(), last.Message())
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("waiting for a valid token to get through: %v", ctx.Err())
-		case <-time.After(acceptInterval):
-		}
+	last, err := awaitAnswer(ctx, fw, valid, accepted)
+	if err != nil {
+		// Every pod in the namespace is the check's: the driver, and in the
+		// remote case the JWKS endpoint the auth-proxy fetches from.
+		dumpPods(t, h.c, h.ns, "")
+		t.Fatalf("a valid tenant token never reached Spark Connect: %v; last answer %s: %q", err, last.Code(), last.Message())
 	}
 	t.Logf("valid token: %s %q (reached Spark Connect)", last.Code(), last.Message())
 
@@ -248,6 +264,137 @@ func (h *harness) probeAll(t *testing.T, fw *forwarder) {
 	if st := probe(ctx, fw, valid); !accepted(st) {
 		t.Errorf("valid token after the refusals: got %s %q, want Unimplemented %q from Spark Connect", st.Code(), st.Message(), methodNotFound)
 	}
+}
+
+// awaitAnswer probes fw with token until want accepts the answer, for at
+// most acceptTimeout, and returns the last answer. The error says why it
+// stopped waiting without one.
+func awaitAnswer(ctx context.Context, fw *forwarder, token string, want func(*status.Status) bool) (*status.Status, error) {
+	deadline := time.Now().Add(acceptTimeout)
+	for {
+		st := probe(ctx, fw, token)
+		if want(st) {
+			return st, nil
+		}
+		if time.Now().After(deadline) {
+			return st, fmt.Errorf("no such answer within %s", acceptTimeout)
+		}
+		select {
+		case <-ctx.Done():
+			return st, ctx.Err()
+		case <-time.After(acceptInterval):
+		}
+	}
+}
+
+// envoyAdminPort is the port Envoy's admin interface conventionally listens
+// on, the one a bootstrap with an admin block would bind.
+const envoyAdminPort = 9901
+
+// checkNoAdminInterface is the check that code on the driver cannot reach
+// the auth-proxy's admin interface, which is unauthenticated: through it
+// that code could stop the auth-proxy (POST /quitquitquit), bind its port
+// and receive the tokens of every other user of the cluster. A port-forward
+// lands on the pod's loopback, exactly what the driver's code reaches, so a
+// forward to envoyAdminPort must find nothing listening.
+//
+// A failed request alone could also mean a broken forward, so the check
+// tells the two apart: the forward must come up, which takes the kubelet
+// accepting a port-forward to this pod; the kubelet must then report the
+// connection to envoyAdminPort refused inside the pod; and control, the
+// forward to the auth-proxy's port that a valid token just got through, must
+// still let one through afterwards.
+func (h *harness) checkNoAdminInterface(t *testing.T, pod string, control *forwarder) {
+	refusals := captureForwardErrors(t)
+	fw := newForwarder(t, h.c, h.ns, pod, envoyAdminPort)
+	addr, err := fw.addr()
+	if err != nil {
+		t.Fatalf("the port-forward to %s:%d did not come up, so the check cannot tell whether anything listens there: %v", pod, envoyAdminPort, err)
+	}
+	if code, err := adminGet(t.Context(), addr); err == nil {
+		t.Fatalf("GET /server_info on 127.0.0.1:%d inside the driver pod answered %d: the auth-proxy's admin interface is reachable from the driver's code, which can stop the auth-proxy and take over its port", envoyAdminPort, code)
+	} else if report, ok := refusals.refused(envoyAdminPort, probeTimeout); !ok {
+		t.Fatalf("GET /server_info through the forward to %d failed (%v), but the kubelet reported no refused connection to that port, so the failure does not show that nothing listens there", envoyAdminPort, err)
+	} else {
+		t.Logf("port %d: nothing listens in the driver pod (GET /server_info: %v; kubelet: %s)", envoyAdminPort, err, report)
+	}
+	if st := probe(t.Context(), control, h.tenant.sign(t, validClaims)); !accepted(st) {
+		t.Errorf("control: after the admin probe a valid token got %s %q through the auth-proxy, want Unimplemented %q from Spark Connect", st.Code(), st.Message(), methodNotFound)
+	}
+}
+
+// adminGet asks addr for Envoy's /server_info and returns the HTTP status.
+func adminGet(ctx context.Context, addr string) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/server_info", http.NoBody)
+	if err != nil {
+		return 0, err
+	}
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	return resp.StatusCode, nil
+}
+
+// forwardErrors collects what client-go's port-forwarder reports for a
+// forwarded connection that failed. It has no other way to report one: it
+// hands the kubelet's message to the apimachinery error handlers and closes
+// the local connection.
+type forwardErrors struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+// captureForwardErrors adds a collecting error handler until the test ends.
+// The handlers are process-wide, which is safe because the check runs no
+// tests in parallel.
+func captureForwardErrors(t *testing.T) *forwardErrors {
+	fe := &forwardErrors{}
+	orig := utilruntime.ErrorHandlers
+	utilruntime.ErrorHandlers = append(slices.Clone(orig), func(_ context.Context, err error, _ string, _ ...any) {
+		if err == nil {
+			return
+		}
+		fe.mu.Lock()
+		defer fe.mu.Unlock()
+		fe.msgs = append(fe.msgs, err.Error())
+	})
+	t.Cleanup(func() { utilruntime.ErrorHandlers = orig })
+	return fe
+}
+
+// refused waits up to d for the kubelet's report that a connection forwarded
+// to the pod's port was refused, and returns it.
+func (fe *forwardErrors) refused(port int, d time.Duration) (string, bool) {
+	deadline := time.Now().Add(d)
+	for {
+		if msg, ok := fe.find(port); ok {
+			return msg, true
+		}
+		if time.Now().After(deadline) {
+			return "", false
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// find is a collected report of a refused connection to port, which
+// client-go words as "an error occurred forwarding <local> -> <port>: " and
+// the kubelet's message.
+func (fe *forwardErrors) find(port int) (string, bool) {
+	fe.mu.Lock()
+	defer fe.mu.Unlock()
+	remote := fmt.Sprintf("-> %d: ", port)
+	for _, msg := range fe.msgs {
+		if strings.Contains(msg, remote) && strings.Contains(msg, "connection refused") {
+			return msg, true
+		}
+	}
+	return "", false
 }
 
 // accepted reports whether st is Spark Connect's own answer to probeMethod,

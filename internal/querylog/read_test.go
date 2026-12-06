@@ -146,10 +146,13 @@ func TestBuildQuery(t *testing.T) {
 	from := time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)
 	to := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
 	after := &Cursor{RecordedAt: to.Add(-time.Hour), QueryID: "q-9"}
-	every := Filter{User: "bob'; DROP TABLE x; --", Warehouse: "wh-1", State: "FAILED", Text: "100%_",
+	every := Filter{User: "bob'; DROP TABLE x; --", Subject: "sub-bob", Warehouse: "wh-1", State: "FAILED", Text: "100%_",
 		From: from, To: to, Limit: 50, After: after}
 	const cols = "SELECT " + selectColumns + " FROM query_log.records WHERE "
 	const order = " ORDER BY recorded_at DESC, coalesce(query_id, '') DESC LIMIT "
+	// A row with a subject is the caller's by its subject alone; one recorded
+	// without a subject holds the caller's sub as its user name.
+	const ownedByAlice = "(user_id = $3 OR (user_id IS NULL AND user_name = $3))"
 	for _, tc := range []struct {
 		name     string
 		scope    Scope
@@ -161,7 +164,7 @@ func TestBuildQuery(t *testing.T) {
 			name:     "own, no filter",
 			scope:    Scope{Subject: "alice"},
 			filter:   Filter{From: from, To: to, Limit: 10},
-			wantSQL:  cols + "recorded_at >= $1 AND recorded_at < $2 AND user_name = $3" + order + "$4",
+			wantSQL:  cols + "recorded_at >= $1 AND recorded_at < $2 AND " + ownedByAlice + order + "$4",
 			wantArgs: []any{from, to, "alice", 11},
 		},
 		{
@@ -175,10 +178,19 @@ func TestBuildQuery(t *testing.T) {
 			name:   "own, every filter",
 			scope:  Scope{Subject: "alice"},
 			filter: every,
-			wantSQL: cols + "recorded_at >= $1 AND recorded_at < $2 AND user_name = $3 AND user_name = $4" +
-				" AND warehouse_id = $5 AND query_state = $6 AND query_text ILIKE $7 ESCAPE '\\'" +
-				" AND (recorded_at, coalesce(query_id, '')) < ($8, $9)" + order + "$10",
-			wantArgs: []any{from, to, "alice", "bob'; DROP TABLE x; --", "wh-1", "FAILED", `%100\%\_%`, after.RecordedAt, "q-9", 51},
+			wantSQL: cols + "recorded_at >= $1 AND recorded_at < $2 AND " + ownedByAlice +
+				" AND (user_name = $4 OR user_id = $4) AND (user_id = $5 OR (user_id IS NULL AND user_name = $5))" +
+				" AND warehouse_id = $6 AND query_state = $7 AND query_text ILIKE $8 ESCAPE '\\'" +
+				" AND (recorded_at, coalesce(query_id, '')) < ($9, $10)" + order + "$11",
+			wantArgs: []any{from, to, "alice", "bob'; DROP TABLE x; --", "sub-bob", "wh-1", "FAILED", `%100\%\_%`,
+				after.RecordedAt, "q-9", 51},
+		},
+		{
+			name:     "all, the subject filter",
+			scope:    Scope{All: true, Subject: "admin"},
+			filter:   Filter{Subject: "admin", From: from, To: to, Limit: 10},
+			wantSQL:  cols + "recorded_at >= $1 AND recorded_at < $2 AND (user_id = $3 OR (user_id IS NULL AND user_name = $3))" + order + "$4",
+			wantArgs: []any{from, to, "admin", 11},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -263,5 +275,26 @@ func TestReaderRunsReadOnlyUnderATimeout(t *testing.T) {
 	}
 	if probe.timeout != "10s" || probe.readOnly != "on" {
 		t.Errorf("statement_timeout %q, transaction_read_only %q; want 10s and on", probe.timeout, probe.readOnly)
+	}
+}
+
+// The subject parameter is the Subject filter, taken once and checked like
+// every text filter; it never changes the scope.
+func TestParseFilterSubject(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	f, bad := parseFilter("subject=2f0c5c1e-alice&user=alice%40acme.test", now)
+	if bad != nil || f.Subject != "2f0c5c1e-alice" || f.User != "alice@acme.test" {
+		t.Errorf("parseFilter = %+v, %+v; want subject 2f0c5c1e-alice and user alice@acme.test", f, bad)
+	}
+	for name, raw := range map[string]string{
+		"twice":     "subject=a&subject=a",
+		"empty":     "subject=",
+		"too long":  "subject=" + strings.Repeat("x", maxFilterBytes+1),
+		"NUL":       "subject=a%00b",
+		"not UTF-8": "subject=%FF",
+	} {
+		if _, bad := parseFilter(raw, now); bad == nil || bad.name != "subject" {
+			t.Errorf("%s: parseFilter refused %+v, want the subject parameter", name, bad)
+		}
 	}
 }
