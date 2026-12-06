@@ -184,9 +184,10 @@ can't read the catalog. The Postgres superuser's password is held only in
 the storage namespace, where Postgres runs, and only one job connects with
 it: the setup that runs on each install and upgrade to create the roles,
 databases and grants. The compute namespace, where your users' code and the
-agent run, holds two Postgres credentials: Polaris's and the writer's.
-Neither can read the history. Postgres admits only Polaris, the query-log
-service, the query-log reader and those two storage-namespace jobs.
+agent run, holds three Postgres credentials: Polaris's, the writer's and
+the access-rule verifier's (see the access-rule store below). None can read
+the history. Postgres admits only Polaris, the query-log service, the
+gateway's pods, the query-log reader and those two storage-namespace jobs.
 
 The query-log reader is the history's one reader, and the only way to it is
 the gateway. It runs the query-log service's image, in the storage
@@ -388,6 +389,37 @@ stored, and has no narrower privilege for managing principals or listing
 catalogs. Polaris generates the credential inside
 your data plane, it never leaves it, and of the gateway's containers it is
 mounted only into the verifier, not into Envoy.
+
+The gateway's verifier also keeps your catalogs' row filters and column
+masks, in the access-rule store: a database of its own, `access_rules`, in
+the data plane's Postgres. A rule holds business values, such as the
+region a filter keeps or the expression a mask applies, so the rules and
+their history stay in the data plane: the agent never reads them and they
+never cross to the control plane. The workspace UI reads and changes them
+at `catalog.<domain>`, through the gateway, which checks the token, its
+DPoP proof and the origin as for any catalog request. Only a caller whom
+Polaris, asked with the caller's own token, grants `CATALOG_MANAGE_ACCESS`
+on the catalog may change that catalog's rules. Two roles own and use the
+store. `access_rules_owner` owns the database, its tables and the trigger
+that records changes, and cannot log in, so no running process holds a
+credential that can alter the schema or the history. The verifier connects
+as `access_rules_verifier`, which may read and change rules and read their
+history, and nothing else: it can't write, change or delete a history row.
+The trigger writes one for every create, update and delete, in the same
+transaction, with the actor the verifier names and the database's own
+time. So someone who stole the verifier's password could still change a
+rule under a forged actor name, but not without a history row, and could
+neither backdate nor erase one. That password is mounted only into the
+verifier, not into Envoy; the gateway's pods may reach Postgres only on its
+port, and only with the rules API on. To check a filter or mask that a
+warehouse evaluates, the verifier dry-runs its expression on one of your
+warehouses' coordinators, in the same namespace, as the caller, with the
+caller's own token and so the caller's own grants: Trino prepares
+`SELECT (<expression>) FROM <table> WHERE false` and only analyses it,
+which types the expression against the table's columns without planning
+or running the query, and `WHERE false` guards it should it ever run. The
+token goes to that coordinator and nowhere else. Nothing new crosses to
+the control plane for any of this.
 
 Spark runs your users' code, so it gets no way around the gateway either.
 A Spark Connect driver starts its own executor pods, and that is the only
@@ -847,8 +879,10 @@ If the control plane were compromised, or we acted against you, it could:
 
 A catalog-admin token can grant any principal role access to any table in
 the catalog, through the same grant writes the gateway forwards for the
-workspace's admin pages. It can read, overwrite or drop those tables
-through the warehouses. What is at stake is the integrity of your data, not
+workspace's admin pages, and change or remove the catalog's row filters
+and column masks through the gateway's rules API, which records each change
+in the store's history under the user the token names. It can read,
+overwrite or drop those tables through the warehouses. What is at stake is the integrity of your data, not
 only its confidentiality.
 
 ### What bounds it today

@@ -5,13 +5,16 @@
 // image and shares no package with the agent, so query text never passes
 // through the process that talks to the control plane. It builds from the
 // auth gateway's token verification only to check the tokens the read API
-// is called with.
+// is called with. Its setup subcommand also creates the access_rules
+// database the gateway's verifier keeps row filters and column masks in,
+// since it is the one job that holds the Postgres superuser's password.
 //
 // Each subcommand runs as a different Postgres role, read like every other
 // connection setting from libpq's environment (PGHOST, PGPORT, PGUSER,
 // PGPASSWORD, PGDATABASE, PGSSLMODE):
 //
-//	setup     the bootstrap superuser, from a Helm-hook Job in the storage namespace
+//	setup     the bootstrap superuser, from a Helm-hook Job in the storage namespace;
+//	          it sets up query_history, then access_rules
 //	maintain  query_log_maintainer, from the retention CronJob
 //	serve     query_log_writer, the Deployment the Collector exports to
 //	read      query_log_reader, the Deployment the gateway routes the read API to
@@ -36,6 +39,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/querylog"
 )
 
@@ -54,7 +58,8 @@ const shutdownGrace = 25 * time.Second
 const usageText = `usage: query-log <command> [flags]
 
 commands:
-  setup     create or converge the query_history store and its roles, as the Postgres admin
+  setup     create or converge the query_history and access_rules stores and their roles,
+            as the Postgres admin
   maintain  create the coming months' partitions and drop expired ones, as query_log_maintainer
   serve     receive OTLP/HTTP logs from the Collector and store them, as query_log_writer
   read      serve the query history to the browser, through the gateway, as query_log_reader
@@ -104,7 +109,10 @@ func isHelp(arg string) bool {
 }
 
 func setupCommand(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
-	fs := newFlagSet("setup", "Creates or converges the query_history store, its roles and Polaris's role,\nas the Postgres admin. Reads QUERY_LOG_WRITER_PASSWORD, QUERY_LOG_READER_PASSWORD,\nQUERY_LOG_MAINTAINER_PASSWORD and POLARIS_DB_PASSWORD.", stderr)
+	fs := newFlagSet("setup", "Creates or converges the query_history store, its roles and Polaris's role,\n"+
+		"then the access_rules store and its roles, as the Postgres admin. Reads\n"+
+		"QUERY_LOG_WRITER_PASSWORD, QUERY_LOG_READER_PASSWORD, QUERY_LOG_MAINTAINER_PASSWORD,\n"+
+		"POLARIS_DB_PASSWORD and ACCESS_RULES_VERIFIER_PASSWORD.", stderr)
 	retention := retentionFlag(fs)
 	role := fs.String("polaris-role", querylog.DefaultPolarisRole, "the role that owns Polaris's database")
 	database := fs.String("polaris-database", querylog.DefaultPolarisDatabase, "Polaris's database")
@@ -119,10 +127,16 @@ func setupCommand(ctx context.Context, args []string, getenv func(string) string
 		PolarisRole:        *role,
 		PolarisDatabase:    *database,
 		RetentionMonths:    *retention,
-	}))
+	}, getenv("ACCESS_RULES_VERIFIER_PASSWORD")))
 }
 
-func setup(ctx context.Context, cfg querylog.SetupConfig) error {
+// setup sets up query_history, then access_rules. A missing access-rule
+// password is refused before either is touched, so a misconfigured Job
+// fails without half an upgrade.
+func setup(ctx context.Context, cfg querylog.SetupConfig, accessRulesPassword string) error {
+	if accessRulesPassword == "" {
+		return errors.New("ACCESS_RULES_VERIFIER_PASSWORD is empty")
+	}
 	admin, err := pgx.ParseConfig("")
 	if err != nil {
 		return fmt.Errorf("connection settings: %w", err)
@@ -132,7 +146,7 @@ func setup(ctx context.Context, cfg querylog.SetupConfig) error {
 		return err
 	}
 	logPartitions("setup", res)
-	return nil
+	return rulestore.Setup(ctx, admin, accessRulesPassword)
 }
 
 func maintainCommand(ctx context.Context, args []string, _ func(string) string, stderr io.Writer) int {

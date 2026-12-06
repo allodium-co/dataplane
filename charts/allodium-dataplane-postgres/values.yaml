@@ -25,10 +25,11 @@ service:
 
 # --- Network Policy ---
 # Postgres admits only the Polaris server and schema bootstrap Job, the
-# query-log service, this chart's own setup and retention Jobs, and the
-# query-log reader while it is enabled (templates/networkpolicy.yaml). The
-# reader admits only the compute namespace's gateway and reaches only DNS,
-# Postgres and the control plane's JWKS endpoint.
+# query-log service, the auth gateway (for the access-rule store), this
+# chart's own setup and retention Jobs, and the query-log reader while it is
+# enabled (templates/networkpolicy.yaml). The reader admits only the compute
+# namespace's gateway and reaches only DNS, Postgres and the control plane's
+# JWKS endpoint.
 networkPolicy:
   # Namespace Polaris, the query-log service and the gateway run in: the
   # allodium-dataplane-compute install.
@@ -42,9 +43,11 @@ networkPolicy:
   # The reader, which runs in this namespace, has its own peer. Empty: no
   # query-log service peer, for an install without the query-log store.
   queryLogClientName: query-log
-  # Pod labels of the auth gateway in clientNamespace, the only pods the
-  # query-log reader admits. They must equal the labels the compute chart's
-  # gateway pods carry; never empty, which would admit every pod there.
+  # Pod labels of the auth gateway in clientNamespace: the only pods the
+  # query-log reader admits, and the pods Postgres admits for the
+  # access-rule store. They must equal the labels the compute chart's
+  # gateway pods carry; never empty, which would admit every pod there,
+  # users' code included, so an empty value fails the render.
   gatewayPodLabels:
     app.kubernetes.io/name: allodium-gateway
     app.kubernetes.io/component: gateway
@@ -82,8 +85,8 @@ database:
 
 # --- Setup and retention Jobs ---
 # A post-install/post-upgrade hook Job (templates/setup-job.yaml) connects as
-# database.adminUser and creates or updates the polaris and query_history
-# roles, their passwords, databases, grants and the query_log.records table.
+# database.adminUser and creates or updates the polaris, query_history and
+# access_rules roles, their passwords, databases, grants and tables.
 # It runs on every upgrade, so a rotated password Secret takes effect then.
 # The query-history-retention CronJob (templates/retention-cronjob.yaml)
 # keeps the monthly partitions ahead of time and drops expired ones.
@@ -164,3 +167,21 @@ queryHistory:
         memory: 64Mi
       limits:
         memory: 256Mi
+
+# --- Access rules ---
+# The access_rules database: customers' row filters and column masks, which
+# the compute namespace's auth gateway serves and changes through its rules
+# API, and the history of every change, written by a trigger with who made
+# it and when. The setup Job creates it with two roles: access_rules_owner,
+# which owns the tables and cannot log in, and access_rules_verifier, the
+# one role that logs in, which may read and change rules and read their
+# history, but never write, change or delete a history row. Postgres admits
+# the gateway's pods (networkPolicy.gatewayPodLabels) for it.
+accessRules:
+  # Secret (key: password) in this namespace, created outside the chart; the
+  # setup Job sets access_rules_verifier's password from it, on every
+  # install and upgrade, so the Secret must exist before either. The compute
+  # install needs a copy with the same password for the gateway
+  # (gateway.rules.passwordSecret there). Never empty: the setup Job fails
+  # to render without it.
+  verifierPasswordSecret: access-rules-verifier

@@ -1,5 +1,5 @@
 {
-  "version_info": "4aa75cab5b4b0affbe2e9cc3443dab4dd147da9664ddd0c56782365848f74e22",
+  "version_info": "3471579e9dd3a7672b175ddd316e4ac2347f8c2488a529b18739b89dcb6c60af",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -172,6 +172,82 @@
             },
             {
               "match": {
+                "path": "/api/allodium/v1/rules",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(GET|POST|PUT|DELETE|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/rules/export",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(GET|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/rules/import",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(POST|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/rules/history",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(GET|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
                 "prefix": "/api/catalog/"
               },
               "route": {
@@ -241,7 +317,7 @@
               ],
               "allow_methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
               "allow_headers": "authorization, dpop, content-type, if-none-match",
-              "expose_headers": "www-authenticate, retry-after, etag",
+              "expose_headers": "www-authenticate, retry-after, etag, content-disposition",
               "allow_credentials": false,
               "max_age": "600"
             }

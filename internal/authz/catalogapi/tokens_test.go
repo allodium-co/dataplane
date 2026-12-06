@@ -175,13 +175,60 @@ func TestVerifierRefusesASubjectItCannotVouchFor(t *testing.T) {
 	}
 }
 
+func TestVerifierReadsIdentity(t *testing.T) {
+	k := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	tests := []struct {
+		name     string
+		edit     func(map[string]any)
+		wantName string
+	}{
+		{name: "preferred_username", edit: func(c map[string]any) { c["preferred_username"] = "alice@example.com" }, wantName: "alice@example.com"},
+		{name: "no preferred_username", edit: func(map[string]any) {}, wantName: "alice"},
+		{name: "empty preferred_username", edit: func(c map[string]any) { c["preferred_username"] = "" }, wantName: "alice"},
+		{name: "preferred_username not a string", edit: func(c map[string]any) { c["preferred_username"] = 7 }, wantName: "alice"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sub, name, err := v.Identity(t.Context(), accessToken(t, k, tc.edit))
+			if err != nil || sub != "alice" || name != tc.wantName {
+				t.Fatalf("Identity = %q, %q, %v; want alice, %s", sub, name, err, tc.wantName)
+			}
+		})
+	}
+}
+
+func TestVerifierRefusesAnIdentityItCannotVouchFor(t *testing.T) {
+	k := newIssuerKey(t)
+	other := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	named := func(c map[string]any) { c["preferred_username"] = "alice@example.com" }
+	tests := map[string]string{
+		"no subject":         accessToken(t, k, func(c map[string]any) { named(c); delete(c, "sub") }),
+		"empty subject":      accessToken(t, k, func(c map[string]any) { named(c); c["sub"] = "" }),
+		"other signer":       accessToken(t, other, named),
+		"expired":            accessToken(t, k, func(c map[string]any) { named(c); c["exp"] = testNow.Add(-time.Hour).Unix() }),
+		"unbound":            accessToken(t, k, func(c map[string]any) { named(c); delete(c, "cnf") }),
+		"not a token at all": "user-token",
+	}
+	for name, token := range tests {
+		t.Run(name, func(t *testing.T) {
+			sub, user, err := v.Identity(t.Context(), token)
+			if !errors.Is(err, ErrInvalidToken) || sub != "" || user != "" {
+				t.Fatalf("Identity = %q, %q, %v; want ErrInvalidToken", sub, user, err)
+			}
+		})
+	}
+}
+
 func TestVerifierKeySetUnavailable(t *testing.T) {
 	k := newIssuerKey(t)
 	v := newTestVerifier(t, staticKeys{err: errors.New("jwks: fetch: HTTP 503")})
 	token := accessToken(t, k, func(map[string]any) {})
 	_, groupsErr := v.Groups(t.Context(), token)
 	_, subjectErr := v.Subject(t.Context(), token)
-	for _, err := range []error{groupsErr, subjectErr} {
+	_, _, identityErr := v.Identity(t.Context(), token)
+	for _, err := range []error{groupsErr, subjectErr, identityErr} {
 		if err == nil || errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), "HTTP 503") {
 			t.Fatalf("err = %v, want the key set failure", err)
 		}

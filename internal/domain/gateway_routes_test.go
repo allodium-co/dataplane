@@ -569,6 +569,10 @@ func wantCatalogVirtualHost() map[string]any {
 			wantCatalogListRoute(),
 			wantGroupsRoute(),
 			wantToolSignInRoute(),
+			wantRulesRoute(),
+			wantRulesExportRoute(),
+			wantRulesImportRoute(),
+			wantRulesHistoryRoute(),
 			forward("/api/catalog/"),
 			forward("/api/management/v1/"),
 		},
@@ -577,7 +581,7 @@ func wantCatalogVirtualHost() map[string]any {
 			"allow_origin_string_match": []any{map[string]any{"exact": testWorkspaceOrigin}},
 			"allow_methods":             "GET, HEAD, POST, PUT, DELETE, OPTIONS",
 			"allow_headers":             "authorization, dpop, content-type, if-none-match",
-			"expose_headers":            "www-authenticate, retry-after, etag",
+			"expose_headers":            "www-authenticate, retry-after, etag, content-disposition",
 			"allow_credentials":         false,
 			"max_age":                   "600",
 		}},
@@ -617,6 +621,22 @@ func wantGroupsRoute() map[string]any {
 
 func wantToolSignInRoute() map[string]any {
 	return wantVerifierRoute("/api/allodium/v1/tool-sign-in-codes", "^(POST|OPTIONS)$")
+}
+
+func wantRulesRoute() map[string]any {
+	return wantVerifierRoute("/api/allodium/v1/rules", "^(GET|POST|PUT|DELETE|OPTIONS)$")
+}
+
+func wantRulesExportRoute() map[string]any {
+	return wantVerifierRoute("/api/allodium/v1/rules/export", "^(GET|OPTIONS)$")
+}
+
+func wantRulesImportRoute() map[string]any {
+	return wantVerifierRoute("/api/allodium/v1/rules/import", "^(POST|OPTIONS)$")
+}
+
+func wantRulesHistoryRoute() map[string]any {
+	return wantVerifierRoute("/api/allodium/v1/rules/history", "^(GET|OPTIONS)$")
 }
 
 func wantVerifierRoute(path, methods string) map[string]any {
@@ -716,8 +736,8 @@ func TestRenderGatewayRoutes_CatalogPresence(t *testing.T) {
 func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
-	if len(routes) != 9 {
-		t.Fatalf("catalog routes = %d, want 9", len(routes))
+	if len(routes) != 13 {
+		t.Fatalf("catalog routes = %d, want 13", len(routes))
 	}
 	cases := []struct {
 		name        string
@@ -736,6 +756,10 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 		{name: "catalog list goes to the verifier", match: wantCatalogListRoute()["match"].(map[string]any), wantForward: true},
 		{name: "groups go to the verifier", match: wantGroupsRoute()["match"].(map[string]any), wantForward: true},
 		{name: "tool sign-in codes go to the verifier", match: wantToolSignInRoute()["match"].(map[string]any), wantForward: true},
+		{name: "rules go to the verifier", match: wantRulesRoute()["match"].(map[string]any), wantForward: true},
+		{name: "rules export goes to the verifier", match: wantRulesExportRoute()["match"].(map[string]any), wantForward: true},
+		{name: "rules import goes to the verifier", match: wantRulesImportRoute()["match"].(map[string]any), wantForward: true},
+		{name: "rule history goes to the verifier", match: wantRulesHistoryRoute()["match"].(map[string]any), wantForward: true},
 		{name: "catalog API is forwarded", match: map[string]any{"prefix": "/api/catalog/"}, wantForward: true},
 		{name: "management API is forwarded", match: map[string]any{"prefix": "/api/management/v1/"}, wantForward: true},
 	}
@@ -908,9 +932,11 @@ func methodMatches(m map[string]any, method string) bool {
 
 // The catalog list is the verifier's for GET and the preflight on exactly
 // its path, the groups for GET, POST and the preflight on exactly theirs,
-// and the tool sign-in codes for POST and the preflight on exactly theirs.
-// Any other method or path under /api/allodium/ matches no route, so Envoy
-// answers 404 and neither the verifier nor Polaris sees it.
+// the tool sign-in codes for POST and the preflight on exactly theirs, and
+// the rules for reads and writes on theirs, the export and history for
+// reads, and the import for POST, each with the preflight. Any other method
+// or path under /api/allodium/ matches no route, so Envoy answers 404 and
+// neither the verifier nor Polaris sees it.
 func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
@@ -954,6 +980,31 @@ func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codes/"},
 		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codes/nb-7f3a"},
 		{method: "POST", path: "/api/allodium/v1/tool-sign-in-codesx"},
+		{method: "GET", path: "/api/allodium/v1/rules", wantCluster: "authz-catalogs"},
+		{method: "POST", path: "/api/allodium/v1/rules", wantCluster: "authz-catalogs"},
+		{method: "PUT", path: "/api/allodium/v1/rules", wantCluster: "authz-catalogs"},
+		{method: "DELETE", path: "/api/allodium/v1/rules", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/rules", wantCluster: "authz-catalogs"},
+		{method: "HEAD", path: "/api/allodium/v1/rules"},
+		{method: "PATCH", path: "/api/allodium/v1/rules"},
+		{method: "delete", path: "/api/allodium/v1/rules"},
+		{method: "DELETE", path: "/api/allodium/v1/rules/"},
+		{method: "DELETE", path: "/api/allodium/v1/rules/r1"},
+		{method: "GET", path: "/api/allodium/v1/rulesx"},
+		{method: "GET", path: "/api/allodium/v1/rules/export", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/rules/export", wantCluster: "authz-catalogs"},
+		{method: "POST", path: "/api/allodium/v1/rules/export"},
+		{method: "HEAD", path: "/api/allodium/v1/rules/export"},
+		{method: "GET", path: "/api/allodium/v1/rules/history", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/rules/history", wantCluster: "authz-catalogs"},
+		{method: "POST", path: "/api/allodium/v1/rules/history"},
+		{method: "DELETE", path: "/api/allodium/v1/rules/history"},
+		{method: "POST", path: "/api/allodium/v1/rules/import", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/rules/import", wantCluster: "authz-catalogs"},
+		{method: "GET", path: "/api/allodium/v1/rules/import"},
+		{method: "PUT", path: "/api/allodium/v1/rules/import"},
+		{method: "DELETE", path: "/api/allodium/v1/rules/import"},
+		{method: "POST", path: "/api/allodium/v1/rules/import/"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
@@ -973,10 +1024,12 @@ func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 	}
 }
 
-// The workspace UI calls the catalog list, the groups and the tool sign-in
-// codes cross-origin with its token and proof, so the catalog CORS policy
-// must admit GET, POST with a JSON body, the preflight and both headers from
-// the workspace origin.
+// The workspace UI calls the catalog list, the groups, the tool sign-in
+// codes and the rules cross-origin with its token and proof, so the catalog
+// CORS policy must admit GET, POST, PUT and DELETE with a JSON or YAML body
+// (both are content-type, which is not CORS-safelisted for either), the
+// preflight and both headers from the workspace origin, and let the script
+// read the file name a rules export names in content-disposition.
 func TestRenderGatewayRoutes_CatalogCORSAdmitsTheCatalogList(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	cors := d.virtualHosts(t)[0].(map[string]any)["typed_per_filter_config"].(map[string]any)["envoy.filters.http.cors"].(map[string]any)
@@ -984,8 +1037,9 @@ func TestRenderGatewayRoutes_CatalogCORSAdmitsTheCatalogList(t *testing.T) {
 		t.Errorf("origins = %v", cors["allow_origin_string_match"])
 	}
 	for field, want := range map[string][]string{
-		"allow_methods": {"GET", "POST", "OPTIONS"},
-		"allow_headers": {"authorization", "dpop", "content-type"},
+		"allow_methods":  {"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		"allow_headers":  {"authorization", "dpop", "content-type"},
+		"expose_headers": {"content-disposition"},
 	} {
 		have := strings.Split(cors[field].(string), ", ")
 		for _, w := range want {

@@ -105,6 +105,13 @@ func TestCheckCatalogWriteAllowsTheWorkspacesWrites(t *testing.T) {
 		{name: "revoke catalog role", req: catalogReq("DELETE", "/api/management/v1/principal-roles/p/catalog-roles/acme/r", "")},
 		{name: "create group", req: catalogReq("POST", "/api/allodium/v1/groups", "")},
 		{name: "issue tool sign-in code", req: catalogReq("POST", "/api/allodium/v1/tool-sign-in-codes", "")},
+		{name: "create rule", req: catalogReq("POST", "/api/allodium/v1/rules?warehouse=wh-1", `{"kind":"row_filter"}`)},
+		{name: "update rule", req: catalogReq("PUT", "/api/allodium/v1/rules?id=r1&version=2", "")},
+		{name: "delete rule", req: catalogReq("DELETE", "/api/allodium/v1/rules?catalog=acme&id=r1&version=2", "")},
+		{name: "import rules", req: with(catalogReq("POST", "/api/allodium/v1/rules/import", "rules: []"),
+			func(r *Request) { r.ContentType = "application/yaml" })},
+		{name: "export rules is a read", req: catalogReq("GET", "/api/allodium/v1/rules/export", "")},
+		{name: "rule history is a read", req: catalogReq("GET", "/api/allodium/v1/rules/history", "")},
 		{name: "GET passes whatever its body", req: catalogReq("GET", tablePath+"/metrics", "garbage")},
 		{name: "HEAD passes", req: catalogReq("HEAD", tablePath, "")},
 		{name: "OPTIONS passes", req: catalogReq("OPTIONS", "/anything", "")},
@@ -144,6 +151,13 @@ func TestCheckCatalogWriteRefusesOtherRoutes(t *testing.T) {
 		{name: "delete catalog", req: catalogReq("DELETE", "/api/management/v1/catalogs/acme", "")},
 		{name: "create catalog", req: catalogReq("POST", "/api/management/v1/catalogs", "")},
 		{name: "create principal", req: catalogReq("POST", "/api/management/v1/principals", "")},
+		{name: "PATCH a rule", req: catalogReq("PATCH", "/api/allodium/v1/rules", "")},
+		{name: "POST to the rules export", req: catalogReq("POST", "/api/allodium/v1/rules/export", "")},
+		{name: "POST to the rule history", req: catalogReq("POST", "/api/allodium/v1/rules/history", "")},
+		{name: "DELETE the rules import", req: catalogReq("DELETE", "/api/allodium/v1/rules/import", "")},
+		{name: "PUT the rules import", req: catalogReq("PUT", "/api/allodium/v1/rules/import?catalog=acme", "")},
+		{name: "rules path with a trailing slash", req: catalogReq("POST", "/api/allodium/v1/rules/", "")},
+		{name: "a rule ID in the path", req: catalogReq("DELETE", "/api/allodium/v1/rules/r1", "")},
 	}
 	for i := range cases {
 		cases[i].cause = CauseCatalogRouteNotAllowed

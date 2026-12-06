@@ -118,10 +118,17 @@ var catalogWriteRoutes = []catalogRoute{
 	route("POST", "/api/management/v1/catalogs/*/catalog-roles/*/grants", nil),
 	route("PUT", "/api/management/v1/principal-roles/*/catalog-roles/*", nil),
 	route("DELETE", "/api/management/v1/principal-roles/*/catalog-roles/*/*", nil),
-	// The verifier's own routes on the catalog host: creating a group and
-	// issuing a tool sign-in code.
+	// The verifier's own routes on the catalog host: creating a group,
+	// issuing a tool sign-in code, and writing and importing access rules.
+	// Their bodies are not checked here: the verifier's own handlers parse
+	// them strictly, and Polaris never sees them, so there is no second
+	// reader to disagree with.
 	route("POST", "/api/allodium/v1/groups", nil),
 	route("POST", "/api/allodium/v1/tool-sign-in-codes", nil),
+	route("POST", "/api/allodium/v1/rules", nil),
+	route("PUT", "/api/allodium/v1/rules", nil),
+	route("DELETE", "/api/allodium/v1/rules", nil),
+	route("POST", "/api/allodium/v1/rules/import", nil),
 }
 
 // CheckCatalogWrite refuses a request to the catalog that is not one the

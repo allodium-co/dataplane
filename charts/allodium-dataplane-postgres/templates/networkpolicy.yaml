@@ -1,4 +1,11 @@
 {{- $reader := .Values.queryHistory.reader | default dict }}
+{{- $gatewayLabels := .Values.networkPolicy.gatewayPodLabels | default dict }}
+{{- /* An empty podSelector matches every pod in the namespace, which would
+       admit all of the compute namespace, users' code included, to
+       Postgres and to the query-log reader. */}}
+{{- if not $gatewayLabels }}
+{{- fail "allodium-dataplane-postgres: networkPolicy.gatewayPodLabels is empty, so Postgres and the query-log reader would admit every pod in networkPolicy.clientNamespace, users' code included. Set it to the gateway's pod labels (app.kubernetes.io/name: allodium-gateway, app.kubernetes.io/component: gateway)." }}
+{{- end }}
 # Admit only these to Postgres, on 5432:
 # - Polaris, its server and its schema bootstrap Job, from the compute
 #   namespace (networkPolicy.clientNamespace);
@@ -10,7 +17,14 @@
 # - while queryHistory.reader.enabled, the query-log reader in this
 #   namespace (query-log-reader.yaml), which reads the history back as the
 #   role that may only SELECT. It runs here rather than in the compute
-#   namespace so that namespace never holds the reader's credential.
+#   namespace so that namespace never holds the reader's credential;
+# - the auth gateway from the same compute namespace
+#   (networkPolicy.gatewayPodLabels), whose verifier serves the access-rule
+#   store's rules API as access_rules_verifier, the role that may change
+#   rules but never write their history. Admitted whether or not the compute
+#   install turns that API on, which this chart can't tell; without the
+#   role's password the gateway gets no further than the login. Envoy
+#   shares the pod but never holds that password.
 # Nothing else gets in: not other pods in this namespace, not the agent or
 # users' Trino and Spark pods in the compute namespace, not the control plane.
 # Each compute-namespace peer pairs its namespaceSelector and podSelector in
@@ -59,16 +73,16 @@ spec:
             matchLabels:
               {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 14 }}
         {{- end }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.clientNamespace }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $gatewayLabels | nindent 14 }}
       ports:
         - protocol: TCP
           port: 5432
 {{- if $reader.enabled }}
-{{- $gatewayLabels := .Values.networkPolicy.gatewayPodLabels | default dict }}
-{{- /* An empty podSelector matches every pod in the namespace, which would
-       admit all of the compute namespace, users' code included. */}}
-{{- if not $gatewayLabels }}
-{{- fail "allodium-dataplane-postgres: networkPolicy.gatewayPodLabels is empty, so the query-log reader would admit every pod in networkPolicy.clientNamespace, users' code included. Set it to the gateway's pod labels (app.kubernetes.io/name: allodium-gateway, app.kubernetes.io/component: gateway)." }}
-{{- end }}
 ---
 # The query-log reader's own isolation. This namespace has no namespace-wide
 # lockdown, so the reader gets one of its own: selecting its pods for both

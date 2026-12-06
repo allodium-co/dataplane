@@ -12,8 +12,9 @@
 # Build from the repository root:
 #   podman build -f images/query-log/Dockerfile -t allodium-query-log .
 #
-# Only the service's own packages, and the gateway's token verification it
-# shares with the auth gateway, are copied in, so the build fails if they
+# Only the service's own packages, the gateway's token verification it
+# shares with the auth gateway, and the access-rule store whose database and
+# roles its setup command creates beside the query log's, are copied in, so the build fails if they
 # start importing any other package of this repository; the agent's code is
 # never in the image.
 #
@@ -28,6 +29,7 @@ COPY cmd/query-log ./cmd/query-log
 COPY internal/querylog ./internal/querylog
 COPY internal/authz/domain ./internal/authz/domain
 COPY internal/authz/jwks ./internal/authz/jwks
+COPY internal/authz/rulestore ./internal/authz/rulestore
 # go build fetches only the modules the binary needs, checked against go.sum.
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /query-log ./cmd/query-log

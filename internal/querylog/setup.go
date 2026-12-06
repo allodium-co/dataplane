@@ -15,6 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 )
 
 // The store's database and roles. Each role logs in to one database only:
@@ -146,16 +148,17 @@ func (c SetupConfig) validate(adminUser string) error {
 }
 
 // validatePolaris refuses a Polaris role or database that would make Setup
-// strip the admin of superuser, or hand the store or a system database to
-// Polaris.
+// strip the admin of superuser, or hand this store, the access-rule store
+// the same setup creates, or a system database to Polaris.
 func validatePolaris(role, database, adminUser string) error {
 	if role == "" || database == "" {
 		return errors.New("querylog: setup: polaris role and database are required")
 	}
-	if strings.HasPrefix(role, "pg_") || slices.Contains([]string{WriterRole, ReaderRole, MaintainerRole, adminUser}, role) {
+	reservedRoles := []string{WriterRole, ReaderRole, MaintainerRole, rulestore.OwnerRole, rulestore.VerifierRole, adminUser}
+	if strings.HasPrefix(role, "pg_") || slices.Contains(reservedRoles, role) {
 		return fmt.Errorf("querylog: setup: %q cannot be the polaris role", role)
 	}
-	if slices.Contains([]string{Database, "postgres", "template0", "template1"}, database) {
+	if slices.Contains([]string{Database, rulestore.Database, "postgres", "template0", "template1"}, database) {
 		return fmt.Errorf("querylog: setup: %q cannot be the polaris database", database)
 	}
 	return nil

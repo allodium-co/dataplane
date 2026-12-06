@@ -20,7 +20,9 @@ const (
 	gatewayClusterTypeURL  = "type.googleapis.com/envoy.config.cluster.v3.Cluster"
 	// gatewayRouteTimeout bounds one browser request to a coordinator. Trino's
 	// client protocol polls nextUri, so no single request needs to stay open
-	// for the whole life of a query.
+	// for the whole life of a query. It also bounds a rules import, whose
+	// own deadline in the verifier (ruleapp.DefaultImportTimeout, 50s) must
+	// stay below it.
 	gatewayRouteTimeout = "60s"
 	// gatewayConnectTimeout is how long Envoy waits for a TCP connection to a
 	// coordinator before it answers 503.
@@ -111,8 +113,37 @@ const (
 	GatewayToolSignInPath = "/api/allodium/v1/tool-sign-in-codes"
 	// gatewayToolSignInMethods must match the whole :method value.
 	gatewayToolSignInMethods = "^(POST|OPTIONS)$"
+	// GatewayRulesPath lists, creates, updates and deletes a catalog's row
+	// filters and column masks, answered by the verifier, which keeps them
+	// in the data plane's Postgres and asks Polaris, with the caller's own
+	// token, whether the caller may manage access on the catalog. Matched
+	// exactly, like the catalog list: every identifier travels in the query
+	// string, never in the path. The rules paths are exported so the
+	// verifier's tests can hold its handler to the same paths.
+	GatewayRulesPath = "/api/allodium/v1/rules"
+	// gatewayRulesMethods must match the whole :method value.
+	gatewayRulesMethods = "^(GET|POST|PUT|DELETE|OPTIONS)$"
+	// GatewayRulesExportPath downloads a catalog's whole rule set as one
+	// document, and GatewayRulesHistoryPath reads its change history. Both
+	// are reads.
+	GatewayRulesExportPath  = GatewayRulesPath + "/export"
+	GatewayRulesHistoryPath = GatewayRulesPath + "/history"
+	// gatewayRulesReadMethods must match the whole :method value.
+	gatewayRulesReadMethods = "^(GET|OPTIONS)$"
+	// GatewayRulesImportPath replaces a catalog's whole rule set with an
+	// uploaded document. The verifier dry-runs each imported rule on a
+	// warehouse within a deadline it keeps below gatewayRouteTimeout, so an
+	// import that runs long fails there, with nothing stored, rather than
+	// being cut off by Envoy while it may still store: raising neither
+	// without the other keeps that order. The body is not buffered for
+	// ext_authz (the route carries no per-filter config), so the verifier's
+	// own handler, not Envoy, caps its size.
+	GatewayRulesImportPath = GatewayRulesPath + "/import"
+	// gatewayRulesImportMethods must match the whole :method value.
+	gatewayRulesImportMethods = "^(POST|OPTIONS)$"
 	// gatewayCatalogListCluster is the verifier's listener for the catalog
-	// list, the groups and the tool sign-in codes, a static cluster in the
+	// list, the groups, the tool sign-in codes and the access rules, a
+	// static cluster in the
 	// gateway chart's Envoy bootstrap, not one the agent renders.
 	gatewayCatalogListCluster = "authz-catalogs"
 	// gatewayCatalogAPIPrefix is the Iceberg REST catalog API.
@@ -221,9 +252,10 @@ const (
 	gatewayCatalogCORSAllowHeaders = "authorization, dpop, content-type, if-none-match"
 	// gatewayCatalogCORSExposeHeaders: www-authenticate carries the DPoP
 	// error the client needs to refresh and retry, retry-after how long to
-	// wait out a quota or warming denial, and etag lets the UI make
-	// conditional table loads.
-	gatewayCatalogCORSExposeHeaders = "www-authenticate, retry-after, etag"
+	// wait out a quota or warming denial, etag lets the UI make
+	// conditional table loads, and content-disposition carries the file
+	// name of a rules export, which a browser script cannot read otherwise.
+	gatewayCatalogCORSExposeHeaders = "www-authenticate, retry-after, etag, content-disposition"
 )
 
 // gatewayWarehouseIDPattern is an RFC 1123 label: an ID that matches it can sit
@@ -642,8 +674,8 @@ func gatewayUnroutedCluster() cluster {
 }
 
 // gatewayCatalogVirtualHost routes Polaris's catalog and management APIs,
-// and the catalog list, the groups and the tool sign-in codes to the
-// verifier, and nothing else. The token endpoint, any path with a matrix
+// and the catalog list, the groups, the tool sign-in codes and the access
+// rules to the verifier, and nothing else. The token endpoint, any path with a matrix
 // parameter, and the endpoints that hand out storage or principal
 // credentials get a 404 from Envoy before the forwarding routes are tried,
 // and every other path gets Envoy's 404 for matching no route, so Polaris's
@@ -661,6 +693,10 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			gatewayVerifierRoute(gatewayCatalogListPath, gatewayCatalogListMethods),
 			gatewayVerifierRoute(gatewayCatalogGroupsPath, gatewayCatalogGroupsMethods),
 			gatewayVerifierRoute(GatewayToolSignInPath, gatewayToolSignInMethods),
+			gatewayVerifierRoute(GatewayRulesPath, gatewayRulesMethods),
+			gatewayVerifierRoute(GatewayRulesExportPath, gatewayRulesReadMethods),
+			gatewayVerifierRoute(GatewayRulesImportPath, gatewayRulesImportMethods),
+			gatewayVerifierRoute(GatewayRulesHistoryPath, gatewayRulesReadMethods),
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},

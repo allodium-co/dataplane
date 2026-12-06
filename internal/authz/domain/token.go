@@ -28,6 +28,10 @@ type AccessToken struct {
 	// Roles is the token's allodium_roles claim: nil when absent. Only
 	// WorkspaceAdmin reads it.
 	Roles []string
+	// PreferredUsername is the token's preferred_username claim, or empty
+	// when it is absent or not a string. It names a user for people to
+	// read, the name Trino's current_user shows, and decides nothing.
+	PreferredUsername string
 	// raw is the compact token, kept for the proof's ath check and for the
 	// Bearer header Trino receives. Unexported so it is not logged by
 	// accident when the struct is.
@@ -51,6 +55,21 @@ type tokenClaims struct {
 	Groups groupsClaim `json:"groups"`
 	// Roles is the data plane's own role claim, decoded strictly.
 	Roles rolesClaim `json:"allodium_roles"`
+	// PreferredUsername is decoded loosely: it is only a display name, so
+	// one of the wrong shape is dropped rather than refusing a token that
+	// is otherwise valid.
+	PreferredUsername looseString `json:"preferred_username"`
+}
+
+// looseString is a claim kept when it is a JSON string and empty otherwise.
+type looseString string
+
+func (s *looseString) UnmarshalJSON(b []byte) error {
+	var v string
+	if json.Unmarshal(b, &v) == nil {
+		*s = looseString(v)
+	}
+	return nil
 }
 
 // groupsClaim is the groups claim decoded strictly: a JSON array of strings,
@@ -155,7 +174,10 @@ func VerifyAccessToken(raw string, keys jose.JSONWebKeySet, cfg Config, now time
 	if err := claims.validate(cfg, now); err != nil {
 		return AccessToken{}, err
 	}
-	return AccessToken{Subject: claims.Subject, JKT: claims.jkt(), Groups: claims.Groups, Roles: claims.Roles, raw: raw}, nil
+	return AccessToken{
+		Subject: claims.Subject, JKT: claims.jkt(), Groups: claims.Groups, Roles: claims.Roles,
+		PreferredUsername: string(claims.PreferredUsername), raw: raw,
+	}, nil
 }
 
 // verifyWithKeySet tries every key carrying the token's kid; RFC 7517 allows

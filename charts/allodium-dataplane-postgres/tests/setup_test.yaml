@@ -105,6 +105,35 @@ tests:
                 secretKeyRef:
                   name: polaris-db-secret
                   key: password
+            - name: ACCESS_RULES_VERIFIER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: access-rules-verifier
+                  key: password
+
+  - it: sets the access-rule verifier's password from the Secret accessRules names
+    template: templates/setup-job.yaml
+    set:
+      accessRules.verifierPasswordSecret: tenant-a-rules
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ACCESS_RULES_VERIFIER_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: tenant-a-rules
+                key: password
+
+  - it: refuses to render setup without the access-rule verifier's Secret
+    # setup fails every install and upgrade without this password, so the
+    # render says so instead of a failed hook.
+    template: templates/setup-job.yaml
+    set:
+      accessRules.verifierPasswordSecret: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: accessRules.verifierPasswordSecret is required
 
   - it: runs retention as the maintainer against query_history, never as the admin
     # The maintainer owns the partitions, so the scheduled job needs no

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/pgtest"
 )
 
@@ -378,7 +379,10 @@ func TestSetupConfigValidate(t *testing.T) {
 		{"polaris role is the admin", func(c *SetupConfig) { c.PolarisRole = pgtest.AdminUser }, false},
 		{"polaris role is a store role", func(c *SetupConfig) { c.PolarisRole = MaintainerRole }, false},
 		{"polaris role is reserved", func(c *SetupConfig) { c.PolarisRole = "pg_monitor" }, false},
+		{"polaris role is the access-rule owner", func(c *SetupConfig) { c.PolarisRole = rulestore.OwnerRole }, false},
+		{"polaris role is the access-rule verifier", func(c *SetupConfig) { c.PolarisRole = rulestore.VerifierRole }, false},
 		{"polaris database is the store", func(c *SetupConfig) { c.PolarisDatabase = Database }, false},
+		{"polaris database is the access-rule store", func(c *SetupConfig) { c.PolarisDatabase = rulestore.Database }, false},
 		{"polaris database is a system one", func(c *SetupConfig) { c.PolarisDatabase = "template1" }, false},
 		{"no retention", func(c *SetupConfig) { c.RetentionMonths = 0 }, false},
 		{"retention too long", func(c *SetupConfig) { c.RetentionMonths = 121 }, false},

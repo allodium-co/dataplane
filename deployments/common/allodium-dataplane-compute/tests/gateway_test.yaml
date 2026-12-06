@@ -553,6 +553,182 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts: *identitySyncOffFails
 
+  # --- The rules API -----------------------------------------------------------
+
+  - it: gives the verifier the rule store, its password file and where to dry-run
+    # The warehouse namespace and catalog are the agent's own k8sNamespace
+    # and catalogName, so the verifier dry-runs on the coordinators the
+    # agent starts, against the catalog they serve.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      networkPolicy.storageNamespace: tenant-a-storage
+      allodium-agent.k8sNamespace: tenant-a-compute
+      allodium-agent.compute.catalogName: sales
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_DB_HOST
+            value: postgres.tenant-a-storage.svc.cluster.local
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_DB_PORT
+            value: "5432"
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_DB_PASSWORD_FILE
+            value: /etc/authz/access-rules/password
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_WAREHOUSE_NAMESPACE
+            value: tenant-a-compute
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_WAREHOUSE_CATALOG
+            value: sales
+      # A directory mount, not subPath, so a rotated password reaches
+      # running pods; the verifier reads it on every new connection.
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: access-rules
+            mountPath: /etc/authz/access-rules
+            readOnly: true
+      # Only the password key, and optional, so a missing Secret fails
+      # rules requests rather than every browser request.
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: access-rules
+            secret:
+              secretName: access-rules-verifier
+              optional: true
+              items:
+                - key: password
+                  path: password
+
+  - it: dry-runs on the agent chart's default namespace and catalog
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_WAREHOUSE_NAMESPACE
+            value: allodium-dataplane-compute
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_WAREHOUSE_CATALOG
+            value: lakehouse
+
+  - it: connects to the rule store at gateway.rules.postgresHost when set
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.rules.postgresHost: pg.tenant-a-storage.svc
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_DB_HOST
+            value: pg.tenant-a-storage.svc
+
+  - it: keeps the rule store's password and settings away from Envoy
+    # Envoy faces the browser and never connects to Postgres.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: envoy
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: access-rules
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTHZ_RULES_DB_PASSWORD_FILE
+          any: true
+
+  - it: serves no rules API without a password Secret
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_DB_HOST
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_DB_PASSWORD_FILE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_WAREHOUSE_NAMESPACE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_WAREHOUSE_CATALOG
+          any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: access-rules
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: access-rules
+          any: true
+
+  - it: fails with a rules password Secret but no identity sync
+    # The verifier serves the rules API on the sync's listener and asks
+    # Polaris through its client, so it would refuse to start. The render
+    # stops at the first template Helm evaluates, as for the checks above,
+    # and the gateway's own sync check, which Polaris OIDC makes required,
+    # fails before the rules API's; either message names the sync.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.identitySync.enabled: false
+    template: templates/gateway-valkey.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "Polaris identity sync is off"
+
   - it: tags the verifier image with the umbrella's appVersion by default
     # The release stamps the umbrella's appVersion, so the published chart
     # runs the verifier built from the same tag.
