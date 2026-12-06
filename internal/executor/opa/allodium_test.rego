@@ -125,14 +125,15 @@ test_batch_filter_columns_returns_every_column if {
 	trino.batch == {0, 1, 2, 3} with input as filter("FilterColumns", [columns_table])
 }
 
-# Each column is checked as the table with a single `column`, which is what
-# a future column-level `deny` rule sees.
+# Each column is checked as the table with `columns` holding just that
+# column: the shape of Trino's single SelectFromColumns check, so one
+# column-level `deny` rule covers both.
 test_column_resource_shape if {
 	trino.column_resource(columns_table, "amount") == {"table": {
 		"catalogName": "lake",
 		"schemaName": "sales",
 		"tableName": "orders",
-		"column": "amount",
+		"columns": ["amount"],
 	}}
 }
 
@@ -157,7 +158,7 @@ refuse_secret_table(_) := 1 if input.action.resource.table.tableName == "secret"
 
 else := 0
 
-refuse_amount_column(_) := 1 if input.action.resource.table.column == "amount"
+refuse_amount_column(_) := 1 if input.action.resource.table.columns == ["amount"]
 
 else := 0
 

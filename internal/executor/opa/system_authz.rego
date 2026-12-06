@@ -2,7 +2,9 @@
 # runs with --authorization=basic: OPA evaluates data.system.authz.allow for
 # every HTTP request it serves, on the API and the diagnostic listener alike,
 # and answers 401 unless it is true. The input carries the request's method,
-# its path as segments, its query parameters and headers, never its body.
+# its path as segments, its query parameters and headers, and for a decision
+# query its body too, which holds the user's token: the rules below read only
+# the method, path and parameters, and nothing here logs.
 #
 # The API listens on the pod's loopback, which keeps other pods out but not
 # the other containers of the coordinator pod. Unchecked, the API lets any of

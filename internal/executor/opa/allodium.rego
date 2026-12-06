@@ -45,8 +45,9 @@ batch contains i if {
 
 # FilterColumns is the exception: Trino sends one table whose `columns` is a
 # list, and reads the returned indices as positions in that list. Each column
-# is checked as that table with a single `column`, the shape a single
-# column-level check has.
+# is checked as that table with `columns` holding that one column, the shape
+# Trino's single SelectFromColumns check sends, so a rule that refuses a
+# column refuses it in a listing and in a query alike.
 batch contains i if {
 	input.action.operation == "FilterColumns"
 	some item in input.action.filterResources
@@ -54,10 +55,7 @@ batch contains i if {
 	allow with input.action.resource as column_resource(item, name)
 }
 
-column_resource(item, name) := object.union(
-	object.remove(item, ["table"]),
-	{"table": object.union(object.remove(item.table, ["columns"]), {"column": name})},
-)
+column_resource(item, name) := object.union(item, {"table": object.union(item.table, {"columns": [name]})})
 
 # No row filters and no column masks yet. Both must still evaluate to an
 # empty list rather than be undefined: Trino refuses a column-mask response

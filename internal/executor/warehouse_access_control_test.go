@@ -14,7 +14,7 @@ import (
 // out rather than taken from the code under test, so any changed line fails
 // here: Trino's OPA plugin asking the loopback sidecar for each decision,
 // forwarding the user's token, logging no request, and leaving permission
-// management to the connector as "default" did.
+// management to the connector.
 const wantAccessControl = "access-control.name=opa\n" +
 	"opa.policy.uri=http://127.0.0.1:8181/v1/data/allodium/trino/allow\n" +
 	"opa.policy.batched-uri=http://127.0.0.1:8181/v1/data/allodium/trino/batch\n" +

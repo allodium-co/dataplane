@@ -83,10 +83,10 @@ const whOPADecisionBase = "http://" + whOPAAddr + "/v1/data/allodium/trino/"
 // rendered explicitly so the guarantee shows in the config.
 //
 // Permission-management operations (GRANT, REVOKE, DENY and the role
-// statements) are allowed in bulk, without asking the policy, because
-// "default" allowed them too and the Iceberg connector refuses them itself.
-// With the flag false the plugin would deny them instead, a change users would
-// see.
+// statements) are allowed in bulk, without asking the policy: the Iceberg
+// connector refuses them itself, with its own message, which is what users
+// get under Trino's "default" access control too. With the flag false the
+// plugin would answer them with an access denial instead.
 //
 // It fails closed: the plugin refuses any operation it cannot get a decision
 // for, so with the sidecar down queries fail rather than run unchecked, and
