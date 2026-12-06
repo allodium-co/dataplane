@@ -307,16 +307,23 @@ func requireNoUnrecordedChange(t *testing.T) {
 	}
 }
 
-// requireHistoryTakesDatabaseTime writes a rule claiming a time in 2001 and
-// requires its history row stamped with the transaction's own now().
+// requireHistoryTakesDatabaseTime writes a rule claiming a time in 2001,
+// in a transaction held open a while first, and requires its history row
+// stamped with the inserting statement's own start: neither the claimed
+// time nor the transaction's earlier start, which would let a session that
+// holds a transaction open backdate a change.
 func requireHistoryTakesDatabaseTime(t *testing.T) {
 	ctx := t.Context()
 	v := pgtest.MustConnect(t, VerifierRole, verifierPassword, Database)
 	tx := asActor(t, v, "sub")
+	var txStart time.Time
+	if err := tx.QueryRow(ctx, "SELECT now() FROM pg_sleep(0.2)").Scan(&txStart); err != nil {
+		t.Fatal(err)
+	}
 	var id string
-	var now time.Time
+	var stmt time.Time
 	if err := tx.QueryRow(ctx, `INSERT INTO access_rules.rules (id, catalog, namespace, table_name, kind, body, version, updated_at, updated_by)
-  VALUES (gen_random_uuid(), 'setup-test', '{ns}', 't', 'row_filter', '{}', 1, '2001-01-01', 'v') RETURNING id::text, now()`).Scan(&id, &now); err != nil {
+  VALUES (gen_random_uuid(), 'setup-test', '{ns}', 't', 'row_filter', '{}', 1, '2001-01-01', 'v') RETURNING id::text, statement_timestamp()`).Scan(&id, &stmt); err != nil {
 		t.Fatal(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -326,8 +333,11 @@ func requireHistoryTakesDatabaseTime(t *testing.T) {
 	if err := v.QueryRow(ctx, "SELECT at FROM access_rules.history WHERE rule_id = $1::uuid", id).Scan(&at); err != nil {
 		t.Fatal(err)
 	}
-	if !at.Equal(now) {
-		t.Errorf("history at = %s, want the transaction's now() %s", at, now)
+	if !at.Equal(stmt) {
+		t.Errorf("history at = %s, want the inserting statement's start %s", at, stmt)
+	}
+	if !at.After(txStart.Add(150 * time.Millisecond)) {
+		t.Errorf("history at = %s, want later than the transaction's start %s", at, txStart)
 	}
 }
 

@@ -177,7 +177,7 @@ func TestCreateGetList(t *testing.T) {
 	}
 	requireChange(t, changes[0], ActionCreate, other.ID, alice, "", `{"expr": "true"}`)
 	requireChange(t, changes[2], ActionCreate, filter.ID, alice, "", string(filter.Body))
-	// The rule's updated_at and its history row's time are one now().
+	// The rule's updated_at and its history row's time are one statement_timestamp().
 	if !changes[2].At.Equal(filter.UpdatedAt) || changes[2].Key.Table != "orders" || changes[2].Key.Catalog != catalog {
 		t.Errorf("first change = %+v", changes[2])
 	}

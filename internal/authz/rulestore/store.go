@@ -117,7 +117,7 @@ type Actor struct {
 }
 
 // Change is one row of the history, written by the database, never by the
-// caller: At is the changing transaction's start, as Postgres's now(), and
+// caller: At is the start of the statement that made the change, and
 // Seq orders changes. Previous is nil on a create, New on a delete.
 type Change struct {
 	Seq      int64
@@ -451,20 +451,21 @@ func lockRule(ctx context.Context, tx pgx.Tx, catalog, id string, expectedVersio
 }
 
 // The writes below leave history to the table's trigger, which records
-// each one with the actor write named and the transaction's time. A rule's
-// updated_at is that same now(), so it matches its latest history row.
+// each one with the actor write named and the changing statement's start.
+// A rule's updated_at is that same statement_timestamp(), read in the same
+// statement as the trigger's, so it matches its latest history row.
 
 func insertRule(ctx context.Context, tx pgx.Tx, r Record, a Actor) (Record, error) {
 	return scanRecord(tx.QueryRow(ctx, `INSERT INTO access_rules.rules
   (id, catalog, namespace, table_name, kind, mask_key, body, version, updated_at, updated_by)
-  VALUES (gen_random_uuid(), $1, $2, $3, $4, NULLIF($5, ''), $6, 1, now(), $7)
+  VALUES (gen_random_uuid(), $1, $2, $3, $4, NULLIF($5, ''), $6, 1, statement_timestamp(), $7)
   RETURNING `+ruleColumns,
 		r.Catalog, namespace(r.Namespace), r.Table, r.Kind, r.MaskKey, r.Body, a.Name))
 }
 
 func updateRule(ctx context.Context, tx pgx.Tx, prev Record, body json.RawMessage, maskKey string, a Actor) (Record, error) {
 	return scanRecord(tx.QueryRow(ctx, `UPDATE access_rules.rules
-  SET body = $2, mask_key = NULLIF($3, ''), version = version + 1, updated_at = now(), updated_by = $4
+  SET body = $2, mask_key = NULLIF($3, ''), version = version + 1, updated_at = statement_timestamp(), updated_by = $4
   WHERE id = $1::uuid
   RETURNING `+ruleColumns, prev.ID, body, maskKey, a.Name))
 }

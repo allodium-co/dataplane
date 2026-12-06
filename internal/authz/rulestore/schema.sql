@@ -64,8 +64,11 @@ CREATE INDEX IF NOT EXISTS history_by_catalog ON access_rules.history (catalog, 
 -- Every change to a rule writes its history row here, so no role that may
 -- change a rule can do it unrecorded, and none needs, or has, any write
 -- privilege on history. The trigger, not the caller, decides the row: the
--- time is the transaction's now() and seq comes from the identity, so a
--- change can be neither backdated nor slotted between older ones. The actor
+-- time is the changing statement's own start, statement_timestamp(), and
+-- seq comes from the identity, so a change can be neither backdated nor
+-- slotted between older ones. Not now(): that is the transaction's start,
+-- and a session that holds a transaction open would stamp a later change
+-- with an earlier time. The actor
 -- is the one input it takes from the session: the store sets
 -- access_rules.actor_subject and access_rules.actor_name with
 -- set_config(..., true), local to the writing transaction, and a write
@@ -97,7 +100,7 @@ BEGIN
   IF TG_OP = 'INSERT' THEN
     INSERT INTO access_rules.history
       (rule_id, catalog, namespace, table_name, action, actor_subject, actor_name, at, previous, new)
-      VALUES (NEW.id, NEW.catalog, NEW.namespace, NEW.table_name, 'create', subject, actor, pg_catalog.now(), NULL, NEW.body);
+      VALUES (NEW.id, NEW.catalog, NEW.namespace, NEW.table_name, 'create', subject, actor, pg_catalog.statement_timestamp(), NULL, NEW.body);
   ELSIF TG_OP = 'UPDATE' THEN
     IF (NEW.id, NEW.catalog, NEW.namespace, NEW.table_name, NEW.kind)
        IS DISTINCT FROM (OLD.id, OLD.catalog, OLD.namespace, OLD.table_name, OLD.kind) THEN
@@ -105,11 +108,11 @@ BEGIN
     END IF;
     INSERT INTO access_rules.history
       (rule_id, catalog, namespace, table_name, action, actor_subject, actor_name, at, previous, new)
-      VALUES (NEW.id, NEW.catalog, NEW.namespace, NEW.table_name, 'update', subject, actor, pg_catalog.now(), OLD.body, NEW.body);
+      VALUES (NEW.id, NEW.catalog, NEW.namespace, NEW.table_name, 'update', subject, actor, pg_catalog.statement_timestamp(), OLD.body, NEW.body);
   ELSE
     INSERT INTO access_rules.history
       (rule_id, catalog, namespace, table_name, action, actor_subject, actor_name, at, previous, new)
-      VALUES (OLD.id, OLD.catalog, OLD.namespace, OLD.table_name, 'delete', subject, actor, pg_catalog.now(), OLD.body, NULL);
+      VALUES (OLD.id, OLD.catalog, OLD.namespace, OLD.table_name, 'delete', subject, actor, pg_catalog.statement_timestamp(), OLD.body, NULL);
   END IF;
   RETURN NULL;
 END

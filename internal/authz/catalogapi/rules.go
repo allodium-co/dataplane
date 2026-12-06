@@ -495,6 +495,9 @@ var errorStatuses = []struct {
 	{ruleapp.ErrCatalogNotQueryable, http.StatusUnprocessableEntity, "catalog_not_queryable"},
 	{ruleapp.ErrDryRunRefused, http.StatusUnprocessableEntity, "dry_run_refused"},
 	{ruleapp.ErrExpressionRejected, http.StatusUnprocessableEntity, "expression_rejected"},
+	// Its own code, so a client can tell an import too slow to check in
+	// time (fewer rules, or a faster warehouse) from the store being down.
+	{ruleapp.ErrImportTimeout, http.StatusGatewayTimeout, "import_timeout"},
 }
 
 // ruleCodeStatuses are the statuses of the rule model's own error codes.

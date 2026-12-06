@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
+	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/rules"
 	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
@@ -480,7 +481,7 @@ func TestRulesErrorMapping(t *testing.T) {
 			`{"error":"invalid_rule","detail":"rules[12]"}`, false},
 		{"store down", errors.New("rulestore: list: connection refused"), 503, `{"error":"rules_unavailable"}`, true},
 		{"catalog down in an import", &ruleapp.IndexError{Index: 4, Err: errors.New("polaris: HTTP 500")}, 503, `{"error":"rules_unavailable"}`, true},
-		{"import timed out", ruleapp.ErrImportTimeout, 503, `{"error":"rules_unavailable"}`, true},
+		{"import timed out", ruleapp.ErrImportTimeout, 504, `{"error":"import_timeout"}`, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -573,6 +574,22 @@ func TestRuleIdentity(t *testing.T) {
 
 // The agent renders the rules routes onto the catalog host, and the gateway
 // forwards only those exact paths here, so the two must agree.
+// The verifier refuses every catalog-host write not on its allowlist, so a
+// renamed rules path that the allowlist does not follow would refuse every
+// rule write.
+func TestRulesWritesAreOnTheCatalogWriteAllowlist(t *testing.T) {
+	for _, w := range []struct{ method, path string }{
+		{http.MethodPost, RulesPath}, {http.MethodPut, RulesPath}, {http.MethodDelete, RulesPath},
+		{http.MethodPost, RulesImportPath},
+	} {
+		req := domain.Request{Method: w.method, Host: "catalog.dp.example.com", Path: w.path + "?catalog=c",
+			ContentType: "application/json", Body: []byte("{}")}
+		if err := domain.CheckCatalogWrite(req); err != nil {
+			t.Errorf("%s %s refused by the catalog write guard: %v", w.method, w.path, err)
+		}
+	}
+}
+
 func TestRulesPathsMatchTheRouteRenderer(t *testing.T) {
 	for _, p := range []struct{ handler, route string }{
 		{RulesPath, gateway.GatewayRulesPath},
