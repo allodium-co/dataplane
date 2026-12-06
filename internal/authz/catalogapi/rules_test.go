@@ -15,6 +15,7 @@ import (
 
 	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
 	"github.com/allodium-co/dataplane/internal/authz/rules"
+	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
 // callerJWT is distinctive so a test can look for it in every response and
@@ -568,4 +569,19 @@ func TestRuleIdentity(t *testing.T) {
 		t.Fatalf("err = %v, want the key set failure", err)
 	}
 	var _ TokenIdentity = (*Verifier)(nil)
+}
+
+// The agent renders the rules routes onto the catalog host, and the gateway
+// forwards only those exact paths here, so the two must agree.
+func TestRulesPathsMatchTheRouteRenderer(t *testing.T) {
+	for _, p := range []struct{ handler, route string }{
+		{RulesPath, gateway.GatewayRulesPath},
+		{RulesExportPath, gateway.GatewayRulesExportPath},
+		{RulesImportPath, gateway.GatewayRulesImportPath},
+		{RulesHistoryPath, gateway.GatewayRulesHistoryPath},
+	} {
+		if p.handler != p.route {
+			t.Errorf("handler serves %q, route renderer routes %q", p.handler, p.route)
+		}
+	}
 }

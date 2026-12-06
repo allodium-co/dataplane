@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 )
 
 const testJWKS = `{"keys":[{"kty":"EC","crv":"P-256","kid":"k1",` +
@@ -580,6 +581,170 @@ func TestLoadConfigKernelIdPErrors(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "secret") {
 				t.Errorf("error leaks the endpoint's user info: %q", err)
+			}
+		})
+	}
+}
+
+const testRulesPasswordFile = "/etc/authz/rules-db/password-xyzzy" //nolint:gosec // a mount path, not a credential value
+
+func rulesEnv() map[string]string {
+	env := identitySyncEnv()
+	env["AUTHZ_RULES_DB_HOST"] = " postgres.acme-dataplane.svc "
+	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = testRulesPasswordFile
+	return env
+}
+
+func TestLoadConfigRules(t *testing.T) {
+	t.Run("none set disables it", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(identitySyncEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Rules.Enabled() || cfg.Rules != (RulesConfig{}) {
+			t.Fatalf("rules = %+v, want zero", cfg.Rules)
+		}
+	})
+	t.Run("host and password file enable it with defaults", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(rulesEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := RulesConfig{DB: rulestore.Config{
+			Host: "postgres.acme-dataplane.svc", Port: 5432, Database: "access_rules", User: "access_rules_verifier",
+			PasswordFile: testRulesPasswordFile,
+		}}
+		if cfg.Rules != want || !cfg.Rules.Enabled() || cfg.Rules.DryRunEnabled() {
+			t.Fatalf("rules = %+v, want %+v", cfg.Rules, want)
+		}
+	})
+	t.Run("overrides and warehouses", func(t *testing.T) {
+		env := rulesEnv()
+		env["AUTHZ_RULES_DB_HOST"] = "10.0.0.7"
+		env["AUTHZ_RULES_DB_PORT"] = " 6432 "
+		env["AUTHZ_RULES_DB_NAME"] = "rules"
+		env["AUTHZ_RULES_DB_USER"] = "verifier"
+		env["AUTHZ_WAREHOUSE_NAMESPACE"] = "acme-compute"
+		env["AUTHZ_WAREHOUSE_CATALOG"] = " lakehouse "
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := RulesConfig{
+			DB:                 rulestore.Config{Host: "10.0.0.7", Port: 6432, Database: "rules", User: "verifier", PasswordFile: testRulesPasswordFile},
+			WarehouseNamespace: "acme-compute",
+			WarehouseCatalog:   "lakehouse",
+		}
+		if cfg.Rules != want || !cfg.Rules.DryRunEnabled() {
+			t.Fatalf("rules = %+v, want %+v", cfg.Rules, want)
+		}
+	})
+	t.Run("an IPv6 host", func(t *testing.T) {
+		env := rulesEnv()
+		env["AUTHZ_RULES_DB_HOST"] = "fd00::7"
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil || cfg.Rules.DB.Host != "fd00::7" {
+			t.Fatalf("rules = %+v, %v", cfg.Rules, err)
+		}
+	})
+}
+
+func TestLoadConfigRulesErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want []string
+	}{
+		{
+			name: "only the host",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RULES_DB_PASSWORD_FILE") },
+			want: []string{"the rules API needs AUTHZ_RULES_DB_HOST, AUTHZ_RULES_DB_PASSWORD_FILE together; missing AUTHZ_RULES_DB_PASSWORD_FILE"},
+		},
+		{
+			name: "only the password file",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RULES_DB_HOST") },
+			want: []string{"missing AUTHZ_RULES_DB_HOST"},
+		},
+		{
+			name: "settings without the rules API",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_RULES_DB_HOST")
+				delete(env, "AUTHZ_RULES_DB_PASSWORD_FILE")
+				env["AUTHZ_RULES_DB_PORT"] = "5432"
+				env["AUTHZ_RULES_DB_NAME"] = "access_rules"
+				env["AUTHZ_RULES_DB_USER"] = "access_rules_verifier"
+				env["AUTHZ_WAREHOUSE_NAMESPACE"] = "acme-compute"
+				env["AUTHZ_WAREHOUSE_CATALOG"] = "lakehouse"
+			},
+			want: []string{
+				"AUTHZ_RULES_DB_PORT is only used with the rules API (AUTHZ_RULES_DB_HOST)",
+				"AUTHZ_RULES_DB_NAME is only used with", "AUTHZ_RULES_DB_USER is only used with",
+				"AUTHZ_WAREHOUSE_NAMESPACE is only used with", "AUTHZ_WAREHOUSE_CATALOG is only used with",
+			},
+		},
+		{
+			name: "rules without the identity sync",
+			edit: func(env map[string]string) {
+				for _, n := range identitySyncVars {
+					delete(env, n)
+				}
+			},
+			want: []string{"the rules API (AUTHZ_RULES_DB_HOST) needs the catalog identity sync (AUTHZ_CATALOG_HOST)"},
+		},
+		{
+			name: "only the warehouse namespace",
+			edit: func(env map[string]string) { env["AUTHZ_WAREHOUSE_NAMESPACE"] = "acme-compute" },
+			want: []string{"the rules API's dry runs need AUTHZ_WAREHOUSE_NAMESPACE, AUTHZ_WAREHOUSE_CATALOG together; missing AUTHZ_WAREHOUSE_CATALOG"},
+		},
+		{
+			name: "only the warehouse catalog",
+			edit: func(env map[string]string) { env["AUTHZ_WAREHOUSE_CATALOG"] = "lakehouse" },
+			want: []string{"missing AUTHZ_WAREHOUSE_NAMESPACE"},
+		},
+		{
+			name: "warehouse namespace not a DNS label",
+			edit: func(env map[string]string) {
+				env["AUTHZ_WAREHOUSE_NAMESPACE"] = "Acme_Compute"
+				env["AUTHZ_WAREHOUSE_CATALOG"] = "lakehouse"
+			},
+			want: []string{"AUTHZ_WAREHOUSE_NAMESPACE:", "DNS label"},
+		},
+		{
+			name: "port not a number",
+			edit: func(env map[string]string) { env["AUTHZ_RULES_DB_PORT"] = "pg" },
+			want: []string{`AUTHZ_RULES_DB_PORT: "pg" is not a TCP port`},
+		},
+		{
+			name: "port out of range",
+			edit: func(env map[string]string) { env["AUTHZ_RULES_DB_PORT"] = "70000" },
+			want: []string{"AUTHZ_RULES_DB_PORT:", "not a TCP port"},
+		},
+		{
+			name: "host with a port",
+			edit: func(env map[string]string) { env["AUTHZ_RULES_DB_HOST"] = "postgres:5432" },
+			want: []string{"AUTHZ_RULES_DB_HOST must be a host name or IP address, without a port"},
+		},
+		{
+			name: "host as a URL",
+			edit: func(env map[string]string) { env["AUTHZ_RULES_DB_HOST"] = "postgres/access_rules" },
+			want: []string{"AUTHZ_RULES_DB_HOST must be"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := rulesEnv()
+			tc.edit(env)
+			_, err := LoadConfig(getenvFrom(env))
+			if err == nil {
+				t.Fatal("LoadConfig succeeded")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+			if strings.Contains(err.Error(), "password-xyzzy") {
+				t.Errorf("error %q names the password file's path", err)
 			}
 		})
 	}

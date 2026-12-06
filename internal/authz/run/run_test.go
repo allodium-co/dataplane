@@ -3,6 +3,10 @@ package run
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -13,20 +17,28 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	jose "github.com/go-jose/go-jose/v4"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/allodium-co/dataplane/internal/authz/activityapi"
 	"github.com/allodium-co/dataplane/internal/authz/app"
+	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 	"github.com/allodium-co/dataplane/internal/authz/valkeytls/valkeytlstest"
 )
 
@@ -410,7 +422,7 @@ func TestEnableIdentitySync(t *testing.T) {
 
 	t.Run("disabled when not configured", func(t *testing.T) {
 		target := &recordingTarget{}
-		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{}, noTokens{}, http.NotFoundHandler())
+		catalogs, err := enableIdentitySync(target, IdentitySyncConfig{}, noTokens{}, http.NotFoundHandler(), rulesSetup{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -420,7 +432,7 @@ func TestEnableIdentitySync(t *testing.T) {
 	})
 	t.Run("enabled when configured, before the credential exists", func(t *testing.T) {
 		target := &recordingTarget{}
-		catalogs, err := enableIdentitySync(target, enabled, noTokens{}, http.NotFoundHandler())
+		catalogs, err := enableIdentitySync(target, enabled, noTokens{}, http.NotFoundHandler(), rulesSetup{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -444,7 +456,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := enableIdentitySync(checker, enabled, noTokens{}, http.NotFoundHandler()); err != nil {
+		if _, err := enableIdentitySync(checker, enabled, noTokens{}, http.NotFoundHandler(), rulesSetup{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -463,7 +475,7 @@ func TestEnableIdentitySync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := enabled
 			tc.edit(&cfg)
-			if _, err := enableIdentitySync(tc.target, cfg, noTokens{}, http.NotFoundHandler()); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := enableIdentitySync(tc.target, cfg, noTokens{}, http.NotFoundHandler(), rulesSetup{}); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want containing %q", err, tc.want)
 			}
 		})
@@ -475,6 +487,10 @@ type noTokens struct{}
 
 func (noTokens) Groups(context.Context, string) ([]string, error) {
 	return nil, catalogapi.ErrInvalidToken
+}
+
+func (noTokens) Identity(context.Context, string) (string, string, error) {
+	return "", "", catalogapi.ErrInvalidToken
 }
 
 type fakeReplay struct{}
@@ -734,23 +750,13 @@ func TestIdentityStoreCreateManagedRole(t *testing.T) {
 	}
 }
 
-func TestGatewayAPIRoutesEachPath(t *testing.T) {
-	answer := func(body string) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
-	}
-	h := gatewayAPI(answer("catalogs"), answer("groups"), answer("sign-in"))
-	tests := []struct {
-		path, want string
-		code       int
-	}{
-		{path: catalogapi.Path, want: "catalogs", code: http.StatusOK},
-		{path: catalogapi.GroupsPath, want: "groups", code: http.StatusOK},
-		{path: catalogapi.SignInPath, want: "sign-in", code: http.StatusOK},
-		{path: catalogapi.GroupsPath + "/x", code: http.StatusNotFound},
-		{path: catalogapi.SignInPath + "/x", code: http.StatusNotFound},
-		{path: "/api/allodium/v1/", code: http.StatusNotFound},
-		{path: "/healthz", code: http.StatusNotFound},
-	}
+type pathCase struct {
+	path, want string
+	code       int
+}
+
+func serveGET(t *testing.T, h http.Handler, tests []pathCase) {
+	t.Helper()
 	for _, tc := range tests {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, http.NoBody))
@@ -758,6 +764,40 @@ func TestGatewayAPIRoutesEachPath(t *testing.T) {
 			t.Errorf("GET %s = %d %q, want %d %q", tc.path, rec.Code, rec.Body, tc.code, tc.want)
 		}
 	}
+}
+
+func answer(body string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+}
+
+var rulesPaths = []string{catalogapi.RulesPath, catalogapi.RulesExportPath, catalogapi.RulesImportPath, catalogapi.RulesHistoryPath}
+
+func TestGatewayAPIRoutesEachPath(t *testing.T) {
+	tests := []pathCase{
+		{path: catalogapi.Path, want: "catalogs", code: http.StatusOK},
+		{path: catalogapi.GroupsPath, want: "groups", code: http.StatusOK},
+		{path: catalogapi.SignInPath, want: "sign-in", code: http.StatusOK},
+		{path: catalogapi.GroupsPath + "/x", code: http.StatusNotFound},
+		{path: catalogapi.SignInPath + "/x", code: http.StatusNotFound},
+		{path: catalogapi.RulesPath + "/x", code: http.StatusNotFound},
+		{path: catalogapi.RulesPath + "/", code: http.StatusNotFound},
+		{path: "/api/allodium/v1/", code: http.StatusNotFound},
+		{path: "/healthz", code: http.StatusNotFound},
+	}
+	t.Run("with the rules API", func(t *testing.T) {
+		withRules := slices.Clone(tests)
+		for _, p := range rulesPaths {
+			withRules = append(withRules, pathCase{path: p, want: "rules", code: http.StatusOK})
+		}
+		serveGET(t, gatewayAPI(answer("catalogs"), answer("groups"), answer("sign-in"), answer("rules")), withRules)
+	})
+	t.Run("without it the rules paths are 404", func(t *testing.T) {
+		withoutRules := slices.Clone(tests)
+		for _, p := range rulesPaths {
+			withoutRules = append(withoutRules, pathCase{path: p, code: http.StatusNotFound})
+		}
+		serveGET(t, gatewayAPI(answer("catalogs"), answer("groups"), answer("sign-in"), nil), withoutRules)
+	})
 }
 
 func TestEnableIdentitySyncServesGroups(t *testing.T) {
@@ -768,7 +808,7 @@ func TestEnableIdentitySyncServesGroups(t *testing.T) {
 		CatalogAdminGroup: "lakehouse-admins",
 	}
 	signIn := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
-	h, err := enableIdentitySync(&recordingTarget{}, cfg, noTokens{}, signIn)
+	h, err := enableIdentitySync(&recordingTarget{}, cfg, noTokens{}, signIn, rulesSetup{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -783,6 +823,13 @@ func TestEnableIdentitySyncServesGroups(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, catalogapi.SignInPath, http.NoBody))
 	if rec.Code != http.StatusTeapot {
 		t.Fatalf("POST sign-in = %d, want the sign-in handler's answer", rec.Code)
+	}
+	for _, p := range rulesPaths {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, p, http.NoBody))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s with the rules API off = %d, want 404", p, rec.Code)
+		}
 	}
 }
 
@@ -963,4 +1010,316 @@ func TestMainStartsWithTheKernelIdPRoute(t *testing.T) {
 	if code := Main(cancelled, getenvFrom(env)); code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
+}
+
+// rulesConfig is an enabled rules API on db, with its password file
+// written and no warehouses to dry-run on.
+func rulesConfig(t *testing.T, db string) RulesConfig {
+	t.Helper()
+	host, port, err := net.SplitHostPort(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return RulesConfig{DB: rulestore.Config{
+		Host: host, Port: n, Database: rulestore.Database, User: rulestore.VerifierRole,
+		PasswordFile: writeFile(t, "pw\n"),
+	}}
+}
+
+func TestOpenRuleStore(t *testing.T) {
+	t.Run("off", func(t *testing.T) {
+		store, closeStore, err := openRuleStore(RulesConfig{})
+		if err != nil || store != nil {
+			t.Fatalf("openRuleStore = %v, %v; want no store", store, err)
+		}
+		closeStore()
+	})
+	t.Run("on, without dialling", func(t *testing.T) {
+		db := newRefusingDB(t)
+		store, closeStore, err := openRuleStore(rulesConfig(t, db.addr()))
+		if err != nil || store == nil {
+			t.Fatalf("openRuleStore = %v, %v; want a store", store, err)
+		}
+		closeStore()
+		if n := db.count(); n != 0 {
+			t.Fatalf("opening the store dialled Postgres %d times, want none", n)
+		}
+	})
+	t.Run("unusable config names the variables, not the password file", func(t *testing.T) {
+		cfg := rulesConfig(t, "127.0.0.1:5432")
+		cfg.DB.Port = 0
+		_, _, err := openRuleStore(cfg)
+		if err == nil || !strings.Contains(err.Error(), "AUTHZ_RULES_DB_") || strings.Contains(err.Error(), cfg.DB.PasswordFile) {
+			t.Fatalf("err = %v, want one naming the variables and not the password file", err)
+		}
+	})
+}
+
+func TestNewDryRunner(t *testing.T) {
+	t.Run("without warehouses every dry run is warehouse_unavailable", func(t *testing.T) {
+		r, err := newDryRunner(RulesConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.DryRun(t.Context(), ruleapp.DryRunRequest{Warehouse: "w1", Catalog: "lakehouse"}); !errors.Is(err, ruleapp.ErrWarehouseUnavailable) {
+			t.Fatalf("DryRun err = %v, want ErrWarehouseUnavailable", err)
+		}
+	})
+	t.Run("with warehouses, Trino's", func(t *testing.T) {
+		r, err := newDryRunner(RulesConfig{WarehouseNamespace: "acme-compute", WarehouseCatalog: "lakehouse"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := r.(*trinodryrun.Runner); !ok {
+			t.Fatalf("dry runner = %T, want *trinodryrun.Runner", r)
+		}
+	})
+	t.Run("bad namespace", func(t *testing.T) {
+		if _, err := newDryRunner(RulesConfig{WarehouseNamespace: "Acme_Compute", WarehouseCatalog: "lakehouse"}); err == nil ||
+			!strings.Contains(err.Error(), "AUTHZ_WAREHOUSE_NAMESPACE") {
+			t.Fatalf("err = %v, want one naming AUTHZ_WAREHOUSE_NAMESPACE", err)
+		}
+	})
+}
+
+func TestEnableIdentitySyncWiringErrorFromTheRulesAPI(t *testing.T) {
+	cfg := IdentitySyncConfig{
+		CatalogHost: "catalog.lakehouse.acme.internal", PolarisURL: "http://127.0.0.1:1",
+		CredentialFile: filepath.Join(t.TempDir(), "not-yet-written"),
+	}
+	rules := rulesSetup{
+		cfg:   RulesConfig{WarehouseNamespace: "Acme_Compute", WarehouseCatalog: "lakehouse"},
+		store: fakeRuleStore{},
+	}
+	if _, err := enableIdentitySync(&recordingTarget{}, cfg, noTokens{}, http.NotFoundHandler(), rules); err == nil ||
+		!strings.Contains(err.Error(), "AUTHZ_WAREHOUSE_NAMESPACE") {
+		t.Fatalf("err = %v, want the dry runner's", err)
+	}
+}
+
+// fakeRuleStore stands in for the store where nothing reaches it.
+type fakeRuleStore struct{ ruleapp.Store }
+
+// refusingDB is a "Postgres" that accepts connections, counts them and
+// closes them at once: an outage, and a witness of every dial.
+type refusingDB struct {
+	ln net.Listener
+	n  atomic.Int64
+}
+
+func newRefusingDB(t *testing.T) *refusingDB {
+	t.Helper()
+	db := &refusingDB{ln: localListener(t)}
+	t.Cleanup(func() { _ = db.ln.Close() })
+	go func() {
+		for {
+			c, err := db.ln.Accept()
+			if err != nil {
+				return
+			}
+			db.n.Add(1)
+			_ = c.Close()
+		}
+	}()
+	return db
+}
+
+func (db *refusingDB) addr() string { return db.ln.Addr().String() }
+func (db *refusingDB) count() int64 { return db.n.Load() }
+
+// freeAddr is a loopback address nothing listens on, for a listener Run
+// binds itself.
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l := localListener(t)
+	addr := l.Addr().String()
+	_ = l.Close()
+	return addr
+}
+
+// issuer is a signing key whose public half is the gateway's static key
+// set, for tokens the verifier accepts.
+type issuer struct {
+	key  *ecdsa.PrivateKey
+	jwks string
+}
+
+func newIssuer(t *testing.T) issuer {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "k1", Algorithm: "ES256", Use: "sig"}}}
+	b, err := json.Marshal(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return issuer{key: key, jwks: string(b)}
+}
+
+// token is a DPoP access token for baseEnv's issuer and audience.
+func (i issuer) token(t *testing.T) string {
+	t.Helper()
+	env := baseEnv()
+	payload, err := json.Marshal(map[string]any{
+		"iss": env["AUTHZ_ISSUER"], "aud": env["AUTHZ_AUDIENCE"], "sub": "alice", "preferred_username": "alice",
+		"exp": time.Now().Add(5 * time.Minute).Unix(), "typ": "DPoP", "cnf": map[string]any{"jkt": "browser-key-thumbprint"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: i.key},
+		(&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), "k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := signer.Sign(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := jws.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// fakePolarisAdmin lets every caller manage access on every catalog.
+func fakePolarisAdmin(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/catalog/v1/oauth/tokens" {
+			_, _ = w.Write([]byte(`{"access_token":"svc","expires_in":3600}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"roles":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// waitReady polls url until it answers 200, or fails after a few seconds.
+func waitReady(t *testing.T, url string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never answered 200: %v", url, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// The verifier is the ext_authz of every browser request, so the rules
+// API's Postgres must never gate it: with Postgres down from the start the
+// gateway starts, is ready and decides checks without ever dialling it,
+// and only a rules request reaches it and fails, with 503.
+func TestRunServesWithTheRulesDatabaseDown(t *testing.T) {
+	db := newRefusingDB(t)
+	iss := newIssuer(t)
+	env := runEnv(t)
+	env["AUTHZ_JWKS_JSON"] = iss.jwks
+	env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
+	env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
+	env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
+	env["AUTHZ_POLARIS_URL"] = fakePolarisAdmin(t).URL
+	env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = writeFile(t, "id:secret")
+	env["AUTHZ_CATALOGS_ADDR"] = freeAddr(t)
+	dbHost, dbPort, _ := net.SplitHostPort(db.addr())
+	env["AUTHZ_RULES_DB_HOST"] = dbHost
+	env["AUTHZ_RULES_DB_PORT"] = dbPort
+	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+	cfg, err := LoadConfig(getenvFrom(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+
+	waitReady(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz")
+	if n := db.count(); n != 0 {
+		t.Fatalf("Postgres dialled %d times to start and be ready, want none", n)
+	}
+	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
+	if n := db.count(); n != 0 {
+		t.Fatalf("Postgres dialled %d times by a check, want none", n)
+	}
+
+	code, body := getRules(t, "http://"+env["AUTHZ_CATALOGS_ADDR"], iss.token(t))
+	if code != http.StatusServiceUnavailable || !strings.Contains(body, "rules_unavailable") {
+		t.Fatalf("GET rules = %d %s, want 503 rules_unavailable", code, body)
+	}
+	if db.count() == 0 {
+		t.Fatal("the rules request never reached Postgres; its 503 came from elsewhere")
+	}
+	if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
+		t.Fatalf("/readyz after a failed rules request = %d, want 200", got)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after cancel = %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not shut down")
+	}
+}
+
+// assertChecksDecide sends a check without a token and wants the checker's
+// own refusal, not a 503.
+func assertChecksDecide(t *testing.T, addr string) {
+	t.Helper()
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	resp, err := authv3.NewAuthorizationClient(conn).Check(t.Context(), &authv3.CheckRequest{
+		Attributes: &authv3.AttributeContext{Request: &authv3.AttributeContext_Request{
+			Http: &authv3.AttributeContext_HttpRequest{Method: "GET", Host: "catalog.lakehouse.acme.internal", Path: "/api/catalog/v1/config"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+	if got := resp.GetDeniedResponse().GetStatus().GetCode(); got != typev3.StatusCode_Unauthorized {
+		t.Fatalf("check without a token = %v, want 401", resp)
+	}
+}
+
+// getRules lists one table's rules with token and returns the answer.
+func getRules(t *testing.T, base, token string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		base+catalogapi.RulesPath+"?catalog=lakehouse&namespace=sales&table=orders", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET rules: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
 }

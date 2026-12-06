@@ -1,13 +1,15 @@
 // Package run is the auth gateway's composition root: it reads the
 // environment, wires the key source, the replay store and the checker
 // behind the ext_authz gRPC server, serves health probes and, with the
-// catalog identity sync, the catalog list and the IdP groups, the tool
-// session activity the agent reads and, when configured, the tool pods'
-// route to the IdP's token endpoint. It is the
-// testable body of cmd/authz, which go test never executes.
+// catalog identity sync, the catalog list and the IdP groups and, when
+// configured, the rules API for a catalog's row filters and column masks,
+// the tool session activity the agent reads and, when configured, the tool
+// pods' route to the IdP's token endpoint. It is the testable body of
+// cmd/authz, which go test never executes.
 package run
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +23,8 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 )
 
 const (
@@ -39,6 +43,8 @@ const (
 	// defaultActivityAddr listens on the pod network: its client is the
 	// agent, and the NetworkPolicy admits nothing else to it.
 	defaultActivityAddr = ":9195"
+	// defaultRulesDBPort is Postgres's own port.
+	defaultRulesDBPort = 5432
 )
 
 // Config is everything the gateway reads from its environment.
@@ -74,6 +80,43 @@ type Config struct {
 	// KernelIdP is the tool pods' route to the IdP's token endpoint; its
 	// zero value disables it.
 	KernelIdP KernelIdPConfig
+
+	// Rules is the rules API; its zero value disables it. It runs only with
+	// the identity sync, whose Polaris client and listener it shares.
+	Rules RulesConfig
+}
+
+// rulesDBVars must be set together to enable the rules API.
+var rulesDBVars = []string{"AUTHZ_RULES_DB_HOST", "AUTHZ_RULES_DB_PASSWORD_FILE"}
+
+// warehouseVars must be set together to dry-run rules on a warehouse.
+var warehouseVars = []string{"AUTHZ_WAREHOUSE_NAMESPACE", "AUTHZ_WAREHOUSE_CATALOG"}
+
+// RulesConfig enables the rules API: a catalog admin's row filters and
+// column masks, kept in the data plane's Postgres. Set DB's Host and
+// PasswordFile, or neither.
+type RulesConfig struct {
+	// DB is the rule store's connection. Its password file is read on every
+	// new connection, so it may be missing at start-up: only rules requests
+	// fail until it is usable. The verifier never dials Postgres to start
+	// or to be ready.
+	DB rulestore.Config
+	// WarehouseNamespace is the warehouses' Kubernetes namespace and
+	// WarehouseCatalog the one Polaris catalog they serve: both, to dry-run
+	// a Trino-evaluated rule on a warehouse, or neither, and every such rule
+	// that names a warehouse is refused as warehouse_unavailable.
+	WarehouseNamespace string
+	WarehouseCatalog   string
+}
+
+// Enabled reports whether the rules API is configured.
+func (c RulesConfig) Enabled() bool {
+	return c.DB.Host != "" && c.DB.PasswordFile != ""
+}
+
+// DryRunEnabled reports whether rules can be dry-run on a warehouse.
+func (c RulesConfig) DryRunEnabled() bool {
+	return c.WarehouseNamespace != "" && c.WarehouseCatalog != ""
 }
 
 // kernelIdPVars must be set together to enable the kernel IdP route.
@@ -159,8 +202,10 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		ActivityAddr:   l.hostPort("AUTHZ_ACTIVITY_ADDR", defaultActivityAddr),
 		IdentitySync:   l.identitySync(),
 		KernelIdP:      l.kernelIdP(),
+		Rules:          l.rules(),
 	}
 	l.check(validateKeySource(cfg))
+	l.check(validateRulesNeedSync(cfg))
 	if len(l.errs) == 0 {
 		// Only the origin's shape is left for Validate to catch: presence,
 		// durations, the proof quota and algorithms were checked above or
@@ -189,6 +234,16 @@ func validateKeySource(cfg Config) error {
 	default:
 		return nil
 	}
+}
+
+// validateRulesNeedSync refuses the rules API without the identity sync: it
+// asks Polaris through the sync's client and is served on the sync's
+// listener, the one the catalog host's verifier routes reach.
+func validateRulesNeedSync(cfg Config) error {
+	if cfg.Rules.Enabled() && !cfg.IdentitySync.Enabled() {
+		return errors.New("the rules API (AUTHZ_RULES_DB_HOST) needs the catalog identity sync (AUTHZ_CATALOG_HOST)")
+	}
+	return nil
 }
 
 // caFileUnused reports whether a CA bundle is set that nothing fetches
@@ -245,6 +300,84 @@ func (l *loader) kernelIdP() KernelIdPConfig {
 	l.check(wrap("AUTHZ_KERNEL_CLIENT_ID", kernelidp.ValidateClientID(c.ClientID)))
 	l.check(wrap("AUTHZ_KERNEL_TOKEN_ENDPOINT", kernelidp.ValidateTokenEndpoint(c.TokenEndpoint)))
 	return c
+}
+
+// rules reads the rules API's settings: both of rulesDBVars, or neither and
+// nothing that only the rules API uses. No error names the password file's
+// path, only its variable.
+func (l *loader) rules() RulesConfig {
+	missing := l.missing(rulesDBVars)
+	switch {
+	case len(missing) == len(rulesDBVars):
+		l.onlyWithRules("AUTHZ_RULES_DB_PORT", "AUTHZ_RULES_DB_NAME", "AUTHZ_RULES_DB_USER",
+			"AUTHZ_WAREHOUSE_NAMESPACE", "AUTHZ_WAREHOUSE_CATALOG")
+		return RulesConfig{}
+	case len(missing) > 0:
+		l.check(fmt.Errorf("the rules API needs %s together; missing %s",
+			strings.Join(rulesDBVars, ", "), strings.Join(missing, ", ")))
+		return RulesConfig{}
+	}
+	c := RulesConfig{DB: rulestore.Config{
+		Host:         l.dbHost("AUTHZ_RULES_DB_HOST"),
+		Port:         l.port("AUTHZ_RULES_DB_PORT", defaultRulesDBPort),
+		Database:     cmp.Or(l.get("AUTHZ_RULES_DB_NAME"), rulestore.Database),
+		User:         cmp.Or(l.get("AUTHZ_RULES_DB_USER"), rulestore.VerifierRole),
+		PasswordFile: l.get("AUTHZ_RULES_DB_PASSWORD_FILE"),
+	}}
+	c.WarehouseNamespace, c.WarehouseCatalog = l.warehouses()
+	return c
+}
+
+// warehouses reads where rules are dry-run: both of warehouseVars, or
+// neither. The namespace is checked by the dry runner's own rule, so a bad
+// one is reported at load time rather than once wiring starts.
+func (l *loader) warehouses() (namespace, catalog string) {
+	namespace, catalog = l.get("AUTHZ_WAREHOUSE_NAMESPACE"), l.get("AUTHZ_WAREHOUSE_CATALOG")
+	switch missing := l.missing(warehouseVars); len(missing) {
+	case len(warehouseVars):
+		return "", ""
+	case 0:
+		_, err := trinodryrun.New(trinodryrun.Config{Namespace: namespace, Catalog: catalog})
+		l.check(wrap("AUTHZ_WAREHOUSE_NAMESPACE", err))
+		return namespace, catalog
+	default:
+		l.check(fmt.Errorf("the rules API's dry runs need %s together; missing %s",
+			strings.Join(warehouseVars, ", "), strings.Join(missing, ", ")))
+		return "", ""
+	}
+}
+
+// onlyWithRules reports each of names that is set although the rules API is
+// off.
+func (l *loader) onlyWithRules(names ...string) {
+	for _, n := range names {
+		if l.get(n) != "" {
+			l.check(fmt.Errorf("%s is only used with the rules API (AUTHZ_RULES_DB_HOST)", n))
+		}
+	}
+}
+
+// dbHost reads a host name or IP address to dial, without a port.
+func (l *loader) dbHost(name string) string {
+	v := l.get(name)
+	if net.ParseIP(v) == nil && strings.ContainsAny(v, ":/@?#[] \t") {
+		l.check(fmt.Errorf("%s must be a host name or IP address, without a port", name))
+	}
+	return v
+}
+
+// port reads an optional TCP port; unset is def.
+func (l *loader) port(name string, def int) int {
+	v := l.get(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 65535 {
+		l.check(fmt.Errorf("%s: %q is not a TCP port", name, v))
+		return def
+	}
+	return n
 }
 
 // groupName reads an optional IdP group name.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/allodium-co/dataplane/internal/authz/activityapi"
 	"github.com/allodium-co/dataplane/internal/authz/app"
+	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
@@ -21,7 +22,10 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
+	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"github.com/allodium-co/dataplane/internal/authz/rulestore/ruleadapter"
 	"github.com/allodium-co/dataplane/internal/authz/toolstore"
+	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 	"github.com/allodium-co/dataplane/internal/authz/valkeytls"
 )
 
@@ -36,6 +40,12 @@ var (
 	_ catalogapi.SignInCodeIssuer = (*app.Checker)(nil)
 	_ app.ToolSessionStore        = (*toolstore.Store)(nil)
 	_ activityapi.Source          = (*app.Checker)(nil)
+	_ catalogapi.TokenIdentity    = (*catalogapi.Verifier)(nil)
+	_ catalogapi.RuleService      = (*ruleapp.RuleService)(nil)
+	_ ruleapp.GroupDirectory      = groupDirectory{}
+	_ ruleapp.Store               = (*ruleadapter.Rules)(nil)
+	_ ruleapp.DryRunner           = (*trinodryrun.Runner)(nil)
+	_ ruleapp.DryRunner           = noDryRun{}
 )
 
 // identityStore is the Polaris client as an app.IdentityStore.
@@ -154,7 +164,10 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // reachable either, and /readyz ignores it: its outage denies catalog
 // requests and fails the catalog list, groups and tool sign-in codes only,
 // and must not take warehouse routes out of service. The same holds for the
-// IdP's token endpoint and the kernel IdP route.
+// IdP's token endpoint and the kernel IdP route, and for Postgres when the
+// rules API is enabled: it is never dialled to start or to be ready, and its
+// outage fails rules requests only, with 503, since the verifier is the
+// ext_authz of every browser request.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -169,10 +182,11 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	catalogs, err := newCatalogs(checker, keys, cfg)
+	catalogs, closeRules, err := newCatalogs(checker, keys, cfg)
 	if err != nil {
 		return err
 	}
+	defer closeRules()
 	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
 	if err != nil {
 		return err
@@ -215,14 +229,97 @@ func newValkeyStores(cfg Config) (valkeyStores, error) {
 
 // newCatalogs builds the verifier for the gateway's own endpoints and, on
 // it, the handler enableIdentitySync returns: the catalog list, the groups
-// endpoint and the tool sign-in code endpoint, or nil without the sync.
-func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config) (http.Handler, error) {
+// endpoint, the tool sign-in code endpoint and the rules API, or nil
+// without the sync. The returned close releases the rule store's
+// connections; it is safe to call when the rules API is off.
+func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config) (http.Handler, func(), error) {
 	tokens, err := catalogapi.NewVerifier(keys, cfg.Policy, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, closeStore, err := openRuleStore(cfg.Rules)
+	if err != nil {
+		return nil, nil, err
+	}
+	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
+	h, err := enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: store})
+	if err != nil {
+		closeStore()
+		return nil, nil, err
+	}
+	return h, closeStore, nil
+}
+
+// openRuleStore opens the rule store when cfg enables the rules API, and
+// returns no store and a close that does nothing otherwise. Opening never
+// dials Postgres: the pool connects on the first rules request.
+func openRuleStore(cfg RulesConfig) (ruleapp.Store, func(), error) {
+	if !cfg.Enabled() {
+		return nil, func() {}, nil
+	}
+	s, err := rulestore.Open(cfg.DB)
+	if err != nil {
+		return nil, nil, fmt.Errorf("rules API store (AUTHZ_RULES_DB_*): %w", err)
+	}
+	return ruleadapter.New(s), s.Close, nil
+}
+
+// rulesSetup is the rules API's configuration and its store; store is nil
+// when the API is off.
+type rulesSetup struct {
+	cfg   RulesConfig
+	store ruleapp.Store
+}
+
+// newRulesHandler builds the rules API on the identity sync's Polaris
+// client, which asks Polaris with the caller's own token whether the caller
+// may manage access on a catalog and loads a table's schema, and on the
+// groups endpoint's group directory. It returns nil when rules has no
+// store. Nothing here reaches Postgres, Polaris or a warehouse.
+func newRulesHandler(rules rulesSetup, client *polaris.Client, tokens catalogapi.TokenIdentity) (http.Handler, error) {
+	if rules.store == nil {
+		return nil, nil
+	}
+	dryRun, err := newDryRunner(rules.cfg)
 	if err != nil {
 		return nil, err
 	}
-	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
-	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn)
+	svc, err := ruleapp.NewRuleService(ruleapp.Config{
+		Identity: catalogapi.RuleIdentity(tokens),
+		Access:   client,
+		Schemas:  client,
+		Groups:   groupDirectory{client},
+		DryRun:   dryRun,
+		Store:    rules.store,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("rules API: %w", err)
+	}
+	slog.Info("authz: rules API enabled", "dry_run", rules.cfg.DryRunEnabled())
+	return catalogapi.NewRulesHandler(svc, slog.Default()), nil
+}
+
+// newDryRunner builds the warehouses' dry runner when cfg names them, and
+// noDryRun otherwise.
+func newDryRunner(cfg RulesConfig) (ruleapp.DryRunner, error) {
+	if !cfg.DryRunEnabled() {
+		return noDryRun{}, nil
+	}
+	r, err := trinodryrun.New(trinodryrun.Config{Namespace: cfg.WarehouseNamespace, Catalog: cfg.WarehouseCatalog})
+	if err != nil {
+		return nil, wrap("AUTHZ_WAREHOUSE_NAMESPACE", err)
+	}
+	return r, nil
+}
+
+// noDryRun is the dry runner of a data plane whose warehouses the verifier
+// was not told about. The use case requires a dry runner, and a
+// Trino-evaluated rule must never be stored untyped, so every dry run is
+// refused as the warehouse being unavailable.
+type noDryRun struct{}
+
+func (noDryRun) DryRun(context.Context, ruleapp.DryRunRequest) (string, error) {
+	return "", ruleapp.ErrWarehouseUnavailable
 }
 
 // armer is satisfied by *replay.Store.
@@ -356,21 +453,31 @@ func readCA(path string, readFile func(string) ([]byte, error)) ([]byte, error) 
 	return b, wrap("AUTHZ_JWKS_CA_FILE", err)
 }
 
+// catalogTokens reads the claims the gateway's own endpoints need: the
+// groups endpoint's caller's groups and a rule change's author. It is
+// satisfied by *catalogapi.Verifier.
+type catalogTokens interface {
+	catalogapi.TokenGroups
+	catalogapi.TokenIdentity
+}
+
 // identitySyncTarget is satisfied by *app.Checker.
 type identitySyncTarget interface {
 	EnableIdentitySync(catalogHost string, sync *app.IdentitySync) error
 }
 
 // enableIdentitySync wires the Polaris identity store into target when cfg
-// is enabled, and returns the handler for the catalog list and the groups
-// endpoint, which use the same client, with signIn, the tool sign-in code
-// endpoint, beside them; tokens reads the groups endpoint's caller's groups.
+// is enabled, and returns the handler for the catalog list, the groups
+// endpoint and, when rules has a store, the rules API, which use the same
+// client, with signIn, the tool sign-in code endpoint, beside them; tokens
+// reads the groups endpoint's caller's groups and a rule change's author.
 // signIn needs no Polaris, but it is served on the same listener, which
 // exists only with the sync, as does the catalog virtual host its route is
 // on. When cfg is not enabled it does nothing and returns no handler. No
-// call reaches Polaris here: the credential file is read on the first
-// request that needs a sync.
-func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, tokens catalogapi.TokenGroups, signIn http.Handler) (http.Handler, error) {
+// call reaches Polaris or Postgres here: the credential file is read on the
+// first request that needs a sync, and the rule store connects on the first
+// rules request.
+func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, tokens catalogTokens, signIn http.Handler, rules rulesSetup) (http.Handler, error) {
 	if !cfg.Enabled() {
 		return nil, nil
 	}
@@ -389,18 +496,28 @@ func enableIdentitySync(target identitySyncTarget, cfg IdentitySyncConfig, token
 	if err != nil {
 		return nil, err
 	}
+	rulesAPI, err := newRulesHandler(rules, client, tokens)
+	if err != nil {
+		return nil, err
+	}
 	slog.Info("authz: catalog identity sync enabled", "catalog_host", cfg.CatalogHost)
 	groups := catalogapi.NewGroupsHandler(groupDirectory{client}, tokens, cfg.CatalogAdminGroup, slog.Default())
-	return gatewayAPI(catalogapi.NewHandler(lister, slog.Default()), groups, signIn), nil
+	return gatewayAPI(catalogapi.NewHandler(lister, slog.Default()), groups, signIn, rulesAPI), nil
 }
 
-// gatewayAPI serves the catalog list, the groups endpoint and the tool
-// sign-in code endpoint, each on its own path, and 404 on any other.
-func gatewayAPI(catalogs, groups, signIn http.Handler) http.Handler {
+// gatewayAPI serves the catalog list, the groups endpoint, the tool sign-in
+// code endpoint and, unless rules is nil, the rules endpoints, each on its
+// own path, and 404 on any other.
+func gatewayAPI(catalogs, groups, signIn, rules http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle(catalogapi.Path, catalogs)
 	mux.Handle(catalogapi.GroupsPath, groups)
 	mux.Handle(catalogapi.SignInPath, signIn)
+	if rules != nil {
+		for _, p := range []string{catalogapi.RulesPath, catalogapi.RulesExportPath, catalogapi.RulesImportPath, catalogapi.RulesHistoryPath} {
+			mux.Handle(p, rules)
+		}
+	}
 	return mux
 }
 

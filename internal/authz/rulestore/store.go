@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
@@ -205,6 +206,12 @@ func passwordFrom(path string) func(context.Context, *pgx.ConnConfig) error {
 	return func(_ context.Context, cc *pgx.ConnConfig) error {
 		b, err := os.ReadFile(path) //nolint:gosec // the path is the deployment's own mount, not user input
 		if err != nil {
+			// The rules API logs this on every failed request, so keep the
+			// cause (missing, permission denied) and drop the mount path.
+			var pathErr *fs.PathError
+			if errors.As(err, &pathErr) {
+				err = pathErr.Err
+			}
 			return fmt.Errorf("rulestore: read password file: %w", err)
 		}
 		pw := strings.TrimRight(string(b), "\r\n")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
@@ -626,6 +627,17 @@ func TestPasswordFileIsReadOnEveryConnect(t *testing.T) {
 	s.pool.Reset()
 	if _, err := s.ListCatalog(ctx, catalog); err == nil || !strings.Contains(err.Error(), "password file is empty") {
 		t.Errorf("list with an empty password file = %v", err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	s.pool.Reset()
+	_, err := s.ListCatalog(ctx, catalog)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("list with the password file missing = %v, want not-exist", err)
+	} else if strings.Contains(err.Error(), path) {
+		t.Errorf("error %q names the password file's path", err)
 	}
 }
 
