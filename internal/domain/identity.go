@@ -297,6 +297,12 @@ const jwtAuthnFilterName = "envoy.filters.http.jwt_authn"
 // below and read back by the access log format in envoyBootstrap.
 const payloadInMetadataKey = "jwt_payload"
 
+// jwtClaimFormat is the Envoy access-log command that prints claim from the
+// verified token's payload, which jwt_authn stores as dynamic metadata.
+func jwtClaimFormat(claim string) string {
+	return fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:%s)%%", jwtAuthnFilterName, payloadInMetadataKey, claim)
+}
+
 // DeriveSparkConnectAuth turns a tenant identity into an Envoy jwt_authn sidecar
 // configuration for the Spark Connect gRPC endpoint. It returns (zero, nil) when
 // the identity is not configured — the caller decides whether that is allowed
@@ -318,14 +324,16 @@ const payloadInMetadataKey = "jwt_payload"
 // without it the fetch trusts the system bundle alone. Static mode fetches
 // nothing, so it ignores the path.
 //
-// The rendered access log also surfaces (never enforces) the
-// idp_alias/amr login-provenance claims a control-plane-issued token may carry
-// (set by the control plane's protocol mappers): forensic/detection value
-// distinguishing a federated-IdP login from a bootstrap local-user one, per the decision
+// The rendered access log names each caller by the verified token's
+// preferred_username and sub, and surfaces the idp_alias/amr
+// login-provenance claims a control-plane-issued token may carry (set by the
+// control plane's protocol mappers): forensic/detection value distinguishing
+// a federated-IdP login from a bootstrap local-user one, per the decision
 // that broker-realm-key compromise, not upstream-IdP chaining, is the actual
-// trust boundary. A token without the claim (issued before the mappers existed, or any token source
-// that never set it) still authenticates normally — the access log field is
-// simply empty; jwt_authn's accept/reject decision never looks at it.
+// trust boundary. None of these is enforced. A token without a claim (issued
+// before the mappers existed, or any token source that never set it) still
+// authenticates normally — the access log field is simply empty;
+// jwt_authn's accept/reject decision never looks at it.
 func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath, jwksCAPath string) (SparkConnectAuth, error) {
 	if !ti.Configured() {
 		return SparkConnectAuth{}, nil
@@ -519,8 +527,8 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 		"from_headers": []map[string]any{
 			{"name": "authorization", "value_prefix": "Bearer "},
 		},
-		// Stash the verified token's decoded claims (incl. idp_alias/amr, when
-		// present) as dynamic metadata so the access log below can surface them
+		// Stash the verified token's decoded claims as dynamic metadata so the
+		// access log below can name the caller and their login provenance
 		// — detection/forensics only; never consulted by jwt_authn's
 		// own accept/reject decision, so a token without these claims still
 		// authenticates normally.
@@ -564,15 +572,18 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 			},
 		},
 		// Stdout access log (captured as container logs, same as every other
-		// workload here) recording, per request, whether the caller authenticated
-		// via a federated upstream IdP or the bootstrap local-user realm
-		// (idp_alias/amr — the control plane's provenance claims, surfaced via
-		// payload_in_metadata above). This is the data-plane half of provenance surfacing:
-		// forensic/detection value distinguishing login provenance, analogous to
-		// the control plane's logLoginProvenance — NOT an authorization gate. A
-		// request whose token carries no such claim (older tokens, or any
-		// token source that never set it) is authenticated identically; the log
-		// fields are simply empty for it.
+		// workload here) recording, per request, who the verified token says
+		// called and how they logged in. Spark Connect takes the caller's
+		// user_id from the client, which picks it freely, so this line is the
+		// only truthful record of who used a cluster: preferred_username is
+		// the name the user's SQL runs as on Trino, and sub the IdP subject it
+		// belongs to. idp_alias/amr are the control plane's provenance claims,
+		// telling a federated-IdP login from a bootstrap local-user one,
+		// analogous to its logLoginProvenance. All four are read back from
+		// payload_in_metadata above and named one by one: the whole payload
+		// would log every claim the IdP adds later, and the token itself
+		// never appears. None of them is an authorization gate; a token
+		// lacking one authenticates identically and its field is simply empty.
 		"access_log": []map[string]any{
 			{
 				"name": "envoy.access_loggers.stdout",
@@ -580,12 +591,14 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 					"@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
 					"log_format": map[string]any{
 						"json_format": map[string]any{
-							"start_time":     "%START_TIME%",
-							"response_code":  "%RESPONSE_CODE%",
-							"response_flags": "%RESPONSE_FLAGS%",
-							"duration_ms":    "%DURATION%",
-							"idp_alias":      fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:idp_alias)%%", jwtAuthnFilterName, payloadInMetadataKey),
-							"amr":            fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s:amr)%%", jwtAuthnFilterName, payloadInMetadataKey),
+							"start_time":         "%START_TIME%",
+							"response_code":      "%RESPONSE_CODE%",
+							"response_flags":     "%RESPONSE_FLAGS%",
+							"duration_ms":        "%DURATION%",
+							"preferred_username": jwtClaimFormat("preferred_username"),
+							"sub":                jwtClaimFormat("sub"),
+							"idp_alias":          jwtClaimFormat("idp_alias"),
+							"amr":                jwtClaimFormat("amr"),
 						},
 					},
 				},

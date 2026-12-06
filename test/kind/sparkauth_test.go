@@ -10,6 +10,10 @@
 // Unauthenticated and a wrong-audience one with PermissionDenied, and
 // forwards a valid one.
 //
+// The auth-proxy's access log names each caller by the verified token's
+// preferred_username and sub, and logs neither the token nor any claim
+// besides those and the login-provenance ones.
+//
 // It also proves that code running on the driver, which every user of a
 // cluster shares, cannot read the tokens of the cluster's other users: a
 // valid request reaches the upstream with its authorization header stripped,
@@ -225,6 +229,9 @@ func (h *harness) check(t *testing.T, keySource func(*executor.Config)) {
 	})
 	t.Run("token-not-forwarded-to-driver", func(t *testing.T) {
 		h.checkTokenNotForwarded(t, spec.ID)
+	})
+	t.Run("access-log-names-caller", func(t *testing.T) {
+		h.checkAccessLogNamesCaller(t, pod)
 	})
 }
 

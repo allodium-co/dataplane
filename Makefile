@@ -254,7 +254,9 @@ verify-agent-rbac:
 #   users' tokens: nothing listens on Envoy's admin port inside the driver
 #   pod, the Spark container sees no Envoy hot-restart socket, and the
 #   caller's token never reaches the upstream (a copy of the driver's
-#   auth-proxy in front of a recorder). Runs once with the tenant's keys
+#   auth-proxy in front of a recorder). Its access log names each caller by
+#   the token's preferred_username and sub, and logs no token or other
+#   claim. Runs once with the tenant's keys
 #   inline (local_jwks) and once fetched from an HTTPS endpoint behind a
 #   private CA (remote_jwks, through the CA-merge init container).
 # The Spark and auth-proxy images come from the tenant's agent, so the tenant
