@@ -28,6 +28,10 @@ type Field struct {
 	Required bool
 }
 
+// Column returns the field a column mask's column names, resolved as
+// Classify resolves it.
+func (s Schema) Column(name string) (Field, bool) { return s.lookup(name, false) }
+
 func (s Schema) lookup(name string, quoted bool) (Field, bool) {
 	for _, f := range s.Fields {
 		if f.Name == name {

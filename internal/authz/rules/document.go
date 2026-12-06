@@ -179,16 +179,14 @@ func jsonToYAML(data []byte) ([]byte, error) {
 }
 
 // CheckUnique refuses two column masks on the same column of the same
-// table. Columns compare ignoring case, as they resolve in Trino, so two
-// masks that could land on one column are refused even before the schema
-// is known.
+// table: two whose columns have one ColumnKey.
 func CheckUnique(rules []Rule) error {
 	seen := map[string]int{}
 	for i, r := range rules {
 		if r.Kind != KindColumnMask {
 			continue
 		}
-		k := fmt.Sprintf("%q %q %q %q", r.Catalog, r.Namespace, r.Table, foldCase(r.Column))
+		k := fmt.Sprintf("%q %q %q %q", r.Catalog, r.Namespace, r.Table, ColumnKey(r.Column))
 		if j, ok := seen[k]; ok {
 			return ruleError(CodeDuplicateMask, fmt.Sprintf("rules[%d] and rules[%d] mask the same column", j, i))
 		}
@@ -196,6 +194,13 @@ func CheckUnique(rules []Rule) error {
 	}
 	return nil
 }
+
+// ColumnKey is the key two column masks of one table clash on: the
+// column's name case-folded. Columns compare ignoring case, as they resolve
+// in Trino, so two masks that could land on one column clash even before
+// the schema is known. The store holds a table to one mask per key, so it
+// must key masks by this and nothing else.
+func ColumnKey(name string) string { return foldCase(name) }
 
 // foldCase maps every rune to the smallest rune it case-folds to, so two
 // names fold alike exactly when strings.EqualFold holds for them.

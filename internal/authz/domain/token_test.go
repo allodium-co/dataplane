@@ -304,3 +304,36 @@ func TestVerifyAccessTokenRoles(t *testing.T) {
 		})
 	}
 }
+
+// preferred_username is a display name: kept when it is a string, and
+// dropped, never refusing the token, when it is anything else.
+func TestVerifyAccessTokenPreferredUsername(t *testing.T) {
+	cases := []struct {
+		name   string
+		absent bool
+		claim  any
+		want   string
+	}{
+		{name: "absent", absent: true, want: ""},
+		{name: "string", claim: "alice@example.com", want: "alice@example.com"},
+		{name: "empty", claim: "", want: ""},
+		{name: "null", claim: nil, want: ""},
+		{name: "number", claim: 42, want: ""},
+		{name: "array", claim: []string{"alice"}, want: ""},
+		{name: "object", claim: map[string]any{"name": "alice"}, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := newToken(t, func(c map[string]any) {
+				if !tc.absent {
+					c["preferred_username"] = tc.claim
+				}
+			})
+			got, err := VerifyAccessToken(raw, testKeySet(), testConfig(), testNow)
+			wantReason(t, err, "")
+			if got.PreferredUsername != tc.want || got.Subject != "user-42" {
+				t.Fatalf("PreferredUsername = %q, Subject = %q; want %q, user-42", got.PreferredUsername, got.Subject, tc.want)
+			}
+		})
+	}
+}

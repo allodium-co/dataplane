@@ -269,3 +269,27 @@ func TestCheckUnique(t *testing.T) {
 		})
 	}
 }
+
+// ColumnKey is what CheckUnique and the store's one-mask-per-column index
+// both key on, so two names clash in one exactly when they do in the other.
+func TestColumnKey(t *testing.T) {
+	cases := []struct {
+		a, b  string
+		clash bool
+	}{
+		{"email", "email", true},
+		{"Email", "eMAIL", true},
+		{"straße", "STRASSE", false},
+		{"K", "K", true},
+		{"email", "e-mail", false},
+	}
+	for _, tc := range cases {
+		if got := ColumnKey(tc.a) == ColumnKey(tc.b); got != tc.clash {
+			t.Errorf("ColumnKey(%q) == ColumnKey(%q) is %v, want %v", tc.a, tc.b, got, tc.clash)
+		}
+		r1, r2 := columnMask(tc.a, Mask{Expression: "NULL"}), columnMask(tc.b, Mask{Expression: "NULL"})
+		if dup := CodeOf(CheckUnique([]Rule{r1, r2})) == CodeDuplicateMask; dup != tc.clash {
+			t.Errorf("CheckUnique(%q, %q) duplicate = %v, want %v", tc.a, tc.b, dup, tc.clash)
+		}
+	}
+}

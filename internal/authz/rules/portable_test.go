@@ -212,3 +212,26 @@ func TestClassifyValidatesTheRule(t *testing.T) {
 		t.Fatalf("Classify = %v, want %s", err, CodeInvalidRule)
 	}
 }
+
+// Column resolves a mask's column as Classify does: exactly, else the one
+// field equal to it ignoring case.
+func TestSchemaColumn(t *testing.T) {
+	cases := []struct {
+		schema Schema
+		name   string
+		wantID int // 0 means no match
+	}{
+		{testSchema, "region", 1},
+		{testSchema, "REGION", 1},
+		{testSchema, "nosuch", 0},
+		{caseSchema, "name", 2},
+		{caseSchema, "Name", 1},
+		{caseSchema, "NAME", 0},
+	}
+	for _, tc := range cases {
+		f, ok := tc.schema.Column(tc.name)
+		if ok != (tc.wantID != 0) || f.ID != tc.wantID {
+			t.Errorf("Column(%q) = %+v, %v; want field %d", tc.name, f, ok, tc.wantID)
+		}
+	}
+}

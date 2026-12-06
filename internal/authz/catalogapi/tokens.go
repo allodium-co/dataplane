@@ -14,7 +14,8 @@ import (
 var ErrInvalidToken = errors.New("catalogapi: the bearer token does not verify")
 
 // Verifier reads the claims of the token Envoy forwards: the groups claim
-// for the groups endpoint and the subject for a tool sign-in code. It
+// for the groups endpoint, the subject for a tool sign-in code, and the
+// subject and user name a rule change is recorded under. It
 // verifies the token again, with ext_authz's key source and policy, rather
 // than decode claims it has not checked. The DPoP proof is not checked
 // again: ext_authz has already spent it.
@@ -58,6 +59,25 @@ func (v *Verifier) Subject(ctx context.Context, bearer string) (string, error) {
 		return "", fmt.Errorf("%w: no subject", ErrInvalidToken)
 	}
 	return token.Subject, nil
+}
+
+// Identity returns bearer's sub and the name to show for it: the
+// preferred_username claim, which is what Trino's current_user shows, so
+// the rule history names a user as SQL does; the sub when the token has
+// none. A token that does not verify, or that names no subject, is
+// ErrInvalidToken; any other error means the key set is unavailable.
+func (v *Verifier) Identity(ctx context.Context, bearer string) (subject, username string, err error) {
+	token, err := v.verify(ctx, bearer)
+	if err != nil {
+		return "", "", err
+	}
+	if token.Subject == "" {
+		return "", "", fmt.Errorf("%w: no subject", ErrInvalidToken)
+	}
+	if token.PreferredUsername == "" {
+		return token.Subject, token.Subject, nil
+	}
+	return token.Subject, token.PreferredUsername, nil
 }
 
 // verify checks bearer against the current key set and the policy.
