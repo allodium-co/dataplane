@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -347,5 +348,55 @@ func TestWarehouse_CatalogRunsAsTheQueryingUser(t *testing.T) {
 				t.Errorf("lakehouse.properties turns token exchange off, which sends any refresh straight to the Trino principal's credentials:\n%s", lakehouse)
 			}
 		})
+	}
+}
+
+// TestWarehouse_CatalogTokenEndpointIsPolaris checks, in every auth mode and
+// with and without vended credentials, that the lakehouse catalog names
+// Polaris's own OAuth2 token endpoint, the catalog URI's v1/oauth/tokens, as
+// its oauth2.server-uri, and names it once.
+//
+// A definer view read by anyone but its owner runs under the owner's name
+// with no token, and the Iceberg client asks the token endpoint to exchange
+// an unsigned token naming that owner. Polaris refuses, so the view's body
+// fails closed. An endpoint that honoured the exchange would give the body a
+// token for whichever owner the view records, a name anyone who can write the
+// view may set, and every reader would read with that owner's grants. Left
+// unset, the endpoint would come from the catalog's properties in Polaris
+// before the client's default, so the key must be set here. Any other line
+// mentioning server-uri fails too, since a Java properties file also accepts
+// "key: value" and "key value".
+func TestWarehouse_CatalogTokenEndpointIsPolaris(t *testing.T) {
+	const catalogURI = "http://polaris:8181/api/catalog"
+	const want = "iceberg.rest-catalog.oauth2.server-uri=" + catalogURI + "/v1/oauth/tokens"
+	cfgs := map[string]Config{
+		"auth off":    {Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds},
+		"auth static": authCfg(),
+		"auth uri":    authURICfg(),
+	}
+	for name, cfg := range cfgs {
+		for _, vended := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/vended=%t", name, vended), func(t *testing.T) {
+				cfg.IcebergRestURL = catalogURI
+				cfg.WarehouseVendedCredentials = vended
+				e := newTestExecutor(cfg)
+				auth, err := e.resolveWarehouseAuth()
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2}
+				pre := whShortName(w.ID)
+				lakehouse := configMapData(t, e.buildWhConfigMap(w, pre, pre+"-config", auth))["lakehouse.properties"]
+				var got []string
+				for _, line := range strings.Split(lakehouse, "\n") {
+					if strings.Contains(line, "server-uri") {
+						got = append(got, line)
+					}
+				}
+				if len(got) != 1 || got[0] != want {
+					t.Errorf("the catalog's token endpoint lines are %q, want exactly %q:\n%s", got, want, lakehouse)
+				}
+			})
+		}
 	}
 }

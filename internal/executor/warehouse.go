@@ -496,6 +496,12 @@ func (e *Executor) checkQueryLogWarehouseID(warehouseID string) error {
 	return nil
 }
 
+// polarisTokenEndpoint is the OAuth2 token endpoint of the Polaris catalog at
+// catalogURI: the path the Iceberg REST client would otherwise derive itself.
+func polarisTokenEndpoint(catalogURI string) string {
+	return strings.TrimSuffix(catalogURI, "/") + "/v1/oauth/tokens"
+}
+
 // whLakehouseProperties is the Iceberg catalog Trino queries the lakehouse
 // through.
 //
@@ -503,11 +509,22 @@ func (e *Executor) checkQueryLogWarehouseID(warehouseID string) error {
 // the extra credential "token", which the gateway sets to the user's verified
 // access token, as the bearer for the query's Polaris calls, so the user's own
 // grants decide what they read. oauth2.credential is the Trino principal,
-// which holds no grants: Trino uses it only to initialise the catalog. A query
-// without the user's token reaches Polaris with an unsigned token Polaris
-// refuses, so it fails rather than falling back to a shared identity. The
-// credential's value is never written here: Trino substitutes it from the pod
-// env, which whPodEnv sources from the catalog credentials Secret.
+// which holds no grants: Trino uses it only to initialise the catalog. A
+// catalog session without the user's token, such as a definer view's body
+// run under its owner's name, asks the token endpoint to exchange an unsigned
+// token naming that user. Polaris refuses, and the Iceberg client fails the
+// call rather than retrying with oauth2.credential, so nothing falls back to
+// a shared identity. The credential's value is never written here: Trino
+// substitutes it from the pod env, which whPodEnv sources from the catalog
+// credentials Secret.
+//
+// oauth2.server-uri names Polaris's own token endpoint, the catalog URI's
+// v1/oauth/tokens. Pointed at an identity provider that honoured that
+// exchange, a definer view would run with the grants of whichever owner it
+// records, for every reader. It is set here rather than left to the Iceberg
+// client's default because Polaris hands a catalog's properties to the client
+// as defaults, so anyone who may edit the catalog could otherwise move it;
+// a property set here takes precedence over those defaults.
 //
 // Token refresh is off, so a query holds the user's token for every catalog
 // call it makes, and a call after that token expires fails rather than
@@ -537,8 +554,10 @@ func (e *Executor) whLakehouseProperties() string {
 	catalog := fmt.Sprintf("connector.name=iceberg\niceberg.catalog.type=rest\n"+
 		"iceberg.rest-catalog.uri=%s\niceberg.rest-catalog.warehouse=%s\n"+
 		"iceberg.rest-catalog.security=OAUTH2\niceberg.rest-catalog.oauth2.credential=${ENV:%s}\niceberg.rest-catalog.oauth2.scope=%s\n"+
-		"iceberg.rest-catalog.session=USER\niceberg.rest-catalog.oauth2.token-refresh-enabled=false\n",
-		e.cfg.IcebergRestURL, e.cfg.CatalogName, trinoCatalogCredentialEnv, e.cfg.IcebergScope)
+		"iceberg.rest-catalog.session=USER\niceberg.rest-catalog.oauth2.token-refresh-enabled=false\n"+
+		"iceberg.rest-catalog.oauth2.server-uri=%s\n",
+		e.cfg.IcebergRestURL, e.cfg.CatalogName, trinoCatalogCredentialEnv, e.cfg.IcebergScope,
+		polarisTokenEndpoint(e.cfg.IcebergRestURL))
 	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
 	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
 	if e.cfg.WarehouseVendedCredentials {

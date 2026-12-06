@@ -261,23 +261,51 @@ Three cases carry no user's token, and each fails closed:
   files does near their expiry, uses the warehouse principal (see vended
   credentials below).
 - **A definer view's body**, when anyone but its owner reads the view (see
-  below), has no token: Trino asks Polaris to exchange an unsigned token
-  naming the owner for a real one, Polaris refuses, and the body makes no
-  catalog call at all.
+  below), has no token. Trino runs it under the owner's name alone, and the
+  catalog client asks the catalog's token endpoint to exchange an unsigned
+  token naming the owner for a real one. Polaris refuses, and the client
+  fails the call there: it does not retry with the warehouse principal's
+  credential, so the body makes no catalog call at all.
 
 The first two, and any future Trino release that falls back to the
 catalog's own credential when a query has no token, rest on the warehouse
 principal holding no grants, so Polaris refuses whatever it asks for.
 **Never grant that principal anything**: those calls would then read as the
-warehouse, with no user's grants applied. The definer view rests on Polaris
-refusing to issue a token for an unsigned one. **Never let Polaris trust the
-warehouse to speak for users**, by token exchange or by a future privilege
-that marks an engine as trusted: a definer view's body would then run with
-its owner's grants for every reader. The `sql-access` journey reads
-Polaris's own access log to check that each call a user's query makes on
-the journey's tables reaches Polaris under that user's principal and never
-the warehouse's, and that Polaris refuses the warehouse principal's
-credential on the same tables.
+warehouse, with no user's grants applied.
+
+The definer view rests instead on that refused exchange, and so on two
+conditions:
+
+1. **Polaris refuses the exchange.** Polaris exchanges only an access token
+   it issued and signed itself. The token Trino sends is typed as a plain
+   JWT, not an access token, and is unsigned, so Polaris answers
+   `invalid_request`. **Never let Polaris trust the
+   warehouse to speak for users**, by token exchange or by a future
+   privilege that marks an engine as trusted.
+2. **The exchange goes to Polaris.** The warehouse's catalog configuration
+   sets `iceberg.rest-catalog.oauth2.server-uri` to Polaris's own token
+   endpoint, `<catalog URI>/v1/oauth/tokens`. It is set rather than left to
+   the client's default because Polaris hands the catalog's properties to
+   the client as defaults, so without it whoever may edit the catalog in
+   Polaris could move the endpoint; the warehouse's setting takes
+   precedence. **Never point it at an identity provider or proxy** that
+   would honour the exchange. A unit test on the rendered catalog
+   configuration fails if the endpoint moves or is left unset.
+
+If either condition broke, a definer view's body would run with its owner's
+grants for every reader, and the owner is only a name the view records:
+anyone who can write the view can set it to any user. Today nothing else
+stops that run: the warehouse's OPA policy (above) does not yet treat a
+definer view's run differently from any other query. A second layer is
+planned, not built: that policy is to refuse a definer view's run outright,
+whatever Polaris answers.
+
+The `sql-access` journey reads Polaris's own access log to check that each
+call a user's query makes on the journey's tables reaches Polaris under that
+user's principal and never the warehouse's, and that Polaris refuses the
+warehouse principal's credential on the same tables. The journey reads its
+definer view as users other than its owner, so a client that fell back to
+the warehouse principal after the refused exchange would fail that check.
 
 Views follow the same rule. A view created with `SECURITY INVOKER` runs
 with the reader's token, so through it a reader sees exactly what their own
@@ -286,8 +314,9 @@ its tables can query it. Trino creates a view as `SECURITY DEFINER` unless
 the statement says otherwise, and has no setting to change that default;
 dbt does the same unless a model sets `view_security: invoker`. A definer
 view runs as its owner, but Trino starts that run under the owner's name
-alone, without a token. Polaris refuses to issue it one, so it makes no
-catalog call and every reader but the owner gets `INVALID_VIEW`. The owner's own queries still
+alone, without a token. Polaris refuses to exchange one for it (see
+above), so it makes no catalog call and every reader but the owner gets
+`INVALID_VIEW`. The owner's own queries still
 work, because the catalog session of their query already holds their token,
 but only while their username is still the name the view recorded when it
 was created: after a rename, the owner gets `INVALID_VIEW` too, until the
