@@ -144,11 +144,12 @@ networkPolicy:
     namespace: ingress-nginx
   # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
   # lockdown on, only the Polaris server and schema bootstrap Job
-  # (templates/networkpolicies.yaml #2b) and the query-log service (#2c) may
-  # reach Postgres there, and only the gateway the query-log reader there
-  # (#2d). The query-log service's Postgres host defaults to
-  # this namespace (queryLog.service.postgres.host). Storage and compute must
-  # be separate namespaces.
+  # (templates/networkpolicies.yaml #2b), the query-log service (#2c) and,
+  # with its rules API on, the gateway (#2e) may reach Postgres there, and
+  # only the gateway the query-log reader there (#2d). The query-log
+  # service's and the rules API's Postgres hosts default to this namespace
+  # (queryLog.service.postgres.host, gateway.rules.postgresHost). Storage and
+  # compute must be separate namespaces.
   storageNamespace: allodium-dataplane-storage
 
 # Browser access to the data plane. The browser reaches each service directly
@@ -272,6 +273,29 @@ gateway:
   # the admin credential the bootstrap job mints.
   identitySync:
     enabled: true
+  # The rules API on catalog.<domain>: a catalog's row filters and column
+  # masks, which the verifier keeps in the access_rules database of the
+  # storage namespace's Postgres, with every change recorded there by a
+  # trigger, with who made it and when. Only a caller Polaris grants
+  # CATALOG_MANAGE_ACCESS on the catalog, asked with their own token, may
+  # change one, and the verifier dry-runs a rule's expression as that
+  # caller on one of the agent's warehouses, which only type-checks it.
+  # Rules and their history stay in the data plane; the agent never sees
+  # them. Needs the identity sync above: a passwordSecret without it fails
+  # the render. With the lockdown on, the gateway may then reach Postgres
+  # in networkPolicy.storageNamespace on 5432 and nothing else new there
+  # (templates/networkpolicies.yaml #2e); the storage chart admits it.
+  rules:
+    # Existing Secret in this namespace with access_rules_verifier's password
+    # under the key "password", the same password the storage chart's setup
+    # Job gives the role (its accessRules.verifierPasswordSecret). Mounted
+    # into the verifier only, never Envoy. The chart never creates it; the
+    # Terraform module does. Empty: no rules API.
+    passwordSecret: ""
+    # Empty: postgres.<networkPolicy.storageNamespace>.svc.cluster.local,
+    # the storage chart's Service. #2e opens only Postgres in that
+    # namespace, so with the lockdown on a host elsewhere is blocked.
+    postgresHost: ""
   ingress:
     # IngressClass that serves *.<domain>. The template's nginx annotations
     # assume ingress-nginx, which also sets the X-Forwarded-Proto: https that

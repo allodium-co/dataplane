@@ -37,7 +37,7 @@ is.
     {{- end }}
 {{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #2d,
-       #6b, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
+       #2e, #6b, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- /* "true" when the query-log Collector and service render (see
        _querylog.tpl). #2c, #2d, #17, #17b and #18 depend on it. */}}
@@ -45,6 +45,10 @@ is.
 {{- /* "true" when the gateway serves query-history reads: the gateway and
        the query log both (see _querylog.tpl). #2d depends on it. */}}
 {{- $gatewayReads := include "allodium-dataplane-compute.queryLog.gatewayReads" . }}
+{{- /* The verifier's rules API, or empty when it is off (see _gateway.tpl):
+       the gateway rendering with gateway.rules.passwordSecret set. #2e
+       depends on it. */}}
+{{- $rules := include "allodium-dataplane-compute.gateway.rules" . | fromYaml }}
 {{- $queryLogValues := .Values.queryLog | default dict }}
 {{- /* Where the ingress controller runs: the gateway's browser traffic's
        only source (#6b) and a tool pod's only egress destination besides
@@ -136,9 +140,10 @@ spec:
 #    from the gateway pods (#6b) and from tool session pods (#16b), and for
 #    the warehouse coordinators' posts to the
 #    query-log Collector (#17), and the Collector's exports to the query-log
-#    service (#18). The gateway's calls to the query-log reader are the
-#    exception: the reader runs in the storage namespace, outside this one,
-#    so they need a rule of their own (#2d).
+#    service (#18). The gateway's calls to the query-log reader and to the
+#    access-rule store are the exceptions: both run in the storage
+#    namespace, outside this one, so they need rules of their own (#2d,
+#    #2e).
 #    Every pod but tool session pods (app: tool-session). They run user code
 #    under the user's identity and must not reach anything in this namespace
 #    directly; their egress is #16 alone. Policies are additive, so selecting
@@ -164,7 +169,7 @@ spec:
 # 2b. Allow the Polaris server and schema bootstrap Job to reach Postgres in
 #     the storage namespace (networkPolicy.storageNamespace), on 5432. No
 #     other pod here may leave the namespace for Postgres but the query-log
-#     service (#2c).
+#     service (#2c) and, with its rules API on, the gateway (#2e).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -232,9 +237,10 @@ spec:
 #     gateway routes browsers' query-history reads there, after checking
 #     each request's token and proof; the reader runs beside Postgres so
 #     that this namespace never holds its SELECT credential. One peer, the
-#     namespace and the reader's pod labels ANDed, so the gateway reaches
-#     neither Postgres nor anything else in the storage namespace. The
-#     storage chart admits the gateway on the other side.
+#     namespace and the reader's pod labels ANDed, so this rule lets the
+#     gateway reach nothing else in the storage namespace; Postgres is #2e's,
+#     and only with the rules API. The storage chart admits the gateway on
+#     the other side.
 #     Rendered only while the gateway serves those reads (the gateway and
 #     the query log both).
 apiVersion: networking.k8s.io/v1
@@ -259,6 +265,44 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+{{- end }}
+{{- if $rules.dbHost }}
+---
+# 2e. Allow the auth gateway to reach Postgres in the storage namespace
+#     (networkPolicy.storageNamespace), on 5432, for the verifier's rules
+#     API: a catalog's row filters and column masks, in the access_rules
+#     database, as access_rules_verifier, which may change rules but never
+#     write their history. The rules and their history stay in the data
+#     plane. One peer, the namespace and Postgres's pod labels ANDed, so the
+#     gateway reaches nothing else new there, and only Postgres's port. The
+#     rule covers the whole gateway pod, but only the verifier holds the
+#     role's password; Envoy never gets it. Rules are dry-run on warehouse
+#     coordinators in this namespace, which needs nothing here (#2, #11).
+#     The storage chart admits the gateway on the other side. Rendered only
+#     with the rules API (gateway.rules.passwordSecret set, and the gateway
+#     rendering).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-postgres-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
 {{- end }}
 ---
 # 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. Since

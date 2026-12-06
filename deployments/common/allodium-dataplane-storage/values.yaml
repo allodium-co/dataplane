@@ -6,12 +6,12 @@ allodium-dataplane-postgres:
   database:
     extraDatabases:
       - polaris_db
-  # Only the Polaris server and schema bootstrap Job and the query-log service
-  # in this namespace reach Postgres, besides the chart's own setup and
-  # retention Jobs and, while enabled, the query-log reader here; only the
-  # gateway in this namespace reaches the reader. Set it to the namespace
-  # allodium-dataplane-compute is installed in; storage and compute must be
-  # separate namespaces.
+  # Only the Polaris server and schema bootstrap Job, the query-log service
+  # and the gateway (for the access-rule store) in this namespace reach
+  # Postgres, besides the chart's own setup and retention Jobs and, while
+  # enabled, the query-log reader here; only the gateway in this namespace
+  # reaches the reader. Set it to the namespace allodium-dataplane-compute
+  # is installed in; storage and compute must be separate namespaces.
   networkPolicy:
     clientNamespace: allodium-dataplane-compute
     clientName: polaris

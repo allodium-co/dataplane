@@ -411,3 +411,75 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "must equal gateway.domain"
+
+  # --- The rules API's Postgres ------------------------------------------------
+
+  - it: lets the gateway reach Postgres in the storage namespace, on 5432 only, with the rules API
+    # One peer, namespace and Postgres's labels ANDed: no other pod in the
+    # storage namespace, no other port, no ipBlock.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      networkPolicy.storageNamespace: tenant-a-storage
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-postgres-egress
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: allodium-gateway
+                app.kubernetes.io/component: gateway
+            policyTypes:
+              - Egress
+            egress:
+              - to:
+                  - namespaceSelector:
+                      matchLabels:
+                        kubernetes.io/metadata.name: tenant-a-storage
+                    podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: postgres
+                ports:
+                  - protocol: TCP
+                    port: 5432
+
+  - it: opens no Postgres egress for the gateway without the rules API
+    set: *base
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-postgres-egress
+
+  - it: opens no Postgres egress for the gateway when the gateway does not render
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-postgres-egress
+
+  - it: opens no Postgres egress for the gateway with the lockdown off
+    # Without default-deny egress the gateway needs no allow.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      networkPolicy.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-postgres-egress
+
+  - it: fails the policies' render with a rules password Secret but no identity sync
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.identitySync.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "Polaris identity sync is off"

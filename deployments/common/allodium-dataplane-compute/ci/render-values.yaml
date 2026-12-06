@@ -16,8 +16,10 @@
 # sets Polaris's relational-jdbc persistence, which the module always uses,
 # so the render covers the schema Job that creates and migrates its schema.
 # It turns on the gateway-identity-sync principal, which the module always
-# does alongside the gateway, since the gateway's identity sync uses it.
-# Placeholder values.
+# does alongside the gateway, since the gateway's identity sync uses it. It
+# names the access-rule verifier's password Secret, as the module always
+# does, so the render covers the gateway's rules API and its Postgres
+# egress. Placeholder values.
 allodium-agent:
   enabled: true
   workspaceId: ws-render-check
@@ -70,3 +72,5 @@ gateway:
   workspaceOrigin: https://acme.app.example.com
   tls:
     secretName: dataplane-tls
+  rules:
+    passwordSecret: access-rules-verifier

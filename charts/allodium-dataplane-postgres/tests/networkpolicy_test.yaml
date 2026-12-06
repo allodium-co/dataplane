@@ -2,7 +2,7 @@ suite: network policy
 templates:
   - templates/networkpolicy.yaml
 tests:
-  - it: admits exactly Polaris, the query-log service and the setup Jobs
+  - it: admits exactly Polaris, the query-log service, the setup Jobs and the gateway
     # Storage and compute are separate namespaces so that the agent and users'
     # code can't reach Postgres; each compute-namespace peer is one combined
     # entry so its namespace and pod conditions stay ANDed.
@@ -42,6 +42,13 @@ tests:
                 - podSelector:
                     matchLabels:
                       app.kubernetes.io/name: postgres-admin
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: allodium-dataplane-compute
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-gateway
+                      app.kubernetes.io/component: gateway
               ports:
                 - protocol: TCP
                   port: 5432
@@ -70,7 +77,7 @@ tests:
           count: 1
       - lengthEqual:
           path: spec.ingress[0].from
-          count: 3
+          count: 4
 
   - it: drops the setup Jobs' peer when setup is disabled
     set:
@@ -78,7 +85,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.ingress[0].from
-          count: 2
+          count: 3
       - notContains:
           path: spec.ingress[0].from
           content:
@@ -92,7 +99,7 @@ tests:
     asserts:
       - lengthEqual:
           path: spec.ingress[0].from
-          count: 2
+          count: 3
       - notContains:
           path: spec.ingress[0].from
           content:
@@ -126,6 +133,33 @@ tests:
               matchLabels:
                 app.kubernetes.io/name: audit-log
                 app.kubernetes.io/component: service
+
+  - it: admits the gateway to Postgres from the client namespace with its labels, ANDed
+    # One peer, so only pods with the gateway's labels in that namespace get
+    # in: not the agent, the warehouses or users' tool pods beside them.
+    set:
+      networkPolicy.clientNamespace: tenant-a-compute
+      networkPolicy.gatewayPodLabels:
+        app.kubernetes.io/name: edge
+        app.kubernetes.io/component: gateway
+    asserts:
+      - equal:
+          path: spec.ingress[0].from[3]
+          value:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: tenant-a-compute
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: edge
+                app.kubernetes.io/component: gateway
+
+  - it: refuses empty gateway labels without the reader, which would admit every compute pod to Postgres
+    set:
+      networkPolicy.gatewayPodLabels: null
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.gatewayPodLabels is empty, so Postgres
 
   - it: fails to render without a client namespace
     set:
@@ -181,7 +215,7 @@ tests:
                 app.kubernetes.io/component: reader
       - lengthEqual:
           path: spec.ingress[0].from
-          count: 4
+          count: 5
 
   - it: isolates the reader's pods in both directions, and only them
     # This namespace has no namespace-wide lockdown; the reader's own

@@ -10,6 +10,11 @@
 {{- /* Where the verifier finds its Polaris identity-sync credential. */}}
 {{- $syncDir := "/etc/authz/polaris" }}
 {{- $syncKey := "identity-sync-credential" }}
+{{- $rules := include "allodium-dataplane-compute.gateway.rules" . | fromYaml }}
+{{- /* Where the verifier finds access_rules_verifier's password. */}}
+{{- $rulesDir := "/etc/authz/access-rules" }}
+{{- /* Must equal the port #2e in networkpolicies.yaml opens. */}}
+{{- $rulesDBPort := 5432 }}
 {{- /* Where the verifier finds the CA of Valkey's certificate. */}}
 {{- $valkeyCADir := "/etc/valkey-ca" }}
 {{- /*
@@ -225,6 +230,33 @@ spec:
               value: {{ . | quote }}
             {{- end }}
             {{- end }}
+            {{- if $rules.dbHost }}
+            # The rules API on catalog.<domain>: a catalog's row filters and
+            # column masks, in the access_rules database, which only a caller
+            # Polaris grants CATALOG_MANAGE_ACCESS may change. The verifier
+            # reads the password file on every new connection, so a rotated
+            # Secret reaches it without a restart, and never dials Postgres
+            # to start or to be ready: an unreachable store fails only rules
+            # requests. Database and role are the verifier's defaults,
+            # access_rules and access_rules_verifier, which the storage
+            # chart's setup Job creates.
+            - name: AUTHZ_RULES_DB_HOST
+              value: {{ $rules.dbHost | quote }}
+            - name: AUTHZ_RULES_DB_PORT
+              value: {{ $rulesDBPort | quote }}
+            - name: AUTHZ_RULES_DB_PASSWORD_FILE
+              value: {{ printf "%s/password" $rulesDir | quote }}
+            {{- if $rules.warehouseNamespace }}
+            # Where a rule's expression is dry-run, as the caller with their
+            # own token, so Trino type-checks it without returning a row:
+            # trino-<id>.<namespace>.svc.cluster.local:8080, serving this
+            # catalog.
+            - name: AUTHZ_WAREHOUSE_NAMESPACE
+              value: {{ $rules.warehouseNamespace | quote }}
+            - name: AUTHZ_WAREHOUSE_CATALOG
+              value: {{ $rules.warehouseCatalog | quote }}
+            {{- end }}
+            {{- end }}
             {{- if $workspaceId }}
             # The kernel IdP route. The verifier forwards only the
             # authorization-code and refresh grants of this public client,
@@ -293,6 +325,12 @@ spec:
               mountPath: {{ $syncDir }}
               readOnly: true
             {{- end }}
+            {{- if $rules.dbHost }}
+            # The verifier only: Envoy never connects to Postgres.
+            - name: access-rules
+              mountPath: {{ $rulesDir }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: envoy-config
           configMap:
@@ -325,6 +363,21 @@ spec:
             items:
               - key: {{ $syncKey }}
                 path: {{ $syncKey }}
+        {{- end }}
+        {{- if $rules.dbHost }}
+        # access_rules_verifier's password, and nothing else from that
+        # Secret. A directory mount with items rather than subPath, so a
+        # rotated password reaches running pods; no checksum annotation rolls
+        # the gateway, since the verifier reads the file on every new
+        # connection. Optional, so a missing Secret fails only rules
+        # requests, never the gateway that every browser request passes.
+        - name: access-rules
+          secret:
+            secretName: {{ $rules.secretName }}
+            optional: true
+            items:
+              - key: password
+                path: password
         {{- end }}
         # The CA that signed Valkey's certificate, and nothing else from that
         # Secret: its tls.key never reaches these pods. A directory mount with

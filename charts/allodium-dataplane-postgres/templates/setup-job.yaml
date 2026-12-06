@@ -1,7 +1,9 @@
 {{- if .Values.setup.enabled }}
-# Creates or updates the polaris and query_history roles, databases, grants
-# and the query_log.records table, then the first partitions. It is the only
-# workload that connects as database.adminUser. A post-install/post-upgrade
+# Creates or updates the polaris, query_history and access_rules roles,
+# databases and grants, the query_log.records table and its first
+# partitions, and the access_rules tables with the trigger that records
+# every rule change. It is the only workload that connects as
+# database.adminUser. A post-install/post-upgrade
 # hook, so it runs after Postgres and the NetworkPolicy admitting it exist,
 # and again on every upgrade so a rotated password Secret takes effect.
 apiVersion: batch/v1
@@ -79,6 +81,11 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: {{ required "polaris.passwordSecret is required" .Values.polaris.passwordSecret }}
+                  key: password
+            - name: ACCESS_RULES_VERIFIER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "accessRules.verifierPasswordSecret is required" (.Values.accessRules | default dict).verifierPasswordSecret }}
                   key: password
           securityContext:
             {{- include "allodium-dataplane-postgres.jobContainerSecurityContext" . | nindent 12 }}

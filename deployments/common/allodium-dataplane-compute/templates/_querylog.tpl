@@ -126,13 +126,23 @@ release also pins queryLog.service.image by digest.
 {{- end -}}
 
 {{- /*
-The Postgres host the query-log service writes to. Empty follows
-networkPolicy.storageNamespace, where allodium-dataplane-storage runs its
-Service postgres, the same namespace #2c opens egress to.
+A Postgres host: the override, the second element of the list it is called
+with, or when that is empty the storage chart's Service postgres in
+networkPolicy.storageNamespace, where allodium-dataplane-storage runs it and
+the only namespace this chart's Postgres egress rules (#2b, #2c, #2e) open.
+*/ -}}
+{{- define "allodium-dataplane-compute.postgresHost" -}}
+{{- $root := index . 0 -}}
+{{- index . 1 | default (printf "postgres.%s.svc.cluster.local" (required "networkPolicy.storageNamespace is required" $root.Values.networkPolicy.storageNamespace)) -}}
+{{- end -}}
+
+{{- /*
+The Postgres host the query-log service writes to:
+queryLog.service.postgres.host, or the storage namespace's (postgresHost).
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.postgresHost" -}}
 {{- $pg := ((.Values.queryLog | default dict).service | default dict).postgres | default dict -}}
-{{- $pg.host | default (printf "postgres.%s.svc.cluster.local" (required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace)) -}}
+{{- include "allodium-dataplane-compute.postgresHost" (list . ($pg.host | default "")) -}}
 {{- end -}}
 
 {{- /*

@@ -231,6 +231,47 @@ secretName: {{ dig "catalogCredentials" "secretName" "polaris-catalog-credential
 {{- end -}}
 
 {{- /*
+The verifier's rules API, as YAML (dbHost, secretName, warehouseNamespace,
+warehouseCatalog), or empty when it is off. On catalog.<domain> the
+verifier serves a catalog's row filters and column masks from the
+access_rules database in the storage namespace's Postgres, connecting as
+access_rules_verifier with the password in gateway.rules.passwordSecret.
+
+On when the gateway renders and gateway.rules.passwordSecret is set. The
+rules API is served on the identity sync's listener, the one the catalog
+host's routes reach, and asks Polaris, with the caller's own token, whether
+they hold CATALOG_MANAGE_ACCESS through the sync's client, so the verifier
+refuses to start with it but without the sync. That combination fails the
+render here instead of crash-looping the gateway.
+
+warehouseNamespace and warehouseCatalog let the verifier dry-run a rule's
+expression on a warehouse coordinator, as the caller: the agent's
+k8sNamespace, where it starts warehouses, and compute.catalogName, the one
+catalog they serve. Both or neither, as the verifier requires: without a
+catalog name there is nothing to dry-run against. Coordinators admit the
+gateway (#11) and its egress to them is intra-namespace (#2), so dry runs
+work only while k8sNamespace is this release's namespace, as on a module
+install. The agent's values are read defensively, as in gateway.enabled.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.rules" -}}
+{{- $rules := (.Values.gateway | default dict).rules | default dict -}}
+{{- if and $rules.passwordSecret (include "allodium-dataplane-compute.gateway.enabled" .) -}}
+{{- if not (include "allodium-dataplane-compute.gateway.identitySync" .) -}}
+{{- fail "allodium-dataplane-compute: gateway.rules.passwordSecret is set but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false; the principal is off unless set). The rules API is served on the identity sync's listener and asks Polaris through its client, so the verifier refuses to start with the rules API alone and the gateway would never become ready. Turn the identity sync on, or set gateway.rules.passwordSecret to empty." -}}
+{{- end -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- $namespace := $agent.k8sNamespace | default "" | toString | trim -}}
+{{- $catalog := ($agent.compute | default dict).catalogName | default "" | toString | trim -}}
+dbHost: {{ include "allodium-dataplane-compute.postgresHost" (list . ($rules.postgresHost | default "")) | quote }}
+secretName: {{ $rules.passwordSecret | quote }}
+{{- if and $namespace $catalog }}
+warehouseNamespace: {{ $namespace | quote }}
+warehouseCatalog: {{ $catalog | quote }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
 Pod labels. NetworkPolicies select the gateway and its Valkey on exactly
 these, so they are part of the chart's contract, not decoration.
 */ -}}

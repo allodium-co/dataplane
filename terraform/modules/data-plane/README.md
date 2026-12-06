@@ -51,9 +51,10 @@ control-plane credential.
   (`spark_executor_quota`).
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
-- Generated passwords for the Postgres roles Polaris and the query log
-  connect as, each in a Secret (key `password`): `polaris-db-secret` and
-  `query-log-writer` in both namespaces, `query-log-reader` and
+- Generated passwords for the Postgres roles Polaris, the query log and the
+  gateway's access-rule store connect as, each in a Secret (key
+  `password`): `polaris-db-secret`, `query-log-writer` and
+  `access-rules-verifier` in both namespaces, `query-log-reader` and
   `query-log-maintainer` in the storage namespace only. The admin password
   (`postgres_password`) is only in the storage namespace.
 - A Secret `object-store-credentials` in the compute namespace holding
@@ -462,10 +463,11 @@ Only the pods that read and write table data may reach the object store
 (see "Egress" above).
 
 Storage and compute are separate namespaces by design: the compute namespace
-runs your users' code, so Postgres lives elsewhere. Postgres admits
-connections only from the Polaris server and its schema bootstrap Job in the
-compute namespace, on 5432, and those are the only compute pods allowed egress
-to it.
+runs your users' code, so Postgres lives elsewhere. From the compute
+namespace, Postgres admits connections, on 5432, only from the Polaris
+server and its schema bootstrap Job, the query-log service and the auth
+gateway (for its rules API), and those are the only compute pods allowed
+egress to it.
 
 The allows around the auth gateway:
 
@@ -635,8 +637,8 @@ code run, holds only the insert-only role's credential, never one that can
 read the history.
 
 **Roles.** The storage chart's setup Job, the only thing that connects as the
-admin `pgadmin`, creates four roles, none of them a superuser, and sets their
-passwords from the Secrets this module generates:
+admin `pgadmin`, creates these roles, none of them a superuser, and sets the
+passwords of those that log in from the Secrets this module generates:
 
 | Role | May |
 |---|---|
@@ -644,6 +646,8 @@ passwords from the Secrets this module generates:
 | `query_log_reader` | Connect to `query_history` and read `query_log.records`. The query-log reader, in the storage namespace, connects as it. |
 | `query_log_maintainer` | Owns `query_history`, its `query_log` schema, the table and its partitions; creates and drops partitions. The retention CronJob connects as it. |
 | `polaris` | Owns `polaris_db` and everything in it. Polaris connects as it. |
+| `access_rules_owner` | Owns `access_rules`, the database of the catalogs' row filters and column masks, its tables and the trigger that records every change. Cannot log in. |
+| `access_rules_verifier` | Connect to `access_rules`, read and change rules, and read their history; never write, change or delete a history row, which the trigger writes with who made the change and when. The gateway's verifier, in the compute namespace, connects as it to serve the rules API. |
 
 **Polaris no longer connects as the superuser.** It connects as `polaris`.
 The first upgrade to a version with the query history moves `polaris_db`
@@ -687,7 +691,8 @@ terraform apply -replace='module.data_plane.random_password.query_log_writer'
 ```
 
 with `data_plane` your module block's name and the last part one of
-`polaris`, `query_log_writer`, `query_log_reader` or `query_log_maintainer`.
+`polaris`, `query_log_writer`, `query_log_reader`, `query_log_maintainer` or
+`access_rules_verifier`.
 The apply updates the Secrets, upgrades the storage release, whose setup
 Job sets the new password on the role, and rolls the pods that connect as
 that role, and only those. Polaris (for `polaris`) and the query-log
@@ -695,7 +700,12 @@ service (for the writer) roll after the setup Job has run, so they come up
 on a password the role already has. The query-log reader (for the reader)
 is part of the storage release and rolls during its upgrade, before the
 setup Job: history reads fail for the few seconds until the setup Job
-finishes. The retention CronJob picks up the maintainer's on its next run.
+finishes. The retention CronJob picks up the maintainer's on its next run. The
+gateway doesn't roll for `access_rules_verifier`: it reads that password on
+every new connection to the rule store, and picks up the new one once the
+kubelet updates its mounted Secret, a minute or so after the setup Job;
+until then only its new connections to the store fail, and with them some
+rules requests.
 Each of those pods carries a SHA-256 of its role's password as an
 annotation, which is what rolls it; never the password itself.
 

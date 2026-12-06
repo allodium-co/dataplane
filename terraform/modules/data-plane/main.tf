@@ -110,6 +110,7 @@ locals {
     random_password.query_log_writer.result,
     random_password.query_log_reader.result,
     random_password.query_log_maintainer.result,
+    random_password.access_rules_verifier.result,
   ]))
 
   # One hash per role whose password a long-running pod holds, passed to
@@ -118,7 +119,9 @@ locals {
   # start, so replacing one random_password rolls exactly the pods that use
   # it and no others. Hashes, never the passwords themselves. The maintainer
   # has none: only the retention CronJob connects as it, and each run reads
-  # the Secret afresh.
+  # the Secret afresh. Nor does the access-rule verifier: the gateway reads
+  # its password file on every new connection, so the kubelet's update of
+  # the mounted Secret reaches it without a roll.
   role_password_checksums = {
     polaris          = sha256(random_password.polaris.result)
     query_log_writer = sha256(random_password.query_log_writer.result)
@@ -272,6 +275,11 @@ resource "random_password" "query_log_maintainer" {
   special = false
 }
 
+resource "random_password" "access_rules_verifier" {
+  length  = 32
+  special = false
+}
+
 # Polaris connects as its own role, owner of polaris_db, never as the
 # superuser. The storage release's setup hook creates that role with this
 # password and moves polaris_db to it, so this Secret changes only after the
@@ -301,6 +309,24 @@ resource "kubernetes_secret" "query_log_writer" {
 
   data = {
     password = random_password.query_log_writer.result
+  }
+
+  depends_on = [helm_release.pl_storage]
+}
+
+# The role the gateway's verifier connects to access_rules as, to serve the
+# rules API. After the storage release for the same reason as polaris_db:
+# the gateway reads the password on every new connection, so a Secret
+# updated before the hook has set it would fail rules requests until it
+# had.
+resource "kubernetes_secret" "access_rules_verifier" {
+  metadata {
+    name      = "access-rules-verifier"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    password = random_password.access_rules_verifier.result
   }
 
   depends_on = [helm_release.pl_storage]
@@ -353,6 +379,17 @@ resource "kubernetes_secret" "storage_query_log_maintainer" {
 
   data = {
     password = random_password.query_log_maintainer.result
+  }
+}
+
+resource "kubernetes_secret" "storage_access_rules_verifier" {
+  metadata {
+    name      = "access-rules-verifier"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    password = random_password.access_rules_verifier.result
   }
 }
 
@@ -533,6 +570,12 @@ resource "helm_release" "pl_storage" {
             caSecretRef = local.storage_control_plane_ca_ref
           }
         }
+        # The access-rule store's verifier role, whose password the setup
+        # hook sets from this Secret on every install and upgrade; the
+        # compute release's gateway connects as it (see access_rules_verifier).
+        accessRules = {
+          verifierPasswordSecret = kubernetes_secret.storage_access_rules_verifier.metadata[0].name
+        }
       }, local.postgres_setup_values)
     })
   ]
@@ -548,6 +591,7 @@ resource "helm_release" "pl_storage" {
     kubernetes_secret.storage_query_log_writer,
     kubernetes_secret.storage_query_log_reader,
     kubernetes_secret.storage_query_log_maintainer,
+    kubernetes_secret.storage_access_rules_verifier,
     kubernetes_secret.storage_control_plane_ca,
     kubernetes_secret.storage_image_pull,
   ]
@@ -808,6 +852,14 @@ resource "helm_release" "pl_compute" {
             issuerName = var.tls.cert_manager.issuer_name
           }
         }
+        # The verifier's rules API, for a catalog's row filters and column
+        # masks in the storage release's access_rules database. Always on:
+        # it needs the gateway's identity sync, which module installs
+        # always run (see polaris.identitySync above), and the storage
+        # release always creates the store.
+        rules = {
+          passwordSecret = kubernetes_secret.access_rules_verifier.metadata[0].name
+        }
       }
       # The query log: an OpenTelemetry Collector records every finished
       # Trino query. The chart keeps it on and points the agent's warehouses
@@ -892,11 +944,14 @@ resource "helm_release" "pl_compute" {
   # mounts tool_gateway_ca, when each is set; installing before they exist
   # would leave those pods stuck on a failed mount. The query-log service's
   # pod likewise can't start without query_log_writer, and no pod pulling
-  # from a mirror can pull before image_pull exists.
+  # from a mirror can pull before image_pull exists. The gateway mounts
+  # access_rules_verifier optionally, but without it every rules request
+  # fails.
   depends_on = [
     helm_release.pl_storage,
     kubernetes_secret.agent_token,
     kubernetes_secret.query_log_writer,
+    kubernetes_secret.access_rules_verifier,
     kubernetes_secret.control_plane_ca,
     kubernetes_config_map.tool_gateway_ca,
     kubernetes_secret.image_pull,
