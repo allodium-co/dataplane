@@ -180,6 +180,8 @@ func newHTTPClient(base *http.Client) *http.Client {
 //     ErrWarehouseUnavailable. The gateway verified the token before the
 //     use case called here, so a 401 means the warehouse does not accept
 //     the gateway's tokens: a warehouse problem, not the caller's.
+//   - A 400 to the statement's POST is an *ruleapp.ExpressionRejectedError
+//     (see headerRejection).
 //   - A query error is classified by queryError.
 //   - Anything else (another status, a redirect, a malformed response, a
 //     nextUri off the coordinator's host, other than one row of output) is
@@ -332,7 +334,7 @@ type queryErrorDoc struct {
 func (q *query) run(ctx context.Context, first *http.Request) (string, error) {
 	req := first
 	for {
-		page, err := q.send(req)
+		page, err := q.send(req, req == first)
 		if err != nil {
 			return "", err
 		}
@@ -348,13 +350,17 @@ func (q *query) run(ctx context.Context, first *http.Request) (string, error) {
 	}
 }
 
-// send makes one request and decodes its page.
-func (q *query) send(req *http.Request) (results, error) {
+// send makes one request and decodes its page. first marks the statement's
+// own POST, whose 400 is the expression's fault: see headerRejection.
+func (q *query) send(req *http.Request, first bool) (results, error) {
 	resp, err := q.http.Do(req)
 	if err != nil {
 		return results{}, transportError(req.Context())
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if first && resp.StatusCode == http.StatusBadRequest {
+		return results{}, q.headerRejection(resp.Body)
+	}
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxPageBytes))
 		return results{}, statusError(resp.StatusCode)
@@ -377,6 +383,21 @@ func transportError(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", ruleapp.ErrWarehouseUnavailable, err)
 	}
 	return fmt.Errorf("%w: the coordinator cannot be reached", ruleapp.ErrWarehouseUnavailable)
+}
+
+// headerRejection is the coordinator's 400 to the statement's POST. Trino
+// parses the X-Trino-Prepared-Statement header before it accepts the
+// statement, so an expression that does not parse, such as "region = ",
+// is refused there with a plain-text 400 instead of a query error. Its text
+// is Trino's parse error, returned to the caller like a query's USER_ERROR
+// message, unless it quotes the caller's token, which no parse error does.
+func (q *query) headerRejection(body io.Reader) error {
+	data, _ := io.ReadAll(io.LimitReader(body, 4*maxMessageBytes))
+	msg := truncate(strings.TrimSpace(string(data)), maxMessageBytes)
+	if msg == "" || strings.Contains(string(data), q.bearer) {
+		msg = "Trino could not parse the expression"
+	}
+	return &ruleapp.ExpressionRejectedError{Message: msg}
 }
 
 func statusError(code int) error {

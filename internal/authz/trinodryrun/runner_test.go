@@ -328,7 +328,6 @@ func TestDryRunStatusMapping(t *testing.T) {
 		{code: 502, unavailable: true},
 		{code: 503, unavailable: true},
 		{code: 504, unavailable: true},
-		{code: 400},
 		{code: 404},
 		{code: 431},
 		{code: 500},
@@ -346,6 +345,54 @@ func TestDryRunStatusMapping(t *testing.T) {
 			}
 			assertNoLeak(t, err)
 		})
+	}
+}
+
+// Trino parses the prepared statement header before accepting the
+// statement, so a syntax error in the expression is a plain-text 400 to the
+// POST, not a query error.
+func TestDryRunHeaderParseErrorIsARejection(t *testing.T) {
+	const parse = "Invalid X-Trino-Prepared-Statement header: line 1:19: mismatched input 'FROM'. Expecting: <expression>"
+	tests := []struct{ name, body, want string }{
+		{"parse error", parse + "\n", parse},
+		{"empty body", "", "Trino could not parse the expression"},
+		{"body quoting the token", "bad header " + testToken, "Trino could not parse the expression"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeTrino(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, tc.body)
+			})
+			_, err := f.runner(t).DryRun(t.Context(), dryRunRequest())
+			var rej *ruleapp.ExpressionRejectedError
+			if !errors.As(err, &rej) || rej.Message != tc.want {
+				t.Fatalf("err = %v, want ExpressionRejectedError %q", err, tc.want)
+			}
+			if strings.Contains(rej.Message, testToken) {
+				t.Fatal("the rejection quotes the token")
+			}
+		})
+	}
+}
+
+// A 400 to a nextUri poll is the coordinator's problem, not the
+// expression's.
+func TestDryRunBadRequestOnAPollIsNoRejection(t *testing.T) {
+	n := 0
+	f := newFakeTrino(t, func(w http.ResponseWriter, r *http.Request) {
+		n++
+		if n == 1 {
+			_, _ = io.WriteString(w, `{"id":"q1","nextUri":"http://`+coordinator+`/v1/statement/executing/q1/slug/1"}`)
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+	})
+	_, err := f.runner(t).DryRun(t.Context(), dryRunRequest())
+	var rej *ruleapp.ExpressionRejectedError
+	if err == nil || errors.As(err, &rej) {
+		t.Fatalf("err = %v, want a plain error", err)
 	}
 }
 
