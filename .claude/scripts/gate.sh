@@ -12,7 +12,7 @@
 # wants the matching change to the other.
 #
 # Usage:
-#   .claude/scripts/gate.sh                 # everything: go (incl. crap), helm, tf, py, lint
+#   .claude/scripts/gate.sh                 # everything: go (incl. crap), helm, tf, py, rego, lint
 #   .claude/scripts/gate.sh go helm         # just the named sections
 #
 # Exit 0 only if every section that ran is green. Leaves the working tree
@@ -28,7 +28,7 @@ REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
 SECTIONS=("$@")
-[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py lint)
+[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py rego lint)
 
 FAILED=()
 step() { printf '\n==> %s\n' "$*"; }
@@ -245,6 +245,32 @@ run_py() {
     || fail "pytest images/marimo/tests"
 }
 
+# The OPA policy every Trino warehouse coordinator consults
+# (internal/executor/opa): formatted, compiled strictly (unused variables and
+# imports, deprecated built-ins), and its tests passing with every line of
+# policy and test covered. Uses the opa on PATH; CI pins the version the
+# sidecar image runs. Same commands as the rego job in ci.yml.
+REGO_DIR=internal/executor/opa
+
+run_rego() {
+  if ! command -v opa >/dev/null 2>&1; then
+    step "opa"
+    fail "opa not installed (see https://www.openpolicyagent.org/docs/)"
+    return
+  fi
+  step "opa fmt $REGO_DIR"
+  opa fmt --list --fail "$REGO_DIR" || fail "opa fmt (run: opa fmt -w $REGO_DIR)"
+  step "opa check --strict $REGO_DIR"
+  opa check --strict "$REGO_DIR" || fail "opa check --strict $REGO_DIR"
+  step "opa test $REGO_DIR"
+  opa test "$REGO_DIR" || fail "opa test $REGO_DIR"
+  # The report goes to stdout only when the threshold is met; below it, opa
+  # prints the shortfall alone.
+  step "opa test --coverage --threshold 100 $REGO_DIR"
+  opa test --coverage --threshold 100 "$REGO_DIR" >/dev/null \
+    || fail "opa coverage below 100% (uncovered: opa test --coverage $REGO_DIR | jq '.files[].not_covered')"
+}
+
 run_lint() {
   step "actionlint"
   if ! command -v actionlint >/dev/null 2>&1; then
@@ -271,8 +297,9 @@ for s in "${SECTIONS[@]}"; do
     helm) run_helm ;;
     tf)   run_tf ;;
     py)   run_py ;;
+    rego) run_rego ;;
     lint) run_lint ;;
-    *)    echo "unknown section: $s (want go, helm, tf, py, lint)" >&2; exit 2 ;;
+    *)    echo "unknown section: $s (want go, helm, tf, py, rego, lint)" >&2; exit 2 ;;
   esac
 done
 

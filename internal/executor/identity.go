@@ -86,6 +86,11 @@ type warehouseAuth struct {
 	// trino.JWKSTrustStorePath. Zero unless the domain wired a JWKS trust store
 	// (URI mode with a CA Secret configured).
 	jwksCA jwksCASecret
+	// issuer and audience are the tenant identity's, and jwksURI its live key
+	// endpoint, empty in static JWKS mode. When both key sources are set the
+	// URI wins, here as in trino, so the coordinator's OPA sidecar, which they
+	// feed, verifies tokens against the same keys Trino does.
+	issuer, audience, jwksURI string
 }
 
 // jwksCASecret names the Secret key holding the PEM CA bundle the coordinator
@@ -247,8 +252,11 @@ func (e *Executor) resolveWarehouseAuth() (warehouseAuth, error) {
 		return warehouseAuth{}, err
 	}
 	auth := warehouseAuth{
-		trino:   trino,
-		enabled: true,
+		trino:    trino,
+		enabled:  true,
+		issuer:   ti.Issuer,
+		audience: ti.Audience,
+		jwksURI:  ti.JWKSURI,
 	}
 	// The domain decides whether the bundle is used (URI mode only); merge it
 	// in exactly when it did, so a static-JWKS coordinator never references a

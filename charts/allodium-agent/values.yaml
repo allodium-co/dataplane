@@ -86,6 +86,12 @@ compute:
   # container that joins its system roots to that bundle for the coordinator's
   # JWKS fetch, so it needs sh, cat and /etc/ssl/certs/ca-certificates.crt.
   trinoImage: "trinodb/trino:484"
+  # trinoOpaImage: the OPA image every warehouse coordinator runs as a sidecar,
+  # which Trino asks for each access decision, passed to the agent as
+  # TRINO_OPA_IMAGE. Empty means the agent's pinned default (OPA by digest
+  # from Docker Hub); set it to mirror that image into a private registry.
+  # Changing it restarts running warehouses onto the new image.
+  trinoOpaImage: ""
   # queryLogCollectorUrl: the in-cluster URL of the data plane's OpenTelemetry
   # Collector that keeps the query log, passed to the agent as
   # QUERY_LOG_COLLECTOR_URL. When set, every warehouse coordinator loads
