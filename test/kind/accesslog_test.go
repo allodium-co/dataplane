@@ -30,24 +30,34 @@ const accessLogTimeout = 30 * time.Second
 // records who called: after probeAll's valid requests its access log holds a
 // line naming the token's preferred_username and sub. Spark Connect takes
 // its user_id from the client, which chooses it freely, so this line is the
-// only truthful record of who used the cluster. No line may carry the token
+// only truthful record of who used the cluster. No line may carry a token
 // or a key outside accessLogFields.
+//
+// A token is recognised by its header segment, which is the same for every
+// token the tenant's key signs (the same alg, kid and typ, marshalled in key
+// order); the claims and signature differ from one probe to the next, since
+// each token is stamped with the time it was signed.
 func (h *harness) checkAccessLogNamesCaller(t *testing.T, pod string) {
 	valid := h.tenant.sign(t, validClaims)
-	signature := valid[strings.LastIndex(valid, ".")+1:]
+	tokenHeader := valid[:strings.Index(valid, ".")]
 
+	var raw string
 	var lines []map[string]any
+	var bad []string
 	deadline := time.Now().Add(accessLogTimeout)
 	for {
-		raw := h.authProxyLog(t, pod)
-		if strings.Contains(raw, signature) || strings.Contains(raw, "Bearer ") {
-			t.Fatalf("the auth-proxy logged a caller's token")
-		}
-		lines = accessLogLines(t, raw)
+		raw = h.authProxyLog(t, pod)
+		lines, bad = accessLogLines(t, raw)
 		if namesCaller(lines) || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(acceptInterval)
+	}
+	if strings.Contains(raw, tokenHeader) || strings.Contains(raw, "Bearer ") {
+		t.Errorf("the auth-proxy logged a caller's token")
+	}
+	for _, b := range bad {
+		t.Errorf("auth-proxy line is not a JSON access-log entry: %s", b)
 	}
 	for _, l := range lines {
 		for k := range l {
@@ -73,11 +83,11 @@ func (h *harness) authProxyLog(t *testing.T, pod string) string {
 	return string(out)
 }
 
-// accessLogLines are the access-log lines in an auth-proxy log: the ones
-// that are JSON objects. Envoy's own diagnostics are bracketed text.
-func accessLogLines(t *testing.T, raw string) []map[string]any {
+// accessLogLines are the access-log lines in an auth-proxy log, the ones
+// that open a JSON object, and those of them that do not parse. Envoy's own
+// diagnostics are bracketed text.
+func accessLogLines(t *testing.T, raw string) (lines []map[string]any, bad []string) {
 	t.Helper()
-	var lines []map[string]any
 	sc := bufio.NewScanner(strings.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
@@ -87,7 +97,7 @@ func accessLogLines(t *testing.T, raw string) []map[string]any {
 		}
 		var l map[string]any
 		if err := json.Unmarshal(b, &l); err != nil {
-			t.Errorf("auth-proxy line is not a JSON access-log entry: %v: %s", err, b)
+			bad = append(bad, fmt.Sprintf("%v: %s", err, b))
 			continue
 		}
 		lines = append(lines, l)
@@ -95,7 +105,7 @@ func accessLogLines(t *testing.T, raw string) []map[string]any {
 	if err := sc.Err(); err != nil {
 		t.Fatalf("scan the auth-proxy's log: %v", err)
 	}
-	return lines
+	return lines, bad
 }
 
 // namesCaller reports whether a line names the check's caller.
