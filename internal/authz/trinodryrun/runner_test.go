@@ -381,7 +381,7 @@ func TestDryRunHeaderParseErrorIsARejection(t *testing.T) {
 // expression's.
 func TestDryRunBadRequestOnAPollIsNoRejection(t *testing.T) {
 	n := 0
-	f := newFakeTrino(t, func(w http.ResponseWriter, r *http.Request) {
+	f := newFakeTrino(t, func(w http.ResponseWriter, _ *http.Request) {
 		n++
 		if n == 1 {
 			_, _ = io.WriteString(w, `{"id":"q1","nextUri":"http://`+coordinator+`/v1/statement/executing/q1/slug/1"}`)
