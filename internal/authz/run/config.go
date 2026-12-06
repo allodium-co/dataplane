@@ -4,7 +4,8 @@
 // catalog identity sync, the catalog list and the IdP groups and, when
 // configured, the rules API for a catalog's row filters and column masks,
 // the tool session activity the agent reads and, when configured, the tool
-// pods' route to the IdP's token endpoint. It is the testable body of
+// pods' route to the IdP's token endpoint and the rule bundle the
+// warehouses' policy sidecars enforce. It is the testable body of
 // cmd/authz, which go test never executes.
 package run
 
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
@@ -84,6 +86,34 @@ type Config struct {
 	// Rules is the rules API; its zero value disables it. It runs only with
 	// the identity sync, whose Polaris client and listener it shares.
 	Rules RulesConfig
+
+	// RuleBundle serves one catalog's rules to the warehouses' policy
+	// sidecars; its zero value disables it. It does not need the rules API:
+	// without it the bundle holds no rules.
+	RuleBundle RuleBundleConfig
+}
+
+// ruleBundleVars must be set together to serve the rule bundle.
+var ruleBundleVars = []string{"AUTHZ_RULE_BUNDLE_ADDR", "AUTHZ_RULE_BUNDLE_TOKEN_FILE", "AUTHZ_RULE_BUNDLE_CATALOG"}
+
+// RuleBundleConfig enables the rule bundle the warehouses' OPA sidecars
+// poll. Set all of Addr, TokenFile and Catalog, or none.
+type RuleBundleConfig struct {
+	// Addr listens on the pod network: its clients are the warehouse
+	// coordinators' sidecars, and the NetworkPolicy admits nothing else.
+	Addr string
+	// TokenFile holds the bearer token the sidecars present. It is read on
+	// every request, so it may be missing at start-up: only the bundle is
+	// refused until it is usable.
+	TokenFile string
+	// Catalog is the one Polaris catalog the warehouses query, whose rules
+	// the bundle holds. The request never names one.
+	Catalog string
+}
+
+// Enabled reports whether the rule bundle is served.
+func (c RuleBundleConfig) Enabled() bool {
+	return c.Addr != "" && c.TokenFile != "" && c.Catalog != ""
 }
 
 // rulesDBVars must be set together to enable the rules API.
@@ -203,6 +233,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		IdentitySync:   l.identitySync(),
 		KernelIdP:      l.kernelIdP(),
 		Rules:          l.rules(),
+		RuleBundle:     l.ruleBundle(),
 	}
 	l.check(validateKeySource(cfg))
 	l.check(validateRulesNeedSync(cfg))
@@ -345,6 +376,29 @@ func (l *loader) warehouses() (namespace, catalog string) {
 			strings.Join(warehouseVars, ", "), strings.Join(missing, ", ")))
 		return "", ""
 	}
+}
+
+// ruleBundle reads the rule bundle's settings: all of ruleBundleVars, or
+// none. No error names the token file's path, only its variable.
+func (l *loader) ruleBundle() RuleBundleConfig {
+	missing := l.missing(ruleBundleVars)
+	switch {
+	case len(missing) == len(ruleBundleVars):
+		return RuleBundleConfig{}
+	case len(missing) > 0:
+		l.check(fmt.Errorf("the rule bundle needs %s together; missing %s",
+			strings.Join(ruleBundleVars, ", "), strings.Join(missing, ", ")))
+		return RuleBundleConfig{}
+	}
+	c := RuleBundleConfig{
+		Addr:      l.hostPort("AUTHZ_RULE_BUNDLE_ADDR", ""),
+		TokenFile: l.get("AUTHZ_RULE_BUNDLE_TOKEN_FILE"),
+		Catalog:   l.get("AUTHZ_RULE_BUNDLE_CATALOG"),
+	}
+	if strings.IndexFunc(c.Catalog, unicode.IsControl) >= 0 {
+		l.check(errors.New("AUTHZ_RULE_BUNDLE_CATALOG must be a catalog name without control characters"))
+	}
+	return c
 }
 
 // onlyWithRules reports each of names that is set although the rules API is

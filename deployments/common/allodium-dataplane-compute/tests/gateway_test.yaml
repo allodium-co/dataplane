@@ -4,6 +4,8 @@ templates:
   - templates/gateway-deployment.yaml
   - templates/gateway-idp-service.yaml
   - templates/gateway-ingress.yaml
+  - templates/gateway-rule-bundle-secret.yaml
+  - templates/gateway-rules-service.yaml
   - templates/gateway-valkey.yaml
 # A complete, valid gateway configuration with a live JWKS, Polaris trusting
 # the same identity, and no control-plane CA on either side. Tests override
@@ -928,6 +930,9 @@ tests:
             - name: tool-activity
               containerPort: 9195
               protocol: TCP
+            - name: rule-bundle
+              containerPort: 9196
+              protocol: TCP
             - name: idp
               containerPort: 9194
               protocol: TCP
@@ -969,6 +974,9 @@ tests:
             - name: tool-activity
               containerPort: 9195
               protocol: TCP
+            - name: rule-bundle
+              containerPort: 9196
+              protocol: TCP
 
   - it: serves the tool session activity on the pod network, always
     # The agent reads each gateway pod's record of tool session activity to
@@ -996,6 +1004,182 @@ tests:
           content:
             containerPort: 9195
           any: true
+
+  # --- Rule bundle ---------------------------------------------------------------
+  # Each warehouse coordinator's OPA sidecar polls the verifier for the access
+  # rules, with a token from the gateway-rule-bundle Secret. Always served:
+  # warehouses always enforce the rules.
+
+  - it: serves the rule bundle of the agent's catalog, with the token file, always
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_ADDR
+            value: ":9196"
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_TOKEN_FILE
+            value: /etc/authz/rule-bundle/token
+      # The agent chart's default catalogName.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_CATALOG
+            value: lakehouse
+      - contains:
+          path: spec.template.spec.containers[1].ports
+          content:
+            name: rule-bundle
+            containerPort: 9196
+            protocol: TCP
+      - notContains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            containerPort: 9196
+          any: true
+
+  - it: serves the rules of the catalog the agent's warehouses query
+    # The verifier decides the catalog; the sidecar's request names none.
+    set:
+      <<: *base
+      allodium-agent.compute.catalogName: sales
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_CATALOG
+            value: sales
+
+  - it: fails without a catalog name, since the verifier would serve no rules
+    set:
+      <<: *base
+      allodium-agent.compute.catalogName: ""
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.catalogName is empty"
+
+  - it: mounts the rule bundle token into the verifier only, readable by its group alone
+    # The token is the bundle's only gate besides #6b, and Envoy faces the
+    # browser. The kubelet owns the file as root, so the verifier (uid and
+    # gid 65534) reads it through fsGroup and the 0440 group bit.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: rule-bundle
+            mountPath: /etc/authz/rule-bundle
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: rule-bundle
+          any: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: rule-bundle
+            secret:
+              secretName: gateway-rule-bundle
+              defaultMode: 0440
+              items:
+                - key: token
+                  path: token
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 65534
+      - equal:
+          path: spec.template.spec.containers[1].securityContext.runAsGroup
+          value: 65534
+      # Still nothing in the pod talks to the Kubernetes API.
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+
+  - it: exposes the rule bundle to coordinators as the gateway-rules Service
+    # The agent chart's compute.trinoRuleBundle.url names this Service and port.
+    set: *base
+    template: templates/gateway-rules-service.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: Service
+      - equal:
+          path: metadata.name
+          value: gateway-rules
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: allodium-gateway
+            app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.ports
+          value:
+            - name: rule-bundle
+              port: 9196
+              targetPort: rule-bundle
+              protocol: TCP
+
+  - it: renders no gateway-rules Service without the gateway
+    set:
+      <<: *base
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    template: templates/gateway-rules-service.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: keeps the rule bundle off the Ingress
+    # The bundle is for coordinators inside the namespace, never for browsers.
+    set: *base
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: spec.rules[0].http.paths
+          value:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: gateway
+                  port:
+                    name: http
+
+  - it: keeps the rule bundle port off the gateway Service
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Service
+    asserts:
+      - equal:
+          path: spec.ports
+          value:
+            - name: http
+              port: 80
+              targetPort: http
+              protocol: TCP
 
   - it: exposes the IdP route to tool pods as the gateway-idp Service
     # The agent's tools.kernel.tokenURL names this Service and port.
@@ -1794,9 +1978,9 @@ tests:
       - notExists:
           path: spec.template.metadata.annotations["checksum/tls"]
 
-  - it: keeps Valkey's CA mount beside the optional ones
-    # The identity sync is on in the base values; the control-plane CA is
-    # the other optional mount.
+  - it: keeps Valkey's CA and the rule bundle token mounts beside the optional ones
+    # Both are always mounted. The identity sync is on in the base values;
+    # the control-plane CA is the other optional mount.
     set:
       <<: *base
       allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
@@ -1813,6 +1997,9 @@ tests:
           value:
             - name: valkey-ca
               mountPath: /etc/valkey-ca
+              readOnly: true
+            - name: rule-bundle
+              mountPath: /etc/authz/rule-bundle
               readOnly: true
             - name: control-plane-ca
               mountPath: /etc/authz/control-plane-ca

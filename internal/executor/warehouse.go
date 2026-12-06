@@ -639,7 +639,7 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	maps.Copy(data, queryLogData)
 	// The coordinator's OPA sidecar, which decides access for
 	// access-control.properties; workers analyse no queries.
-	maps.Copy(data, whCoordOPAData(auth))
+	maps.Copy(data, e.whCoordOPAData(auth))
 	if hasWorkers {
 		wh := w.WorkerHeapSizeGb
 		if wh <= 0 {
@@ -717,12 +717,15 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 	var extras whPodExtras
 	// The OPA sidecar reads the same trust file as trino, at the same path,
 	// when its policy fetches the live JWKS.
-	opaMounts := whOPAMounts()
+	opaMounts := e.whOPAMounts()
 	if trust, ok := e.coordJWKSCATrust(auth); ok {
 		mounts = append(mounts, trust.mount)
 		opaMounts = append(opaMounts, trust.mount)
 		extras = whPodExtras{volumes: trust.volumes, initContainers: []map[string]any{trust.initContainer}}
 	}
+	// The rule bundle token's volume, which only the sidecar mounts (in
+	// whOPAMounts): trino and the init containers never see the token.
+	extras.volumes = append(extras.volumes, e.whRuleBundleVolumes()...)
 	// Workers never get the sidecar: access control is checked where queries
 	// are analysed, and workers analyse none.
 	extras.sidecars = []map[string]any{e.whOPAContainer(opaMounts)}

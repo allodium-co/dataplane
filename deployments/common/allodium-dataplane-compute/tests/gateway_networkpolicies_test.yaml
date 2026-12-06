@@ -147,11 +147,13 @@ tests:
 
   # --- Gateway ingress -----------------------------------------------------
 
-  - it: admits the ingress controller to Envoy's request port and the agent to the activity port, and nothing else
+  - it: admits the ingress controller to Envoy's request port, the agent to the activity port and coordinators to the rule bundle, and nothing else
     # Envoy's health port and the verifier's other ports are not for other
     # pods. The agent reads the tool session activity, which has no
     # authentication of its own, so it alone may reach that port, and on
-    # no other. The base has no workspaceId, so no kernel IdP route either.
+    # no other. Coordinators' OPA sidecars poll the rule bundle, and only
+    # they hold its token. The base has no workspaceId, so no kernel IdP
+    # route either.
     set: *base
     documentSelector:
       path: metadata.name
@@ -184,6 +186,14 @@ tests:
               ports:
                 - protocol: TCP
                   port: 9195
+            - from:
+                - podSelector:
+                    matchLabels:
+                      app: trino-warehouse
+                      role: coordinator
+              ports:
+                - protocol: TCP
+                  port: 9196
 
   - it: admits tool pods to the gateway on the kernel IdP route's port only
     # A kernel signs in and refreshes its token through the verifier's IdP
@@ -216,10 +226,51 @@ tests:
             - from:
                 - podSelector:
                     matchLabels:
+                      app: trino-warehouse
+                      role: coordinator
+              ports:
+                - protocol: TCP
+                  port: 9196
+            - from:
+                - podSelector:
+                    matchLabels:
                       app: tool-session
               ports:
                 - protocol: TCP
                   port: 9194
+
+  - it: admits warehouse coordinators, not workers, to the rule bundle port alone
+    # Workers enforce no rules. The ingress controller, the agent and tool
+    # pods are not admitted to the bundle, and coordinators to no other
+    # gateway port.
+    set:
+      <<: *base
+      allodium-agent.workspaceId: ws-acme
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-ingress
+    asserts:
+      - contains:
+          path: spec.ingress
+          content:
+            from:
+              - podSelector:
+                  matchLabels:
+                    app: trino-warehouse
+                    role: coordinator
+            ports:
+              - protocol: TCP
+                port: 9196
+      - notContains:
+          path: spec.ingress
+          content:
+            from:
+              - podSelector:
+                  matchLabels:
+                    app: trino-warehouse
+      - lengthEqual:
+          path: spec.ingress[2].ports
+          count: 1
 
   - it: renders no gateway allow with the lockdown off, IdP route or not
     # Without default-deny-ingress nothing isolates the gateway, as before.

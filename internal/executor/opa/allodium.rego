@@ -5,10 +5,13 @@
 # tables, columns, functions, queries), `rowFilters` and `batchColumnMasks`
 # while planning a query.
 #
-# It reproduces Trino's `default` system access control: everything is
-# allowed except impersonating a user and writing system information (node
-# shutdown). It is not where object access is decided: Polaris decides which
-# catalog objects a user may read and change, whatever this policy allows.
+# It starts from Trino's `default` system access control (everything is
+# allowed except impersonating a user and writing system information) and
+# applies the customer's row filters and column masks to the lakehouse
+# catalog's tables. Those rules are data.rules, which the sidecar pulls as a
+# bundle from the gateway's verifier; the agent never reads or carries them.
+# This is not where object access is decided: Polaris decides which catalog
+# objects a user may read and change, whatever this policy allows.
 #
 # `deny` is the extension point: a reason added there refuses the single
 # check and, through `batch`, filters the item out of a list.
@@ -16,7 +19,9 @@
 # Trino fails closed: when OPA errors, returns no result, or is unreachable,
 # the check fails and so does the query. So every rule Trino reads must stay
 # defined for any input, and nothing here may echo the input or the token
-# into a result or a log (there is no `print`).
+# into a result or a log (there is no `print`). The access rules fail closed
+# the same way: rules that are missing or cannot be applied refuse the query,
+# never leave a row or a column unprotected.
 package allodium.trino
 
 default allow := false
@@ -32,6 +37,41 @@ deny contains "impersonation is not allowed" if {
 
 deny contains "writing system information is not allowed" if {
 	input.action.operation == "WriteSystemInformation"
+}
+
+# With the rules delivered as a bundle, a sidecar that has not received one
+# (or received one without tables) cannot tell a protected table from an
+# open one, so it refuses everything until it has them.
+deny contains "the access rules are not loaded" if {
+	rules_missing
+}
+
+# A table whose stored rules the verifier could not turn into a filter or a
+# mask is refused outright: reading it unfiltered would expose what its rules
+# hide.
+deny contains "the table's access rules are broken" if {
+	rules := table_rules(input.action.resource.table)
+	rules.broken == true
+}
+
+# A definer view's body runs under an identity named after the view's owner
+# that carries no token. For a reader who is not the owner, Trino checks that
+# body with CreateViewWith* operations; a real CREATE VIEW sends the same
+# operations with the creator's token. Without a token there are no groups to
+# decide the body's filters and masks by, so the run is refused. Other
+# token-less checks pass: the owner reading their own definer view sends
+# plain ones, and refusing those would lock the owner out. The view's
+# run-as-owner property is not consulted: any view writer can set it.
+deny contains "a definer view runs only for its owner" if {
+	data.identity
+	startswith(input.action.operation, "CreateViewWith")
+	not has_token
+}
+
+has_token if {
+	token := input.context.identity.extraCredentials.token
+	is_string(token)
+	token != ""
 }
 
 # The batched endpoint returns the indices of the items that pass. Each item
@@ -57,20 +97,236 @@ batch contains i if {
 
 column_resource(item, name) := object.union(item, {"table": object.union(item.table, {"columns": [name]})})
 
-# No row filters and no column masks yet. Both must still evaluate to an
-# empty list rather than be undefined: Trino refuses a column-mask response
-# without a result, which would fail every query. The rules below keep both
-# defined through an empty placeholder; rules added beside them add filters
-# or masks.
-rowFilters contains filter if {
-	some filter in no_rules
+# --- The access rules. ---
+
+# data.ruleBundle is set exactly when the sidecar is configured to pull the
+# rules, so their absence is then an outage rather than "no rules".
+rules_missing if {
+	data.ruleBundle == true
+	not rules_loaded
 }
 
-batchColumnMasks contains mask if {
-	some mask in no_rules
+rules_loaded if is_object(data.rules.tables)
+
+# The rules protect the Iceberg catalog the agent configures as Trino's
+# `lakehouse` catalog; other catalogs (system, information_schema) carry
+# none. Trino lowercases schema, table and column names, and so do the rules'
+# keys; lower() keeps a match from depending on that.
+rules_catalog := "lakehouse"
+
+table_rules(table) := data.rules.tables[lower(table.schemaName)][lower(table.tableName)] if {
+	table.catalogName == rules_catalog
 }
 
-no_rules := set()
+# Row filters and column masks are partial sets, which stay defined (empty)
+# whatever the input: Trino refuses a column-mask response without a result,
+# which would fail every query.
+#
+# Trino asks for a table's row filters once per query and ANDs the filters it
+# receives, so the filters that apply to the user are ORed into one
+# expression: a row is visible when any of them admits it. A table with
+# filters of which none applies shows no rows. Trino applies row filters
+# before column masks, so a filter sees the unmasked values. A filter never
+# sets "identity": that would run it without the user's token, which Polaris
+# refuses.
+rowFilters contains {"expression": "false"} if {
+	rules_missing
+}
+
+rowFilters contains {"expression": "false"} if {
+	filtered_table.broken == true
+}
+
+rowFilters contains {"expression": row_filter} if {
+	is_array(filtered_table.filters)
+	count(filtered_table.filters) > 0
+}
+
+filtered_table := table_rules(input.action.resource.table)
+
+row_filter := concat(" OR ", [sprintf("(%s)", [e]) | some e in applicable_filters]) if {
+	count(applicable_filters) > 0
+} else := "false"
+
+applicable_filters := [f.expression | some f in filtered_table.filters; filter_applies(f)]
+
+# `groups` is reached only through a group entry, so a table whose filters
+# are all for every reader never verifies the token nor fetches the JWKS.
+filter_applies(f) if f.all_readers == true
+
+filter_applies(f) if {
+	is_array(f.groups)
+	some g in f.groups
+	g in groups
+}
+
+# Trino sends the columns of a query's tables in one batch and reads each
+# returned index as the position of the column whose mask it carries. A
+# column without a mask, or whose mask exempts one of the user's groups, is
+# left out and read as stored.
+batchColumnMasks contains {"index": i, "viewExpression": {"expression": mask_expression(mask, item.column)}} if {
+	some i, item in input.action.filterResources
+	rules := table_rules(item.column)
+	mask := rules.masks[lower(item.column.columnName)]
+	not exempt(mask)
+}
+
+# `groups` is reached only for a mask with exemptions, for the same reason as
+# filter_applies.
+exempt(mask) if {
+	count(mask.unmasked_for) > 0
+	some g in mask.unmasked_for
+	g in groups
+}
+
+# A custom expression is the customer's own Trino SQL and goes to Trino as is.
+# A standard mask is rendered for the column's type as Trino reports it now,
+# which can differ from the type the rule was validated against after a
+# schema change; a mask with no rendering for that type becomes a reference
+# to a column that cannot exist, so Trino rejects the mask while analysing the
+# query and returns nothing.
+mask_expression(mask, column) := mask.expression if {
+	is_string(mask.expression)
+} else := sql if {
+	sql := standard_mask(mask.standard, quoted(column.columnName), column.columnType)
+} else := unrenderable_mask
+
+unrenderable_mask := `"allodium: this column's mask does not apply to its type"`
+
+quoted(name) := concat("", [`"`, replace(name, `"`, `""`), `"`])
+
+# standard_mask(mask, column, type) is the Iceberg standard mask as Trino SQL
+# over the quoted column, for the column's Trino type; undefined for a type
+# the mask has no rendering for. Each mask's types are disjoint, so at most
+# one definition applies.
+
+# Every digit becomes n and every other character x, except the separators
+# ( ) , . @ - which are kept, so a value keeps its shape (an email still
+# shows its @, a phone number its punctuation).
+standard_mask("mask-alphanum", c, t) := alphanum(c) if is_varchar(t)
+
+standard_mask("show-first-4", c, t) := sprintf(
+	"IF(length(%s) <= 4, %s, substr(%s, 1, 4) || %s)",
+	[c, c, c, alphanum(sprintf("substr(%s, 5)", [c]))],
+) if is_varchar(t)
+
+standard_mask("show-last-4", c, t) := sprintf(
+	"IF(length(%s) <= 4, %s, %s || substr(%s, length(%s) - 3))",
+	[c, c, alphanum(sprintf("substr(%s, 1, length(%s) - 4)", [c, c])), c, c],
+) if is_varchar(t)
+
+# A NULL of the column's own type, whatever that type is, without writing the
+# type out (see cast_to).
+standard_mask("replace-with-null", c, _) := sprintf("IF(false, %s)", [c])
+
+standard_mask(m, c, t) := sprintf("date_trunc('%s', %s)", [truncate_units[m], c]) if local_datetime(t)
+
+# A zoned timestamp is truncated in UTC, so the year or month boundary does
+# not depend on the zone each value was written with.
+standard_mask(m, c, t) := sprintf("date_trunc('%s', %s AT TIME ZONE 'UTC')", [truncate_units[m], c]) if is_timestamp_tz(t)
+
+standard_mask("sha-256-global", c, t) := sha_output(sprintf("sha256(%s)", [sha_input(c, t)]), t)
+
+# The query-local hash prefixes a salt that is the same for every check of one
+# query and unpredictable without the verifier's key, so values join within a
+# query but cannot be matched across queries or against a precomputed table.
+standard_mask("sha-256-query-local", c, t) := sha_output(
+	sprintf("sha256(from_hex('%s') || %s)", [query_salt, sha_input(c, t)]),
+	t,
+)
+
+standard_mask("mask-to-fixed-value", _, t) := fixed_value(t)
+
+truncate_units := {"truncate-to-year": "year", "truncate-to-month": "month"}
+
+alphanum(c) := sprintf("regexp_replace(regexp_replace(%s, '[^0-9(),.@-]', 'x'), '[0-9]', 'n')", [c])
+
+# The bytes each type hashes and how the digest becomes a value of the same
+# type: a hex string, or the digest's leading bytes as an integer of the
+# column's width.
+sha_input(c, t) := sprintf("to_utf8(%s)", [c]) if is_varchar(t)
+
+sha_input(c, "integer") := sprintf("reverse(to_big_endian_32(%s))", [c])
+
+sha_input(c, "bigint") := sprintf("reverse(to_big_endian_64(%s))", [c])
+
+sha_input(c, "varbinary") := c
+
+sha_output(digest, t) := sprintf("lower(to_hex(%s))", [digest]) if is_varchar(t)
+
+sha_output(digest, "integer") := sprintf("from_big_endian_32(reverse(substr(%s, 1, 4)))", [digest])
+
+sha_output(digest, "bigint") := sprintf("from_big_endian_64(reverse(substr(%s, 1, 8)))", [digest])
+
+sha_output(digest, "varbinary") := digest
+
+# 32 bytes as 64 hex characters. Undefined without a query id (ExecuteQuery
+# carries none) or a key, which leaves the mask unrenderable.
+query_salt := crypto.hmac.sha256(input.context.queryId, data.rules.salt_key) if {
+	is_string(input.context.queryId)
+	input.context.queryId != ""
+	is_string(data.rules.salt_key)
+	data.rules.salt_key != ""
+}
+
+# The fixed value of each type, cast to the column's exact type where the
+# literal alone would not be. A row has none: its value needs each field's
+# type. Nor does varbinary: Trino reports Iceberg's binary and fixed(n) alike,
+# and fixed(n) needs exactly n bytes.
+fixed_value("boolean") := "false"
+
+fixed_value("integer") := "0"
+
+fixed_value("bigint") := "BIGINT '0'"
+
+fixed_value("real") := "REAL '0.0'"
+
+fixed_value("double") := "DOUBLE '0.0'"
+
+fixed_value("date") := "DATE '1970-01-01'"
+
+fixed_value("uuid") := "UUID '00000000-0000-0000-0000-000000000000'"
+
+fixed_value(t) := cast_to("0", t) if is_decimal(t)
+
+fixed_value(t) := cast_to("'XXXXXXXX'", t) if is_varchar(t)
+
+fixed_value(t) := cast_to("TIME '00:00:00'", t) if is_time(t)
+
+fixed_value(t) := cast_to("TIMESTAMP '1970-01-01 00:00:00'", t) if is_timestamp(t)
+
+fixed_value(t) := cast_to("TIMESTAMP '1970-01-01 00:00:00 UTC'", t) if is_timestamp_tz(t)
+
+fixed_value(t) := cast_to("ARRAY[]", t) if regex.match(`^array\(.+\)$`, t)
+
+fixed_value(t) := cast_to("MAP()", t) if regex.match(`^map\(.+\)$`, t)
+
+# The type text goes into the SQL only when it is Trino's own words: type
+# names, precisions and punctuation. A row type's display name carries its
+# field names unquoted, so whoever can change a table's schema chooses that
+# text; a row anywhere in the type, or any character outside the grammar,
+# leaves the mask unrenderable instead.
+cast_to(literal, t) := sprintf("CAST(%s AS %s)", [literal, t]) if safe_type(t)
+
+safe_type(t) if {
+	regex.match(`^[a-z0-9(), ]+$`, t)
+	not contains(t, "row(")
+}
+
+# Trino's display names of the types the masks distinguish.
+is_varchar(t) if regex.match(`^varchar(\([0-9]+\))?$`, t)
+
+is_decimal(t) if regex.match(`^decimal\([0-9]+, ?[0-9]+\)$`, t)
+
+is_time(t) if regex.match(`^time\([0-9]+\)$`, t)
+
+is_timestamp(t) if regex.match(`^timestamp\([0-9]+\)$`, t)
+
+is_timestamp_tz(t) if regex.match(`^timestamp\([0-9]+\) with time zone$`, t)
+
+local_datetime("date")
+
+local_datetime(t) if is_timestamp(t)
 
 # The groups claim of the user's verified access token, which the gateway
 # passes as the extra credential `token`. Empty whenever there is no token,

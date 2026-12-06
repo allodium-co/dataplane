@@ -276,6 +276,16 @@ spec:
             # which the agent reads to stop idle tool sessions.
             - name: GATEWAY_ACTIVITY_PORT
               value: {{ .Values.gatewayActivityPort | quote }}
+            # Where coordinators' OPA sidecars poll the gateway's verifier for
+            # the access rules, and the Secret holding the token they present.
+            # All three or none. Names only: the agent mounts the Secret into
+            # each coordinator's OPA container and never reads it or the rules.
+            - name: TRINO_RULE_BUNDLE_URL
+              value: {{ required "compute.trinoRuleBundle.url must name the gateway's rule bundle Service when gatewayDomain is set" .Values.compute.trinoRuleBundle.url | quote }}
+            - name: TRINO_RULE_BUNDLE_SECRET
+              value: {{ required "compute.trinoRuleBundle.secretName must name the rule bundle token Secret when gatewayDomain is set" .Values.compute.trinoRuleBundle.secretName | quote }}
+            - name: TRINO_RULE_BUNDLE_SECRET_KEY
+              value: {{ required "compute.trinoRuleBundle.secretKey must name the rule bundle token's data key when gatewayDomain is set" .Values.compute.trinoRuleBundle.secretKey | quote }}
             {{- end }}
             # The one origin the gateway's CORS policy admits; required once
             # GATEWAY_DOMAIN is set.

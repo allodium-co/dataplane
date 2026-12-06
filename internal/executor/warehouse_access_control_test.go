@@ -267,9 +267,9 @@ func TestWarehouse_OPADataStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := whOPAData(auth)
+	first := whOPAData(auth, false)
 	for range 20 {
-		if got := whOPAData(auth); got != first {
+		if got := whOPAData(auth, false); got != first {
 			t.Fatalf("opa-data.json changed between renders:\n%s\n%s", first, got)
 		}
 	}

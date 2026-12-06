@@ -1,0 +1,28 @@
+{{- /*
+  Rendered with the verifier's rule bundle: whenever the gateway renders (see
+  gateway-deployment.yaml).
+*/}}
+{{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+# The verifier's rule bundle on the gateway pods, which each warehouse
+# coordinator's OPA sidecar polls for the access rules (the agent chart's
+# compute.trinoRuleBundle.url names this Service and port). A Service of its
+# own, so the Ingress, whose backend is the gateway Service, can never route
+# browser traffic to it. The endpoint requires the gateway-rule-bundle
+# token, and only coordinators may reach the port (networkpolicies.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway-rules
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+  ports:
+    - name: rule-bundle
+      port: 9196
+      targetPort: rule-bundle
+      protocol: TCP
+{{- end }}

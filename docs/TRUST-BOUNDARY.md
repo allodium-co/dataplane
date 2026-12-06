@@ -224,16 +224,19 @@ when their username changes, and doesn't pass to a later user who gets the
 same name.
 The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
-another user. Apart from that, and from shutting a node down, Trino allows
-every operation, because what a user may read or write is decided in your
-Polaris catalog, not by a second policy in the engine. That rule is a fixed
-policy, built into the agent, which Trino asks for every decision from an OPA
-sidecar inside the warehouse's coordinator pod. The sidecar receives the
-user's token with each request, so the policy can read the user's groups, but
-only over the pod's loopback; it logs no request, and when it cannot answer,
-Trino fails the query rather than run it unchecked. The sidecar answers only
-Trino's decision queries, so another container in the pod can neither change
-the policy nor read its data.
+another user. Apart from that, from shutting a node down, from a definer
+view's run for anyone but its owner (see below), and from your own row
+filters and column masks (see the access-rule store below), Trino allows
+every operation, because which tables a user may read or write is decided in
+your Polaris catalog, not by a second policy in the engine. That rule is a
+fixed policy, built into the agent, which Trino asks for every decision from
+an OPA sidecar inside the warehouse's coordinator pod. The sidecar receives
+the user's token with each request, so the policy can read the user's groups,
+but only over the pod's loopback; it logs no request, and when it cannot
+answer, Trino fails the query rather than run it unchecked. The sidecar
+answers only Trino's decision queries and the kubelet's health probes, so
+another container in the pod can neither change the policy nor read its data
+or your rules.
 
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino
@@ -298,11 +301,16 @@ conditions:
 
 If either condition broke, a definer view's body would run with its owner's
 grants for every reader, and the owner is only a name the view records:
-anyone who can write the view can set it to any user. Today nothing else
-stops that run: the warehouse's OPA policy (above) does not yet treat a
-definer view's run differently from any other query. A second layer is
-planned, not built: that policy is to refuse a definer view's run outright,
-whatever Polaris answers.
+anyone who can write the view can set it to any user. So the warehouse's
+OPA policy (above) refuses that run itself, whatever Polaris answers. Trino
+starts a definer view's body under the owner's name with no token, and
+when the reader is not the owner it checks the body's reads as the owner
+creating a view that reads them; the policy refuses every such check that
+carries no token. It never reads the owner the view records, so a forged
+owner changes nothing. A view whose body reads no table at all (`SELECT
+1`) has nothing to refuse and returns its constant. The owner's own reads
+of their definer view are not refused by the policy: they are the
+owner's, under the owner's own token.
 
 The `sql-access` journey reads Polaris's own access log to check that each
 call a user's query makes on the journey's tables reaches Polaris under that
@@ -395,7 +403,42 @@ masks, in the access-rule store: a database of its own, `access_rules`, in
 the data plane's Postgres. A rule holds business values, such as the
 region a filter keeps or the expression a mask applies, so the rules and
 their history stay in the data plane: the agent never reads them and they
-never cross to the control plane. The workspace UI reads and changes them
+never cross to the control plane.
+
+The warehouses enforce them. Each coordinator's OPA sidecar fetches its
+catalog's rules from the verifier every few seconds, as an OPA bundle, on
+a port of the verifier's own that no Ingress routes to. It authenticates
+with a bearer token generated once at install time, in a Secret of your
+compute namespace: the verifier mounts it, and each coordinator's OPA
+container, and no other container, mounts it by reference. The agent only
+names that Secret in the pods it creates and can't read it, since it has
+no access to Secrets. With the namespace lockdown on, a NetworkPolicy
+admits only warehouse coordinators to that port. The token proves "a
+warehouse of this data plane", not which one; every warehouse queries the
+same catalog, so each gets exactly that catalog's rules. A rule reaches
+Trino within seconds of being saved, with no restart. A coordinator that
+has never loaded the rules is not Ready, and its policy refuses every
+query until it has them; one that loses the verifier keeps the last rules
+it loaded. A stored rule that no longer parses makes its table refuse
+every query, never serve it unfiltered. Fetching the rules is the only
+thing that reads the store for the warehouses, so Postgres or the
+verifier being down never opens anything, and browser traffic doesn't
+depend on either.
+
+Trino applies the rules as each query's user. A table's row filters that
+apply to the user are combined with OR into one filter: one for all
+readers applies to everyone, and one for groups applies to members of any
+of them, read from the token's `groups`; a user to whom none applies sees
+no rows. A column's mask applies unless the user is in one of its
+exempt groups. The filter sees the column's original values and the mask
+applies afterwards, as the Iceberg specification requires. A filter that
+reads another table, such as an entitlements table joined on
+`current_user`, reads it with the user's own token, so each reader needs
+a Polaris grant on it, and Trino lets the user read that table directly
+too: give it a filter of its own (`user_email = current_user`), so that
+each reader sees only their own entitlement rows. The nine standard
+Iceberg masks are written as Trino SQL from the column's current type; a
+mask that no longer fits its column's type fails the query. The workspace UI reads and changes them
 at `catalog.<domain>`, through the gateway, which checks the token, its
 DPoP proof and the origin as for any catalog request. Only a caller whom
 Polaris, asked with the caller's own token, grants `CATALOG_MANAGE_ACCESS`

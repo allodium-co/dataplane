@@ -219,6 +219,22 @@ compute:
   trinoInternalSecret:
     existingSecret: ""
     key: shared-secret
+  # Where each warehouse coordinator's OPA sidecar fetches the access rules,
+  # the catalog's row filters and column masks, which it then enforces. The
+  # defaults are what the compute umbrella renders with its gateway: url is
+  # its gateway-rules Service, the verifier's rule bundle, and secretName and
+  # secretKey its generated gateway-rule-bundle Secret, holding the bearer
+  # token the sidecar presents. The agent gets only the URL and the Secret's
+  # name and key and mounts the key into each coordinator's OPA container; it
+  # never reads the Secret or the rules. A Secret volume resolves only in its
+  # pod's namespace, and the short Service name only from it, so k8sNamespace
+  # must be the umbrella's release namespace, as on a module install. Passed
+  # to the agent only with gatewayDomain set, since only the gateway serves
+  # the rules; without it warehouses enforce no access rules.
+  trinoRuleBundle:
+    url: http://gateway-rules:9196
+    secretName: gateway-rule-bundle
+    secretKey: token
   s3Region: "us-east-1"
   # vendedCredentials: how Trino warehouses read table files. true: warehouse
   # pods hold no object-store key; Trino asks Polaris for a credential scoped

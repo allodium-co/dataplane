@@ -71,6 +71,12 @@ is.
 */}}
 {{- $activityPort := 9195 }}
 {{- /*
+  The verifier's rule bundle, always served with the gateway. The port must
+  equal $ruleBundlePort in gateway-deployment.yaml. #6b opens it to warehouse
+  coordinators.
+*/}}
+{{- $ruleBundlePort := 9196 }}
+{{- /*
   The Polaris subchart's values, coalesced with its defaults. Its pods carry
   polaris.selectorLabels (name, instance) plus a component label: server for
   the Deployment, bootstrap for the catalog bootstrap Job, schema-bootstrap
@@ -107,7 +113,8 @@ spec:
 # 1b. Default-deny all ingress: every pod in the namespace is isolated and
 #     admits only what an allow policy names. The full ingress allowlist is
 #     the gateway's allow (#6b: the ingress controller, the agent on the
-#     tool session activity, and tool session pods on the kernel IdP route),
+#     tool session activity, tool session pods on the kernel IdP route, and
+#     warehouse coordinators on the rule bundle),
 #     spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
 #     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
@@ -137,8 +144,9 @@ spec:
 #    namespace, so the gateway needs no egress rule of its own for them.
 #    What those pods admit is decided on the ingress side (#11, #13, #15,
 #    #16). The same goes for the agent's reads of the tool session activity
-#    from the gateway pods (#6b) and from tool session pods (#16b), and for
-#    the warehouse coordinators' posts to the
+#    from the gateway pods (#6b) and from tool session pods (#16b), for the
+#    warehouse coordinators' polls of the gateway's rule bundle (#6b), and
+#    for the warehouse coordinators' posts to the
 #    query-log Collector (#17), and the Collector's exports to the query-log
 #    service (#18). The gateway's calls to the query-log reader and to the
 #    access-rule store are the exceptions: both run in the storage
@@ -454,6 +462,14 @@ spec:
 #     rule is its only gate. The agent is admitted to no other gateway port,
 #     and neither the ingress controller nor tool pods to this one. The
 #     agent's egress to it is intra-namespace (#2).
+#     Warehouse coordinators (app: trino-warehouse, role: coordinator) may
+#     reach the gateway on the verifier's rule bundle port only, always
+#     served: each coordinator's OPA sidecar polls the access rules there.
+#     The endpoint also requires the gateway-rule-bundle token, which only
+#     coordinators' OPA sidecars mount, and this rule keeps every other pod
+#     from even trying it. Workers enforce no rules and are not admitted,
+#     coordinators are admitted to no other gateway port, and no other
+#     source to this one. Coordinators' egress to it is intra-namespace (#2).
 #     The gateway is the only pod the ingress controller may reach; nothing
 #     else in this release sits behind an Ingress. Polaris and the Trino
 #     coordinators accept a DPoP-bound token without its proof, so browser
@@ -464,9 +480,10 @@ spec:
 #     default-deny-ingress (#1b). With the lockdown off nothing in this chart
 #     selects the gateway, and it needs no allow: every request Envoy takes
 #     is authenticated by the verifier anyway, the IdP route relays only
-#     what any pod could then send the IdP directly, and the activity port
+#     what any pod could then send the IdP directly, the activity port
 #     tells any pod only which tool sessions exist and when each was last
-#     used, never whose they are or what was done in them.
+#     used, never whose they are or what was done in them, and the rule
+#     bundle answers only a caller holding its token.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -493,6 +510,14 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $activityPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app: trino-warehouse
+              role: coordinator
+      ports:
+        - protocol: TCP
+          port: {{ $ruleBundlePort }}
     {{- if $kernelIdP }}
     - from:
         - podSelector:

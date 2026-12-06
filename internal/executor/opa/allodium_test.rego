@@ -166,22 +166,531 @@ test_batch_denied_operation_returns_none if {
 	trino.batch == set() with input as filter("ImpersonateUser", [{"user": {"user": "bob"}}])
 }
 
-# --- Row filters and column masks: none yet, but defined. ---
+# --- Row filters and column masks: defined without rules. ---
 
 test_row_filters_empty_and_defined if {
 	trino.rowFilters == set() with input as op("GetRowFilters")
+	trino.rowFilters == set() with input as {}
 }
 
 test_batch_column_masks_empty_and_defined if {
 	trino.batchColumnMasks == set() with input as filter("GetColumnMask", [columns_table])
+	trino.batchColumnMasks == set() with input as {}
 }
 
-# What the placeholder holds is what Trino receives, unchanged.
-test_row_filters_and_masks_return_their_rules if {
-	row_filter := {"expression": "region = 'eu'"}
-	trino.rowFilters == {row_filter} with trino.no_rules as {row_filter}
-	mask := {"index": 1, "viewExpression": {"expression": "NULL"}}
-	trino.batchColumnMasks == {mask} with trino.no_rules as {mask}
+# --- The access rules: fixtures. ---
+
+salt_key := "5f1c0e3a9b7d2c4e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6"
+
+rules_doc := {
+	"revision": "0000000000000000000000000000000000000000000000000000000000000000",
+	"salt_key": salt_key,
+	"tables": {
+		"sales": {
+			"orders": {"filters": [{"expression": "region = 'eu'", "all_readers": true}]},
+			"customers": {"filters": [
+				{"expression": "region = 'eu'", "groups": ["eu-analysts"]},
+				{"expression": "region = 'us'", "groups": ["board", "analysts"]},
+				{"expression": "tier = 'free'", "all_readers": true},
+			]},
+			"vip": {"filters": [{"expression": "true", "groups": ["board"]}]},
+			"broken": {"broken": true},
+		},
+		"hr": {"people": {"masks": {
+			"email": {"standard": "mask-alphanum", "unmasked_for": ["hr"]},
+			"ssn": {"expression": "'***'", "unmasked_for": []},
+			"salary": {"standard": "replace-with-null", "unmasked_for": ["admins"]},
+			"hired": {"standard": "show-first-4", "unmasked_for": []},
+		}}},
+	},
+}
+
+lake_table(schema, table) := {"catalogName": "lakehouse", "schemaName": schema, "tableName": table}
+
+identity_with(t) := {"user": "alice", "groups": [], "extraCredentials": {"token": t}}
+
+row_filter_request(table) := {
+	"context": {"identity": {"user": "alice", "groups": []}, "queryId": "q1"},
+	"action": {"operation": "GetRowFilters", "resource": {"table": table}},
+}
+
+row_filter_request_with(table, t) := object.union(row_filter_request(table), {"context": {"identity": identity_with(t)}})
+
+table_check(operation, table) := {
+	"context": {"identity": {"user": "alice", "groups": []}},
+	"action": {"operation": operation, "resource": {"table": table}},
+}
+
+table_check_with(operation, table, t) := object.union(table_check(operation, table), {"context": {"identity": identity_with(t)}})
+
+# A token whose groups claim is exactly gs.
+token_for(gs) := sign(key_a, object.union(good_claims, {"groups": gs}))
+
+# --- Row filters. ---
+
+test_all_readers_filter_applies_to_everyone if {
+	want := {{"expression": "(region = 'eu')"}}
+	trino.rowFilters == want with input as row_filter_request(lake_table("sales", "orders"))
+		with data.rules as rules_doc
+	trino.rowFilters == want with input as row_filter_request_with(lake_table("sales", "orders"), valid_token)
+		with data.rules as rules_doc
+		with data.identity as static_identity
+	trino.rowFilters == want with input as row_filter_request_with(lake_table("sales", "orders"), token_for([]))
+		with data.rules as rules_doc
+		with data.identity as static_identity
+}
+
+# Without an identity provider no token verifies and `groups` is empty: an
+# all-readers table is filtered the same, which is all a table without group
+# entries ever depends on.
+test_all_readers_filter_without_identity if {
+	trino.rowFilters == {{"expression": "(region = 'eu')"}} with input as row_filter_request_with(lake_table("sales", "orders"), valid_token)
+		with data.rules as rules_doc
+}
+
+# Evaluating `groups` in JWKS mode calls http.send, which can wait up to five
+# seconds. With http.send replaced by fetch_fails, any call to it is a
+# conflict error that fails the test, so these tests prove the fetch is never
+# reached. Each definition alone is defined for one of the two strings
+# test_fetch_fails_mock passes, so both stay covered; any other argument (a
+# request) matches both, with different values.
+fetch_fails(x) := 1 if x != "a"
+
+fetch_fails(x) := 2 if x != "b"
+
+test_fetch_fails_mock if {
+	fetch_fails("a") == 2
+	fetch_fails("b") == 1
+}
+
+test_all_readers_filter_never_fetches_keys if {
+	trino.rowFilters == {{"expression": "(region = 'eu')"}} with input as row_filter_request_with(lake_table("sales", "orders"), valid_token)
+		with data.rules as rules_doc
+		with data.identity as uri_identity
+		with http.send as fetch_fails
+}
+
+test_mask_without_exemptions_never_fetches_keys if {
+	trino.batchColumnMasks == {masked(0, "'***'")} with input as mask_request_with([people_column("ssn", "varchar")], valid_token)
+		with data.rules as rules_doc
+		with data.identity as uri_identity
+		with http.send as fetch_fails
+}
+
+# One expression, the applicable filters ORed in their stored order: Trino
+# would AND separate ones.
+test_group_filters_are_ored_into_one if {
+	trino.rowFilters == {{"expression": "(region = 'us') OR (tier = 'free')"}} with input as row_filter_request_with(lake_table("sales", "customers"), valid_token)
+		with data.rules as rules_doc
+		with data.identity as static_identity
+	trino.rowFilters == {{"expression": "(region = 'eu') OR (region = 'us') OR (tier = 'free')"}} with input as row_filter_request_with(lake_table("sales", "customers"), token_for(["eu-analysts", "board"]))
+		with data.rules as rules_doc
+		with data.identity as static_identity
+}
+
+test_group_filters_skipped_without_membership if {
+	trino.rowFilters == {{"expression": "(tier = 'free')"}} with input as row_filter_request_with(lake_table("sales", "customers"), token_for(["sales"]))
+		with data.rules as rules_doc
+		with data.identity as static_identity
+	trino.rowFilters == {{"expression": "(tier = 'free')"}} with input as row_filter_request(lake_table("sales", "customers"))
+		with data.rules as rules_doc
+		with data.identity as static_identity
+}
+
+# A table with filters of which none applies shows no rows.
+test_no_applicable_filter_shows_no_rows if {
+	trino.rowFilters == {{"expression": "false"}} with input as row_filter_request_with(lake_table("sales", "vip"), valid_token)
+		with data.rules as rules_doc
+		with data.identity as static_identity
+	trino.rowFilters == {{"expression": "false"}} with input as row_filter_request(lake_table("sales", "vip"))
+		with data.rules as rules_doc
+}
+
+test_group_filter_applies_to_member if {
+	trino.rowFilters == {{"expression": "(true)"}} with input as row_filter_request_with(lake_table("sales", "vip"), token_for(["board"]))
+		with data.rules as rules_doc
+		with data.identity as static_identity
+}
+
+test_row_filter_names_match_case_insensitively if {
+	trino.rowFilters == {{"expression": "(region = 'eu')"}} with input as row_filter_request(lake_table("Sales", "ORDERS"))
+		with data.rules as rules_doc
+}
+
+test_unruled_table_has_no_filters if {
+	trino.rowFilters == set() with input as row_filter_request(lake_table("sales", "returns"))
+		with data.rules as rules_doc
+	trino.rowFilters == set() with input as row_filter_request(lake_table("hr", "people"))
+		with data.rules as rules_doc
+	trino.rowFilters == set() with input as row_filter_request(lake_table("finance", "orders"))
+		with data.rules as rules_doc
+}
+
+test_empty_filter_list_has_no_filters if {
+	trino.rowFilters == set() with input as row_filter_request(lake_table("sales", "orders"))
+		with data.rules as {"tables": {"sales": {"orders": {"filters": []}}}}
+}
+
+test_other_catalogs_untouched if {
+	other := object.union(lake_table("sales", "orders"), {"catalogName": "system"})
+	trino.rowFilters == set() with input as row_filter_request(other)
+		with data.rules as rules_doc
+	trino.allow with input as table_check("SelectFromColumns", object.union(lake_table("sales", "broken"), {"catalogName": "system"}))
+		with data.rules as rules_doc
+	trino.batchColumnMasks == set() with input as mask_request([object.union(people_column("email", "varchar"), {"catalogName": "iceberg"})])
+		with data.rules as rules_doc
+}
+
+# --- Rules missing or broken. ---
+
+test_missing_rules_refuse_everything if {
+	every rules in [{}, {"revision": "r", "salt_key": salt_key}, {"tables": []}, {"tables": "x"}] {
+		not trino.allow with input as op("ExecuteQuery") with data.ruleBundle as true with data.rules as rules
+		trino.deny == {"the access rules are not loaded"} with input as op("ExecuteQuery")
+			with data.ruleBundle as true
+			with data.rules as rules
+		trino.rowFilters == {{"expression": "false"}} with input as row_filter_request(lake_table("sales", "returns"))
+			with data.ruleBundle as true
+			with data.rules as rules
+	}
+	not trino.allow with input as op("ExecuteQuery") with data.ruleBundle as true
+	trino.rowFilters == {{"expression": "false"}} with input as row_filter_request(lake_table("x", "y")) with data.ruleBundle as true
+	trino.batch == set() with input as filter("FilterCatalogs", [{"catalog": {"name": "lakehouse"}}]) with data.ruleBundle as true
+	trino.batchColumnMasks == set() with input as mask_request([people_column("email", "varchar")]) with data.ruleBundle as true
+}
+
+# An empty table map is loaded rules that protect nothing.
+test_empty_rules_refuse_nothing if {
+	trino.allow with input as op("ExecuteQuery") with data.ruleBundle as true with data.rules as {"tables": {}}
+	trino.rowFilters == set() with input as row_filter_request(lake_table("sales", "orders"))
+		with data.ruleBundle as true
+		with data.rules as {"tables": {}}
+}
+
+test_loaded_rules_apply_with_bundle if {
+	trino.allow with input as op("ExecuteQuery") with data.ruleBundle as true with data.rules as rules_doc
+	trino.rowFilters == {{"expression": "(region = 'eu')"}} with input as row_filter_request(lake_table("sales", "orders"))
+		with data.ruleBundle as true
+		with data.rules as rules_doc
+}
+
+# Without the bundle configured, missing rules mean no rules.
+test_no_bundle_no_rules_behaves_as_default if {
+	trino.allow with input as op("ExecuteQuery")
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "orders"))
+	trino.rowFilters == set() with input as row_filter_request(lake_table("sales", "orders"))
+	trino.allow with input as op("ExecuteQuery") with data.ruleBundle as false
+	trino.rowFilters == set() with input as row_filter_request(lake_table("sales", "orders")) with data.ruleBundle as false
+}
+
+test_broken_table_refused if {
+	every operation in ["SelectFromColumns", "ShowColumns", "InsertIntoTable", "CreateViewWithSelectFromColumns"] {
+		not trino.allow with input as table_check(operation, lake_table("sales", "broken")) with data.rules as rules_doc
+	}
+	trino.deny == {"the table's access rules are broken"} with input as table_check("SelectFromColumns", lake_table("SALES", "Broken"))
+		with data.rules as rules_doc
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "orders")) with data.rules as rules_doc
+	trino.rowFilters == {{"expression": "false"}} with input as row_filter_request(lake_table("sales", "broken"))
+		with data.rules as rules_doc
+}
+
+test_broken_table_filtered_from_batches if {
+	trino.batch == {0, 2} with input as filter("FilterTables", [
+		{"table": lake_table("sales", "orders")},
+		{"table": lake_table("sales", "broken")},
+		{"table": lake_table("hr", "people")},
+	])
+		with data.rules as rules_doc
+
+	broken_columns := {"table": object.union(lake_table("sales", "broken"), {"columns": ["id", "region"]})}
+	trino.batch == set() with input as filter("FilterColumns", [broken_columns])
+		with data.rules as rules_doc
+	orders_columns := {"table": object.union(lake_table("sales", "orders"), {"columns": ["id", "region"]})}
+	trino.batch == {0, 1} with input as filter("FilterColumns", [orders_columns])
+		with data.rules as rules_doc
+}
+
+# --- Definer views. ---
+
+test_definer_view_body_without_token_refused if {
+	every operation in ["CreateViewWithSelectFromColumns", "CreateViewWithExecuteFunction"] {
+		not trino.allow with input as table_check(operation, lake_table("sales", "orders"))
+			with data.identity as static_identity
+		trino.deny == {"a definer view runs only for its owner"} with input as table_check(operation, lake_table("sales", "orders"))
+			with data.identity as static_identity
+		not trino.allow with input as table_check_with(operation, lake_table("sales", "orders"), "")
+			with data.identity as static_identity
+		not trino.allow with input as table_check_with(operation, lake_table("sales", "orders"), 42)
+			with data.identity as static_identity
+	}
+}
+
+# CREATE VIEW sends the same operations, with the creator's token. Whether
+# the token verifies is not this rule's concern.
+test_create_view_with_token_allowed if {
+	trino.allow with input as table_check_with("CreateViewWithSelectFromColumns", lake_table("sales", "orders"), valid_token)
+		with data.identity as static_identity
+	trino.allow with input as table_check_with("CreateViewWithSelectFromColumns", lake_table("sales", "orders"), "not-a-jwt")
+		with data.identity as static_identity
+}
+
+# The owner reading their own definer view: plain checks, no token.
+test_owner_definer_view_allowed if {
+	every operation in ["SelectFromColumns", "ExecuteFunction", "ShowColumns"] {
+		trino.allow with input as table_check(operation, lake_table("sales", "orders"))
+			with data.identity as static_identity
+	}
+}
+
+test_definer_rule_off_without_identity if {
+	trino.allow with input as table_check("CreateViewWithSelectFromColumns", lake_table("sales", "orders"))
+}
+
+# --- Column masks. ---
+
+people_column(name, type) := {
+	"catalogName": "lakehouse",
+	"schemaName": "hr",
+	"tableName": "people",
+	"columnName": name,
+	"columnType": type,
+}
+
+mask_request(columns) := {
+	"context": {"identity": {"user": "alice", "groups": []}, "queryId": "20261206_181050_00002_h49jg"},
+	"action": {"operation": "GetColumnMask", "filterResources": [{"column": c} | some c in columns]},
+}
+
+mask_request_with(columns, t) := object.union(mask_request(columns), {"context": {"identity": identity_with(t)}})
+
+people_columns := [
+	people_column("id", "bigint"),
+	people_column("email", "varchar"),
+	people_column("ssn", "varchar(11)"),
+	people_column("salary", "bigint"),
+]
+
+masked(i, e) := {"index": i, "viewExpression": {"expression": e}}
+
+email_alphanum := `regexp_replace(regexp_replace("email", '[^0-9(),.@-]', 'x'), '[0-9]', 'n')`
+
+test_masks_returned_by_column_index if {
+	trino.batchColumnMasks == {
+		masked(1, email_alphanum),
+		masked(2, "'***'"),
+		masked(3, `IF(false, "salary")`),
+	} with input as mask_request(people_columns)
+		with data.rules as rules_doc
+}
+
+test_mask_exempt_groups if {
+	# valid_token's groups include admins, which salary's mask exempts.
+	trino.batchColumnMasks == {masked(1, email_alphanum), masked(2, "'***'")} with input as mask_request_with(people_columns, valid_token)
+		with data.rules as rules_doc
+		with data.identity as static_identity
+	trino.batchColumnMasks == {masked(2, "'***'"), masked(3, `IF(false, "salary")`)} with input as mask_request_with(people_columns, token_for(["hr"]))
+		with data.rules as rules_doc
+		with data.identity as static_identity
+}
+
+# Without an identity provider nobody is exempt.
+test_mask_exemption_needs_identity if {
+	trino.batchColumnMasks == {
+		masked(1, email_alphanum),
+		masked(2, "'***'"),
+		masked(3, `IF(false, "salary")`),
+	} with input as mask_request_with(people_columns, valid_token)
+		with data.rules as rules_doc
+}
+
+test_mask_names_match_case_insensitively if {
+	trino.batchColumnMasks == {masked(0, `regexp_replace(regexp_replace("EMAIL", '[^0-9(),.@-]', 'x'), '[0-9]', 'n')`)} with input as mask_request([object.union(people_column("EMAIL", "varchar"), {"schemaName": "HR", "tableName": "People"})])
+		with data.rules as rules_doc
+}
+
+test_unmasked_columns_and_tables if {
+	trino.batchColumnMasks == set() with input as mask_request([people_column("id", "bigint")])
+		with data.rules as rules_doc
+	trino.batchColumnMasks == set() with input as mask_request([object.union(people_column("email", "varchar"), {"tableName": "orders"})])
+		with data.rules as rules_doc
+}
+
+# A standard mask on a column whose type has since changed is unrenderable.
+test_mask_after_type_change_fails_closed if {
+	trino.batchColumnMasks == {masked(0, `"allodium: this column's mask does not apply to its type"`)} with input as mask_request([people_column("hired", "bigint")])
+		with data.rules as rules_doc
+}
+
+# --- Rendering. ---
+
+# mask_expression for a column named c of type t.
+render(mask, t) := r if {
+	r := trino.mask_expression(mask, {"columnName": "c", "columnType": t}) with input as mask_request([])
+		with data.rules as rules_doc
+}
+
+standard(m, t) := render({"standard": m, "unmasked_for": []}, t)
+
+c_alphanum := `regexp_replace(regexp_replace("c", '[^0-9(),.@-]', 'x'), '[0-9]', 'n')`
+
+renderings := [
+	["mask-alphanum", "varchar", c_alphanum],
+	["mask-alphanum", "varchar(20)", c_alphanum],
+	[
+		"show-first-4", "varchar",
+		`IF(length("c") <= 4, "c", substr("c", 1, 4) || regexp_replace(regexp_replace(substr("c", 5), '[^0-9(),.@-]', 'x'), '[0-9]', 'n'))`,
+	],
+	[
+		"show-last-4", "varchar(16)",
+		`IF(length("c") <= 4, "c", regexp_replace(regexp_replace(substr("c", 1, length("c") - 4), '[^0-9(),.@-]', 'x'), '[0-9]', 'n') || substr("c", length("c") - 3))`,
+	],
+	["replace-with-null", "bigint", `IF(false, "c")`],
+	["replace-with-null", "varbinary", `IF(false, "c")`],
+	["replace-with-null", "row(a integer, b varchar)", `IF(false, "c")`],
+	["replace-with-null", `row("x)) or (true" integer)`, `IF(false, "c")`],
+	["replace-with-null", "timestamp(6) with time zone", `IF(false, "c")`],
+	["replace-with-null", "", `IF(false, "c")`],
+	["truncate-to-year", "date", `date_trunc('year', "c")`],
+	["truncate-to-month", "date", `date_trunc('month', "c")`],
+	["truncate-to-year", "timestamp(6)", `date_trunc('year', "c")`],
+	["truncate-to-month", "timestamp(9)", `date_trunc('month', "c")`],
+	["truncate-to-year", "timestamp(6) with time zone", `date_trunc('year', "c" AT TIME ZONE 'UTC')`],
+	["truncate-to-month", "timestamp(9) with time zone", `date_trunc('month', "c" AT TIME ZONE 'UTC')`],
+	["sha-256-global", "varchar", `lower(to_hex(sha256(to_utf8("c"))))`],
+	["sha-256-global", "varchar(8)", `lower(to_hex(sha256(to_utf8("c"))))`],
+	["sha-256-global", "integer", `from_big_endian_32(reverse(substr(sha256(reverse(to_big_endian_32("c"))), 1, 4)))`],
+	["sha-256-global", "bigint", `from_big_endian_64(reverse(substr(sha256(reverse(to_big_endian_64("c"))), 1, 8)))`],
+	["sha-256-global", "varbinary", `sha256("c")`],
+	["mask-to-fixed-value", "boolean", "false"],
+	["mask-to-fixed-value", "integer", "0"],
+	["mask-to-fixed-value", "bigint", "BIGINT '0'"],
+	["mask-to-fixed-value", "real", "REAL '0.0'"],
+	["mask-to-fixed-value", "double", "DOUBLE '0.0'"],
+	["mask-to-fixed-value", "decimal(10,2)", "CAST(0 AS decimal(10,2))"],
+	["mask-to-fixed-value", "varchar", "CAST('XXXXXXXX' AS varchar)"],
+	["mask-to-fixed-value", "varchar(4)", "CAST('XXXXXXXX' AS varchar(4))"],
+	["mask-to-fixed-value", "date", "DATE '1970-01-01'"],
+	["mask-to-fixed-value", "time(6)", "CAST(TIME '00:00:00' AS time(6))"],
+	["mask-to-fixed-value", "timestamp(6)", "CAST(TIMESTAMP '1970-01-01 00:00:00' AS timestamp(6))"],
+	["mask-to-fixed-value", "timestamp(9)", "CAST(TIMESTAMP '1970-01-01 00:00:00' AS timestamp(9))"],
+	[
+		"mask-to-fixed-value", "timestamp(6) with time zone",
+		"CAST(TIMESTAMP '1970-01-01 00:00:00 UTC' AS timestamp(6) with time zone)",
+	],
+	["mask-to-fixed-value", "uuid", "UUID '00000000-0000-0000-0000-000000000000'"],
+	["mask-to-fixed-value", "array(varchar)", "CAST(ARRAY[] AS array(varchar))"],
+	["mask-to-fixed-value", "map(varchar, integer)", "CAST(MAP() AS map(varchar, integer))"],
+]
+
+test_standard_mask_renderings if {
+	every r in renderings {
+		standard(r[0], r[1]) == r[2]
+	}
+}
+
+unrenderable := `"allodium: this column's mask does not apply to its type"`
+
+unrenderables := [
+	["mask-alphanum", "integer"],
+	["mask-alphanum", "char(4)"],
+	["show-first-4", "bigint"],
+	["show-last-4", "date"],
+	["truncate-to-year", "varchar"],
+	["truncate-to-month", "time(6)"],
+	["sha-256-global", "double"],
+	["sha-256-global", "decimal(10,2)"],
+	["sha-256-query-local", "real"],
+	["mask-to-fixed-value", "row(a integer, b varchar)"],
+	["mask-to-fixed-value", "varbinary"],
+	["mask-to-fixed-value", "varchar(n)"],
+	["mask-to-fixed-value", "array()"],
+	["mask-to-fixed-value", "array(row(a integer))"],
+	["mask-to-fixed-value", "map(varchar, row(a integer))"],
+	["mask-to-fixed-value", `array(row("a b" integer))`],
+	["mask-to-fixed-value", `map(varchar, "x")`],
+	["mask-to-fixed-value", "array(varchar) || x"],
+	["mask-to-fixed-value", "Array(varchar)"],
+	["no-such-mask", "varchar"],
+]
+
+# The cast's type text passes only Trino's own type grammar, with no row in it.
+test_safe_type if {
+	every t in ["varchar", "varchar(20)", "decimal(10,2)", "timestamp(6) with time zone", "array(map(varchar, integer))"] {
+		trino.safe_type(t)
+	}
+	every t in ["row(a integer)", "array(row(a integer))", `varchar"`, "varchar; x", "array(varchar) || x", "VARCHAR", ""] {
+		not trino.safe_type(t)
+	}
+}
+
+test_unrenderable_masks_fail_closed if {
+	every r in unrenderables {
+		standard(r[0], r[1]) == unrenderable
+	}
+	render({"unmasked_for": []}, "varchar") == unrenderable
+	render({"standard": 7, "unmasked_for": []}, "varchar") == unrenderable
+	trino.mask_expression({"standard": "mask-alphanum", "unmasked_for": []}, {"columnName": "c"}) == unrenderable
+}
+
+test_expression_mask_verbatim if {
+	render({"expression": "concat('***', substr(c, 8))", "unmasked_for": []}, "varchar") == "concat('***', substr(c, 8))"
+	render({"expression": "NULL", "unmasked_for": []}, "row(a integer)") == "NULL"
+}
+
+test_column_name_quoted if {
+	trino.mask_expression({"standard": "sha-256-global", "unmasked_for": []}, {"columnName": `we"ird`, "columnType": "varbinary"}) == `sha256("we""ird")`
+	trino.quoted(`a""b`) == `"a""""b"`
+	trino.quoted("plain") == `"plain"`
+}
+
+# --- The query-local hash. ---
+
+local_sha(query_id, t) := r if {
+	r := trino.mask_expression(
+		{"standard": "sha-256-query-local", "unmasked_for": []},
+		{"columnName": "c", "columnType": t},
+	) with input as {"context": {"queryId": query_id}}
+		with data.rules as rules_doc
+}
+
+salt_of(rendered) := regex.find_all_string_submatch_n(`from_hex\('([0-9a-f]{64})'\)`, rendered, 1)[0][1]
+
+test_query_local_renderings if {
+	s := crypto.hmac.sha256("q1", salt_key)
+	local_sha("q1", "varchar") == sprintf("lower(to_hex(sha256(from_hex('%s') || to_utf8(\"c\"))))", [s])
+	local_sha("q1", "integer") == sprintf("from_big_endian_32(reverse(substr(sha256(from_hex('%s') || reverse(to_big_endian_32(\"c\"))), 1, 4)))", [s])
+	local_sha("q1", "bigint") == sprintf("from_big_endian_64(reverse(substr(sha256(from_hex('%s') || reverse(to_big_endian_64(\"c\"))), 1, 8)))", [s])
+	local_sha("q1", "varbinary") == sprintf("sha256(from_hex('%s') || \"c\")", [s])
+}
+
+test_query_local_salt_per_query if {
+	a := salt_of(local_sha("20261206_181050_00002_h49jg", "varchar"))
+	b := salt_of(local_sha("20261206_181050_00002_h49jg", "bigint"))
+	c := salt_of(local_sha("20261206_181050_00003_h49jg", "varchar"))
+	count(a) == 64
+	a == b
+	a != c
+}
+
+# The salt depends on the key, so it cannot be computed from the query id.
+test_query_local_salt_keyed if {
+	other := trino.mask_expression(
+		{"standard": "sha-256-query-local", "unmasked_for": []},
+		{"columnName": "c", "columnType": "varchar"},
+	) with input as {"context": {"queryId": "q1"}}
+		with data.rules as object.union(rules_doc, {"salt_key": "00"})
+	salt_of(other) != salt_of(local_sha("q1", "varchar"))
+}
+
+test_query_local_unrenderable_without_query_id_or_key if {
+	local_sha("", "varchar") == unrenderable
+	local_sha(7, "varchar") == unrenderable
+	trino.mask_expression({"standard": "sha-256-query-local", "unmasked_for": []}, {"columnName": "c", "columnType": "varchar"}) == unrenderable with input as {}
+		with data.rules as rules_doc
+	every key in [null, ""] {
+		trino.mask_expression({"standard": "sha-256-query-local", "unmasked_for": []}, {"columnName": "c", "columnType": "varchar"}) == unrenderable with input as {"context": {"queryId": "q1"}}
+			with data.rules as object.union(rules_doc, {"salt_key": key})
+	}
 }
 
 # --- Token verification and the groups claim. ---

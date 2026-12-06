@@ -75,6 +75,21 @@ type Config struct {
 	// each access decision. Empty falls back to defaultTrinoOPAImage.
 	// Corresponds to the TRINO_OPA_IMAGE environment variable.
 	TrinoOPAImage string
+	// TrinoRuleBundle is where every warehouse coordinator's OPA sidecar
+	// pulls the customer's access rules, the row filters and column masks,
+	// from: the gateway verifier's bundle endpoint, polled with a bearer
+	// token from a Secret in Namespace. The agent only names the Secret and
+	// its key in the coordinator pod spec; the kubelet mounts it into the
+	// opa container alone, and the agent never reads the token, the rules or
+	// the bundle. The zero value means not configured: warehouses are
+	// rendered exactly as without it, enforce no rules, and running ones are
+	// not restarted. Configured, a coordinator is not Ready until its
+	// sidecar has loaded the rules. The agent refuses to start with only
+	// some of the three set, or with a URL that is not an absolute http or
+	// https URL.
+	// Corresponds to the TRINO_RULE_BUNDLE_URL, TRINO_RULE_BUNDLE_SECRET and
+	// TRINO_RULE_BUNDLE_SECRET_KEY environment variables.
+	TrinoRuleBundle TrinoRuleBundle
 	// QueryLogCollectorURL is the in-cluster URL of the data plane's
 	// OpenTelemetry Collector that keeps the query log. When set, every
 	// warehouse coordinator loads Trino's HTTP event listener and posts each
@@ -264,6 +279,18 @@ type TrinoInternalSecret struct {
 	Name string
 	Key  string
 }
+
+// TrinoRuleBundle is the URL of the rule bundle endpoint and the name and
+// data key of the Secret holding the token the OPA sidecar presents there.
+// Set together or not at all; an empty URL means not configured.
+type TrinoRuleBundle struct {
+	URL        string
+	SecretName string
+	SecretKey  string
+}
+
+// configured reports whether coordinators pull a rule bundle.
+func (b TrinoRuleBundle) configured() bool { return b.URL != "" }
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation
 // is *k8sclient.Client; tests inject a recording fake via newWithClient.

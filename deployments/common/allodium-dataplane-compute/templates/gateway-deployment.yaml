@@ -36,6 +36,21 @@
 */}}
 {{- $activityPort := 9195 }}
 {{- /*
+  The rule bundle: the access rules of the catalog the warehouses serve, the
+  agent's compute.catalogName, which each warehouse coordinator's OPA sidecar
+  polls with the gateway-rule-bundle token. Always served, since warehouses
+  always enforce the rules. The port must equal $ruleBundlePort in
+  networkpolicies.yaml; gateway-rules-service.yaml targets it by name. The
+  agent's values are read defensively, as in _gateway.tpl.
+*/}}
+{{- $ruleBundlePort := 9196 }}
+{{- /* Where the verifier finds the rule bundle's token. */}}
+{{- $ruleBundleDir := "/etc/authz/rule-bundle" }}
+{{- $ruleBundleCatalog := ((index .Values "allodium-agent" | default dict).compute | default dict).catalogName | default "" | toString | trim }}
+{{- if not $ruleBundleCatalog }}
+{{- fail "allodium-dataplane-compute: allodium-agent.compute.catalogName is empty, but the gateway serves the warehouses their access rules. The verifier serves the rules of the one catalog the warehouses query, so without its name every warehouse would load no rules and refuse every query. Set allodium-agent.compute.catalogName (the agent chart defaults it to lakehouse)." }}
+{{- end }}
+{{- /*
   Both containers sleep in preStop so that, after the pod leaves the Service
   endpoints, the ingress stops sending to it before Envoy gets SIGTERM; Envoy
   exits on SIGTERM without draining. The verifier sleeps longer, so it still
@@ -47,7 +62,8 @@
 # verifier as a sidecar. Envoy asks the verifier about every request over
 # loopback. Besides the kubelet's health port, the verifier's ports on the
 # pod network are the tool session activity, which only the agent may
-# reach, and the kernel IdP route, which only tool session pods may reach
+# reach, the kernel IdP route, which only tool session pods may reach, and
+# the rule bundle, which only warehouse coordinators may reach
 # (networkpolicies.yaml).
 apiVersion: apps/v1
 kind: Deployment
@@ -83,6 +99,9 @@ spec:
       terminationGracePeriodSeconds: {{ add $authzDrainSeconds 10 }}
       securityContext:
         runAsNonRoot: true
+        # The verifier's group, so it can read the rule bundle's token,
+        # which is not world-readable. Envoy mounts no volume that needs it.
+        fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
       # Soft spread: prefer one gateway per node, but still schedule on a
@@ -207,6 +226,19 @@ spec:
             # (allow-gateway-ingress).
             - name: AUTHZ_ACTIVITY_ADDR
               value: {{ printf ":%d" $activityPort | quote }}
+            # The access rules each warehouse coordinator's OPA sidecar
+            # polls, as an OPA bundle. All three or none. The verifier
+            # decides the catalog; the request names none. It serves the
+            # bundle only to a caller presenting the token in the file, so
+            # the rules stay unreadable to any pod without the Secret, with
+            # the lockdown off too. With no rules API configured it serves an
+            # empty rule set, so warehouses still run.
+            - name: AUTHZ_RULE_BUNDLE_ADDR
+              value: {{ printf ":%d" $ruleBundlePort | quote }}
+            - name: AUTHZ_RULE_BUNDLE_TOKEN_FILE
+              value: {{ printf "%s/token" $ruleBundleDir | quote }}
+            - name: AUTHZ_RULE_BUNDLE_CATALOG
+              value: {{ $ruleBundleCatalog | quote }}
             {{- if $sync.catalogHost }}
             # Polaris identity sync for catalog.<domain> and warehouse
             # statements. All three or none:
@@ -276,6 +308,9 @@ spec:
             - name: tool-activity
               containerPort: {{ $activityPort }}
               protocol: TCP
+            - name: rule-bundle
+              containerPort: {{ $ruleBundlePort }}
+              protocol: TCP
             {{- if $workspaceId }}
             - name: idp
               containerPort: {{ $kernelIdPPort }}
@@ -312,6 +347,11 @@ spec:
             # The verifier only: Envoy never talks to Valkey.
             - name: valkey-ca
               mountPath: {{ $valkeyCADir }}
+              readOnly: true
+            # The verifier only: Envoy faces the browser and never serves the
+            # rule bundle.
+            - name: rule-bundle
+              mountPath: {{ $ruleBundleDir }}
               readOnly: true
             {{- if $ca.name }}
             - name: control-plane-ca
@@ -391,6 +431,18 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
+        # The rule bundle's token (gateway-rule-bundle-secret.yaml), and
+        # nothing else from that Secret. 0440 because the kubelet owns the
+        # file as root with group fsGroup, so the verifier reads it through
+        # the group bit and no other user can. A directory mount with items
+        # rather than subPath, so a replaced token reaches running pods.
+        - name: rule-bundle
+          secret:
+            secretName: gateway-rule-bundle
+            defaultMode: 0440
+            items:
+              - key: token
+                path: token
 ---
 # At most one gateway pod down at a time for voluntary disruptions (node
 # drains), so browser access survives them with the default two replicas.
@@ -408,8 +460,9 @@ spec:
       {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
 ---
 # The ingress's backend. Only Envoy's request port: the health port is for
-# the kubelet, the verifier's kernel IdP route has its own Service,
-# gateway-idp, which the Ingress never routes to, and the agent reads the
+# the kubelet, the verifier's kernel IdP route and rule bundle have their own
+# Services, gateway-idp and gateway-rules, which the Ingress never routes to,
+# and the agent reads the
 # tool session activity from each pod, since each replica sees only the
 # requests sent to it.
 apiVersion: v1

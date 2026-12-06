@@ -1,7 +1,9 @@
 package run
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -37,6 +39,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
+	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 	"github.com/allodium-co/dataplane/internal/authz/valkeytls/valkeytlstest"
@@ -109,15 +112,18 @@ func httpGet(t *testing.T, url string) int {
 func TestServeAnswersAndShutsDown(t *testing.T) {
 	ls := listeners{
 		grpc: localListener(t), health: localListener(t), activity: localListener(t),
-		catalogs: localListener(t), kernelIdP: localListener(t),
+		catalogs: localListener(t), kernelIdP: localListener(t), ruleBundle: localListener(t),
 	}
 	ping := &fakePinger{}
 	catalogs := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
 	kernelIdP := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
 	activity := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNonAuthoritativeInfo) })
+	ruleBundle := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusPartialContent) })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, kernelIdP, activity) }()
+	go func() {
+		done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, kernelIdP, activity, ruleBundle)
+	}()
 
 	conn, err := grpc.NewClient(ls.grpc.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -152,6 +158,9 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 	if got := httpGet(t, "http://"+ls.activity.Addr().String()+activityapi.Path); got != http.StatusNonAuthoritativeInfo {
 		t.Fatalf("activity server = %d, want the activity handler's answer", got)
 	}
+	if got := httpGet(t, "http://"+ls.ruleBundle.Addr().String()+rulebundle.Path); got != http.StatusPartialContent {
+		t.Fatalf("rule bundle server = %d, want the rule bundle handler's answer", got)
+	}
 
 	cancel()
 	select {
@@ -168,7 +177,7 @@ func TestServeReturnsServerFailure(t *testing.T) {
 	health := localListener(t)
 	_ = health.Close() // Serve fails at once on a closed listener
 	ls := listeners{grpc: localListener(t), health: health, activity: localListener(t)}
-	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler())
+	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler(), nil)
 	if err == nil {
 		t.Fatal("serve must return the failed server's error")
 	}
@@ -178,7 +187,7 @@ func TestServeWithoutTheCatalogList(t *testing.T) {
 	ls := listeners{grpc: localListener(t), health: localListener(t), activity: localListener(t)}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler()); err != nil {
+	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler(), nil); err != nil {
 		t.Fatalf("serve = %v, want nil", err)
 	}
 }
@@ -293,6 +302,15 @@ func TestRunWiringErrors(t *testing.T) {
 				cfg.KernelIdP = testKernelIdP("256.0.0.1:1")
 			},
 			want: "AUTHZ_KERNEL_IDP_ADDR",
+		},
+		{
+			name: "rule bundle port cannot be bound",
+			edit: func(cfg *Config) {
+				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
+				cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
+				cfg.RuleBundle = testRuleBundle(t, "256.0.0.1:1")
+			},
+			want: "AUTHZ_RULE_BUNDLE_ADDR",
 		},
 		{
 			name: "kernel IdP CA file missing",
@@ -915,7 +933,7 @@ func TestListenBindsTheKernelIdPPortOnlyWhenEnabled(t *testing.T) {
 func TestHTTPServersBoundTheKernelIdPServer(t *testing.T) {
 	ls := listeners{health: localListener(t), activity: localListener(t), kernelIdP: localListener(t)}
 	defer closeAll(ls.health, ls.activity, ls.kernelIdP)
-	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, http.NotFoundHandler())
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, http.NotFoundHandler(), nil)
 	if len(servers) != 3 || servers[2].ln != ls.kernelIdP {
 		t.Fatalf("servers = %+v, want health, the activity and the kernel IdP route", servers)
 	}
@@ -933,7 +951,7 @@ func TestHTTPServersBoundTheKernelIdPServer(t *testing.T) {
 func TestHTTPServersAlwaysServeTheBoundedActivity(t *testing.T) {
 	ls := listeners{health: localListener(t), activity: localListener(t)}
 	defer closeAll(ls.health, ls.activity)
-	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil)
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil)
 	if len(servers) != 2 || servers[1].ln != ls.activity {
 		t.Fatalf("servers = %+v, want health and the activity", servers)
 	}
@@ -1245,6 +1263,9 @@ func TestRunServesWithTheRulesDatabaseDown(t *testing.T) {
 	env["AUTHZ_RULES_DB_HOST"] = dbHost
 	env["AUTHZ_RULES_DB_PORT"] = dbPort
 	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+	env["AUTHZ_RULE_BUNDLE_ADDR"] = freeAddr(t)
+	env["AUTHZ_RULE_BUNDLE_TOKEN_FILE"] = writeFile(t, testBundleToken)
+	env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lakehouse"
 	cfg, err := LoadConfig(getenvFrom(env))
 	if err != nil {
 		t.Fatal(err)
@@ -1272,6 +1293,18 @@ func TestRunServesWithTheRulesDatabaseDown(t *testing.T) {
 	if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
 		t.Fatalf("/readyz after a failed rules request = %d, want 200", got)
 	}
+
+	before := db.count()
+	if code, _ := getBundle(t, "http://"+env["AUTHZ_RULE_BUNDLE_ADDR"], testBundleToken); code != http.StatusServiceUnavailable {
+		t.Fatalf("GET rule bundle = %d, want 503 so the sidecars keep the bundle they have", code)
+	}
+	if db.count() == before {
+		t.Fatal("the bundle request never reached Postgres; its 503 came from elsewhere")
+	}
+	if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
+		t.Fatalf("/readyz after a failed bundle request = %d, want 200", got)
+	}
+	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
 
 	cancel()
 	select {
@@ -1322,4 +1355,176 @@ func getRules(t *testing.T, base, token string) (int, string) {
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(b)
+}
+
+const testBundleToken = "bundle-token-7f3a" //nolint:gosec // a test fixture, not a credential
+
+func testRuleBundle(t *testing.T, addr string) RuleBundleConfig {
+	t.Helper()
+	return RuleBundleConfig{Addr: addr, TokenFile: writeFile(t, testBundleToken+"\n"), Catalog: "lakehouse"}
+}
+
+// getBundle polls the rule bundle as a sidecar does, with token, and
+// returns the status and body.
+func getBundle(t *testing.T, base, token string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, base+rulebundle.Path, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET rule bundle: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, b
+}
+
+// bundleTables reads the tables out of a served bundle.
+func bundleTables(t *testing.T, body []byte) string {
+	t.Helper()
+	gz, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			t.Fatalf("no /data.json in the bundle: %v", err)
+		}
+		if h.Name != "/data.json" {
+			continue
+		}
+		var data struct {
+			Rules struct {
+				Tables json.RawMessage `json:"tables"`
+			} `json:"rules"`
+		}
+		if err := json.NewDecoder(tr).Decode(&data); err != nil {
+			t.Fatal(err)
+		}
+		return string(data.Rules.Tables)
+	}
+}
+
+// The bundle's port is bound only when it is enabled, so a gateway without
+// it has nothing listening there.
+func TestListenBindsTheRuleBundlePortOnlyWhenEnabled(t *testing.T) {
+	cfg := Config{GRPCAddr: "127.0.0.1:0", HealthAddr: "127.0.0.1:0", ActivityAddr: "127.0.0.1:0"}
+	ls, err := listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP, ls.ruleBundle)
+	if ls.ruleBundle != nil {
+		t.Fatalf("rule bundle listener %v bound while it is off", ls.ruleBundle.Addr())
+	}
+
+	cfg.RuleBundle = testRuleBundle(t, "127.0.0.1:0")
+	ls, err = listen(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP, ls.ruleBundle)
+	if ls.ruleBundle == nil {
+		t.Fatal("no rule bundle listener while it is on")
+	}
+}
+
+// The bundle listens on the pod network, so every phase of a connection is
+// bounded, and long enough for a slow store's 503 to be written.
+func TestHTTPServersBoundTheRuleBundleServer(t *testing.T) {
+	ls := listeners{health: localListener(t), activity: localListener(t), ruleBundle: localListener(t)}
+	defer closeAll(ls.health, ls.activity, ls.ruleBundle)
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, http.NotFoundHandler())
+	if len(servers) != 3 || servers[2].ln != ls.ruleBundle {
+		t.Fatalf("servers = %+v, want health, the activity and the rule bundle", servers)
+	}
+	s := servers[2].srv
+	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
+		t.Fatalf("rule bundle server unbounded: %+v", s)
+	}
+	if s.WriteTimeout <= ruleBundleTimeout {
+		t.Fatalf("write timeout %s must outlast the handler timeout %s", s.WriteTimeout, ruleBundleTimeout)
+	}
+}
+
+func TestNewRuleBundle(t *testing.T) {
+	t.Run("off", func(t *testing.T) {
+		if h := newRuleBundle(RuleBundleConfig{}, nil); h != nil {
+			t.Fatalf("handler = %v, want none", h)
+		}
+	})
+	t.Run("without a rule store, no tables", func(t *testing.T) {
+		srv := httptest.NewServer(newRuleBundle(testRuleBundle(t, "127.0.0.1:0"), nil))
+		defer srv.Close()
+		code, body := getBundle(t, srv.URL, testBundleToken)
+		if code != http.StatusOK {
+			t.Fatalf("status = %d", code)
+		}
+		if got := bundleTables(t, body); got != "{}" {
+			t.Fatalf("tables = %s, want {}", got)
+		}
+	})
+	t.Run("with a rule store, read on each poll and never before", func(t *testing.T) {
+		db := newRefusingDB(t)
+		store, closeStore, err := openRuleStore(rulesConfig(t, db.addr()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeStore()
+		srv := httptest.NewServer(newRuleBundle(testRuleBundle(t, "127.0.0.1:0"), store))
+		defer srv.Close()
+		if n := db.count(); n != 0 {
+			t.Fatalf("building the bundle dialled Postgres %d times, want none", n)
+		}
+		if code, _ := getBundle(t, srv.URL, "wrong"); code != http.StatusUnauthorized || db.count() != 0 {
+			t.Fatalf("wrong token = %d after %d dials, want 401 without one", code, db.count())
+		}
+		if code, _ := getBundle(t, srv.URL, testBundleToken); code != http.StatusServiceUnavailable || db.count() == 0 {
+			t.Fatalf("poll with Postgres down = %d after %d dials, want 503 from the store", code, db.count())
+		}
+	})
+}
+
+// A gateway without the rules API still serves the warehouses a bundle,
+// on its own port, while the browser checks decide as ever.
+func TestRunServesTheRuleBundleWithoutARuleStore(t *testing.T) {
+	env := runEnv(t)
+	env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
+	env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
+	env["AUTHZ_RULE_BUNDLE_ADDR"] = freeAddr(t)
+	env["AUTHZ_RULE_BUNDLE_TOKEN_FILE"] = writeFile(t, testBundleToken+"\n")
+	env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lakehouse"
+	cfg, err := LoadConfig(getenvFrom(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+
+	waitReady(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz")
+	base := "http://" + env["AUTHZ_RULE_BUNDLE_ADDR"]
+	code, body := getBundle(t, base, testBundleToken)
+	if code != http.StatusOK || bundleTables(t, body) != "{}" {
+		t.Fatalf("GET rule bundle = %d, want 200 with no tables", code)
+	}
+	if code, _ := getBundle(t, base, "not-the-token"); code != http.StatusUnauthorized {
+		t.Fatalf("GET rule bundle with a wrong token = %d, want 401", code)
+	}
+	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run after cancel = %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not shut down")
+	}
 }

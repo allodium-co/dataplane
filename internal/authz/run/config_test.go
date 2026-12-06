@@ -749,3 +749,100 @@ func TestLoadConfigRulesErrors(t *testing.T) {
 		})
 	}
 }
+
+const testBundleTokenFile = "/etc/authz/rule-bundle/token-plugh" //nolint:gosec // a mount path, not a credential value
+
+func ruleBundleEnv() map[string]string {
+	env := baseEnv()
+	env["AUTHZ_RULE_BUNDLE_ADDR"] = " :9196 "
+	env["AUTHZ_RULE_BUNDLE_TOKEN_FILE"] = testBundleTokenFile
+	env["AUTHZ_RULE_BUNDLE_CATALOG"] = " lakehouse "
+	return env
+}
+
+func TestLoadConfigRuleBundle(t *testing.T) {
+	t.Run("none set disables it", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(baseEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.RuleBundle.Enabled() || cfg.RuleBundle != (RuleBundleConfig{}) {
+			t.Fatalf("rule bundle = %+v, want zero", cfg.RuleBundle)
+		}
+	})
+	t.Run("all set enable it, without the rules API", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(ruleBundleEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := RuleBundleConfig{Addr: ":9196", TokenFile: testBundleTokenFile, Catalog: "lakehouse"}
+		if cfg.RuleBundle != want || !cfg.RuleBundle.Enabled() || cfg.Rules.Enabled() {
+			t.Fatalf("rule bundle = %+v, want %+v", cfg.RuleBundle, want)
+		}
+	})
+	t.Run("beside the rules API", func(t *testing.T) {
+		env := rulesEnv()
+		for k, v := range ruleBundleEnv() {
+			env[k] = v
+		}
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil || !cfg.RuleBundle.Enabled() || !cfg.Rules.Enabled() {
+			t.Fatalf("rule bundle = %+v, rules = %+v, %v", cfg.RuleBundle, cfg.Rules, err)
+		}
+	})
+}
+
+func TestLoadConfigRuleBundleErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want []string
+	}{
+		{
+			name: "only the address",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_RULE_BUNDLE_TOKEN_FILE")
+				delete(env, "AUTHZ_RULE_BUNDLE_CATALOG")
+			},
+			want: []string{"the rule bundle needs AUTHZ_RULE_BUNDLE_ADDR, AUTHZ_RULE_BUNDLE_TOKEN_FILE, AUTHZ_RULE_BUNDLE_CATALOG together; missing AUTHZ_RULE_BUNDLE_TOKEN_FILE, AUTHZ_RULE_BUNDLE_CATALOG"},
+		},
+		{
+			name: "no token file",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RULE_BUNDLE_TOKEN_FILE") },
+			want: []string{"missing AUTHZ_RULE_BUNDLE_TOKEN_FILE"},
+		},
+		{
+			name: "a blank catalog",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_CATALOG"] = "  " },
+			want: []string{"missing AUTHZ_RULE_BUNDLE_CATALOG"},
+		},
+		{
+			name: "a catalog with a control character",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lake\x1fhouse" },
+			want: []string{"AUTHZ_RULE_BUNDLE_CATALOG must be a catalog name without control characters"},
+		},
+		{
+			name: "an address without a port",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_ADDR"] = "gateway-rules" },
+			want: []string{`AUTHZ_RULE_BUNDLE_ADDR: "gateway-rules" is not host:port`},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := ruleBundleEnv()
+			tc.edit(env)
+			_, err := LoadConfig(getenvFrom(env))
+			if err == nil {
+				t.Fatal("LoadConfig succeeded")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+			if strings.Contains(err.Error(), "token-plugh") {
+				t.Errorf("error %q names the token file's path", err)
+			}
+		})
+	}
+}

@@ -786,3 +786,64 @@ func TestLoadConfig_SparkExecutorQuota(t *testing.T) {
 		})
 	}
 }
+
+// The rule bundle's URL, Secret and key are set together or not at all. All
+// unset is not configured; only some of them set must stop the agent naming
+// each missing one, and so must a URL that is not an absolute http or https
+// URL, a name that is not a Secret name and a key that is not a Secret data
+// key, since a sidecar that cannot load the rules makes every warehouse
+// refuse all queries.
+func TestLoadConfig_TrinoRuleBundle(t *testing.T) {
+	full := map[string]string{
+		"TRINO_RULE_BUNDLE_URL":        "http://gateway-rules:9196",
+		"TRINO_RULE_BUNDLE_SECRET":     "gateway-rule-bundle",
+		"TRINO_RULE_BUNDLE_SECRET_KEY": "token",
+	}
+	with := func(overrides map[string]string) map[string]string {
+		env := maps.Clone(full)
+		maps.Copy(env, overrides)
+		return env
+	}
+	tests := []struct {
+		name    string
+		bundle  map[string]string
+		want    executor.TrinoRuleBundle
+		wantErr []string // what the error must name
+	}{
+		{name: "all unset is not configured", bundle: nil},
+		{name: "all set", bundle: full, want: executor.TrinoRuleBundle{URL: "http://gateway-rules:9196", SecretName: "gateway-rule-bundle", SecretKey: "token"}},
+		{name: "https url", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "https://rules.example:8443"}),
+			want: executor.TrinoRuleBundle{URL: "https://rules.example:8443", SecretName: "gateway-rule-bundle", SecretKey: "token"}},
+		{name: "url unset", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": ""}), wantErr: []string{"not set: TRINO_RULE_BUNDLE_URL ("}},
+		{name: "secret unset", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SECRET": ""}), wantErr: []string{"not set: TRINO_RULE_BUNDLE_SECRET ("}},
+		{name: "key unset", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SECRET_KEY": ""}), wantErr: []string{"not set: TRINO_RULE_BUNDLE_SECRET_KEY ("}},
+		{name: "only the url", bundle: map[string]string{"TRINO_RULE_BUNDLE_URL": "http://gateway-rules:9196"},
+			wantErr: []string{"not set: TRINO_RULE_BUNDLE_SECRET, TRINO_RULE_BUNDLE_SECRET_KEY ("}},
+		{name: "url without a scheme", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "gateway-rules:9196"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "url of another scheme", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "grpc://gateway-rules:9196"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "url without a host", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "http:///v1"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "not a secret name", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SECRET": "Gateway_Rules"}), wantErr: []string{"TRINO_RULE_BUNDLE_SECRET:"}},
+		{name: "not a secret key", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SECRET_KEY": "a/b"}), wantErr: []string{"TRINO_RULE_BUNDLE_SECRET_KEY:"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			maps.Copy(env, tt.bundle)
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if len(tt.wantErr) > 0 {
+				for _, want := range tt.wantErr {
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("LoadConfig() error = %v, want one containing %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.TrinoRuleBundle != tt.want {
+				t.Errorf("Executor.TrinoRuleBundle = %+v, want %+v", cfg.Executor.TrinoRuleBundle, tt.want)
+			}
+		})
+	}
+}
