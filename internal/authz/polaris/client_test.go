@@ -11,10 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
+	"github.com/allodium-co/dataplane/internal/authz/rules"
 )
 
 const (
@@ -1065,6 +1069,361 @@ func TestCreateManagedRoleErrorsCarryNoName(t *testing.T) {
 		_, err := c.CreateManagedRole(t.Context(), roleN)
 		if err == nil || strings.Contains(err.Error(), roleN) || strings.Contains(err.Error(), testClientSecret) {
 			t.Fatalf("err = %v", err)
+		}
+	}
+}
+
+func TestCanManageAccessStatusMapping(t *testing.T) {
+	tests := []struct {
+		code    int
+		want    bool
+		wantErr bool
+	}{
+		{code: 200, want: true},
+		{code: 403, want: false},
+		{code: 404, want: false},
+		{code: 401, wantErr: true},
+		{code: 400, wantErr: true},
+		{code: 302, wantErr: true},
+		{code: 500, wantErr: true},
+		{code: 503, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			p := newProbeServer(t, status(tc.code, `{"roles":[]}`))
+			got, err := probeClient(t, p).CanManageAccess(t.Context(), "sales", "user-token")
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("CanManageAccess = %v, %v; want %v, err=%v", got, err, tc.want, tc.wantErr)
+			}
+			if len(p.paths) != 1 {
+				t.Fatalf("requests = %v, want exactly one (no retry)", p.paths)
+			}
+		})
+	}
+}
+
+func TestCanManageAccessListsCatalogRolesWithTheCallersToken(t *testing.T) {
+	p := newProbeServer(t, status(http.StatusOK, `{"roles":[]}`))
+	c := probeClient(t, p)
+	if _, err := c.CanManageAccess(t.Context(), "sales", "user-token"); err != nil {
+		t.Fatal(err)
+	}
+	if p.paths[0] != "GET /api/management/v1/catalogs/sales/catalog-roles" {
+		t.Fatalf("path = %s", p.paths[0])
+	}
+	if p.auths[0] != "Bearer user-token" {
+		t.Fatalf("Authorization = %q, want the caller's token", p.auths[0])
+	}
+	if c.token != "" {
+		t.Fatal("an access check fetched or cached a service token")
+	}
+}
+
+func TestCanManageAccessEscapesTheCatalogName(t *testing.T) {
+	tests := []struct{ name, escaped string }{
+		{name: "sales eu", escaped: "sales%20eu"},
+		{name: "a/../../principals", escaped: "a%2F..%2F..%2Fprincipals"},
+		{name: "q?x#y", escaped: "q%3Fx%23y"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProbeServer(t, status(http.StatusOK, ""))
+			if _, err := probeClient(t, p).CanManageAccess(t.Context(), tc.name, "user-token"); err != nil {
+				t.Fatal(err)
+			}
+			if want := "GET /api/management/v1/catalogs/" + tc.escaped + "/catalog-roles"; p.paths[0] != want {
+				t.Fatalf("path = %s, want %s", p.paths[0], want)
+			}
+		})
+	}
+}
+
+func TestCanManageAccessWithoutACall(t *testing.T) {
+	p := newProbeServer(t, status(http.StatusOK, ""))
+	c := probeClient(t, p)
+	for _, name := range []string{"", ".", ".."} {
+		if ok, err := c.CanManageAccess(t.Context(), name, "user-token"); ok || err != nil {
+			t.Errorf("CanManageAccess(%q) = %v, %v; want false, nil", name, ok, err)
+		}
+	}
+	if _, err := c.CanManageAccess(t.Context(), "sales", ""); err == nil {
+		t.Error("CanManageAccess without a token must fail")
+	}
+	if len(p.paths) != 0 {
+		t.Fatalf("requests = %v, want none", p.paths)
+	}
+}
+
+// tableServer answers every request with handler and records each
+// request's URI as sent and its headers. Like probeServer it issues no
+// tokens.
+type tableServer struct {
+	srv     *httptest.Server
+	mu      sync.Mutex
+	uris    []string
+	headers []http.Header
+}
+
+func newTableServer(t *testing.T, handler http.HandlerFunc) *tableServer {
+	t.Helper()
+	s := &tableServer{}
+	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		s.uris = append(s.uris, r.Method+" "+r.RequestURI)
+		s.headers = append(s.headers, r.Header.Clone())
+		s.mu.Unlock()
+		handler(w, r)
+	}))
+	t.Cleanup(s.srv.Close)
+	return s
+}
+
+func (s *tableServer) client(t *testing.T) *Client {
+	t.Helper()
+	c, err := New(s.srv.URL, filepath.Join(t.TempDir(), "never-read"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (s *tableServer) requests() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.uris)
+}
+
+// tableJSON is a loadTable response whose current schema is 1, with an
+// older schema 0 that must not be read, and storage config that must not
+// matter.
+const tableJSON = `{
+	"metadata-location": "s3://bucket/t/metadata/00002.json",
+	"metadata": {
+		"format-version": 2,
+		"current-schema-id": 1,
+		"schemas": [
+			{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"old","required":true,"type":"int"}]},
+			{"type":"struct","schema-id":1,"identifier-field-ids":[1],"fields":[
+				{"id":1,"name":"id","required":true,"type":"long"},
+				{"id":2,"name":"region","required":false,"type":"string"},
+				{"id":3,"name":"amount","required":false,"type":"decimal(10,2)"},
+				{"id":4,"name":"digest","required":false,"type":"fixed[16]"},
+				{"id":5,"name":"at","required":false,"type":"timestamptz"},
+				{"id":6,"name":"address","required":false,"type":{"type":"struct","fields":[{"id":9,"name":"city","required":false,"type":"string"}]}},
+				{"id":7,"name":"tags","required":false,"type":{"type":"list","element-id":10,"element":"string","element-required":false}},
+				{"id":8,"name":"attrs","required":false,"type":{"type":"map","key-id":11,"key":"string","value-id":12,"value":"string","value-required":false}}
+			]}
+		]
+	},
+	"config": {"s3.access-key-id": "never-requested"}
+}`
+
+func TestTableSchemaReturnsTheCurrentSchemasTopLevelFields(t *testing.T) {
+	s := newTableServer(t, status(http.StatusOK, tableJSON))
+	got, err := s.client(t).TableSchema(t.Context(), "sales", []string{"crm"}, "orders", "user-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []rules.Field{
+		{ID: 1, Name: "id", Type: "long", Required: true},
+		{ID: 2, Name: "region", Type: "string"},
+		{ID: 3, Name: "amount", Type: "decimal(10,2)"},
+		{ID: 4, Name: "digest", Type: "fixed[16]"},
+		{ID: 5, Name: "at", Type: "timestamptz"},
+		{ID: 6, Name: "address", Type: "struct"},
+		{ID: 7, Name: "tags", Type: "list"},
+		{ID: 8, Name: "attrs", Type: "map"},
+	}
+	if !slices.Equal(got.Fields, want) {
+		t.Fatalf("fields =\n%+v\nwant\n%+v", got.Fields, want)
+	}
+}
+
+func TestTableSchemaRequest(t *testing.T) {
+	tests := []struct {
+		name      string
+		catalog   string
+		namespace []string
+		table     string
+		path      string
+	}{
+		{name: "plain", catalog: "sales", namespace: []string{"crm"}, table: "orders",
+			path: "/api/catalog/v1/sales/namespaces/crm/tables/orders"},
+		{name: "multi-level namespace", catalog: "sales", namespace: []string{"eu", "crm", "raw"}, table: "orders",
+			path: "/api/catalog/v1/sales/namespaces/eu%1Fcrm%1Fraw/tables/orders"},
+		{name: "names needing escapes", catalog: "sales eu", namespace: []string{"a/b", "..", "c?d"}, table: "t#1 å",
+			path: "/api/catalog/v1/sales%20eu/namespaces/a%2Fb%1F..%1Fc%3Fd/tables/t%231%20%C3%A5"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTableServer(t, status(http.StatusOK, tableJSON))
+			c := s.client(t)
+			if _, err := c.TableSchema(t.Context(), tc.catalog, tc.namespace, tc.table, "user-token"); err != nil {
+				t.Fatal(err)
+			}
+			if want := "GET " + tc.path + "?snapshots=refs"; s.uris[0] != want {
+				t.Fatalf("request = %s, want %s", s.uris[0], want)
+			}
+			h := s.headers[0]
+			if h.Get("Authorization") != "Bearer user-token" {
+				t.Errorf("Authorization = %q, want the caller's token", h.Get("Authorization"))
+			}
+			if v, ok := h["X-Iceberg-Access-Delegation"]; ok {
+				t.Errorf("X-Iceberg-Access-Delegation = %q: no storage credential may be asked for", v)
+			}
+			if c.token != "" {
+				t.Error("a schema load fetched or cached a service token")
+			}
+		})
+	}
+}
+
+func TestTableSchemaStatusMapping(t *testing.T) {
+	tests := []struct {
+		code int
+		want error // nil: an error that is neither sentinel
+	}{
+		{code: 404, want: ruleapp.ErrTableNotFound},
+		{code: 403, want: ruleapp.ErrTableForbidden},
+		{code: 401},
+		{code: 400},
+		{code: 302},
+		{code: 500},
+		{code: 503},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			s := newTableServer(t, status(tc.code, tableJSON))
+			_, err := s.client(t).TableSchema(t.Context(), "sales", []string{"crm"}, "orders", "user-token")
+			switch {
+			case err == nil:
+				t.Fatal("want an error")
+			case tc.want != nil && !errors.Is(err, tc.want):
+				t.Fatalf("err = %v, want %v", err, tc.want)
+			case tc.want == nil && (errors.Is(err, ruleapp.ErrTableNotFound) || errors.Is(err, ruleapp.ErrTableForbidden)):
+				t.Fatalf("err = %v, want a plain error", err)
+			}
+			if s.requests() != 1 {
+				t.Fatalf("requests = %d, want exactly one (no retry)", s.requests())
+			}
+		})
+	}
+}
+
+func TestTableSchemaBoundsTheResponse(t *testing.T) {
+	// A response past maxBodyBytes but within the metadata cap is read: real
+	// table metadata outgrows the cap of the other calls.
+	pad := func(n int) string {
+		return `{"pad":"` + strings.Repeat("x", n) + `",` + strings.TrimPrefix(tableJSON, "{")
+	}
+	big := newTableServer(t, status(http.StatusOK, pad(2*maxBodyBytes)))
+	if _, err := big.client(t).TableSchema(t.Context(), "sales", []string{"crm"}, "orders", "user-token"); err != nil {
+		t.Fatalf("a %d-byte response: %v", 2*maxBodyBytes, err)
+	}
+	huge := newTableServer(t, status(http.StatusOK, pad(maxTableMetadataBytes)))
+	_, err := huge.client(t).TableSchema(t.Context(), "sales", []string{"crm"}, "orders", "user-token")
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err = %v, want the response refused for its size", err)
+	}
+}
+
+func TestTableSchemaMalformedResponses(t *testing.T) {
+	tests := map[string]string{
+		"not json":               `{"metadata":`,
+		"no metadata":            `{"metadata-location":"s3://b/m.json"}`,
+		"no current schema id":   `{"metadata":{"schemas":[{"schema-id":0,"fields":[]}]}}`,
+		"current schema absent":  `{"metadata":{"current-schema-id":3,"schemas":[{"schema-id":0,"fields":[]}]}}`,
+		"field without a name":   `{"metadata":{"current-schema-id":0,"schemas":[{"schema-id":0,"fields":[{"id":1,"type":"int"}]}]}}`,
+		"field without a type":   `{"metadata":{"current-schema-id":0,"schemas":[{"schema-id":0,"fields":[{"id":1,"name":"a"}]}]}}`,
+		"unknown nested type":    `{"metadata":{"current-schema-id":0,"schemas":[{"schema-id":0,"fields":[{"id":1,"name":"a","type":{"type":"variant-ish"}}]}]}}`,
+		"type of the wrong kind": `{"metadata":{"current-schema-id":0,"schemas":[{"schema-id":0,"fields":[{"id":1,"name":"a","type":7}]}]}}`,
+	}
+	for name, body := range tests {
+		t.Run(name, func(t *testing.T) {
+			s := newTableServer(t, status(http.StatusOK, body))
+			got, err := s.client(t).TableSchema(t.Context(), "sales", []string{"crm"}, "orders", "user-token")
+			if err == nil {
+				t.Fatalf("TableSchema = %+v, want an error", got)
+			}
+			if errors.Is(err, ruleapp.ErrTableNotFound) || errors.Is(err, ruleapp.ErrTableForbidden) {
+				t.Fatalf("err = %v, want a plain error", err)
+			}
+		})
+	}
+}
+
+func TestTableSchemaWithoutACall(t *testing.T) {
+	s := newTableServer(t, status(http.StatusOK, tableJSON))
+	c := s.client(t)
+	unusable := []struct {
+		catalog   string
+		namespace []string
+		table     string
+	}{
+		{catalog: "..", namespace: []string{"crm"}, table: "orders"},
+		{catalog: "sales", namespace: nil, table: "orders"},
+		{catalog: "sales", namespace: []string{"crm", ""}, table: "orders"},
+		{catalog: "sales", namespace: []string{"crm\x1fraw"}, table: "orders"},
+		{catalog: "sales", namespace: []string{"."}, table: "orders"},
+		{catalog: "sales", namespace: []string{"crm"}, table: "."},
+		{catalog: "sales", namespace: []string{"crm"}, table: ""},
+	}
+	for _, u := range unusable {
+		if _, err := c.TableSchema(t.Context(), u.catalog, u.namespace, u.table, "user-token"); !errors.Is(err, ruleapp.ErrTableNotFound) {
+			t.Errorf("TableSchema(%q, %q, %q) = %v, want ErrTableNotFound", u.catalog, u.namespace, u.table, err)
+		}
+	}
+	if _, err := c.TableSchema(t.Context(), "sales", []string{"crm"}, "orders", ""); err == nil {
+		t.Error("TableSchema without a token must fail")
+	}
+	if s.requests() != 0 {
+		t.Fatalf("requests = %v, want none", s.uris)
+	}
+}
+
+// TestRulesCallErrorsCarryNoNameOrToken holds the rules API's two calls to
+// the package's rule: an error names an operation and a status or a
+// transport failure, never a catalog, table or token, nor Polaris's text.
+func TestRulesCallErrorsCarryNoNameOrToken(t *testing.T) {
+	const name, token = "secret-catalog-name", "secret-user-token"
+	body := status(http.StatusInternalServerError, name+" "+token)
+	served := newTableServer(t, body)
+	closed := newTableServer(t, body)
+	closed.srv.Close()
+	block := make(chan struct{})
+	hung := newTableServer(t, func(http.ResponseWriter, *http.Request) { <-block })
+	t.Cleanup(func() { close(block) }) // before hung's Close, which waits for the handler
+	malformed := newTableServer(t, status(http.StatusOK, `{"metadata":{"current-schema-id":"`+name+`"}}`))
+
+	failing := map[string]*tableServer{"server error": served, "transport error": closed, "timeout": hung}
+	calls := map[string]struct {
+		do      func(context.Context, *Client) error
+		servers map[string]*tableServer
+	}{
+		"manage access": {do: func(ctx context.Context, c *Client) error {
+			_, err := c.CanManageAccess(ctx, name, token)
+			return err
+		}, servers: failing},
+		"table schema": {do: func(ctx context.Context, c *Client) error {
+			_, err := c.TableSchema(ctx, name, []string{name}, name, token)
+			return err
+		}, servers: map[string]*tableServer{"server error": served, "transport error": closed, "timeout": hung, "malformed": malformed}},
+	}
+	for call, tc := range calls {
+		for label, s := range tc.servers {
+			t.Run(call+"/"+label, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				err := tc.do(ctx, s.client(t))
+				if err == nil {
+					t.Fatal("want an error")
+				}
+				for _, sub := range []string{name, token, "/api/"} {
+					if strings.Contains(err.Error(), sub) {
+						t.Errorf("error %q contains %q", err, sub)
+					}
+				}
+			})
 		}
 	}
 }

@@ -5,7 +5,9 @@
 // management API. As the catalog directory (app.CatalogDirectory, likewise)
 // it lists catalogs and asks whether a user's own token may browse one. For
 // the gateway's groups endpoint it lists and creates the principal roles
-// that stand for IdP groups.
+// that stand for IdP groups. For the rules API (ruleapp.AccessManager and
+// ruleapp.TableSchemas) it asks whether a caller's own token may manage
+// access on a catalog, and loads a table's current schema with that token.
 //
 // Every error names the operation and an HTTP status or a transport failure,
 // never a principal or role name, a credential, a token or a response body:
@@ -14,6 +16,7 @@ package polaris
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +29,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
+	"github.com/allodium-co/dataplane/internal/authz/rules"
+)
+
+// The client is the rules API's catalog: it decides who may manage access
+// and loads the schemas rules are checked against.
+var (
+	_ ruleapp.AccessManager = (*Client)(nil)
+	_ ruleapp.TableSchemas  = (*Client)(nil)
 )
 
 const (
@@ -317,7 +330,35 @@ func (c *Client) ListCatalogs(ctx context.Context) ([]Catalog, error) {
 // a call: no request through the gateway, whose paths are normalised, could
 // open it either.
 func (c *Client) CanBrowse(ctx context.Context, catalog, bearer string) (bool, error) {
-	const op = "probe catalog"
+	return c.probe(ctx, "probe catalog", catalog, bearer, func(seg string) string {
+		return catalogAPIPath + "/" + seg + "/namespaces"
+	})
+}
+
+// CanManageAccess lists catalog's catalog roles through the management API
+// with bearer, the caller's own access token, and reports whether Polaris
+// allowed it: true on 200, false on 403 or 404 (no such catalog). Any other
+// status is an error. Like CanBrowse it never uses the service token, never
+// retries a 401, and answers false without a call for a name that cannot be
+// a path segment.
+//
+// Listing a catalog's catalog roles is what Polaris authorizes with
+// CATALOG_ROLE_LIST, and of the privileges the management API lets anyone
+// grant on a catalog, only CATALOG_MANAGE_ACCESS implies it: it is
+// CATALOG_ROLE_LIST's super-privilege in PolarisAuthorizerImpl, and none of
+// the other CatalogPrivilege values of the management spec is (Polaris
+// 1.9.1). So a 200 here means the caller may manage access on the catalog,
+// decided by Polaris with the caller's own grants. The response lists role
+// names the answer does not need, so it is never read.
+func (c *Client) CanManageAccess(ctx context.Context, catalog, bearer string) (bool, error) {
+	return c.probe(ctx, "check manage access", catalog, bearer, func(seg string) string {
+		return managementPath + "/catalogs/" + seg + "/catalog-roles"
+	})
+}
+
+// probe GETs the path pathFor builds from catalog's escaped segment with
+// bearer, and maps 200 to true and 403 and 404 to false.
+func (c *Client) probe(ctx context.Context, op, catalog, bearer string, pathFor func(seg string) string) (bool, error) {
 	if bearer == "" {
 		return false, fmt.Errorf("polaris: %s: no bearer token", op)
 	}
@@ -325,17 +366,9 @@ func (c *Client) CanBrowse(ctx context.Context, catalog, bearer string) (bool, e
 	if err != nil {
 		return false, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+catalogAPIPath+"/"+seg+"/namespaces", http.NoBody)
+	status, _, err := c.userGet(ctx, userRequest{op: op, path: pathFor(seg), bearer: bearer})
 	if err != nil {
-		return false, fmt.Errorf("polaris: %s: cannot build request", op)
-	}
-	req.Header.Set("Authorization", "Bearer "+bearer)
-	req.Header.Set("Accept", "application/json")
-	status, _, err := c.exchange(req, 0)
-	if err != nil {
-		return false, fmt.Errorf("polaris: %s: %w", op, err)
+		return false, err
 	}
 	if status == http.StatusForbidden || status == http.StatusNotFound {
 		return false, nil
@@ -344,6 +377,177 @@ func (c *Client) CanBrowse(ctx context.Context, catalog, bearer string) (bool, e
 		return false, err
 	}
 	return true, nil
+}
+
+// maxTableMetadataBytes caps a loadTable response. Table metadata grows with
+// the table's schemas, partition specs, snapshot log and properties; asking
+// for snapshots=refs keeps only the referenced snapshots, which leaves a
+// long-lived table's metadata at a few hundred KiB. The cap leaves room for
+// far more and still bounds what one rules request can make the gateway
+// hold.
+const maxTableMetadataBytes = 8 << 20
+
+// TableSchema loads table of namespace in catalog through the Iceberg REST
+// API with bearer, the caller's own access token, and returns its current
+// schema's top-level fields. The service token is never used and a 401 is
+// never retried, as in CanBrowse. The request sends no
+// X-Iceberg-Access-Delegation header, so Polaris vends no storage
+// credential: the schema is all that is wanted. 404 is
+// ruleapp.ErrTableNotFound and 403 ruleapp.ErrTableForbidden; any other
+// status is an error.
+//
+// The namespace levels are joined with the unit separator and escaped as
+// one path segment, as the Iceberg REST spec has it. A catalog, namespace or
+// table name that cannot be a path segment, and a namespace level that is
+// empty or holds the separator itself, is ErrTableNotFound without a call:
+// no such name reaches a table through the gateway either.
+func (c *Client) TableSchema(ctx context.Context, catalog string, namespace []string, table, bearer string) (rules.Schema, error) {
+	const op = "load table"
+	if bearer == "" {
+		return rules.Schema{}, fmt.Errorf("polaris: %s: no bearer token", op)
+	}
+	path, ok := tablePath(catalog, namespace, table)
+	if !ok {
+		return rules.Schema{}, ruleapp.ErrTableNotFound
+	}
+	status, data, err := c.userGet(ctx, userRequest{op: op, path: path, bearer: bearer, keep: http.StatusOK, limit: maxTableMetadataBytes})
+	if err != nil {
+		return rules.Schema{}, err
+	}
+	switch status {
+	case http.StatusNotFound:
+		return rules.Schema{}, ruleapp.ErrTableNotFound
+	case http.StatusForbidden:
+		return rules.Schema{}, ruleapp.ErrTableForbidden
+	case http.StatusOK:
+		return currentSchema(op, data)
+	}
+	return rules.Schema{}, expect(op, status, http.StatusOK)
+}
+
+// namespaceSeparator joins a namespace's levels in an Iceberg REST path.
+const namespaceSeparator = "\x1f"
+
+// tablePath is the loadTable path of table, asking only for the snapshots
+// that refs name, or false when a name cannot be part of it.
+func tablePath(catalog string, namespace []string, table string) (string, bool) {
+	if len(namespace) == 0 || slices.ContainsFunc(namespace, func(l string) bool {
+		return l == "" || strings.Contains(l, namespaceSeparator)
+	}) {
+		return "", false
+	}
+	cat, cerr := segment(catalog)
+	ns, nerr := segment(strings.Join(namespace, namespaceSeparator))
+	tbl, terr := segment(table)
+	if errors.Join(cerr, nerr, terr) != nil {
+		return "", false
+	}
+	return catalogAPIPath + "/" + cat + "/namespaces/" + ns + "/tables/" + tbl + "?snapshots=refs", true
+}
+
+// tableMetadata is the part of a loadTable response a schema is read from.
+// Everything else, the storage location and config included, is never
+// decoded.
+type tableMetadata struct {
+	Metadata *struct {
+		CurrentSchemaID *int            `json:"current-schema-id"`
+		Schemas         []icebergSchema `json:"schemas"`
+	} `json:"metadata"`
+}
+
+type icebergSchema struct {
+	SchemaID int            `json:"schema-id"`
+	Fields   []icebergField `json:"fields"`
+}
+
+type icebergField struct {
+	ID       int         `json:"id"`
+	Name     string      `json:"name"`
+	Type     icebergType `json:"type"`
+	Required bool        `json:"required"`
+}
+
+// icebergType is a field's type as rules.Field has it: a primitive as the
+// string table metadata writes it, and a nested type, which table metadata
+// writes as an object, as that object's type: "struct", "list" or "map".
+type icebergType string
+
+func (t *icebergType) UnmarshalJSON(data []byte) error {
+	var primitive string
+	if json.Unmarshal(data, &primitive) == nil {
+		*t = icebergType(primitive)
+		return nil
+	}
+	var nested struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &nested); err != nil {
+		return err
+	}
+	switch nested.Type {
+	case "struct", "list", "map":
+		*t = icebergType(nested.Type)
+		return nil
+	}
+	return errors.New("not an iceberg type")
+}
+
+// currentSchema reads the current schema's top-level fields out of a
+// loadTable response. A response without a current schema id, without the
+// schema that id names, or with a field that has no name or type is
+// malformed.
+func currentSchema(op string, data []byte) (rules.Schema, error) {
+	var doc tableMetadata
+	if json.Unmarshal(data, &doc) != nil || doc.Metadata == nil || doc.Metadata.CurrentSchemaID == nil {
+		return rules.Schema{}, fmt.Errorf("polaris: %s: malformed response", op)
+	}
+	i := slices.IndexFunc(doc.Metadata.Schemas, func(s icebergSchema) bool {
+		return s.SchemaID == *doc.Metadata.CurrentSchemaID
+	})
+	if i < 0 {
+		return rules.Schema{}, fmt.Errorf("polaris: %s: the current schema is missing", op)
+	}
+	return schemaFields(op, doc.Metadata.Schemas[i].Fields)
+}
+
+func schemaFields(op string, fields []icebergField) (rules.Schema, error) {
+	out := make([]rules.Field, 0, len(fields))
+	for _, f := range fields {
+		if f.Name == "" || f.Type == "" {
+			return rules.Schema{}, fmt.Errorf("polaris: %s: malformed response", op)
+		}
+		out = append(out, rules.Field{ID: f.ID, Name: f.Name, Type: string(f.Type), Required: f.Required})
+	}
+	return rules.Schema{Fields: out}, nil
+}
+
+// userRequest is one GET made with a caller's own token. path is relative
+// to the base URL and already escaped. keep is the one status whose body is
+// wanted (0 for none), read up to limit bytes (0 for maxBodyBytes).
+type userRequest struct {
+	op     string
+	path   string
+	bearer string
+	keep   int
+	limit  int
+}
+
+// userGet sends r under callTimeout with r.bearer, once: a 401 is the
+// caller's token refused, not ours to replace.
+func (c *Client) userGet(ctx context.Context, r userRequest) (int, []byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+r.path, http.NoBody)
+	if err != nil {
+		return 0, nil, fmt.Errorf("polaris: %s: cannot build request", r.op)
+	}
+	req.Header.Set("Authorization", "Bearer "+r.bearer)
+	req.Header.Set("Accept", "application/json")
+	status, data, err := c.exchangeUpTo(req, r.keep, cmp.Or(r.limit, maxBodyBytes))
+	if err != nil {
+		return 0, nil, fmt.Errorf("polaris: %s: %w", r.op, err)
+	}
+	return status, data, nil
 }
 
 // errorType returns the type of a Polaris error response, or "" when data
@@ -475,6 +679,11 @@ func (c *Client) attempt(ctx context.Context, r request) (int, []byte, error) {
 // exchange sends req and returns the status and, if the status is keep, the
 // body, read through the maxBodyBytes bound. Errors never include the request URL.
 func (c *Client) exchange(req *http.Request, keep int) (int, []byte, error) {
+	return c.exchangeUpTo(req, keep, maxBodyBytes)
+}
+
+// exchangeUpTo is exchange with its own bound on the body read.
+func (c *Client) exchangeUpTo(req *http.Request, keep, limit int) (int, []byte, error) {
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return 0, nil, fmt.Errorf("transport error: %w", withoutURL(err))
@@ -485,12 +694,12 @@ func (c *Client) exchange(req *http.Request, keep int) (int, []byte, error) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodyBytes))
 		return resp.StatusCode, nil, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return 0, nil, fmt.Errorf("read response: %w", withoutURL(err))
 	}
-	if len(data) > maxBodyBytes {
-		return 0, nil, fmt.Errorf("response exceeds %d bytes", maxBodyBytes)
+	if len(data) > limit {
+		return 0, nil, fmt.Errorf("response exceeds %d bytes", limit)
 	}
 	return resp.StatusCode, data, nil
 }
