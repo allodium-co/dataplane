@@ -39,7 +39,10 @@ const accessLogTimeout = 30 * time.Second
 // each token is stamped with the time it was signed.
 func (h *harness) checkAccessLogNamesCaller(t *testing.T, pod string) {
 	valid := h.tenant.sign(t, validClaims)
-	tokenHeader := valid[:strings.Index(valid, ".")]
+	tokenHeader, _, ok := strings.Cut(valid, ".")
+	if !ok {
+		t.Fatalf("signed token %q is not a compact JWT", valid)
+	}
 
 	var raw string
 	var lines []map[string]any
