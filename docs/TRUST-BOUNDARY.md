@@ -295,9 +295,10 @@ conditions:
 If either condition broke, a definer view's body would run with its owner's
 grants for every reader, and the owner is only a name the view records:
 anyone who can write the view can set it to any user. Today nothing else
-stops that run. A second layer is planned, not built: the Trino
-access-control policy that will enforce row filters and column masks is to
-refuse a definer view's run outright, whatever Polaris answers.
+stops that run: the warehouse's OPA policy (above) does not yet treat a
+definer view's run differently from any other query. A second layer is
+planned, not built: that policy is to refuse a definer view's run outright,
+whatever Polaris answers.
 
 The `sql-access` journey reads Polaris's own access log to check that each
 call a user's query makes on the journey's tables reaches Polaris under that
