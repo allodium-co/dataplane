@@ -411,8 +411,10 @@ a port of the verifier's own that no Ingress routes to. It authenticates
 with a bearer token generated once at install time, in a Secret of your
 compute namespace: the verifier mounts it, and each coordinator's OPA
 container, and no other container, mounts it by reference. The agent only
-names that Secret in the pods it creates and can't read it, since it has
-no access to Secrets. With the namespace lockdown on, a NetworkPolicy
+names that Secret in the pods it creates: it has no RBAC on Secrets, so
+it never reads the token, though like anything that may create pods in
+the namespace it could mount it into one, as with the other Secrets it
+names. With the namespace lockdown on, a NetworkPolicy
 admits only warehouse coordinators to that port. The token proves "a
 warehouse of this data plane", not which one; every warehouse queries the
 same catalog, so each gets exactly that catalog's rules. A rule reaches
@@ -438,7 +440,18 @@ a Polaris grant on it, and Trino lets the user read that table directly
 too: give it a filter of its own (`user_email = current_user`), so that
 each reader sees only their own entitlement rows. The nine standard
 Iceberg masks are written as Trino SQL from the column's current type; a
-mask that no longer fits its column's type fails the query. The workspace UI reads and changes them
+mask that no longer fits its column's type fails the query. A table with
+rules has its Iceberg metadata tables (`orders$files`, `orders$partitions`
+and the rest) refused, since they carry partition values and per-file
+column bounds no filter or mask reaches, and Iceberg's `table_changes`
+table function is refused while the catalog has any rules.
+
+The rules are enforced by the warehouses only. A Spark Connect cluster
+reads tables with the Spark principal and a bucket-wide key, and anyone
+whose Polaris grants let them load a table can read its files directly
+with the credentials Polaris vends: neither applies a row filter or a
+mask. A rule restricts what Trino returns; the Polaris grant still decides
+who may read the table at all. The workspace UI reads and changes them
 at `catalog.<domain>`, through the gateway, which checks the token, its
 DPoP proof and the origin as for any catalog request. Only a caller whom
 Polaris, asked with the caller's own token, grants `CATALOG_MANAGE_ACCESS`

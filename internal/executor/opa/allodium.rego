@@ -54,6 +54,33 @@ deny contains "the table's access rules are broken" if {
 	rules.broken == true
 }
 
+# Trino shows each Iceberg table's metadata as tables of their own, named
+# <table>$<kind> ($files, $partitions, $entries, $manifests and the rest).
+# Their rows carry the table's partition values and each data file's column
+# bounds, which no row filter or mask reaches, so every metadata table of a
+# table with rules is refused. The base is the name before the last "$",
+# since a table's own name may contain one.
+deny contains "a protected table's metadata tables are not readable" if {
+	table := input.action.resource.table
+	table.catalogName == rules_catalog
+	parts := split(lower(table.tableName), "$")
+	count(parts) > 1
+	base := concat("$", array.slice(parts, 0, count(parts) - 1))
+	data.rules.tables[lower(table.schemaName)][base]
+}
+
+# Iceberg's table_changes table function returns a table's changed rows.
+# Trino's check for it names the function, not the table it reads, so the
+# policy can't tell a protected table from an open one and refuses it while
+# the catalog has any rules.
+deny contains "table_changes is not available while access rules exist" if {
+	input.action.operation == "ExecuteTableFunction"
+	function := input.action.resource.function
+	function.catalogName == rules_catalog
+	lower(function.functionName) == "table_changes"
+	count(data.rules.tables) > 0
+}
+
 # A definer view's body runs under an identity named after the view's owner
 # that carries no token. For a reader who is not the owner, Trino checks that
 # body with CreateViewWith* operations; a real CREATE VIEW sends the same

@@ -410,6 +410,63 @@ test_broken_table_filtered_from_batches if {
 		with data.rules as rules_doc
 }
 
+# --- Metadata tables and table_changes. ---
+
+test_protected_metadata_tables_refused if {
+	every name in ["orders$files", "ORDERS$Partitions", "orders$entries", "broken$snapshots", "customers$all_files"] {
+		trino.deny == {"a protected table's metadata tables are not readable"} with input as table_check("SelectFromColumns", lake_table("sales", name))
+			with data.rules as rules_doc
+	}
+	not trino.allow with input as table_check("SelectFromColumns", lake_table("SALES", "Orders$files")) with data.rules as rules_doc
+}
+
+test_metadata_tables_of_open_tables_allowed if {
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "open$files")) with data.rules as rules_doc
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "orders")) with data.rules as rules_doc
+	trino.allow with input as table_check("SelectFromColumns", {"catalogName": "tpch", "schemaName": "sales", "tableName": "orders$files"})
+		with data.rules as rules_doc
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "orders$files"))
+}
+
+# The base is the name before the last "$": a protected table whose own name
+# holds one keeps its metadata tables refused, and its own name is not read
+# as a metadata table of another.
+test_metadata_table_base_is_before_last_dollar if {
+	doc := object.union(rules_doc, {"tables": {"sales": {"we$ird": {"filters": [{"expression": "true", "all_readers": true}]}}}})
+	not trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "we$ird$files")) with data.rules as doc
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "we$ird")) with data.rules as doc
+	trino.allow with input as table_check("SelectFromColumns", lake_table("sales", "we$other")) with data.rules as doc
+}
+
+test_metadata_tables_filtered_from_batches if {
+	trino.batch == {1} with input as filter("FilterTables", [
+		{"table": lake_table("sales", "orders$files")},
+		{"table": lake_table("sales", "open$files")},
+	])
+		with data.rules as rules_doc
+	columns := {"table": object.union(lake_table("sales", "orders$partitions"), {"columns": ["partition", "record_count"]})}
+	trino.batch == set() with input as filter("FilterColumns", [columns]) with data.rules as rules_doc
+}
+
+table_function(catalog, name) := {
+	"context": {"identity": {"user": "alice", "groups": []}},
+	"action": {"operation": "ExecuteTableFunction", "resource": {"function": {"catalogName": catalog, "schemaName": "system", "functionName": name}}},
+}
+
+test_table_changes_refused_while_rules_exist if {
+	trino.deny == {"table_changes is not available while access rules exist"} with input as table_function("lakehouse", "table_changes")
+		with data.rules as rules_doc
+	not trino.allow with input as table_function("lakehouse", "TABLE_CHANGES") with data.rules as rules_doc
+}
+
+test_table_changes_allowed_without_rules if {
+	trino.allow with input as table_function("lakehouse", "table_changes")
+		with data.rules as {"revision": rules_doc.revision, "salt_key": salt_key, "tables": {}}
+	trino.allow with input as table_function("lakehouse", "table_changes")
+	trino.allow with input as table_function("lakehouse", "other") with data.rules as rules_doc
+	trino.allow with input as table_function("tpch", "table_changes") with data.rules as rules_doc
+}
+
 # --- Definer views. ---
 
 test_definer_view_body_without_token_refused if {
