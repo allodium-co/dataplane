@@ -43,6 +43,40 @@ deny contains "writing system information is not allowed" if {
 	input.action.operation == "WriteSystemInformation"
 }
 
+# A query's text is data: its literals can be values a rule hides from
+# another reader, written by a user the rule leaves unrestricted. Trino's
+# `default` access control lets anyone see every user's queries, through
+# system.runtime.queries and the query API, and kill them; here a user sees
+# and kills only their own. Trino sends the owner as resource.user; a check
+# without one is refused, since it can't be shown to be the user's own.
+deny contains "another user's queries are not visible" if {
+	input.action.operation in {"ViewQueryOwnedBy", "FilterViewQueryOwnedBy", "KillQueryOwnedBy"}
+	not owns_query
+}
+
+owns_query if input.action.resource.user.user == input.context.identity.user
+
+# Only the catalogs the agent configures are open: the lakehouse, the tpch
+# sample data, and Trino's own system catalog. The Trino image ships more
+# (memory, jmx, tpcds) that stay loaded beside them. memory in particular is
+# a store inside the warehouse, outside every Polaris grant, where whatever one
+# user writes every other user can read. A check without a catalog name is
+# refused, since it can't be shown to be one of these.
+deny contains "the catalog is not available" if {
+	input.action.operation in {"AccessCatalog", "FilterCatalogs"}
+	not open_catalog
+}
+
+open_catalog if input.action.resource.catalog.name in {rules_catalog, "tpch", "system"}
+
+# A catalog's properties choose its connector and what it reads, the local
+# disk or a store with the warehouse's credentials, beyond every rule here
+# and every Polaris grant. Warehouses manage catalogs statically, so Trino
+# refuses CREATE CATALOG anyway; this keeps it refused should that change.
+deny contains "catalogs are not managed through SQL" if {
+	input.action.operation in {"CreateCatalog", "DropCatalog"}
+}
+
 # A sidecar that has not received the rules (or received them without
 # tables) cannot tell a protected table from an open one, so it refuses
 # everything until it has them.

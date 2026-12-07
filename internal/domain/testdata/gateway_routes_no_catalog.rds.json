@@ -1,5 +1,5 @@
 {
-  "version_info": "94d5331636ddf8c7a0d72554d206005db85b4c71e803f8eecd8bc0242ac2ad5e",
+  "version_info": "8faadbe72b9010d542400ef48753bb0ba98b17efa81c030f771456b5350de6bb",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -13,7 +13,35 @@
           "routes": [
             {
               "match": {
-                "prefix": "/"
+                "safe_regex": {
+                  "regex": ".*;.*"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
+            {
+              "match": {
+                "path": "/v1/statement"
+              },
+              "route": {
+                "cluster": "wh-w1",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "prefix": "/v1/statement/"
+              },
+              "route": {
+                "cluster": "wh-w1",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/v1/info"
               },
               "route": {
                 "cluster": "wh-w1",
@@ -45,7 +73,35 @@
           "routes": [
             {
               "match": {
-                "prefix": "/"
+                "safe_regex": {
+                  "regex": ".*;.*"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
+            {
+              "match": {
+                "path": "/v1/statement"
+              },
+              "route": {
+                "cluster": "wh-w2",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "prefix": "/v1/statement/"
+              },
+              "route": {
+                "cluster": "wh-w2",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/v1/info"
               },
               "route": {
                 "cluster": "wh-w2",

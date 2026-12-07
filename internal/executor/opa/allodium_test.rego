@@ -18,7 +18,6 @@ op(operation) := {
 
 ordinary_operations := [
 	"ExecuteQuery",
-	"AccessCatalog",
 	"SelectFromColumns",
 	"CreateTable",
 	"InsertIntoTable",
@@ -30,8 +29,6 @@ ordinary_operations := [
 	"ShowColumns",
 	"SetSystemSessionProperty",
 	"SetCatalogSessionProperty",
-	"KillQueryOwnedBy",
-	"ViewQueryOwnedBy",
 	"ReadSystemInformation",
 	"ExecuteFunction",
 	"CreateViewWithSelectFromColumns",
@@ -64,6 +61,67 @@ test_write_system_information_denied if {
 	trino.deny == {"writing system information is not allowed"} with input as op("WriteSystemInformation") with data.rules as open_rules
 }
 
+# --- Queries and catalogs. ---
+
+query_owned_by(operation, owner) := object.union(op(operation), {"action": {"resource": {"user": {"user": owner, "groups": []}}}})
+
+query_operations := ["ViewQueryOwnedBy", "FilterViewQueryOwnedBy", "KillQueryOwnedBy"]
+
+test_own_queries_allowed if {
+	every operation in query_operations {
+		trino.allow with input as query_owned_by(operation, "alice") with data.rules as open_rules
+	}
+}
+
+test_other_users_queries_refused if {
+	every operation in query_operations {
+		trino.deny == {"another user's queries are not visible"} with input as query_owned_by(operation, "bob") with data.rules as open_rules
+		not trino.allow with input as query_owned_by(operation, "ALICE") with data.rules as open_rules
+		not trino.allow with input as op(operation) with data.rules as open_rules
+	}
+}
+
+test_other_users_queries_filtered_from_batches if {
+	trino.batch == {0, 2} with input as filter("FilterViewQueryOwnedBy", [
+		{"user": {"user": "alice", "groups": []}},
+		{"user": {"user": "bob", "groups": []}},
+		{"user": {"user": "alice", "groups": ["x"]}},
+	])
+		with data.rules as open_rules
+}
+
+catalog_check(operation, name) := object.union(op(operation), {"action": {"resource": {"catalog": {"name": name}}}})
+
+test_configured_catalogs_open if {
+	every name in ["lakehouse", "tpch", "system"] {
+		trino.allow with input as catalog_check("AccessCatalog", name) with data.rules as open_rules
+	}
+}
+
+test_other_catalogs_refused if {
+	every name in ["memory", "jmx", "tpcds", "LAKEHOUSE"] {
+		trino.deny == {"the catalog is not available"} with input as catalog_check("AccessCatalog", name) with data.rules as open_rules
+	}
+	not trino.allow with input as op("AccessCatalog") with data.rules as open_rules
+}
+
+test_other_catalogs_filtered_from_batches if {
+	trino.batch == {0, 2} with input as filter("FilterCatalogs", [
+		{"catalog": {"name": "lakehouse"}},
+		{"catalog": {"name": "memory"}},
+		{"catalog": {"name": "system"}},
+		{"catalog": {"name": "jmx"}},
+	])
+		with data.rules as open_rules
+}
+
+test_catalog_management_refused if {
+	every operation in ["CreateCatalog", "DropCatalog"] {
+		trino.deny == {"catalogs are not managed through SQL"} with input as object.union(op(operation), {"action": {"resource": {"catalog": "evil"}}})
+			with data.rules as open_rules
+	}
+}
+
 # allow is always a boolean, even for an input Trino would never send.
 test_allow_defined_for_empty_input if {
 	trino.allow == true with input as {} with data.rules as open_rules
@@ -89,9 +147,9 @@ filter(operation, resources) := {
 
 test_batch_filter_catalogs_returns_all if {
 	trino.batch == {0, 1, 2} with input as filter("FilterCatalogs", [
-		{"catalog": {"name": "lake"}},
+		{"catalog": {"name": "lakehouse"}},
 		{"catalog": {"name": "system"}},
-		{"catalog": {"name": "other"}},
+		{"catalog": {"name": "tpch"}},
 	])
 		with data.rules as open_rules
 }
