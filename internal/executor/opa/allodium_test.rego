@@ -670,6 +670,8 @@ table_function(catalog, name) := {
 test_table_changes_refused_while_rules_exist if {
 	trino.deny == {"table_changes is not available while access rules exist"} with input as table_function("lakehouse", "table_changes")
 		with data.rules as rules_doc
+	not trino.allow with input as json.patch(table_function("lakehouse", "table_changes"), [{"op": "replace", "path": "/action/operation", "value": "ExecuteTableFunction"}])
+		with data.rules as rules_doc
 	not trino.allow with input as table_function("lakehouse", "TABLE_CHANGES") with data.rules as rules_doc
 }
 

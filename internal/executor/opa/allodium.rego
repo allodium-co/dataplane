@@ -126,11 +126,12 @@ deny contains "allow_unsafe_pushdown would disable the guard that keeps a reader
 
 # Iceberg's table_changes table function returns a table's changed rows,
 # with no row filter or mask applied. Trino checks a table function as
-# ExecuteFunction on the function's name, never the table it reads, so the
+# ExecuteFunction on the function's name, never the table it reads (a newer
+# plugin might send ExecuteTableFunction, which is matched too), so the
 # policy can't tell a protected table from an open one and refuses it while
 # the catalog has any rules.
 deny contains "table_changes is not available while access rules exist" if {
-	input.action.operation == "ExecuteFunction"
+	input.action.operation in {"ExecuteFunction", "ExecuteTableFunction"}
 	function := input.action.resource.function
 	function.catalogName == rules_catalog
 	lower(function.functionName) == "table_changes"

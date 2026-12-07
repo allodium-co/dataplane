@@ -350,7 +350,7 @@ func TestLongPoll(t *testing.T) {
 		}
 	})
 
-	t.Run("past the waiter cap, answered at once", func(t *testing.T) {
+	t.Run("past the waiter cap, answered at once without long polling", func(t *testing.T) {
 		c := builtCache(t, &fakeSource{recs: euFilter})
 		h := NewHandler(HandlerConfig{Cache: c, Auth: acceptAll{}, MaxWaiters: 2})
 		cur, _ := c.current()
@@ -359,8 +359,16 @@ func TestLongPoll(t *testing.T) {
 		held := []<-chan longPoll{startPoll(ctx, h, cur.etag, prefer), startPoll(ctx, h, cur.etag, prefer)}
 		waitForWaiters(t, h, 2)
 		p := awaitPoll(t, startPoll(t.Context(), h, cur.etag, prefer))
-		if p.rec.Code != http.StatusNotModified || p.took > 2*time.Second {
-			t.Fatalf("status = %d after %s, want 304 at once", p.rec.Code, p.took)
+		// A 200 without the long-polling content type, so OPA falls back to
+		// its polling delay instead of asking again at once.
+		if p.rec.Code != http.StatusOK || p.took > 2*time.Second {
+			t.Fatalf("status = %d after %s, want 200 at once", p.rec.Code, p.took)
+		}
+		if ct := p.rec.Header().Get("Content-Type"); ct != "application/gzip" {
+			t.Fatalf("Content-Type = %q, want application/gzip", ct)
+		}
+		if p.rec.Body.Len() == 0 || p.rec.Header().Get("ETag") != cur.etag {
+			t.Fatalf("body %d bytes, ETag %q, want the current bundle %q", p.rec.Body.Len(), p.rec.Header().Get("ETag"), cur.etag)
 		}
 		waitForWaiters(t, h, 2)
 		cancel()

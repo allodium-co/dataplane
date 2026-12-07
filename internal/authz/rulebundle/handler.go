@@ -104,7 +104,12 @@ func (h *handler) serveBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	inm := r.Header.Get("If-None-Match")
 	if wait := preferredWait(r.Header.Get("Prefer")); wait > 0 && matches(inm, s.etag) {
-		s = h.hold(r.Context(), s, changed, wait)
+		held, ok := h.hold(r.Context(), s, changed, wait)
+		if !ok {
+			writeWithoutLongPoll(w, s)
+			return
+		}
+		s = held
 	}
 	write(w, s, inm)
 }
@@ -127,11 +132,12 @@ func (h *handler) authenticate(w http.ResponseWriter, r *http.Request) bool {
 
 // hold waits until a new bundle replaces s, wait passes, the request ends
 // or the refresher stops, as it does when the server shuts down, and
-// returns the bundle then served. Past the waiter cap it returns s at once.
-func (h *handler) hold(ctx context.Context, s *snapshot, changed <-chan struct{}, wait time.Duration) *snapshot {
+// returns the bundle then served. Past the waiter cap it holds nothing and
+// reports false.
+func (h *handler) hold(ctx context.Context, s *snapshot, changed <-chan struct{}, wait time.Duration) (*snapshot, bool) {
 	if h.waiters.Add(1) > h.maxWaiters {
 		h.waiters.Add(-1)
-		return s
+		return s, false
 	}
 	defer h.waiters.Add(-1)
 	timer := time.NewTimer(wait)
@@ -139,12 +145,27 @@ func (h *handler) hold(ctx context.Context, s *snapshot, changed <-chan struct{}
 	select {
 	case <-changed:
 		next, _ := h.cache.current()
-		return next
+		return next, true
 	case <-timer.C:
 	case <-ctx.Done():
 	case <-h.cache.stopped:
 	}
-	return s
+	return s, true
+}
+
+// writeWithoutLongPoll answers a long poll the server has no room to hold
+// with the bundle itself, typed as a plain gzip archive. A 304 would not
+// do: OPA keeps long polling after one and asks again at once, so every
+// sidecar past the cap would spin against the verifier. A 200 without the
+// long-polling content type turns long polling off for that sidecar, which
+// then waits its own polling delay (1 to 5 s) and turns it back on with the
+// next 200 that carries the type.
+func writeWithoutLongPoll(w http.ResponseWriter, s *snapshot) {
+	w.Header().Set("ETag", s.etag)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Length", strconv.Itoa(len(s.body)))
+	_, _ = w.Write(s.body)
 }
 
 // write answers with s, or 304 when the caller already holds it.

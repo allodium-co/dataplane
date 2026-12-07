@@ -44,6 +44,11 @@ control-plane credential.
   compute namespace) that let Spark drivers, which run your users' code,
   create only Spark executor pods: no API token, no Secrets, no host access,
   and nothing that could pass as the gateway.
+- A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
+  namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
+  and nothing else. The gateway uses them to check the token each warehouse
+  presents when it fetches its access rules. The warehouses run as a
+  ServiceAccount, `allodium-warehouse`, that holds no permissions.
 - A PriorityClass `allodium-spark-executor.<compute namespace>`
   (cluster-scoped, value 0, never preempts other pods, not a global default)
   that every Spark executor must carry, and a ResourceQuota in the compute
@@ -92,8 +97,11 @@ filesystem dependency on anything outside itself.
   On an older cluster Helm refuses the compute release, so the apply fails
   before anything runs, rather than running Spark without the policy.
 - The credentials Terraform's Helm and Kubernetes providers use must be able
-  to create namespaces and ValidatingAdmissionPolicies and their bindings, all
-  cluster-scoped.
+  to create namespaces, ValidatingAdmissionPolicies and their bindings, and
+  ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
+  gateway's role, Kubernetes also requires those credentials to hold what it
+  grants (`create` on `tokenreviews.authentication.k8s.io`), or the `bind`
+  verb on it.
 - The credentials the Kubernetes provider uses must be able to list
   `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
   CRD schema check (see "Cluster CRDs and upgrades" below).
