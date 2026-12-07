@@ -664,7 +664,7 @@ test_metadata_tables_filtered_from_batches if {
 
 table_function(catalog, name) := {
 	"context": {"identity": {"user": "alice", "groups": []}},
-	"action": {"operation": "ExecuteTableFunction", "resource": {"function": {"catalogName": catalog, "schemaName": "system", "functionName": name}}},
+	"action": {"operation": "ExecuteFunction", "resource": {"function": {"catalogName": catalog, "schemaName": "system", "functionName": name}}},
 }
 
 test_table_changes_refused_while_rules_exist if {
