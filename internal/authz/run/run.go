@@ -138,14 +138,15 @@ const (
 	activityIdleTimeout    = 60 * time.Second
 	activityMaxHeaderBytes = 8 << 10
 
-	// The rule bundle's clients are the warehouses' policy sidecars,
-	// polling with a bodiless GET every few seconds; the answer is read
-	// from Postgres. ruleBundleTimeout bounds that answer, outlasting the
-	// store's connect and statement timeouts, and cancels it past them, so
-	// a pool waiting on a hung Postgres answers 503 and the sidecar keeps
-	// the bundle it has. The write timeout outlasts it, so the 503 is
-	// written rather than the connection dropped.
-	ruleBundleTimeout        = 20 * time.Second
+	// The rule bundle's clients are the warehouses' policy sidecars, long
+	// polling with a bodiless GET that is held for up to rulebundle.MaxWait
+	// and answered from memory, after at most one bounded TokenReview.
+	// ruleBundleTimeout outlasts the longest hold and a review, and cancels
+	// a request past them; the write timeout outlasts it in turn, so even
+	// that request's 503 is written rather than its connection dropped. The
+	// read timeout bounds only reading the request: a held request's
+	// context outlives it.
+	ruleBundleTimeout        = rulebundle.MaxWait + 15*time.Second
 	ruleBundleReadTimeout    = 5 * time.Second
 	ruleBundleWriteTimeout   = ruleBundleTimeout + 5*time.Second
 	ruleBundleIdleTimeout    = 60 * time.Second
@@ -179,10 +180,14 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // reachable either, and /readyz ignores it: its outage denies catalog
 // requests and fails the catalog list, groups and tool sign-in codes only,
 // and must not take warehouse routes out of service. The same holds for the
-// IdP's token endpoint and the kernel IdP route, and for Postgres when the
-// rules API is enabled: it is never dialled to start or to be ready, and its
-// outage fails rules requests and the rule bundle only, with 503, since the
-// verifier is the ext_authz of every browser request.
+// IdP's token endpoint and the kernel IdP route, for Postgres when the
+// rules API is enabled, and for the Kubernetes API when the rule bundle is:
+// neither is waited for to start or to be ready, since the verifier is the
+// ext_authz of every browser request. A Postgres outage fails rules
+// requests with 503 and leaves the rule bundle serving the last rules it
+// read, and a Kubernetes API outage fails only bundle requests from
+// warehouses not recently checked, with 503. An unusable rule bundle salt
+// key file stops it from starting.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -202,11 +207,7 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer closeRules()
-	catalogs, err := newCatalogs(checker, keys, cfg, ruleStore)
-	if err != nil {
-		return err
-	}
-	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
+	ep, err := newEndpoints(cfg, checker, keys, ruleStore)
 	if err != nil {
 		return err
 	}
@@ -216,8 +217,34 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	keys.Start(ctx)
 	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
-	ruleBundle := newRuleBundle(cfg.RuleBundle, ruleStore)
-	return serve(ctx, ls, checker, keys, stores.replay, catalogs, kernelIdP, activityapi.NewHandler(checker), ruleBundle)
+	defer ep.bundle.start(ctx)()
+	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activityapi.NewHandler(checker), ep.bundle.handler)
+}
+
+// endpoints are the HTTP handlers that are each served only when
+// configured: nil, or a zero ruleBundle, when off.
+type endpoints struct {
+	catalogs, kernelIdP http.Handler
+	bundle              ruleBundle
+}
+
+// newEndpoints builds the catalog list, the kernel IdP route and the rule
+// bundle, each as cfg configures it, sharing checker, keys and the rule
+// store.
+func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStore *rulestore.Store) (endpoints, error) {
+	catalogs, err := newCatalogs(checker, keys, cfg, ruleStore)
+	if err != nil {
+		return endpoints{}, err
+	}
+	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
+	if err != nil {
+		return endpoints{}, err
+	}
+	bundle, err := newRuleBundle(cfg.RuleBundle, ruleStore)
+	if err != nil {
+		return endpoints{}, err
+	}
+	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle}, nil
 }
 
 // valkeyStores are the replay store and the tool session store, on the
@@ -284,20 +311,61 @@ func rulesAPIStore(s *rulestore.Store) ruleapp.Store {
 	return ruleadapter.New(s)
 }
 
-// newRuleBundle builds the rule bundle when cfg enables it, and returns nil
-// otherwise. Without a rule store it serves a bundle with no rules, so the
-// warehouses' policy still loads. Nothing here reaches Postgres.
-func newRuleBundle(cfg RuleBundleConfig, store *rulestore.Store) http.Handler {
+// ruleBundle is the rule bundle's handler and the cache behind it; both
+// are nil when the bundle is off, and the cache when there is no rule
+// store.
+type ruleBundle struct {
+	handler http.Handler
+	cache   *rulebundle.Cache
+}
+
+// newRuleBundle builds the rule bundle when cfg enables it, reading the
+// salt key file, which must hold a secret. Without a rule store it refuses
+// every request: an empty bundle would tell the warehouses that no table
+// has rules. Nothing here reaches Postgres or the Kubernetes API.
+func newRuleBundle(cfg RuleBundleConfig, store *rulestore.Store) (ruleBundle, error) {
 	if !cfg.Enabled() {
-		return nil
+		return ruleBundle{}, nil
 	}
-	var src rulebundle.Source = rulebundle.NoRules{}
+	secret, err := rulebundle.ReadSaltSecret(cfg.SaltKeyFile)
+	if err != nil {
+		return ruleBundle{}, wrap("AUTHZ_RULE_BUNDLE_SALT_KEY_FILE", err)
+	}
+	var cache *rulebundle.Cache
 	if store != nil {
-		src = store
+		cache = rulebundle.NewCache(rulebundle.CacheConfig{Source: store, Catalog: cfg.Catalog, SaltKey: rulebundle.SaltKey(secret, cfg.Catalog)})
+		slog.Info("authz: rule bundle enabled", "catalog", cfg.Catalog)
+	} else {
+		slog.Error("authz: the rule bundle is enabled without the rule store (AUTHZ_RULES_DB_HOST): " +
+			"every bundle request is refused with 503, and the warehouses' policy refuses queries without a bundle")
 	}
-	slog.Info("authz: rule bundle enabled", "catalog", cfg.Catalog, "rule_store", store != nil)
-	h := rulebundle.NewHandler(src, cfg.Catalog, cfg.TokenFile, slog.Default())
-	return http.TimeoutHandler(h, ruleBundleTimeout, "rule bundle unavailable")
+	auth := rulebundle.NewAuthenticator(rulebundle.NewReviewer(rulebundle.ReviewerConfig{
+		APIServer:      cfg.APIServer,
+		CAFile:         cfg.APICAFile,
+		TokenFile:      cfg.APITokenFile,
+		Audience:       cfg.Audience,
+		ServiceAccount: cfg.ServiceAccount,
+	}), rulebundle.AuthenticatorConfig{})
+	h := rulebundle.NewHandler(rulebundle.HandlerConfig{Cache: cache, Auth: auth})
+	return ruleBundle{handler: http.TimeoutHandler(h, ruleBundleTimeout, "rule bundle unavailable"), cache: cache}, nil
+}
+
+// start runs the cache's refresher until ctx is done or stop is called;
+// stop returns once it has. Without a cache there is nothing to run.
+func (b ruleBundle) start(ctx context.Context) (stop func()) {
+	if b.cache == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.cache.Run(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // rulesSetup is the rules API's configuration and its store; store is nil

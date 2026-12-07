@@ -393,9 +393,9 @@ tests:
             name: GATEWAY_ACTIVITY_PORT
             value: "9295"
 
-  - it: names the gateway's rule bundle and its token Secret with gatewayDomain
+  - it: names the gateway's rule bundle and the coordinators' ServiceAccount with gatewayDomain
     # Coordinators' OPA sidecars poll the compute umbrella's gateway-rules
-    # Service with the token from its gateway-rule-bundle Secret.
+    # Service with a projected token of the account coordinators run as.
     set:
       gatewayDomain: dp.example.com
     asserts:
@@ -407,14 +407,19 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content:
+            name: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT
+            value: allodium-warehouse
+      # No shared bearer Secret any more: identity is the projected token.
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
             name: TRINO_RULE_BUNDLE_SECRET
-            value: gateway-rule-bundle
-      - contains:
+          any: true
+      - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: TRINO_RULE_BUNDLE_SECRET_KEY
-            value: token
-      # Names only: the agent never gets the token itself.
+          any: true
       - notExists:
           path: spec.template.spec.containers[*].env[?(@.valueFrom.secretKeyRef.name == "gateway-rule-bundle")]
 
@@ -423,8 +428,7 @@ tests:
       gatewayDomain: dp.example.com
       compute.trinoRuleBundle:
         url: http://rules.example.svc:9300
-        secretName: rules-token
-        secretKey: bearer
+        serviceAccount: custom-warehouse
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -434,17 +438,12 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].env
           content:
-            name: TRINO_RULE_BUNDLE_SECRET
-            value: rules-token
-      - contains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: TRINO_RULE_BUNDLE_SECRET_KEY
-            value: bearer
+            name: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT
+            value: custom-warehouse
 
   - it: names no rule bundle without gatewayDomain
-    # Only the gateway serves the rules; warehouses then start exactly as
-    # they would without access rules.
+    # Only the gateway serves the rules, so the agent starts coordinators
+    # without the bundle and their policy refuses every query.
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].env
@@ -454,22 +453,25 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].env
           content:
-            name: TRINO_RULE_BUNDLE_SECRET
-          any: true
-      - notContains:
-          path: spec.template.spec.containers[0].env
-          content:
-            name: TRINO_RULE_BUNDLE_SECRET_KEY
+            name: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT
           any: true
 
-  - it: refuses an empty rule bundle Secret name with gatewayDomain
-    # The agent requires all three or none.
+  - it: refuses an empty rule bundle URL with gatewayDomain
+    # The agent requires both or neither.
     set:
       gatewayDomain: dp.example.com
-      compute.trinoRuleBundle.secretName: ""
+      compute.trinoRuleBundle.url: ""
     asserts:
       - failedTemplate:
-          errorPattern: "compute.trinoRuleBundle.secretName must name"
+          errorPattern: "compute.trinoRuleBundle.url must name"
+
+  - it: refuses an empty coordinator ServiceAccount with gatewayDomain
+    set:
+      gatewayDomain: dp.example.com
+      compute.trinoRuleBundle.serviceAccount: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.trinoRuleBundle.serviceAccount must name"
 
   - it: XDS_PORT and the container port follow xdsPort
     set:

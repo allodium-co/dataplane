@@ -403,55 +403,7 @@ masks, in the access-rule store: a database of its own, `access_rules`, in
 the data plane's Postgres. A rule holds business values, such as the
 region a filter keeps or the expression a mask applies, so the rules and
 their history stay in the data plane: the agent never reads them and they
-never cross to the control plane.
-
-The warehouses enforce them. Each coordinator's OPA sidecar fetches its
-catalog's rules from the verifier every few seconds, as an OPA bundle, on
-a port of the verifier's own that no Ingress routes to. It authenticates
-with a bearer token generated once at install time, in a Secret of your
-compute namespace: the verifier mounts it, and each coordinator's OPA
-container, and no other container, mounts it by reference. The agent only
-names that Secret in the pods it creates: it has no RBAC on Secrets, so
-it never reads the token, though like anything that may create pods in
-the namespace it could mount it into one, as with the other Secrets it
-names. With the namespace lockdown on, a NetworkPolicy
-admits only warehouse coordinators to that port. The token proves "a
-warehouse of this data plane", not which one; every warehouse queries the
-same catalog, so each gets exactly that catalog's rules. A rule reaches
-Trino within seconds of being saved, with no restart. A coordinator that
-has never loaded the rules is not Ready, and its policy refuses every
-query until it has them; one that loses the verifier keeps the last rules
-it loaded. A stored rule that no longer parses makes its table refuse
-every query, never serve it unfiltered. Fetching the rules is the only
-thing that reads the store for the warehouses, so Postgres or the
-verifier being down never opens anything, and browser traffic doesn't
-depend on either.
-
-Trino applies the rules as each query's user. A table's row filters that
-apply to the user are combined with OR into one filter: one for all
-readers applies to everyone, and one for groups applies to members of any
-of them, read from the token's `groups`; a user to whom none applies sees
-no rows. A column's mask applies unless the user is in one of its
-exempt groups. The filter sees the column's original values and the mask
-applies afterwards, as the Iceberg specification requires. A filter that
-reads another table, such as an entitlements table joined on
-`current_user`, reads it with the user's own token, so each reader needs
-a Polaris grant on it, and Trino lets the user read that table directly
-too: give it a filter of its own (`user_email = current_user`), so that
-each reader sees only their own entitlement rows. The nine standard
-Iceberg masks are written as Trino SQL from the column's current type; a
-mask that no longer fits its column's type fails the query. A table with
-rules has its Iceberg metadata tables (`orders$files`, `orders$partitions`
-and the rest) refused, since they carry partition values and per-file
-column bounds no filter or mask reaches, and Iceberg's `table_changes`
-table function is refused while the catalog has any rules.
-
-The rules are enforced by the warehouses only. A Spark Connect cluster
-reads tables with the Spark principal and a bucket-wide key, and anyone
-whose Polaris grants let them load a table can read its files directly
-with the credentials Polaris vends: neither applies a row filter or a
-mask. A rule restricts what Trino returns; the Polaris grant still decides
-who may read the table at all. The workspace UI reads and changes them
+never cross to the control plane. The workspace UI reads and changes them
 at `catalog.<domain>`, through the gateway, which checks the token, its
 DPoP proof and the origin as for any catalog request. Only a caller whom
 Polaris, asked with the caller's own token, grants `CATALOG_MANAGE_ACCESS`
@@ -476,6 +428,91 @@ which types the expression against the table's columns without planning
 or running the query, and `WHERE false` guards it should it ever run. The
 token goes to that coordinator and nowhere else. Nothing new crosses to
 the control plane for any of this.
+
+The warehouses enforce the rules. Each coordinator's OPA sidecar holds
+its catalog's rules in memory and gets them from the verifier as an OPA
+bundle, on a port of the verifier's own that no Ingress routes to. It
+keeps one request open, and the verifier answers as soon as the rules
+change, so a saved rule reaches Trino within about a second, with no
+restart. The verifier reads the store at most once a second per replica,
+however many warehouses there are, and keeps serving the rules it last
+read if Postgres is down. Each coordinator proves which pod it is: it
+presents a ServiceAccount token that Kubernetes issues for that pod alone,
+for this purpose alone, valid for at most ten minutes and rotated by the
+kubelet, mounted only into the OPA container. The verifier asks your
+cluster's API server to check each token (a TokenReview) and accepts only
+a token of the warehouses' own ServiceAccount, `allodium-warehouse`,
+bound to a running pod. That ServiceAccount holds no permissions, and no
+Spark or tool pod can run as it. To ask, the verifier has a token of its
+own, mounted into it and not into Envoy, a cluster role that allows
+creating TokenReviews and nothing else, and egress to the API server's
+addresses (`api_server_cidrs`). No shared secret is involved. With the
+namespace lockdown on, a NetworkPolicy also admits only warehouse
+coordinators to the port. Every warehouse queries the same catalog, so
+each gets exactly that catalog's rules. The `sha-256-query-local` mask is
+salted per query from a key derived from a secret that only the verifier
+holds, not from any credential.
+
+The rules fail closed. A coordinator that has never loaded them is not
+Ready, and its policy refuses every query until it has them; so does one
+whose agent was installed without the setting that points it at the
+verifier, and a verifier without its rule store refuses to serve any
+rules rather than serve none. The verifier re-issues the rules every 20
+seconds, each copy valid for 60: a coordinator that loses the verifier
+keeps working on tables without rules, and refuses every query on a table
+with rules once its copy is a minute old. A stored rule that no longer
+parses makes its table refuse every query, never serve it unfiltered.
+Postgres, the verifier or the API server being down never opens
+anything, and browser traffic depends on none of them.
+
+Trino applies the rules as each query's user. A table's row filters that
+apply to the user are combined with OR into one filter: one for all
+readers applies to everyone, and one for groups applies to members of any
+of them, read from the token's `groups`, only from a token whose
+`preferred_username` is the query's user and whose signature uses one of
+the accepted algorithms. A user to whom none applies sees no rows. A
+filter that is exactly `true` for a user (a group the rule leaves
+unrestricted, such as your pipelines) means no filter at all for that
+user, so they can also update and merge into the table, which Trino
+refuses on a filtered table. A column's mask applies unless the user is in
+one of its exempt groups. The filter sees the column's original values
+and the mask applies afterwards, as the Iceberg specification requires. A
+filter that reads another table, such as an entitlements table, reads it
+with the user's own token, so each reader needs a Polaris grant on it, and
+Trino lets the user read that table directly too: give it a filter of its
+own (`user_email = current_user`), so that each reader sees only their
+own entitlement rows. Write such a filter as a correlated `EXISTS (SELECT
+1 FROM entitlements e WHERE e.region = orders.region AND e.user_email =
+current_user)`. The rules API refuses `IN (SELECT …)` and the other
+quantified subqueries: Trino plans them as a semi-join and runs a reader's
+own conditions below it, on the rows the filter hides, so a condition
+that fails, such as a cast, can show a hidden row's value in its error.
+The policy also refuses the session property `allow_unsafe_pushdown`,
+which would turn off the guard that keeps such conditions above the
+filter's join. The nine standard Iceberg masks are written as Trino SQL
+from the column's current type; a mask that no longer fits its column's
+type fails the query. A table with rules has its Iceberg metadata tables
+(`orders$files`, `orders$partitions` and the rest) refused, since they
+carry partition values and per-file column bounds no filter or mask
+reaches, and Iceberg's `table_changes` table function is refused while the
+catalog has any rules. Rules are attached to names, so Trino refuses
+renaming a table that has rules, renaming another table onto such a name,
+renaming a column of a table with masks, and renaming a schema that holds
+a table with rules.
+
+What the rules promise is which rows and values a query returns. A
+reader's own conditions that fail on a hidden row are kept from running on
+it, and we test those probes on every Trino version we ship, but a reader
+who can run arbitrary SQL may still infer facts about hidden rows through
+timing or statistics: `SHOW STATS` and `EXPLAIN` show table-wide
+statistics, and the filter and mask SQL itself, to anyone who may read the
+table. Treat a rule's text as visible to the readers it governs. The rules
+are enforced by the warehouses only. A Spark Connect cluster reads tables
+with the Spark principal and a bucket-wide key, and anyone whose Polaris
+grants let them load a table can read its files directly with the
+credentials Polaris vends: neither applies a row filter or a mask. A rule
+restricts what Trino returns; the Polaris grant still decides who may read
+the table at all.
 
 Spark runs your users' code, so it gets no way around the gateway either.
 A Spark Connect driver starts its own executor pods, and that is the only

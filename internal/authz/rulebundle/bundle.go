@@ -1,7 +1,11 @@
 // Package rulebundle serves one catalog's row filters and column masks to
-// the warehouses' OPA sidecars, as an OPA bundle the sidecars poll. The
+// the warehouses' OPA sidecars, as an OPA bundle the sidecars long poll. The
 // warehouse coordinator asks its sidecar, never the store, so the rules
-// reach Trino without the agent reading or carrying them.
+// reach Trino without the agent reading or carrying them. The bundle is
+// built from the store in the background and served from memory, issued
+// afresh often enough that a sidecar cut off from it stops trusting its
+// rules within a minute, and only to callers the Kubernetes API vouches
+// for as a warehouse coordinator's pod.
 //
 // The bundle holds what the policy needs to enforce and nothing else: per
 // table, each filter's expression and audience and each mask's replacement
@@ -22,8 +26,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/rules"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
@@ -33,10 +40,12 @@ import (
 // data.rules, and the bundle owns nothing else in OPA's data.
 const Root = "rules"
 
-// saltMessage is what the bundle token is the HMAC key of, to derive the
-// key of the sha-256-query-local mask. The policy and the bundle must agree
-// on it, so it must not change once shipped.
-const saltMessage = "allodium sha-256-query-local"
+// saltMessage, followed by the catalog's name, is what the salt secret is
+// the HMAC key of, to derive the key of the sha-256-query-local mask. The
+// NUL ends the fixed part, and the catalog gives each catalog its own key
+// from one secret. Changing either changes every masked value users see,
+// so neither may change once shipped.
+const saltMessage = "allodium sha-256-query-local\x00"
 
 // The bundle's two files, at the paths `opa build` writes them to.
 const (
@@ -47,11 +56,16 @@ const (
 // Document is the bundle's data at data.rules.
 type Document struct {
 	// Revision is the lower-case hex SHA-256 of the canonical JSON of
-	// SaltKey and Tables, so it changes exactly when what the policy reads
-	// does.
+	// SaltKey, Tables and ValidUntil, so it changes exactly when what the
+	// policy reads does.
 	Revision string `json:"revision"`
-	// SaltKey is the lower-case hex HMAC-SHA256 of saltMessage under the
-	// bundle token.
+	// ValidUntil is when the policy stops trusting this document, in Unix
+	// nanoseconds, the unit of OPA's time.now_ns. Past it, a table with
+	// rules is refused rather than served under rules that may since have
+	// changed.
+	ValidUntil int64 `json:"valid_until"`
+	// SaltKey is the catalog's key for the sha-256-query-local mask; see
+	// the SaltKey function.
 	SaltKey string `json:"salt_key"`
 	// Tables is keyed by schema, the lower-cased namespace joined with ".",
 	// then by the lower-cased table name.
@@ -81,29 +95,54 @@ type Mask struct {
 	UnmaskedFor []string `json:"unmasked_for"`
 }
 
-// Build is the document for a catalog's stored records under the bundle
-// token. Filters are ordered by rule ID, so the revision does not move with
-// the order the store returns rows in.
-func Build(records []rulestore.Record, token []byte) Document {
-	doc := Document{SaltKey: saltKey(token), Tables: tablesOf(records)}
+// Build is the document for a catalog's stored records under saltKey,
+// valid until validUntil. Filters are ordered by rule ID, so the revision
+// does not move with the order the store returns rows in.
+func Build(records []rulestore.Record, saltKey string, validUntil time.Time) Document {
+	doc := Document{ValidUntil: validUntil.UnixNano(), SaltKey: saltKey, Tables: tablesOf(records)}
 	doc.Revision = revision(doc)
 	return doc
 }
 
-func saltKey(token []byte) string {
-	mac := hmac.New(sha256.New, token)
-	mac.Write([]byte(saltMessage))
+// SaltKey is the lower-case hex HMAC-SHA256, under secret, of saltMessage
+// followed by catalog. The secret is the verifier's alone and is never a
+// credential, so nothing a warehouse holds lets anyone recompute the key a
+// masked value hides behind.
+func SaltKey(secret []byte, catalog string) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(saltMessage + catalog))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// errEmptySalt is ReadSaltSecret's refusal of a file with nothing in it.
+var errEmptySalt = errors.New("holds no salt secret")
+
+// ReadSaltSecret reads the salt secret from path, without surrounding
+// whitespace. An empty secret is refused: every catalog's key would then be
+// public. The error never holds the file's contents or its path, only why.
+func ReadSaltSecret(path string) ([]byte, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // the path is the deployment's own mount, not request input
+	if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
+		return nil, fmt.Errorf("cannot read it: %w", pe.Err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if b = bytes.TrimSpace(b); len(b) == 0 {
+		return nil, errEmptySalt
+	}
+	return b, nil
+}
+
 // revision hashes everything in doc but the revision itself. Go encodes
-// struct fields in order and map keys sorted, so equal documents always
-// hash alike.
+// struct fields in order, here the keys' sorted order, and map keys sorted,
+// so equal documents always hash alike.
 func revision(doc Document) string {
 	sum := sha256.Sum256(marshal(struct {
-		SaltKey string                      `json:"salt_key"`
-		Tables  map[string]map[string]Table `json:"tables"`
-	}{doc.SaltKey, doc.Tables}))
+		SaltKey    string                      `json:"salt_key"`
+		Tables     map[string]map[string]Table `json:"tables"`
+		ValidUntil int64                       `json:"valid_until"`
+	}{doc.SaltKey, doc.Tables, doc.ValidUntil}))
 	return hex.EncodeToString(sum[:])
 }
 

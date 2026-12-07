@@ -61,28 +61,44 @@ const (
 	// Neither exists without a rule bundle configured.
 	whOPAConfigKey  = "opa-config.yaml"
 	whOPAConfigFile = "/etc/opa/policy/config.yaml"
-	// whRuleBundleVolume is the Secret volume holding the token the sidecar
-	// presents to the rule bundle endpoint, mounted at whRuleBundleDir in the
-	// opa container only, so trino and the init containers never see it.
+	// whRuleBundleVolume is the projected volume of the ServiceAccount token
+	// the sidecar presents to the rule bundle endpoint, mounted at
+	// whRuleBundleDir in the opa container only, so trino and the init
+	// containers never see it.
 	whRuleBundleVolume    = "rule-bundle-token"
 	whRuleBundleDir       = "/var/run/allodium/rule-bundle"
 	whRuleBundleTokenFile = whRuleBundleDir + "/token"
-	// whRuleBundleTokenMode is the token file's mode. The kubelet writes a
-	// Secret's files owned by root and the pod sets no fsGroup, so the
-	// non-root OPA container can read the token only through the "other"
-	// bits. World-readable exposes nothing more: only the opa container
-	// mounts the volume, and that container runs OPA alone.
+	// whRuleBundleAudience is the token's audience, the one the verifier's
+	// TokenReview requires. The API server accepts no token issued for
+	// another audience, so this one is worth nothing against the Kubernetes
+	// API.
+	whRuleBundleAudience = "allodium-rule-bundle"
+	// whRuleBundleTokenSeconds is the token's lifetime, the shortest the API
+	// server issues. The kubelet replaces the file before it expires and OPA
+	// re-reads it on every request, so rotation needs no restart.
+	whRuleBundleTokenSeconds = 600
+	// whRuleBundleTokenMode is the token file's mode. The pod sets no
+	// runAsUser or fsGroup, so the kubelet writes the file owned by root and
+	// the non-root OPA container can read it only through the "other" bits.
+	// World-readable exposes nothing more: only the opa container mounts the
+	// volume, and that container runs OPA alone. Nothing writes the token
+	// but the kubelet, so no write bit is set.
 	whRuleBundleTokenMode = 0o444
 )
 
 // whOPAConfigFormat is the sidecar's config file once a rule bundle is
-// configured, with the endpoint's URL as its one parameter: poll the rules
-// bundle every 2 to 5 seconds, presenting the token, which OPA reads from
-// the file on every request, so a rotated Secret takes effect without a
-// restart. Bundles are never persisted: the root filesystem is read-only,
-// and a restarted sidecar is not Ready, and the policy refuses every query,
-// until it has fetched the rules again. No decision_logs, status or
-// discovery section is set, so OPA sends nothing anywhere.
+// configured, with the endpoint's URL as its one parameter. OPA long-polls
+// the rules bundle: each request waits at the verifier for up to 30 seconds
+// and is answered as soon as the rules change, so a changed rule reaches the
+// sidecar without waiting for a poll. After a failed request, or when the
+// verifier does not answer in long-polling mode, OPA tries again within 1 to
+// 5 seconds. Every request presents the projected ServiceAccount token,
+// which OPA reads from the file each time, so the kubelet's refreshed token
+// takes effect without a restart. Bundles are never persisted: the root
+// filesystem is read-only, and a restarted sidecar is not Ready, and the
+// policy refuses every query, until it has fetched the rules again. No
+// decision_logs, status or discovery section is set, so OPA sends nothing
+// anywhere.
 const whOPAConfigFormat = `services:
   verifier:
     url: %s
@@ -94,8 +110,9 @@ bundles:
     service: verifier
     resource: /v1/rule-bundle
     polling:
-      min_delay_seconds: 2
+      min_delay_seconds: 1
       max_delay_seconds: 5
+      long_polling_timeout_seconds: 30
 `
 
 // whOPADecisionBase is the sidecar's data API path for the policy's package,
@@ -117,13 +134,16 @@ const whOPADecisionBase = "http://" + whOPAAddr + "/v1/data/allodium/trino/"
 // one edits it per warehouse.
 //
 // What a user sees of a table they may read is narrowed by the customer's
-// access rules, row filters and column masks, when Config.TrinoRuleBundle is
-// set: the sidecar pulls them from the gateway's verifier as a bundle, and
-// Trino asks for them through the row-filter and column-mask URIs. The rules
-// are data for the fixed policy, never policy, and they travel only from the
-// verifier to the sidecar, inside the data plane; the agent renders where to
-// fetch them and never reads them. Without the setting the policy has no
-// rules to apply.
+// access rules, row filters and column masks: the sidecar pulls them from
+// the gateway's verifier as a bundle, where Config.TrinoRuleBundle names,
+// and Trino asks for them through the row-filter and column-mask URIs. The
+// sidecar proves it runs in a coordinator pod with a projected token of the
+// coordinator's ServiceAccount, mounted into the opa container only; no
+// Secret reaches it. The rules are data for the fixed policy, never policy,
+// and they travel only from the verifier to the sidecar, inside the data
+// plane; the agent renders where to fetch them and never reads them. The
+// policy requires the rules, so without the setting, with no bundle to
+// load, it refuses every query.
 //
 // The sidecar listens on the pod's loopback, so nothing outside the
 // coordinator pod can query it or read a decision. Trino forwards the extra
@@ -140,10 +160,10 @@ const whOPADecisionBase = "http://" + whOPAAddr + "/v1/data/allodium/trino/"
 //
 // It fails closed: the plugin refuses any operation it cannot get a decision
 // for, so with the sidecar down queries fail rather than run unchecked, and
-// the coordinator pod is not Ready without the sidecar. With a rule bundle
-// configured, a sidecar that has not loaded the rules denies every check, so
-// no query runs without the filters and masks it is owed, and the pod is not
-// Ready until the rules are loaded.
+// the coordinator pod is not Ready without the sidecar. A sidecar that has
+// not loaded the rules denies every check, so no query runs without the
+// filters and masks it is owed, and with a rule bundle configured the pod is
+// not Ready until the rules are loaded.
 //
 // Coordinator only: access control is checked where queries are analysed, and
 // workers analyse none.
@@ -178,18 +198,15 @@ type whOPAIdentity struct {
 }
 
 // whOPAData renders the sidecar's data document: {"identity": …} with auth on,
-// {} with it off, and "ruleBundle": true beside either when the sidecar pulls
-// a rule bundle, which tells the policy the rules must be loaded before it
-// allows anything. The static keys are the vetted PKIX PEMs Trino mounts,
-// keyed by kid, never the raw JWKS from config. json.Marshal sorts the key
-// map and keeps the struct's field order, so the document is byte-stable and
-// does not churn warehouseConfigHash.
-func whOPAData(auth warehouseAuth, ruleBundle bool) string {
+// {} with it off. It never carries the rules, which come from the bundle
+// alone. The static keys are the vetted PKIX PEMs Trino mounts, keyed by
+// kid, never the raw JWKS from config. json.Marshal sorts the key map and
+// keeps the struct's field order, so the document is byte-stable and does
+// not churn warehouseConfigHash.
+func whOPAData(auth warehouseAuth) string {
 	var doc struct {
-		Identity   *whOPAIdentity `json:"identity,omitempty"`
-		RuleBundle bool           `json:"ruleBundle,omitempty"`
+		Identity *whOPAIdentity `json:"identity,omitempty"`
 	}
-	doc.RuleBundle = ruleBundle
 	if auth.enabled {
 		doc.Identity = &whOPAIdentity{
 			Issuer:   auth.issuer,
@@ -199,7 +216,7 @@ func whOPAData(auth warehouseAuth, ruleBundle bool) string {
 			CAFile:   auth.trino.JWKSTrustStorePath,
 		}
 	}
-	// Strings, a bool and a string map always encode.
+	// Strings and a string map always encode.
 	b, _ := json.Marshal(doc)
 	return string(b)
 }
@@ -225,7 +242,7 @@ func (e *Executor) whCoordOPAData(auth warehouseAuth) map[string]string {
 	data := map[string]string{
 		whOPAPolicyKey: whOPAPolicy,
 		whOPAAuthzKey:  whOPAAuthzPolicy,
-		whOPADataKey:   whOPAData(auth, bundle.configured()),
+		whOPADataKey:   whOPAData(auth),
 	}
 	if bundle.configured() {
 		data[whOPAConfigKey] = whOPAConfig(bundle.URL)
@@ -245,7 +262,7 @@ func whOPAConfig(bundleURL string) string {
 
 // whOPAMounts is the sidecar's mounts of its policies and data from the
 // warehouse ConfigMap and, with a rule bundle configured, of its config file
-// and the bundle token's Secret volume.
+// and the projected token's volume.
 func (e *Executor) whOPAMounts() []map[string]any {
 	mounts := []map[string]any{
 		{"name": "config", "mountPath": whOPAPolicyFile, "subPath": whOPAPolicyKey},
@@ -262,22 +279,38 @@ func (e *Executor) whOPAMounts() []map[string]any {
 }
 
 // whRuleBundleVolumes is the coordinator pod's volume of the rule bundle
-// token, none when no rule bundle is configured. Only the configured key is
-// projected, as the file token, so nothing else in the Secret reaches the
-// pod; the agent names the Secret and never reads it.
+// token, none when no rule bundle is configured: a token the kubelet issues
+// for the pod's ServiceAccount, bound to the pod and valid only for the
+// verifier's audience, as the file token. The agent names the audience and
+// never sees the token.
 func (e *Executor) whRuleBundleVolumes() []map[string]any {
-	bundle := e.cfg.TrinoRuleBundle
-	if !bundle.configured() {
+	if !e.cfg.TrinoRuleBundle.configured() {
 		return nil
 	}
 	return []map[string]any{{
 		"name": whRuleBundleVolume,
-		"secret": map[string]any{
-			"secretName":  bundle.SecretName,
-			"items":       []map[string]any{{"key": bundle.SecretKey, "path": "token"}},
+		"projected": map[string]any{
 			"defaultMode": whRuleBundleTokenMode,
+			"sources": []map[string]any{{
+				"serviceAccountToken": map[string]any{
+					"audience":          whRuleBundleAudience,
+					"expirationSeconds": whRuleBundleTokenSeconds,
+					"path":              "token",
+				},
+			}},
 		},
 	}}
+}
+
+// whCoordServiceAccount is the ServiceAccount the coordinator pod runs as so
+// the kubelet can issue the sidecar's token for it, and empty, the
+// namespace's default, when no rule bundle is configured. The chart creates
+// it without any RBAC binding.
+func (e *Executor) whCoordServiceAccount() string {
+	if !e.cfg.TrinoRuleBundle.configured() {
+		return ""
+	}
+	return e.cfg.TrinoRuleBundle.ServiceAccount
 }
 
 // whOPAArgs is the sidecar's command line. The config file, when there is
@@ -323,9 +356,13 @@ func (e *Executor) whOPAReadyPath() string {
 // --log-level=error and no decision-log config mean OPA never logs a request
 // body, each of which carries the user's token. Telemetry is off; the pod's
 // egress is default-deny, and the verifier, in the same namespace, is the one
-// place a configured rule bundle has it connect to. It gets no env. The one
-// Secret that reaches it is the rule bundle token, when a rule bundle is
-// configured, and no other container of the pod mounts it.
+// place a configured rule bundle has it connect to. It gets no env, and no
+// Secret reaches it. With a rule bundle configured it alone mounts the
+// projected token of the coordinator's ServiceAccount, valid only for the
+// verifier's audience, which the verifier checks to know a request comes
+// from a coordinator pod; no other container of the pod mounts it, and no
+// Kubernetes API token is mounted at all. It holds the tenant's rules in
+// memory, which is what its memory request is sized for.
 func (e *Executor) whOPAContainer(mounts []map[string]any) map[string]any {
 	health := map[string]any{"path": "/health", "port": whOPADiagPortName}
 	ready := map[string]any{"path": e.whOPAReadyPath(), "port": whOPADiagPortName}
@@ -337,7 +374,9 @@ func (e *Executor) whOPAContainer(mounts []map[string]any) map[string]any {
 		"readinessProbe": map[string]any{"httpGet": ready, "initialDelaySeconds": 2, "periodSeconds": 5},
 		"livenessProbe":  map[string]any{"httpGet": health, "initialDelaySeconds": 10, "periodSeconds": 20, "failureThreshold": 3},
 		"resources": map[string]any{
-			"requests": map[string]any{"memory": "64Mi", "cpu": "50m"},
+			// OPA holds the tenant's rules in memory: about 4,000 rules
+			// measured 56 MB.
+			"requests": map[string]any{"memory": "128Mi", "cpu": "50m"},
 			"limits":   map[string]any{"memory": "256Mi"},
 		},
 		"securityContext": map[string]any{

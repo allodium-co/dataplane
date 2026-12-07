@@ -10,8 +10,12 @@
 # applies the customer's row filters and column masks to the lakehouse
 # catalog's tables. Those rules are data.rules, which the sidecar pulls as a
 # bundle from the gateway's verifier; the agent never reads or carries them.
-# This is not where object access is decided: Polaris decides which catalog
-# objects a user may read and change, whatever this policy allows.
+# The rules are always required: without them no query runs at all, and a
+# copy past its valid_until refuses every table that has rules, so a sidecar
+# cut off from the verifier stops enforcing old rules within a minute instead
+# of indefinitely. This is not where object access is decided: Polaris decides
+# which catalog objects a user may read and change, whatever this policy
+# allows.
 #
 # `deny` is the extension point: a reason added there refuses the single
 # check and, through `batch`, filters the item out of a list.
@@ -39,11 +43,20 @@ deny contains "writing system information is not allowed" if {
 	input.action.operation == "WriteSystemInformation"
 }
 
-# With the rules delivered as a bundle, a sidecar that has not received one
-# (or received one without tables) cannot tell a protected table from an
-# open one, so it refuses everything until it has them.
+# A sidecar that has not received the rules (or received them without
+# tables) cannot tell a protected table from an open one, so it refuses
+# everything until it has them.
 deny contains "the access rules are not loaded" if {
 	rules_missing
+}
+
+# Rules past their valid_until may no longer be the customer's rules: one
+# removed, narrowed or added since would go unenforced. Every table they name
+# is refused until a fresh copy arrives; tables without rules keep working,
+# since no rule the verifier could send would protect them less.
+deny contains "the access rules are out of date" if {
+	rules_stale
+	has_rules(input.action.resource.table)
 }
 
 # A table whose stored rules the verifier could not turn into a filter or a
@@ -67,6 +80,48 @@ deny contains "a protected table's metadata tables are not readable" if {
 	count(parts) > 1
 	base := concat("$", array.slice(parts, 0, count(parts) - 1))
 	data.rules.tables[lower(table.schemaName)][base]
+}
+
+# The rules follow a table's name, not the table. Renaming a table with rules
+# would leave its data under a name no rule names, and renaming a table onto a
+# name with rules would put its data under rules written for another table's;
+# either is a change to the rules, which is the rules' writer's to make.
+deny contains "a table with access rules cannot be renamed" if {
+	input.action.operation == "RenameTable"
+	has_rules(input.action.resource.table)
+}
+
+deny contains "a table cannot be renamed to a name that has access rules" if {
+	input.action.operation == "RenameTable"
+	has_rules(input.action.targetResource.table)
+}
+
+# Masks follow a column's name, so renaming a masked column would unmask it.
+# Trino's check for a column rename names only the table, so every column of
+# a table with any mask is held to it.
+deny contains "a column of a table with masks cannot be renamed" if {
+	input.action.operation == "RenameColumn"
+	rules := table_rules(input.action.resource.table)
+	count(rules.masks) > 0
+}
+
+# Renaming a schema renames every table in it, the same as renaming each.
+deny contains "a schema holding tables with access rules cannot be renamed" if {
+	input.action.operation == "RenameSchema"
+	schema := input.action.resource.schema
+	schema.catalogName == rules_catalog
+	count(data.rules.tables[lower(schema.schemaName)]) > 0
+}
+
+# allow_unsafe_pushdown turns off the guard that keeps a reader's own
+# expressions from running below a row filter's join, where one that fails on
+# a value (a cast, a division) can reveal a hidden row through its error. It is
+# refused whether or not rules exist: a session can outlive the moment rules
+# are added. The name is matched case-insensitively, so no spelling of it gets
+# past.
+deny contains "allow_unsafe_pushdown would disable the guard that keeps a reader's failing expressions above a row filter's join" if {
+	input.action.operation == "SetSystemSessionProperty"
+	lower(input.action.resource.systemSessionProperty.name) == "allow_unsafe_pushdown"
 }
 
 # Iceberg's table_changes table function returns a table's changed rows.
@@ -95,6 +150,10 @@ deny contains "a definer view runs only for its owner" if {
 	not has_token
 }
 
+# Presence, not verification, is the test here: what marks a definer view's
+# run is that Trino built its identity without the session's credentials, and
+# a reader's own session always carries the token the gateway set. Verifying
+# it would put the JWKS fetch on this check, which every view read makes.
 has_token if {
 	token := input.context.identity.extraCredentials.token
 	is_string(token)
@@ -126,14 +185,24 @@ column_resource(item, name) := object.union(item, {"table": object.union(item.ta
 
 # --- The access rules. ---
 
-# data.ruleBundle is set exactly when the sidecar is configured to pull the
-# rules, so their absence is then an outage rather than "no rules".
-rules_missing if {
-	data.ruleBundle == true
-	not rules_loaded
-}
+# Without rules the policy cannot tell a protected table from an open one, so
+# missing rules are an outage, never "no rules". This and rules_stale each
+# negate a positive helper: `not is_object(data.rules.tables)` is false when
+# data.rules is undefined, which would read missing rules as present.
+rules_missing if not rules_loaded
 
 rules_loaded if is_object(data.rules.tables)
+
+# The verifier stamps each copy of the rules with a valid_until a minute after
+# it was issued and reissues them well within that, so only a sidecar that has
+# stopped hearing from it holds a copy past its time. A copy without a usable
+# valid_until is stale.
+rules_stale if not rules_current
+
+rules_current if {
+	is_number(data.rules.valid_until)
+	time.now_ns() <= data.rules.valid_until
+}
 
 # The rules protect the Iceberg catalog the agent configures as Trino's
 # `lakehouse` catalog; other catalogs (system, information_schema) carry
@@ -144,6 +213,10 @@ rules_catalog := "lakehouse"
 table_rules(table) := data.rules.tables[lower(table.schemaName)][lower(table.tableName)] if {
 	table.catalogName == rules_catalog
 }
+
+# A table has rules when the rules name it, whether as filters, masks or
+# broken.
+has_rules(table) if table_rules(table)
 
 # Row filters and column masks are partial sets, which stay defined (empty)
 # whatever the input: Trino refuses a column-mask response without a result,
@@ -156,6 +229,11 @@ table_rules(table) := data.rules.tables[lower(table.schemaName)][lower(table.tab
 # before column masks, so a filter sees the unmasked values. A filter never
 # sets "identity": that would run it without the user's token, which Polaris
 # refuses.
+#
+# A filter that applies to the user and is literally `true` admits every row,
+# so the user gets no filter at all rather than `(true) OR ...`: Trino refuses
+# UPDATE and MERGE on a table with any row filter, and a rule meant to leave a
+# group unrestricted must leave its writes unrestricted too.
 rowFilters contains {"expression": "false"} if {
 	rules_missing
 }
@@ -164,9 +242,16 @@ rowFilters contains {"expression": "false"} if {
 	filtered_table.broken == true
 }
 
+rowFilters contains {"expression": "false"} if {
+	rules_stale
+	has_rules(input.action.resource.table)
+}
+
 rowFilters contains {"expression": row_filter} if {
+	not rules_stale
 	is_array(filtered_table.filters)
 	count(filtered_table.filters) > 0
+	not unrestricted
 }
 
 filtered_table := table_rules(input.action.resource.table)
@@ -176,6 +261,12 @@ row_filter := concat(" OR ", [sprintf("(%s)", [e]) | some e in applicable_filter
 } else := "false"
 
 applicable_filters := [f.expression | some f in filtered_table.filters; filter_applies(f)]
+
+unrestricted if {
+	some e in applicable_filters
+	is_string(e)
+	lower(trim_space(e)) == "true"
+}
 
 # `groups` is reached only through a group entry, so a table whose filters
 # are all for every reader never verifies the token nor fetches the JWKS.
@@ -371,22 +462,35 @@ groups := {g | some g in claims.groups} if {
 groups := {claims.groups} if is_string(claims.groups)
 
 # A token's claims, only once its signature, issuer, audience, expiry and
-# not-before all check out. data.identity is the tenant's identity provider,
-# loaded from a data file; without it (authentication off) nothing verifies.
-# A token that is malformed or fails a check leaves `claims` undefined, never
-# an error that would make the decision undefined.
+# not-before all check out, and it names the user Trino runs the query as:
+# groups come from that user's own token, never from a token of someone else
+# passed along with the session. data.identity is the tenant's identity
+# provider, loaded from a data file; without it (authentication off) nothing
+# verifies. A token that is malformed or fails a check leaves `claims`
+# undefined, never an error that would make the decision undefined.
+#
+# The algorithm is pinned to the gateway's set rather than left to the token's
+# own header, which whoever made the token chose: a token signed any other way
+# is refused even when its key would verify it, so the warehouse accepts no
+# token the gateway would not.
 claims := payload if {
 	token := input.context.identity.extraCredentials.token
 	is_string(token)
 	[header, _, _] := io.jwt.decode(token)
+	header.alg in signing_algorithms
 	constraints := {
 		"cert": verification_key(header),
 		"iss": data.identity.issuer,
 		"aud": data.identity.audience,
+		"alg": header.alg,
 	}
 	[valid, _, payload] := io.jwt.decode_verify(token, constraints)
 	valid
+	payload.preferred_username == input.context.identity.user
 }
+
+# The asymmetric algorithms the gateway accepts by default.
+signing_algorithms := {"RS256", "PS256", "ES256"}
 
 # Static keys: a PEM public key per key id.
 verification_key(header) := data.identity.keys[header.kid]

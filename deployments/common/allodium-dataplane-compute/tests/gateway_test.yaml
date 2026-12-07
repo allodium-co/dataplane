@@ -4,7 +4,8 @@ templates:
   - templates/gateway-deployment.yaml
   - templates/gateway-idp-service.yaml
   - templates/gateway-ingress.yaml
-  - templates/gateway-rule-bundle-secret.yaml
+  - templates/gateway-mask-salt-secret.yaml
+  - templates/gateway-rbac.yaml
   - templates/gateway-rules-service.yaml
   - templates/gateway-valkey.yaml
 # A complete, valid gateway configuration with a live JWKS, Polaris trusting
@@ -191,6 +192,9 @@ tests:
       - equal:
           path: spec.template.spec.containers[1].command
           value: ["/app/authz"]
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: gateway
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -1007,11 +1011,15 @@ tests:
 
   # --- Rule bundle ---------------------------------------------------------------
   # Each warehouse coordinator's OPA sidecar polls the verifier for the access
-  # rules, with a token from the gateway-rule-bundle Secret. Always served:
-  # warehouses always enforce the rules.
+  # rules, with a projected token of the agent's warehouse ServiceAccount,
+  # which the verifier checks by TokenReview. Always served: warehouses
+  # always enforce the rules.
 
-  - it: serves the rule bundle of the agent's catalog, with the token file, always
+  - it: serves the rule bundle of the agent's catalog to the warehouse ServiceAccount, always
     set: *base
+    release:
+      name: t
+      namespace: tenant-compute
     template: templates/gateway-deployment.yaml
     documentSelector:
       path: kind
@@ -1022,17 +1030,44 @@ tests:
           content:
             name: AUTHZ_RULE_BUNDLE_ADDR
             value: ":9196"
-      - contains:
-          path: spec.template.spec.containers[1].env
-          content:
-            name: AUTHZ_RULE_BUNDLE_TOKEN_FILE
-            value: /etc/authz/rule-bundle/token
       # The agent chart's default catalogName.
       - contains:
           path: spec.template.spec.containers[1].env
           content:
             name: AUTHZ_RULE_BUNDLE_CATALOG
             value: lakehouse
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_SALT_KEY_FILE
+            value: /etc/authz/mask-salt/key
+      # The audience the agent requests for the OPA sidecar's token.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_AUDIENCE
+            value: allodium-rule-bundle
+      # The agent chart's default compute.trinoRuleBundle.serviceAccount, in
+      # this release's namespace, where the agent chart creates it.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
+            value: system:serviceaccount:tenant-compute:allodium-warehouse
+      # No shared bearer token any more.
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_TOKEN_FILE
+          any: true
+      # Envoy gets none of the verifier's settings.
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
       - contains:
           path: spec.template.spec.containers[1].ports
           content:
@@ -1061,6 +1096,44 @@ tests:
             name: AUTHZ_RULE_BUNDLE_CATALOG
             value: sales
 
+  - it: names the warehouse ServiceAccount the agent chart is given
+    set:
+      <<: *base
+      allodium-agent.compute.trinoRuleBundle.serviceAccount: custom-warehouse
+    release:
+      name: t
+      namespace: tenant-compute
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
+            value: system:serviceaccount:tenant-compute:custom-warehouse
+
+  - it: falls back to the agent chart's default warehouse ServiceAccount when it is empty
+    # The agent chart refuses an empty one with the gateway on; the verifier
+    # still names an account rather than an empty user nobody can be.
+    set:
+      <<: *base
+      allodium-agent.compute.trinoRuleBundle.serviceAccount: ""
+    release:
+      name: t
+      namespace: tenant-compute
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
+            value: system:serviceaccount:tenant-compute:allodium-warehouse
+
   - it: fails without a catalog name, since the verifier would serve no rules
     set:
       <<: *base
@@ -1070,10 +1143,10 @@ tests:
       - failedTemplate:
           errorPattern: "allodium-agent.compute.catalogName is empty"
 
-  - it: mounts the rule bundle token into the verifier only, readable by its group alone
-    # The token is the bundle's only gate besides #6b, and Envoy faces the
-    # browser. The kubelet owns the file as root, so the verifier (uid and
-    # gid 65534) reads it through fsGroup and the 0440 group bit.
+  - it: mounts the mask salt's key into the verifier only
+    # Envoy faces the browser. Only the verifier's container mounts it, so
+    # the root-owned file can be world-readable and the pod needs no
+    # fsGroup.
     set: *base
     template: templates/gateway-deployment.yaml
     documentSelector:
@@ -1083,34 +1156,90 @@ tests:
       - contains:
           path: spec.template.spec.containers[1].volumeMounts
           content:
-            name: rule-bundle
-            mountPath: /etc/authz/rule-bundle
+            name: mask-salt
+            mountPath: /etc/authz/mask-salt
             readOnly: true
       - notContains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
-            name: rule-bundle
+            name: mask-salt
           any: true
       - contains:
           path: spec.template.spec.volumes
           content:
-            name: rule-bundle
+            name: mask-salt
             secret:
-              secretName: gateway-rule-bundle
-              defaultMode: 0440
+              secretName: gateway-mask-salt
+              defaultMode: 0444
               items:
-                - key: token
-                  path: token
-      - equal:
+                - key: key
+                  path: key
+      - notExists:
           path: spec.template.spec.securityContext.fsGroup
-          value: 65534
+      # The shared bearer Secret is gone.
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: rule-bundle
+          any: true
+
+  - it: gives the verifier alone an API server token of the gateway ServiceAccount
+    # The verifier reviews warehouses' tokens with it. Nothing is mounted
+    # into every container, so Envoy, which faces the browser, holds no API
+    # credential.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
       - equal:
-          path: spec.template.spec.containers[1].securityContext.runAsGroup
-          value: 65534
-      # Still nothing in the pod talks to the Kubernetes API.
+          path: spec.template.spec.serviceAccountName
+          value: gateway
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: kube-api-access
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: kube-api-access
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          any: true
+      # The token has no audience of its own, so it is the API server's,
+      # and only the cluster CA and the namespace beside it.
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: kube-api-access
+            projected:
+              defaultMode: 0444
+              sources:
+                - serviceAccountToken:
+                    path: token
+                    expirationSeconds: 3600
+                - configMap:
+                    name: kube-root-ca.crt
+                    items:
+                      - key: ca.crt
+                        path: ca.crt
+                - downwardAPI:
+                    items:
+                      - path: namespace
+                        fieldRef:
+                          apiVersion: v1
+                          fieldPath: metadata.namespace
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name == "kube-api-access")].projected.sources[0].serviceAccountToken.audience
 
   - it: exposes the rule bundle to coordinators as the gateway-rules Service
     # The agent chart's compute.trinoRuleBundle.url names this Service and port.
@@ -1978,9 +2107,9 @@ tests:
       - notExists:
           path: spec.template.metadata.annotations["checksum/tls"]
 
-  - it: keeps Valkey's CA and the rule bundle token mounts beside the optional ones
-    # Both are always mounted. The identity sync is on in the base values;
-    # the control-plane CA is the other optional mount.
+  - it: keeps Valkey's CA, the mask salt and the API token mounts beside the optional ones
+    # All three are always mounted. The identity sync is on in the base
+    # values; the control-plane CA is the other optional mount.
     set:
       <<: *base
       allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
@@ -1998,8 +2127,11 @@ tests:
             - name: valkey-ca
               mountPath: /etc/valkey-ca
               readOnly: true
-            - name: rule-bundle
-              mountPath: /etc/authz/rule-bundle
+            - name: mask-salt
+              mountPath: /etc/authz/mask-salt
+              readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
             - name: control-plane-ca
               mountPath: /etc/authz/control-plane-ca

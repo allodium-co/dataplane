@@ -267,7 +267,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and every storage upgrade logs in with it, so changing it later fails the upgrade: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name and the `jwks_uri` (Keycloak) host resolve to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
-| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job and Spark Connect drivers may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
+| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job, Spark Connect drivers and the auth gateway (to check warehouse identity tokens) may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
@@ -408,11 +408,13 @@ with, fails the apply and names the bootstrap Job.
 ## Network policies
 
 The compute chart locks its namespace down with NetworkPolicies: default-deny
-egress and ingress, with narrow allows. The agent, the Polaris bootstrap Job
-and Spark Connect drivers may reach the Kubernetes API, and only at
-`api_server_cidrs`: the agent to run your workloads and report usage, the
-bootstrap Job to store the catalog's credentials in a Secret, and a driver to
-start its executors, which it may do only within the Spark admission policy.
+egress and ingress, with narrow allows. The agent, the Polaris bootstrap Job,
+Spark Connect drivers and the auth gateway may reach the Kubernetes API, and
+only at `api_server_cidrs`: the agent to run your workloads and report usage,
+the bootstrap Job to store the catalog's credentials in a Secret, a driver to
+start its executors, which it may do only within the Spark admission policy,
+and the gateway to check the identity token each warehouse presents when it
+fetches its access rules, which is all its cluster role allows.
 NetworkPolicy sees the API server's endpoint address, not the `kubernetes`
 Service ClusterIP, so a CIDR that misses the endpoints blocks the agent.
 

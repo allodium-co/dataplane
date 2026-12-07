@@ -534,3 +534,96 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "Polaris identity sync is off"
+
+  # --- Gateway to the API server ---------------------------------------------
+  # The verifier reviews warehouses' rule-bundle tokens with a TokenReview.
+
+  - it: lets the gateway reach the API server CIDRs on the API server ports, and nowhere else
+    # The same destination and ports as the agent's rule (#7). Only gateway
+    # pods are selected: Valkey carries another component label.
+    set:
+      <<: *base
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+        - fd00::2/128
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-apiserver-egress
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 172.18.0.2/32
+                - ipBlock:
+                    cidr: fd00::2/128
+              ports:
+                - protocol: TCP
+                  port: 6443
+                - protocol: TCP
+                  port: 443
+
+  - it: gives the gateway the same API server destination as the agent
+    set:
+      <<: *base
+      networkPolicy.apiServer.cidrs:
+        - 10.0.0.1/32
+      networkPolicy.apiServer.ports:
+        - 8443
+    documentSelector:
+      path: metadata.name
+      value: allow-gateway-apiserver-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 10.0.0.1/32
+              ports:
+                - protocol: TCP
+                  port: 8443
+
+  - it: opens no API server egress for the gateway without API server CIDRs
+    set: *base
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-apiserver-egress
+
+  - it: opens no API server egress for the gateway when the gateway does not render
+    set:
+      <<: *base
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-apiserver-egress
+
+  - it: opens no API server egress for the gateway with the lockdown off
+    # Without default-deny egress the gateway needs no allow.
+    set:
+      <<: *base
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+      networkPolicy.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-gateway-apiserver-egress

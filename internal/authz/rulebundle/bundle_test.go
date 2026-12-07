@@ -4,25 +4,94 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 )
 
 const testCatalog = "lakehouse"
 
-var testToken = []byte("s3cret-bundle-token")
+var testSaltSecret = []byte("s3cret-salt-key")
 
-// testSaltKey is HMAC-SHA256(key "s3cret-bundle-token", "allodium sha-256-query-local"),
-// computed with openssl dgst -sha256 -hmac.
-const testSaltKey = "9cfa166a5b488de9932862fea57b5009c4f2dde85404203df2a0bc0ef5ff6aba"
+// testSaltKey is HMAC-SHA256(key "s3cret-salt-key",
+// "allodium sha-256-query-local\x00lakehouse"), computed with
+// printf 'allodium sha-256-query-local\0lakehouse' | openssl dgst -sha256 -hmac s3cret-salt-key.
+const testSaltKey = "52077a3655cd7e953efb807b3841daa6182ed261bdec6aed45c38281abfa615f"
+
+// testValidUntil is a fixed issue time plus the validity.
+var testValidUntil = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC).Add(DefaultValidity)
+
+func TestSaltKey(t *testing.T) {
+	if got := SaltKey(testSaltSecret, testCatalog); got != testSaltKey {
+		t.Fatalf("SaltKey = %s, want %s", got, testSaltKey)
+	}
+	// Computed as testSaltKey is, for the catalog "other".
+	if got := SaltKey(testSaltSecret, "other"); got != "06611a5b20d9473d732996a1024f1b16bd8b52782658c0dd86351e07546c814d" {
+		t.Fatalf("another catalog's key = %s", got)
+	}
+	if SaltKey([]byte("another-secret"), testCatalog) == testSaltKey {
+		t.Fatal("another secret derived the same key")
+	}
+}
+
+// The salt key depends on the salt secret and the catalog alone: nothing a
+// warehouse presents, its token included, changes the bundle it is served.
+func TestSaltKeyIsIndependentOfTheCaller(t *testing.T) {
+	src := &fakeSource{}
+	var docs []string
+	for _, token := range []string{"warehouse-a-token", "warehouse-b-token"} {
+		c := NewCache(CacheConfig{Source: src, Catalog: testCatalog, SaltKey: SaltKey(testSaltSecret, testCatalog), Now: fixedNow})
+		c.refresh(t.Context())
+		h := NewHandler(HandlerConfig{Cache: c, Auth: acceptAll{}})
+		rec := get(t, h, http.MethodGet, Path, map[string]string{"Authorization": "Bearer " + token})
+		_, files := readArchive(t, rec.Body.Bytes())
+		docs = append(docs, string(files["/data.json"]))
+	}
+	if docs[0] != docs[1] || !strings.Contains(docs[0], testSaltKey) {
+		t.Fatalf("bundles differ by caller, or lack the salt key:\n%s\n%s", docs[0], docs[1])
+	}
+}
+
+func TestReadSaltSecret(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	got, err := ReadSaltSecret(write("salt", "  s3cret-salt-key\n"))
+	if err != nil || string(got) != "s3cret-salt-key" {
+		t.Fatalf("ReadSaltSecret = %q, %v", got, err)
+	}
+	for name, path := range map[string]string{
+		"empty":      write("empty", ""),
+		"whitespace": write("blank", " \n\t"),
+		"missing":    filepath.Join(dir, "not-mounted"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ReadSaltSecret(path)
+			if err == nil {
+				t.Fatal("ReadSaltSecret succeeded")
+			}
+			if strings.Contains(err.Error(), dir) {
+				t.Fatalf("error %q names the path", err)
+			}
+		})
+	}
+}
 
 // record is a stored rule as the rules API writes it: the body names the
 // table and kind its columns do.
@@ -56,7 +125,7 @@ func TestBuildDocument(t *testing.T) {
 		record("4", []string{"Sales", "EU"}, "Orders", maskBody(`["Sales","EU"]`, "Orders", "SSN", `{"expression":"'***'"}`, `[]`)),
 		record("5", []string{"hr"}, "people", maskBody(`["hr"]`, "people", "salary", `{"standard":"replace-with-null"}`, `null`)),
 	}
-	doc := Build(recs, testToken)
+	doc := Build(recs, testSaltKey, testValidUntil)
 
 	want := map[string]map[string]Table{
 		"sales.eu": {"orders": {
@@ -74,11 +143,31 @@ func TestBuildDocument(t *testing.T) {
 	if !reflect.DeepEqual(doc.Tables, want) {
 		t.Fatalf("tables =\n%+v\nwant\n%+v", doc.Tables, want)
 	}
-	if doc.SaltKey != testSaltKey {
-		t.Fatalf("salt_key = %s, want %s", doc.SaltKey, testSaltKey)
+	if doc.SaltKey != testSaltKey || doc.ValidUntil != testValidUntil.UnixNano() {
+		t.Fatalf("salt_key = %s, valid_until = %d", doc.SaltKey, doc.ValidUntil)
 	}
 	if len(doc.Revision) != 64 || strings.ToLower(doc.Revision) != doc.Revision {
 		t.Fatalf("revision = %q, want 64 lower-case hex", doc.Revision)
+	}
+}
+
+// The revision is the SHA-256 of the canonical JSON, keys sorted, of the
+// salt key, the tables and valid_until, and the document's keys are in the
+// order the policy's readers expect.
+func TestRevisionIsTheDocumentsHash(t *testing.T) {
+	recs := []rulestore.Record{
+		record("1", []string{"s"}, "t", filterBody(`["s"]`, "t", `"all_readers":true,"groups":null`, "a < 1")),
+	}
+	doc := Build(recs, testSaltKey, testValidUntil)
+	tables := `{"s":{"t":{"filters":[{"expression":"a < 1","all_readers":true}]}}}`
+	canonical := `{"salt_key":"` + testSaltKey + `","tables":` + tables + `,"valid_until":1796644860000000000}`
+	sum := sha256.Sum256([]byte(canonical))
+	if want := hex.EncodeToString(sum[:]); doc.Revision != want {
+		t.Fatalf("revision = %s, want sha256(%s) = %s", doc.Revision, canonical, want)
+	}
+	want := `{"revision":"` + doc.Revision + `","valid_until":1796644860000000000,"salt_key":"` + testSaltKey + `","tables":` + tables + `}`
+	if got := string(marshal(doc)); got != want {
+		t.Fatalf("document =\n%s\nwant\n%s", got, want)
 	}
 }
 
@@ -89,12 +178,12 @@ func TestDocumentJSONShape(t *testing.T) {
 		record("1", []string{"s"}, "t", filterBody(`["s"]`, "t", `"all_readers":true,"groups":null`, "a > 1")),
 		record("2", []string{"s"}, "t", maskBody(`["s"]`, "t", "c", `{"standard":"show-last-4"}`, `null`)),
 	}
-	got := string(marshal(Build(recs, testToken).Tables))
+	got := string(marshal(Build(recs, testSaltKey, testValidUntil).Tables))
 	want := `{"s":{"t":{"filters":[{"expression":"a > 1","all_readers":true}],"masks":{"c":{"standard":"show-last-4","unmasked_for":[]}}}}}`
 	if got != want {
 		t.Fatalf("tables JSON =\n%s\nwant\n%s", got, want)
 	}
-	if got := string(marshal(Build(nil, testToken).Tables)); got != `{}` {
+	if got := string(marshal(Build(nil, testSaltKey, testValidUntil).Tables)); got != `{}` {
 		t.Fatalf("no rules = %s, want {}", got)
 	}
 }
@@ -165,7 +254,7 @@ func TestBuildMarksBrokenTables(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			doc := Build(append(tc.recs, good), testToken)
+			doc := Build(append(tc.recs, good), testSaltKey, testValidUntil)
 			if got := doc.Tables[tc.schema][tc.table]; !reflect.DeepEqual(got, Table{Broken: true}) {
 				t.Fatalf("table = %+v, want broken and nothing else", got)
 			}
@@ -182,22 +271,25 @@ func TestBuildMarksBrokenTables(t *testing.T) {
 func TestRevision(t *testing.T) {
 	a := record("a", []string{"s"}, "t", filterBody(`["s"]`, "t", `"all_readers":true,"groups":null`, "x = 1"))
 	b := record("b", []string{"s"}, "t", filterBody(`["s"]`, "t", `"all_readers":false,"groups":["g1"]`, "x = 2"))
-	base := Build([]rulestore.Record{a, b}, testToken).Revision
+	base := Build([]rulestore.Record{a, b}, testSaltKey, testValidUntil).Revision
 
-	if got := Build([]rulestore.Record{b, a}, testToken).Revision; got != base {
+	if got := Build([]rulestore.Record{b, a}, testSaltKey, testValidUntil).Revision; got != base {
 		t.Fatalf("the store's row order moved the revision: %s != %s", got, base)
 	}
 	changed := b
 	changed.Body = json.RawMessage(filterBody(`["s"]`, "t", `"all_readers":false,"groups":["g1"]`, "x = 3"))
-	if got := Build([]rulestore.Record{a, changed}, testToken).Revision; got == base {
+	if got := Build([]rulestore.Record{a, changed}, testSaltKey, testValidUntil).Revision; got == base {
 		t.Fatal("a changed filter kept the revision")
 	}
-	if got := Build([]rulestore.Record{a, b}, []byte("another-token")).Revision; got == base {
-		t.Fatal("a rotated token, and so salt key, kept the revision")
+	if got := Build([]rulestore.Record{a, b}, SaltKey([]byte("another-secret"), testCatalog), testValidUntil).Revision; got == base {
+		t.Fatal("a rotated salt key kept the revision")
+	}
+	if got := Build([]rulestore.Record{a, b}, testSaltKey, testValidUntil.Add(DefaultReissue)).Revision; got == base {
+		t.Fatal("a reissue, with a later valid_until, kept the revision")
 	}
 	restamped := b
 	restamped.Version, restamped.UpdatedBy = 7, "bob"
-	if got := Build([]rulestore.Record{a, restamped}, testToken).Revision; got != base {
+	if got := Build([]rulestore.Record{a, restamped}, testSaltKey, testValidUntil).Revision; got != base {
 		t.Fatal("a new version stamp without a change moved the revision")
 	}
 }
@@ -233,7 +325,7 @@ func readArchive(t *testing.T, body []byte) ([]string, map[string][]byte) {
 func TestArchive(t *testing.T) {
 	doc := Build([]rulestore.Record{
 		record("1", []string{"s"}, "t", filterBody(`["s"]`, "t", `"all_readers":true,"groups":null`, "a < 1 AND b > 2")),
-	}, testToken)
+	}, testSaltKey, testValidUntil)
 	body, err := Archive(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -273,7 +365,7 @@ func TestArchiveIsAnOPABundle(t *testing.T) {
 	}
 	doc := Build([]rulestore.Record{
 		record("1", []string{"s"}, "t", maskBody(`["s"]`, "t", "c", `{"standard":"sha-256-query-local"}`, `["g"]`)),
-	}, testToken)
+	}, testSaltKey, testValidUntil)
 	body, err := Archive(doc)
 	if err != nil {
 		t.Fatal(err)

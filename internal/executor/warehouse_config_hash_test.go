@@ -78,8 +78,9 @@ func TestWarehouseConfigHash(t *testing.T) {
 		}
 	})
 
-	// Turning the rule bundle on or off, or pointing it elsewhere, restarts
-	// running warehouses onto the new sidecar config.
+	// Turning the rule bundle on or off, pointing it elsewhere, or running
+	// coordinators as another ServiceAccount restarts running warehouses
+	// onto the new sidecar config and pod identity.
 	t.Run("changes with the rule bundle", func(t *testing.T) {
 		with := func(b TrinoRuleBundle) string {
 			cfg := hashTestCfg()
@@ -87,15 +88,13 @@ func TestWarehouseConfigHash(t *testing.T) {
 			return mustConfigHash(t, cfg, hashTestSpec(""))
 		}
 		on := with(testRuleBundle)
-		otherURL, otherSecret, otherKey := testRuleBundle, testRuleBundle, testRuleBundle
+		otherURL, otherSA := testRuleBundle, testRuleBundle
 		otherURL.URL = "http://gateway-rules.other:9196"
-		otherSecret.SecretName = "other-rule-bundle"
-		otherKey.SecretKey = "other-key"
+		otherSA.ServiceAccount = "other-warehouse"
 		for name, got := range map[string]string{
-			"off":          base,
-			"other url":    with(otherURL),
-			"other secret": with(otherSecret),
-			"other key":    with(otherKey),
+			"off":                   base,
+			"other url":             with(otherURL),
+			"other service account": with(otherSA),
 		} {
 			if got == on {
 				t.Errorf("%s: hash equals the configured rule bundle's", name)

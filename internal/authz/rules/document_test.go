@@ -19,7 +19,7 @@ func fullDocument(t *testing.T) Document {
 	portable.ID, portable.Label, portable.Iceberg = "a", label, ice
 	portable.Version, portable.UpdatedAt, portable.UpdatedBy = 3, updatedAt, "alice@example.com"
 
-	subquery := rowFilter("region IN (SELECT region FROM entitlements WHERE user_email = current_user)")
+	subquery := rowFilter("EXISTS (SELECT 1 FROM entitlements e WHERE e.region = orders.region AND e.user_email = current_user)")
 	subquery.AllReaders, subquery.Groups, subquery.Label = false, []string{"eu-sales", "hr"}, LabelTrinoEvaluated
 
 	tricky := rowFilter("note = 'a: b # c' OR note = 'true'\n  OR note = ''''")

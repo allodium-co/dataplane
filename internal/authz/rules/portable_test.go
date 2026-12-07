@@ -93,7 +93,7 @@ func TestClassifyPortableFilters(t *testing.T) {
 
 func TestClassifyTrinoEvaluatedFilters(t *testing.T) {
 	for _, filter := range []string{
-		"region IN (SELECT region FROM entitlements WHERE user_email = current_user)",
+		"EXISTS (SELECT 1 FROM entitlements e WHERE e.region = orders.region AND e.user_email = current_user)",
 		"region = current_user",
 		"current_user = 'alice'",
 		"email = CURRENT_USER",

@@ -1,55 +1,80 @@
 package rulebundle
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"net/http"
-	"os"
+	"strconv"
 	"strings"
-
-	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"sync/atomic"
+	"time"
 )
 
 // Path is the one path served. The sidecars' bundle resource names it.
 const Path = "/v1/rule-bundle"
 
-// Source returns every stored rule of a catalog. *rulestore.Store satisfies
-// it.
-type Source interface {
-	ListCatalog(ctx context.Context, catalog string) ([]rulestore.Record, error)
+// ContentType is a bundle's media type. OPA keeps long polling only with a
+// server that answers with it.
+const ContentType = "application/vnd.openpolicyagent.bundles"
+
+// MaxWait caps how long a long poll is held, whatever the sidecar asks
+// for. The bundle server's timeouts must outlast it.
+const MaxWait = 60 * time.Second
+
+// DefaultMaxWaiters caps the long polls held at once. Past it a poll is
+// answered at once, as without long polling: each held poll is a
+// connection and a goroutine, and the sidecars poll again within seconds.
+const DefaultMaxWaiters = 512
+
+// RequestAuthenticator decides whether a request's Authorization header is
+// a warehouse's: nil, ErrUnauthenticated, or ErrAuthUnavailable.
+// *Authenticator satisfies it.
+type RequestAuthenticator interface {
+	Authenticate(ctx context.Context, authorization string) error
 }
 
-// NoRules is the source of a verifier without a rule store: no catalog has
-// rules, and the warehouses still get a bundle, without which their policy
-// refuses everything.
-type NoRules struct{}
-
-// ListCatalog returns no records.
-func (NoRules) ListCatalog(context.Context, string) ([]rulestore.Record, error) {
-	return nil, nil
+// HandlerConfig configures NewHandler.
+type HandlerConfig struct {
+	// Cache is the catalog's bundle. Nil means the verifier has no rule
+	// store, and every request is refused with 503: an empty bundle would
+	// tell the warehouses no table has rules, and serve every table
+	// unfiltered.
+	Cache *Cache
+	// Auth checks every request before the bundle is looked at.
+	Auth RequestAuthenticator
+	// MaxWaiters caps held long polls; zero means DefaultMaxWaiters.
+	MaxWaiters int
+	Log        *slog.Logger
 }
 
 type handler struct {
-	src       Source
-	catalog   string
-	tokenFile string
-	log       *slog.Logger
+	cache      *Cache
+	auth       RequestAuthenticator
+	maxWaiters int64
+	waiters    atomic.Int64
+	log        *slog.Logger
 }
 
-// NewHandler serves GET Path: catalog's rules from src as a bundle, to a
-// caller presenting the token in tokenFile as a bearer token. Any other
-// method on Path gets 405 and any other path 404; the query is ignored.
+// NewHandler serves GET Path: the cached bundle, to a caller cfg.Auth
+// accepts. Any other method on Path gets 405 and any other path 404; the
+// query is ignored.
 //
-// The token file is read on every request, so a rotated Secret takes
-// effect without a restart; while it is unreadable or empty every request
-// is refused with 503, since an empty token must never match. A store
-// failure is 503 too: the sidecar keeps the bundle it has. Neither a
-// rule, a group nor the token is ever logged.
-func NewHandler(src Source, catalog, tokenFile string, log *slog.Logger) http.Handler {
-	return &handler{src: src, catalog: catalog, tokenFile: tokenFile, log: log}
+// It follows OPA's long polling: when If-None-Match names the bundle being
+// served and Prefer asks to wait, the request is held until a new bundle
+// is published or the wait, at most MaxWait, passes, and then answered
+// with the new bundle or 304. A refusal never carries a rule, and neither
+// a rule, a group nor a token is ever logged.
+func NewHandler(cfg HandlerConfig) http.Handler {
+	maxWaiters := cfg.MaxWaiters
+	if maxWaiters <= 0 {
+		maxWaiters = DefaultMaxWaiters
+	}
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	return &handler{cache: cfg.Cache, auth: cfg.Auth, maxWaiters: int64(maxWaiters), log: log}
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -65,70 +90,95 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) serveBundle(w http.ResponseWriter, r *http.Request) {
-	token := h.token()
-	if token == nil {
-		h.log.Error("authz: rule bundle refused: its token file is unreadable or empty")
+	if !h.authenticate(w, r) {
+		return
+	}
+	if h.cache == nil {
+		http.Error(w, "rule bundle unavailable: no rule store", http.StatusServiceUnavailable)
+		return
+	}
+	s, changed := h.cache.current()
+	if s == nil {
 		http.Error(w, "rule bundle unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !authorized(r.Header.Get("Authorization"), token) {
-		h.log.Warn("authz: rule bundle refused: bad or missing bearer token", "remote_addr", r.RemoteAddr)
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
+	inm := r.Header.Get("If-None-Match")
+	if wait := preferredWait(r.Header.Get("Prefer")); wait > 0 && matches(inm, s.etag) {
+		s = h.hold(r.Context(), s, changed, wait)
 	}
-	recs, err := h.src.ListCatalog(r.Context(), h.catalog)
-	if err != nil {
-		h.log.Warn("authz: rule bundle unavailable: the rule store failed", "err", err)
-		http.Error(w, "rule bundle unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	h.writeBundle(w, r, Build(recs, token))
+	write(w, s, inm)
 }
 
-// writeBundle answers with doc, or 304 when the caller already holds its
-// revision.
-func (h *handler) writeBundle(w http.ResponseWriter, r *http.Request, doc Document) {
-	etag := `"` + doc.Revision + `"`
-	w.Header().Set("ETag", etag)
+// authenticate answers a request cfg.Auth does not accept, and reports
+// whether it did.
+func (h *handler) authenticate(w http.ResponseWriter, r *http.Request) bool {
+	err := h.auth.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, ErrUnauthenticated):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	default:
+		http.Error(w, "rule bundle unavailable", http.StatusServiceUnavailable)
+	}
+	return false
+}
+
+// hold waits until a new bundle replaces s, wait passes, the request ends
+// or the refresher stops, as it does when the server shuts down, and
+// returns the bundle then served. Past the waiter cap it returns s at once.
+func (h *handler) hold(ctx context.Context, s *snapshot, changed <-chan struct{}, wait time.Duration) *snapshot {
+	if h.waiters.Add(1) > h.maxWaiters {
+		h.waiters.Add(-1)
+		return s
+	}
+	defer h.waiters.Add(-1)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-changed:
+		next, _ := h.cache.current()
+		return next
+	case <-timer.C:
+	case <-ctx.Done():
+	case <-h.cache.stopped:
+	}
+	return s
+}
+
+// write answers with s, or 304 when the caller already holds it.
+func write(w http.ResponseWriter, s *snapshot, ifNoneMatch string) {
+	w.Header().Set("ETag", s.etag)
 	w.Header().Set("Cache-Control", "no-store")
-	if matches(r.Header.Get("If-None-Match"), etag) {
+	if matches(ifNoneMatch, s.etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	body, err := Archive(doc)
-	if err != nil {
-		h.log.Error("authz: rule bundle cannot be archived", "err", err)
-		http.Error(w, "rule bundle unavailable", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/gzip")
-	_, _ = w.Write(body)
+	w.Header().Set("Content-Type", ContentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(s.body)))
+	_, _ = w.Write(s.body)
 }
 
-// token is the token file's content without surrounding whitespace, or nil
-// when the file is unreadable or holds nothing else.
-func (h *handler) token() []byte {
-	b, err := os.ReadFile(h.tokenFile) //nolint:gosec // the path is the deployment's own mount, not request input
-	if err != nil {
-		return nil
+// preferredWait is the wait a Prefer header asks for, as OPA sends it
+// ("modes=snapshot,delta;wait=30"), capped at MaxWait; zero when it asks
+// for none or names it unreadably.
+func preferredWait(prefer string) time.Duration {
+	for p := range strings.FieldsFuncSeq(prefer, func(r rune) bool { return r == ',' || r == ';' }) {
+		name, value, _ := strings.Cut(strings.TrimSpace(p), "=")
+		if !strings.EqualFold(strings.TrimSpace(name), "wait") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		switch {
+		case err != nil || n <= 0:
+			return 0
+		case n >= int(MaxWait/time.Second):
+			return MaxWait
+		}
+		return time.Duration(n) * time.Second
 	}
-	if b = bytes.TrimSpace(b); len(b) == 0 {
-		return nil
-	}
-	return b
-}
-
-// authorized reports whether header is a bearer credential equal to token.
-// Both sides are hashed first, so the comparison takes the same time
-// whatever the presented token's length.
-func authorized(header string, token []byte) bool {
-	scheme, cred, ok := strings.Cut(header, " ")
-	if !ok || !strings.EqualFold(scheme, "Bearer") || cred == "" {
-		return false
-	}
-	got, want := sha256.Sum256([]byte(cred)), sha256.Sum256(token)
-	return subtle.ConstantTimeCompare(got[:], want[:]) == 1
+	return 0
 }
 
 // matches reports whether an If-None-Match header names etag, weakly

@@ -38,15 +38,21 @@
 {{- /*
   The rule bundle: the access rules of the catalog the warehouses serve, the
   agent's compute.catalogName, which each warehouse coordinator's OPA sidecar
-  polls with the gateway-rule-bundle token. Always served, since warehouses
-  always enforce the rules. The port must equal $ruleBundlePort in
-  networkpolicies.yaml; gateway-rules-service.yaml targets it by name. The
-  agent's values are read defensively, as in _gateway.tpl.
+  polls with a projected token of the agent's warehouse ServiceAccount
+  (compute.trinoRuleBundle.serviceAccount, in this namespace, where the agent
+  chart creates it). Always served, since warehouses always enforce the
+  rules. The port must equal $ruleBundlePort in networkpolicies.yaml;
+  gateway-rules-service.yaml targets it by name. The audience must equal the
+  one the agent requests for the sidecar's token. The agent's values are read
+  defensively, as in _gateway.tpl.
 */}}
 {{- $ruleBundlePort := 9196 }}
-{{- /* Where the verifier finds the rule bundle's token. */}}
-{{- $ruleBundleDir := "/etc/authz/rule-bundle" }}
-{{- $ruleBundleCatalog := ((index .Values "allodium-agent" | default dict).compute | default dict).catalogName | default "" | toString | trim }}
+{{- $ruleBundleAudience := "allodium-rule-bundle" }}
+{{- /* Where the verifier finds the mask salt's key (gateway-mask-salt-secret.yaml). */}}
+{{- $maskSaltDir := "/etc/authz/mask-salt" }}
+{{- $agentCompute := (index .Values "allodium-agent" | default dict).compute | default dict }}
+{{- $ruleBundleCatalog := $agentCompute.catalogName | default "" | toString | trim }}
+{{- $warehouseSA := ($agentCompute.trinoRuleBundle | default dict).serviceAccount | default "allodium-warehouse" | toString | trim }}
 {{- if not $ruleBundleCatalog }}
 {{- fail "allodium-dataplane-compute: allodium-agent.compute.catalogName is empty, but the gateway serves the warehouses their access rules. The verifier serves the rules of the one catalog the warehouses query, so without its name every warehouse would load no rules and refuse every query. Set allodium-agent.compute.catalogName (the agent chart defaults it to lakehouse)." }}
 {{- end }}
@@ -64,7 +70,9 @@
 # pod network are the tool session activity, which only the agent may
 # reach, the kernel IdP route, which only tool session pods may reach, and
 # the rule bundle, which only warehouse coordinators may reach
-# (networkpolicies.yaml).
+# (networkpolicies.yaml). The verifier is the one container that talks to
+# the Kubernetes API, and only to review warehouses' tokens
+# (gateway-rbac.yaml); Envoy holds no token.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -92,16 +100,16 @@ spec:
         # Envoy reads its bootstrap only at start; roll the pods when it changes.
         checksum/envoy-config: {{ include (print $.Template.BasePath "/gateway-envoy-config.yaml") . | sha256sum }}
     spec:
-      # Neither container talks to the Kubernetes API.
+      # The gateway ServiceAccount (gateway-rbac.yaml), whose one right is
+      # creating TokenReviews. Its token is not mounted into every container:
+      # the verifier alone gets one, from kube-api-access below.
+      serviceAccountName: gateway
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
       terminationGracePeriodSeconds: {{ add $authzDrainSeconds 10 }}
       securityContext:
         runAsNonRoot: true
-        # The verifier's group, so it can read the rule bundle's token,
-        # which is not world-readable. Envoy mounts no volume that needs it.
-        fsGroup: 65534
         seccompProfile:
           type: RuntimeDefault
       # Soft spread: prefer one gateway per node, but still schedule on a
@@ -227,18 +235,24 @@ spec:
             - name: AUTHZ_ACTIVITY_ADDR
               value: {{ printf ":%d" $activityPort | quote }}
             # The access rules each warehouse coordinator's OPA sidecar
-            # polls, as an OPA bundle. All three or none. The verifier
+            # polls, as an OPA bundle. All five or none. The verifier
             # decides the catalog; the request names none. It serves the
-            # bundle only to a caller presenting the token in the file, so
-            # the rules stay unreadable to any pod without the Secret, with
-            # the lockdown off too. With no rules API configured it serves an
-            # empty rule set, so warehouses still run.
+            # bundle only to a caller whose bearer the API server's
+            # TokenReview finds to be a pod-bound token for this audience,
+            # of exactly this ServiceAccount, so the rules stay unreadable
+            # to any other pod, with the lockdown off too. Without a rules
+            # API configured it answers 503, never an empty rule set, so
+            # warehouses refuse queries rather than run unrestricted.
             - name: AUTHZ_RULE_BUNDLE_ADDR
               value: {{ printf ":%d" $ruleBundlePort | quote }}
-            - name: AUTHZ_RULE_BUNDLE_TOKEN_FILE
-              value: {{ printf "%s/token" $ruleBundleDir | quote }}
             - name: AUTHZ_RULE_BUNDLE_CATALOG
               value: {{ $ruleBundleCatalog | quote }}
+            - name: AUTHZ_RULE_BUNDLE_SALT_KEY_FILE
+              value: {{ printf "%s/key" $maskSaltDir | quote }}
+            - name: AUTHZ_RULE_BUNDLE_AUDIENCE
+              value: {{ $ruleBundleAudience | quote }}
+            - name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
+              value: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $warehouseSA | quote }}
             {{- if $sync.catalogHost }}
             # Polaris identity sync for catalog.<domain> and warehouse
             # statements. All three or none:
@@ -348,10 +362,16 @@ spec:
             - name: valkey-ca
               mountPath: {{ $valkeyCADir }}
               readOnly: true
-            # The verifier only: Envoy faces the browser and never serves the
-            # rule bundle.
-            - name: rule-bundle
-              mountPath: {{ $ruleBundleDir }}
+            # The verifier only: Envoy faces the browser and never builds
+            # the rule bundle.
+            - name: mask-salt
+              mountPath: {{ $maskSaltDir }}
+              readOnly: true
+            # The verifier only, at the path Kubernetes clients read, so its
+            # TokenReviews authenticate as the gateway ServiceAccount. Envoy
+            # faces the browser and gets no API credential.
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
             {{- if $ca.name }}
             - name: control-plane-ca
@@ -431,18 +451,46 @@ spec:
             items:
               - key: ca.crt
                 path: ca.crt
-        # The rule bundle's token (gateway-rule-bundle-secret.yaml), and
-        # nothing else from that Secret. 0440 because the kubelet owns the
-        # file as root with group fsGroup, so the verifier reads it through
-        # the group bit and no other user can. A directory mount with items
-        # rather than subPath, so a replaced token reaches running pods.
-        - name: rule-bundle
+        # The mask salt's key (gateway-mask-salt-secret.yaml), and nothing
+        # else from that Secret. 0444 rather than 0440 with an fsGroup: the
+        # kubelet owns the file as root, and only the verifier's container
+        # mounts it, so world-readable reaches the verifier and nothing
+        # else; Envoy cannot see the mount at all. A directory mount with
+        # items rather than subPath, so a replaced key reaches running pods.
+        - name: mask-salt
           secret:
-            secretName: gateway-rule-bundle
-            defaultMode: 0440
+            secretName: gateway-mask-salt
+            defaultMode: 0444
             items:
-              - key: token
-                path: token
+              - key: key
+                path: key
+        # What automountServiceAccountToken would mount into every
+        # container, for the verifier alone. The token has no audience of
+        # its own, so it is for the API server, and is bound to this pod, so
+        # it dies with it. One hour, not the 3607 seconds of the token
+        # Kubernetes mounts by default: an API server extends exactly that
+        # value to about a year for legacy clients, and a stolen copy should
+        # not outlive the hour. The kubelet rotates the file in place well
+        # before expiry, and the verifier re-reads it for each call. ca.crt verifies the API server; namespace is what clients
+        # expect beside them. 0444 for the same reason as mask-salt.
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
 ---
 # At most one gateway pod down at a time for voluntary disruptions (node
 # drains), so browser access survives them with the default two replicas.

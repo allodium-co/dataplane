@@ -46,6 +46,10 @@ const (
 	CodeUnknownMask Code = "unknown_mask"
 	// CodeDuplicateMask is a second mask on one column of one table.
 	CodeDuplicateMask Code = "duplicate_mask"
+	// CodeUnsafeSubquery is a filter or mask expression with a quantified
+	// subquery, which Trino plans as a semi-join that hidden rows leak
+	// through (see refuseQuantifiedSubquery).
+	CodeUnsafeSubquery Code = "unsafe_subquery"
 )
 
 // Error is every error the package returns about a rule. Detail is a fixed
@@ -146,8 +150,9 @@ type Rule struct {
 }
 
 // Validate checks the rule's shape: its table, the fields its kind takes and
-// no others, its group names, and that every expression passes Lex. It does
-// not look at the table's schema; Classify does.
+// no others, its group names, and that every expression passes Lex and holds
+// no quantified subquery. It does not look at the table's schema; Classify
+// does.
 func (r Rule) Validate() error {
 	if err := r.validateTarget(); err != nil {
 		return err
@@ -192,7 +197,7 @@ func (r Rule) validateRowFilter() error {
 	if err := r.validateAudience(); err != nil {
 		return err
 	}
-	return within("filter", Lex(r.Filter))
+	return within("filter", checkExpression(r.Filter))
 }
 
 // validateAudience requires exactly one of all_readers and a non-empty
@@ -231,7 +236,7 @@ func (m Mask) validate() error {
 		}
 		return nil
 	}
-	return within("mask.expression", Lex(m.Expression))
+	return within("mask.expression", checkExpression(m.Expression))
 }
 
 // validGroups requires each group to be one that can stand for a principal

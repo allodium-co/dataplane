@@ -13,12 +13,13 @@ import (
 )
 
 // testRuleBundle is a rule bundle as the agent chart configures it.
-var testRuleBundle = TrinoRuleBundle{URL: "http://gateway-rules:9196", SecretName: "gateway-rule-bundle", SecretKey: "token"}
+var testRuleBundle = TrinoRuleBundle{URL: "http://gateway-rules:9196", ServiceAccount: "allodium-warehouse"}
 
 // wantRuleBundleConfig is the sidecar's config file for testRuleBundle,
-// spelled out rather than taken from the code under test: poll the verifier's
-// bundle endpoint every 2 to 5 seconds with the token from the mounted file,
-// and nothing else, so no decision log, status report or discovery.
+// spelled out rather than taken from the code under test: long-poll the
+// verifier's bundle endpoint for up to 30 seconds a request, retrying within
+// 1 to 5 seconds, with the projected token from the mounted file, and
+// nothing else, so no decision log, status report or discovery.
 const wantRuleBundleConfig = `services:
   verifier:
     url: "http://gateway-rules:9196"
@@ -30,18 +31,25 @@ bundles:
     service: verifier
     resource: /v1/rule-bundle
     polling:
-      min_delay_seconds: 2
+      min_delay_seconds: 1
       max_delay_seconds: 5
+      long_polling_timeout_seconds: 30
 `
 
-// wantRuleBundleVolume is the token's Secret volume: only the configured key,
-// as the file token, owner read-only.
+// wantRuleBundleVolume is the token's projected volume: one ServiceAccount
+// token for the verifier's audience, living ten minutes, as the file token,
+// read-only for everyone.
 var wantRuleBundleVolume = map[string]any{
 	"name": "rule-bundle-token",
-	"secret": map[string]any{
-		"secretName":  "gateway-rule-bundle",
-		"items":       []map[string]any{{"key": "token", "path": "token"}},
+	"projected": map[string]any{
 		"defaultMode": 0o444,
+		"sources": []map[string]any{{
+			"serviceAccountToken": map[string]any{
+				"audience":          "allodium-rule-bundle",
+				"expirationSeconds": 600,
+				"path":              "token",
+			},
+		}},
 	},
 }
 
@@ -109,12 +117,15 @@ func opaDataDoc(t *testing.T, raw string) map[string]any {
 }
 
 // TestWarehouse_RuleBundleSidecar checks, in every auth mode, that a
-// configured rule bundle gives the coordinator's OPA sidecar its config file,
-// mounted where --config-file names it, the token's Secret volume, mounted
-// read-only into the opa container and no other, the data flag the policy
-// fails closed on, and a readiness probe that waits for the bundle, while
-// liveness stays on plain /health.
+// configured rule bundle runs the coordinator, and only it, as the bundle's
+// ServiceAccount with no API token mounted, and gives its OPA sidecar its
+// config file, mounted where --config-file names it, the projected token
+// volume, mounted read-only into the opa container and no other, no Secret,
+// and a readiness probe that waits for the bundle, while liveness stays on
+// plain /health. The data document carries no rule bundle flag: the policy
+// requires the rules whatever the agent renders.
 func TestWarehouse_RuleBundleSidecar(t *testing.T) {
+	unconfigured := ruleBundleTestConfigs(TrinoRuleBundle{})
 	for name, cfg := range ruleBundleTestConfigs(testRuleBundle) {
 		t.Run(name, func(t *testing.T) {
 			r := renderForRuleBundle(t, cfg)
@@ -122,8 +133,20 @@ func TestWarehouse_RuleBundleSidecar(t *testing.T) {
 			if got := r.data["opa-config.yaml"]; got != wantRuleBundleConfig {
 				t.Errorf("opa-config.yaml =\n%s\nwant exactly\n%s", got, wantRuleBundleConfig)
 			}
-			if doc := opaDataDoc(t, r.data["opa-data.json"]); doc["ruleBundle"] != true {
-				t.Errorf("opa-data.json = %s, want \"ruleBundle\": true", r.data["opa-data.json"])
+			if doc := opaDataDoc(t, r.data["opa-data.json"]); doc["ruleBundle"] != nil {
+				t.Errorf("opa-data.json = %s, want no ruleBundle", r.data["opa-data.json"])
+			}
+
+			if r.coord["serviceAccountName"] != "allodium-warehouse" || r.coord["automountServiceAccountToken"] != false {
+				t.Errorf("coordinator serviceAccountName = %v, automountServiceAccountToken = %v, want allodium-warehouse and false",
+					r.coord["serviceAccountName"], r.coord["automountServiceAccountToken"])
+			}
+			assertNoServiceAccount(t, "worker", r.worker)
+			// The bundle adds no Secret to the pod: whatever Secret volumes
+			// the coordinator has, it has without the bundle too.
+			plain := renderForRuleBundle(t, unconfigured[name])
+			if got, want := secretVolumes(r.coord), secretVolumes(plain.coord); !reflect.DeepEqual(got, want) {
+				t.Errorf("coordinator Secret volumes = %v, want %v as without the rule bundle", got, want)
 			}
 
 			opa := findNamed(r.coord["containers"].([]map[string]any), "opa")
@@ -149,6 +172,8 @@ func TestWarehouse_RuleBundleSidecar(t *testing.T) {
 			if _, ok := opa["env"]; ok {
 				t.Errorf("opa container has env %v, want none", opa["env"])
 			}
+			assertOPANoSecretMount(t, r.coord, opa)
+			assertOPAMemory(t, opa)
 
 			if got := findNamed(specVolumes(r.coord), "rule-bundle-token"); !reflect.DeepEqual(got, wantRuleBundleVolume) {
 				t.Errorf("coordinator rule-bundle-token volume = %v, want %v", got, wantRuleBundleVolume)
@@ -181,6 +206,51 @@ func assertTokenMountedOnlyByOPA(t *testing.T, spec map[string]any) {
 	}
 }
 
+// secretVolumes is the names of a pod spec's Secret volumes.
+func secretVolumes(spec map[string]any) []string {
+	var names []string
+	for _, v := range specVolumes(spec) {
+		if _, ok := v["secret"]; ok {
+			names = append(names, v["name"].(string))
+		}
+	}
+	return names
+}
+
+// assertOPANoSecretMount checks the opa container mounts no Secret volume.
+func assertOPANoSecretMount(t *testing.T, spec, opa map[string]any) {
+	t.Helper()
+	for _, m := range opa["volumeMounts"].([]map[string]any) {
+		if slices.Contains(secretVolumes(spec), m["name"].(string)) {
+			t.Errorf("opa mounts Secret volume %v", m["name"])
+		}
+	}
+}
+
+// assertOPAMemory checks the sidecar's memory request has room for the
+// tenant's rules, under the unchanged limit.
+func assertOPAMemory(t *testing.T, opa map[string]any) {
+	t.Helper()
+	want := map[string]any{
+		"requests": map[string]any{"memory": "128Mi", "cpu": "50m"},
+		"limits":   map[string]any{"memory": "256Mi"},
+	}
+	if !reflect.DeepEqual(opa["resources"], want) {
+		t.Errorf("opa resources = %v, want %v", opa["resources"], want)
+	}
+}
+
+// assertNoServiceAccount checks a pod spec names no ServiceAccount and leaves
+// the token mount as it is without one.
+func assertNoServiceAccount(t *testing.T, what string, spec map[string]any) {
+	t.Helper()
+	for _, key := range []string{"serviceAccountName", "automountServiceAccountToken"} {
+		if v, ok := spec[key]; ok {
+			t.Errorf("%s pod spec has %s = %v, want none", what, key, v)
+		}
+	}
+}
+
 // assertProbePath checks a container probe is an httpGet of path on the
 // sidecar's diagnostic port.
 func assertProbePath(t *testing.T, c map[string]any, probe, path string) {
@@ -192,13 +262,16 @@ func assertProbePath(t *testing.T, c map[string]any, probe, path string) {
 }
 
 // TestWarehouse_RuleBundleUnconfigured checks that without a rule bundle the
-// sidecar renders as it does without the feature, in every auth mode: no
-// config file, no flag, no token volume or mount anywhere, readiness on plain
-// /health, and the data document without ruleBundle.
+// sidecar has nothing to load the rules from, in every auth mode: no config
+// file, no flag, no token volume or mount anywhere, no ServiceAccount on any
+// pod, readiness on plain /health, and the data document without ruleBundle.
+// The policy then refuses every query.
 func TestWarehouse_RuleBundleUnconfigured(t *testing.T) {
 	for name, cfg := range ruleBundleTestConfigs(TrinoRuleBundle{}) {
 		t.Run(name, func(t *testing.T) {
 			r := renderForRuleBundle(t, cfg)
+			assertNoServiceAccount(t, "coordinator", r.coord)
+			assertNoServiceAccount(t, "worker", r.worker)
 			if got, ok := r.data["opa-config.yaml"]; ok {
 				t.Errorf("ConfigMap has opa-config.yaml without a rule bundle:\n%s", got)
 			}
@@ -218,6 +291,7 @@ func TestWarehouse_RuleBundleUnconfigured(t *testing.T) {
 			}
 			opa := findNamed(r.coord["containers"].([]map[string]any), "opa")
 			assertOPASidecar(t, opa)
+			assertOPAMemory(t, opa)
 		})
 	}
 }

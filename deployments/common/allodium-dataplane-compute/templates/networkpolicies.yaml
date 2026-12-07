@@ -37,7 +37,7 @@ is.
     {{- end }}
 {{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #2d,
-       #2e, #6b, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
+       #2e, #6b, #8c, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- /* "true" when the query-log Collector and service render (see
        _querylog.tpl). #2c, #2d, #17, #17b and #18 depend on it. */}}
@@ -465,9 +465,10 @@ spec:
 #     Warehouse coordinators (app: trino-warehouse, role: coordinator) may
 #     reach the gateway on the verifier's rule bundle port only, always
 #     served: each coordinator's OPA sidecar polls the access rules there.
-#     The endpoint also requires the gateway-rule-bundle token, which only
-#     coordinators' OPA sidecars mount, and this rule keeps every other pod
-#     from even trying it. Workers enforce no rules and are not admitted,
+#     The endpoint also requires a projected token of the warehouse
+#     ServiceAccount, which only coordinators' OPA sidecars mount and the
+#     verifier checks by TokenReview (#8c), and this rule keeps every other
+#     pod from even trying it. Workers enforce no rules and are not admitted,
 #     coordinators are admitted to no other gateway port, and no other
 #     source to this one. Coordinators' egress to it is intra-namespace (#2).
 #     The gateway is the only pod the ingress controller may reach; nothing
@@ -483,7 +484,7 @@ spec:
 #     what any pod could then send the IdP directly, the activity port
 #     tells any pod only which tool sessions exist and when each was last
 #     used, never whose they are or what was done in them, and the rule
-#     bundle answers only a caller holding its token.
+#     bundle answers only a caller holding a warehouse's token.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -540,10 +541,10 @@ spec:
 #    API server listens, only when its policy-cidr-match-mode includes nodes;
 #    without it Cilium sees the host identity and no NetworkPolicy rule can
 #    select it, so the module README makes that setting a prerequisite.
-#    Only the agent (#7), the Polaris bootstrap Job (#8) and Spark Connect
-#    drivers (#8b) get this — all other data-plane pods stay denied, where the
-#    CNI polices pod-to-own-node traffic (see the note at the top of this
-#    file).
+#    Only the agent (#7), the Polaris bootstrap Job (#8), Spark Connect
+#    drivers (#8b) and, with it rendered, the auth gateway (#8c) get this —
+#    all other data-plane pods stay denied, where the CNI polices
+#    pod-to-own-node traffic (see the note at the top of this file).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -642,6 +643,46 @@ spec:
         - protocol: TCP
           port: {{ . }}
         {{- end }}
+{{- if $gateway }}
+---
+# 8c. Allow the auth GATEWAY to reach the Kubernetes API server. Its verifier
+#     identifies the warehouse coordinators' OPA sidecars that poll the rule
+#     bundle (#6b) by their projected ServiceAccount tokens, which only the
+#     API server can check, with a TokenReview per new token. Without this,
+#     where the CNI polices pod-to-own-node traffic, the review fails, the
+#     verifier answers 503, and warehouses refuse the queries they cannot
+#     check against current rules.
+#     The gateway's Valkey pods carry another component label and are not
+#     selected.
+#     It widens nothing else at the Kubernetes layer: the gateway's
+#     ClusterRole only creates TokenReviews (gateway-rbac.yaml), and only
+#     the verifier container holds the ServiceAccount's token. The rule
+#     covers the whole gateway pod, so Envoy shares the network reach, with
+#     no credential to use it.
+#     Same destination and ports as #7. Rendered only with the gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-gateway-apiserver-egress
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" $ | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $.Values.networkPolicy.apiServer.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
 {{- end }}
 {{- /* Read the subchart value defensively: a disabled allodium-agent
        contributes no defaults, so any level of compute.jwt may be absent or

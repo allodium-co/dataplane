@@ -1,0 +1,136 @@
+suite: gateway rbac
+templates:
+  - templates/gateway-rbac.yaml
+release:
+  name: t
+  namespace: tenant-compute
+# A complete, valid gateway configuration, as in gateway_test.yaml.
+set: &base
+  allodium-agent.enabled: true
+  allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+  allodium-agent.compute.jwt.audience: dataplane-acme
+  allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  allodium-agent.gatewayDomain: lakehouse.acme.internal
+  allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+  gateway.domain: lakehouse.acme.internal
+  gateway.workspaceOrigin: https://acme.app.allodium.io
+  gateway.tls.secretName: lakehouse-tls
+  polaris.oidc.enabled: true
+  polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+  polaris.oidc.audience: dataplane-acme
+  polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  polaris.identitySync.principal.enabled: true
+tests:
+  - it: renders the gateway ServiceAccount, a ClusterRole and its binding
+    set: *base
+    asserts:
+      - hasDocuments:
+          count: 3
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+      - isKind:
+          of: ClusterRole
+        documentIndex: 1
+      - isKind:
+          of: ClusterRoleBinding
+        documentIndex: 2
+
+  - it: mounts no token of the gateway ServiceAccount by default
+    # Only the verifier container gets one, from its own projected volume;
+    # Envoy faces the browser and holds no API credential.
+    set: *base
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: metadata.name
+          value: gateway
+      - equal:
+          path: metadata.namespace
+          value: tenant-compute
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+
+  - it: lets the gateway create TokenReviews and nothing else
+    # The verifier only asks the API server whose a warehouse's token is.
+    # The whole rule list, so a resource or verb can't slip in unnoticed:
+    # not even subjectaccessreviews, which system:auth-delegator would add.
+    set: *base
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["authentication.k8s.io"]
+              resources: ["tokenreviews"]
+              verbs: ["create"]
+      - notExists:
+          path: aggregationRule
+
+  - it: carries the release namespace in the cluster-scoped names
+    # Several tenants share one cluster; each gets its own role and binding.
+    set: *base
+    asserts:
+      - equal:
+          path: metadata.name
+          value: allodium-gateway-tokenreview-tenant-compute
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: allodium-gateway-tokenreview-tenant-compute
+        documentIndex: 2
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 1
+      - notExists:
+          path: metadata.namespace
+        documentIndex: 2
+
+  - it: binds the role to this release's gateway ServiceAccount alone
+    set: *base
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: allodium-gateway-tokenreview-tenant-compute
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: gateway
+              namespace: tenant-compute
+
+  - it: names another tenant's objects after its own namespace
+    set: *base
+    release:
+      namespace: tenant-other
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: metadata.name
+          value: allodium-gateway-tokenreview-tenant-other
+      - equal:
+          path: subjects[0].namespace
+          value: tenant-other
+
+  - it: renders nothing without the gateway
+    # No gateway, no verifier to review tokens.
+    set:
+      <<: *base
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing when the agent is disabled
+    set:
+      <<: *base
+      allodium-agent.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

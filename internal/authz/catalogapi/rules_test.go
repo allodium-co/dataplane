@@ -3,6 +3,7 @@ package catalogapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -366,6 +367,10 @@ func TestRulesRefuseABadBody(t *testing.T) {
 		{"unknown field", http.MethodPost, RulesPath + "?catalog=lakehouse", strings.Replace(filterBody, "{", `{"owner":"x",`, 1), http.StatusBadRequest, `{"error":"invalid_rule"}`},
 		{"repeated key", http.MethodPost, RulesPath + "?catalog=lakehouse", strings.Replace(filterBody, "{", `{"table":"x",`, 1), http.StatusBadRequest, `{"error":"invalid_rule"}`},
 		{"bad expression", http.MethodPost, RulesPath + "?catalog=lakehouse", strings.Replace(filterBody, "region = 'eu'", "1; DROP TABLE x", 1), http.StatusBadRequest, `{"error":"invalid_expression"}`},
+		{"quantified subquery", http.MethodPost, RulesPath + "?catalog=lakehouse",
+			strings.Replace(filterBody, "region = 'eu'", "region IN (SELECT region FROM entitlements WHERE user_email = current_user)", 1), http.StatusBadRequest, unsafeSubqueryBody(7)},
+		{"update to a quantified subquery", http.MethodPut, RulesPath + "?catalog=lakehouse&id=r1",
+			strings.Replace(versioned, "region = 'eu'", "x = ANY (SELECT x FROM allowed)", 1), http.StatusBadRequest, unsafeSubqueryBody(4)},
 		{"unknown mask", http.MethodPost, RulesPath + "?catalog=lakehouse",
 			`{"namespace":["sales"],"table":"orders","kind":"column_mask","column":"email","mask":{"standard":"rot13"},"unmasked_for":[]}`, http.StatusBadRequest, `{"error":"unknown_mask"}`},
 		{"update without a version", http.MethodPut, RulesPath + "?catalog=lakehouse&id=r1", filterBody, http.StatusBadRequest, `{"error":"invalid_body"}`},
@@ -461,6 +466,9 @@ func TestRulesErrorMapping(t *testing.T) {
 		{"invalid rule", &rules.Error{Code: rules.CodeInvalidRule, Detail: `unknown field "secret"`}, 400, `{"error":"invalid_rule"}`, false},
 		{"invalid expression", &rules.Error{Code: rules.CodeInvalidExpression, Detail: "x"}, 400, `{"error":"invalid_expression"}`, false},
 		{"unknown mask", &rules.Error{Code: rules.CodeUnknownMask, Detail: "x"}, 400, `{"error":"unknown_mask"}`, false},
+		{"unsafe subquery", &rules.Error{Code: rules.CodeUnsafeSubquery, Detail: "x"}, 400, `{"error":"unsafe_subquery","detail":"x"}`, false},
+		{"unsafe subquery in an import", &ruleapp.IndexError{Index: 1, Err: &rules.Error{Code: rules.CodeUnsafeSubquery, Detail: "rules[1]: filter: x"}}, 400,
+			`{"error":"unsafe_subquery","detail":"rules[1]: filter: x"}`, false},
 		{"unknown column", &rules.Error{Code: rules.CodeUnknownColumn, Detail: "x"}, 422, `{"error":"unknown_column"}`, false},
 		{"portable type mismatch", &rules.Error{Code: rules.CodeTypeMismatch, Detail: "x"}, 422, `{"error":"type_mismatch"}`, false},
 		{"a code from a newer model", &rules.Error{Code: "new_code", Detail: "x"}, 400, `{"error":"new_code"}`, false},
@@ -601,4 +609,15 @@ func TestRulesPathsMatchTheRouteRenderer(t *testing.T) {
 			t.Errorf("handler serves %q, route renderer routes %q", p.handler, p.route)
 		}
 	}
+}
+
+// unsafeSubqueryBody is the 400 body for a filter whose quantified subquery
+// starts at offset: the rewrite advice, with no part of the expression.
+func unsafeSubqueryBody(offset int) string {
+	detail := fmt.Sprintf("filter: a quantified subquery (IN, ANY, SOME or ALL over a subquery) at offset %d "+
+		"is planned as a semi-join, which lets a reader's own failing expressions run on rows the filter hides; "+
+		"write it as a correlated EXISTS, such as EXISTS (SELECT 1 FROM entitlements e WHERE e.region = <table>.region "+
+		"AND e.user_email = current_user)", offset)
+	b, _ := json.Marshal(ruleErrorJSON{Error: "unsafe_subquery", Detail: detail})
+	return string(b)
 }

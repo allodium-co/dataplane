@@ -1,9 +1,7 @@
 package run
 
 import (
-	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -319,6 +317,22 @@ func TestRunWiringErrors(t *testing.T) {
 				cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
 			},
 			want: "AUTHZ_JWKS_CA_FILE",
+		},
+		{
+			name: "rule bundle salt key file missing",
+			edit: func(cfg *Config) {
+				cfg.RuleBundle = testRuleBundle(t, "127.0.0.1:0")
+				cfg.RuleBundle.SaltKeyFile = filepath.Join(t.TempDir(), "nope")
+			},
+			want: "AUTHZ_RULE_BUNDLE_SALT_KEY_FILE",
+		},
+		{
+			name: "rule bundle salt key file empty",
+			edit: func(cfg *Config) {
+				cfg.RuleBundle = testRuleBundle(t, "127.0.0.1:0")
+				cfg.RuleBundle.SaltKeyFile = writeFile(t, " \n")
+			},
+			want: "AUTHZ_RULE_BUNDLE_SALT_KEY_FILE",
 		},
 	}
 	for _, tc := range tests {
@@ -1263,9 +1277,6 @@ func TestRunServesWithTheRulesDatabaseDown(t *testing.T) {
 	env["AUTHZ_RULES_DB_HOST"] = dbHost
 	env["AUTHZ_RULES_DB_PORT"] = dbPort
 	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
-	env["AUTHZ_RULE_BUNDLE_ADDR"] = freeAddr(t)
-	env["AUTHZ_RULE_BUNDLE_TOKEN_FILE"] = writeFile(t, testBundleToken)
-	env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lakehouse"
 	cfg, err := LoadConfig(getenvFrom(env))
 	if err != nil {
 		t.Fatal(err)
@@ -1293,18 +1304,6 @@ func TestRunServesWithTheRulesDatabaseDown(t *testing.T) {
 	if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
 		t.Fatalf("/readyz after a failed rules request = %d, want 200", got)
 	}
-
-	before := db.count()
-	if code, _ := getBundle(t, "http://"+env["AUTHZ_RULE_BUNDLE_ADDR"], testBundleToken); code != http.StatusServiceUnavailable {
-		t.Fatalf("GET rule bundle = %d, want 503 so the sidecars keep the bundle they have", code)
-	}
-	if db.count() == before {
-		t.Fatal("the bundle request never reached Postgres; its 503 came from elsewhere")
-	}
-	if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
-		t.Fatalf("/readyz after a failed bundle request = %d, want 200", got)
-	}
-	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
 
 	cancel()
 	select {
@@ -1357,11 +1356,96 @@ func getRules(t *testing.T, base, token string) (int, string) {
 	return resp.StatusCode, string(b)
 }
 
-const testBundleToken = "bundle-token-7f3a" //nolint:gosec // a test fixture, not a credential
+const (
+	testBundleToken   = "bundle-token-7f3a"   //nolint:gosec // a test fixture, not a credential
+	testVerifierToken = "verifier-token-21c8" //nolint:gosec // a test fixture, not a credential
+)
 
+// fakeKubeAPI is a Kubernetes API server that, asked by the verifier with
+// its own token, accepts testBundleToken in a TokenReview as a warehouse
+// coordinator's and refuses every other token.
+type fakeKubeAPI struct {
+	srv     *httptest.Server
+	reviews atomic.Int64
+}
+
+func newFakeKubeAPI(t *testing.T) *fakeKubeAPI {
+	t.Helper()
+	f := &fakeKubeAPI{}
+	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.review))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeKubeAPI) review(w http.ResponseWriter, r *http.Request) {
+	f.reviews.Add(1)
+	var in struct {
+		Spec struct {
+			Token     string   `json:"token"`
+			Audiences []string `json:"audiences"`
+		} `json:"spec"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	status := map[string]any{"authenticated": false}
+	if in.Spec.Token == testBundleToken && r.Header.Get("Authorization") == "Bearer "+testVerifierToken {
+		status = map[string]any{
+			"authenticated": true,
+			"audiences":     in.Spec.Audiences,
+			"user": map[string]any{
+				"username": testBundleSA,
+				"extra":    map[string][]string{"authentication.kubernetes.io/pod-name": {"coordinator-0"}},
+			},
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": status})
+}
+
+// use points cfg at f, with the verifier's own CA and token files.
+func (f *fakeKubeAPI) use(t *testing.T, cfg *RuleBundleConfig) {
+	t.Helper()
+	cfg.APIServer = f.srv.URL
+	cfg.APICAFile = writeFile(t, string(pemCert(f.srv)))
+	cfg.APITokenFile = writeFile(t, testVerifierToken+"\n")
+}
+
+// env sets the variables the kubelet sets to reach f.
+func (f *fakeKubeAPI) env(env map[string]string) {
+	host, port, _ := net.SplitHostPort(f.srv.Listener.Addr().String())
+	env["KUBERNETES_SERVICE_HOST"], env["KUBERNETES_SERVICE_PORT"] = host, port
+}
+
+// testRuleBundle is an enabled rule bundle on addr, with a salt key; its
+// API server is nothing until a fakeKubeAPI is put in its place.
 func testRuleBundle(t *testing.T, addr string) RuleBundleConfig {
 	t.Helper()
-	return RuleBundleConfig{Addr: addr, TokenFile: writeFile(t, testBundleToken+"\n"), Catalog: "lakehouse"}
+	return RuleBundleConfig{
+		Addr:           addr,
+		Catalog:        "lakehouse",
+		SaltKeyFile:    writeFile(t, "salt-secret\n"),
+		Audience:       testBundleAudience,
+		ServiceAccount: testBundleSA,
+		APIServer:      "https://127.0.0.1:1",
+		APICAFile:      filepath.Join(t.TempDir(), "ca.crt"),
+		APITokenFile:   filepath.Join(t.TempDir(), "token"),
+	}
+}
+
+// ruleBundleRunEnv is the environment of a gateway serving the rule bundle
+// on a free port, its API server api.
+func ruleBundleRunEnv(t *testing.T, api *fakeKubeAPI) map[string]string {
+	t.Helper()
+	env := runEnv(t)
+	env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
+	env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
+	env["AUTHZ_RULE_BUNDLE_ADDR"] = freeAddr(t)
+	env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lakehouse"
+	env["AUTHZ_RULE_BUNDLE_SALT_KEY_FILE"] = writeFile(t, "salt-secret\n")
+	env["AUTHZ_RULE_BUNDLE_AUDIENCE"] = testBundleAudience
+	env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = testBundleSA
+	api.env(env)
+	return env
 }
 
 // getBundle polls the rule bundle as a sidecar does, with token, and
@@ -1380,34 +1464,6 @@ func getBundle(t *testing.T, base, token string) (int, []byte) {
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(resp.Body)
 	return resp.StatusCode, b
-}
-
-// bundleTables reads the tables out of a served bundle.
-func bundleTables(t *testing.T, body []byte) string {
-	t.Helper()
-	gz, err := gzip.NewReader(bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err != nil {
-			t.Fatalf("no /data.json in the bundle: %v", err)
-		}
-		if h.Name != "/data.json" {
-			continue
-		}
-		var data struct {
-			Rules struct {
-				Tables json.RawMessage `json:"tables"`
-			} `json:"rules"`
-		}
-		if err := json.NewDecoder(tr).Decode(&data); err != nil {
-			t.Fatal(err)
-		}
-		return string(data.Rules.Tables)
-	}
 }
 
 // The bundle's port is bound only when it is enabled, so a gateway without
@@ -1435,7 +1491,8 @@ func TestListenBindsTheRuleBundlePortOnlyWhenEnabled(t *testing.T) {
 }
 
 // The bundle listens on the pod network, so every phase of a connection is
-// bounded, and long enough for a slow store's 503 to be written.
+// bounded, and long enough for the longest long poll, after a review, to
+// be answered.
 func TestHTTPServersBoundTheRuleBundleServer(t *testing.T) {
 	ls := listeners{health: localListener(t), activity: localListener(t), ruleBundle: localListener(t)}
 	defer closeAll(ls.health, ls.activity, ls.ruleBundle)
@@ -1447,77 +1504,154 @@ func TestHTTPServersBoundTheRuleBundleServer(t *testing.T) {
 	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
 		t.Fatalf("rule bundle server unbounded: %+v", s)
 	}
+	if ruleBundleTimeout <= rulebundle.MaxWait+rulebundle.DefaultReviewTimeout {
+		t.Fatalf("handler timeout %s must outlast the longest hold %s and a review %s", ruleBundleTimeout, rulebundle.MaxWait, rulebundle.DefaultReviewTimeout)
+	}
 	if s.WriteTimeout <= ruleBundleTimeout {
 		t.Fatalf("write timeout %s must outlast the handler timeout %s", s.WriteTimeout, ruleBundleTimeout)
 	}
 }
 
+// A long poll is held past the server's read timeout and answered when its
+// wait ends: reading the request is bounded, holding it is not cut short.
+func TestRuleBundleServerHoldsALongPollPastTheReadTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("holds a poll for longer than the read timeout")
+	}
+	hold := ruleBundleReadTimeout + time.Second
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(hold):
+			w.WriteHeader(http.StatusNotModified)
+		case <-r.Context().Done():
+			w.WriteHeader(http.StatusGatewayTimeout)
+		}
+	})
+	ln := localListener(t)
+	srv := newRuleBundleServer(h)
+	go func() { _ = srv.Serve(ln) }()
+	defer func() { _ = srv.Close() }()
+	if got := httpGet(t, "http://"+ln.Addr().String()+rulebundle.Path); got != http.StatusNotModified {
+		t.Fatalf("held poll = %d, want 304 after %s", got, hold)
+	}
+}
+
 func TestNewRuleBundle(t *testing.T) {
 	t.Run("off", func(t *testing.T) {
-		if h := newRuleBundle(RuleBundleConfig{}, nil); h != nil {
-			t.Fatalf("handler = %v, want none", h)
+		b, err := newRuleBundle(RuleBundleConfig{}, nil)
+		if err != nil || b.handler != nil || b.cache != nil {
+			t.Fatalf("rule bundle = %+v, %v; want none", b, err)
+		}
+		b.start(t.Context())()
+	})
+	t.Run("an unusable salt key file", func(t *testing.T) {
+		for name, file := range map[string]string{
+			"missing": filepath.Join(t.TempDir(), "salt-xyzzy"),
+			"empty":   writeFile(t, "\n"),
+		} {
+			cfg := testRuleBundle(t, "127.0.0.1:0")
+			cfg.SaltKeyFile = file
+			_, err := newRuleBundle(cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), "AUTHZ_RULE_BUNDLE_SALT_KEY_FILE") || strings.Contains(err.Error(), file) {
+				t.Fatalf("%s: err = %v, want one naming the variable, not the path", name, err)
+			}
 		}
 	})
-	t.Run("without a rule store, no tables", func(t *testing.T) {
-		srv := httptest.NewServer(newRuleBundle(testRuleBundle(t, "127.0.0.1:0"), nil))
+	t.Run("without a rule store, 503 to a warehouse", func(t *testing.T) {
+		api := newFakeKubeAPI(t)
+		cfg := testRuleBundle(t, "127.0.0.1:0")
+		api.use(t, &cfg)
+		b, err := newRuleBundle(cfg, nil)
+		if err != nil || b.cache != nil {
+			t.Fatalf("rule bundle = %+v, %v", b, err)
+		}
+		srv := httptest.NewServer(b.handler)
 		defer srv.Close()
-		code, body := getBundle(t, srv.URL, testBundleToken)
-		if code != http.StatusOK {
-			t.Fatalf("status = %d", code)
+		if code, body := getBundle(t, srv.URL, testBundleToken); code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d %s, want 503, never an empty bundle", code, body)
 		}
-		if got := bundleTables(t, body); got != "{}" {
-			t.Fatalf("tables = %s, want {}", got)
+		if code, _ := getBundle(t, srv.URL, "not-a-warehouse"); code != http.StatusUnauthorized {
+			t.Fatalf("a refused token = %d, want 401", code)
 		}
 	})
-	t.Run("with a rule store, read on each poll and never before", func(t *testing.T) {
+	t.Run("with a rule store, read by the refresher alone", func(t *testing.T) {
 		db := newRefusingDB(t)
 		store, closeStore, err := openRuleStore(rulesConfig(t, db.addr()))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer closeStore()
-		srv := httptest.NewServer(newRuleBundle(testRuleBundle(t, "127.0.0.1:0"), store))
+		api := newFakeKubeAPI(t)
+		cfg := testRuleBundle(t, "127.0.0.1:0")
+		api.use(t, &cfg)
+		b, err := newRuleBundle(cfg, store)
+		if err != nil || b.cache == nil {
+			t.Fatalf("rule bundle = %+v, %v", b, err)
+		}
+		srv := httptest.NewServer(b.handler)
 		defer srv.Close()
-		if n := db.count(); n != 0 {
-			t.Fatalf("building the bundle dialled Postgres %d times, want none", n)
+		if code, _ := getBundle(t, srv.URL, testBundleToken); code != http.StatusServiceUnavailable || db.count() != 0 {
+			t.Fatalf("before the refresher = %d after %d dials, want 503 without one", code, db.count())
 		}
-		if code, _ := getBundle(t, srv.URL, "wrong"); code != http.StatusUnauthorized || db.count() != 0 {
-			t.Fatalf("wrong token = %d after %d dials, want 401 without one", code, db.count())
+		if api.reviews.Load() == 0 {
+			t.Fatal("the request was not reviewed")
 		}
-		if code, _ := getBundle(t, srv.URL, testBundleToken); code != http.StatusServiceUnavailable || db.count() == 0 {
-			t.Fatalf("poll with Postgres down = %d after %d dials, want 503 from the store", code, db.count())
+		stop := b.start(t.Context())
+		waitFor(t, "the refresher to read the store", func() bool { return b.cache.Failures() > 0 })
+		if code, _ := getBundle(t, srv.URL, testBundleToken); code != http.StatusServiceUnavailable {
+			t.Fatalf("with Postgres down from the start = %d, want 503", code)
+		}
+		stop()
+		if db.count() == 0 {
+			t.Fatal("the refresher never dialled Postgres")
 		}
 	})
 }
 
-// A gateway without the rules API still serves the warehouses a bundle,
-// on its own port, while the browser checks decide as ever.
+// waitFor polls cond for up to 10 s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A gateway with the rule bundle but without its rule store starts and
+// serves browser checks, and refuses warehouses the bundle with 503 rather
+// than an empty one.
 func TestRunServesTheRuleBundleWithoutARuleStore(t *testing.T) {
-	env := runEnv(t)
-	env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
-	env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
-	env["AUTHZ_RULE_BUNDLE_ADDR"] = freeAddr(t)
-	env["AUTHZ_RULE_BUNDLE_TOKEN_FILE"] = writeFile(t, testBundleToken+"\n")
-	env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lakehouse"
+	api := newFakeKubeAPI(t)
+	env := ruleBundleRunEnv(t, api)
 	cfg, err := LoadConfig(getenvFrom(env))
 	if err != nil {
 		t.Fatal(err)
 	}
+	api.use(t, &cfg.RuleBundle)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- Run(ctx, cfg) }()
 
 	waitReady(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz")
+	if n := api.reviews.Load(); n != 0 {
+		t.Fatalf("the API server was asked %d times to start and be ready, want none", n)
+	}
 	base := "http://" + env["AUTHZ_RULE_BUNDLE_ADDR"]
-	code, body := getBundle(t, base, testBundleToken)
-	if code != http.StatusOK || bundleTables(t, body) != "{}" {
-		t.Fatalf("GET rule bundle = %d, want 200 with no tables", code)
+	if code, _ := getBundle(t, base, testBundleToken); code != http.StatusServiceUnavailable {
+		t.Fatalf("GET rule bundle = %d, want 503", code)
 	}
 	if code, _ := getBundle(t, base, "not-the-token"); code != http.StatusUnauthorized {
-		t.Fatalf("GET rule bundle with a wrong token = %d, want 401", code)
+		t.Fatalf("GET rule bundle with a refused token = %d, want 401", code)
 	}
 	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
+	stopRun(t, cancel, done)
+}
 
+func stopRun(t *testing.T, cancel context.CancelFunc, done <-chan error) {
+	t.Helper()
 	cancel()
 	select {
 	case err := <-done:
@@ -1527,4 +1661,46 @@ func TestRunServesTheRuleBundleWithoutARuleStore(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Run did not shut down")
 	}
+}
+
+// With Postgres down from the start, and the Kubernetes API too, the
+// gateway starts, is ready and decides browser checks: neither gates the
+// ext_authz of every browser request. Warehouses are refused the bundle
+// with 503 until the refresher has read the rules once.
+func TestRunServesTheRuleBundleWithItsDependenciesDown(t *testing.T) {
+	db := newRefusingDB(t)
+	iss := newIssuer(t)
+	api := newFakeKubeAPI(t)
+	env := ruleBundleRunEnv(t, api)
+	env["AUTHZ_JWKS_JSON"] = iss.jwks
+	env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
+	env["AUTHZ_POLARIS_URL"] = fakePolarisAdmin(t).URL
+	env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = writeFile(t, "id:secret")
+	env["AUTHZ_CATALOGS_ADDR"] = freeAddr(t)
+	dbHost, dbPort, _ := net.SplitHostPort(db.addr())
+	env["AUTHZ_RULES_DB_HOST"] = dbHost
+	env["AUTHZ_RULES_DB_PORT"] = dbPort
+	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+	cfg, err := LoadConfig(getenvFrom(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.use(t, &cfg.RuleBundle)
+	api.srv.Close() // the Kubernetes API is down too
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg) }()
+
+	waitReady(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz")
+	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
+	waitFor(t, "the refresher to dial Postgres", func() bool { return db.count() > 0 })
+
+	if code, _ := getBundle(t, "http://"+env["AUTHZ_RULE_BUNDLE_ADDR"], testBundleToken); code != http.StatusServiceUnavailable {
+		t.Fatalf("GET rule bundle = %d, want 503", code)
+	}
+	if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
+		t.Fatalf("/readyz with Postgres and the API server down = %d, want 200", got)
+	}
+	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
+	stopRun(t, cancel, done)
 }

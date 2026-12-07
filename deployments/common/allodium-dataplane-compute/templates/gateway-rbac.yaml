@@ -1,0 +1,52 @@
+{{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- /*
+  Cluster-scoped, so the names carry the release namespace: several tenants'
+  namespaces can share one cluster, and each gets its own role and binding,
+  bound to its own gateway.
+*/}}
+{{- $name := printf "allodium-gateway-tokenreview-%s" .Release.Namespace }}
+# The gateway pods' identity. Only the verifier container holds a token for
+# it, through its own projected volume (gateway-deployment.yaml), so no
+# token is mounted by default and Envoy never gets one.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+# What the verifier may do at the Kubernetes layer: ask the API server whose
+# a bearer token is, to identify the warehouse coordinators' OPA sidecars
+# that poll the rule bundle by their projected ServiceAccount tokens. A
+# TokenReview reads and changes nothing in the cluster, and the answer is
+# about the token the caller already holds. A ClusterRole because
+# tokenreviews is a cluster-scoped resource; nothing else is granted, not
+# even subjectaccessreviews, which system:auth-delegator would add.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: gateway
+    namespace: {{ .Release.Namespace }}
+{{- end }}

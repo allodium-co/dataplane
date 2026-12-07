@@ -11,6 +11,7 @@ package bootstrap
 
 import (
 	"fmt"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strconv"
@@ -102,8 +103,8 @@ func LoadConfig(getenv func(string) string, readFile func(string) ([]byte, error
 		return Config{}, err
 	}
 	// Where coordinators' OPA sidecars pull the access rules from. Only the
-	// URL and the token Secret's name and key travel; the kubelet mounts the
-	// Secret into the sidecar, and the agent never reads it or the rules.
+	// URL and the coordinators' ServiceAccount name travel; the kubelet
+	// issues the sidecar's token, and the agent never reads it or the rules.
 	if executorCfg.TrinoRuleBundle, err = loadTrinoRuleBundle(getenv); err != nil {
 		return Config{}, err
 	}
@@ -527,23 +528,22 @@ func envSecretNames(getenv func(string) string, key string) ([]string, error) {
 // The env vars naming the rule bundle the coordinators' OPA sidecars pull,
 // which the chart renders together from one set of values.
 const (
-	trinoRuleBundleURLEnv       = "TRINO_RULE_BUNDLE_URL"
-	trinoRuleBundleSecretEnv    = "TRINO_RULE_BUNDLE_SECRET"     //nolint:gosec // an env var name, not a credential value
-	trinoRuleBundleSecretKeyEnv = "TRINO_RULE_BUNDLE_SECRET_KEY" //nolint:gosec // an env var name, not a credential value
+	trinoRuleBundleURLEnv            = "TRINO_RULE_BUNDLE_URL"
+	trinoRuleBundleServiceAccountEnv = "TRINO_RULE_BUNDLE_SERVICE_ACCOUNT"
 )
 
-// loadTrinoRuleBundle reads the rule bundle's URL and its token Secret's name
-// and key. All three unset is not configured. Only some of them set fails
-// startup naming the missing ones, since a sidecar without its URL, Secret or
-// key could never load the rules and every warehouse would refuse all
-// queries. So does a URL that is not an absolute http or https URL, a name
-// that is not a Secret name, or a key that is not a Secret data key, each of
-// which would otherwise surface only as coordinators that never get Ready.
+// loadTrinoRuleBundle reads the rule bundle's URL and the ServiceAccount
+// coordinators run as, whose projected token their sidecars present there.
+// Both unset is not configured. Only one of them set fails startup naming
+// the missing one, since a sidecar without its URL or token could never load
+// the rules and every warehouse would refuse all queries. So does a URL that
+// is not an absolute http or https URL, or a name that is not a
+// ServiceAccount name, each of which would otherwise surface only as
+// coordinators that never get Ready or are never created.
 func loadTrinoRuleBundle(getenv func(string) string) (executor.TrinoRuleBundle, error) {
 	b := executor.TrinoRuleBundle{
-		URL:        getenv(trinoRuleBundleURLEnv),
-		SecretName: getenv(trinoRuleBundleSecretEnv),
-		SecretKey:  getenv(trinoRuleBundleSecretKeyEnv),
+		URL:            getenv(trinoRuleBundleURLEnv),
+		ServiceAccount: getenv(trinoRuleBundleServiceAccountEnv),
 	}
 	if b == (executor.TrinoRuleBundle{}) {
 		return b, nil
@@ -562,9 +562,8 @@ func loadTrinoRuleBundle(getenv func(string) string) (executor.TrinoRuleBundle, 
 func requireRuleBundleEnv(b executor.TrinoRuleBundle) error {
 	var missing []string
 	for key, v := range map[string]string{
-		trinoRuleBundleURLEnv:       b.URL,
-		trinoRuleBundleSecretEnv:    b.SecretName,
-		trinoRuleBundleSecretKeyEnv: b.SecretKey,
+		trinoRuleBundleURLEnv:            b.URL,
+		trinoRuleBundleServiceAccountEnv: b.ServiceAccount,
 	} {
 		if v == "" {
 			missing = append(missing, key)
@@ -574,22 +573,35 @@ func requireRuleBundleEnv(b executor.TrinoRuleBundle) error {
 		return nil
 	}
 	slices.Sort(missing)
-	return fmt.Errorf("required env var not set: %s (the rule bundle needs %s, %s and %s together)",
-		strings.Join(missing, ", "), trinoRuleBundleURLEnv, trinoRuleBundleSecretEnv, trinoRuleBundleSecretKeyEnv)
+	return fmt.Errorf("required env var not set: %s (the rule bundle needs %s and %s together)",
+		strings.Join(missing, ", "), trinoRuleBundleURLEnv, trinoRuleBundleServiceAccountEnv)
 }
 
-// validateRuleBundle checks a fully set rule bundle's three values.
+// validateRuleBundle checks a fully set rule bundle's two values. A
+// ServiceAccount name is a DNS-1123 subdomain, as the API server validates
+// it.
 func validateRuleBundle(getenv func(string) string, b executor.TrinoRuleBundle) error {
 	if _, err := envHTTPURL(getenv, trinoRuleBundleURLEnv); err != nil {
 		return err
 	}
-	if errs := validation.IsDNS1123Subdomain(b.SecretName); len(errs) > 0 {
-		return fmt.Errorf("invalid env var %s: %q is not a Secret name: %s", trinoRuleBundleSecretEnv, b.SecretName, strings.Join(errs, "; "))
-	}
-	if errs := validation.IsConfigMapKey(b.SecretKey); len(errs) > 0 {
-		return fmt.Errorf("invalid env var %s: %q is not a Secret data key: %s", trinoRuleBundleSecretKeyEnv, b.SecretKey, strings.Join(errs, "; "))
+	if errs := validation.IsDNS1123Subdomain(b.ServiceAccount); len(errs) > 0 {
+		return fmt.Errorf("invalid env var %s: %q is not a ServiceAccount name: %s",
+			trinoRuleBundleServiceAccountEnv, b.ServiceAccount, strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// warnRuleBundleUnset logs, once at start, that with no rule bundle
+// configured every warehouse refuses every query: the policy requires the
+// access rules, and coordinators rendered without a bundle source have none
+// to load. It is not a start-up error, so an agent without rules still
+// reconciles everything else.
+func warnRuleBundleUnset(log *slog.Logger, b executor.TrinoRuleBundle) {
+	if b != (executor.TrinoRuleBundle{}) {
+		return
+	}
+	log.Warn("rule bundle not configured: every warehouse coordinator will refuse every query, because the access policy requires rules and coordinators have nowhere to load them from",
+		"set", trinoRuleBundleURLEnv+" and "+trinoRuleBundleServiceAccountEnv)
 }
 
 // queryLogURLs are the two in-cluster query-log URLs the agent hands on: the

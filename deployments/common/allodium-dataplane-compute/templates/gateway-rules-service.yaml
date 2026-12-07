@@ -7,8 +7,10 @@
 # coordinator's OPA sidecar polls for the access rules (the agent chart's
 # compute.trinoRuleBundle.url names this Service and port). A Service of its
 # own, so the Ingress, whose backend is the gateway Service, can never route
-# browser traffic to it. The endpoint requires the gateway-rule-bundle
-# token, and only coordinators may reach the port (networkpolicies.yaml).
+# browser traffic to it. The endpoint requires a projected token of the
+# agent's warehouse ServiceAccount, which the verifier checks by
+# TokenReview, and only coordinators may reach the port
+# (networkpolicies.yaml).
 apiVersion: v1
 kind: Service
 metadata:

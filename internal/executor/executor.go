@@ -77,18 +77,21 @@ type Config struct {
 	TrinoOPAImage string
 	// TrinoRuleBundle is where every warehouse coordinator's OPA sidecar
 	// pulls the customer's access rules, the row filters and column masks,
-	// from: the gateway verifier's bundle endpoint, polled with a bearer
-	// token from a Secret in Namespace. The agent only names the Secret and
-	// its key in the coordinator pod spec; the kubelet mounts it into the
-	// opa container alone, and the agent never reads the token, the rules or
-	// the bundle. The zero value means not configured: warehouses are
-	// rendered exactly as without it, enforce no rules, and running ones are
-	// not restarted. Configured, a coordinator is not Ready until its
-	// sidecar has loaded the rules. The agent refuses to start with only
-	// some of the three set, or with a URL that is not an absolute http or
-	// https URL.
-	// Corresponds to the TRINO_RULE_BUNDLE_URL, TRINO_RULE_BUNDLE_SECRET and
-	// TRINO_RULE_BUNDLE_SECRET_KEY environment variables.
+	// from: the gateway verifier's bundle endpoint, long-polled with a
+	// projected token of the coordinator's ServiceAccount, which the
+	// verifier checks with a TokenReview. The agent only names the
+	// ServiceAccount and the token's audience in the coordinator pod spec;
+	// the kubelet issues the token into the opa container alone, no Secret
+	// reaches the sidecar, and the agent never reads the token, the rules or
+	// the bundle. The zero value means not configured: coordinators render
+	// without a bundle source, so the policy, which requires rules, refuses
+	// every query, and the agent logs that at start. Configured, a
+	// coordinator is not Ready until its sidecar has loaded the rules. The
+	// agent refuses to start with only one of the two set, with a URL that
+	// is not an absolute http or https URL, or with a name that is not a
+	// ServiceAccount name.
+	// Corresponds to the TRINO_RULE_BUNDLE_URL and
+	// TRINO_RULE_BUNDLE_SERVICE_ACCOUNT environment variables.
 	TrinoRuleBundle TrinoRuleBundle
 	// QueryLogCollectorURL is the in-cluster URL of the data plane's
 	// OpenTelemetry Collector that keeps the query log. When set, every
@@ -280,13 +283,13 @@ type TrinoInternalSecret struct {
 	Key  string
 }
 
-// TrinoRuleBundle is the URL of the rule bundle endpoint and the name and
-// data key of the Secret holding the token the OPA sidecar presents there.
-// Set together or not at all; an empty URL means not configured.
+// TrinoRuleBundle is the URL of the rule bundle endpoint and the name of the
+// ServiceAccount, in Namespace, that coordinators run as, whose projected
+// token the OPA sidecar presents there. Set together or not at all; an empty
+// URL means not configured.
 type TrinoRuleBundle struct {
-	URL        string
-	SecretName string
-	SecretKey  string
+	URL            string
+	ServiceAccount string
 }
 
 // configured reports whether coordinators pull a rule bundle.
