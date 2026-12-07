@@ -417,7 +417,7 @@ func TestWarehouse_S3CredentialsOnlyBySecretRef(t *testing.T) {
 					}
 				case strings.HasSuffix(f.posts[i], "/deployments"):
 					deployments++
-					assertS3SecretRefEnv(t, body, "trino")
+					assertS3SecretRefEnv(t, body, "trino", testS3Creds)
 				}
 			}
 			if deployments != 2 {
@@ -635,9 +635,10 @@ func TestWarehouse_NoFileAdoptingProcedures(t *testing.T) {
 }
 
 // TestStaticKeySecretRequiredWhereUsed pins which compute refuses to start
-// without the static-key Secret configured: a catalog-only warehouse and a
-// Spark cluster in either mode, but not a warehouse with vended credentials,
-// which never references it. A refusal makes no k8s call.
+// without the static-key Secret configured: a catalog-only warehouse, but not
+// a warehouse with vended credentials, which never references it, nor a Spark
+// cluster in either mode, which reads with a key of its own. A refusal makes
+// no k8s call.
 func TestStaticKeySecretRequiredWhereUsed(t *testing.T) {
 	warehouse := func(e *Executor) error {
 		return e.EnsureWarehouseRunning(context.Background(), domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2})
@@ -653,8 +654,8 @@ func TestStaticKeySecretRequiredWhereUsed(t *testing.T) {
 	}{
 		{"warehouse, vended", true, warehouse, false},
 		{"warehouse, catalog-only", false, warehouse, true},
-		{"spark cluster, vended", true, spark, true},
-		{"spark cluster, catalog-only", false, spark, true},
+		{"spark cluster, vended", true, spark, false},
+		{"spark cluster, catalog-only", false, spark, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -662,7 +663,7 @@ func TestStaticKeySecretRequiredWhereUsed(t *testing.T) {
 			cfg.S3CredentialsSecret = S3CredentialsSecret{}
 			cfg.WarehouseVendedCredentials = tc.vended
 			fake := &recordingK8s{}
-			err := tc.run(newWithClient(cfg, fake))
+			err := tc.run(admitted(newWithClient(cfg, fake)))
 			if !tc.required {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

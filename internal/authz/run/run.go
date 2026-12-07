@@ -28,6 +28,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore/ruleadapter"
+	"github.com/allodium-co/dataplane/internal/authz/sparkgate"
 	"github.com/allodium-co/dataplane/internal/authz/toolstore"
 	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 	"github.com/allodium-co/dataplane/internal/authz/valkeytls"
@@ -44,6 +45,9 @@ var (
 	_ catalogapi.SignInCodeIssuer = (*app.Checker)(nil)
 	_ app.ToolSessionStore        = (*toolstore.Store)(nil)
 	_ activityapi.Source          = (*app.Checker)(nil)
+	_ activityapi.Admission       = sparkAdmission{}
+	_ ruleCounter                 = (*rulestore.Store)(nil)
+	_ sparkgate.PrincipalChecker  = (*polaris.Client)(nil)
 	_ catalogapi.TokenIdentity    = (*catalogapi.Verifier)(nil)
 	_ catalogapi.RuleService      = (*ruleapp.RuleService)(nil)
 	_ ruleapp.GroupDirectory      = groupDirectory{}
@@ -141,6 +145,11 @@ const (
 	activityWriteTimeout   = 10 * time.Second
 	activityIdleTimeout    = 60 * time.Second
 	activityMaxHeaderBytes = 8 << 10
+	// sparkAdmissionTimeout bounds the rule store read behind one Spark
+	// admission, well inside the activity server's write timeout, so a
+	// Postgres that does not answer refuses the start with a 503 instead
+	// of holding the agent's start.
+	sparkAdmissionTimeout = 2 * time.Second
 
 	// The rule bundle's clients are the warehouses' policy sidecars, long
 	// polling with a bodiless GET that is held for up to rulebundle.MaxWait
@@ -188,7 +197,8 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // rules API is enabled, and for the Kubernetes API when the rule bundle is:
 // neither is waited for to start or to be ready, since the verifier is the
 // ext_authz of every browser request. A Postgres outage fails rules
-// requests with 503 and leaves the rule bundle serving the last rules it
+// requests and, with Spark on, the agent's Spark admissions with 503, and
+// leaves the rule bundle serving the last rules it
 // read, and a Kubernetes API outage fails only bundle requests from
 // warehouses not recently checked, with 503. An unusable rule bundle salt
 // key file stops it from starting. Nor is the NetworkPolicy canary waited
@@ -230,7 +240,53 @@ func Run(ctx context.Context, cfg Config) error {
 	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
 	defer ep.bundle.start(ctx)()
 	defer ep.netpol.start(ctx)()
-	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activityapi.NewHandler(checker), ep.bundle.handler)
+	activity := activityapi.NewHandler(checker, newSparkAdmission(cfg.Spark.Enabled, ruleStore))
+	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activity, ep.bundle.handler)
+}
+
+// ruleCounter reports whether any catalog has a rule. *rulestore.Store
+// satisfies it.
+type ruleCounter interface {
+	HasAnyRule(ctx context.Context) (bool, error)
+}
+
+// sparkAdmission answers the agent whether a Spark cluster may start: only
+// with Spark switched on and no rule in any catalog, since a cluster holds
+// a storage key that reads past every rule. rules is nil when the rules API
+// is off, and then no rule can exist.
+type sparkAdmission struct {
+	enabled bool
+	rules   ruleCounter
+	timeout time.Duration
+	log     *slog.Logger
+}
+
+// newSparkAdmission is the admission for the switch enabled over store, nil
+// when the rules API is off.
+func newSparkAdmission(enabled bool, store *rulestore.Store) sparkAdmission {
+	a := sparkAdmission{enabled: enabled, timeout: sparkAdmissionTimeout, log: slog.Default()}
+	if store != nil {
+		a.rules = store
+	}
+	return a
+}
+
+// SparkAdmission reads the rule store only with Spark on: off, the answer
+// is no whatever it holds. A store that cannot be read within the timeout
+// is an error, logged here, since the agent learns only that there is no
+// answer.
+func (a sparkAdmission) SparkAdmission(ctx context.Context) (bool, error) {
+	if !a.enabled || a.rules == nil {
+		return a.enabled, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	has, err := a.rules.HasAnyRule(ctx)
+	if err != nil {
+		a.log.WarnContext(ctx, "authz: cannot tell whether any rule exists, so no Spark cluster is admitted", "err", err)
+		return false, err
+	}
+	return !has, nil
 }
 
 // endpoints are the HTTP handlers that are each served only when
@@ -303,7 +359,7 @@ func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config, store *ru
 		return nil, err
 	}
 	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
-	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: rulesAPIStore(store), enforcement: enforcement})
+	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: rulesAPIStore(store), enforcement: enforcement, spark: cfg.Spark})
 }
 
 // openRuleStore opens the rule store when cfg enables the rules API, and
@@ -387,19 +443,22 @@ func (b ruleBundle) start(ctx context.Context) (stop func()) {
 	}
 }
 
-// rulesSetup is the rules API's configuration, its store and what it asks
-// before it creates a rule; store is nil when the API is off.
+// rulesSetup is the rules API's configuration, its store, what it asks
+// before it creates a rule, and the Spark switch its write gate checks;
+// store is nil when the API is off.
 type rulesSetup struct {
 	cfg         RulesConfig
 	store       ruleapp.Store
 	enforcement ruleapp.Enforcement
+	spark       SparkConfig
 }
 
 // newRulesHandler builds the rules API on the identity sync's Polaris
 // client, which asks Polaris with the caller's own token whether the caller
-// may manage access on a catalog and loads a table's schema, and on the
-// groups endpoint's group directory. It returns nil when rules has no
-// store. Nothing here reaches Postgres, Polaris or a warehouse.
+// may manage access on a catalog and loads a table's schema, and with its
+// own credential whether Spark's principal still exists, and on the groups
+// endpoint's group directory. It returns nil when rules has no store.
+// Nothing here reaches Postgres, Polaris, a warehouse or the object store.
 func newRulesHandler(rules rulesSetup, client *polaris.Client, tokens catalogapi.TokenIdentity) (http.Handler, error) {
 	if rules.store == nil {
 		return nil, nil
@@ -408,21 +467,43 @@ func newRulesHandler(rules rulesSetup, client *polaris.Client, tokens catalogapi
 	if err != nil {
 		return nil, err
 	}
+	gate, err := newSparkGate(rules.spark, client)
+	if err != nil {
+		return nil, err
+	}
 	svc, err := ruleapp.NewRuleService(ruleapp.Config{
-		Identity: catalogapi.RuleIdentity(tokens),
-		Access:   client,
-		Schemas:  client,
-		Groups:   groupDirectory{client},
-		DryRun:   dryRun,
-		Store:    rules.store,
-
+		Identity:    catalogapi.RuleIdentity(tokens),
+		Access:      client,
+		Schemas:     client,
+		Groups:      groupDirectory{client},
+		DryRun:      dryRun,
+		Store:       rules.store,
 		Enforcement: rules.enforcement,
+		Gate:        gate,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("rules API: %w", err)
 	}
-	slog.Info("authz: rules API enabled", "dry_run", rules.cfg.DryRunEnabled())
+	slog.Info("authz: rules API enabled", "dry_run", rules.cfg.DryRunEnabled(),
+		"spark_enabled", rules.spark.Enabled, "retired_spark_key", rules.spark.RetiredKey != nil)
 	return catalogapi.NewRulesHandler(svc, slog.Default()), nil
+}
+
+// newSparkGate builds the rules API's write gate from cfg, asking Polaris
+// through principals whether Spark's principal is gone. With Spark on it
+// refuses every rule write and asks nothing.
+func newSparkGate(cfg SparkConfig, principals sparkgate.PrincipalChecker) (*sparkgate.Gate, error) {
+	gate, err := sparkgate.New(sparkgate.Config{
+		SparkEnabled: cfg.Enabled,
+		Principal:    cfg.Principal,
+		Principals:   principals,
+		RetiredKey:   cfg.RetiredKey,
+		Logger:       slog.Default(),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("rules API: %w", err)
+	}
+	return gate, nil
 }
 
 // newDryRunner builds the warehouses' dry runner when cfg names them, and
@@ -838,7 +919,7 @@ func gatewayAPI(catalogs, groups, signIn, rules http.Handler) http.Handler {
 	mux.Handle(catalogapi.GroupsPath, groups)
 	mux.Handle(catalogapi.SignInPath, signIn)
 	if rules != nil {
-		for _, p := range []string{catalogapi.RulesPath, catalogapi.RulesExportPath, catalogapi.RulesImportPath, catalogapi.RulesHistoryPath} {
+		for _, p := range []string{catalogapi.RulesPath, catalogapi.RulesExportPath, catalogapi.RulesImportPath, catalogapi.RulesHistoryPath, catalogapi.RulesStatusPath} {
 			mux.Handle(p, rules)
 		}
 	}

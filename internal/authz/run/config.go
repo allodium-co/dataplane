@@ -3,8 +3,8 @@
 // behind the ext_authz gRPC server, serves health probes and, with the
 // catalog identity sync, the catalog list and the IdP groups and, when
 // configured, the rules API for a catalog's row filters and column masks,
-// the tool session activity the agent reads and, when configured, the tool
-// pods' route to the IdP's token endpoint and the rule bundle the
+// the tool session activity and the Spark admission the agent reads and,
+// when configured, the tool pods' route to the IdP's token endpoint and the rule bundle the
 // warehouses' policy sidecars enforce. It is the testable body of
 // cmd/authz, which go test never executes.
 package run
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"github.com/allodium-co/dataplane/internal/authz/sparkgate"
 	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 )
 
@@ -50,6 +52,9 @@ const (
 	defaultActivityAddr = ":9195"
 	// defaultRulesDBPort is Postgres's own port.
 	defaultRulesDBPort = 5432
+	// defaultSparkPrincipal is the Polaris chart's default name for Spark's
+	// catalog principal.
+	defaultSparkPrincipal = "spark"
 )
 
 // Config is everything the gateway reads from its environment.
@@ -94,6 +99,36 @@ type Config struct {
 	// sidecars; its zero value disables it. It reads the rules API's
 	// store: without one every bundle request is refused.
 	RuleBundle RuleBundleConfig
+
+	// Spark is the data plane's switch between Spark and row and column
+	// rules, and what the rules API checks before it lets a rule be
+	// written. It is always read: the agent's Spark admission needs it
+	// whether or not the rules API runs.
+	Spark SparkConfig
+}
+
+// retiredSparkKeyVars must be set together to check that the object store
+// refuses Spark's retired storage key.
+var retiredSparkKeyVars = []string{
+	"AUTHZ_RETIRED_SPARK_KEY_DIR", "AUTHZ_OBJECT_STORE_ENDPOINT", "AUTHZ_OBJECT_STORE_REGION", "AUTHZ_OBJECT_STORE_BUCKET",
+}
+
+// SparkConfig is the Spark-or-rules switch. A data plane runs Spark or has
+// row and column rules, never both: every Spark cluster holds a storage key
+// that opens the whole bucket and a catalog principal that can change any
+// table, and a rule restricts nobody who holds either.
+type SparkConfig struct {
+	// Enabled is AUTHZ_SPARK_ENABLED. Unset counts as on, so a gateway that
+	// was not told refuses rules rather than let them stand beside Spark.
+	Enabled bool
+	// Principal is Spark's catalog principal, which must be gone from
+	// Polaris before a rule is written.
+	Principal string
+	// RetiredKey is where Spark's retired storage key is tried, nil when
+	// none is configured. It is accepted only with Spark off: the chart
+	// renders it only then, and with Spark on the gate is closed before it
+	// would try the key.
+	RetiredKey *sparkgate.RetiredKey
 }
 
 // ruleBundleVars must be set together to serve the rule bundle.
@@ -270,6 +305,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		KernelIdP:      l.kernelIdP(),
 		Rules:          l.rules(),
 		RuleBundle:     l.ruleBundle(),
+		Spark:          l.spark(),
 	}
 	l.check(validateKeySource(cfg))
 	l.check(validateRulesNeedSync(cfg))
@@ -490,6 +526,98 @@ func (l *loader) ruleBundle() RuleBundleConfig {
 	l.noControl("AUTHZ_RULE_BUNDLE_AUDIENCE", c.Audience, "an audience")
 	l.check(wrap("AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT", validateServiceAccount(c.ServiceAccount)))
 	return c
+}
+
+// spark reads the Spark-or-rules switch, Spark's principal and the retired
+// key group.
+func (l *loader) spark() SparkConfig {
+	c := SparkConfig{Enabled: l.sparkEnabled(), Principal: l.sparkPrincipal()}
+	c.RetiredKey = l.retiredSparkKey(c.Enabled)
+	return c
+}
+
+// sparkEnabled reads AUTHZ_SPARK_ENABLED: "true" or "false", unset being
+// "true". Any other value is an error rather than a guess, since reading a
+// typo as off could let rules be written beside Spark.
+func (l *loader) sparkEnabled() bool {
+	switch v := l.get("AUTHZ_SPARK_ENABLED"); v {
+	case "", "true":
+		return true
+	case "false":
+		return false
+	default:
+		l.check(fmt.Errorf(`AUTHZ_SPARK_ENABLED: %q must be "true" or "false"`, v))
+		return true
+	}
+}
+
+// principalName is a Polaris principal name as the Polaris chart's
+// bootstrap creates and removes them.
+var principalName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+// sparkPrincipal reads AUTHZ_SPARK_PRINCIPAL, defaultSparkPrincipal when
+// unset.
+func (l *loader) sparkPrincipal() string {
+	v := cmp.Or(l.get("AUTHZ_SPARK_PRINCIPAL"), defaultSparkPrincipal)
+	if !principalName.MatchString(v) {
+		l.check(fmt.Errorf("AUTHZ_SPARK_PRINCIPAL: %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit", v))
+	}
+	return v
+}
+
+// retiredSparkKey reads retiredSparkKeyVars: all of them or none, and none
+// while Spark is on. No error echoes the endpoint, which could carry user
+// info, or names the key directory's path.
+func (l *loader) retiredSparkKey(sparkEnabled bool) *sparkgate.RetiredKey {
+	missing := l.missing(retiredSparkKeyVars)
+	switch {
+	case len(missing) == len(retiredSparkKeyVars):
+		return nil
+	case len(missing) > 0:
+		l.check(fmt.Errorf("the retired Spark key check needs %s together; missing %s",
+			strings.Join(retiredSparkKeyVars, ", "), strings.Join(missing, ", ")))
+		return nil
+	case sparkEnabled:
+		l.check(errors.New(`the retired Spark key (AUTHZ_RETIRED_SPARK_KEY_DIR) is only used with Spark off (AUTHZ_SPARK_ENABLED="false")`))
+		return nil
+	}
+	k := &sparkgate.RetiredKey{
+		Dir:      l.get("AUTHZ_RETIRED_SPARK_KEY_DIR"),
+		Endpoint: l.get("AUTHZ_OBJECT_STORE_ENDPOINT"),
+		Region:   l.get("AUTHZ_OBJECT_STORE_REGION"),
+		Bucket:   l.get("AUTHZ_OBJECT_STORE_BUCKET"),
+	}
+	l.checkRetiredSparkKey(k)
+	return k
+}
+
+var (
+	// objectStoreEndpoint is an http(s) URL of a host, a DNS name or an IPv4
+	// or bracketed IPv6 address, and an optional port. The retired key is
+	// tried path-style, so nothing may follow the host but a lone '/'.
+	objectStoreEndpoint = regexp.MustCompile(`^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?/?$`)
+	// objectStoreRegion is a region as SigV4 signs it into a credential
+	// scope, where a '/' or a space would change the scope.
+	objectStoreRegion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	// bucketName is an S3 bucket name, which the probe puts in its path
+	// unescaped.
+	bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+)
+
+// checkRetiredSparkKey reports each malformed field of k by its variable.
+func (l *loader) checkRetiredSparkKey(k *sparkgate.RetiredKey) {
+	if !filepath.IsAbs(k.Dir) || strings.IndexFunc(k.Dir, unicode.IsControl) >= 0 {
+		l.check(errors.New("AUTHZ_RETIRED_SPARK_KEY_DIR must be an absolute path without control characters"))
+	}
+	if !objectStoreEndpoint.MatchString(k.Endpoint) {
+		l.check(errors.New("AUTHZ_OBJECT_STORE_ENDPOINT must be http(s)://host[:port] with no path, query or user info"))
+	}
+	if !objectStoreRegion.MatchString(k.Region) {
+		l.check(fmt.Errorf("AUTHZ_OBJECT_STORE_REGION: %q must be 1-64 characters of letters, digits, '_' and '-', starting with a letter or digit", k.Region))
+	}
+	if !bucketName.MatchString(k.Bucket) {
+		l.check(fmt.Errorf("AUTHZ_OBJECT_STORE_BUCKET: %q is not an S3 bucket name: 3-63 lower-case letters, digits, '.' and '-'", k.Bucket))
+	}
 }
 
 // noControl reports value, of the variable name, when it holds a control

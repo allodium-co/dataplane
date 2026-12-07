@@ -262,6 +262,14 @@ func (s *Store) ListCatalog(ctx context.Context, catalog string) ([]Record, erro
 	return recs, dbError("list catalog", err)
 }
 
+// HasAnyRule reports whether any catalog has a rule. It reads no rule,
+// only whether one exists.
+func (s *Store) HasAnyRule(ctx context.Context) (bool, error) {
+	var exists bool
+	err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM access_rules.rules)").Scan(&exists)
+	return exists, dbError("has any rule", err)
+}
+
 type querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }

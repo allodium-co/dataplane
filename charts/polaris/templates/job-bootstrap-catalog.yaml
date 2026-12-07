@@ -139,9 +139,11 @@ spec:
                   name: {{ .Values.catalogCredentials.secretName }}
                   key: trino-credential
             {{- end }}
-            {{- if .Values.spark.principal.enabled }}
+            # Needed either way: with the Spark principal off the job deletes
+            # the principal of this name instead of provisioning it.
             - name: SPARK_CLIENT_ID
               value: {{ .Values.spark.principal.clientId | quote }}
+            {{- if .Values.spark.principal.enabled }}
             - name: SPARK_CURRENT_CREDENTIAL
               valueFrom:
                 secretKeyRef:
@@ -530,6 +532,29 @@ spec:
 
                 write_credential Spark spark-credential "$SGEN_ID:$SGEN_SEC"
               fi
+              {{- else }}
+              # ---------------------------------------------------------------
+              # Spark is off, so the Spark principal must not exist. It holds
+              # CATALOG_MANAGE_CONTENT and any user code on a Spark driver could
+              # read its credential, so one minted by an earlier install would
+              # outlive the switch and keep that reach. Delete the principal
+              # first, which kills its credential, then the
+              # spark-catalog-writer principal role and the spark_writer
+              # catalog role that carried the grant. On every run, so it holds
+              # whatever an earlier install left. Every call must succeed or
+              # find nothing to remove (404): a failure fails the job, because
+              # the row and column rules are refused until the principal is
+              # gone. The job writes nothing back: the chart blanks the
+              # spark-credential key, and the deleted principal's credential
+              # authenticates nowhere.
+              # ---------------------------------------------------------------
+              STAGE="deleting Spark service principal $SPARK_CLIENT_ID"
+              api DELETE "$API/api/management/v1/principals/$SPARK_CLIENT_ID" "" 404 >/dev/null
+              STAGE="deleting the spark-catalog-writer principal role"
+              api DELETE "$API/api/management/v1/principal-roles/spark-catalog-writer" "" 404 >/dev/null
+              STAGE="deleting the spark_writer catalog role"
+              api DELETE "$API/api/management/v1/catalogs/$CATALOG/catalog-roles/spark_writer" "" 404 >/dev/null
+              echo "Spark principal $SPARK_CLIENT_ID and its roles are absent."
               {{- end }}
 
               {{- if .Values.identitySync.principal.enabled }}

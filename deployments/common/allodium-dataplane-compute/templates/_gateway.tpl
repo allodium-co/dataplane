@@ -170,6 +170,111 @@ subchart's own defaults.
 {{- end -}}
 
 {{- /*
+"true" when this data plane runs Spark Connect clusters, "" otherwise: the
+agent's compute.spark.enabled, the one switch the umbrella's templates read.
+A data plane runs Spark or has row and column rules, never both: every Spark
+cluster holds a storage key that opens the whole bucket and a catalog
+principal that manages all content, and user code on a driver can read both.
+The gateway's verifier refuses rules while it is on, and Polaris admits
+Spark drivers (networkpolicies.yaml #14) only while it is on.
+
+Unset (null) is off, the default. Anything but a bool fails the render
+rather than being read, as the agent chart does: a string "false" is truthy
+in a template, so it would admit drivers to Polaris while the agent ran no
+Spark. Read defensively: a disabled agent contributes no defaults.
+*/ -}}
+{{- define "allodium-dataplane-compute.sparkEnabled" -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
+{{- $enabled := dig "compute" "spark" "enabled" nil $agent -}}
+{{- if kindIs "bool" $enabled -}}
+{{- if $enabled }}true{{ end -}}
+{{- else if not (kindIs "invalid" $enabled) -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.spark.enabled must be true or false, not %q." (toString $enabled)) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+Fails the render when the Spark switch is set inconsistently; renders
+nothing otherwise. Called from polaris-validate.yaml, since both checks hold
+whether or not the gateway renders.
+
+- polaris.spark.principal.enabled must equal allodium-agent.compute.spark.enabled.
+  The Polaris bootstrap job mints the Spark principal, which holds
+  CATALOG_MANAGE_CONTENT, only while its switch is on, and removes it while
+  it is off. Helm can't hand the agent's switch to the polaris subchart, so
+  every caller sets both. With the principal on and Spark off, a principal
+  that manages all content outlives the clusters that used it, and the rules
+  API stays refused while it exists. With Spark on and the principal off,
+  every Spark cluster fails to load a table.
+- gateway.retiredSparkKey.secretName must be empty while Spark is on. The
+  retired key is Spark's old object-store key, which the verifier proves
+  dead at the object store before it accepts a rule; with Spark on, that key
+  is the live one, and there is nothing to retire.
+
+The Polaris value is read defensively and must be a bool, like the agent's;
+unset is off, as the subchart then reads it.
+*/ -}}
+{{- define "allodium-dataplane-compute.checkSparkSwitch" -}}
+{{- $spark := include "allodium-dataplane-compute.sparkEnabled" . -}}
+{{- $principal := dig "spark" "principal" "enabled" nil (.Values.polaris | default dict) -}}
+{{- if not (or (kindIs "bool" $principal) (kindIs "invalid" $principal)) -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.spark.principal.enabled must be true or false, not %q." (toString $principal)) -}}
+{{- end -}}
+{{- $principalOn := and (kindIs "bool" $principal) $principal -}}
+{{- if and $spark (not $principalOn) -}}
+{{- fail "allodium-dataplane-compute: allodium-agent.compute.spark.enabled is true but polaris.spark.principal.enabled is false. Spark clusters read the catalog as the Spark principal, which the Polaris bootstrap job removes while its switch is off, so every Spark cluster would fail to load a table. Set both to true to run Spark, or both to false for row and column rules." -}}
+{{- else if and (not $spark) $principalOn -}}
+{{- fail "allodium-dataplane-compute: polaris.spark.principal.enabled is true but allodium-agent.compute.spark.enabled is false. The Polaris bootstrap job would keep the Spark principal, which manages all catalog content, with no Spark cluster to use it, and the rules API refuses every rule while it exists. Set both to false for row and column rules, or both to true to run Spark." -}}
+{{- end -}}
+{{- $retired := dig "retiredSparkKey" "secretName" "" (.Values.gateway | default dict) -}}
+{{- if and $spark $retired -}}
+{{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but allodium-agent.compute.spark.enabled is true. The retired key is Spark's old object-store key, which the gateway proves dead before it accepts row and column rules; with Spark on, Spark's key is live and nothing is retired. Set gateway.retiredSparkKey.secretName to empty, or switch Spark off." $retired) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /*
+The retired Spark key the verifier checks, as YAML (secretName, endpoint,
+region, bucket), or empty when there is none. Switching Spark off does not
+revoke Spark's object-store key, which user code on any Spark cluster could
+have copied, so the verifier refuses row and column rules until the object
+store refuses one request signed with that key. It mounts the key from
+gateway.retiredSparkKey.secretName (keys access-key and secret-key) and
+signs a bucket listing at the object store the agent's warehouses use:
+allodium-agent.compute.s3Endpoint and s3Region, and the bucket of
+polaris.catalog.warehouse, the catalog's base location.
+
+Set when the gateway renders, Spark is off and secretName is set; with Spark
+on checkSparkSwitch fails the render instead. An empty endpoint or region,
+or a warehouse that is not s3://<bucket>[/<path>], fails the render: the
+verifier needs all of them to check the key, and refuses to start with only
+some. The values are read defensively, defaulting to the subcharts' own
+defaults.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.retiredSparkKey" -}}
+{{- $secretName := dig "retiredSparkKey" "secretName" "" (.Values.gateway | default dict) | toString | trim -}}
+{{- if and $secretName (not (include "allodium-dataplane-compute.sparkEnabled" .)) (include "allodium-dataplane-compute.gateway.enabled" .) -}}
+{{- $compute := (index .Values "allodium-agent" | default dict).compute | default dict -}}
+{{- $endpoint := $compute.s3Endpoint | default "" | toString | trim -}}
+{{- if not $endpoint -}}
+{{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but allodium-agent.compute.s3Endpoint is empty. The gateway proves the retired Spark key dead by signing one request with it at the object store, so it needs the store's endpoint. Set allodium-agent.compute.s3Endpoint to the S3 endpoint the warehouses use." $secretName) -}}
+{{- end -}}
+{{- $region := $compute.s3Region | default "" | toString | trim -}}
+{{- if not $region -}}
+{{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but allodium-agent.compute.s3Region is empty. The gateway signs its request with the retired Spark key for the store's region. Set allodium-agent.compute.s3Region (the agent chart defaults it to us-east-1)." $secretName) -}}
+{{- end -}}
+{{- $warehouse := dig "catalog" "warehouse" "s3://lakehouse" (.Values.polaris | default dict) | toString | trim -}}
+{{- $bucketPattern := "^s3://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])(/.*)?$" -}}
+{{- if not (regexMatch $bucketPattern $warehouse) -}}
+{{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but polaris.catalog.warehouse %q is not of the form s3://<bucket>[/<path>]. The gateway proves the retired Spark key dead by listing the catalog's bucket with it, so it needs the bucket name. Set polaris.catalog.warehouse to s3://<bucket>, with a lowercase S3 bucket name." $secretName $warehouse) -}}
+{{- end -}}
+secretName: {{ $secretName | quote }}
+endpoint: {{ $endpoint | quote }}
+region: {{ $region | quote }}
+bucket: {{ regexReplaceAll $bucketPattern $warehouse "${1}" | quote }}
+{{- end -}}
+{{- end -}}
+
+{{- /*
 The tenant identity, as YAML: issuer, audience, jwksUri, jwksJson, trimmed.
 The same values the agent hands its warehouses, so the gateway and Trino
 always agree on which tokens are valid.

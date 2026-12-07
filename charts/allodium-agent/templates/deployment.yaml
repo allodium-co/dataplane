@@ -1,5 +1,16 @@
 {{- include "agent.validateTools" . }}
 {{- include "agent.validateJwksJson" . }}
+{{- /* Unset (null) keeps Spark off, the default. Anything but a bool is
+       refused rather than read: a string "false" is truthy in a template, so
+       it would hand the agent Spark's key and catalog credential while
+       SPARK_ENABLED said off. */}}
+{{- $spark := .Values.compute.spark | default dict }}
+{{- $sparkEnabled := false }}
+{{- if kindIs "bool" $spark.enabled }}
+{{- $sparkEnabled = $spark.enabled }}
+{{- else if not (kindIs "invalid" $spark.enabled) }}
+{{- fail (printf "compute.spark.enabled must be true or false, not %q." (toString $spark.enabled)) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -47,13 +58,16 @@ spec:
       {{- end }}
       {{- if .Values.compute.catalogCredentialSecret.name }}
       initContainers:
-        # Block startup until BOTH least-privilege catalog credentials
-        # authenticate against Polaris. Both keys exist but are empty on first
-        # install (the bootstrap job populates them after the principals are
-        # created), and a pod reads a secretKeyRef only when it starts, so this
-        # wait keeps the agent from starting any Trino pod or Spark driver that
-        # would read the empty placeholder. The Secret is mounted (not env) so
-        # each poll re-reads the live value.
+        # Block startup until the least-privilege catalog credentials the
+        # agent hands out authenticate against Polaris: Trino's always, and
+        # Spark's only with compute.spark.enabled, since with Spark off the
+        # polaris chart removes that principal and its key stays empty. The
+        # keys exist but are empty on first install (the bootstrap job
+        # populates them after the principals are created), and a pod reads a
+        # secretKeyRef only when it starts, so this wait keeps the agent from
+        # starting any Trino pod or Spark driver that would read the empty
+        # placeholder. The Secret is mounted (not env) so each poll re-reads
+        # the live value.
         - name: wait-for-catalog-credentials
           image: {{ .Values.compute.catalogCredentialSecret.waitImage | quote }}
           command:
@@ -75,11 +89,18 @@ spec:
               }
               i=0
               while [ "$i" -lt {{ .Values.compute.catalogCredentialSecret.retries }} ]; do
+                {{- if $sparkEnabled }}
                 if check "{{ .Values.compute.catalogCredentialSecret.trinoKey }}" \
                    && check "{{ .Values.compute.catalogCredentialSecret.sparkKey }}"; then
-                  echo "Both catalog credentials valid."; exit 0
+                  echo "Trino and Spark catalog credentials valid."; exit 0
                 fi
                 echo "Waiting for valid Trino + Spark catalog credentials..."
+                {{- else }}
+                if check "{{ .Values.compute.catalogCredentialSecret.trinoKey }}"; then
+                  echo "Trino catalog credential valid."; exit 0
+                fi
+                echo "Waiting for a valid Trino catalog credential..."
+                {{- end }}
                 i=$((i+1)); sleep {{ .Values.compute.catalogCredentialSecret.intervalSeconds }}
               done
               echo "Timed out waiting for catalog credentials" >&2
@@ -138,6 +159,10 @@ spec:
             # leaves the query log off.
             - name: QUERY_LOG_COLLECTOR_URL
               value: {{ .Values.compute.queryLogCollectorUrl | quote }}
+            # "true" lets the agent run Spark Connect clusters; anything else
+            # is off. Always set, so the agent never has to guess.
+            - name: SPARK_ENABLED
+              value: {{ $sparkEnabled | quote }}
             - name: SPARK_IMAGE
               value: {{ .Values.compute.sparkImage | default (printf "%s:%s" .Values.compute.sparkImageRepository (.Values.compute.sparkImageTag | default .Chart.AppVersion)) | quote }}
             - name: SPARK_IMAGE_PULL_POLICY
@@ -186,14 +211,16 @@ spec:
             {{- if .Values.compute.catalogCredentialSecret.name }}
             # The Polaris-owned catalog credentials Secret by name and keys
             # only. The agent puts secretKeyRefs to it into the Trino pods
-            # (trinoKey) and Spark drivers (sparkKey) it creates; it never
-            # holds a credential value itself.
+            # (trinoKey) and, with Spark on, Spark drivers (sparkKey) it
+            # creates; it never holds a credential value itself.
             - name: CATALOG_CREDENTIALS_SECRET
               value: {{ .Values.compute.catalogCredentialSecret.name | quote }}
             - name: CATALOG_CREDENTIALS_TRINO_KEY
               value: {{ .Values.compute.catalogCredentialSecret.trinoKey | quote }}
+            {{- if $sparkEnabled }}
             - name: CATALOG_CREDENTIALS_SPARK_KEY
               value: {{ .Values.compute.catalogCredentialSecret.sparkKey | quote }}
+            {{- end }}
             {{- end }}
             # Trino's internal shared secret by name and key only: the agent
             # puts a secretKeyRef to it into Trino pods and never reads it.
@@ -213,6 +240,19 @@ spec:
               value: {{ .Values.compute.s3CredentialsSecret.accessKeyKey | quote }}
             - name: S3_CREDENTIALS_SECRET_KEY_KEY
               value: {{ .Values.compute.s3CredentialsSecret.secretKeyKey | quote }}
+            {{- if $sparkEnabled }}
+            # Spark's own object-store key, by Secret name and keys only. The
+            # agent puts secretKeyRefs to it into the Spark drivers it creates
+            # and never reads it; drivers never get S3_CREDENTIALS_SECRET, so
+            # retiring Spark's key never touches Polaris's.
+            {{- $sparkCreds := $spark.credentialsSecret | default dict }}
+            - name: SPARK_S3_CREDENTIALS_SECRET
+              value: {{ required "compute.spark.credentialsSecret.name must name Spark's object-store credentials Secret when compute.spark.enabled is true" $sparkCreds.name | quote }}
+            - name: SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY
+              value: {{ required "compute.spark.credentialsSecret.accessKeyKey must name the access key's data key when compute.spark.enabled is true" $sparkCreds.accessKeyKey | quote }}
+            - name: SPARK_S3_CREDENTIALS_SECRET_KEY_KEY
+              value: {{ required "compute.spark.credentialsSecret.secretKeyKey must name the secret key's data key when compute.spark.enabled is true" $sparkCreds.secretKeyKey | quote }}
+            {{- end }}
             - name: S3_REGION
               value: {{ .Values.compute.s3Region | quote }}
             # "true": warehouses read files with credentials Polaris vends per
@@ -342,8 +382,10 @@ spec:
             items:
               - key: {{ .Values.compute.catalogCredentialSecret.trinoKey }}
                 path: {{ .Values.compute.catalogCredentialSecret.trinoKey }}
+              {{- if $sparkEnabled }}
               - key: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
                 path: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
+              {{- end }}
         {{- end }}
         {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
         - name: control-plane-tls-ca

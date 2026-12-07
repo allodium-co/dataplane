@@ -238,6 +238,10 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 	}
 
 	return executor.Config{
+		// The install's choice between Spark and row and column rules.
+		// Exactly "true" turns Spark on; unset or any other value leaves it
+		// off, so a typo can never put a bucket-wide key beside the rules.
+		SparkEnabled:         getenv("SPARK_ENABLED") == "true",
 		SparkImage:           getenv("SPARK_IMAGE"),
 		SparkImagePullPolicy: pull.sparkPolicy,
 		// The pull Secrets every pod the agent creates names, for images
@@ -270,9 +274,17 @@ func loadExecutorConfig(getenv func(string) string) (executor.Config, error) {
 			AccessKeyKey: getenv("S3_CREDENTIALS_ACCESS_KEY_KEY"),
 			SecretKeyKey: getenv("S3_CREDENTIALS_SECRET_KEY_KEY"),
 		},
+		// Spark's own object-store key, a different one from the key above,
+		// so retiring it never touches the catalog's. Only the name and keys
+		// travel; the drivers get secretKeyRefs to it.
+		SparkS3CredentialsSecret: executor.S3CredentialsSecret{
+			Name:         getenv("SPARK_S3_CREDENTIALS_SECRET"),
+			AccessKeyKey: getenv("SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY"),
+			SecretKeyKey: getenv("SPARK_S3_CREDENTIALS_SECRET_KEY_KEY"),
+		},
 		// Whether Trino warehouses read table files with credentials Polaris
 		// vends per table (no key in the warehouse pods) or with the static
-		// key above. Spark clusters use the static key either way.
+		// key above. Spark clusters use their own key either way.
 		WarehouseVendedCredentials: warehouseVendedCredentials,
 		// Query-path JWT auth for Trino warehouses. These carry the tenant's
 		// TenantSpec.identity.* values into the agent's namespaced config

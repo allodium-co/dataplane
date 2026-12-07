@@ -625,6 +625,7 @@ func wantCatalogVirtualHost() map[string]any {
 			wantRulesExportRoute(),
 			wantRulesImportRoute(),
 			wantRulesHistoryRoute(),
+			wantRulesStatusRoute(),
 			forward("/api/catalog/"),
 			forward("/api/management/v1/"),
 		},
@@ -793,6 +794,10 @@ func wantRulesHistoryRoute() map[string]any {
 	return wantVerifierRoute("/api/allodium/v1/rules/history", "^(GET|OPTIONS)$")
 }
 
+func wantRulesStatusRoute() map[string]any {
+	return wantVerifierRoute("/api/allodium/v1/rules/status", "^(GET|OPTIONS)$")
+}
+
 func wantVerifierRoute(path, methods string) map[string]any {
 	return map[string]any{
 		"match": map[string]any{
@@ -890,8 +895,8 @@ func TestRenderGatewayRoutes_CatalogPresence(t *testing.T) {
 func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 	d, _ := renderWithCatalog(t, nil, testCatalog())
 	routes := d.virtualHosts(t)[0].(map[string]any)["routes"].([]any)
-	if len(routes) != 13 {
-		t.Fatalf("catalog routes = %d, want 13", len(routes))
+	if len(routes) != 14 {
+		t.Fatalf("catalog routes = %d, want 14", len(routes))
 	}
 	cases := []struct {
 		name        string
@@ -914,6 +919,7 @@ func TestRenderGatewayRoutes_CatalogRoutes(t *testing.T) {
 		{name: "rules export goes to the verifier", match: wantRulesExportRoute()["match"].(map[string]any), wantForward: true},
 		{name: "rules import goes to the verifier", match: wantRulesImportRoute()["match"].(map[string]any), wantForward: true},
 		{name: "rule history goes to the verifier", match: wantRulesHistoryRoute()["match"].(map[string]any), wantForward: true},
+		{name: "rules status goes to the verifier", match: wantRulesStatusRoute()["match"].(map[string]any), wantForward: true},
 		{name: "catalog API is forwarded", match: map[string]any{"prefix": "/api/catalog/"}, wantForward: true},
 		{name: "management API is forwarded", match: map[string]any{"prefix": "/api/management/v1/"}, wantForward: true},
 	}
@@ -1153,6 +1159,11 @@ func TestRenderGatewayRoutes_CatalogListRoute(t *testing.T) {
 		{method: "OPTIONS", path: "/api/allodium/v1/rules/history", wantCluster: "authz-catalogs"},
 		{method: "POST", path: "/api/allodium/v1/rules/history"},
 		{method: "DELETE", path: "/api/allodium/v1/rules/history"},
+		{method: "GET", path: "/api/allodium/v1/rules/status", wantCluster: "authz-catalogs"},
+		{method: "OPTIONS", path: "/api/allodium/v1/rules/status", wantCluster: "authz-catalogs"},
+		{method: "POST", path: "/api/allodium/v1/rules/status"},
+		{method: "HEAD", path: "/api/allodium/v1/rules/status"},
+		{method: "GET", path: "/api/allodium/v1/rules/status/"},
 		{method: "POST", path: "/api/allodium/v1/rules/import", wantCluster: "authz-catalogs"},
 		{method: "OPTIONS", path: "/api/allodium/v1/rules/import", wantCluster: "authz-catalogs"},
 		{method: "GET", path: "/api/allodium/v1/rules/import"},

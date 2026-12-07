@@ -40,6 +40,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"github.com/allodium-co/dataplane/internal/authz/sparkgate"
 	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 	"github.com/allodium-co/dataplane/internal/authz/valkeytls/valkeytlstest"
 )
@@ -803,7 +804,7 @@ func answer(body string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
 }
 
-var rulesPaths = []string{catalogapi.RulesPath, catalogapi.RulesExportPath, catalogapi.RulesImportPath, catalogapi.RulesHistoryPath}
+var rulesPaths = []string{catalogapi.RulesPath, catalogapi.RulesExportPath, catalogapi.RulesImportPath, catalogapi.RulesHistoryPath, catalogapi.RulesStatusPath}
 
 func TestGatewayAPIRoutesEachPath(t *testing.T) {
 	tests := []pathCase{
@@ -1773,7 +1774,11 @@ func TestRunRefusesNewRulesUntilTheCanaryConfirmsEnforcement(t *testing.T) {
 			env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
 			env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
 			env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
-			env["AUTHZ_POLARIS_URL"] = fakePolarisAdmin(t).URL
+			// Spark off and its principal gone, so the Spark gate is open and
+			// the canary alone decides.
+			polarisSrv, _ := fakePolarisSpark(t, http.StatusNotFound)
+			env["AUTHZ_POLARIS_URL"] = polarisSrv.URL
+			env["AUTHZ_SPARK_ENABLED"] = "false"
 			env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = writeFile(t, "id:secret")
 			env["AUTHZ_CATALOGS_ADDR"] = freeAddr(t)
 			dbHost, dbPort, _ := net.SplitHostPort(db.addr())
@@ -1959,8 +1964,263 @@ func TestNewRulesHandlerNeedsEnforcement(t *testing.T) {
 	if _, err := newRulesHandler(rulesSetup{store: fakeRuleStore{}}, client, noTokens{}); err == nil {
 		t.Fatal("newRulesHandler built the rules API without an Enforcement port")
 	}
-	h, err := newRulesHandler(rulesSetup{store: fakeRuleStore{}, enforcement: &netpolGate{allowUnenforced: true}}, client, noTokens{})
+	h, err := newRulesHandler(rulesSetup{store: fakeRuleStore{}, enforcement: &netpolGate{allowUnenforced: true}, spark: SparkConfig{Enabled: true}}, client, noTokens{})
 	if err != nil || h == nil {
 		t.Fatalf("newRulesHandler = %v, %v; want the rules API", h, err)
+	}
+}
+
+// fakeRuleCounter answers HasAnyRule with has and err, and records whether
+// the context it got had a deadline within the admission's timeout.
+type fakeRuleCounter struct {
+	has      bool
+	err      error
+	asked    int
+	deadline time.Duration
+}
+
+func (f *fakeRuleCounter) HasAnyRule(ctx context.Context) (bool, error) {
+	f.asked++
+	if d, ok := ctx.Deadline(); ok {
+		f.deadline = time.Until(d)
+	}
+	return f.has, f.err
+}
+
+// Spark is admitted only when it is switched on and no rule exists; the
+// store is read only with Spark on, within the timeout, and a store that
+// cannot be read is an error, never a yes.
+func TestSparkAdmission(t *testing.T) {
+	down := errors.New("rulestore: has any rule: connection refused")
+	tests := []struct {
+		name      string
+		enabled   bool
+		rules     *fakeRuleCounter
+		want      bool
+		wantErr   bool
+		wantAsked int
+	}{
+		{name: "on, no rules API", enabled: true, want: true},
+		{name: "off, no rules API", enabled: false, want: false},
+		{name: "on, no rule", enabled: true, rules: &fakeRuleCounter{}, want: true, wantAsked: 1},
+		{name: "on, a rule", enabled: true, rules: &fakeRuleCounter{has: true}, want: false, wantAsked: 1},
+		{name: "on, store down", enabled: true, rules: &fakeRuleCounter{err: down}, want: false, wantErr: true, wantAsked: 1},
+		{name: "off, no rule, store not read", enabled: false, rules: &fakeRuleCounter{}, want: false},
+		{name: "off, store down, not read", enabled: false, rules: &fakeRuleCounter{err: down}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			a := sparkAdmission{enabled: tc.enabled, timeout: sparkAdmissionTimeout, log: slog.New(slog.NewTextHandler(&logs, nil))}
+			if tc.rules != nil {
+				a.rules = tc.rules
+			}
+			got, err := a.SparkAdmission(t.Context())
+			if got != tc.want || (err != nil) != tc.wantErr {
+				t.Fatalf("SparkAdmission = %v, %v; want %v, error %v", got, err, tc.want, tc.wantErr)
+			}
+			if tc.wantErr != (logs.Len() > 0) {
+				t.Fatalf("logged %q, want a log line exactly on an error", logs.String())
+			}
+			if tc.rules == nil {
+				return
+			}
+			if tc.rules.asked != tc.wantAsked {
+				t.Fatalf("store read %d times, want %d", tc.rules.asked, tc.wantAsked)
+			}
+			if tc.wantAsked > 0 && (tc.rules.deadline <= 0 || tc.rules.deadline > sparkAdmissionTimeout) {
+				t.Fatalf("store read with %v left, want a deadline within %v", tc.rules.deadline, sparkAdmissionTimeout)
+			}
+		})
+	}
+	if sparkAdmissionTimeout >= activityWriteTimeout {
+		t.Fatalf("the admission's timeout %v must stay inside the activity server's write timeout %v", sparkAdmissionTimeout, activityWriteTimeout)
+	}
+}
+
+// Without a rule store the admission reads none, rather than a nil store
+// behind a non-nil interface.
+func TestNewSparkAdmissionWithoutAStore(t *testing.T) {
+	a := newSparkAdmission(true, nil)
+	if a.rules != nil {
+		t.Fatalf("rules = %#v, want nil", a.rules)
+	}
+	if got, err := a.SparkAdmission(t.Context()); !got || err != nil {
+		t.Fatalf("SparkAdmission = %v, %v; want true", got, err)
+	}
+}
+
+// fakePolarisSpark lets every caller manage access on every catalog and
+// answers the read of a principal with principalStatus, counting those
+// reads.
+func fakePolarisSpark(t *testing.T, principalStatus int) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var reads atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/catalog/v1/oauth/tokens":
+			_, _ = w.Write([]byte(`{"access_token":"svc","expires_in":3600}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/management/v1/principals/"):
+			reads.Add(1)
+			w.WriteHeader(principalStatus)
+		default:
+			_, _ = w.Write([]byte(`{"roles":[]}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &reads
+}
+
+// The gate is built from the Spark config, asking Polaris through the
+// identity sync's client for the principal the config names.
+func TestNewSparkGate(t *testing.T) {
+	tests := []struct {
+		name      string
+		cfg       SparkConfig
+		principal int
+		want      string // the closed gate's code, empty when open
+		wantReads int64
+	}{
+		{name: "spark on", cfg: SparkConfig{Enabled: true, Principal: "spark"}, principal: http.StatusNotFound, want: ruleapp.CodeSparkEnabled},
+		{name: "spark off, principal gone", cfg: SparkConfig{Principal: "spark"}, principal: http.StatusNotFound, wantReads: 1},
+		{name: "spark off, principal present", cfg: SparkConfig{Principal: "spark"}, principal: http.StatusOK, want: ruleapp.CodeSparkPrincipalPresent, wantReads: 1},
+		{name: "spark off, Polaris failing", cfg: SparkConfig{Principal: "spark"}, principal: http.StatusInternalServerError, want: ruleapp.CodeSparkCheckFailed, wantReads: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, reads := fakePolarisSpark(t, tc.principal)
+			client, err := polaris.New(srv.URL, writeFile(t, "id:secret"), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gate, err := newSparkGate(tc.cfg, client)
+			if err != nil {
+				t.Fatalf("newSparkGate: %v", err)
+			}
+			err = gate.RulesAllowed(t.Context())
+			var closed *ruleapp.UnavailableError
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("RulesAllowed = %v, want open", err)
+			case tc.want != "" && (!errors.As(err, &closed) || closed.Code != tc.want):
+				t.Fatalf("RulesAllowed = %v, want closed with %s", err, tc.want)
+			}
+			if got := reads.Load(); got != tc.wantReads {
+				t.Fatalf("principal read %d times, want %d", got, tc.wantReads)
+			}
+		})
+	}
+	t.Run("a retired key the gate refuses", func(t *testing.T) {
+		cfg := SparkConfig{Principal: "spark", RetiredKey: &sparkgate.RetiredKey{Endpoint: "ftp://x", Region: "r", Bucket: "acme-lakehouse", Dir: "/k"}}
+		if _, err := newSparkGate(cfg, &polaris.Client{}); err == nil || !strings.HasPrefix(err.Error(), "rules API: ") {
+			t.Fatalf("newSparkGate = %v, want the gate's error", err)
+		}
+	})
+}
+
+// sparkRunEnv is a gateway with the rules API on a refusing Postgres, its
+// catalog list and activity listener on known addresses, and Polaris
+// answering the read of Spark's principal with principalStatus.
+func sparkRunEnv(t *testing.T, db *refusingDB, iss issuer, principalStatus int) map[string]string {
+	t.Helper()
+	polarisSrv, _ := fakePolarisSpark(t, principalStatus)
+	env := runEnv(t)
+	env["AUTHZ_JWKS_JSON"] = iss.jwks
+	env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
+	env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
+	env["AUTHZ_ACTIVITY_ADDR"] = freeAddr(t)
+	env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
+	env["AUTHZ_POLARIS_URL"] = polarisSrv.URL
+	env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = writeFile(t, "id:secret")
+	env["AUTHZ_CATALOGS_ADDR"] = freeAddr(t)
+	dbHost, dbPort, _ := net.SplitHostPort(db.addr())
+	env["AUTHZ_RULES_DB_HOST"] = dbHost
+	env["AUTHZ_RULES_DB_PORT"] = dbPort
+	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+	// The canary is another gate on rule creation; this test is about the
+	// Spark switch alone.
+	env["AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY"] = "true"
+	return env
+}
+
+// get GETs url, with token as a bearer when set, and returns the answer.
+func get(t *testing.T, url, token string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+// The switch reaches both of its readers: the rules API's status, through
+// the gate built on the identity sync's Polaris client, and the agent's
+// Spark admission on the activity listener, which reads the rule store only
+// with Spark on.
+func TestRunWiresTheSparkSwitch(t *testing.T) {
+	tests := []struct {
+		name          string
+		enabled       string // AUTHZ_SPARK_ENABLED, unset when empty
+		principal     int
+		wantStatus    string
+		wantAdmission int
+		wantBody      string
+		wantDB        bool
+	}{
+		{
+			name: "unset counts as on", principal: http.StatusNotFound,
+			wantStatus:    `{"spark":"on","rulesAllowed":false,"reason":"spark_enabled"}`,
+			wantAdmission: http.StatusServiceUnavailable, wantBody: "", wantDB: true,
+		},
+		{
+			name: "off, principal gone", enabled: "false", principal: http.StatusNotFound,
+			wantStatus:    `{"spark":"off","rulesAllowed":true,"reason":""}`,
+			wantAdmission: http.StatusOK, wantBody: `{"allowed":false}`,
+		},
+		{
+			name: "off, principal still there", enabled: "false", principal: http.StatusOK,
+			wantStatus:    `{"spark":"off","rulesAllowed":false,"reason":"spark_principal_present"}`,
+			wantAdmission: http.StatusOK, wantBody: `{"allowed":false}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newRefusingDB(t)
+			iss := newIssuer(t)
+			env := sparkRunEnv(t, db, iss, tc.principal)
+			if tc.enabled != "" {
+				env["AUTHZ_SPARK_ENABLED"] = tc.enabled
+			}
+			cfg, err := LoadConfig(getenvFrom(env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+			waitReady(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz")
+
+			code, body := get(t, "http://"+env["AUTHZ_CATALOGS_ADDR"]+catalogapi.RulesStatusPath+"?catalog=lakehouse", iss.token(t))
+			if code != http.StatusOK || strings.TrimSpace(body) != tc.wantStatus {
+				t.Fatalf("GET rules status = %d %s, want 200 %s", code, body, tc.wantStatus)
+			}
+			code, body = get(t, "http://"+env["AUTHZ_ACTIVITY_ADDR"]+activityapi.AdmissionPath, "")
+			if code != tc.wantAdmission || body != tc.wantBody {
+				t.Fatalf("GET spark admission = %d %q, want %d %q", code, body, tc.wantAdmission, tc.wantBody)
+			}
+			if dialled := db.count() > 0; dialled != tc.wantDB {
+				t.Fatalf("Postgres dialled = %v, want %v", dialled, tc.wantDB)
+			}
+			stopRun(t, cancel, done)
+		})
 	}
 }

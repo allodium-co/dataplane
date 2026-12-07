@@ -61,3 +61,44 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "s3.credentialsSecret.name must name the object-store credentials Secret"
+
+  # Whoever generates the object-store key passes its SHA-256 as
+  # s3.credentialsChecksum. Polaris reads the key into its environment only at
+  # start, so the checksum on the pod template is what rolls it onto a
+  # rotated key.
+
+  - it: annotates the pod template with the object-store credentials checksum given
+    set:
+      s3.credentialsChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/object-store-credentials"]
+          value: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+  - it: carries a rotated checksum, so a new key changes the pod template
+    set:
+      s3.credentialsChecksum: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/object-store-credentials"]
+          value: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+
+  - it: renders no object-store credentials checksum annotation without a checksum
+    asserts:
+      - notExists:
+          path: spec.template.metadata.annotations["checksum/object-store-credentials"]
+
+  - it: refuses a checksum that is not a SHA-256, such as a key itself
+    set:
+      s3.credentialsChecksum: AKIAIOSFODNN7EXAMPLE
+    asserts:
+      - failedTemplate:
+          errorMessage: "polaris: s3.credentialsChecksum must be the lowercase hex SHA-256 of the object-store credentials (64 characters 0-9a-f), never a credential itself."
+
+  - it: refuses an uppercase hex object-store credentials checksum
+    # The module's sha256() is lowercase; anything else came from elsewhere.
+    set:
+      s3.credentialsChecksum: 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF
+    asserts:
+      - failedTemplate:
+          errorPattern: s3.credentialsChecksum must be the lowercase hex SHA-256 of the object-store credentials

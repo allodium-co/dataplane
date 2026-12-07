@@ -30,6 +30,8 @@ func scHashTestCfg() Config {
 		SparkExecutorServiceAccount: "spark-executor",
 		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		S3CredentialsSecret:         testS3Creds,
+		SparkEnabled:                true,
+		SparkS3CredentialsSecret:    testSparkS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 		CatalogName:                 "lakehouse",
 	}
@@ -175,7 +177,7 @@ func TestCreateSparkClusterResources_StampsConfigHash(t *testing.T) {
 			cfg.Namespace = "ns"
 			cfg.TenantID = ""
 			fake := &fakeK8s{postDefault: http.StatusCreated}
-			if err := newWithClient(cfg, fake).EnsureSparkClusterRunning(context.Background(), scHashTestSpec()); err != nil {
+			if err := admitted(newWithClient(cfg, fake)).EnsureSparkClusterRunning(context.Background(), scHashTestSpec()); err != nil {
 				t.Fatal(err)
 			}
 			want := mustSparkConfigHash(t, cfg, scHashTestSpec())
@@ -225,7 +227,9 @@ func TestSparkClusterConfigStale(t *testing.T) {
 	noExecutorSA := scHashTestCfg()
 	noExecutorSA.SparkExecutorServiceAccount = ""
 	noS3 := scHashTestCfg()
-	noS3.S3CredentialsSecret = S3CredentialsSecret{}
+	noS3.SparkS3CredentialsSecret = S3CredentialsSecret{}
+	sparkOff := scHashTestCfg()
+	sparkOff.SparkEnabled = false
 	noCatalogSecret := scHashTestCfg()
 	noCatalogSecret.CatalogCredentialsSecret = CatalogCredentialsSecret{}
 	requireAuth := scHashTestCfg()
@@ -255,7 +259,8 @@ func TestSparkClusterConfigStale(t *testing.T) {
 		{name: "another tenant's spec makes no k8s call", cfg: tenantCfg, spec: otherTenant, wantErr: true},
 		{name: "required auth with no identity makes no k8s call", cfg: requireAuth, wantErr: true},
 		{name: "no executor ServiceAccount makes no k8s call", cfg: noExecutorSA, wantErr: true},
-		{name: "no object-store Secret makes no k8s call", cfg: noS3, wantErr: true},
+		{name: "no Spark object-store Secret makes no k8s call", cfg: noS3, wantErr: true},
+		{name: "Spark switched off makes no k8s call", cfg: sparkOff, wantErr: true},
 		{name: "no catalog credentials Secret makes no k8s call", cfg: noCatalogSecret, wantErr: true},
 	}
 	for _, tc := range cases {

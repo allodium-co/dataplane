@@ -81,6 +81,14 @@ s3:
     name: object-store-credentials
     accessKeyKey: access-key
     secretKeyKey: secret-key
+  # Optional: the lowercase hex SHA-256 of the credentials in
+  # credentialsSecret, set by whoever generates them (the Terraform module
+  # hashes the access key and secret key), never a credential itself. Polaris
+  # reads the key into its environment only at start, so this, as a pod
+  # template annotation, is what rolls Polaris onto a rotated key. The render
+  # fails on anything but 64 characters 0-9a-f. Empty: no annotation, and a
+  # rotated key takes effect on Polaris's next restart.
+  credentialsChecksum: ""
   pathStyleAccess: true   # most S3-compatible stores (e.g. RustFS) require path-style
   # true: vended mode. Polaris calls STS (AssumeRole) for subscoped
   # credentials, both for the ones it vends to clients and for its own
@@ -206,6 +214,15 @@ trino:
 # principal retains). Narrows the blast radius: a compromised Spark credential
 # cannot manage identities. The secret is Polaris-generated; the bootstrap job
 # captures it into the catalogCredentials Secret (spark-credential key).
+#
+# enabled=false means removed, not merely not created: on every run the
+# bootstrap job deletes the principal named clientId, the
+# spark-catalog-writer principal role and the spark_writer catalog role, and
+# the spark-credential key renders empty. Any user code on a Spark driver can
+# read this credential, and row and column rules hold only once it is gone.
+# On by default so a standalone install can run Spark. The compute umbrella
+# turns it off by default and refuses to render unless it equals the agent's
+# compute.spark.enabled.
 # -----------------------------------------------------------------------
 spark:
   principal:

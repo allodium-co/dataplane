@@ -71,7 +71,40 @@ var (
 	// by the warehouses: a pod that reaches the catalog directly reads
 	// past it, so a rule there would promise what it cannot keep.
 	ErrNetworkPolicyNotEnforced = errors.New("rules: this cluster does not enforce the NetworkPolicies access rules depend on")
+	// ErrRulesUnavailable is a rule write the data plane refuses because
+	// rules cannot be in force on it yet. UnavailableError says why.
+	ErrRulesUnavailable = errors.New("rules: rules cannot be written on this data plane")
 )
+
+// The codes of an UnavailableError: why the write gate is closed. The HTTP
+// layer returns them as they are.
+const (
+	// CodeSparkEnabled is a data plane whose Spark switch is on.
+	CodeSparkEnabled = "spark_enabled"
+	// CodeSparkPrincipalPresent is a catalog that still has Spark's
+	// principal.
+	CodeSparkPrincipalPresent = "spark_principal_present"
+	// CodeSparkKeyLive is a retired Spark storage key the object store
+	// still accepts.
+	CodeSparkKeyLive = "spark_key_live"
+	// CodeSparkCheckFailed is a check the gate could not complete, so it
+	// cannot tell whether Spark is gone.
+	CodeSparkCheckFailed = "spark_check_failed"
+)
+
+// UnavailableError is a closed write gate. Code is one of the Code
+// constants; Detail tells an admin what to do to open the gate. Neither
+// carries a credential, so both may be returned and logged.
+type UnavailableError struct {
+	Code, Detail string
+}
+
+func (e *UnavailableError) Error() string {
+	return fmt.Sprintf("%s: %s", ErrRulesUnavailable, e.Code)
+}
+
+// Is makes the error match ErrRulesUnavailable.
+func (e *UnavailableError) Is(target error) bool { return target == ErrRulesUnavailable }
 
 // ExpressionRejectedError is Trino's refusal of an expression. Message is
 // Trino's own text: it may quote the expression, so it goes back to the
@@ -177,6 +210,20 @@ type Enforcement interface {
 	NetworkPolicyEnforced(ctx context.Context) error
 }
 
+// WriteGate decides whether rules may be written at all on this data
+// plane, whoever asks. A row filter or column mask restricts nobody who can
+// reach the storage or the catalog around it, so a rule is refused while
+// anything that can is still in force.
+//
+// RulesAllowed is nil when rules may be written and an *UnavailableError
+// when they may not. Any other error means the gate cannot tell, and the
+// write is refused. An implementation checks the Spark switch before
+// anything else, so a gate closed with CodeSparkEnabled is what says Spark
+// is on, and a gate open or closed for any other reason says it is off.
+type WriteGate interface {
+	RulesAllowed(ctx context.Context) error
+}
+
 // Actor is who makes a change: the token's subject and user name.
 type Actor struct {
 	Subject, Name string
@@ -269,6 +316,7 @@ type Config struct {
 	Groups   GroupDirectory
 	DryRun   DryRunner
 	Store    Store
+	Gate     WriteGate
 	// Enforcement is asked before every create and import.
 	Enforcement Enforcement
 
@@ -295,7 +343,11 @@ const (
 
 // RuleService is the rules API's use case. Every call verifies the token,
 // then asks the catalog whether the caller may manage access on the
-// catalog, before it reads or writes anything else.
+// catalog, before it reads or writes anything else. A write that can add a
+// rule then asks the write gate, so a caller who may not manage access
+// learns nothing about how the data plane is set up. Delete never asks it:
+// removing rules always works, since that is how a data plane goes back to
+// Spark.
 type RuleService struct {
 	identity    Identity
 	access      AccessManager
@@ -304,6 +356,7 @@ type RuleService struct {
 	dryRun      DryRunner
 	store       Store
 	enforcement Enforcement
+	gate        WriteGate
 	maxImport   int
 	timeout     time.Duration
 	concurrency int
@@ -317,7 +370,7 @@ func NewRuleService(cfg Config) (*RuleService, error) {
 	}
 	return &RuleService{
 		identity: cfg.Identity, access: cfg.Access, schemas: cfg.Schemas, groups: cfg.Groups,
-		dryRun: cfg.DryRun, store: cfg.Store, enforcement: cfg.Enforcement,
+		dryRun: cfg.DryRun, store: cfg.Store, enforcement: cfg.Enforcement, gate: cfg.Gate,
 		maxImport:   orDefault(cfg.MaxImportRules, DefaultMaxImportRules),
 		timeout:     orDefault(cfg.ImportTimeout, DefaultImportTimeout),
 		concurrency: orDefault(cfg.DryRunConcurrency, DefaultDryRunConcurrency),
@@ -325,7 +378,7 @@ func NewRuleService(cfg Config) (*RuleService, error) {
 }
 
 func (cfg Config) validate() error {
-	ports := []any{cfg.Identity, cfg.Access, cfg.Schemas, cfg.Groups, cfg.DryRun, cfg.Store, cfg.Enforcement}
+	ports := []any{cfg.Identity, cfg.Access, cfg.Schemas, cfg.Groups, cfg.DryRun, cfg.Store, cfg.Enforcement, cfg.Gate}
 	if slices.Contains(ports, nil) {
 		return errors.New("rules: every port is required")
 	}
@@ -386,6 +439,50 @@ func (s *RuleService) verify(ctx context.Context, bearer string) (Actor, error) 
 	return Actor{Subject: sub, Name: name}, nil
 }
 
+// gateOpen asks the write gate and returns its *UnavailableError as it
+// is. Any other answer is the gate failing, which refuses the write as an
+// unavailable port does.
+func (s *RuleService) gateOpen(ctx context.Context) error {
+	err := s.gate.RulesAllowed(ctx)
+	if err == nil {
+		return nil
+	}
+	var closed *UnavailableError
+	if errors.As(err, &closed) {
+		return closed
+	}
+	// Not wrapped: whatever the gate failed with is never one of the
+	// caller's errors, and never a reason to write.
+	return fmt.Errorf("rules: check whether rules may be written: %v", err)
+}
+
+// RulesStatus is whether this data plane has Spark on and whether rules
+// may be written on it. Reason is the closed gate's code, empty when it is
+// open.
+type RulesStatus struct {
+	SparkEnabled bool
+	RulesAllowed bool
+	Reason       string
+}
+
+// Status asks the write gate what a rule write would be told now. Spark is
+// on exactly when the gate is closed with CodeSparkEnabled, since the gate
+// checks that first. A gate that fails rather than closes is an error.
+func (s *RuleService) Status(ctx context.Context, bearer, catalog string) (RulesStatus, error) {
+	if _, err := s.authorize(ctx, catalog, bearer); err != nil {
+		return RulesStatus{}, err
+	}
+	err := s.gateOpen(ctx)
+	if err == nil {
+		return RulesStatus{RulesAllowed: true}, nil
+	}
+	var closed *UnavailableError
+	if !errors.As(err, &closed) {
+		return RulesStatus{}, err
+	}
+	return RulesStatus{SparkEnabled: closed.Code == CodeSparkEnabled, Reason: closed.Code}, nil
+}
+
 // List returns one table's rules.
 func (s *RuleService) List(ctx context.Context, bearer, catalog string, t TableRef) ([]rules.Rule, error) {
 	if _, err := s.authorize(ctx, catalog, bearer); err != nil {
@@ -406,6 +503,9 @@ func (s *RuleService) Create(ctx context.Context, bearer, warehouse string, r ru
 	if err := s.enforced(ctx); err != nil {
 		return rules.Rule{}, err
 	}
+	if err := s.gateOpen(ctx); err != nil {
+		return rules.Rule{}, err
+	}
 	checked, err := s.checkOne(ctx, bearer, warehouse, r)
 	if err != nil {
 		return rules.Rule{}, err
@@ -420,6 +520,9 @@ func (s *RuleService) Create(ctx context.Context, bearer, warehouse string, r ru
 func (s *RuleService) Update(ctx context.Context, bearer, warehouse, id string, expectedVersion int64, r rules.Rule) (rules.Rule, error) {
 	actor, err := s.authorize(ctx, r.Catalog, bearer)
 	if err != nil {
+		return rules.Rule{}, err
+	}
+	if err := s.gateOpen(ctx); err != nil {
 		return rules.Rule{}, err
 	}
 	stored, err := s.store.Get(ctx, r.Catalog, id)

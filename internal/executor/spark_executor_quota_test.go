@@ -197,7 +197,7 @@ func TestEnsureSparkClusterRunning_ExecutorQuota(t *testing.T) {
 			cfg := testCfg()
 			cfg.SparkExecutorQuota = tc.quota
 			fake := &recordingK8s{}
-			e := newWithClient(cfg, fake)
+			e := admitted(newWithClient(cfg, fake))
 
 			err := e.EnsureSparkClusterRunning(context.Background(), tc.spec)
 			if tc.wantErr == "" {

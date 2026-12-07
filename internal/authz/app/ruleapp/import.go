@@ -10,7 +10,9 @@ import (
 // Import makes the document in data, in format f, catalog's full rule set:
 // every rule is checked as Create checks one and, only if all pass, the
 // set replaces the catalog's in one write. Any failure stores nothing; a
-// failure of one rule is an *IndexError naming it.
+// failure of one rule is an *IndexError naming it. A document with any
+// rule asks the write gate as Create does; an empty one, which only
+// removes rules, does not.
 //
 // The whole import, the store's write included, has the service's import
 // timeout; past it the import fails with ErrImportTimeout. The token is
@@ -31,6 +33,9 @@ func (s *RuleService) Import(ctx context.Context, bearer, catalog, warehouse str
 	doc, err := s.decode(data, f, catalog)
 	if err != nil {
 		return ReplaceResult{}, err
+	}
+	if err := s.gateImport(ctx, doc); err != nil {
+		return ReplaceResult{}, timedOut(ctx, err)
 	}
 	checked, err := s.check(ctx, bearer, warehouse, doc.Rules)
 	if err != nil {
@@ -59,6 +64,15 @@ func (s *RuleService) decode(data []byte, f rules.Format, catalog string) (rules
 		return rules.Document{}, ErrTooManyRules
 	}
 	return doc, nil
+}
+
+// gateImport asks the write gate about a document that would leave the
+// catalog with rules. One without any only deletes, which is never gated.
+func (s *RuleService) gateImport(ctx context.Context, doc rules.Document) error {
+	if len(doc.Rules) == 0 {
+		return nil
+	}
+	return s.gateOpen(ctx)
 }
 
 // timedOut is ErrImportTimeout once the import's deadline has passed,

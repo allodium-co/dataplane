@@ -901,6 +901,10 @@ func TestReconcileWarehouse_RunningWaitsForTheGateway(t *testing.T) {
 var (
 	errRefusedWarehouseSpec    = fmt.Errorf("%w: max_query_memory_per_node %q is not a Trino data size", domain.ErrInvalidSpec, "768MB\nfoo=bar")
 	errRefusedSparkClusterSpec = fmt.Errorf("%w: packages entry %q is not a Maven coordinate", domain.ErrInvalidSpec, "a:b:1;id")
+	// errSparkSwitchedOff is the executor's refusal of every Spark cluster
+	// with Spark switched off, wrapped with detail the control plane must
+	// never see.
+	errSparkSwitchedOff = fmt.Errorf("internal detail: %w", domain.ErrSparkUnavailable)
 )
 
 // stopFailedMessage is the status message of a workload whose spec was
@@ -986,7 +990,9 @@ func TestReconcileWarehouse_RestartsStaleConfig(t *testing.T) {
 // created from an older rendering converges: it is stopped in one pass and
 // left for the next pass's normal start, while a current one, a stopped one,
 // or one whose check fails is handled exactly as before. One whose check
-// refuses its spec is stopped and reported in error with the refusal.
+// refuses its spec is stopped and reported in error with the refusal. With
+// Spark switched off one is stopped too, and every refusal reports
+// domain.SparkUnavailableMessage and nothing else.
 func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 	c := domain.SparkClusterSpec{ID: "sc-001", Name: "etl"}
 	cases := []struct {
@@ -994,6 +1000,7 @@ func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 		phase       clusterspec.Phase
 		stale       bool
 		staleErr    error
+		startErr    error
 		stopErr     error
 		want        domain.SparkClusterStatus
 		wantChecked int
@@ -1022,15 +1029,28 @@ func TestReconcileSparkCluster_RestartsStaleConfig(t *testing.T) {
 			staleErr: errRefusedSparkClusterSpec, stopErr: errors.New("DELETE deployment returned 403"),
 			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: stopFailedMessage(errRefusedSparkClusterSpec)},
 			wantChecked: 1, wantStopped: 1},
+		{name: "running with Spark switched off is stopped and reported unavailable", phase: clusterspec.PhaseRunning, staleErr: errSparkSwitchedOff,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: domain.SparkUnavailableMessage},
+			wantChecked: 1, wantStopped: 1},
+		{name: "starting with Spark switched off is stopped too", phase: clusterspec.PhaseStarting, staleErr: errSparkSwitchedOff,
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: domain.SparkUnavailableMessage},
+			wantChecked: 1, wantStopped: 1},
+		{name: "Spark switched off reports only the unavailable message when the stop fails", phase: clusterspec.PhaseRunning,
+			staleErr: errSparkSwitchedOff, stopErr: errors.New("DELETE deployment returned 403"),
+			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: domain.SparkUnavailableMessage},
+			wantChecked: 1, wantStopped: 1},
 		{name: "a failed stop is an error", phase: clusterspec.PhaseRunning, stale: true, stopErr: errors.New("DELETE deployment returned 403"),
 			want:        domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: "DELETE deployment returned 403"},
 			wantChecked: 1, wantStopped: 1},
 		{name: "stopped is started without a check", phase: clusterspec.PhaseStopped, stale: true,
 			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}, wantStarted: 1},
+		{name: "stopped with Spark switched off is refused with only the unavailable message", phase: clusterspec.PhaseStopped, startErr: errSparkSwitchedOff,
+			want: domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: domain.SparkUnavailableMessage}, wantStarted: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			wl := &mockWorkload{
+				ensureScRunErr:  tc.startErr,
 				scPhases:        map[string]clusterspec.Phase{c.ID: tc.phase},
 				staleScIDs:      map[string]bool{c.ID: tc.stale},
 				scStaleErr:      tc.staleErr,

@@ -1,5 +1,5 @@
 {
-  "version_info": "ab3695cb48da7c9e457892ab227c56c0b97b38c4ac9ae189f96c3e7831f61635",
+  "version_info": "e02c8d6e573ed9bfaa7559a6b8fb0486c4cb7354c18be7ac924b372cd968eca2",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -286,6 +286,25 @@
             {
               "match": {
                 "path": "/api/allodium/v1/rules/history",
+                "headers": [
+                  {
+                    "name": ":method",
+                    "string_match": {
+                      "safe_regex": {
+                        "regex": "^(GET|OPTIONS)$"
+                      }
+                    }
+                  }
+                ]
+              },
+              "route": {
+                "cluster": "authz-catalogs",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/api/allodium/v1/rules/status",
                 "headers": [
                   {
                     "name": ":method",

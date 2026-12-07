@@ -65,6 +65,26 @@ variable "storage_credential_mode" {
   default     = "vended"
 }
 
+variable "spark_enabled" {
+  description = "Whether the tenant may run Spark Connect clusters; row and column rules can't be created while true. Set TF_VAR_spark_enabled=true, with a Spark key below, to run Spark."
+  type        = bool
+  default     = false
+}
+
+variable "spark_s3_access_key" {
+  description = "Spark's own object-store access key, different from s3_access_key. Required when spark_enabled; with spark_enabled false, a key set here is Spark's retired key and rules are refused until the store refuses it."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "spark_s3_secret_key" {
+  description = "Secret key for spark_s3_access_key; set both or neither"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
 variable "storage_class" {
   description = "Kubernetes StorageClass for PVCs (empty = kind default 'standard')"
   type        = string

@@ -248,7 +248,7 @@ func (r *Reconciler) reconcileSparkCluster(ctx context.Context, c domain.SparkCl
 func (r *Reconciler) startSparkCluster(ctx context.Context, c domain.SparkClusterSpec) domain.SparkClusterStatus {
 	slog.Info("reconciler: starting spark cluster", "id", c.ID, "name", c.Name)
 	if err := r.workload.EnsureSparkClusterRunning(ctx, c); err != nil {
-		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: err.Error()}
+		return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: refusedSparkClusterMessage(c, err, nil)}
 	}
 	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseStarting}
 }
@@ -280,9 +280,12 @@ func existingSparkClusterStatus(c domain.SparkClusterSpec, phase domain.Phase, m
 // it and reports the refusal: the refused value is in what the cluster runs,
 // and a container restart would run it again. The next pass's start path
 // refuses the same spec, so the error stays reported while the spec does.
+// Spark switched off is acted on the same way: every cluster holds a storage
+// key that no row or column rule stands in front of, so none may keep
+// running.
 func (r *Reconciler) restartSparkClusterIfStale(ctx context.Context, c domain.SparkClusterSpec) (domain.SparkClusterStatus, bool) {
 	stale, err := r.workload.SparkClusterConfigStale(ctx, c)
-	if errors.Is(err, domain.ErrInvalidSpec) {
+	if errors.Is(err, domain.ErrInvalidSpec) || errors.Is(err, domain.ErrSparkUnavailable) {
 		return r.stopRefusedSparkCluster(ctx, c, err), true
 	}
 	if err != nil {
@@ -304,7 +307,22 @@ func (r *Reconciler) restartSparkClusterIfStale(ctx context.Context, c domain.Sp
 func (r *Reconciler) stopRefusedSparkCluster(ctx context.Context, c domain.SparkClusterSpec, refusal error) domain.SparkClusterStatus {
 	slog.Warn("reconciler: spark cluster spec refused, stopping it", "id", c.ID, "name", c.Name, "err", refusal)
 	stopErr := r.workload.EnsureSparkClusterStopped(ctx, c.ID)
-	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: refusedSpecMessage(refusal, stopErr)}
+	return domain.SparkClusterStatus{ID: c.ID, Name: c.Name, Phase: clusterspec.PhaseError, Message: refusedSparkClusterMessage(c, refusal, stopErr)}
+}
+
+// refusedSparkClusterMessage is refusedSpecMessage, except for Spark switched
+// off, which reports domain.SparkUnavailableMessage alone whatever the stop
+// did: that message is identical for every Spark refusal, so the control
+// plane cannot tell one data plane's reason from another's. A failed stop is
+// logged, and the next pass stops the cluster again.
+func refusedSparkClusterMessage(c domain.SparkClusterSpec, refusal, stopErr error) string {
+	if !errors.Is(refusal, domain.ErrSparkUnavailable) {
+		return refusedSpecMessage(refusal, stopErr)
+	}
+	if stopErr != nil {
+		slog.Warn("reconciler: stopping a spark cluster while Spark is unavailable failed", "id", c.ID, "name", c.Name, "err", stopErr)
+	}
+	return domain.SparkUnavailableMessage
 }
 
 // refusedSpecMessage is the status message of a workload stopped for a

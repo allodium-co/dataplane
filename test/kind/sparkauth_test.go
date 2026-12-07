@@ -41,9 +41,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +58,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 
 	"github.com/allodium-co/dataplane/internal/domain"
@@ -160,15 +165,18 @@ type startedCluster struct {
 	id string
 }
 
-// config is the executor config every case starts from: what preflight
-// requires of a Spark cluster, the tenant's issuer and audience, and auth
-// required, so a case whose key source is not wired fails to start rather
-// than run unauthenticated. The catalog and object store are never reached;
-// their addresses only have to render.
+// config is the executor config every case starts from: Spark switched on,
+// what preflight requires of a Spark cluster, the tenant's issuer and
+// audience, and auth required, so a case whose key source is not wired
+// fails to start rather than run unauthenticated. The fixtures' object-store
+// Secret stands in for Spark's own key. The catalog and object store are
+// never reached; their addresses only have to render. The gateway the
+// executor asks before a start is not in it: standInGateway adds that.
 func (h *harness) config() executor.Config {
 	return executor.Config{
 		Namespace:                   h.ns,
 		TenantID:                    checkTenantID,
+		SparkEnabled:                true,
 		SparkImage:                  h.img.spark,
 		SparkImagePullPolicy:        h.img.sparkPullPolicy,
 		SparkAuthProxyImage:         h.img.authProxy,
@@ -180,7 +188,7 @@ func (h *harness) config() executor.Config {
 		CatalogName:                 "lakehouse",
 		S3Endpoint:                  "http://object-store.invalid:9000",
 		S3Region:                    "us-east-1",
-		S3CredentialsSecret:         executor.S3CredentialsSecret{Name: s3SecretName},
+		SparkS3CredentialsSecret:    executor.S3CredentialsSecret{Name: s3SecretName},
 		CatalogCredentialsSecret:    executor.CatalogCredentialsSecret{Name: catalogSecretName},
 		TrinoJWTIssuer:              checkIssuer,
 		TrinoJWTAudience:            checkAudience,
@@ -194,6 +202,7 @@ func (h *harness) config() executor.Config {
 func (h *harness) check(t *testing.T, keySource func(*executor.Config)) {
 	cfg := h.config()
 	keySource(&cfg)
+	h.standInGateway(t, &cfg)
 	ex := executor.NewWithClient(cfg, h.c.agent, nil)
 	spec := domain.SparkClusterSpec{
 		ID:                newClusterID(t),
@@ -431,6 +440,62 @@ func probe(ctx context.Context, fw *forwarder, token string) *status.Status {
 func newClusterID(t *testing.T) string {
 	h := randomHex(t, 16)
 	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+const (
+	// standInGatewayLabel selects the stand-in gateway pod; its value is
+	// the stand-in's port, so each one selects only itself.
+	standInGatewayLabel = "allodium.dev/spark-admission-check"
+	// sparkAdmissionPath is where the executor asks a gateway pod whether
+	// a Spark cluster may start.
+	sparkAdmissionPath = "/v1/spark-admission"
+)
+
+// standInGateway stands in for the gateway the executor asks before it
+// starts a Spark cluster, and points cfg at it: an HTTP server on the
+// host's loopback, where the check runs the executor, that admits every
+// start, and a pod in the check's namespace, Ready at 127.0.0.1, by which
+// the executor finds it. The pod's scheduling gate keeps it off every node,
+// so no kubelet ever runs it or rewrites the status set here. The check is
+// of what a started cluster lets through, not of whether it is admitted.
+func (h *harness) standInGateway(t *testing.T, cfg *executor.Config) {
+	t.Helper()
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != sparkAdmissionPath {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"allowed":true}`))
+	}))
+	t.Cleanup(gw.Close)
+	addr, ok := gw.Listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("stand-in gateway address %v is not TCP", gw.Listener.Addr())
+	}
+	port := strconv.Itoa(addr.Port)
+	pods := h.c.kube.CoreV1().Pods(h.ns)
+	pod, err := pods.Create(t.Context(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "stand-in-gateway-" + port, Labels: map[string]string{standInGatewayLabel: port}},
+		Spec: corev1.PodSpec{
+			SchedulingGates: []corev1.PodSchedulingGate{{Name: "allodium.dev/never-scheduled"}},
+			Containers:      []corev1.Container{{Name: "gateway", Image: "registry.k8s.io/pause:3.10"}},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create stand-in gateway pod: %v", err)
+	}
+	pod.Status = corev1.PodStatus{
+		Phase:      corev1.PodRunning,
+		PodIP:      "127.0.0.1",
+		PodIPs:     []corev1.PodIP{{IP: "127.0.0.1"}},
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+	}
+	if _, err := pods.UpdateStatus(t.Context(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("mark stand-in gateway pod Ready: %v", err)
+	}
+	cfg.GatewayPodSelector = standInGatewayLabel + "=" + port
+	cfg.GatewayActivityPort = addr.Port
 }
 
 func (h *harness) track(ex *executor.Executor, id string) {

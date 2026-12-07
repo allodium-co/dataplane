@@ -86,6 +86,7 @@ func TestSparkConnectConfigRedaction(t *testing.T) {
 // cluster is stopped, and its driver pod gone, when the test ends.
 func (h *harness) startConfigCluster(t *testing.T, cfg executor.Config) *forwarder {
 	t.Helper()
+	h.standInGateway(t, &cfg)
 	ex := executor.NewWithClient(cfg, h.c.agent, nil)
 	spec := domain.SparkClusterSpec{
 		ID:                newClusterID(t),

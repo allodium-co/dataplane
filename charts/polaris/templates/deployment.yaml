@@ -46,6 +46,16 @@
 {{- if and $pgChecksum (not (regexMatch "^[0-9a-f]{64}$" $pgChecksum)) }}
 {{- fail "polaris: persistence.postgres.passwordChecksum must be the lowercase hex SHA-256 of the role's password (64 characters 0-9a-f), never the password itself." }}
 {{- end }}
+{{- /*
+  The same for the object-store key Polaris reads from s3.credentialsSecret
+  into its environment only at start: a SHA-256 of that key, set by whoever
+  generates it, rolls Polaris onto a rotated key. Never the key itself, and
+  the message does not echo what it rejected.
+*/}}
+{{- $s3Checksum := toString ((.Values.s3 | default dict).credentialsChecksum | default "") }}
+{{- if and $s3Checksum (not (regexMatch "^[0-9a-f]{64}$" $s3Checksum)) }}
+{{- fail "polaris: s3.credentialsChecksum must be the lowercase hex SHA-256 of the object-store credentials (64 characters 0-9a-f), never a credential itself." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -69,6 +79,9 @@ spec:
         checksum/config: {{ include "polaris.applicationProperties" . | sha256sum }}
         {{- with $pgChecksum }}
         checksum/postgres-password: {{ . | quote }}
+        {{- end }}
+        {{- with $s3Checksum }}
+        checksum/object-store-credentials: {{ . | quote }}
         {{- end }}
     spec:
       {{- with .Values.nodeSelector }}

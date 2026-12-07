@@ -59,6 +59,10 @@ module "data_plane" {
   object_store_cidrs      = var.object_store_cidrs
   storage_credential_mode = var.storage_credential_mode
 
+  spark_enabled       = var.spark_enabled
+  spark_s3_access_key = var.spark_s3_access_key
+  spark_s3_secret_key = var.spark_s3_secret_key
+
   postgres_password = random_password.postgres.result
   storage_class     = var.storage_class
 

@@ -341,6 +341,22 @@ func (f *fakeEnforcement) NetworkPolicyEnforced(context.Context) error {
 	return f.err
 }
 
+// fakeGate is open unless err is set, and counts the times it was asked.
+type fakeGate struct {
+	err   error
+	calls int
+}
+
+func (f *fakeGate) RulesAllowed(context.Context) error {
+	f.calls++
+	return f.err
+}
+
+// closedBy is an *UnavailableError of code, as a real gate returns one.
+func closedBy(code string) *UnavailableError {
+	return &UnavailableError{Code: code, Detail: "what the admin should do"}
+}
+
 // world is a service over fakes, each reachable from the test.
 type world struct {
 	identity    *fakeIdentity
@@ -350,19 +366,20 @@ type world struct {
 	dry         *fakeDryRun
 	store       *fakeStore
 	enforcement *fakeEnforcement
+	gate        *fakeGate
 	cfg         Config
 }
 
 func newWorld() *world {
 	w := &world{
-		identity: &fakeIdentity{},
-		access:   &fakeAccess{},
-		schemas:  &fakeSchemas{},
-		groups:   &fakeGroups{roles: []string{"analysts", "finance"}},
-		dry:      &fakeDryRun{},
-		store:    &fakeStore{},
-
+		identity:    &fakeIdentity{},
+		access:      &fakeAccess{},
+		schemas:     &fakeSchemas{},
+		groups:      &fakeGroups{roles: []string{"analysts", "finance"}},
+		dry:         &fakeDryRun{},
+		store:       &fakeStore{},
 		enforcement: &fakeEnforcement{},
+		gate:        &fakeGate{},
 	}
 	return w
 }
@@ -370,7 +387,7 @@ func newWorld() *world {
 func (w *world) service() *RuleService {
 	cfg := w.cfg
 	cfg.Identity, cfg.Access, cfg.Schemas, cfg.Groups, cfg.DryRun, cfg.Store = w.identity, w.access, w.schemas, w.groups, w.dry, w.store
-	cfg.Enforcement = w.enforcement
+	cfg.Enforcement, cfg.Gate = w.enforcement, w.gate
 	s, err := NewRuleService(cfg)
 	if err != nil {
 		panic(err)
@@ -392,6 +409,9 @@ func (w *world) touched() []string {
 	}
 	if len(w.store.calls) > 0 {
 		out = append(out, "store")
+	}
+	if w.gate.calls > 0 {
+		out = append(out, "gate")
 	}
 	return out
 }
