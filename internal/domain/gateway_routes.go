@@ -30,6 +30,10 @@ const (
 	// gatewayHostPrefix names both the virtual host and the cluster, and is the
 	// leftmost label of the warehouse's public hostname.
 	gatewayHostPrefix = "wh-"
+	// gatewayStatementPath and gatewayInfoPath are the parts of Trino's HTTP
+	// API that its clients use, see gatewayVirtualHost.
+	gatewayStatementPath = "/v1/statement"
+	gatewayInfoPath      = "/v1/info"
 	// maxGatewayWarehouseIDLen keeps gatewayHostPrefix+id within the 63-octet
 	// limit of a single DNS label.
 	maxGatewayWarehouseIDLen = 63 - len(gatewayHostPrefix)
@@ -641,15 +645,27 @@ func selectGatewayUpstreams(ups []WarehouseUpstream) (valid []WarehouseUpstream,
 	return valid, skipped
 }
 
+// gatewayVirtualHost routes a warehouse's client protocol and nothing else:
+// a statement's submission, the nextUri paths its client follows and cancels
+// under /v1/statement/, and the server info clients read. Every other path
+// gets Envoy's 404 for matching no route. Trino serves much more on the same
+// port to any signed-in user: its query API and web UI show each query's
+// plan and operator statistics, and a plan carries the filter and mask SQL a
+// query ran under, the query-local mask's salt for that very query, and
+// counts of the rows a filter later removed.
 func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 	name := gatewayHostPrefix + id
+	forward := func(m routeMatch) route {
+		return route{Match: m, Action: &routeAction{Cluster: name, Timeout: gatewayRouteTimeout}}
+	}
 	return virtualHost{
 		Name:    name,
 		Domains: []string{name + "." + domain},
-		Routes: []route{{
-			Match:  routeMatch{Prefix: "/"},
-			Action: &routeAction{Cluster: name, Timeout: gatewayRouteTimeout},
-		}},
+		Routes: []route{
+			forward(routeMatch{Path: gatewayStatementPath}),
+			forward(routeMatch{Prefix: gatewayStatementPath + "/"}),
+			forward(routeMatch{Path: gatewayInfoPath}),
+		},
 		TypedPerFilterConfig: &typedPerFilterConfigs{CORS: cors},
 	}
 }

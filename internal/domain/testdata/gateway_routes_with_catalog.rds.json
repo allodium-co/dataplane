@@ -1,5 +1,5 @@
 {
-  "version_info": "3471579e9dd3a7672b175ddd316e4ac2347f8c2488a529b18739b89dcb6c60af",
+  "version_info": "1d9f43cb9c1f3a287aafb77b0488695cbd35d7f46ec796bbbaf5081481504f09",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -13,7 +13,25 @@
           "routes": [
             {
               "match": {
-                "prefix": "/"
+                "path": "/v1/statement"
+              },
+              "route": {
+                "cluster": "wh-w1",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "prefix": "/v1/statement/"
+              },
+              "route": {
+                "cluster": "wh-w1",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/v1/info"
               },
               "route": {
                 "cluster": "wh-w1",
@@ -45,7 +63,25 @@
           "routes": [
             {
               "match": {
-                "prefix": "/"
+                "path": "/v1/statement"
+              },
+              "route": {
+                "cluster": "wh-w2",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "prefix": "/v1/statement/"
+              },
+              "route": {
+                "cluster": "wh-w2",
+                "timeout": "60s"
+              }
+            },
+            {
+              "match": {
+                "path": "/v1/info"
               },
               "route": {
                 "cluster": "wh-w2",

@@ -178,6 +178,58 @@ func TestRenderGatewayRoutes_WithoutToolsMatchesGolden(t *testing.T) {
 	}
 }
 
+// wantWarehouseRoutes is a warehouse host's routes: Trino's client protocol
+// to the warehouse's cluster, and nothing else.
+func wantWarehouseRoutes(cluster string) []any {
+	forward := func(match map[string]any) any {
+		return map[string]any{"match": match, "route": map[string]any{"cluster": cluster, "timeout": "60s"}}
+	}
+	return []any{
+		forward(map[string]any{"path": "/v1/statement"}),
+		forward(map[string]any{"prefix": "/v1/statement/"}),
+		forward(map[string]any{"path": "/v1/info"}),
+	}
+}
+
+// A warehouse host forwards what Trino's clients send, a statement and the
+// nextUri paths that follow it, and the server info, and matches nothing
+// else: Trino's query API and web UI would show a reader each query's plan,
+// with the filter and mask SQL it ran under and the query-local mask's salt.
+func TestRenderGatewayRoutes_WarehouseForwardsOnlyTheClientProtocol(t *testing.T) {
+	d, _ := render(t, []WarehouseUpstream{upstream(testWarehouseA)})
+	vh := d.virtualHosts(t)[0].(map[string]any)
+	if vh["name"] != "wh-"+testWarehouseA {
+		t.Fatalf("first virtual host = %v, want the warehouse's", vh["name"])
+	}
+	routes := vh["routes"].([]any)
+	cases := []struct {
+		method, path string
+		forward      bool
+	}{
+		{"POST", "/v1/statement", true},
+		{"OPTIONS", "/v1/statement", true},
+		{"GET", "/v1/statement/queued/20261207_000000_00000_abcde/y1/1", true},
+		{"GET", "/v1/statement/executing/20261207_000000_00000_abcde/y1/2", true},
+		{"DELETE", "/v1/statement/executing/20261207_000000_00000_abcde/y1/2", true},
+		{"GET", "/v1/info", true},
+		{"GET", "/v1/query", false},
+		{"GET", "/v1/query/20261207_000000_00000_abcde", false},
+		{"GET", "/ui/", false},
+		{"GET", "/ui/api/query/20261207_000000_00000_abcde", false},
+		{"GET", "/v1/info/state", false},
+		{"GET", "/v1/node", false},
+		{"GET", "/v1/thread", false},
+		{"GET", "/v1/statementx", false},
+		{"GET", "/", false},
+	}
+	for _, tc := range cases {
+		r := routeFor(routes, tc.method, tc.path)
+		if got := r != nil; got != tc.forward {
+			t.Errorf("%s %s forwarded = %v, want %v", tc.method, tc.path, got, tc.forward)
+		}
+	}
+}
+
 func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 	d, skipped := render(t, []WarehouseUpstream{upstream(testWarehouseA)})
 	if len(skipped) != 0 {
@@ -190,10 +242,7 @@ func TestRenderGatewayRoutes_OneWarehouseExactShape(t *testing.T) {
 		"virtual_hosts": []any{map[string]any{
 			"name":    "wh-" + testWarehouseA,
 			"domains": []any{"wh-" + testWarehouseA + "." + testGatewayDomain},
-			"routes": []any{map[string]any{
-				"match": map[string]any{"prefix": "/"},
-				"route": map[string]any{"cluster": "wh-" + testWarehouseA, "timeout": "60s"},
-			}},
+			"routes":                  wantWarehouseRoutes("wh-" + testWarehouseA),
 			"typed_per_filter_config": map[string]any{"envoy.filters.http.cors": wantCORSPolicy()},
 		}, wantDefaultVirtualHost()},
 	}

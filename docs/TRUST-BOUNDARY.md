@@ -360,8 +360,12 @@ the gateway doesn't know. For the writes whose body names locations or file
 references (a table commit, a namespace or generic-table create, a catalog
 update) the gateway checks the whole body against what the UI sends, and
 it refuses any body over 256 KiB unread. Warehouses commit to Polaris
-inside the data plane, and their Trino enables no procedure that adopts
-existing files (`add_files`, `register_table`); a test pins that. So no path
+inside the data plane, and their Trino keeps off both procedures that adopt
+existing files (`add_files`, with `add_files_from_table`, and
+`register_table`): the catalog configuration sets them off explicitly, so a
+change of Trino's default doesn't turn them on, and a test pins the lines.
+`unregister_table` stays: it is a drop that keeps the files, and Polaris
+decides it like any drop. So no path
 through the gateway or a warehouse can point a table at another table's
 files, which Polaris alone would not stop: it checks the locations a commit
 sets, not the files its snapshots list.
@@ -451,7 +455,8 @@ namespace lockdown on, a NetworkPolicy also admits only warehouse
 coordinators to the port. Every warehouse queries the same catalog, so
 each gets exactly that catalog's rules. The `sha-256-query-local` mask is
 salted per query from a key derived from a secret that only the verifier
-holds, not from any credential.
+holds, not from any credential. The salt is in the mask's SQL, so it is
+in that query's plan (see below for who can see a plan).
 
 The rules fail closed. A coordinator that has never loaded them is not
 Ready, and its policy refuses every query until it has them; so does one
@@ -500,6 +505,47 @@ renaming a table that has rules, renaming another table onto such a name,
 renaming a column of a table with masks, and renaming a schema that holds
 a table with rules.
 
+The other ways through a warehouse to a table's data are closed or
+contained, each measured on Trino 484 with a reader a rule restricts:
+
+- **Other users' queries.** A query's text is data: its literals can be
+  values a rule hides from another reader. Trino's default lets anyone list
+  every user's queries in `system.runtime.queries` and kill them; the
+  policy limits each user to their own.
+- **Trino's own HTTP API.** The gateway forwards to a warehouse only the
+  client protocol: `/v1/statement` and the paths under it that a client
+  follows and cancels, and `/v1/info`. Every other path gets a 404 from
+  the gateway. Trino serves its query API and web UI on the same port to
+  any signed-in user, and they show each of that user's queries in full:
+  the plan, with the filter and mask SQL the query ran under and the
+  query-local mask's salt for that very query, and the rows each operator
+  read, counted before the filter removed any.
+- **Catalogs.** Only the catalogs the agent configures are open:
+  `lakehouse`, `tpch` and `system`. The Trino image also loads `memory`,
+  `jmx` and `tpcds`; the policy refuses them. `memory` is a store on the
+  coordinator outside every Polaris grant, where what one user writes every
+  other user reads. The policy also refuses `CREATE CATALOG` and `DROP
+  CATALOG`, which Trino refuses anyway while catalogs are static.
+- **User-defined functions.** Inline SQL functions run like any other SQL,
+  under the same rules. Catalog functions can't be created: the Iceberg
+  connector has nowhere to store them. Python functions are enabled in
+  Trino 484 and run in a WebAssembly sandbox inside the engine: an
+  in-memory file system holding only the function's code, two environment
+  variables and no secrets among them, and no sockets or subprocesses.
+  None of the warehouse's files, credentials or network is reachable from
+  one.
+- **Table maintenance.** Trino refuses `ALTER TABLE … EXECUTE` (`optimize`,
+  `expire_snapshots`, `remove_orphan_files`, `rollback_to_snapshot` and the
+  rest) on a table with a row filter, to every user the filter applies to,
+  writers included. Trino applies that refusal only where a filter applies,
+  so a user whose filter is exactly `true` gets no filter and may run them,
+  as far as Polaris lets them write the table.
+- **Snapshots, history and copies.** Time travel (`FOR VERSION AS OF`) reads
+  the table under its rules. A view has no metadata tables. A table can't
+  be copied out of a metadata table, which is refused like any read of it,
+  and the Iceberg REST catalog has no materialized views. A row's `$path`
+  is shown only for rows the filter lets through.
+
 What the rules promise is which rows and values a query returns. They
 are not a barrier against a reader who writes SQL to probe the rows they
 hide. Trino may evaluate a reader's own conditions on rows a filter hides
@@ -514,10 +560,40 @@ on Trino 484, and a Trino behaviour we don't patch. We test these probes
 on every Trino version we ship and record what they reveal, so a change
 either way shows up. A value that must stay hidden even from such probing
 needs a column mask as well: every condition a reader writes sees the
-mask's output, never the stored value. Timing and statistics are not
-covered either: `SHOW STATS` and `EXPLAIN` show table-wide statistics, and
-the filter and mask SQL itself, to anyone who may read the table, so treat
-a rule's text as visible to the readers it governs. The rules
+mask's output, never the stored value.
+
+Statistics and timing are not covered either. Trino asks the policy
+nothing that tells `SHOW STATS` or `EXPLAIN` apart from the query they
+describe, so neither can be refused or redacted for the readers a rule
+restricts. Measured on Trino 484:
+
+- `SHOW STATS` on a filtered table shows the whole table's statistics for
+  each column without a mask: its lowest and highest value, the number of
+  distinct values, the fraction of nulls, and an estimate of the rows. A
+  reader entitled to one row saw the highest value of rows hidden from
+  them.
+- `EXPLAIN` estimates rows from the same whole-table statistics, and its
+  estimates and the files a scan reads change with a condition that only
+  hidden rows match, so a reader can learn whether any hidden row matches
+  it. `EXPLAIN ANALYZE` shows the rows each scan read.
+- A masked column's statistics are those of the mask's output, never the
+  stored values: a hash or a null mask shows none, a fixed value shows
+  that value.
+- A plan shows the filter and mask SQL, so treat a rule's text as visible
+  to the readers it governs. That includes the `sha-256-query-local`
+  mask's salt for that query: a reader who may create a table can run
+  `EXPLAIN ANALYZE CREATE TABLE … AS SELECT` on a masked column, read the
+  salt from the plan and the hashes from the table, and test guesses of
+  the values offline. Against that reader the query-local hash is as
+  strong as `sha-256-global`: it hides a value that can't be guessed, and
+  not one that can, such as a small set of codes or a date. Hash only
+  values that can't be guessed; mask the rest with a null, a fixed value
+  or truncation.
+
+Turning Iceberg's table statistics off would blank `SHOW STATS` and the
+estimates for every table and every reader, cost every query the
+statistics its plan is chosen by, and leave the scans and `EXPLAIN
+ANALYZE` as they are, so they stay on. The rules
 are enforced by the warehouses only. A Spark Connect cluster reads tables
 with the Spark principal and a bucket-wide key, and anyone whose Polaris
 grants let them load a table can read its files directly with the

@@ -561,11 +561,24 @@ func (e *Executor) whLakehouseProperties() string {
 	store := fmt.Sprintf("fs.native-s3.enabled=true\ns3.endpoint=%s\ns3.path-style-access=true\n", e.cfg.S3Endpoint)
 	region := "s3.region=" + orDef(e.cfg.S3Region, "us-east-1") + "\n"
 	if e.cfg.WarehouseVendedCredentials {
-		return catalog + "iceberg.rest-catalog.vended-credentials-enabled=true\n" + store + region + whVendedNoFileCache
+		return catalog + "iceberg.rest-catalog.vended-credentials-enabled=true\n" + store + region + whVendedNoFileCache + whNoFileAdoptingProcedures
 	}
 	staticKey := "s3.aws-access-key=${ENV:" + awsAccessKeyIDEnv + "}\ns3.aws-secret-key=${ENV:" + awsSecretAccessKeyEnv + "}\n"
-	return catalog + store + staticKey + region
+	return catalog + store + staticKey + region + whNoFileAdoptingProcedures
 }
+
+// whNoFileAdoptingProcedures keeps off the two Iceberg procedures that make a
+// table's metadata list files the table did not write: register_table, which
+// creates a table over an existing metadata file, and add_files (with
+// add_files_from_table), which appends existing data files to a table. Either
+// pointed at a table with access rules would give its files a second name
+// that no rule names, readable in full by whoever made it, and Polaris checks
+// the locations a commit sets, not the files its snapshots list. Trino ships
+// both off; they are rendered explicitly so the guarantee shows in the config
+// and cannot change with a Trino default. unregister_table needs no switch:
+// it is a drop that keeps the files, decided by Polaris like any drop.
+const whNoFileAdoptingProcedures = "iceberg.register-table-procedure.enabled=false\n" +
+	"iceberg.add-files-procedure.enabled=false\n"
 
 // whVendedNoFileCache turns off every cache in which Trino keeps the files it
 // reads through the catalog, keyed by the file's path alone. The cache sits
