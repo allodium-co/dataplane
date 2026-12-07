@@ -69,8 +69,10 @@
 # module always turns on; where the release renders it the gateway must reach
 # Postgres, and where it does not, the gateway must be blocked from it. A
 # deleted live policy then fails the ALLOWED check instead of passing the
-# BLOCKED one. Where the release cannot be read, the gateway check follows the
-# live policy instead, with a warning.
+# BLOCKED one. Where the release cannot be read, the gateway check follows
+# whether the gateway runs the rules API (AUTHZ_RULES_DB_HOST on its authz
+# container, which the chart sets under the same condition as the policy),
+# with a warning; never the live policy, which is what is under test.
 #
 # On kindnet, kind's default CNI, the BLOCKED checks prove nothing: kindnet
 # fails open. A pod missing from its nft set, or one its watch has not caught
@@ -445,12 +447,14 @@ if [ "$GATEWAY" = 1 ] || [ "$READER" = 1 ]; then
        pass "release $RELEASES renders allow-gateway-postgres-egress (the rules API): the gateway must reach Postgres" ;;
     1) GATEWAY_PG=0
        pass "release $RELEASES renders no allow-gateway-postgres-egress: the gateway must not reach Postgres" ;;
-    *) if kubectl get networkpolicy allow-gateway-postgres-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+    *) rules_db=$(kubectl get deployment -n "$COMPUTE_NS" -l app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway \
+         -o jsonpath='{.items[*].spec.template.spec.containers[?(@.name=="authz")].env[?(@.name=="AUTHZ_RULES_DB_HOST")].value}' 2>/dev/null || true)
+       if [ -n "$rules_db" ]; then
          GATEWAY_PG=1
        else
          GATEWAY_PG=0
        fi
-       warn "cannot read the release ($MANIFEST_ERR): the gateway's Postgres check follows the live allow-gateway-postgres-egress policy instead" ;;
+       warn "cannot read the release ($MANIFEST_ERR): the gateway's Postgres check follows whether the gateway runs the rules API (AUTHZ_RULES_DB_HOST ${rules_db:-unset}) instead" ;;
   esac
 fi
 
