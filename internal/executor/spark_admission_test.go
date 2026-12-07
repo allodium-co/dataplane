@@ -262,3 +262,25 @@ func TestDecodeSparkAdmission(t *testing.T) {
 		}
 	}
 }
+
+// TestSparkAdmissionRefusalHidesTheSpec pins that a refused admission is
+// reported before anything about the spec: a spec the agent would refuse
+// for its own values, or one its executor quota could never admit, still
+// gets only the one Spark message while the gateway refuses, so the
+// control plane cannot tell a refused admission from Spark switched off by
+// sending a bad spec.
+func TestSparkAdmissionRefusalHidesTheSpec(t *testing.T) {
+	refuse := func(context.Context) error { return errSparkNotAdmitted }
+	specs := map[string]domain.SparkClusterSpec{
+		"invalid spec":       {},
+		"bad package":        {ID: "sc-1", Packages: []string{"a:b:1;id"}},
+		"executor too large": {ID: "sc-1", ExecutorInstances: 1, ExecutorCores: 1000, ExecutorMemory: "1000g"},
+	}
+	for name, spec := range specs {
+		t.Run(name, func(t *testing.T) {
+			e := newWithClient(testCfg(), &recordingK8s{})
+			e.admitSpark = refuse
+			requireSparkUnavailable(t, e.EnsureSparkClusterRunning(context.Background(), spec))
+		})
+	}
+}

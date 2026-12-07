@@ -481,7 +481,7 @@ func TestEnsureRunning_CatalogCredentialsSecretRequired(t *testing.T) {
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {
 			fake := &recordingK8s{}
-			err := run(newWithClient(cfg, fake))
+			err := run(admitted(newWithClient(cfg, fake)))
 			if err == nil || !strings.Contains(err.Error(), "CATALOG_CREDENTIALS_SECRET") {
 				t.Fatalf("want error naming CATALOG_CREDENTIALS_SECRET, got %v", err)
 			}

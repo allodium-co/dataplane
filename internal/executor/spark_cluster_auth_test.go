@@ -212,7 +212,7 @@ func TestEnsureSparkClusterRunning_FailClosed_NoK8sCalls(t *testing.T) {
 	cfg := Config{Namespace: "ns", SparkEnabled: true, SparkImage: "spark:test", RequireSparkClusterAuth: true}
 	e := newWithClient(cfg, fake)
 
-	err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+	err := admitted(e).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
 	if err == nil || !strings.Contains(err.Error(), "auth required") {
 		t.Fatalf("expected fail-closed auth error, got %v", err)
 	}

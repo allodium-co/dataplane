@@ -87,7 +87,7 @@ func TestT9_CrossTenantSparkClusterSpec_Rejected(t *testing.T) {
 	e := newWithClient(tenantCfg("tenant-a"), fake)
 
 	spec := domain.SparkClusterSpec{ID: "sc-001", TenantID: "tenant-b"}
-	err := e.EnsureSparkClusterRunning(context.Background(), spec)
+	err := admitted(e).EnsureSparkClusterRunning(context.Background(), spec)
 	if err == nil {
 		t.Fatal("expected tenant isolation error, got nil")
 	}

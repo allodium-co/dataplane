@@ -184,12 +184,16 @@ func TestUnavailableError(t *testing.T) {
 
 func TestStatus(t *testing.T) {
 	tests := []struct {
-		name    string
-		gateErr error
-		want    RulesStatus
-		wantErr bool
+		name     string
+		gateErr  error
+		unforced bool // the cluster is not known to enforce NetworkPolicy
+		want     RulesStatus
+		wantErr  bool
 	}{
 		{name: "open", want: RulesStatus{RulesAllowed: true}},
+		{name: "open gate, not enforced", unforced: true, want: RulesStatus{Reason: ReasonNetworkPolicyNotEnforced}},
+		{name: "spark on, not enforced", gateErr: closedBy(CodeSparkEnabled), unforced: true,
+			want: RulesStatus{SparkEnabled: true, Reason: ReasonNetworkPolicyNotEnforced}},
 		{name: "spark on", gateErr: closedBy(CodeSparkEnabled), want: RulesStatus{SparkEnabled: true, Reason: CodeSparkEnabled}},
 		{name: "principal present", gateErr: closedBy(CodeSparkPrincipalPresent), want: RulesStatus{Reason: CodeSparkPrincipalPresent}},
 		{name: "key live", gateErr: closedBy(CodeSparkKeyLive), want: RulesStatus{Reason: CodeSparkKeyLive}},
@@ -200,6 +204,9 @@ func TestStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWorld()
 			w.gate.err = tc.gateErr
+			if tc.unforced {
+				w.enforcement.err = errors.New("canary reached Polaris")
+			}
 			got, err := w.service().Status(t.Context(), adminTok, catalog)
 			if (err != nil) != tc.wantErr || got != tc.want {
 				t.Fatalf("Status = %+v, %v; want %+v, error %v", got, err, tc.want, tc.wantErr)

@@ -528,13 +528,15 @@ To leave Spark off, and use rules:
 
 To keep Spark:
 
-1. Create a new key for Polaris and another for Spark. Set `s3_access_key`
+1. Delete every row filter and column mask first. While any rule exists, no
+   Spark cluster starts, and every running one restarts on this upgrade.
+2. Create a new key for Polaris and another for Spark. Set `s3_access_key`
    and `s3_secret_key` to Polaris's, `spark_s3_access_key` and
    `spark_s3_secret_key` to Spark's, and `spark_enabled = true`.
-2. Apply. Polaris restarts on its own, for a few seconds. In `catalog_only`
-   mode, stop and start the running warehouses too. Stop and start any
-   running Spark cluster, so it picks up its new key.
-3. Delete the old shared key at the object store.
+3. Apply. Polaris restarts on its own, for a few seconds. In `catalog_only`
+   mode, stop and start the running warehouses too. Running Spark clusters
+   restart on their own with Spark's new key.
+4. Delete the old shared key at the object store.
 
 ## Network policies
 

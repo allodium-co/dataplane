@@ -457,21 +457,41 @@ func (s *RuleService) gateOpen(ctx context.Context) error {
 }
 
 // RulesStatus is whether this data plane has Spark on and whether rules
-// may be written on it. Reason is the closed gate's code, empty when it is
-// open.
+// may be created on it. Reason is why not, empty when they may: the code a
+// create would be refused with.
 type RulesStatus struct {
 	SparkEnabled bool
 	RulesAllowed bool
 	Reason       string
 }
 
-// Status asks the write gate what a rule write would be told now. Spark is
-// on exactly when the gate is closed with CodeSparkEnabled, since the gate
-// checks that first. A gate that fails rather than closes is an error.
+// ReasonNetworkPolicyNotEnforced is RulesStatus.Reason while the cluster is
+// not known to enforce NetworkPolicy, the code ErrNetworkPolicyNotEnforced
+// is answered with.
+const ReasonNetworkPolicyNotEnforced = "network_policy_not_enforced"
+
+// Status says what a rule create would be told now, asking what Create
+// asks in the same order: the NetworkPolicy enforcement, then the write
+// gate. Spark is on exactly when the gate is closed with CodeSparkEnabled,
+// since the gate checks that first, so the gate is asked even when
+// enforcement already refuses. A gate that fails rather than closes is an
+// error.
 func (s *RuleService) Status(ctx context.Context, bearer, catalog string) (RulesStatus, error) {
 	if _, err := s.authorize(ctx, catalog, bearer); err != nil {
 		return RulesStatus{}, err
 	}
+	st, err := s.gateStatus(ctx)
+	if err != nil {
+		return RulesStatus{}, err
+	}
+	if s.enforced(ctx) != nil {
+		st.RulesAllowed, st.Reason = false, ReasonNetworkPolicyNotEnforced
+	}
+	return st, nil
+}
+
+// gateStatus is the write gate's answer as a RulesStatus.
+func (s *RuleService) gateStatus(ctx context.Context) (RulesStatus, error) {
 	err := s.gateOpen(ctx)
 	if err == nil {
 		return RulesStatus{RulesAllowed: true}, nil

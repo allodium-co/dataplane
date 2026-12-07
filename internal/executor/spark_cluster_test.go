@@ -332,7 +332,7 @@ func TestEnsureSparkClusterRunning_ExecutorPriorityClassRequired(t *testing.T) {
 	cfg.SparkExecutorPriorityClass = ""
 	e := newWithClient(cfg, fake)
 
-	err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+	err := admitted(e).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
 	if err == nil || !strings.Contains(err.Error(), "SPARK_EXECUTOR_PRIORITY_CLASS") {
 		t.Fatalf("want error naming SPARK_EXECUTOR_PRIORITY_CLASS, got %v", err)
 	}
@@ -372,7 +372,7 @@ func TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired(t *testing.T) 
 				SparkExecutorPriorityClass:  "allodium-spark-executor",
 			}, fake)
 
-			err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+			err := admitted(e).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
 			}

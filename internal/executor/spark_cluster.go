@@ -137,17 +137,23 @@ func scDriverPodSelector(clusterID string) string {
 // under a running cluster evicts none of its executors, so stopping it would
 // end work that is still running, and once it loses an executor its phase
 // reports the quota instead. The gateway's admission is likewise asked here
-// only, after every check that needs no k8s call and before any k8s write: a
-// running cluster is never stopped on its answer.
+// only, so a running cluster is never stopped on its answer, and it is
+// asked first, before the spec is looked at: a refusal the spec's own
+// values would cause instead reports its own message, so asking after them
+// would let whoever sends specs tell a refused admission, and with it that
+// a rule exists, from Spark switched off.
 func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {
+	if !e.cfg.SparkEnabled {
+		return domain.ErrSparkUnavailable
+	}
+	if err := e.sparkAdmission(ctx); err != nil {
+		return err
+	}
 	auth, err := e.preflightSparkCluster(c)
 	if err != nil {
 		return err
 	}
 	if err := e.checkSparkExecutorFitsQuota(c); err != nil {
-		return err
-	}
-	if err := e.sparkAdmission(ctx); err != nil {
 		return err
 	}
 	return e.createSparkClusterResources(ctx, c, auth)
