@@ -21,7 +21,10 @@
 #   query-log    — the query-log service: reaches Postgres
 #   collector    — the query-log Collector: reaches the query-log service, not
 #                  Postgres
-#   gateway      — the auth gateway: reaches the query-log reader, not Postgres
+#   gateway      — the auth gateway: reaches the query-log reader; reaches
+#                  Postgres through allow-gateway-postgres-egress where the
+#                  installed release renders it (the rules API), and not at
+#                  all where it does not
 #   driver       — a Spark Connect driver: reaches the API server through
 #                  allow-spark-driver-apiserver-egress; no internet, no
 #                  control-plane Postgres. It reaches the Polaris API port
@@ -51,16 +54,23 @@
 # Several probes carry exactly the labels a Service selects (query-log,
 # query-log-collector, the gateway, query-log-reader); every probe pod has a
 # readiness probe that never passes, so no Service ever routes to one.
-# The query-log checks run when the query log is installed, the reader and
-# gateway checks when the storage chart runs the reader.
+# The query-log checks run when the query log is installed, the reader checks
+# when the storage chart runs the reader, and the gateway's Postgres check when
+# the gateway or the reader runs.
 #
-# The two apiserver-egress policies render only with
+# Some policies render only with some values, so what is expected follows the
+# installed release: the script reads the Helm release that owns the compute
+# namespace's NetworkPolicies (their meta.helm.sh/release-name annotation) and
+# looks for the policy in `helm get manifest`, which still lists it after the
+# live object is deleted. The two apiserver-egress policies render only with
 # networkPolicy.apiServer.cidrs set, which the customer Terraform module always
-# sets. A missing one fails the run wherever the installed release renders it:
-# the script reads the Helm release that owns the compute namespace's
-# NetworkPolicies (their meta.helm.sh/release-name annotation) and looks for
-# the policy in `helm get manifest`, which still lists it after the live object
-# is deleted.
+# sets; a missing one fails the run wherever the release renders it.
+# allow-gateway-postgres-egress renders only with the rules API, which the
+# module always turns on; where the release renders it the gateway must reach
+# Postgres, and where it does not, the gateway must be blocked from it. A
+# deleted live policy then fails the ALLOWED check instead of passing the
+# BLOCKED one. Where the release cannot be read, the gateway check follows the
+# live policy instead, with a warning.
 #
 # On kindnet, kind's default CNI, the BLOCKED checks prove nothing: kindnet
 # fails open. A pod missing from its nft set, or one its watch has not caught
@@ -273,6 +283,14 @@ read_release_manifest() {
   MANIFEST_STATE=ok
 }
 
+# release_renders <policy> — whether the installed release renders the named
+# NetworkPolicy: 0 if it does, 1 if it does not, 2 if the release cannot be
+# read (the reason is in MANIFEST_ERR).
+release_renders() {
+  read_release_manifest || return 2
+  grep -qE "^[[:space:]]*name:[[:space:]]*['\"]?${1}['\"]?[[:space:]]*$" <<<"$RELEASE_MANIFEST" || return 1
+}
+
 # apiserver_policy_missing <policy> — report an apiserver-egress policy absent
 # from the compute namespace: a failure wherever the chart rendered it, so a
 # deleted policy cannot pass, and a skip where the release renders none.
@@ -286,9 +304,11 @@ apiserver_policy_missing() {
       echo "  (skip — no $np policy in $COMPUTE_NS; REQUIRE_APISERVER_POLICIES=0)"
       return ;;
   esac
-  if ! read_release_manifest; then
+  local rc=0
+  release_renders "$np" || rc=$?
+  if [ "$rc" = 2 ]; then
     fail "no $np NetworkPolicy in $COMPUTE_NS, and cannot tell whether the chart rendered it ($MANIFEST_ERR) — set REQUIRE_APISERVER_POLICIES=1 or 0"
-  elif grep -qE "^[[:space:]]*name:[[:space:]]*['\"]?${np}['\"]?[[:space:]]*$" <<<"$RELEASE_MANIFEST"; then
+  elif [ "$rc" = 0 ]; then
     fail "no $np NetworkPolicy in $COMPUTE_NS, but release $RELEASES renders it (networkPolicy.apiServer.cidrs is set; the customer module always sets it) — the live policy was deleted"
   else
     echo "  (skip — no $np policy in $COMPUTE_NS, and release $RELEASES does not render it: networkPolicy.apiServer.cidrs is empty or networkPolicy.enabled is false)"
@@ -412,6 +432,28 @@ if kubectl get service query-log-reader -n "$STORAGE_NS" >/dev/null 2>&1; then
   fi
 fi
 
+# Whether the gateway must reach Postgres in the storage namespace, as the
+# release renders allow-gateway-postgres-egress: 1 reachable, 0 blocked, empty
+# when no gateway probe runs. The gateway probe runs with the gateway or the
+# reader.
+GATEWAY_PG=""
+if [ "$GATEWAY" = 1 ] || [ "$READER" = 1 ]; then
+  rc=0
+  release_renders allow-gateway-postgres-egress || rc=$?
+  case "$rc" in
+    0) GATEWAY_PG=1
+       pass "release $RELEASES renders allow-gateway-postgres-egress (the rules API): the gateway must reach Postgres" ;;
+    1) GATEWAY_PG=0
+       pass "release $RELEASES renders no allow-gateway-postgres-egress: the gateway must not reach Postgres" ;;
+    *) if kubectl get networkpolicy allow-gateway-postgres-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+         GATEWAY_PG=1
+       else
+         GATEWAY_PG=0
+       fi
+       warn "cannot read the release ($MANIFEST_ERR): the gateway's Postgres check follows the live allow-gateway-postgres-egress policy instead" ;;
+  esac
+fi
+
 # Postgres admits the postgres-admin Jobs while the storage chart runs them
 # (setup.enabled), which also renders the retention CronJob.
 PG_SETUP=0
@@ -519,11 +561,15 @@ if [ -n "$COLLECTOR_INSTANCE" ]; then
   "
 fi
 
-# The gateway's labels, which both its egress to the reader and the reader's
-# ingress select; the gateway's ReplicaSet does not adopt it.
-if [ "$READER" = 1 ]; then
+# The gateway's labels, which its egress to the reader and to Postgres, the
+# reader's ingress and Postgres's ingress select; the gateway's ReplicaSet
+# does not adopt it.
+if [ -n "$GATEWAY_PG" ]; then
+  reader_gateway=""
+  [ "$READER" != 1 ] \
+    || reader_gateway="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_gateway=\$?\""
   probe "$COMPUTE_NS" gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
-    nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_gateway=\$?\"
+    ${reader_gateway}
     nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_gateway=\$?\"
   "
 fi
@@ -638,6 +684,9 @@ check_blocked polaris_tool       "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from
 if [ "$SPARK" != 1 ]; then
   check_blocked polaris_driver   "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark driver pod (Spark is off)"
 fi
+if [ "$GATEWAY_PG" = 0 ]; then
+  check_blocked pg_gateway       "Postgres (${PG_HOST}:5432) from gateway pod (no allow-gateway-postgres-egress in the release)"
+fi
 
 section "Egress ALLOWED (expect: zero exit)"
 
@@ -663,6 +712,9 @@ if [ "$GATEWAY" = 1 ]; then
   check_allowed polaris_gateway "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from gateway pod"
 else
   echo "  (skip — no gateway Deployment in $COMPUTE_NS)"
+fi
+if [ "$GATEWAY_PG" = 1 ]; then
+  check_allowed pg_gateway "Postgres (${PG_HOST}:5432) from gateway pod (allow-gateway-postgres-egress: the rules API)"
 fi
 
 # ── Postgres from the storage namespace ──────────────────────────────────────
@@ -695,7 +747,6 @@ fi
 if [ "$READER" = 1 ]; then
   check_blocked reader_any         "query-log reader (${READER_HOST}:8080) from unlabelled pod"
   check_blocked reader_agent       "query-log reader (${READER_HOST}:8080) from agent pod"
-  check_blocked pg_gateway         "Postgres (${PG_HOST}:5432) from gateway pod"
   check_blocked reader_storage_any "query-log reader (${READER_HOST}:8080) from unlabelled pod in $STORAGE_NS"
   [ -z "$READER_INSTANCE" ] \
     || check_blocked external_ip_reader "External internet (1.1.1.1:80) from query-log reader pod"
