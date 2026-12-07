@@ -639,7 +639,7 @@ func (e *Executor) buildWhConfigMap(w domain.WarehouseSpec, pre, cmName string, 
 	maps.Copy(data, queryLogData)
 	// The coordinator's OPA sidecar, which decides access for
 	// access-control.properties; workers analyse no queries.
-	maps.Copy(data, whCoordOPAData(auth))
+	maps.Copy(data, e.whCoordOPAData(auth))
 	if hasWorkers {
 		wh := w.WorkerHeapSizeGb
 		if wh <= 0 {
@@ -717,12 +717,17 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 	var extras whPodExtras
 	// The OPA sidecar reads the same trust file as trino, at the same path,
 	// when its policy fetches the live JWKS.
-	opaMounts := whOPAMounts()
+	opaMounts := e.whOPAMounts()
 	if trust, ok := e.coordJWKSCATrust(auth); ok {
 		mounts = append(mounts, trust.mount)
 		opaMounts = append(opaMounts, trust.mount)
 		extras = whPodExtras{volumes: trust.volumes, initContainers: []map[string]any{trust.initContainer}}
 	}
+	// The rule bundle token's projected volume, which only the sidecar
+	// mounts (in whOPAMounts): trino and the init containers never see the
+	// token. The kubelet issues it for the pod's ServiceAccount.
+	extras.volumes = append(extras.volumes, e.whRuleBundleVolumes()...)
+	extras.serviceAccount = e.whCoordServiceAccount()
 	// Workers never get the sidecar: access control is checked where queries
 	// are analysed, and workers analyse none.
 	extras.sidecars = []map[string]any{e.whOPAContainer(opaMounts)}
@@ -796,6 +801,22 @@ type whPodExtras struct {
 	// sidecars run beside trino, after it in the pod's containers, so trino
 	// stays the first container.
 	sidecars []map[string]any
+	// serviceAccount, when set, is the pod's ServiceAccount; empty leaves the
+	// pod spec without serviceAccountName.
+	serviceAccount string
+}
+
+// withServiceAccount sets a pod spec's serviceAccountName to sa, and turns
+// off the automatic mount of its Kubernetes API token: a Trino pod never
+// calls the API server, and a token it needs for anything else comes from
+// its own projected volume. An empty sa leaves the spec unchanged.
+func withServiceAccount(spec map[string]any, sa string) map[string]any {
+	if sa == "" {
+		return spec
+	}
+	spec["serviceAccountName"] = sa
+	spec["automountServiceAccountToken"] = false
+	return spec
 }
 
 // buildWhPodDeployment renders a Trino Deployment.
@@ -828,10 +849,10 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, repl
 			"selector": map[string]any{"matchLabels": selector},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
-				"spec": domain.WithImagePullSecrets(withInitContainers(map[string]any{
+				"spec": domain.WithImagePullSecrets(withInitContainers(withServiceAccount(map[string]any{
 					"containers": append([]map[string]any{container}, extras.sidecars...),
 					"volumes":    append([]map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}}, extras.volumes...),
-				}, extras.initContainers), e.cfg.ImagePullSecrets),
+				}, extras.serviceAccount), extras.initContainers), e.cfg.ImagePullSecrets),
 			},
 		},
 	}

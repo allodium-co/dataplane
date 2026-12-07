@@ -146,3 +146,19 @@ tests:
           count: 1
       - isKind:
           of: ServiceAccount
+
+  - it: binds the Role to the agent's ServiceAccount alone, never the warehouse coordinators'
+    # Coordinators run as compute.trinoRuleBundle.serviceAccount, which holds
+    # no permissions: the gateway trusts a token of it only to serve the
+    # access rules, so it must never pick up the agent's Role.
+    documentIndex: 2
+    release:
+      name: t
+      namespace: tenant-acme
+    asserts:
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: t-allodium-agent
+              namespace: tenant-acme

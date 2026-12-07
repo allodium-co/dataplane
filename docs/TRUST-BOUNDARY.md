@@ -224,16 +224,19 @@ when their username changes, and doesn't pass to a later user who gets the
 same name.
 The gateway strips Trino's user-override headers, and Trino itself refuses
 any request or `SET SESSION AUTHORIZATION` statement that asks to run as
-another user. Apart from that, and from shutting a node down, Trino allows
-every operation, because what a user may read or write is decided in your
-Polaris catalog, not by a second policy in the engine. That rule is a fixed
-policy, built into the agent, which Trino asks for every decision from an OPA
-sidecar inside the warehouse's coordinator pod. The sidecar receives the
-user's token with each request, so the policy can read the user's groups, but
-only over the pod's loopback; it logs no request, and when it cannot answer,
-Trino fails the query rather than run it unchecked. The sidecar answers only
-Trino's decision queries, so another container in the pod can neither change
-the policy nor read its data.
+another user. Apart from that, from shutting a node down, from a definer
+view's run for anyone but its owner (see below), and from your own row
+filters and column masks (see the access-rule store below), Trino allows
+every operation, because which tables a user may read or write is decided in
+your Polaris catalog, not by a second policy in the engine. That rule is a
+fixed policy, built into the agent, which Trino asks for every decision from
+an OPA sidecar inside the warehouse's coordinator pod. The sidecar receives
+the user's token with each request, so the policy can read the user's groups,
+but only over the pod's loopback; it logs no request, and when it cannot
+answer, Trino fails the query rather than run it unchecked. The sidecar
+answers only Trino's decision queries and the kubelet's health probes, so
+another container in the pod can neither change the policy nor read its data
+or your rules.
 
 The warehouse reads the catalog as that user too. The gateway hands Trino
 the user's verified token, replacing any the browser sent, and Trino
@@ -298,11 +301,16 @@ conditions:
 
 If either condition broke, a definer view's body would run with its owner's
 grants for every reader, and the owner is only a name the view records:
-anyone who can write the view can set it to any user. Today nothing else
-stops that run: the warehouse's OPA policy (above) does not yet treat a
-definer view's run differently from any other query. A second layer is
-planned, not built: that policy is to refuse a definer view's run outright,
-whatever Polaris answers.
+anyone who can write the view can set it to any user. So the warehouse's
+OPA policy (above) refuses that run itself, whatever Polaris answers. Trino
+starts a definer view's body under the owner's name with no token, and
+when the reader is not the owner it checks the body's reads as the owner
+creating a view that reads them; the policy refuses every such check that
+carries no token. It never reads the owner the view records, so a forged
+owner changes nothing. A view whose body reads no table at all (`SELECT
+1`) has nothing to refuse and returns its constant. The owner's own reads
+of their definer view are not refused by the policy: they are the
+owner's, under the owner's own token.
 
 The `sql-access` journey reads Polaris's own access log to check that each
 call a user's query makes on the journey's tables reaches Polaris under that
@@ -420,6 +428,102 @@ which types the expression against the table's columns without planning
 or running the query, and `WHERE false` guards it should it ever run. The
 token goes to that coordinator and nowhere else. Nothing new crosses to
 the control plane for any of this.
+
+The warehouses enforce the rules. Each coordinator's OPA sidecar holds
+its catalog's rules in memory and gets them from the verifier as an OPA
+bundle, on a port of the verifier's own that no Ingress routes to. It
+keeps one request open, and the verifier answers as soon as the rules
+change, so a saved rule reaches Trino within about a second, with no
+restart. The verifier reads the store at most once a second per replica,
+however many warehouses there are, and keeps serving the rules it last
+read if Postgres is down. Each coordinator proves which pod it is: it
+presents a ServiceAccount token that Kubernetes issues for that pod alone,
+for this purpose alone, valid for at most ten minutes and rotated by the
+kubelet, mounted only into the OPA container. The verifier asks your
+cluster's API server to check each token (a TokenReview) and accepts only
+a token of the warehouses' own ServiceAccount, `allodium-warehouse`,
+bound to a running pod. That ServiceAccount holds no permissions, and no
+Spark or tool pod can run as it. To ask, the verifier has a token of its
+own, mounted into it and not into Envoy, a cluster role that allows
+creating TokenReviews and nothing else, and egress to the API server's
+addresses (`api_server_cidrs`). No shared secret is involved. With the
+namespace lockdown on, a NetworkPolicy also admits only warehouse
+coordinators to the port. Every warehouse queries the same catalog, so
+each gets exactly that catalog's rules. The `sha-256-query-local` mask is
+salted per query from a key derived from a secret that only the verifier
+holds, not from any credential.
+
+The rules fail closed. A coordinator that has never loaded them is not
+Ready, and its policy refuses every query until it has them; so does one
+whose agent was installed without the setting that points it at the
+verifier, and a verifier without its rule store refuses to serve any
+rules rather than serve none. The verifier re-issues the rules every 20
+seconds, each copy valid for 60: a coordinator that loses the verifier
+keeps working on tables without rules, and refuses every query on a table
+with rules once its copy is a minute old. A stored rule that no longer
+parses makes its table refuse every query, never serve it unfiltered.
+Postgres, the verifier or the API server being down never opens
+anything, and browser traffic depends on none of them.
+
+Trino applies the rules as each query's user. A table's row filters that
+apply to the user are combined with OR into one filter: one for all
+readers applies to everyone, and one for groups applies to members of any
+of them, read from the token's `groups`, only from a token whose
+`preferred_username` is the query's user and whose signature uses one of
+the accepted algorithms. A user to whom none applies sees no rows. A
+filter that is exactly `true` for a user (a group the rule leaves
+unrestricted, such as your pipelines) means no filter at all for that
+user, so they can also update and merge into the table, which Trino
+refuses on a filtered table. A column's mask applies unless the user is in
+one of its exempt groups. The filter sees the column's original values
+and the mask applies afterwards, as the Iceberg specification requires. A
+filter that reads another table, such as an entitlements table, reads it
+with the user's own token, so each reader needs a Polaris grant on it, and
+Trino lets the user read that table directly too: give it a filter of its
+own (`user_email = current_user`), so that each reader sees only their
+own entitlement rows. Write such a filter as a correlated `EXISTS (SELECT
+1 FROM entitlements e WHERE e.region = orders.region AND e.user_email =
+current_user)`. The rules API refuses `IN (SELECT …)` and the other
+quantified subqueries: Trino plans them as a semi-join and runs a reader's
+own conditions below it, on the rows the filter hides, so a condition
+that fails, such as a cast, can show a hidden row's value in its error.
+The policy also refuses the session property `allow_unsafe_pushdown`,
+which would turn off the guard that keeps such conditions above the
+filter's join. The nine standard Iceberg masks are written as Trino SQL
+from the column's current type; a mask that no longer fits its column's
+type fails the query. A table with rules has its Iceberg metadata tables
+(`orders$files`, `orders$partitions` and the rest) refused, since they
+carry partition values and per-file column bounds no filter or mask
+reaches, and Iceberg's `table_changes` table function is refused while the
+catalog has any rules. Rules are attached to names, so Trino refuses
+renaming a table that has rules, renaming another table onto such a name,
+renaming a column of a table with masks, and renaming a schema that holds
+a table with rules.
+
+What the rules promise is which rows and values a query returns. They
+are not a barrier against a reader who writes SQL to probe the rows they
+hide. Trino may evaluate a reader's own conditions on rows a filter hides
+before the filter removes them, and a condition that fails there, such as
+a cast of a hidden value or a division that is zero only for it, shows that
+value in its error, or answers yes or no about it. The rules API's
+refusal of `IN (SELECT …)` and the policy's refusal of
+`allow_unsafe_pushdown` close the simplest of these, but a reader who
+pins the filter's own key in their query (`WHERE region = 'EU' AND …`)
+still gets their condition evaluated on the rows of that key: measured
+on Trino 484, and a Trino behaviour we don't patch. We test these probes
+on every Trino version we ship and record what they reveal, so a change
+either way shows up. A value that must stay hidden even from such probing
+needs a column mask as well: every condition a reader writes sees the
+mask's output, never the stored value. Timing and statistics are not
+covered either: `SHOW STATS` and `EXPLAIN` show table-wide statistics, and
+the filter and mask SQL itself, to anyone who may read the table, so treat
+a rule's text as visible to the readers it governs. The rules
+are enforced by the warehouses only. A Spark Connect cluster reads tables
+with the Spark principal and a bucket-wide key, and anyone whose Polaris
+grants let them load a table can read its files directly with the
+credentials Polaris vends: neither applies a row filter or a mask. A rule
+restricts what Trino returns; the Polaris grant still decides who may read
+the table at all.
 
 Spark runs your users' code, so it gets no way around the gateway either.
 A Spark Connect driver starts its own executor pods, and that is the only

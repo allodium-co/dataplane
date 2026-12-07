@@ -82,8 +82,10 @@ networkPolicy:
   # API access — this is by design (T4: namespace-scoped Role, no ClusterRole).
   # The Polaris bootstrap Job and Spark Connect drivers get the same reach: a
   # driver runs in client mode and starts its own executor pods, within its
-  # Role and the Spark admission policy (templates/networkpolicies.yaml #7,
-  # #8, #8b).
+  # Role and the Spark admission policy. So does the auth gateway, whose
+  # verifier only creates TokenReviews, to identify the warehouses that poll
+  # it for the access rules (templates/networkpolicies.yaml #7, #8, #8b,
+  # #8c).
   # Calico enforces egress against the POST-DNAT apiserver endpoint, so this must
   # list the API server endpoint's own addresses, each as /32 (IPv4) or /128
   # (IPv6) — the control-plane node in kind — not the Service ClusterIP and not
@@ -96,10 +98,12 @@ networkPolicy:
   # interfaces), never one shared with nodes or other workloads.
   # On Cilium with the API server on the cluster's nodes, set Cilium's
   # policy-cidr-match-mode to include nodes, or its CIDR rules skip node
-  # addresses and all three are denied the API server (see the module
+  # addresses and all of them are denied the API server (see the module
   # README's "Network policies").
-  # Leave cidrs empty to disable the rules (the agent, the bootstrap Job and
-  # Spark drivers are then blocked from the API).
+  # Leave cidrs empty to disable the rules (the agent, the bootstrap Job,
+  # Spark drivers and the gateway are then blocked from the API, and
+  # warehouses refuse the queries they cannot check against current access
+  # rules).
   apiServer:
     cidrs: []
     ports:

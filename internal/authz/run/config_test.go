@@ -749,3 +749,213 @@ func TestLoadConfigRulesErrors(t *testing.T) {
 		})
 	}
 }
+
+const (
+	testSaltKeyFile       = "/etc/authz/rule-bundle/salt-plugh" //nolint:gosec // a mount path, not a credential value
+	testBundleSA          = "system:serviceaccount:acme-compute:allodium-warehouse"
+	testBundleAudience    = "allodium-rule-bundle"
+	testKubernetesAPIBase = "https://10.96.0.1:443"
+)
+
+func ruleBundleEnv() map[string]string {
+	env := baseEnv()
+	env["AUTHZ_RULE_BUNDLE_ADDR"] = " :9196 "
+	env["AUTHZ_RULE_BUNDLE_CATALOG"] = " lakehouse "
+	env["AUTHZ_RULE_BUNDLE_SALT_KEY_FILE"] = testSaltKeyFile
+	env["AUTHZ_RULE_BUNDLE_AUDIENCE"] = testBundleAudience
+	env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = " " + testBundleSA + " "
+	env["KUBERNETES_SERVICE_HOST"] = "10.96.0.1"
+	env["KUBERNETES_SERVICE_PORT"] = "443"
+	return env
+}
+
+func TestLoadConfigRuleBundle(t *testing.T) {
+	t.Run("none set disables it", func(t *testing.T) {
+		env := baseEnv()
+		env["KUBERNETES_SERVICE_HOST"] = "10.96.0.1"
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.RuleBundle.Enabled() || cfg.RuleBundle != (RuleBundleConfig{}) {
+			t.Fatalf("rule bundle = %+v, want zero", cfg.RuleBundle)
+		}
+	})
+	t.Run("all set enable it", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(ruleBundleEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := RuleBundleConfig{ //nolint:gosec // mount paths, not credential values
+			Addr: ":9196", Catalog: "lakehouse", SaltKeyFile: testSaltKeyFile,
+			Audience: testBundleAudience, ServiceAccount: testBundleSA,
+			APIServer:    testKubernetesAPIBase,
+			APICAFile:    "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+			APITokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		}
+		if cfg.RuleBundle != want || !cfg.RuleBundle.Enabled() {
+			t.Fatalf("rule bundle = %+v, want %+v", cfg.RuleBundle, want)
+		}
+	})
+	t.Run("beside the rules API", func(t *testing.T) {
+		env := rulesEnv()
+		for k, v := range ruleBundleEnv() {
+			env[k] = v
+		}
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil || !cfg.RuleBundle.Enabled() || !cfg.Rules.Enabled() {
+			t.Fatalf("rule bundle = %+v, rules = %+v, %v", cfg.RuleBundle, cfg.Rules, err)
+		}
+	})
+	t.Run("an IPv6 API server", func(t *testing.T) {
+		env := ruleBundleEnv()
+		env["KUBERNETES_SERVICE_HOST"] = "fd00:10:96::1"
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil || cfg.RuleBundle.APIServer != "https://[fd00:10:96::1]:443" {
+			t.Fatalf("API server = %q, %v", cfg.RuleBundle.APIServer, err)
+		}
+	})
+}
+
+func TestLoadConfigRuleBundleErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want []string
+	}{
+		{
+			name: "only the address",
+			edit: func(env map[string]string) {
+				for _, k := range []string{"AUTHZ_RULE_BUNDLE_CATALOG", "AUTHZ_RULE_BUNDLE_SALT_KEY_FILE", "AUTHZ_RULE_BUNDLE_AUDIENCE", "AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"} {
+					delete(env, k)
+				}
+			},
+			want: []string{"the rule bundle needs AUTHZ_RULE_BUNDLE_ADDR, AUTHZ_RULE_BUNDLE_CATALOG, AUTHZ_RULE_BUNDLE_SALT_KEY_FILE, " +
+				"AUTHZ_RULE_BUNDLE_AUDIENCE, AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT together; missing AUTHZ_RULE_BUNDLE_CATALOG, " +
+				"AUTHZ_RULE_BUNDLE_SALT_KEY_FILE, AUTHZ_RULE_BUNDLE_AUDIENCE, AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "no salt key file",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RULE_BUNDLE_SALT_KEY_FILE") },
+			want: []string{"missing AUTHZ_RULE_BUNDLE_SALT_KEY_FILE"},
+		},
+		{
+			name: "no audience",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RULE_BUNDLE_AUDIENCE") },
+			want: []string{"missing AUTHZ_RULE_BUNDLE_AUDIENCE"},
+		},
+		{
+			name: "no service account",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT") },
+			want: []string{"missing AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "a blank catalog",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_CATALOG"] = "  " },
+			want: []string{"missing AUTHZ_RULE_BUNDLE_CATALOG"},
+		},
+		{
+			name: "a catalog with a control character",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_CATALOG"] = "lake\x1fhouse" },
+			want: []string{"AUTHZ_RULE_BUNDLE_CATALOG must be a catalog name without control characters"},
+		},
+		{
+			name: "an audience with a control character",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_AUDIENCE"] = "allodium\x00rule-bundle" },
+			want: []string{"AUTHZ_RULE_BUNDLE_AUDIENCE must be an audience without control characters"},
+		},
+		{
+			name: "an address without a port",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_ADDR"] = "gateway-rules" },
+			want: []string{`AUTHZ_RULE_BUNDLE_ADDR: "gateway-rules" is not host:port`},
+		},
+		{
+			name: "the bare ServiceAccount name",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = "allodium-warehouse" },
+			want: []string{`AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT: "allodium-warehouse" is not system:serviceaccount:<namespace>:<name>`},
+		},
+		{
+			name: "no namespace",
+			edit: func(env map[string]string) {
+				env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = "system:serviceaccount::allodium-warehouse"
+			},
+			want: []string{"AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "an upper-case namespace",
+			edit: func(env map[string]string) {
+				env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = "system:serviceaccount:Acme:allodium-warehouse"
+			},
+			want: []string{"AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "a namespace past 63 characters",
+			edit: func(env map[string]string) {
+				env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = "system:serviceaccount:" + strings.Repeat("a", 64) + ":allodium-warehouse"
+			},
+			want: []string{"AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "a name past 253 characters",
+			edit: func(env map[string]string) {
+				env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = "system:serviceaccount:acme:" + strings.Repeat("a", 254)
+			},
+			want: []string{"AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "a user, not a ServiceAccount",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = "system:node:worker-1" },
+			want: []string{"AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "a fourth part",
+			edit: func(env map[string]string) { env["AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"] = testBundleSA + ":extra" },
+			want: []string{"AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"},
+		},
+		{
+			name: "outside a pod",
+			edit: func(env map[string]string) {
+				delete(env, "KUBERNETES_SERVICE_HOST")
+				delete(env, "KUBERNETES_SERVICE_PORT")
+			},
+			want: []string{"needs KUBERNETES_SERVICE_HOST, KUBERNETES_SERVICE_PORT, which every pod has; missing KUBERNETES_SERVICE_HOST, KUBERNETES_SERVICE_PORT"},
+		},
+		{
+			name: "a bad API server port",
+			edit: func(env map[string]string) { env["KUBERNETES_SERVICE_PORT"] = "https" },
+			want: []string{`KUBERNETES_SERVICE_PORT: "https" is not a TCP port`},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := ruleBundleEnv()
+			tc.edit(env)
+			_, err := LoadConfig(getenvFrom(env))
+			if err == nil {
+				t.Fatal("LoadConfig succeeded")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+			if strings.Contains(err.Error(), "salt-plugh") {
+				t.Errorf("error %q names the salt key file's path", err)
+			}
+		})
+	}
+}
+
+// The ServiceAccount names Kubernetes accepts are accepted.
+func TestValidateServiceAccount(t *testing.T) {
+	for _, sa := range []string{
+		testBundleSA,
+		"system:serviceaccount:a:b",
+		"system:serviceaccount:ns-1:sa.with.dots",
+		"system:serviceaccount:" + strings.Repeat("a", 63) + ":" + strings.Repeat("b", 253),
+	} {
+		if err := validateServiceAccount(sa); err != nil {
+			t.Errorf("%q: %v", sa, err)
+		}
+	}
+}

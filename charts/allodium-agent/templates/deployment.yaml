@@ -276,6 +276,16 @@ spec:
             # which the agent reads to stop idle tool sessions.
             - name: GATEWAY_ACTIVITY_PORT
               value: {{ .Values.gatewayActivityPort | quote }}
+            # Where coordinators' OPA sidecars poll the gateway's verifier for
+            # the access rules, and the ServiceAccount coordinators run as,
+            # whose projected token the sidecar presents. Both or neither.
+            # Names only: the kubelet issues the token into each
+            # coordinator's OPA container; the agent never reads it or the
+            # rules.
+            - name: TRINO_RULE_BUNDLE_URL
+              value: {{ required "compute.trinoRuleBundle.url must name the gateway's rule bundle Service when gatewayDomain is set" .Values.compute.trinoRuleBundle.url | quote }}
+            - name: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT
+              value: {{ required "compute.trinoRuleBundle.serviceAccount must name the ServiceAccount warehouse coordinators run as when gatewayDomain is set" .Values.compute.trinoRuleBundle.serviceAccount | quote }}
             {{- end }}
             # The one origin the gateway's CORS policy admits; required once
             # GATEWAY_DOMAIN is set.

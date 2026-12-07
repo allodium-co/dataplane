@@ -11,6 +11,7 @@ package bootstrap
 
 import (
 	"fmt"
+	"log/slog"
 	"net/url"
 	"slices"
 	"strconv"
@@ -99,6 +100,12 @@ func LoadConfig(getenv func(string) string, readFile func(string) ([]byte, error
 
 	executorCfg, err := loadExecutorConfig(getenv)
 	if err != nil {
+		return Config{}, err
+	}
+	// Where coordinators' OPA sidecars pull the access rules from. Only the
+	// URL and the coordinators' ServiceAccount name travel; the kubelet
+	// issues the sidecar's token, and the agent never reads it or the rules.
+	if executorCfg.TrinoRuleBundle, err = loadTrinoRuleBundle(getenv); err != nil {
 		return Config{}, err
 	}
 	executorCfg.Namespace = cfg.K8sNamespace
@@ -516,6 +523,85 @@ func envSecretNames(getenv func(string) string, key string) ([]string, error) {
 		names = append(names, n)
 	}
 	return names, nil
+}
+
+// The env vars naming the rule bundle the coordinators' OPA sidecars pull,
+// which the chart renders together from one set of values.
+const (
+	trinoRuleBundleURLEnv            = "TRINO_RULE_BUNDLE_URL"
+	trinoRuleBundleServiceAccountEnv = "TRINO_RULE_BUNDLE_SERVICE_ACCOUNT"
+)
+
+// loadTrinoRuleBundle reads the rule bundle's URL and the ServiceAccount
+// coordinators run as, whose projected token their sidecars present there.
+// Both unset is not configured. Only one of them set fails startup naming
+// the missing one, since a sidecar without its URL or token could never load
+// the rules and every warehouse would refuse all queries. So does a URL that
+// is not an absolute http or https URL, or a name that is not a
+// ServiceAccount name, each of which would otherwise surface only as
+// coordinators that never get Ready or are never created.
+func loadTrinoRuleBundle(getenv func(string) string) (executor.TrinoRuleBundle, error) {
+	b := executor.TrinoRuleBundle{
+		URL:            getenv(trinoRuleBundleURLEnv),
+		ServiceAccount: getenv(trinoRuleBundleServiceAccountEnv),
+	}
+	if b == (executor.TrinoRuleBundle{}) {
+		return b, nil
+	}
+	if err := requireRuleBundleEnv(b); err != nil {
+		return executor.TrinoRuleBundle{}, err
+	}
+	if err := validateRuleBundle(getenv, b); err != nil {
+		return executor.TrinoRuleBundle{}, err
+	}
+	return b, nil
+}
+
+// requireRuleBundleEnv fails naming each of the rule bundle's env vars that
+// is unset while another one is set.
+func requireRuleBundleEnv(b executor.TrinoRuleBundle) error {
+	var missing []string
+	for key, v := range map[string]string{
+		trinoRuleBundleURLEnv:            b.URL,
+		trinoRuleBundleServiceAccountEnv: b.ServiceAccount,
+	} {
+		if v == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	slices.Sort(missing)
+	return fmt.Errorf("required env var not set: %s (the rule bundle needs %s and %s together)",
+		strings.Join(missing, ", "), trinoRuleBundleURLEnv, trinoRuleBundleServiceAccountEnv)
+}
+
+// validateRuleBundle checks a fully set rule bundle's two values. A
+// ServiceAccount name is a DNS-1123 subdomain, as the API server validates
+// it.
+func validateRuleBundle(getenv func(string) string, b executor.TrinoRuleBundle) error {
+	if _, err := envHTTPURL(getenv, trinoRuleBundleURLEnv); err != nil {
+		return err
+	}
+	if errs := validation.IsDNS1123Subdomain(b.ServiceAccount); len(errs) > 0 {
+		return fmt.Errorf("invalid env var %s: %q is not a ServiceAccount name: %s",
+			trinoRuleBundleServiceAccountEnv, b.ServiceAccount, strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// warnRuleBundleUnset logs, once at start, that with no rule bundle
+// configured every warehouse refuses every query: the policy requires the
+// access rules, and coordinators rendered without a bundle source have none
+// to load. It is not a start-up error, so an agent without rules still
+// reconciles everything else.
+func warnRuleBundleUnset(log *slog.Logger, b executor.TrinoRuleBundle) {
+	if b != (executor.TrinoRuleBundle{}) {
+		return
+	}
+	log.Warn("rule bundle not configured: every warehouse coordinator will refuse every query, because the access policy requires rules and coordinators have nowhere to load them from",
+		"set", trinoRuleBundleURLEnv+" and "+trinoRuleBundleServiceAccountEnv)
 }
 
 // queryLogURLs are the two in-cluster query-log URLs the agent hands on: the

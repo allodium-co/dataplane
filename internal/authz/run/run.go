@@ -22,6 +22,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
+	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore/ruleadapter"
 	"github.com/allodium-co/dataplane/internal/authz/toolstore"
@@ -46,6 +47,7 @@ var (
 	_ ruleapp.Store               = (*ruleadapter.Rules)(nil)
 	_ ruleapp.DryRunner           = (*trinodryrun.Runner)(nil)
 	_ ruleapp.DryRunner           = noDryRun{}
+	_ rulebundle.Source           = (*rulestore.Store)(nil)
 )
 
 // identityStore is the Polaris client as an app.IdentityStore.
@@ -135,6 +137,20 @@ const (
 	activityWriteTimeout   = 10 * time.Second
 	activityIdleTimeout    = 60 * time.Second
 	activityMaxHeaderBytes = 8 << 10
+
+	// The rule bundle's clients are the warehouses' policy sidecars, long
+	// polling with a bodiless GET that is held for up to rulebundle.MaxWait
+	// and answered from memory, after at most one bounded TokenReview.
+	// ruleBundleTimeout outlasts the longest hold and a review, and cancels
+	// a request past them; the write timeout outlasts it in turn, so even
+	// that request's 503 is written rather than its connection dropped. The
+	// read timeout bounds only reading the request: a held request's
+	// context outlives it.
+	ruleBundleTimeout        = rulebundle.MaxWait + 15*time.Second
+	ruleBundleReadTimeout    = 5 * time.Second
+	ruleBundleWriteTimeout   = ruleBundleTimeout + 5*time.Second
+	ruleBundleIdleTimeout    = 60 * time.Second
+	ruleBundleMaxHeaderBytes = 8 << 10
 )
 
 // Main is cmd/authz's whole job after signal setup: load the config, run
@@ -164,10 +180,14 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // reachable either, and /readyz ignores it: its outage denies catalog
 // requests and fails the catalog list, groups and tool sign-in codes only,
 // and must not take warehouse routes out of service. The same holds for the
-// IdP's token endpoint and the kernel IdP route, and for Postgres when the
-// rules API is enabled: it is never dialled to start or to be ready, and its
-// outage fails rules requests only, with 503, since the verifier is the
-// ext_authz of every browser request.
+// IdP's token endpoint and the kernel IdP route, for Postgres when the
+// rules API is enabled, and for the Kubernetes API when the rule bundle is:
+// neither is waited for to start or to be ready, since the verifier is the
+// ext_authz of every browser request. A Postgres outage fails rules
+// requests with 503 and leaves the rule bundle serving the last rules it
+// read, and a Kubernetes API outage fails only bundle requests from
+// warehouses not recently checked, with 503. An unusable rule bundle salt
+// key file stops it from starting.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -182,12 +202,12 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	catalogs, closeRules, err := newCatalogs(checker, keys, cfg)
+	ruleStore, closeRules, err := openRuleStore(cfg.Rules)
 	if err != nil {
 		return err
 	}
 	defer closeRules()
-	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
+	ep, err := newEndpoints(cfg, checker, keys, ruleStore)
 	if err != nil {
 		return err
 	}
@@ -197,7 +217,34 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	keys.Start(ctx)
 	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
-	return serve(ctx, ls, checker, keys, stores.replay, catalogs, kernelIdP, activityapi.NewHandler(checker))
+	defer ep.bundle.start(ctx)()
+	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activityapi.NewHandler(checker), ep.bundle.handler)
+}
+
+// endpoints are the HTTP handlers that are each served only when
+// configured: nil, or a zero ruleBundle, when off.
+type endpoints struct {
+	catalogs, kernelIdP http.Handler
+	bundle              ruleBundle
+}
+
+// newEndpoints builds the catalog list, the kernel IdP route and the rule
+// bundle, each as cfg configures it, sharing checker, keys and the rule
+// store.
+func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStore *rulestore.Store) (endpoints, error) {
+	catalogs, err := newCatalogs(checker, keys, cfg, ruleStore)
+	if err != nil {
+		return endpoints{}, err
+	}
+	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
+	if err != nil {
+		return endpoints{}, err
+	}
+	bundle, err := newRuleBundle(cfg.RuleBundle, ruleStore)
+	if err != nil {
+		return endpoints{}, err
+	}
+	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle}, nil
 }
 
 // valkeyStores are the replay store and the tool session store, on the
@@ -229,31 +276,22 @@ func newValkeyStores(cfg Config) (valkeyStores, error) {
 
 // newCatalogs builds the verifier for the gateway's own endpoints and, on
 // it, the handler enableIdentitySync returns: the catalog list, the groups
-// endpoint, the tool sign-in code endpoint and the rules API, or nil
-// without the sync. The returned close releases the rule store's
-// connections; it is safe to call when the rules API is off.
-func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config) (http.Handler, func(), error) {
+// endpoint, the tool sign-in code endpoint and, when store is not nil, the
+// rules API, or nil without the sync.
+func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config, store *rulestore.Store) (http.Handler, error) {
 	tokens, err := catalogapi.NewVerifier(keys, cfg.Policy, nil)
 	if err != nil {
-		return nil, nil, err
-	}
-	store, closeStore, err := openRuleStore(cfg.Rules)
-	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
-	h, err := enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: store})
-	if err != nil {
-		closeStore()
-		return nil, nil, err
-	}
-	return h, closeStore, nil
+	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: rulesAPIStore(store)})
 }
 
 // openRuleStore opens the rule store when cfg enables the rules API, and
-// returns no store and a close that does nothing otherwise. Opening never
-// dials Postgres: the pool connects on the first rules request.
-func openRuleStore(cfg RulesConfig) (ruleapp.Store, func(), error) {
+// returns no store and a close that does nothing otherwise. The rules API
+// and the rule bundle share it, and so its few connections. Opening never
+// dials Postgres: the pool connects on the first request that reads it.
+func openRuleStore(cfg RulesConfig) (*rulestore.Store, func(), error) {
 	if !cfg.Enabled() {
 		return nil, func() {}, nil
 	}
@@ -261,7 +299,73 @@ func openRuleStore(cfg RulesConfig) (ruleapp.Store, func(), error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("rules API store (AUTHZ_RULES_DB_*): %w", err)
 	}
-	return ruleadapter.New(s), s.Close, nil
+	return s, s.Close, nil
+}
+
+// rulesAPIStore is the rules API's view of s, nil when there is no store,
+// so the API stays off rather than wrapping a nil store.
+func rulesAPIStore(s *rulestore.Store) ruleapp.Store {
+	if s == nil {
+		return nil
+	}
+	return ruleadapter.New(s)
+}
+
+// ruleBundle is the rule bundle's handler and the cache behind it; both
+// are nil when the bundle is off, and the cache when there is no rule
+// store.
+type ruleBundle struct {
+	handler http.Handler
+	cache   *rulebundle.Cache
+}
+
+// newRuleBundle builds the rule bundle when cfg enables it, reading the
+// salt key file, which must hold a secret. Without a rule store it refuses
+// every request: an empty bundle would tell the warehouses that no table
+// has rules. Nothing here reaches Postgres or the Kubernetes API.
+func newRuleBundle(cfg RuleBundleConfig, store *rulestore.Store) (ruleBundle, error) {
+	if !cfg.Enabled() {
+		return ruleBundle{}, nil
+	}
+	secret, err := rulebundle.ReadSaltSecret(cfg.SaltKeyFile)
+	if err != nil {
+		return ruleBundle{}, wrap("AUTHZ_RULE_BUNDLE_SALT_KEY_FILE", err)
+	}
+	var cache *rulebundle.Cache
+	if store != nil {
+		cache = rulebundle.NewCache(rulebundle.CacheConfig{Source: store, Catalog: cfg.Catalog, SaltKey: rulebundle.SaltKey(secret, cfg.Catalog)})
+		slog.Info("authz: rule bundle enabled", "catalog", cfg.Catalog)
+	} else {
+		slog.Error("authz: the rule bundle is enabled without the rule store (AUTHZ_RULES_DB_HOST): " +
+			"every bundle request is refused with 503, and the warehouses' policy refuses queries without a bundle")
+	}
+	auth := rulebundle.NewAuthenticator(rulebundle.NewReviewer(rulebundle.ReviewerConfig{
+		APIServer:      cfg.APIServer,
+		CAFile:         cfg.APICAFile,
+		TokenFile:      cfg.APITokenFile,
+		Audience:       cfg.Audience,
+		ServiceAccount: cfg.ServiceAccount,
+	}), rulebundle.AuthenticatorConfig{})
+	h := rulebundle.NewHandler(rulebundle.HandlerConfig{Cache: cache, Auth: auth})
+	return ruleBundle{handler: http.TimeoutHandler(h, ruleBundleTimeout, "rule bundle unavailable"), cache: cache}, nil
+}
+
+// start runs the cache's refresher until ctx is done or stop is called;
+// stop returns once it has. Without a cache there is nothing to run.
+func (b ruleBundle) start(ctx context.Context) (stop func()) {
+	if b.cache == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b.cache.Run(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // rulesSetup is the rules API's configuration and its store; store is nil
@@ -522,10 +626,10 @@ func gatewayAPI(catalogs, groups, signIn, rules http.Handler) http.Handler {
 }
 
 // listeners holds the bound ports. catalogs is nil when the catalog list is
-// not served, kernelIdP when the kernel IdP route is not; the tool session
-// activity is always served.
+// not served, kernelIdP when the kernel IdP route is not, ruleBundle when
+// the rule bundle is not; the tool session activity is always served.
 type listeners struct {
-	grpc, health, activity, catalogs, kernelIdP net.Listener
+	grpc, health, activity, catalogs, kernelIdP, ruleBundle net.Listener
 }
 
 // listen binds every port before anything is served, so a port conflict is
@@ -556,7 +660,22 @@ func listen(ctx context.Context, cfg Config) (listeners, error) {
 		closeAll(g, h, a, c)
 		return listeners{}, err
 	}
-	return listeners{grpc: g, health: h, activity: a, catalogs: c, kernelIdP: k}, nil
+	b, err := listenRuleBundle(ctx, lc, cfg.RuleBundle)
+	if err != nil {
+		closeAll(g, h, a, c, k)
+		return listeners{}, err
+	}
+	return listeners{grpc: g, health: h, activity: a, catalogs: c, kernelIdP: k, ruleBundle: b}, nil
+}
+
+// listenRuleBundle binds the rule bundle's port when it is enabled, and
+// returns nil otherwise.
+func listenRuleBundle(ctx context.Context, lc net.ListenConfig, cfg RuleBundleConfig) (net.Listener, error) {
+	if !cfg.Enabled() {
+		return nil, nil
+	}
+	b, err := lc.Listen(ctx, "tcp", cfg.Addr)
+	return b, wrap("AUTHZ_RULE_BUNDLE_ADDR", err)
 }
 
 // closeAll closes every listener in ls that was bound.
@@ -600,13 +719,13 @@ type pinger interface {
 
 // serve runs the ext_authz gRPC server, the health server, the tool
 // session activity server and, each when ls has its listener, the catalog
-// list server and the kernel IdP route until ctx is done or any server
-// fails, then shuts them all down. It returns the server failure, or nil
-// after a requested shutdown.
-func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs, kernelIdP, activity http.Handler) error {
+// list server, the kernel IdP route and the rule bundle until ctx is done
+// or any server fails, then shuts them all down. It returns the server
+// failure, or nil after a requested shutdown.
+func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs, kernelIdP, activity, ruleBundle http.Handler) error {
 	g := grpc.NewServer()
 	hs := extauthz.Register(g, extauthz.New(checker, slog.Default()))
-	servers := httpServers(ls, newHealthMux(keys, store), activity, catalogs, kernelIdP)
+	servers := httpServers(ls, newHealthMux(keys, store), activity, catalogs, kernelIdP, ruleBundle)
 
 	errc := make(chan error, 1+len(servers))
 	go func() { errc <- g.Serve(ls.grpc) }()
@@ -632,9 +751,9 @@ type httpServer struct {
 }
 
 // httpServers pairs the health and tool session activity handlers, and the
-// catalog list handler and the kernel IdP route each when ls has its
-// listener, with their listeners.
-func httpServers(ls listeners, health, activity, catalogs, kernelIdP http.Handler) []httpServer {
+// catalog list handler, the kernel IdP route and the rule bundle each when
+// ls has its listener, with their listeners.
+func httpServers(ls listeners, health, activity, catalogs, kernelIdP, ruleBundle http.Handler) []httpServer {
 	out := []httpServer{
 		{srv: newHTTPServer(health), ln: ls.health},
 		{srv: newActivityServer(activity), ln: ls.activity},
@@ -647,6 +766,10 @@ func httpServers(ls listeners, health, activity, catalogs, kernelIdP http.Handle
 	if ls.kernelIdP != nil {
 		out = append(out, httpServer{srv: newKernelIdPServer(kernelIdP), ln: ls.kernelIdP})
 		slog.Info("authz: serving the kernel IdP route", "addr", ls.kernelIdP.Addr().String())
+	}
+	if ls.ruleBundle != nil {
+		out = append(out, httpServer{srv: newRuleBundleServer(ruleBundle), ln: ls.ruleBundle})
+		slog.Info("authz: serving the rule bundle", "addr", ls.ruleBundle.Addr().String())
 	}
 	return out
 }
@@ -681,8 +804,21 @@ func newActivityServer(h http.Handler) *http.Server {
 	}
 }
 
-// shutdown drains in-flight checks, probes, activity reads, catalog lists
-// and token requests, stopping the gRPC server hard if the drain outlasts
+// newRuleBundleServer bounds every phase of a connection: it listens on the
+// pod network, where a NetworkPolicy, not this pod, decides who connects.
+func newRuleBundleServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       ruleBundleReadTimeout,
+		WriteTimeout:      ruleBundleWriteTimeout,
+		IdleTimeout:       ruleBundleIdleTimeout,
+		MaxHeaderBytes:    ruleBundleMaxHeaderBytes,
+	}
+}
+
+// shutdown drains in-flight checks, probes, activity reads, catalog lists,
+// token requests and bundle polls, stopping the gRPC server hard if the drain outlasts
 // shutdownTimeout.
 func shutdown(g *grpc.Server, servers []httpServer) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

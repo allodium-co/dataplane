@@ -219,6 +219,24 @@ compute:
   trinoInternalSecret:
     existingSecret: ""
     key: shared-secret
+  # Where each warehouse coordinator's OPA sidecar fetches the access rules,
+  # the catalog's row filters and column masks, which it then enforces, and
+  # how it proves it is a coordinator. url is the compute umbrella's
+  # gateway-rules Service, the verifier's rule bundle. serviceAccount is the
+  # account the agent runs coordinators as; it gives each OPA sidecar, and
+  # no other container, a projected token of it, which the verifier checks
+  # with a TokenReview. With rbac.create, templates/warehouse-serviceaccount.yaml
+  # creates it under this name, with no permissions; otherwise it must
+  # already exist, with no RBAC. It must differ from the Spark and agent
+  # accounts. The agent never reads the token or the rules. The verifier
+  # accepts the account only in the umbrella's release namespace, and the
+  # short Service name resolves only from it, so k8sNamespace must be that
+  # namespace, as on a module install. Passed to the agent only with
+  # gatewayDomain set, since only the gateway serves the rules; without it
+  # coordinators get no rules and refuse every query.
+  trinoRuleBundle:
+    url: http://gateway-rules:9196
+    serviceAccount: allodium-warehouse
   s3Region: "us-east-1"
   # vendedCredentials: how Trino warehouses read table files. true: warehouse
   # pods hold no object-store key; Trino asks Polaris for a credential scoped

@@ -4,7 +4,8 @@
 // catalog identity sync, the catalog list and the IdP groups and, when
 // configured, the rules API for a catalog's row filters and column masks,
 // the tool session activity the agent reads and, when configured, the tool
-// pods' route to the IdP's token endpoint. It is the testable body of
+// pods' route to the IdP's token endpoint and the rule bundle the
+// warehouses' policy sidecars enforce. It is the testable body of
 // cmd/authz, which go test never executes.
 package run
 
@@ -13,9 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
@@ -23,6 +26,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
+	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 	"github.com/allodium-co/dataplane/internal/authz/trinodryrun"
 )
@@ -84,6 +88,56 @@ type Config struct {
 	// Rules is the rules API; its zero value disables it. It runs only with
 	// the identity sync, whose Polaris client and listener it shares.
 	Rules RulesConfig
+
+	// RuleBundle serves one catalog's rules to the warehouses' policy
+	// sidecars; its zero value disables it. It reads the rules API's
+	// store: without one every bundle request is refused.
+	RuleBundle RuleBundleConfig
+}
+
+// ruleBundleVars must be set together to serve the rule bundle.
+var ruleBundleVars = []string{
+	"AUTHZ_RULE_BUNDLE_ADDR", "AUTHZ_RULE_BUNDLE_CATALOG", "AUTHZ_RULE_BUNDLE_SALT_KEY_FILE",
+	"AUTHZ_RULE_BUNDLE_AUDIENCE", "AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT",
+}
+
+// kubernetesVars are what the kubelet sets in every pod to reach the API
+// server; the rule bundle reviews warehouses' tokens there.
+var kubernetesVars = []string{"KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"}
+
+// RuleBundleConfig enables the rule bundle the warehouses' OPA sidecars
+// poll. Set all of ruleBundleVars, or none.
+type RuleBundleConfig struct {
+	// Addr listens on the pod network: its clients are the warehouse
+	// coordinators' sidecars, and the NetworkPolicy admits nothing else.
+	Addr string
+	// Catalog is the one Polaris catalog the warehouses query, whose rules
+	// the bundle holds. The request never names one.
+	Catalog string
+	// SaltKeyFile holds the secret the catalog's sha-256-query-local key
+	// is derived from. It is read once, at start-up, and must not be
+	// empty.
+	SaltKeyFile string
+	// Audience is the audience a warehouse's projected ServiceAccount token
+	// must be issued for, so a token minted for anything else is refused.
+	Audience string
+	// ServiceAccount is the warehouses' ServiceAccount as a username,
+	// system:serviceaccount:<namespace>:<name>. Only its tokens are
+	// accepted.
+	ServiceAccount string
+
+	// APIServer is the Kubernetes API's base URL, from kubernetesVars. The
+	// API server is not dialled until a bundle request needs a review.
+	APIServer string
+	// APICAFile and APITokenFile are the verifier's own ServiceAccount
+	// mount, at the kubelet's standard paths.
+	APICAFile    string
+	APITokenFile string
+}
+
+// Enabled reports whether the rule bundle is served.
+func (c RuleBundleConfig) Enabled() bool {
+	return c.Addr != "" && c.Catalog != "" && c.SaltKeyFile != "" && c.Audience != "" && c.ServiceAccount != ""
 }
 
 // rulesDBVars must be set together to enable the rules API.
@@ -203,6 +257,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		IdentitySync:   l.identitySync(),
 		KernelIdP:      l.kernelIdP(),
 		Rules:          l.rules(),
+		RuleBundle:     l.ruleBundle(),
 	}
 	l.check(validateKeySource(cfg))
 	l.check(validateRulesNeedSync(cfg))
@@ -345,6 +400,69 @@ func (l *loader) warehouses() (namespace, catalog string) {
 			strings.Join(warehouseVars, ", "), strings.Join(missing, ", ")))
 		return "", ""
 	}
+}
+
+// ruleBundle reads the rule bundle's settings: all of ruleBundleVars, or
+// none. No error names the salt key file's path, only its variable.
+func (l *loader) ruleBundle() RuleBundleConfig {
+	missing := l.missing(ruleBundleVars)
+	switch {
+	case len(missing) == len(ruleBundleVars):
+		return RuleBundleConfig{}
+	case len(missing) > 0:
+		l.check(fmt.Errorf("the rule bundle needs %s together; missing %s",
+			strings.Join(ruleBundleVars, ", "), strings.Join(missing, ", ")))
+		return RuleBundleConfig{}
+	}
+	c := RuleBundleConfig{
+		Addr:           l.hostPort("AUTHZ_RULE_BUNDLE_ADDR", ""),
+		Catalog:        l.get("AUTHZ_RULE_BUNDLE_CATALOG"),
+		SaltKeyFile:    l.get("AUTHZ_RULE_BUNDLE_SALT_KEY_FILE"),
+		Audience:       l.get("AUTHZ_RULE_BUNDLE_AUDIENCE"),
+		ServiceAccount: l.get("AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"),
+		APIServer:      l.apiServer(),
+		APICAFile:      rulebundle.DefaultAPICAFile,
+		APITokenFile:   rulebundle.DefaultAPITokenFile,
+	}
+	l.noControl("AUTHZ_RULE_BUNDLE_CATALOG", c.Catalog, "a catalog name")
+	l.noControl("AUTHZ_RULE_BUNDLE_AUDIENCE", c.Audience, "an audience")
+	l.check(wrap("AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT", validateServiceAccount(c.ServiceAccount)))
+	return c
+}
+
+// noControl reports value, of the variable name, when it holds a control
+// character.
+func (l *loader) noControl(name, value, what string) {
+	if strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		l.check(fmt.Errorf("%s must be %s without control characters", name, what))
+	}
+}
+
+// apiServer is the Kubernetes API's base URL from kubernetesVars, which the
+// kubelet sets in every pod.
+func (l *loader) apiServer() string {
+	if missing := l.missing(kubernetesVars); len(missing) > 0 {
+		l.check(fmt.Errorf("the rule bundle reviews warehouses' tokens with the Kubernetes API, and needs %s, which every pod has; missing %s",
+			strings.Join(kubernetesVars, ", "), strings.Join(missing, ", ")))
+		return ""
+	}
+	port := l.port("KUBERNETES_SERVICE_PORT", 0)
+	return "https://" + net.JoinHostPort(l.get("KUBERNETES_SERVICE_HOST"), strconv.Itoa(port))
+}
+
+// serviceAccountUser is a ServiceAccount's username: a DNS label namespace
+// and a DNS subdomain name, as Kubernetes names them.
+var serviceAccountUser = regexp.MustCompile(`^system:serviceaccount:([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?):([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$`)
+
+// validateServiceAccount requires a ServiceAccount's full username, so a
+// bare name, which would match no token, fails at start-up instead of
+// refusing every warehouse.
+func validateServiceAccount(user string) error {
+	m := serviceAccountUser.FindStringSubmatch(user)
+	if m == nil || len(m[3]) > 253 {
+		return fmt.Errorf("%q is not system:serviceaccount:<namespace>:<name>", user)
+	}
+	return nil
 }
 
 // onlyWithRules reports each of names that is set although the rules API is

@@ -380,11 +380,11 @@ func (c *Client) probe(ctx context.Context, op, catalog, bearer string, pathFor 
 }
 
 // maxTableMetadataBytes caps a loadTable response. Table metadata grows with
-// the table's schemas, partition specs, snapshot log and properties; asking
-// for snapshots=refs keeps only the referenced snapshots, which leaves a
-// long-lived table's metadata at a few hundred KiB. The cap leaves room for
-// far more and still bounds what one rules request can make the gateway
-// hold.
+// the table's schemas, partition specs, snapshots and properties: a table
+// whose old snapshots are expired stays well under a MiB, and the cap leaves
+// room for far more while still bounding what one rules request can make the
+// gateway hold. A table over it fails the request rather than being read in
+// part.
 const maxTableMetadataBytes = 8 << 20
 
 // TableSchema loads table of namespace in catalog through the Iceberg REST
@@ -428,8 +428,10 @@ func (c *Client) TableSchema(ctx context.Context, catalog string, namespace []st
 // namespaceSeparator joins a namespace's levels in an Iceberg REST path.
 const namespaceSeparator = "\x1f"
 
-// tablePath is the loadTable path of table, asking only for the snapshots
-// that refs name, or false when a name cannot be part of it.
+// tablePath is the loadTable path of table, or false when a name cannot be
+// part of it. It asks for the table as it is, all snapshots included: Polaris
+// 1.9.1 answers snapshots=refs with 400 ("Cannot set metadata location with
+// changes to table metadata") for any table with more than one snapshot.
 func tablePath(catalog string, namespace []string, table string) (string, bool) {
 	if len(namespace) == 0 || slices.ContainsFunc(namespace, func(l string) bool {
 		return l == "" || strings.Contains(l, namespaceSeparator)
@@ -442,7 +444,7 @@ func tablePath(catalog string, namespace []string, table string) (string, bool) 
 	if errors.Join(cerr, nerr, terr) != nil {
 		return "", false
 	}
-	return catalogAPIPath + "/" + cat + "/namespaces/" + ns + "/tables/" + tbl + "?snapshots=refs", true
+	return catalogAPIPath + "/" + cat + "/namespaces/" + ns + "/tables/" + tbl, true
 }
 
 // tableMetadata is the part of a loadTable response a schema is read from.

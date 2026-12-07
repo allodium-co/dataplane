@@ -1,8 +1,10 @@
 package bootstrap
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -782,6 +784,105 @@ func TestLoadConfig_SparkExecutorQuota(t *testing.T) {
 			}
 			if q.Pods != tt.wantPods || q.CPU.String() != tt.wantCPU || q.Memory.String() != tt.wantMemory {
 				t.Errorf("Executor.SparkExecutorQuota = {%d, %s, %s}, want {%d, %s, %s}", q.Pods, q.CPU.String(), q.Memory.String(), tt.wantPods, tt.wantCPU, tt.wantMemory)
+			}
+		})
+	}
+}
+
+// The rule bundle's URL and ServiceAccount are set together or not at all.
+// Both unset is not configured; only one of them set must stop the agent
+// naming the missing one, and so must a URL that is not an absolute http or
+// https URL and a name that is not a ServiceAccount name, since a sidecar
+// that cannot load the rules makes every warehouse refuse all queries.
+func TestLoadConfig_TrinoRuleBundle(t *testing.T) {
+	full := map[string]string{
+		"TRINO_RULE_BUNDLE_URL":             "http://gateway-rules:9196",
+		"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT": "allodium-warehouse",
+	}
+	with := func(overrides map[string]string) map[string]string {
+		env := maps.Clone(full)
+		maps.Copy(env, overrides)
+		return env
+	}
+	tests := []struct {
+		name    string
+		bundle  map[string]string
+		want    executor.TrinoRuleBundle
+		wantErr []string // what the error must name
+	}{
+		{name: "both unset is not configured", bundle: nil},
+		{name: "both set", bundle: full, want: executor.TrinoRuleBundle{URL: "http://gateway-rules:9196", ServiceAccount: "allodium-warehouse"}},
+		{name: "https url", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "https://rules.example:8443"}),
+			want: executor.TrinoRuleBundle{URL: "https://rules.example:8443", ServiceAccount: "allodium-warehouse"}},
+		{name: "dotted service account", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT": "warehouse.allodium"}),
+			want: executor.TrinoRuleBundle{URL: "http://gateway-rules:9196", ServiceAccount: "warehouse.allodium"}},
+		{name: "only the service account", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": ""}),
+			wantErr: []string{"not set: TRINO_RULE_BUNDLE_URL (", "TRINO_RULE_BUNDLE_SERVICE_ACCOUNT together"}},
+		{name: "only the url", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT": ""}),
+			wantErr: []string{"not set: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT ("}},
+		{name: "url without a scheme", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "gateway-rules:9196"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "url of another scheme", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "grpc://gateway-rules:9196"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "url without a host", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "http:///v1"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "relative url", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_URL": "/v1/rule-bundle"}), wantErr: []string{"TRINO_RULE_BUNDLE_URL"}},
+		{name: "upper-case service account", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT": "Allodium_Warehouse"}),
+			wantErr: []string{"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT:", "not a ServiceAccount name"}},
+		{name: "full service account username", bundle: with(map[string]string{"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT": "system:serviceaccount:ns:allodium-warehouse"}),
+			wantErr: []string{"TRINO_RULE_BUNDLE_SERVICE_ACCOUNT:"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			maps.Copy(env, tt.bundle)
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if len(tt.wantErr) > 0 {
+				for _, want := range tt.wantErr {
+					if err == nil || !strings.Contains(err.Error(), want) {
+						t.Fatalf("LoadConfig() error = %v, want one containing %q", err, want)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.TrinoRuleBundle != tt.want {
+				t.Errorf("Executor.TrinoRuleBundle = %+v, want %+v", cfg.Executor.TrinoRuleBundle, tt.want)
+			}
+		})
+	}
+}
+
+// An agent without a rule bundle starts, but says once, as a warning, that
+// every warehouse will refuse every query and which env vars fix it; with
+// one configured it says nothing.
+func TestWarnRuleBundleUnset(t *testing.T) {
+	tests := []struct {
+		name   string
+		bundle executor.TrinoRuleBundle
+		want   []string // what the log must contain; nil means no log at all
+	}{
+		{name: "unset warns", bundle: executor.TrinoRuleBundle{},
+			want: []string{"level=WARN", "refuse every query", "TRINO_RULE_BUNDLE_URL", "TRINO_RULE_BUNDLE_SERVICE_ACCOUNT"}},
+		{name: "configured is quiet", bundle: executor.TrinoRuleBundle{URL: "http://gateway-rules:9196", ServiceAccount: "allodium-warehouse"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			warnRuleBundleUnset(slog.New(slog.NewTextHandler(&buf, nil)), tt.bundle)
+			got := buf.String()
+			if tt.want == nil {
+				if got != "" {
+					t.Errorf("logged %q, want nothing", got)
+				}
+				return
+			}
+			if n := strings.Count(got, "\n"); n != 1 {
+				t.Errorf("logged %d lines, want one: %q", n, got)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("log %q lacks %q", got, w)
+				}
 			}
 		})
 	}

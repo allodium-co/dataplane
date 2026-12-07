@@ -32,9 +32,14 @@ allow if {
 }
 
 # The kubelet's readiness and liveness probes, on the diagnostic listener.
-# /health says only whether OPA is serving.
+# /health says only whether OPA is serving; /health?bundles says whether it
+# has also activated its bundles, which readiness asks when the access rules
+# arrive as one, so the coordinator takes no query before it has them. Both
+# answer with a status and nothing read from a document.
+health_params := [{}, {"bundles": [""]}]
+
 allow if {
 	input.method == "GET"
-	input.params == {}
+	input.params in health_params
 	input.path == ["health"]
 }

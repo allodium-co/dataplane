@@ -88,7 +88,7 @@ func TestLexAccepts(t *testing.T) {
 		{"lower-case binary string", "b = x'00ff'"},
 		{"identifier named x", "x = 1"},
 		{"identifier named u", "u = 1"},
-		{"subquery", "region IN (SELECT region FROM entitlements WHERE user_email = current_user)"},
+		{"subquery", "EXISTS (SELECT 1 FROM entitlements e WHERE e.region = orders.region AND e.user_email = current_user)"},
 		{"nested parentheses", "((a = 1) AND (b = 2)) OR (c = 3)"},
 		{"arithmetic and minus", "a - -1 > b * 2 / 3 % 4"},
 		{"exponent", "a > 1e-5 AND b < 2.5E+3"},

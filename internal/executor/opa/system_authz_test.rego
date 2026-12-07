@@ -20,6 +20,12 @@ test_health_probe_allowed if {
 	authz.allow with input as request("GET", ["health"])
 }
 
+# The readiness probe's /health?bundles: OPA parses a bare parameter as one
+# empty value.
+test_health_bundles_probe_allowed if {
+	authz.allow with input as object.union(request("GET", ["health"]), {"params": {"bundles": [""]}})
+}
+
 # --- Refused: anything else. ---
 
 test_decision_paths_refused_by_other_methods if {
@@ -75,8 +81,21 @@ test_reads_and_ad_hoc_queries_refused if {
 
 test_health_refused_otherwise if {
 	not authz.allow with input as request("POST", ["health"])
-	not authz.allow with input as object.union(request("GET", ["health"]), {"params": {"bundles": ["true"]}})
+	not authz.allow with input as request("POST", ["health"])
+		with input.params as {"bundles": [""]}
+	every params in [
+		{"bundles": ["true"]},
+		{"bundles": ["", ""]},
+		{"bundles": []},
+		{"bundles": [""], "x": [""]},
+		{"plugins": [""]},
+		{"bundles": [""], "plugins": [""]},
+		{"exclude-plugin": ["bundles"]},
+	] {
+		not authz.allow with input as object.union(request("GET", ["health"]), {"params": params})
+	}
 	not authz.allow with input as request("GET", ["health", "ready"])
+	not authz.allow with input as object.union(request("GET", ["health", "ready"]), {"params": {"bundles": [""]}})
 }
 
 test_empty_input_refused if {

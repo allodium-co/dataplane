@@ -42,6 +42,7 @@ func Main() int {
 		slog.Error("config: invalid", "err", err)
 		return 1
 	}
+	warnRuleBundleUnset(slog.Default(), cfg.Executor.TrinoRuleBundle)
 
 	if err := Run(ctx, cfg); err != nil {
 		return 1

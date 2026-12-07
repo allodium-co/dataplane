@@ -505,6 +505,7 @@ var ruleCodeStatuses = map[rules.Code]int{
 	rules.CodeInvalidRule:       http.StatusBadRequest,
 	rules.CodeInvalidExpression: http.StatusBadRequest,
 	rules.CodeUnknownMask:       http.StatusBadRequest,
+	rules.CodeUnsafeSubquery:    http.StatusBadRequest,
 	rules.CodeDuplicateMask:     http.StatusConflict,
 	rules.CodeUnknownColumn:     http.StatusUnprocessableEntity,
 	rules.CodeTypeMismatch:      http.StatusUnprocessableEntity,
@@ -545,11 +546,15 @@ func errorStatus(err error) (int, string) {
 // field and index named an unknown group. Nothing else from the request.
 func errorDetail(err error) string {
 	var parts []string
+	d := causeDetail(err)
 	var ie *ruleapp.IndexError
 	if errors.As(err, &ie) {
-		parts = append(parts, fmt.Sprintf("rules[%d]", ie.Index))
+		index := fmt.Sprintf("rules[%d]", ie.Index)
+		parts = append(parts, index)
+		// A document's rule errors already name their index.
+		d = strings.TrimPrefix(d, index+": ")
 	}
-	if d := causeDetail(err); d != "" {
+	if d != "" {
 		parts = append(parts, d)
 	}
 	return strings.Join(parts, ": ")
@@ -566,6 +571,19 @@ func causeDetail(err error) string {
 		return fmt.Sprintf("expected %s, got %s", mismatch.Expected, mismatch.Actual)
 	case errors.As(err, &group):
 		return fmt.Sprintf("%s[%d]", group.Field, group.Index)
+	case rules.CodeOf(err) == rules.CodeUnsafeSubquery:
+		// Fixed text and an offset, never the expression: it says how to
+		// rewrite the filter, which the caller needs to save it at all.
+		return ruleDetail(err)
+	}
+	return ""
+}
+
+// ruleDetail is a rules.Error's Detail.
+func ruleDetail(err error) string {
+	var e *rules.Error
+	if errors.As(err, &e) {
+		return e.Detail
 	}
 	return ""
 }
