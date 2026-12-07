@@ -31,6 +31,15 @@ type Config struct {
 	// Corresponds to the WORKSPACE_ID environment variable.
 	WorkspaceID string
 	SparkImage  string
+	// SparkEnabled is the install's switch between Spark and row and column
+	// rules: a data plane runs one or the other, never both, because every
+	// Spark cluster holds a storage key that opens the whole bucket. Off,
+	// every Spark cluster is refused and one already running is stopped. On,
+	// a cluster is only started once the gateway, which knows whether any
+	// rule exists, admits it. The zero value is off.
+	// Corresponds to the SPARK_ENABLED environment variable, where exactly
+	// "true" turns it on.
+	SparkEnabled bool
 	// SparkImagePullPolicy is the imagePullPolicy of the Spark driver and,
 	// through spark-defaults, of its executors. Empty means IfNotPresent.
 	SparkImagePullPolicy string
@@ -120,10 +129,20 @@ type Config struct {
 	S3Endpoint               string
 	S3Region                 string
 	// S3CredentialsSecret names the Secret in Namespace holding the object
-	// store's static credentials. The agent never reads it: Spark pods, and
-	// Trino pods when WarehouseVendedCredentials is off, get the keys through
-	// secretKeyRef env.
+	// store's static credentials for catalog-only Trino warehouses. The agent
+	// never reads it: Trino pods get the keys through secretKeyRef env when
+	// WarehouseVendedCredentials is off. Spark never gets this key.
 	S3CredentialsSecret S3CredentialsSecret
+	// SparkS3CredentialsSecret names the Secret in Namespace holding Spark's
+	// own object-store key, which only Spark drivers get, by secretKeyRef
+	// env. It is a key of its own so that retiring it, when Spark is
+	// switched off for rules, never touches the key the catalog and
+	// catalog-only warehouses read with. The agent never reads it. Spark
+	// cluster creation refuses to start without it.
+	// Corresponds to the SPARK_S3_CREDENTIALS_SECRET,
+	// SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY and
+	// SPARK_S3_CREDENTIALS_SECRET_KEY_KEY environment variables.
+	SparkS3CredentialsSecret S3CredentialsSecret
 	// WarehouseVendedCredentials selects how Trino warehouses read table
 	// files. On, warehouse pods hold no object-store key: Trino asks Polaris
 	// for storage credentials scoped to each table, so the querying user's
@@ -131,7 +150,8 @@ type Config struct {
 	// not needed to start a warehouse. Off (catalog-only), warehouses read
 	// files with the static key from S3CredentialsSecret, for object stores
 	// Polaris cannot vend credentials for; file reads are then not scoped to
-	// the user. Spark clusters use the static key either way.
+	// the user. Spark clusters use their own key, SparkS3CredentialsSecret,
+	// either way.
 	// Corresponds to the WAREHOUSE_VENDED_CREDENTIALS environment variable.
 	WarehouseVendedCredentials bool
 
@@ -251,8 +271,9 @@ type S3CredentialsSecret struct {
 	SecretKeyKey string
 }
 
-// The env vars the static object-store credentials reach Spark pods, and
-// catalog-only Trino pods, as. Both are what the AWS SDK's default chain reads.
+// The env vars the static object-store credentials reach Spark drivers and
+// catalog-only Trino pods as, each from its own Secret. Both are what the AWS
+// SDK's default chain reads.
 const (
 	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
 	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY" //nolint:gosec // an env var name, not a credential value
@@ -318,6 +339,10 @@ type Executor struct {
 	// latter runs in a pod the tenant's code runs in, so the client is
 	// newActivityClient's hardened one.
 	activity *http.Client
+	// admitSpark decides whether a Spark cluster may start now. Nil asks the
+	// gateway (gatewaySparkAdmission); only tests of what a start creates
+	// set it.
+	admitSpark func(context.Context) error
 }
 
 // clock is the current time on the agent's clock.
@@ -409,8 +434,9 @@ func (e *Executor) listDeploymentLabels(ctx context.Context, selector string) ([
 	return labels, nil
 }
 
-// checkS3CredentialsSecret refuses to start compute that reads the object store
-// with the static key when that key's Secret is not configured.
+// checkS3CredentialsSecret refuses to start a catalog-only warehouse, which
+// reads the object store with the static key, when that key's Secret is not
+// configured.
 func (e *Executor) checkS3CredentialsSecret() error {
 	if e.cfg.S3CredentialsSecret.Name == "" {
 		return errors.New("object-store credentials Secret not configured (S3_CREDENTIALS_SECRET)")
@@ -418,10 +444,30 @@ func (e *Executor) checkS3CredentialsSecret() error {
 	return nil
 }
 
-// s3CredentialEnv is the container env that reads the object-store
-// credentials from S3CredentialsSecret.
+// checkSparkS3CredentialsSecret refuses to start a Spark cluster when Spark's
+// own object-store key Secret is not configured. It never falls back to
+// S3CredentialsSecret.
+func (e *Executor) checkSparkS3CredentialsSecret() error {
+	if e.cfg.SparkS3CredentialsSecret.Name == "" {
+		return errors.New("spark object-store credentials Secret not configured (SPARK_S3_CREDENTIALS_SECRET)")
+	}
+	return nil
+}
+
+// s3CredentialEnv is the catalog-only Trino container env that reads the
+// object-store credentials from S3CredentialsSecret.
 func (e *Executor) s3CredentialEnv() []map[string]any {
-	ref := e.cfg.S3CredentialsSecret
+	return s3SecretEnv(e.cfg.S3CredentialsSecret)
+}
+
+// sparkS3CredentialEnv is the Spark driver env that reads Spark's own
+// object-store credentials from SparkS3CredentialsSecret.
+func (e *Executor) sparkS3CredentialEnv() []map[string]any {
+	return s3SecretEnv(e.cfg.SparkS3CredentialsSecret)
+}
+
+// s3SecretEnv is the container env that reads an object-store key from ref.
+func s3SecretEnv(ref S3CredentialsSecret) []map[string]any {
 	return []map[string]any{
 		secretKeyEnv(awsAccessKeyIDEnv, ref.Name, orDef(ref.AccessKeyKey, "access-key")),
 		secretKeyEnv(awsSecretAccessKeyEnv, ref.Name, orDef(ref.SecretKeyKey, "secret-key")),

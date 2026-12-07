@@ -22,7 +22,7 @@ import (
 // no networkpolicies access, so any such call would fail with 403.
 func TestSparkCluster_NoNetworkPolicyCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(Config{Namespace: "ns", SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", SparkExecutorPriorityClass: "allodium-spark-executor", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}, fake)
+	e := admitted(newWithClient(Config{Namespace: "ns", SparkEnabled: true, SparkImage: "spark:test", SparkServiceAccount: "spark-sa", SparkExecutorServiceAccount: "spark-executor", SparkExecutorPriorityClass: "allodium-spark-executor", SparkS3CredentialsSecret: testSparkS3Creds, CatalogCredentialsSecret: testCatalogCreds}, fake))
 
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"}); err != nil {
 		t.Fatalf("EnsureSparkClusterRunning: %v", err)
@@ -120,6 +120,8 @@ func isolationTestExecutor() *Executor {
 		SparkExecutorServiceAccount: "spark-executor",
 		SparkExecutorPriorityClass:  isolationTestPriorityClass,
 		S3CredentialsSecret:         testS3Creds,
+		SparkEnabled:                true,
+		SparkS3CredentialsSecret:    testSparkS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 		CatalogName:                 "lakehouse",
 	})
@@ -330,7 +332,7 @@ func TestEnsureSparkClusterRunning_ExecutorPriorityClassRequired(t *testing.T) {
 	cfg.SparkExecutorPriorityClass = ""
 	e := newWithClient(cfg, fake)
 
-	err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+	err := admitted(e).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
 	if err == nil || !strings.Contains(err.Error(), "SPARK_EXECUTOR_PRIORITY_CLASS") {
 		t.Fatalf("want error naming SPARK_EXECUTOR_PRIORITY_CLASS, got %v", err)
 	}
@@ -363,13 +365,14 @@ func TestEnsureSparkClusterRunning_ExecutorServiceAccountRequired(t *testing.T) 
 			fake := &recordingK8s{}
 			e := newWithClient(Config{
 				Namespace:                   "ns",
+				SparkEnabled:                true,
 				SparkImage:                  "spark:test",
 				SparkServiceAccount:         tc.driverSA,
 				SparkExecutorServiceAccount: tc.executorSA,
 				SparkExecutorPriorityClass:  "allodium-spark-executor",
 			}, fake)
 
-			err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+			err := admitted(e).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
 			}
@@ -392,7 +395,7 @@ func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg.CatalogName = "lakehouse"
 			f := &fakeK8s{postDefault: http.StatusCreated}
-			if err := newWithClient(cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+			if err := admitted(newWithClient(cfg, f)).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
 				t.Fatal(err)
 			}
 			var sawCM, sawDep bool
@@ -404,7 +407,10 @@ func TestSparkCluster_S3CredentialsOnlyBySecretRef(t *testing.T) {
 					assertSparkConfigMapHasNoCredentials(t, body)
 				case strings.HasSuffix(f.posts[i], "/deployments"):
 					sawDep = true
-					assertS3SecretRefEnv(t, body, "spark-sc-12345")
+					assertS3SecretRefEnv(t, body, "spark-sc-12345", testSparkS3Creds)
+					if strings.Contains(string(body), `"name":"`+testS3Creds.Name+`"`) {
+						t.Errorf("the Spark Deployment references the catalog-only key Secret %s: %s", testS3Creds.Name, body)
+					}
 					assertSparkCredentialConf(t, body)
 				}
 			}
@@ -426,7 +432,7 @@ func TestSparkCluster_CatalogCredentialOnlyBySecretRef(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cfg.CatalogName = "lakehouse"
 			f := &fakeK8s{postDefault: http.StatusCreated}
-			if err := newWithClient(cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+			if err := admitted(newWithClient(cfg, f)).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
 				t.Fatal(err)
 			}
 			var sawDriver bool
@@ -459,7 +465,7 @@ func TestSparkCluster_CatalogCredentialOnlyBySecretRef(t *testing.T) {
 // ErrImageNeverPull.
 func TestSparkCluster_DriverPullsMissingImage(t *testing.T) {
 	f := &fakeK8s{postDefault: http.StatusCreated}
-	if err := newWithClient(isolationTestExecutor().cfg, f).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
+	if err := admitted(newWithClient(isolationTestExecutor().cfg, f)).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-12345678"}); err != nil {
 		t.Fatal(err)
 	}
 	for i, body := range f.postBodies {

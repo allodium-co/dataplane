@@ -1,6 +1,7 @@
 suite: polaris subchart in the umbrella
 templates:
   - charts/polaris/templates/*.yaml
+  - templates/polaris-validate.yaml
 tests:
   - it: turns the subchart's same-namespace policy off in the umbrella
     # It would admit every pod in the namespace alongside #14, and policies
@@ -34,3 +35,106 @@ tests:
       - hasDocuments:
           count: 1
         template: charts/polaris/templates/deployment.yaml
+
+  # --- The Spark principal follows the Spark switch ---------------------------
+
+  - it: removes the Spark principal with the umbrella's defaults
+    # Spark is off by default, so the bootstrap job keeps no Spark
+    # credential and removes the principal that manages all content.
+    template: charts/polaris/templates/job-bootstrap-catalog.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_CURRENT_CREDENTIAL
+          any: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_CLIENT_ID
+            value: spark
+
+  - it: renders with Spark off on both sides
+    set:
+      allodium-agent.enabled: true
+    template: templates/polaris-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: renders with Spark on on both sides
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.spark.enabled: true
+      polaris.spark.principal.enabled: true
+    template: templates/polaris-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: fails when Spark is on but the Spark principal is off
+    # Every Spark cluster would fail to load a table.
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.spark.enabled: true
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.spark.enabled is true but polaris.spark.principal.enabled is false"
+
+  - it: fails when the Spark principal is on but Spark is off
+    # A principal that manages all content would outlive the clusters, and
+    # the rules API refuses every rule while it exists.
+    set:
+      allodium-agent.enabled: true
+      polaris.spark.principal.enabled: true
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.spark.principal.enabled is true but allodium-agent.compute.spark.enabled is false"
+
+  - it: fails when the Spark principal is on without the agent
+    # No agent means no Spark, so nothing would use the principal.
+    set:
+      polaris.spark.principal.enabled: true
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.spark.principal.enabled is true but allodium-agent.compute.spark.enabled is false"
+
+  - it: fails when a retired Spark key is set while Spark is on
+    # With Spark on, Spark's key is live; there is nothing to retire.
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.spark.enabled: true
+      polaris.spark.principal.enabled: true
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.retiredSparkKey.secretName \"spark-object-store-credentials\" is set but allodium-agent.compute.spark.enabled is true"
+
+  - it: accepts a retired Spark key while Spark is off
+    set:
+      allodium-agent.enabled: true
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+    template: templates/polaris-validate.yaml
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: refuses a Spark principal switch that is not a bool
+    # A string "false" is truthy in the subchart's templates, so it would
+    # keep the principal while the agent ran no Spark.
+    set:
+      polaris.spark.principal.enabled: "false"
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.spark.principal.enabled must be true or false, not \"false\""
+
+  - it: refuses a Spark switch that is not a bool
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.compute.spark.enabled: "true"
+    template: templates/polaris-validate.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.spark.enabled must be true or false, not \"true\""

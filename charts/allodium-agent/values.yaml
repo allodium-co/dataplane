@@ -181,9 +181,11 @@ compute:
   # namespace, so the Secret must exist in k8sNamespace; the Terraform module
   # always installs it there.
   # With name empty, warehouses and Spark clusters refuse to start. When set,
-  # an initContainer blocks agent startup until both credentials authenticate,
-  # so the agent never starts compute that would read the empty first-install
-  # placeholder.
+  # an initContainer blocks agent startup until the Trino credential, and with
+  # compute.spark.enabled the Spark credential too, authenticate, so the agent
+  # never starts compute that would read the empty first-install placeholder.
+  # With Spark off the polaris chart removes the Spark principal and blanks
+  # sparkKey, so the agent is given neither the key's name nor its value.
   catalogCredentialSecret:
     name: polaris-catalog-credentials
     trinoKey: trino-credential
@@ -194,11 +196,12 @@ compute:
     intervalSeconds: 5
   catalogName: "lakehouse"
   s3Endpoint: ""
-  # The Secret in k8sNamespace holding the object store's static credentials.
-  # The agent gets only these names and puts secretKeyRefs to them into the
-  # Spark driver pods it creates, and into Trino pods when vendedCredentials
-  # is false; it never reads the Secret. Must exist before a Spark cluster, or
-  # a warehouse without vended credentials, starts.
+  # The Secret in k8sNamespace holding the object store's static credentials,
+  # the key Polaris itself uses. The agent gets only these names and puts
+  # secretKeyRefs to them into Trino pods when vendedCredentials is false
+  # (catalog-only warehouses); it never reads the Secret. Spark drivers never
+  # get this key: they use compute.spark.credentialsSecret. Must exist before
+  # a warehouse without vended credentials starts.
   s3CredentialsSecret:
     name: object-store-credentials
     accessKeyKey: access-key
@@ -245,7 +248,8 @@ compute:
   # catalog that can vend credentials for the store (STS or equivalent).
   # false (catalog-only): warehouses read files with the static key from
   # s3CredentialsSecret, for stores Polaris cannot vend for; file reads are
-  # then not scoped to the user. Spark clusters use the static key either way.
+  # then not scoped to the user. Spark clusters, when compute.spark.enabled,
+  # use their own static key (compute.spark.credentialsSecret) either way.
   # Changing it recreates running warehouses.
   vendedCredentials: true
   # Query-path JWT authentication for agent-spawned Trino warehouses. These carry
@@ -283,6 +287,30 @@ compute:
   # needs sh, cat and /etc/ssl/certs/ca-certificates.crt (not a distroless
   # variant).
   spark:
+    # enabled: whether this data plane runs Spark Connect clusters at all,
+    # passed to the agent as SPARK_ENABLED. A data plane runs Spark or has
+    # row and column rules, never both: every Spark cluster holds a storage
+    # key that opens the whole bucket and a catalog principal that manages
+    # all content, and user code on a driver can read both, so no row filter
+    # or column mask would hold while Spark runs. Off by default. With false
+    # the agent refuses to start a Spark cluster and stops a running one, and
+    # it is given no Spark storage key and no Spark catalog credential. Must
+    # agree with the polaris chart's spark.principal.enabled, which decides
+    # whether the Spark principal exists at all.
+    enabled: false
+    # credentialsSecret: the Secret in k8sNamespace holding Spark's own
+    # object-store key, separate from s3CredentialsSecret (Polaris's key).
+    # Spark's key is bucket-wide and any code a user runs on a driver can
+    # read it, so it is a key of its own: retiring it at the object store,
+    # which switching Spark off calls for because stopping clusters does not
+    # revoke a key a user already copied, never touches Polaris. The agent
+    # gets only these names, and only when enabled, and puts secretKeyRefs
+    # to them into the Spark drivers it creates; it never reads the Secret.
+    # Must exist before a Spark cluster starts.
+    credentialsSecret:
+      name: spark-object-store-credentials
+      accessKeyKey: access-key
+      secretKeyKey: secret-key
     authProxyImage: ""
     requireAuth: false
 

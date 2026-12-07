@@ -128,10 +128,12 @@ const (
 	// gatewayRulesMethods must match the whole :method value.
 	gatewayRulesMethods = "^(GET|POST|PUT|DELETE|OPTIONS)$"
 	// GatewayRulesExportPath downloads a catalog's whole rule set as one
-	// document, and GatewayRulesHistoryPath reads its change history. Both
-	// are reads.
+	// document, GatewayRulesHistoryPath reads its change history, and
+	// GatewayRulesStatusPath says whether rules may be written on the data
+	// plane at all. All three are reads.
 	GatewayRulesExportPath  = GatewayRulesPath + "/export"
 	GatewayRulesHistoryPath = GatewayRulesPath + "/history"
+	GatewayRulesStatusPath  = GatewayRulesPath + "/status"
 	// gatewayRulesReadMethods must match the whole :method value.
 	gatewayRulesReadMethods = "^(GET|OPTIONS)$"
 	// GatewayRulesImportPath replaces a catalog's whole rule set with an
@@ -724,6 +726,7 @@ func gatewayCatalogVirtualHost(domain, workspaceOrigin string) virtualHost {
 			gatewayVerifierRoute(GatewayRulesExportPath, gatewayRulesReadMethods),
 			gatewayVerifierRoute(GatewayRulesImportPath, gatewayRulesImportMethods),
 			gatewayVerifierRoute(GatewayRulesHistoryPath, gatewayRulesReadMethods),
+			gatewayVerifierRoute(GatewayRulesStatusPath, gatewayRulesReadMethods),
 			gatewayCatalogForward(gatewayCatalogAPIPrefix),
 			gatewayCatalogForward(gatewayCatalogManagementPrefix),
 		},

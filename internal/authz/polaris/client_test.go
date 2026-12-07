@@ -459,6 +459,74 @@ func TestAssignedRolesReturnsEveryRole(t *testing.T) {
 	}
 }
 
+func TestPrincipalExists(t *testing.T) {
+	tests := []struct {
+		code   int
+		exists bool
+		ok     bool
+	}{
+		{code: 200, exists: true, ok: true},
+		{code: 404, ok: true},
+		{code: 403}, {code: 500}, {code: 503}, {code: 302}, {code: 400}, {code: 204},
+	}
+	for _, tc := range tests {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			f := newFake(t, status(tc.code, `{"name":"spark","clientId":"never-read"}`))
+			c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+			exists, err := c.PrincipalExists(t.Context(), "spark")
+			if exists != tc.exists || (err == nil) != tc.ok {
+				t.Fatalf("PrincipalExists = %v, %v; want %v, ok=%v", exists, err, tc.exists, tc.ok)
+			}
+			if err != nil && strings.Contains(err.Error(), "spark") {
+				t.Fatalf("err = %v names the principal", err)
+			}
+			if calls := f.callLog(); len(calls) != 1 || calls[0] != "GET /api/management/v1/principals/spark" {
+				t.Fatalf("calls = %v", calls)
+			}
+		})
+	}
+}
+
+// The principal is read with the client's own credential, which Polaris
+// refusing once is retried with a new token, as every management call is.
+func TestPrincipalExistsRetriesARefusedToken(t *testing.T) {
+	f := newFake(t, status(http.StatusNotFound, ""))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	if _, err := c.PrincipalExists(t.Context(), "spark"); err != nil {
+		t.Fatal(err)
+	}
+	f.revokeTokens()
+	exists, err := c.PrincipalExists(t.Context(), "spark")
+	if exists || err != nil || f.tokenFetches() != 2 {
+		t.Fatalf("PrincipalExists = %v, %v after %d token fetches; want false after a refetch", exists, err, f.tokenFetches())
+	}
+}
+
+func TestPrincipalExistsEscapesAndRefusesDotSegments(t *testing.T) {
+	f := newFake(t, status(http.StatusNotFound, ""))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	if _, err := c.PrincipalExists(t.Context(), "auth0|tenant/spark"); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", ".", ".."} {
+		if _, err := c.PrincipalExists(t.Context(), name); err == nil || !strings.Contains(err.Error(), "path segment") {
+			t.Errorf("name %q: err = %v", name, err)
+		}
+	}
+	if calls := f.callLog(); len(calls) != 1 || calls[0] != "GET /api/management/v1/principals/auth0%7Ctenant%2Fspark" {
+		t.Fatalf("calls = %v", calls)
+	}
+}
+
+func TestPrincipalExistsTransportError(t *testing.T) {
+	f := newFake(t, status(http.StatusOK, ""))
+	c := newClient(t, f, credentialFile(t, testClientID+":"+testClientSecret), nil)
+	f.srv.Close()
+	if exists, err := c.PrincipalExists(t.Context(), "spark"); exists || err == nil {
+		t.Fatalf("PrincipalExists = %v, %v; want an error", exists, err)
+	}
+}
+
 func TestNamesAreEscaped(t *testing.T) {
 	tests := []struct {
 		name, principal, role, escapedPrincipal, escapedRole string

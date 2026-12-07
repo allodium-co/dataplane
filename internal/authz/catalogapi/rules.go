@@ -29,6 +29,10 @@ const (
 	RulesExportPath  = RulesPath + "/export"
 	RulesImportPath  = RulesPath + "/import"
 	RulesHistoryPath = RulesPath + "/history"
+	// RulesStatusPath says whether rules may be written on the data plane,
+	// and whether Spark is on, so the workspace can say so before a write
+	// is refused.
+	RulesStatusPath = RulesPath + "/status"
 )
 
 // Body caps: one rule holds at most two expressions of
@@ -53,6 +57,7 @@ type RuleService interface {
 	Export(ctx context.Context, bearer, catalog string, f rules.Format) ([]byte, error)
 	Import(ctx context.Context, bearer, catalog, warehouse string, data []byte, f rules.Format) (ruleapp.ReplaceResult, error)
 	History(ctx context.Context, bearer, catalog string, q ruleapp.HistoryQuery) (ruleapp.HistoryPage, error)
+	Status(ctx context.Context, bearer, catalog string) (ruleapp.RulesStatus, error)
 }
 
 // TokenIdentity returns a token's subject and user name, or an error
@@ -92,6 +97,7 @@ func NewRulesHandler(svc RuleService, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET "+RulesExportPath, h.export)
 	mux.HandleFunc("POST "+RulesImportPath, h.importRules)
 	mux.HandleFunc("GET "+RulesHistoryPath, h.history)
+	mux.HandleFunc("GET "+RulesStatusPath, h.status)
 	return mux
 }
 
@@ -137,6 +143,14 @@ type changeJSON struct {
 type historyJSON struct {
 	Changes    []changeJSON `json:"changes"`
 	NextBefore *int64       `json:"next_before"`
+}
+
+// statusJSON is the status answer. Reason is always present, empty when
+// rules may be written.
+type statusJSON struct {
+	Spark        string `json:"spark"`
+	RulesAllowed bool   `json:"rulesAllowed"`
+	Reason       string `json:"reason"`
 }
 
 // request is a rules request whose token and query have been read.
@@ -344,6 +358,25 @@ func (h *rulesHandler) history(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, historyOf(page))
 }
 
+// status answers 200 with whether Spark is on and whether a rule write
+// would be let through now, and if not, the code it would be refused with.
+func (h *rulesHandler) status(w http.ResponseWriter, r *http.Request) {
+	req, ok := begin(w, r, []string{"catalog"}, nil)
+	if !ok {
+		return
+	}
+	s, err := h.svc.Status(r.Context(), req.token, req.query["catalog"])
+	if err != nil {
+		h.fail(w, r, err)
+		return
+	}
+	spark := "off"
+	if s.SparkEnabled {
+		spark = "on"
+	}
+	writeJSON(w, http.StatusOK, statusJSON{Spark: spark, RulesAllowed: s.RulesAllowed, Reason: s.Reason})
+}
+
 // historyQuery reads the optional table, rule and page parameters. A table
 // takes both namespace and table.
 func historyQuery(q map[string]string) (ruleapp.HistoryQuery, bool) {
@@ -535,6 +568,12 @@ func (h *rulesHandler) fail(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func errorStatus(err error) (int, string) {
+	// A closed write gate is a conflict with how the data plane is set up,
+	// which an admin resolves; its code says which check closed it.
+	var closed *ruleapp.UnavailableError
+	if errors.As(err, &closed) {
+		return http.StatusConflict, closed.Code
+	}
 	for _, e := range errorStatuses {
 		if errors.Is(err, e.err) {
 			return e.status, e.code
@@ -553,8 +592,9 @@ func errorStatus(err error) (int, string) {
 // errorDetail is what a refusal may tell the caller beyond its code: the
 // index of an imported rule that failed, then Trino's message for an
 // expression it rejected, the two types of a mismatch, which group field
-// and index named an unknown group, or the fixed explanation of a cluster
-// that does not enforce NetworkPolicy. Nothing else from the request.
+// and index named an unknown group, the fixed explanation of a cluster
+// that does not enforce NetworkPolicy, or what an admin must do to open a
+// closed write gate. Nothing else from the request.
 func errorDetail(err error) string {
 	var parts []string
 	d := causeDetail(err)
@@ -575,7 +615,11 @@ func causeDetail(err error) string {
 	var rejected *ruleapp.ExpressionRejectedError
 	var mismatch *ruleapp.TypeMismatchError
 	var group *ruleapp.UnknownGroupError
+	var closed *ruleapp.UnavailableError
 	switch {
+	case errors.As(err, &closed):
+		// Fixed text that names no credential: the gate promises as much.
+		return closed.Detail
 	case errors.As(err, &rejected):
 		return rejected.Message
 	case errors.As(err, &mismatch):

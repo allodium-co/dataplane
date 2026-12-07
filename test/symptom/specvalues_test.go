@@ -282,6 +282,7 @@ func requireRefusalStops(t *testing.T, tc refusalCase) {
 // the ClusterSpec through store and counting its passes.
 func newSpecValuesAgent(t *testing.T, store *reconciler.SpecStore, cfg executor.Config) *agent {
 	t.Helper()
+	admitSpark(t, &cfg)
 	counting := &countingStore{SpecStore: store}
 	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
 	return &agent{
@@ -410,7 +411,9 @@ func runAgentWith(t *testing.T, spec *clusterspec.ClusterSpec) (*reconciler.Spec
 	if err := store.ApplySpec(ctx, spec); err != nil {
 		t.Fatalf("ApplySpec: %v", err)
 	}
-	exec := executor.NewWithClient(specValuesConfig(ns), k8stest.Client(t), nil)
+	cfg := specValuesConfig(ns)
+	admitSpark(t, &cfg)
+	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
 	runReconciler(t, app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, store, exec, nil))
 	return store, ns, k8stest.Client(t), ctx
 }

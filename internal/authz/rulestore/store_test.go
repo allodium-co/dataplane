@@ -310,6 +310,38 @@ func TestDelete(t *testing.T) {
 	requireChange(t, changes[0], ActionDelete, r.ID, bob, `{"f": 1}`, "")
 }
 
+// HasAnyRule sees a rule of any catalog, and none once the last is gone.
+func TestHasAnyRule(t *testing.T) {
+	s := freshStore(t)
+	ctx := t.Context()
+	requireAnyRule := func(want bool, what string) {
+		t.Helper()
+		got, err := s.HasAnyRule(ctx)
+		if err != nil || got != want {
+			t.Fatalf("%s: HasAnyRule = %v, %v; want %v", what, got, err, want)
+		}
+	}
+	requireAnyRule(false, "an empty store")
+	other := customers
+	other.Catalog = "other"
+	r := mustCreate(t, s, mask(other, "email", `{"m":1}`))
+	requireAnyRule(true, "a mask in another catalog")
+	if err := s.Delete(ctx, other.Catalog, r.ID, 1, bob); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	requireAnyRule(false, "after its delete")
+	mustCreate(t, s, rowFilter(orders, `{"f":1}`))
+	requireAnyRule(true, "a row filter")
+}
+
+func TestHasAnyRuleStoreDown(t *testing.T) {
+	s := freshStore(t)
+	s.Close()
+	if got, err := s.HasAnyRule(t.Context()); got || err == nil || !strings.HasPrefix(err.Error(), "rulestore: has any rule: ") {
+		t.Fatalf("HasAnyRule on a closed pool = %v, %v; want an error", got, err)
+	}
+}
+
 // Editors racing on one rule at the same version: exactly one wins, and
 // every other gets a version conflict rather than overwriting it.
 func TestConcurrentUpdatesOneWins(t *testing.T) {

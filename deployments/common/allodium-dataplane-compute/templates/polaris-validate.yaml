@@ -14,6 +14,14 @@
     allodium-dataplane-compute.gateway.checkIdentitySyncPrincipal
     (_gateway.tpl). It lives here, not in a gateway template, because the
     case it catches is the gateway not rendering.
+  - polaris.spark.principal.enabled must equal
+    allodium-agent.compute.spark.enabled, and gateway.retiredSparkKey.secretName
+    must be empty while Spark is on. A data plane runs Spark or has row and
+    column rules, never both, and the Spark principal manages all catalog
+    content, so it exists exactly while Spark runs. The rule is in
+    allodium-dataplane-compute.checkSparkSwitch (_gateway.tpl). It lives here
+    because it holds whether or not the gateway renders.
 */}}
 {{- include "allodium-dataplane-compute.polaris.checkCatalogUrl" . }}
 {{- include "allodium-dataplane-compute.gateway.checkIdentitySyncPrincipal" . }}
+{{- include "allodium-dataplane-compute.checkSparkSwitch" . }}

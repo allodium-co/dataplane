@@ -30,6 +30,8 @@ func sparkAuthCfg() Config {
 		TrinoJWTAudience:            "spark-tenant-a",
 		TrinoJWTJWKS:                `{"keys":[` + authTestJWK + `]}`,
 		S3CredentialsSecret:         testS3Creds,
+		SparkEnabled:                true,
+		SparkS3CredentialsSecret:    testSparkS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 	}
 }
@@ -207,10 +209,10 @@ func TestBuildScDeployment_NoSidecarWhenUnconfigured(t *testing.T) {
 // is refused before any k8s call — mirroring the T2/T9 zero-k8s-on-reject rule.
 func TestEnsureSparkClusterRunning_FailClosed_NoK8sCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	cfg := Config{Namespace: "ns", SparkImage: "spark:test", RequireSparkClusterAuth: true}
+	cfg := Config{Namespace: "ns", SparkEnabled: true, SparkImage: "spark:test", RequireSparkClusterAuth: true}
 	e := newWithClient(cfg, fake)
 
-	err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+	err := admitted(e).EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
 	if err == nil || !strings.Contains(err.Error(), "auth required") {
 		t.Fatalf("expected fail-closed auth error, got %v", err)
 	}
@@ -223,7 +225,7 @@ func TestEnsureSparkClusterRunning_FailClosed_NoK8sCalls(t *testing.T) {
 // same-tenant identity lets the Spark cluster be created with the auth sidecar.
 func TestEnsureSparkClusterRunning_AuthConfigured_Succeeds(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(sparkAuthCfg(), fake)
+	e := admitted(newWithClient(sparkAuthCfg(), fake))
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1", TenantID: "tenant-a"}); err != nil {
 		t.Fatalf("configured-auth spark cluster should be created: %v", err)
 	}
@@ -261,7 +263,7 @@ func TestEnsureSparkClusterRunning_URIOnly_RequireAuth_Succeeds(t *testing.T) {
 	cfg := sparkAuthURICfg()
 	cfg.RequireSparkClusterAuth = true
 	fake := &recordingK8s{}
-	e := newWithClient(cfg, fake)
+	e := admitted(newWithClient(cfg, fake))
 	if err := e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1", TenantID: "tenant-a"}); err != nil {
 		t.Fatalf("URI-only identity must satisfy RequireSparkClusterAuth: %v", err)
 	}

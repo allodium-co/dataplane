@@ -27,6 +27,8 @@ func tenantCfg(tenantID string) Config {
 		SparkExecutorServiceAccount: "spark-executor",
 		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		S3CredentialsSecret:         testS3Creds,
+		SparkEnabled:                true,
+		SparkS3CredentialsSecret:    testSparkS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 	}
 }
@@ -85,7 +87,7 @@ func TestT9_CrossTenantSparkClusterSpec_Rejected(t *testing.T) {
 	e := newWithClient(tenantCfg("tenant-a"), fake)
 
 	spec := domain.SparkClusterSpec{ID: "sc-001", TenantID: "tenant-b"}
-	err := e.EnsureSparkClusterRunning(context.Background(), spec)
+	err := admitted(e).EnsureSparkClusterRunning(context.Background(), spec)
 	if err == nil {
 		t.Fatal("expected tenant isolation error, got nil")
 	}
@@ -101,7 +103,7 @@ func TestT9_CrossTenantSparkClusterSpec_Rejected(t *testing.T) {
 // with the correct tenant_id is accepted and proceeds to k8s.
 func TestT9_MatchingTenantSparkClusterSpec_Accepted(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(tenantCfg("tenant-a"), fake)
+	e := admitted(newWithClient(tenantCfg("tenant-a"), fake))
 
 	spec := domain.SparkClusterSpec{ID: "sc-001", TenantID: "tenant-a"}
 	if err := e.EnsureSparkClusterRunning(context.Background(), spec); err != nil {

@@ -712,3 +712,114 @@ tests:
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'TRINO_CLIENT_ID'
+
+  # --- Spark principal: removed when off -----------------------------------------
+  # With Spark off the Spark principal must be gone, not merely not created:
+  # it holds CATALOG_MANAGE_CONTENT and user code on a driver could read its
+  # credential, and row and column rules are refused while it exists.
+
+  - it: removes the Spark principal and its roles on every run when it is off
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      spark.principal.enabled: false
+      spark.principal.clientId: spark-x
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_CLIENT_ID
+            value: spark-x
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)api DELETE "\$API/api/management/v1/principals/\$SPARK_CLIENT_ID" "" 404 >/dev/null\s+STAGE="[^"]*"\s+api DELETE "\$API/api/management/v1/principal-roles/spark-catalog-writer" "" 404 >/dev/null\s+STAGE="[^"]*"\s+api DELETE "\$API/api/management/v1/catalogs/\$CATALOG/catalog-roles/spark_writer" "" 404 >/dev/null'
+      # Removal is unconditional, not inside a provisioning branch.
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'SPARK_NEED_PROVISION|stored_credential_valid Spark'
+
+  - it: never provisions, grants or stores a Spark credential when it is off
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      spark.principal.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'write_credential Spark|ensure_[a-z_]+ [^\n]*(spark|SPARK)|create_if_absent [^\n]*spark'
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_CURRENT_CREDENTIAL
+          any: true
+
+  - it: keeps the Spark principal and does not remove it when it is on
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/principal-roles/spark-catalog-writer"|catalog-roles/spark_writer" "" 404'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'write_credential Spark spark-credential'
+
+  - it: gives the job no Secret access for the Spark removal alone
+    # The removal writes nothing back, so with every capturing principal off
+    # the job still runs, without the bootstrap ServiceAccount.
+    set:
+      trino.principal.enabled: false
+      spark.principal.enabled: false
+      identitySync.principal.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/bootstrap-rbac.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: templates/job-bootstrap-catalog.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'api DELETE "\$API/api/management/v1/principals/\$SPARK_CLIENT_ID" "" 404 >/dev/null'
+        template: templates/job-bootstrap-catalog.yaml
+
+  # The live Secret below stands in for one an earlier install's bootstrap
+  # job wrote; the chart reads it back through lookup.
+  - it: blanks a stored spark-credential when the Spark principal is off
+    template: templates/catalog-credentials-secret.yaml
+    set:
+      spark.principal.enabled: false
+    kubernetesProvider:
+      scheme:
+        "v1/Secret":
+          gvr: { version: "v1", resource: "secrets" }
+          namespaced: true
+      objects:
+        - kind: Secret
+          apiVersion: v1
+          metadata: { name: polaris-catalog-credentials, namespace: NAMESPACE }
+          data:
+            spark-credential: c3Bhcmstb2xkOnNwYXJrLXNlY3JldA==
+            trino-credential: dHJpbm8tb2xkOnRyaW5vLXNlY3JldA==
+    asserts:
+      - equal:
+          path: stringData["spark-credential"]
+          value: ""
+      - equal:
+          path: stringData["trino-credential"]
+          value: trino-old:trino-secret
+
+  - it: keeps a stored spark-credential across upgrades when the Spark principal is on
+    template: templates/catalog-credentials-secret.yaml
+    kubernetesProvider:
+      scheme:
+        "v1/Secret":
+          gvr: { version: "v1", resource: "secrets" }
+          namespaced: true
+      objects:
+        - kind: Secret
+          apiVersion: v1
+          metadata: { name: polaris-catalog-credentials, namespace: NAMESPACE }
+          data:
+            spark-credential: c3Bhcmstb2xkOnNwYXJrLXNlY3JldA==
+    asserts:
+      - equal:
+          path: stringData["spark-credential"]
+          value: spark-old:spark-secret

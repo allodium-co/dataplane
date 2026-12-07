@@ -1,12 +1,15 @@
 package run
 
 import (
+	"maps"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
+	"github.com/allodium-co/dataplane/internal/authz/sparkgate"
 )
 
 const testJWKS = `{"keys":[{"kty":"EC","crv":"P-256","kid":"k1",` +
@@ -1071,5 +1074,209 @@ func TestValidateServiceAccount(t *testing.T) {
 		if err := validateServiceAccount(sa); err != nil {
 			t.Errorf("%q: %v", sa, err)
 		}
+	}
+}
+
+const testRetiredKeyDir = "/var/run/allodium/retired-spark-key-quux"
+
+// retiredKeyEnv is baseEnv with Spark off and the retired key group set,
+// as the chart renders it once Spark is switched off with its key still
+// given.
+func retiredKeyEnv() map[string]string {
+	env := baseEnv()
+	env["AUTHZ_SPARK_ENABLED"] = "false"
+	env["AUTHZ_RETIRED_SPARK_KEY_DIR"] = testRetiredKeyDir
+	env["AUTHZ_OBJECT_STORE_ENDPOINT"] = "https://minio.acme-storage.svc:9000"
+	env["AUTHZ_OBJECT_STORE_REGION"] = "us-east-1"
+	env["AUTHZ_OBJECT_STORE_BUCKET"] = "acme-lakehouse"
+	return env
+}
+
+func TestLoadConfigSpark(t *testing.T) {
+	withRetiredKey := func(edit func(env map[string]string)) func(env map[string]string) {
+		return func(env map[string]string) {
+			maps.Copy(env, retiredKeyEnv())
+			edit(env)
+		}
+	}
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want SparkConfig
+	}{
+		{
+			name: "unset counts as on, so rules are refused",
+			edit: func(map[string]string) {},
+			want: SparkConfig{Enabled: true, Principal: "spark"},
+		},
+		{
+			name: "on",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_ENABLED"] = "true" },
+			want: SparkConfig{Enabled: true, Principal: "spark"},
+		},
+		{
+			name: "off, without a retired key",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_ENABLED"] = " false " },
+			want: SparkConfig{Enabled: false, Principal: "spark"},
+		},
+		{
+			name: "another principal",
+			edit: func(env map[string]string) {
+				env["AUTHZ_SPARK_ENABLED"] = "false"
+				env["AUTHZ_SPARK_PRINCIPAL"] = "acme-spark_2.writer"
+			},
+			want: SparkConfig{Enabled: false, Principal: "acme-spark_2.writer"},
+		},
+		{
+			name: "off, with a retired key",
+			edit: withRetiredKey(func(map[string]string) {}),
+			want: SparkConfig{Principal: "spark", RetiredKey: &sparkgate.RetiredKey{
+				Dir: testRetiredKeyDir, Endpoint: "https://minio.acme-storage.svc:9000", Region: "us-east-1", Bucket: "acme-lakehouse",
+			}},
+		},
+		{
+			name: "an IP endpoint without a port, with a trailing slash",
+			edit: withRetiredKey(func(env map[string]string) { env["AUTHZ_OBJECT_STORE_ENDPOINT"] = "http://[fd00::9]/" }),
+			want: SparkConfig{Principal: "spark", RetiredKey: &sparkgate.RetiredKey{
+				Dir: testRetiredKeyDir, Endpoint: "http://[fd00::9]/", Region: "us-east-1", Bucket: "acme-lakehouse",
+			}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := baseEnv()
+			tc.edit(env)
+			cfg, err := LoadConfig(getenvFrom(env))
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if !reflect.DeepEqual(cfg.Spark, tc.want) {
+				t.Fatalf("spark = %+v (key %+v), want %+v (key %+v)", cfg.Spark, cfg.Spark.RetiredKey, tc.want, tc.want.RetiredKey)
+			}
+		})
+	}
+}
+
+func TestLoadConfigSparkErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want []string
+	}{
+		{
+			name: "a value that is neither true nor false",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_ENABLED"] = "False" },
+			want: []string{`AUTHZ_SPARK_ENABLED: "False" must be "true" or "false"`},
+		},
+		{
+			name: "a number",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_ENABLED"] = "0" },
+			want: []string{"AUTHZ_SPARK_ENABLED:"},
+		},
+		{
+			name: "a principal with a slash",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_PRINCIPAL"] = "spark/../root" },
+			want: []string{`AUTHZ_SPARK_PRINCIPAL: "spark/../root" must be 1-64 characters`},
+		},
+		{
+			name: "a principal starting with a dot",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_PRINCIPAL"] = ".spark" },
+			want: []string{"AUTHZ_SPARK_PRINCIPAL:"},
+		},
+		{
+			name: "a principal too long",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_PRINCIPAL"] = strings.Repeat("s", 65) },
+			want: []string{"AUTHZ_SPARK_PRINCIPAL:"},
+		},
+		{
+			name: "only the key directory",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_OBJECT_STORE_ENDPOINT")
+				delete(env, "AUTHZ_OBJECT_STORE_REGION")
+				delete(env, "AUTHZ_OBJECT_STORE_BUCKET")
+			},
+			want: []string{"the retired Spark key check needs AUTHZ_RETIRED_SPARK_KEY_DIR, AUTHZ_OBJECT_STORE_ENDPOINT, " +
+				"AUTHZ_OBJECT_STORE_REGION, AUTHZ_OBJECT_STORE_BUCKET together; missing AUTHZ_OBJECT_STORE_ENDPOINT, " +
+				"AUTHZ_OBJECT_STORE_REGION, AUTHZ_OBJECT_STORE_BUCKET"},
+		},
+		{
+			name: "the object store without the key directory",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_RETIRED_SPARK_KEY_DIR") },
+			want: []string{"missing AUTHZ_RETIRED_SPARK_KEY_DIR"},
+		},
+		{
+			name: "a retired key with Spark on",
+			edit: func(env map[string]string) { env["AUTHZ_SPARK_ENABLED"] = "true" },
+			want: []string{`the retired Spark key (AUTHZ_RETIRED_SPARK_KEY_DIR) is only used with Spark off (AUTHZ_SPARK_ENABLED="false")`},
+		},
+		{
+			name: "a retired key with Spark unset, which counts as on",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_SPARK_ENABLED") },
+			want: []string{"is only used with Spark off"},
+		},
+		{
+			name: "a relative key directory",
+			edit: func(env map[string]string) { env["AUTHZ_RETIRED_SPARK_KEY_DIR"] = "retired-spark-key-quux" },
+			want: []string{"AUTHZ_RETIRED_SPARK_KEY_DIR must be an absolute path"},
+		},
+		{
+			name: "an endpoint with a path",
+			edit: func(env map[string]string) {
+				env["AUTHZ_OBJECT_STORE_ENDPOINT"] = "https://minio.acme-storage.svc:9000/acme-lakehouse"
+			},
+			want: []string{"AUTHZ_OBJECT_STORE_ENDPOINT must be http(s)://host[:port] with no path"},
+		},
+		{
+			name: "an endpoint with user info",
+			edit: func(env map[string]string) {
+				env["AUTHZ_OBJECT_STORE_ENDPOINT"] = "https://AKIAXYZZY:hunter2@minio.acme-storage.svc"
+			},
+			want: []string{"AUTHZ_OBJECT_STORE_ENDPOINT must be"},
+		},
+		{
+			name: "an endpoint with a query",
+			edit: func(env map[string]string) { env["AUTHZ_OBJECT_STORE_ENDPOINT"] = "https://minio.acme-storage.svc?x=1" },
+			want: []string{"AUTHZ_OBJECT_STORE_ENDPOINT must be"},
+		},
+		{
+			name: "an endpoint of another scheme",
+			edit: func(env map[string]string) { env["AUTHZ_OBJECT_STORE_ENDPOINT"] = "s3://minio.acme-storage.svc" },
+			want: []string{"AUTHZ_OBJECT_STORE_ENDPOINT must be"},
+		},
+		{
+			name: "a region with a slash",
+			edit: func(env map[string]string) { env["AUTHZ_OBJECT_STORE_REGION"] = "us-east-1/s3" },
+			want: []string{`AUTHZ_OBJECT_STORE_REGION: "us-east-1/s3" must be`},
+		},
+		{
+			name: "a bucket as a URL",
+			edit: func(env map[string]string) { env["AUTHZ_OBJECT_STORE_BUCKET"] = "s3://acme-lakehouse" },
+			want: []string{`AUTHZ_OBJECT_STORE_BUCKET: "s3://acme-lakehouse" is not an S3 bucket name`},
+		},
+		{
+			name: "a bucket in upper case",
+			edit: func(env map[string]string) { env["AUTHZ_OBJECT_STORE_BUCKET"] = "Acme-Lakehouse" },
+			want: []string{"AUTHZ_OBJECT_STORE_BUCKET:"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := retiredKeyEnv()
+			tc.edit(env)
+			_, err := LoadConfig(getenvFrom(env))
+			if err == nil {
+				t.Fatal("LoadConfig succeeded")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+			for _, leak := range []string{"retired-spark-key-quux", "hunter2", "AKIAXYZZY"} {
+				if strings.Contains(err.Error(), leak) {
+					t.Errorf("error %q carries %q", err, leak)
+				}
+			}
+		})
 	}
 }

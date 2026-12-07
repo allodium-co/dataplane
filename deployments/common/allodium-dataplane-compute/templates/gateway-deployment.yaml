@@ -31,6 +31,15 @@
 {{- fail (printf "allodium-dataplane-compute: gateway.rules.allowUnenforcedNetworkPolicy must be true or false, not %q." (toString $allowUnenforced)) }}
 {{- end }}
 {{- /* Where the verifier finds the CA of Valkey's certificate. */}}
+{{- /*
+  The Spark switch and the retired Spark key the verifier checks before it
+  accepts a row or column rule (_gateway.tpl: sparkEnabled, retiredSparkKey).
+*/}}
+{{- $sparkEnabled := include "allodium-dataplane-compute.sparkEnabled" . }}
+{{- $sparkPrincipal := dig "spark" "principal" "clientId" "spark" (.Values.polaris | default dict) | toString | trim }}
+{{- $retiredSparkKey := include "allodium-dataplane-compute.gateway.retiredSparkKey" . | fromYaml }}
+{{- /* Where the verifier finds the retired Spark key. */}}
+{{- $retiredSparkKeyDir := "/var/run/allodium/retired-spark-key" }}
 {{- $valkeyCADir := "/etc/valkey-ca" }}
 {{- /*
   The kernel IdP route: the verifier relays tool pods' kernel sign-in and
@@ -87,7 +96,9 @@
 # the rule bundle, which only warehouse coordinators may reach
 # (networkpolicies.yaml). The verifier is the one container that talks to
 # the Kubernetes API, and only to review warehouses' tokens
-# (gateway-rbac.yaml); Envoy holds no token.
+# (gateway-rbac.yaml); Envoy holds no token. While a retired Spark key is
+# configured the verifier also signs requests to the object store with it,
+# to prove the key dead; nothing else in the pod talks to the store.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -268,6 +279,28 @@ spec:
               value: {{ $ruleBundleAudience | quote }}
             - name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
               value: {{ printf "system:serviceaccount:%s:%s" .Release.Namespace $warehouseSA | quote }}
+            # The rules API accepts a row or column rule only while Spark is
+            # off and Polaris has no principal of this name: a Spark cluster's
+            # storage key and catalog principal are readable by user code,
+            # so no rule would hold against it.
+            - name: AUTHZ_SPARK_ENABLED
+              value: {{ ternary "true" "false" (eq $sparkEnabled "true") | quote }}
+            - name: AUTHZ_SPARK_PRINCIPAL
+              value: {{ $sparkPrincipal | quote }}
+            {{- if $retiredSparkKey.secretName }}
+            # Spark's old object-store key, which user code on a Spark
+            # cluster could have copied. The rules API accepts a rule only
+            # once the object store refuses one bucket listing signed with
+            # it. All four or none.
+            - name: AUTHZ_RETIRED_SPARK_KEY_DIR
+              value: {{ $retiredSparkKeyDir | quote }}
+            - name: AUTHZ_OBJECT_STORE_ENDPOINT
+              value: {{ $retiredSparkKey.endpoint | quote }}
+            - name: AUTHZ_OBJECT_STORE_REGION
+              value: {{ $retiredSparkKey.region | quote }}
+            - name: AUTHZ_OBJECT_STORE_BUCKET
+              value: {{ $retiredSparkKey.bucket | quote }}
+            {{- end }}
             {{- if $sync.catalogHost }}
             # Polaris identity sync for catalog.<domain> and warehouse
             # statements. All three or none:
@@ -418,6 +451,12 @@ spec:
               mountPath: {{ $rulesDir }}
               readOnly: true
             {{- end }}
+            {{- if $retiredSparkKey.secretName }}
+            # The verifier only: Envoy never talks to the object store.
+            - name: retired-spark-key
+              mountPath: {{ $retiredSparkKeyDir }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: envoy-config
           configMap:
@@ -465,6 +504,21 @@ spec:
             items:
               - key: password
                 path: password
+        {{- end }}
+        {{- if $retiredSparkKey.secretName }}
+        # The retired Spark key, the two keys the verifier signs with and
+        # nothing else from that Secret. Optional, like access-rules, so a
+        # missing Secret can only keep rules refused, never keep the gateway
+        # that every browser request passes from starting.
+        - name: retired-spark-key
+          secret:
+            secretName: {{ $retiredSparkKey.secretName }}
+            optional: true
+            items:
+              - key: access-key
+                path: access-key
+              - key: secret-key
+                path: secret-key
         {{- end }}
         # The CA that signed Valkey's certificate, and nothing else from that
         # Secret: its tls.key never reaches these pods. A directory mount with

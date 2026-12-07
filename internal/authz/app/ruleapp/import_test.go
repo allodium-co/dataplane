@@ -53,6 +53,22 @@ func TestImportStoresEveryRuleAtOnce(t *testing.T) {
 	}
 }
 
+// An empty document only removes rules, so a closed write gate lets it
+// through without being asked.
+func TestImportOfAnEmptyDocumentPassesAClosedGate(t *testing.T) {
+	w := newWorld()
+	w.store.rules = []rules.Rule{filterRule(portableFilter)}
+	w.store.rules[0].ID = "rule-1"
+	w.gate.err = closedBy(CodeSparkEnabled)
+	res, err := w.service().Import(t.Context(), adminTok, catalog, "", document(t), rules.FormatJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Deleted != 1 || len(res.Rules) != 0 || w.gate.calls != 0 {
+		t.Fatalf("Import = %+v, gate asked %d times; want the rule deleted without the gate", res, w.gate.calls)
+	}
+}
+
 // Exporting a catalog and importing the export changes nothing.
 func TestReimportOfAnExportIsUnchanged(t *testing.T) {
 	for _, f := range []rules.Format{rules.FormatJSON, rules.FormatYAML} {

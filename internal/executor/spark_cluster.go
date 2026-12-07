@@ -136,8 +136,19 @@ func scDriverPodSelector(clusterID string) string {
 // the start path only, never by SparkClusterConfigStale: a quota lowered
 // under a running cluster evicts none of its executors, so stopping it would
 // end work that is still running, and once it loses an executor its phase
-// reports the quota instead.
+// reports the quota instead. The gateway's admission is likewise asked here
+// only, so a running cluster is never stopped on its answer, and it is
+// asked first, before the spec is looked at: a refusal the spec's own
+// values would cause instead reports its own message, so asking after them
+// would let whoever sends specs tell a refused admission, and with it that
+// a rule exists, from Spark switched off.
 func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.SparkClusterSpec) error {
+	if !e.cfg.SparkEnabled {
+		return domain.ErrSparkUnavailable
+	}
+	if err := e.sparkAdmission(ctx); err != nil {
+		return err
+	}
 	auth, err := e.preflightSparkCluster(c)
 	if err != nil {
 		return err
@@ -155,8 +166,13 @@ func (e *Executor) EnsureSparkClusterRunning(ctx context.Context, c domain.Spark
 // discipline as the Validate and tenant-isolation guards. SparkClusterConfigStale
 // shares it, so agent config that could not start a cluster never reads as
 // stale, and a spec it refuses comes back as domain.ErrInvalidSpec for the
-// reconciler to stop.
+// reconciler to stop. Spark switched off refuses first, as
+// domain.ErrSparkUnavailable, which the reconciler stops a running cluster
+// on too.
 func (e *Executor) preflightSparkCluster(c domain.SparkClusterSpec) (sparkClusterAuth, error) {
+	if !e.cfg.SparkEnabled {
+		return sparkClusterAuth{}, domain.ErrSparkUnavailable
+	}
 	if err := validSparkClusterSpec(c); err != nil {
 		return sparkClusterAuth{}, err
 	}
@@ -202,7 +218,7 @@ func (e *Executor) SparkClusterConfigStale(ctx context.Context, c domain.SparkCl
 
 // checkSparkConfig refuses agent config a Spark cluster cannot safely start
 // with: executors sharing the driver's ServiceAccount, no executor
-// PriorityClass, no object-store key Secret, or no catalog credentials
+// PriorityClass, no Spark object-store key Secret, or no catalog credentials
 // Secret.
 func (e *Executor) checkSparkConfig() error {
 	if err := e.checkSparkExecutorServiceAccount(); err != nil {
@@ -211,7 +227,7 @@ func (e *Executor) checkSparkConfig() error {
 	if err := e.checkSparkExecutorPriorityClass(); err != nil {
 		return err
 	}
-	if err := e.checkS3CredentialsSecret(); err != nil {
+	if err := e.checkSparkS3CredentialsSecret(); err != nil {
 		return err
 	}
 	return e.checkCatalogCredentialsSecret()
@@ -496,11 +512,11 @@ func shellQuote(s string) string {
 }
 
 // sparkDriverSecretEnv is the driver's Secret-sourced env that
-// sparkCredentialConf expands: the object-store keys and the Spark catalog
-// credential, each by secretKeyRef to its Secret. The driver is the only
-// Spark pod that gets it.
+// sparkCredentialConf expands: Spark's own object-store keys and the Spark
+// catalog credential, each by secretKeyRef to its Secret. The driver is the
+// only Spark pod that gets it.
 func (e *Executor) sparkDriverSecretEnv() []map[string]any {
-	return append(e.s3CredentialEnv(), e.sparkCatalogCredentialEnvVar())
+	return append(e.sparkS3CredentialEnv(), e.sparkCatalogCredentialEnvVar())
 }
 
 func (e *Executor) buildScService(clusterID, pre string) map[string]any {

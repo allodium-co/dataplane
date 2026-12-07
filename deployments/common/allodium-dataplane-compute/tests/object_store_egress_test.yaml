@@ -33,8 +33,29 @@ tests:
           path: metadata.name
           pattern: ^allow-object-store-egress-(polaris|trino|spark-driver|spark-executor)$
 
-  - it: never selects the agent, the gateway or the bootstrap Jobs
+  - it: never selects the agent, the gateway or the bootstrap Jobs without a retired Spark key
+    # The gateway alone may get egress to the store, and only while a
+    # retired Spark key is configured; the tests at the end pin that. The
+    # gateway values below are a complete, valid gateway configuration with
+    # a live JWKS, Polaris trusting the same identity, and the object store
+    # the verifier signs at; later tests reuse them.
     set:
+      <<: &gateway
+        allodium-agent.enabled: true
+        allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+        allodium-agent.compute.jwt.audience: dataplane-acme
+        allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+        allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+        allodium-agent.gatewayDomain: lakehouse.acme.internal
+        allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+        gateway.domain: lakehouse.acme.internal
+        gateway.workspaceOrigin: https://acme.app.allodium.io
+        gateway.tls.secretName: lakehouse-tls
+        polaris.oidc.enabled: true
+        polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+        polaris.oidc.audience: dataplane-acme
+        polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+        polaris.identitySync.principal.enabled: true
       networkPolicy.objectStore.cidrs:
         - 192.0.2.10/32
     documentSelector:
@@ -162,3 +183,83 @@ tests:
           value:
             - protocol: TCP
               port: 443
+
+  # --- The gateway, while a retired Spark key is configured -------------------
+
+  - it: lets the gateway reach the object store while a retired Spark key is configured
+    # The verifier signs one bucket listing with the retired key to prove the
+    # store refuses it; nothing else in the gateway talks to the store.
+    set:
+      <<: *gateway
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+      networkPolicy.objectStore.ports:
+        - 9000
+    documentSelector:
+      path: metadata.name
+      value: allow-object-store-egress-gateway
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: gateway
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - ipBlock:
+                    cidr: 192.0.2.10/32
+              ports:
+                - protocol: TCP
+                  port: 9000
+
+  - it: gives the gateway no object-store egress without a retired Spark key
+    set:
+      <<: *gateway
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-object-store-egress-gateway
+
+  - it: gives the gateway no object-store egress with the lockdown off
+    # Without default-deny-egress there is nothing to open.
+    set:
+      <<: *gateway
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      networkPolicy.enabled: false
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-object-store-egress-gateway
+
+  - it: gives the gateway no object-store egress without object-store CIDRs
+    # An egress rule with no destinations would allow every destination.
+    set:
+      <<: *gateway
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-object-store-egress-gateway
+
+  - it: gives no object-store egress for a retired Spark key while the gateway does not render
+    # Nothing would check the key without the verifier.
+    set:
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-object-store-egress-gateway

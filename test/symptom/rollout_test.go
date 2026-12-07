@@ -129,6 +129,7 @@ func newAgent(t *testing.T, ns string, store *reconciler.SpecStore, tc rolloutCa
 		S3CredentialsSecret:         executor.S3CredentialsSecret{Name: "object-store-credentials"},
 		CatalogCredentialsSecret:    executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
 	}
+	admitSpark(t, &cfg)
 	tc.setImage(&cfg, image)
 	if tc.configure != nil {
 		tc.configure(&cfg)

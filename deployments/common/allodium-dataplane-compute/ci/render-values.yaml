@@ -19,7 +19,12 @@
 # does alongside the gateway, since the gateway's identity sync uses it. It
 # names the access-rule verifier's password Secret, as the module always
 # does, so the render covers the gateway's rules API and its Postgres
-# egress. Placeholder values.
+# egress. It sets the Spark switch off, with no retired Spark key, as the
+# module does by default: Spark off on both the agent and Polaris's Spark
+# principal, and Spark's own key Secret by the name the module gives it. It
+# sets the checksum of Polaris's object-store key, which the module always
+# passes, so the render covers its pod-template annotation. Placeholder
+# values.
 allodium-agent:
   enabled: true
   workspaceId: ws-render-check
@@ -34,6 +39,10 @@ allodium-agent:
       audience: dataplane-render-check
       jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
     vendedCredentials: true
+    spark:
+      enabled: false
+      credentialsSecret:
+        name: spark-object-store-credentials
   tools:
     kernel:
       gatewayAddress: ingress.example.com:443
@@ -42,6 +51,10 @@ allodium-agent:
 polaris:
   s3:
     credentialVending: true
+    credentialsChecksum: 89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567
+  spark:
+    principal:
+      enabled: false
   catalog:
     adminGroup: lakehouse-admins
   identitySync:
@@ -74,3 +87,5 @@ gateway:
     secretName: dataplane-tls
   rules:
     passwordSecret: access-rules-verifier
+  retiredSparkKey:
+    secretName: ""

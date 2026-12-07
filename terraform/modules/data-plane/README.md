@@ -19,8 +19,9 @@ control-plane credential.
   below.
 - The `allodium-dataplane-compute` chart (the Polaris catalog and the
   reconciler agent) into the compute namespace. The agent runs the Trino
-  warehouses and Spark Connect clusters your users create; none are installed
-  by default.
+  warehouses your users create, and their Spark Connect clusters when
+  `spark_enabled` is true; none are installed by default. See "Spark or row
+  and column rules" below.
 - The browser auth gateway, part of the compute chart: an Envoy proxy with a
   token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
   wildcard Ingress for `*.<dataplane_domain>`. It is the single entry point
@@ -30,8 +31,9 @@ control-plane credential.
   installed, so the identity inputs are required.
 - NetworkPolicies that keep the engines behind the gateway: Trino warehouse
   coordinators admit traffic only from the gateway and from warehouse pods,
-  Polaris only from the gateway and the engines, and Valkey only from the
-  gateway. See "Network policies" below.
+  Polaris only from the gateway, the warehouse coordinators and, while Spark
+  is on, Spark drivers, and Valkey only from the gateway. See "Network
+  policies" below.
 - The query log, part of the compute chart: an OpenTelemetry Collector that
   records every finished Trino query as one log record, with a
   PersistentVolumeClaim (`query-log-collector-queue`) for its disk queue,
@@ -63,8 +65,15 @@ control-plane credential.
   `query-log-maintainer` in the storage namespace only. The admin password
   (`postgres_password`) is only in the storage namespace.
 - A Secret `object-store-credentials` in the compute namespace holding
-  `s3_access_key` and `s3_secret_key`. Polaris and Spark read them from it,
-  and so does Trino in `catalog_only` mode; see "Storage credentials" below.
+  `s3_access_key` and `s3_secret_key`. Polaris reads them from it, and so
+  does Trino in `catalog_only` mode; Spark never does. See "Storage
+  credentials" below.
+- Only when `spark_s3_access_key` is set: a Secret
+  `spark-object-store-credentials` in the compute namespace holding
+  `spark_s3_access_key` and `spark_s3_secret_key`. With `spark_enabled`
+  true, only the Spark clusters read it. With `spark_enabled` false it holds
+  Spark's retired key, and only the auth gateway reads it, to check that
+  the object store refuses it. See "Spark or row and column rules" below.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
   (key `ca.crt`) holding that CA bundle in each namespace: the compute
   namespace's for the agent, the gateway, Polaris and the warehouses, the
@@ -268,7 +277,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 |---|---|
 | `chart_version` | Pinned semver of the published `allodium-dataplane-compute`/`allodium-dataplane-storage` charts to install. Moves together with this module's own `version` — see below. |
 | `s3_endpoint` | URL of your S3-compatible object store, `scheme://host[:port]` with no path (e.g. `https://s3.eu-west-1.amazonaws.com`, `http://10.0.20.15:9000`). Use `http` only for a store reached over a private network: credentials and table data then cross it unencrypted. |
-| `s3_access_key` | Access key ID for the object store, with read and write access to the bucket. Polaris and the Spark Connect clusters always use it; the Trino warehouses only in `catalog_only` mode. In `vended` mode Polaris uses it to request table-scoped credentials, so it must be allowed STS AssumeRole on the store. Sensitive; must not be empty. |
+| `s3_access_key` | Access key ID for the object store, with read and write access to the bucket. Polaris always uses it; the Trino warehouses only in `catalog_only` mode. The Spark Connect clusters never do: they use `spark_s3_access_key`. In `vended` mode Polaris uses it to request table-scoped credentials, so it must be allowed STS AssumeRole on the store. Changing it restarts Polaris, which interrupts catalog requests for a few seconds. Sensitive; must not be empty. |
 | `s3_secret_key` | Secret access key for `s3_access_key`. Sensitive; must not be empty. |
 | `s3_bucket` | Existing bucket that holds this data plane's tables; the catalog's warehouse location is `s3://<s3_bucket>`. A valid S3 bucket name: 3-63 characters of `a-z`, `0-9`, `.` and `-`. |
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
@@ -302,6 +311,9 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace`. |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
 | `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It is trusted **in addition to** the system root CAs for those connections, never instead of them, so it only needs the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA). Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS. |
+| `spark_enabled` | `false` | Whether your users may run Spark Connect clusters. A data plane runs Spark or has row and column rules, never both: while `true`, the rules API refuses to create a rule. Setting it to `false` stops every running Spark cluster, losing its running jobs. `true` needs `spark_s3_access_key` and `spark_s3_secret_key`. See "Spark or row and column rules" below. |
+| `spark_s3_access_key` | `""` | Spark's own access key ID, with read and write access to the bucket. Required when `spark_enabled` is `true`, and must differ from `s3_access_key`. With `spark_enabled = false`, a key set here is Spark's retired key: rules are refused until the object store refuses it. Sensitive. |
+| `spark_s3_secret_key` | `""` | Secret access key for `spark_s3_access_key`. Set both or neither. Sensitive. |
 | `spark_executor_quota` | `{ pods = 20, cpu = "40", memory = "160Gi" }` | Cap on the Spark executor pods all of your users' Spark Connect clusters hold at once, as `{ pods, cpu, memory }`. It covers the whole data plane, not each cluster. Your users' code in the Spark drivers starts the executors, so the cap bounds the compute it can claim on your cluster and your cloud bill. When it is reached, further executors are refused, and Spark jobs run with fewer executors or wait for running ones to finish, and the cluster's status says the quota is full. A cluster whose single executor needs more CPU or memory than the whole quota is refused, with a status saying so. Spark drivers, Trino warehouses and tool sessions are not counted. Every executor sets its CPU and memory requests equal to its limits. `cpu` and `memory` are Kubernetes quantities, e.g. `"500m"` or `"12.5"` CPU, `"512Mi"` memory; `pods` is a whole number of at least 1. |
 | `agent_image` | `{}` (published image) | Image for the agent, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/allodium-agent` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/allodium-agent`), without a tag or digest, and `tag` to pin a different version. |
 | `spark_image` | `{}` (published image) | Image for the Spark Connect clusters the agent spawns, as `{ repository, tag }`. An empty field uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/spark-connect` at the chart's version). Set `repository` to pull from a mirror (e.g. `registry.example.com/allodium/spark-connect`), without a tag or digest, and `tag` to pin a different version. |
@@ -355,11 +367,13 @@ authenticated query. Leaving `control_plane_cidrs` empty falls back to an
 in-cluster namespace selector, which only works when the control plane runs
 in the same cluster — never in a real cross-cluster install.
 
-The Polaris server, the Trino warehouse pods and the Spark Connect drivers
-and executors may reach the object store, and only at `object_store_cidrs`,
-on the port in `s3_endpoint` (443 for `https` and 80 for `http` when it has
-none) and, when `s3_sts_endpoint` is set, on its port too. Nothing else in
-the data plane can reach it: not the agent, not the auth gateway. List every
+The Polaris server, the Trino warehouse pods and, while Spark is on, the
+Spark Connect drivers and executors may reach the object store, and only at
+`object_store_cidrs`, on the port in `s3_endpoint` (443 for `https` and 80
+for `http` when it has none) and, when `s3_sts_endpoint` is set, on its port
+too. The auth gateway may reach it too, but only while Spark is off and a
+retired Spark key is set, to check that key (see "Spark or row and column
+rules"). Nothing else in the data plane can reach it: not the agent. List every
 address the `s3_endpoint` host resolves to, and the `s3_sts_endpoint` host's
 (on AWS, the region's STS endpoint's); a missing or stale CIDR fails every
 query that reads or writes a table.
@@ -400,7 +414,20 @@ only when it changes table properties other than where the table writes
 its files, and the warehouses enable no procedure that adopts existing
 files.
 
-The Spark Connect clusters hold the bucket-wide key in both modes.
+The Spark Connect clusters, when `spark_enabled` is true, read and write
+files with a bucket-wide key of their own, `spark_s3_access_key`, in both
+modes. They never hold `s3_access_key`, so Spark's key can be retired
+without touching Polaris.
+
+Polaris reads `s3_access_key` only when it starts, so changing it or
+`s3_secret_key` restarts Polaris on its own during the apply, which
+interrupts catalog requests for a few seconds. In `catalog_only` mode the
+running warehouses read the key only when they start too: stop and start
+each from the workspace after the apply.
+
+Where your object store supports it, add a bucket policy that admits
+requests only from your cluster's egress addresses. A key copied out of the
+data plane is then of no use anywhere else.
 
 Vended credentials last about an hour. Trino renews them near expiry with
 the warehouse's own catalog principal, which holds no grants, so a single
@@ -413,6 +440,103 @@ existing catalog, and a location or setting added to it by hand through
 Polaris's management API is replaced. A change Polaris won't make in place,
 such as a warehouse location other than the one the catalog was created
 with, fails the apply and names the bootstrap Job.
+
+## Spark or row and column rules
+
+A data plane runs Spark Connect clusters or has row and column rules, never
+both. `spark_enabled` chooses, and it defaults to `false`: no Spark, and
+rules allowed.
+
+Why: every Spark cluster holds Spark's object-store key, which opens the
+whole bucket, and a catalog principal that can write every table. Spark runs
+your users' code on its driver, and that code can read both. So while Spark
+runs, a row filter or column mask stops nobody who can start a Spark job.
+Stopping the clusters does not take back a key someone already copied.
+That is why turning rules on also needs Spark's key retired at the object
+store, and why the data plane checks that itself.
+
+### Spark on
+
+With `spark_enabled = true` (and `spark_s3_access_key` and
+`spark_s3_secret_key` set), your users can start Spark Connect clusters. The
+rules API refuses to create, change or import a rule, with `409` and the
+code `spark_enabled`. Reading, exporting and deleting rules still work.
+
+### Switching Spark off
+
+Setting `spark_enabled = false` and applying:
+
+- The agent stops every running Spark cluster. The jobs running on them are
+  lost. It refuses to start new ones.
+- The catalog bootstrap Job removes Spark's catalog principal, its roles
+  and its credential, in the same apply.
+- Polaris stops admitting connections from Spark drivers.
+
+### Starting to use rules
+
+Do these in order:
+
+1. Set `spark_enabled = false`. Keep `spark_s3_access_key` and
+   `spark_s3_secret_key` set: with Spark off, they name Spark's retired
+   key. Apply.
+2. Rotate or delete Spark's key at your object store.
+3. Create rules. On each rule write, the auth gateway signs one request to
+   the bucket with the retired key. Once the object store refuses the key,
+   the gateway accepts the rule.
+4. Remove `spark_s3_access_key` and `spark_s3_secret_key` and apply. The
+   module deletes the `spark-object-store-credentials` Secret.
+
+The gateway checks the retired key only while it is set here. If you remove
+it before the key is dead at the store, the check is skipped and the key
+still works.
+
+### What a 409 from the rules API means
+
+| Code | Meaning | What to do |
+|---|---|---|
+| `spark_enabled` | Spark is on. | Set `spark_enabled = false` and apply. |
+| `spark_principal_present` | Polaris still has Spark's catalog principal. | Apply the module with `spark_enabled = false`; the bootstrap Job removes it. |
+| `spark_key_live` | The object store still accepts the retired Spark key. A key that authenticates but is denied the bucket counts as live. | Rotate or delete the key at your object store, then try again. |
+| `spark_check_failed` | The gateway could not tell: Polaris or the object store did not answer as expected. | Check that the gateway's verifier can reach Polaris and the object store (`object_store_cidrs`), and its logs, then try again. |
+
+The response's detail says the same, and never contains a key.
+
+### Turning Spark back on
+
+Set `spark_enabled = true` with a Spark key and apply. The rules API then
+refuses new rules. Existing rules stay, and while any rule exists in any
+catalog, Spark clusters refuse to start. Delete every rule first, from the
+workspace. A refused cluster shows the same message whatever the reason, so
+the control plane never learns whether Spark is off or rules are in use.
+
+### Upgrading from a release where Spark shared `s3_access_key`
+
+Every data plane before this release gave the Spark clusters the shared
+`s3_access_key`, so any Spark user could have copied the key Polaris still
+uses. This release also turns Spark off unless you set `spark_enabled`.
+
+To leave Spark off, and use rules:
+
+1. Create a new key for Polaris. Set `s3_access_key` and `s3_secret_key` to
+   it.
+2. Set the old shared key as `spark_s3_access_key` and
+   `spark_s3_secret_key`, with `spark_enabled = false`.
+3. Apply. Polaris restarts on its own, for a few seconds. In `catalog_only`
+   mode, stop and start the running warehouses too.
+4. Retire the old key at the object store, and continue from step 2 of
+   "Starting to use rules".
+
+To keep Spark:
+
+1. Delete every row filter and column mask first. While any rule exists, no
+   Spark cluster starts, and every running one restarts on this upgrade.
+2. Create a new key for Polaris and another for Spark. Set `s3_access_key`
+   and `s3_secret_key` to Polaris's, `spark_s3_access_key` and
+   `spark_s3_secret_key` to Spark's, and `spark_enabled = true`.
+3. Apply. Polaris restarts on its own, for a few seconds. In `catalog_only`
+   mode, stop and start the running warehouses too. Running Spark clusters
+   restart on their own with Spark's new key.
+4. Delete the old shared key at the object store.
 
 ## Network policies
 
@@ -489,6 +613,13 @@ enforcing NetworkPolicy, and the gateway refuses to create row filters
 and column masks. Only the gateway may reach the canary.
 `allow_rules_without_network_policy_enforcement` overrides the refusal,
 for test clusters only.
+
+Polaris admits connections only from the auth gateway, the Trino warehouse
+coordinators (not their workers), the agent's start-up check of the catalog
+credentials, the Polaris bootstrap Job and, only while `spark_enabled` is
+true, Spark Connect drivers. The gateway may reach the object store only
+while Spark is off and a retired Spark key is set, to check that key; at
+any other time it has no route there.
 
 The allows around the auth gateway:
 
@@ -1055,8 +1186,9 @@ credentials scoped to that table's location, so the object store refuses
 to delete any other table's files. With `catalog_only`, it deletes with
 the bucket-wide key, so it relies on no table listing another table's
 files. The auth gateway and the warehouses refuse to let a user commit
-such a table (see "Storage credentials" above); the Spark Connect
-clusters hold the bucket-wide key and can.
+such a table (see "Storage credentials" above); with `spark_enabled`
+true, the Spark Connect clusters hold a bucket-wide key of their own and
+can.
 
 To make one catalog differ from the rest, set its property
 `polaris.config.drop-with-purge.enabled` to `true` or `false` through the

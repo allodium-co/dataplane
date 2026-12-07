@@ -164,6 +164,13 @@ locals {
 
   warehouse = "s3://${var.s3_bucket}"
 
+  # Spark's own object-store key, in a Secret that exists only while
+  # spark_s3_access_key is set. count can't take a sensitive value, so
+  # nonsensitive() reveals only whether a key is set, never the key.
+  spark_key_set                 = nonsensitive(var.spark_s3_access_key != "")
+  spark_credentials_secret_name = "spark-object-store-credentials"
+  retired_spark_key_secret_name = !var.spark_enabled && local.spark_key_set ? local.spark_credentials_secret_name : ""
+
   # The query-log Collector's credentials, as Kubernetes EnvVars read from
   # the customer's Secrets by the kubelet. The values never pass through
   # Terraform state or the Collector's ConfigMap; exporters reference them as
@@ -393,9 +400,10 @@ resource "kubernetes_secret" "storage_access_rules_verifier" {
   }
 }
 
-# The only copy of the object-store keys in the cluster. Polaris and the Spark
-# drivers read them through secretKeyRef, and so does Trino in catalog_only
-# mode; the charts get only the name.
+# The only copy of s3_access_key in the cluster. Polaris reads it through
+# secretKeyRef, and so does Trino in catalog_only mode; the charts get only
+# the name. Spark never does: it has its own key, below, so retiring Spark's
+# key never touches Polaris.
 resource "kubernetes_secret" "object_store_credentials" {
   metadata {
     name      = "object-store-credentials"
@@ -405,6 +413,26 @@ resource "kubernetes_secret" "object_store_credentials" {
   data = {
     access-key = var.s3_access_key
     secret-key = var.s3_secret_key
+  }
+}
+
+# Spark's own object-store key, while spark_s3_access_key is set. With Spark
+# on, only the Spark pods read it, through secretKeyRef. With Spark off it is
+# the retired key: no Spark pod runs, and the gateway's verifier mounts it
+# only to check, before it accepts a row or column rule, that the object
+# store refuses it. User code on any Spark cluster could have copied the key,
+# so stopping the clusters is not enough: the key itself has to be dead.
+resource "kubernetes_secret" "spark_object_store_credentials" {
+  count = local.spark_key_set ? 1 : 0
+
+  metadata {
+    name      = local.spark_credentials_secret_name
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    access-key = var.spark_s3_access_key
+    secret-key = var.spark_s3_secret_key
   }
 }
 
@@ -663,16 +691,29 @@ resource "helm_release" "pl_compute" {
         # In vended mode Polaris uses the key in credentialsSecret to request
         # credentials scoped to each query's tables, from stsEndpoint (empty:
         # STS at endpoint; see local.sts_endpoint for AWS) by assuming roleArn
-        # where the store needs a role.
+        # where the store needs a role. Polaris reads the key only at start,
+        # so credentialsChecksum, a hash and never the key, rolls it when
+        # s3_access_key or s3_secret_key changes.
         s3 = {
           endpoint = var.s3_endpoint
           region   = var.s3_region
           credentialsSecret = {
             name = kubernetes_secret.object_store_credentials.metadata[0].name
           }
-          credentialVending = local.vended
-          stsEndpoint       = local.sts_endpoint
-          roleArn           = var.s3_role_arn
+          credentialsChecksum = sha256("${var.s3_access_key}\n${var.s3_secret_key}")
+          credentialVending   = local.vended
+          stsEndpoint         = local.sts_endpoint
+          roleArn             = var.s3_role_arn
+        }
+        # The Spark clusters' catalog principal exists only while Spark is
+        # on. With Spark off the bootstrap Job removes it, with its roles and
+        # credential, on every apply, and the rules API accepts no rule while
+        # it exists. The chart refuses to render unless this equals the
+        # agent's compute.spark.enabled below.
+        spark = {
+          principal = {
+            enabled = var.spark_enabled
+          }
         }
         catalog = {
           warehouse  = local.warehouse
@@ -762,10 +803,13 @@ resource "helm_release" "pl_compute" {
         # rather than a separate spark-specific toggle.
         #
         # The agent writes the object-store endpoint into the Trino
-        # warehouses and Spark Connect clusters it starts. Spark clusters
-        # always reference the credentials Secret from their pods; warehouses
-        # do only when vendedCredentials is false, and otherwise read files
-        # with the table-scoped credentials Polaris vends.
+        # warehouses and Spark Connect clusters it starts. Warehouses
+        # reference s3CredentialsSecret only when vendedCredentials is false,
+        # and otherwise read files with the table-scoped credentials Polaris
+        # vends. Spark clusters reference only Spark's own key,
+        # spark.credentialsSecret, and the agent runs them only while
+        # spark.enabled: with it off, it stops any running cluster and starts
+        # none.
         compute = merge({
           s3Endpoint = var.s3_endpoint
           s3Region   = var.s3_region
@@ -781,7 +825,11 @@ resource "helm_release" "pl_compute" {
             requireAuth = var.require_auth
           }
           spark = {
+            enabled     = var.spark_enabled
             requireAuth = var.require_auth
+            credentialsSecret = {
+              name = local.spark_credentials_secret_name
+            }
           }
           # The tenant-wide cap on Spark executors. Users' code in a driver
           # starts them through the API, so only a quota bounds the CPU and
@@ -808,8 +856,10 @@ resource "helm_release" "pl_compute" {
       # blocks the agent from ever registering.
       #
       # objectStore opens the object store to the Polaris server, Trino
-      # warehouses and Spark Connect clusters only, on s3_endpoint's port and
-      # s3_sts_endpoint's when that is set.
+      # warehouses and, while Spark is on, Spark Connect clusters only, on
+      # s3_endpoint's port and s3_sts_endpoint's when that is set. The
+      # gateway gets it too, but only while a retired Spark key is
+      # configured (see gateway.retiredSparkKey below).
       #
       # ingressController is the one namespace the gateway admits traffic from
       # and tool pods may reach on 443, so it must be where the controller
@@ -863,6 +913,15 @@ resource "helm_release" "pl_compute" {
         rules = {
           passwordSecret               = kubernetes_secret.access_rules_verifier.metadata[0].name
           allowUnenforcedNetworkPolicy = var.allow_rules_without_network_policy_enforcement
+        }
+        # With Spark off and a Spark key still given, that key is retired:
+        # the verifier refuses row and column rules until the object store
+        # refuses a request signed with it, the only way to know that a key
+        # user code may have copied is dead. The chart mounts the Secret into
+        # the verifier, and opens the gateway's egress to the object store,
+        # only while this is set. Empty with Spark on or with no Spark key.
+        retiredSparkKey = {
+          secretName = local.retired_spark_key_secret_name
         }
       }
       # The query log: an OpenTelemetry Collector records every finished
@@ -927,6 +986,21 @@ resource "helm_release" "pl_compute" {
       condition     = !(local.vended && local.s3_endpoint_is_aws && var.s3_role_arn == "")
       error_message = "s3_endpoint is an AWS endpoint and storage_credential_mode is \"vended\", but s3_role_arn is empty. AWS STS vends credentials scoped to a table only by assuming a role: set s3_role_arn to an IAM role that can read and write s3_bucket and that s3_access_key may assume. For a store where Polaris cannot vend credentials, set storage_credential_mode = \"catalog_only\" instead; the warehouses then read files with the bucket-wide key, unscoped."
     }
+    # Spark's key is its own, so it can be rotated or deleted at the object
+    # store to retire Spark without breaking Polaris, which holds
+    # s3_access_key. The messages name no key: these inputs are sensitive.
+    precondition {
+      condition     = !var.spark_enabled || (var.spark_s3_access_key != "" && var.spark_s3_secret_key != "")
+      error_message = "spark_enabled is true, but spark_s3_access_key or spark_s3_secret_key is empty. Spark Connect clusters read and write the bucket with a key of their own: create a key with read and write access to s3_bucket and set both, or set spark_enabled = false."
+    }
+    precondition {
+      condition     = (var.spark_s3_access_key == "") == (var.spark_s3_secret_key == "")
+      error_message = "spark_s3_access_key and spark_s3_secret_key must be set together or both left empty. Set the secret key that belongs to spark_s3_access_key, or unset both."
+    }
+    precondition {
+      condition     = var.spark_s3_access_key == "" || var.spark_s3_access_key != var.s3_access_key
+      error_message = "spark_s3_access_key is the same key as s3_access_key. Spark needs a key of its own, so that retiring it at the object store leaves Polaris working: create a separate key with read and write access to s3_bucket for spark_s3_access_key. When upgrading from a release where Spark shared s3_access_key, rotate s3_access_key first and set the old key here, as the module README's \"Spark or row and column rules\" section describes."
+    }
     # Tool pods may reach only the ingress controller's namespace, so a
     # kernel dialling a Service in any other namespace never reaches the
     # gateway. Only an in-cluster Service name says its namespace; an IP or
@@ -950,12 +1024,14 @@ resource "helm_release" "pl_compute" {
   # pod likewise can't start without query_log_writer, and no pod pulling
   # from a mirror can pull before image_pull exists. The gateway mounts
   # access_rules_verifier optionally, but without it every rules request
-  # fails.
+  # fails. Spark pods, and the gateway with a retired Spark key, mount
+  # spark_object_store_credentials and can't start before it exists.
   depends_on = [
     helm_release.pl_storage,
     kubernetes_secret.agent_token,
     kubernetes_secret.query_log_writer,
     kubernetes_secret.access_rules_verifier,
+    kubernetes_secret.spark_object_store_credentials,
     kubernetes_secret.control_plane_ca,
     kubernetes_config_map.tool_gateway_ca,
     kubernetes_secret.image_pull,

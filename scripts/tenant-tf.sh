@@ -17,6 +17,13 @@
 #   S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY   the object store
 # Optional env:
 #   S3_REGION            object store region (default: the module's)
+#   SPARK_ENABLED        "true" to run Spark Connect clusters instead of row and
+#                        column rules (default: the module's, Spark off)
+#   S3_SPARK_ACCESS_KEY_ID S3_SPARK_SECRET_ACCESS_KEY   Spark's own object-store
+#                        key, separate from S3_ACCESS_KEY_ID. Required with
+#                        SPARK_ENABLED=true; with Spark off, a key still set is
+#                        the retired Spark key the gateway must see refused
+#                        before it accepts rules.
 #   CATALOG_ADMIN_GROUP  IdP group that administers the catalog (default
 #                        lakehouse-admins). The customer's own input: the
 #                        issued tfvars never carries it.
@@ -158,6 +165,13 @@ export TF_VAR_s3_access_key="$S3_ACCESS_KEY_ID"
 export TF_VAR_s3_secret_key="$S3_SECRET_ACCESS_KEY"
 if [ -n "${S3_REGION:-}" ]; then
   export TF_VAR_s3_region="$S3_REGION"
+fi
+if [ -n "${SPARK_ENABLED:-}" ]; then
+  export TF_VAR_spark_enabled="$SPARK_ENABLED"
+fi
+if [ -n "${S3_SPARK_ACCESS_KEY_ID:-}" ]; then
+  export TF_VAR_spark_s3_access_key="$S3_SPARK_ACCESS_KEY_ID"
+  export TF_VAR_spark_s3_secret_key="${S3_SPARK_SECRET_ACCESS_KEY:-}"
 fi
 
 if [ "$action" = apply ]; then

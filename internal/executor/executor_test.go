@@ -23,6 +23,18 @@ func newTestExecutor(cfg Config) *Executor {
 
 var testS3Creds = S3CredentialsSecret{Name: "object-store-credentials", AccessKeyKey: "access-key", SecretKeyKey: "secret-key"}
 
+// testSparkS3Creds is Spark's own key Secret, named and keyed apart from
+// testS3Creds, so a test that finds it in a pod spec knows which one it came
+// from.
+var testSparkS3Creds = S3CredentialsSecret{Name: "spark-object-store-credentials", AccessKeyKey: "spark-access-key", SecretKeyKey: "spark-secret-key"}
+
+// admitted lets e start Spark clusters without a gateway to ask, for tests
+// of what a start creates rather than of whether it is admitted.
+func admitted(e *Executor) *Executor {
+	e.admitSpark = func(context.Context) error { return nil }
+	return e
+}
+
 // testCatalogCreds uses keys other than the defaults, so a test that finds
 // them in a pod spec knows they came from the config.
 var testCatalogCreds = CatalogCredentialsSecret{Name: "polaris-catalog-credentials", TrinoKey: "trino-key", SparkKey: "spark-key"}
@@ -318,8 +330,8 @@ func assertNoS3KeyLiteral(t *testing.T, path string, body []byte) {
 }
 
 // assertS3SecretRefEnv checks that the named container in a posted
-// Deployment reads both keys from testS3Creds.
-func assertS3SecretRefEnv(t *testing.T, body []byte, container string) {
+// Deployment reads both keys from ref, and from no other Secret.
+func assertS3SecretRefEnv(t *testing.T, body []byte, container string, ref S3CredentialsSecret) {
 	t.Helper()
 	var dep struct {
 		Spec struct {
@@ -337,8 +349,8 @@ func assertS3SecretRefEnv(t *testing.T, body []byte, container string) {
 		t.Fatal(err)
 	}
 	want := []map[string]any{
-		{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "object-store-credentials", "key": "access-key"}}},
-		{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": "object-store-credentials", "key": "secret-key"}}},
+		{"name": "AWS_ACCESS_KEY_ID", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": ref.Name, "key": ref.AccessKeyKey}}},
+		{"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": ref.Name, "key": ref.SecretKeyKey}}},
 	}
 	for _, c := range dep.Spec.Template.Spec.Containers {
 		if c.Name != container {
@@ -352,6 +364,35 @@ func assertS3SecretRefEnv(t *testing.T, body []byte, container string) {
 		return
 	}
 	t.Errorf("no container %q in deployment", container)
+}
+
+// TestSparkS3CredentialEnv_OwnSecret pins that Spark drivers read the object
+// store with Spark's own key Secret, keys defaulted the same way, and never
+// with the catalog-only warehouses' S3CredentialsSecret.
+func TestSparkS3CredentialEnv_OwnSecret(t *testing.T) {
+	cases := []struct {
+		name           string
+		ref            S3CredentialsSecret
+		wantAK, wantSK string
+	}{
+		{"explicit keys", S3CredentialsSecret{Name: "spark-s3", AccessKeyKey: "ak", SecretKeyKey: "sk"}, "ak", "sk"},
+		{"default keys", S3CredentialsSecret{Name: "spark-s3"}, "access-key", "secret-key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestExecutor(Config{S3CredentialsSecret: testS3Creds, SparkS3CredentialsSecret: tc.ref, CatalogCredentialsSecret: testCatalogCreds})
+			want := []map[string]any{
+				secretKeyEnv("AWS_ACCESS_KEY_ID", "spark-s3", tc.wantAK),
+				secretKeyEnv("AWS_SECRET_ACCESS_KEY", "spark-s3", tc.wantSK),
+			}
+			if got := e.sparkS3CredentialEnv(); !reflect.DeepEqual(got, want) {
+				t.Errorf("env = %v, want %v", got, want)
+			}
+			if got := e.sparkDriverSecretEnv()[:2]; !reflect.DeepEqual(got, want) {
+				t.Errorf("driver secret env = %v, want it to start with %v", got, want)
+			}
+		})
+	}
 }
 
 func TestS3CredentialEnv_DefaultKeys(t *testing.T) {
@@ -380,24 +421,38 @@ func TestS3CredentialEnv_DefaultKeys(t *testing.T) {
 }
 
 // TestEnsureRunning_S3CredentialsSecretRequired pins that neither engine
-// starts without the Secret name, and that nothing reaches the API server.
+// starts without its own object-store key Secret's name, a Spark cluster
+// never falling back to the catalog-only warehouses' Secret, and that nothing
+// reaches the API server.
 func TestEnsureRunning_S3CredentialsSecretRequired(t *testing.T) {
-	cfg := testCfg()
-	cfg.S3CredentialsSecret = S3CredentialsSecret{}
-	cases := map[string]func(e *Executor) error{
-		"warehouse": func(e *Executor) error {
-			return e.EnsureWarehouseRunning(context.Background(), domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2})
+	cases := map[string]struct {
+		unset func(cfg *Config)
+		want  string
+		run   func(e *Executor) error
+	}{
+		"warehouse": {
+			unset: func(cfg *Config) { cfg.S3CredentialsSecret = S3CredentialsSecret{} },
+			want:  "(S3_CREDENTIALS_SECRET)",
+			run: func(e *Executor) error {
+				return e.EnsureWarehouseRunning(context.Background(), domain.WarehouseSpec{ID: "wh-1", Name: "w", Profile: "s", HeapSizeGb: 2})
+			},
 		},
-		"spark cluster": func(e *Executor) error {
-			return e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+		"spark cluster": {
+			unset: func(cfg *Config) { cfg.SparkS3CredentialsSecret = S3CredentialsSecret{} },
+			want:  "(SPARK_S3_CREDENTIALS_SECRET)",
+			run: func(e *Executor) error {
+				return e.EnsureSparkClusterRunning(context.Background(), domain.SparkClusterSpec{ID: "sc-1"})
+			},
 		},
 	}
-	for name, run := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			cfg := testCfg()
+			tc.unset(&cfg)
 			fake := &recordingK8s{}
-			err := run(newWithClient(cfg, fake))
-			if err == nil || !strings.Contains(err.Error(), "S3_CREDENTIALS_SECRET") {
-				t.Fatalf("want error naming S3_CREDENTIALS_SECRET, got %v", err)
+			err := tc.run(admitted(newWithClient(cfg, fake)))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want error naming %s, got %v", tc.want, err)
 			}
 			if len(fake.posts)+len(fake.deletes)+len(fake.patches)+len(fake.gets) != 0 {
 				t.Errorf("rejected config made k8s calls: %+v", fake)
@@ -426,7 +481,7 @@ func TestEnsureRunning_CatalogCredentialsSecretRequired(t *testing.T) {
 	for name, run := range cases {
 		t.Run(name, func(t *testing.T) {
 			fake := &recordingK8s{}
-			err := run(newWithClient(cfg, fake))
+			err := run(admitted(newWithClient(cfg, fake)))
 			if err == nil || !strings.Contains(err.Error(), "CATALOG_CREDENTIALS_SECRET") {
 				t.Fatalf("want error naming CATALOG_CREDENTIALS_SECRET, got %v", err)
 			}

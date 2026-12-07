@@ -44,7 +44,7 @@ variable "s3_region" {
 }
 
 variable "s3_access_key" {
-  description = "Access key ID for the object store, with read and write access to s3_bucket. Polaris and the Spark Connect clusters always use it. The Trino warehouses use it only when storage_credential_mode is catalog_only; in vended mode Polaris uses it to request credentials scoped to each table, so it must also be allowed to call STS AssumeRole on the store."
+  description = "Access key ID for the object store, with read and write access to s3_bucket. Polaris always uses it. The Trino warehouses use it only when storage_credential_mode is catalog_only; in vended mode Polaris uses it to request credentials scoped to each table, so it must also be allowed to call STS AssumeRole on the store. The Spark Connect clusters never use it: they have their own key, spark_s3_access_key. Changing it restarts Polaris, which interrupts catalog requests for a few seconds."
   type        = string
   sensitive   = true
   nullable    = false
@@ -84,7 +84,7 @@ variable "s3_bucket" {
 # release in main.tf, because a variable's own validation can't read another
 # variable before Terraform 1.9.
 variable "storage_credential_mode" {
-  description = "How the Trino warehouses get access to table files. \"vended\" (the default): the warehouses hold no object-store key; for each query Polaris vends short-lived credentials scoped to the tables it reads (read-only for a user with TABLE_READ_DATA, read-write with write privileges), so a user's catalog grants decide which files they can read as well as which tables they can load. It needs STS AssumeRole on the store: S3-compatible stores such as MinIO, RustFS and Ceph usually answer STS at s3_endpoint (else set s3_sts_endpoint), and AWS needs s3_role_arn. \"catalog_only\": for stores without STS, such as Cloudflare R2 or Backblaze B2. It is weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide s3_access_key, so file reads are not scoped per table or per user. Spark Connect clusters hold the bucket-wide key in both modes."
+  description = "How the Trino warehouses get access to table files. \"vended\" (the default): the warehouses hold no object-store key; for each query Polaris vends short-lived credentials scoped to the tables it reads (read-only for a user with TABLE_READ_DATA, read-write with write privileges), so a user's catalog grants decide which files they can read as well as which tables they can load. It needs STS AssumeRole on the store: S3-compatible stores such as MinIO, RustFS and Ceph usually answer STS at s3_endpoint (else set s3_sts_endpoint), and AWS needs s3_role_arn. \"catalog_only\": for stores without STS, such as Cloudflare R2 or Backblaze B2. It is weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide s3_access_key, so file reads are not scoped per table or per user. Spark Connect clusters, when spark_enabled, read files with their own bucket-wide key, spark_s3_access_key, in both modes."
   type        = string
   default     = "vended"
   nullable    = false
@@ -287,6 +287,36 @@ variable "require_auth" {
   description = "Fail closed: when true, both agent-spawned Trino warehouse creation AND agent-spawned Spark Connect cluster creation fail if no JWT identity is set, so a production data plane can never start an unauthenticated warehouse or Spark Connect endpoint. Drives both compute.jwt.requireAuth (Trino) and compute.spark.requireAuth (Spark Connect gRPC, fronted by the Envoy jwt_authn sidecar) since both reuse the same tenant identity. This module requires the identity, so it is always passed; the switch is a fail-closed guard on the agent's side and defaults false."
   type        = bool
   default     = false
+}
+
+# Whether Spark runs is a choice between Spark and row and column rules: a
+# Spark cluster holds a key that opens the whole bucket and a catalog
+# principal that can write every table, and any user code on a driver can
+# read both, so no row filter or column mask holds while Spark runs. The
+# rules that span these inputs and s3_access_key are preconditions on the
+# compute release in main.tf, because a variable's own validation can't read
+# another variable before Terraform 1.9.
+variable "spark_enabled" {
+  description = "Whether your users may run Spark Connect clusters in this data plane. A data plane runs Spark or has row and column rules, never both: while true, the rules API refuses to create a rule. Setting it to false stops every running Spark cluster, losing the jobs running on it, and refuses new ones; the next apply removes Spark's catalog principal. Requires spark_s3_access_key and spark_s3_secret_key when true."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "spark_s3_access_key" {
+  description = "Access key ID the Spark Connect clusters read and write s3_bucket with, kept separate from s3_access_key so it can be retired without touching Polaris. Required when spark_enabled is true, and must differ from s3_access_key. With spark_enabled = false, a key still set here is Spark's retired key: the data plane refuses row and column rules until the object store refuses it, so rotate or delete it at the store before you remove it here. Empty (the default): no Spark key."
+  type        = string
+  default     = ""
+  sensitive   = true
+  nullable    = false
+}
+
+variable "spark_s3_secret_key" {
+  description = "Secret access key for spark_s3_access_key. Set both or neither."
+  type        = string
+  default     = ""
+  sensitive   = true
+  nullable    = false
 }
 
 variable "spark_executor_quota" {

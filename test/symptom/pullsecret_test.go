@@ -94,7 +94,9 @@ func startPullWorkloads(t *testing.T, pullSecrets []string) pullWorkloads {
 	if err := store.ApplySpec(ctx, spec); err != nil {
 		t.Fatalf("ApplySpec: %v", err)
 	}
-	exec := executor.NewWithClient(pullExecutorConfig(ns, pullSecrets), k8s, nil)
+	cfg := pullExecutorConfig(ns, pullSecrets)
+	admitSpark(t, &cfg)
+	exec := executor.NewWithClient(cfg, k8s, nil)
 	runReconciler(t, app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, store, exec, nil))
 
 	deployments := "/apis/apps/v1/namespaces/" + ns + "/deployments/"

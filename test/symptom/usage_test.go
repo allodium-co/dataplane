@@ -162,6 +162,7 @@ func startSparkCluster(t *testing.T) (string, podTemplate) {
 		S3CredentialsSecret:      executor.S3CredentialsSecret{Name: "object-store-credentials"},
 		CatalogCredentialsSecret: executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
 	}
+	admitSpark(t, &cfg)
 	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
 	runReconciler(t, app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, store, exec, nil))
 

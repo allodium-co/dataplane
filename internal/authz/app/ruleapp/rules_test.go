@@ -20,7 +20,7 @@ const (
 
 func TestNewRuleService(t *testing.T) {
 	w := newWorld()
-	full := Config{Identity: w.identity, Access: w.access, Schemas: w.schemas, Groups: w.groups, DryRun: w.dry, Store: w.store, Enforcement: w.enforcement}
+	full := Config{Identity: w.identity, Access: w.access, Schemas: w.schemas, Groups: w.groups, DryRun: w.dry, Store: w.store, Enforcement: w.enforcement, Gate: w.gate}
 	s, err := NewRuleService(full)
 	if err != nil || s.maxImport != DefaultMaxImportRules || s.timeout != DefaultImportTimeout || s.concurrency != DefaultDryRunConcurrency {
 		t.Fatalf("NewRuleService = %+v, %v; want the defaults", s, err)
@@ -33,6 +33,7 @@ func TestNewRuleService(t *testing.T) {
 		"no dry runner":    func(c *Config) { c.DryRun = nil },
 		"no store":         func(c *Config) { c.Store = nil },
 		"no enforcement":   func(c *Config) { c.Enforcement = nil },
+		"no write gate":    func(c *Config) { c.Gate = nil },
 		"negative cap":     func(c *Config) { c.MaxImportRules = -1 },
 		"negative timeout": func(c *Config) { c.ImportTimeout = -time.Second },
 		"negative fan-out": func(c *Config) { c.DryRunConcurrency = -1 },
@@ -82,6 +83,142 @@ var operations = map[string]call{
 		_, err := s.History(ctx, bearer, cat, HistoryQuery{})
 		return err
 	},
+	"status": func(ctx context.Context, s *RuleService, bearer, cat string) error {
+		_, err := s.Status(ctx, bearer, cat)
+		return err
+	},
+}
+
+// gatedOperations are the writes that can leave a catalog with a rule it
+// did not have; every other operation never asks the write gate.
+var gatedOperations = map[string]bool{"create": true, "update": true, "import": true}
+
+// A closed write gate refuses every write that can add a rule, before any
+// schema, group list, dry run or store is touched, and leaves reads,
+// exports, history and deletes alone.
+func TestClosedGateRefusesOnlyRuleWrites(t *testing.T) {
+	codes := []string{CodeSparkEnabled, CodeSparkPrincipalPresent, CodeSparkKeyLive, CodeSparkCheckFailed}
+	for _, code := range codes {
+		for op, run := range operations {
+			if op == "status" {
+				continue
+			}
+			t.Run(code+"/"+op, func(t *testing.T) {
+				w := newWorld()
+				w.store.rules = []rules.Rule{{ID: "rule-1", Catalog: catalog, Namespace: sales, Table: "orders", Kind: rules.KindRowFilter, AllReaders: true, Filter: portableFilter}}
+				w.gate.err = closedBy(code)
+				err := run(t.Context(), w.service(), adminTok, catalog)
+				if !gatedOperations[op] {
+					if err != nil || w.gate.calls != 0 {
+						t.Fatalf("err = %v, gate asked %d times; want it to work without the gate", err, w.gate.calls)
+					}
+					return
+				}
+				var closed *UnavailableError
+				if !errors.As(err, &closed) || !errors.Is(err, ErrRulesUnavailable) || closed.Code != code || closed.Detail == "" {
+					t.Fatalf("err = %#v, want the gate's *UnavailableError with code %s", err, code)
+				}
+				if got := w.touched(); !slices.Equal(got, []string{"gate"}) {
+					t.Fatalf("a refused write touched %v, want only the gate", got)
+				}
+			})
+		}
+	}
+}
+
+// A gate that cannot answer refuses the write as an unavailable port does:
+// never as open, and never as one of the caller's own errors.
+func TestFailingGateRefusesRuleWrites(t *testing.T) {
+	for op := range gatedOperations {
+		for name, gateErr := range map[string]error{
+			"plain":            errors.New("polaris: HTTP 503"),
+			"a caller's error": fmt.Errorf("adapter: %w", ErrForbidden),
+			"wrapped refusal":  fmt.Errorf("gate: %w", closedBy(CodeSparkKeyLive)),
+			"canceled":         context.Canceled,
+			"bare sentinel":    ErrRulesUnavailable,
+		} {
+			t.Run(op+"/"+name, func(t *testing.T) {
+				w := newWorld()
+				w.store.rules = []rules.Rule{{ID: "rule-1", Catalog: catalog, Namespace: sales, Table: "orders", Kind: rules.KindRowFilter}}
+				w.gate.err = gateErr
+				err := operations[op](t.Context(), w.service(), adminTok, catalog)
+				var closed *UnavailableError
+				if errors.As(gateErr, &closed) {
+					if !errors.As(err, &closed) || closed.Code != CodeSparkKeyLive {
+						t.Fatalf("err = %v, want the wrapped *UnavailableError", err)
+					}
+				} else if err == nil || errors.Is(err, ErrForbidden) || errors.Is(err, ErrRulesUnavailable) || errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v, want an opaque unavailable error", err)
+				}
+				if got := w.touched(); !slices.Equal(got, []string{"gate"}) {
+					t.Fatalf("a refused write touched %v, want only the gate", got)
+				}
+			})
+		}
+	}
+}
+
+// An open gate is asked once per gated write, and the write goes on.
+func TestOpenGateIsAskedOncePerWrite(t *testing.T) {
+	for op := range gatedOperations {
+		w := newWorld()
+		w.store.rules = []rules.Rule{{ID: "rule-1", Catalog: catalog, Namespace: sales, Table: "orders", Kind: rules.KindRowFilter}}
+		if err := operations[op](t.Context(), w.service(), adminTok, catalog); err != nil {
+			t.Fatalf("%s: %v", op, err)
+		}
+		if w.gate.calls != 1 {
+			t.Fatalf("%s: gate asked %d times, want once", op, w.gate.calls)
+		}
+	}
+}
+
+func TestUnavailableError(t *testing.T) {
+	err := error(closedBy(CodeSparkKeyLive))
+	if !errors.Is(err, ErrRulesUnavailable) || errors.Is(err, ErrForbidden) {
+		t.Fatalf("errors.Is mismatch for %v", err)
+	}
+	if got := err.Error(); got != "rules: rules cannot be written on this data plane: spark_key_live" || strings.Contains(got, "admin") {
+		t.Fatalf("Error() = %q: want the sentinel and code, not the detail", got)
+	}
+}
+
+func TestStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		gateErr  error
+		unforced bool // the cluster is not known to enforce NetworkPolicy
+		want     RulesStatus
+		wantErr  bool
+	}{
+		{name: "open", want: RulesStatus{RulesAllowed: true}},
+		{name: "open gate, not enforced", unforced: true, want: RulesStatus{Reason: ReasonNetworkPolicyNotEnforced}},
+		{name: "spark on, not enforced", gateErr: closedBy(CodeSparkEnabled), unforced: true,
+			want: RulesStatus{SparkEnabled: true, Reason: ReasonNetworkPolicyNotEnforced}},
+		{name: "spark on", gateErr: closedBy(CodeSparkEnabled), want: RulesStatus{SparkEnabled: true, Reason: CodeSparkEnabled}},
+		{name: "principal present", gateErr: closedBy(CodeSparkPrincipalPresent), want: RulesStatus{Reason: CodeSparkPrincipalPresent}},
+		{name: "key live", gateErr: closedBy(CodeSparkKeyLive), want: RulesStatus{Reason: CodeSparkKeyLive}},
+		{name: "check failed", gateErr: closedBy(CodeSparkCheckFailed), want: RulesStatus{Reason: CodeSparkCheckFailed}},
+		{name: "gate fails", gateErr: errors.New("boom"), wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWorld()
+			w.gate.err = tc.gateErr
+			if tc.unforced {
+				w.enforcement.err = errors.New("canary reached Polaris")
+			}
+			got, err := w.service().Status(t.Context(), adminTok, catalog)
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Fatalf("Status = %+v, %v; want %+v, error %v", got, err, tc.want, tc.wantErr)
+			}
+			if errors.Is(err, ErrRulesUnavailable) {
+				t.Fatalf("a failing gate reported as closed: %v", err)
+			}
+			if w.gate.calls != 1 || len(w.store.calls) != 0 {
+				t.Fatalf("gate asked %d times, store %v; want the gate once and no store", w.gate.calls, w.store.calls)
+			}
+		})
+	}
 }
 
 // A caller who is not a catalog admin, or whose token or authorization

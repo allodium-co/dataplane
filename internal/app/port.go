@@ -48,8 +48,9 @@ type WorkloadManager interface {
 	// SparkClusterConfigStale reports whether a running Spark cluster was
 	// created from a different rendering than the agent would produce for spec
 	// now. False, with no error, when the cluster does not exist. An error
-	// wrapping domain.ErrInvalidSpec means the spec itself was refused; any
-	// other means the check could not run.
+	// wrapping domain.ErrInvalidSpec means the spec itself was refused, and
+	// domain.ErrSparkUnavailable that Spark is switched off; any other means
+	// the check could not run.
 	SparkClusterConfigStale(ctx context.Context, spec domain.SparkClusterSpec) (bool, error)
 
 	// ToolSessionIDs is every tool session that has a pod, ready or not.

@@ -22,6 +22,15 @@ polaris:
   identitySync:
     principal:
       enabled: false
+  # The Spark clusters' catalog principal, which holds CATALOG_MANAGE_CONTENT
+  # and is readable by any code a user runs on a Spark driver. With false
+  # the bootstrap job removes it, with its roles and credential. Helm can't
+  # pass the agent's Spark switch down to Polaris, so the render fails
+  # unless this equals allodium-agent.compute.spark.enabled: the principal
+  # exists exactly while Spark runs. Off, like Spark.
+  spark:
+    principal:
+      enabled: false
   # This chart owns the policy for who may reach Polaris
   # (templates/networkpolicies.yaml #14), because only it knows the auth
   # gateway's labels. The subchart's own same-namespace policy would admit
@@ -50,6 +59,19 @@ allodium-agent:
     # http://query-log-collector:8088/v1/trino/events while queryLog.enabled
     # is true, and is empty while it is false.
     queryLogCollectorUrl: "http://query-log-collector:8088/v1/trino/events"
+    # The Spark switch: whether this data plane runs Spark Connect clusters.
+    # A data plane runs Spark or has row and column rules, never both. Every
+    # Spark cluster holds a storage key that opens the whole bucket and a
+    # catalog principal that manages all content, and user code on a driver
+    # can read both, so no row filter or column mask would hold while Spark
+    # runs. Off by default, so rules work out of the box. The umbrella's
+    # templates read this one value: the gateway's verifier refuses rules
+    # while it is on, and Polaris admits Spark drivers
+    # (templates/networkpolicies.yaml #14) only while it is on.
+    # polaris.spark.principal.enabled must equal it; the render fails
+    # otherwise. Must be a bool.
+    spark:
+      enabled: false
   # Where the gateway routes browsers' query-history reads: the query-log
   # reader the storage chart runs beside Postgres, in
   # networkPolicy.storageNamespace. Helm can't build the URL for the agent,
@@ -69,8 +91,9 @@ networkPolicy:
   enabled: true
   # The customer's S3-compatible object store. With cidrs set, the Polaris
   # server, Trino warehouse pods, Spark Connect drivers and Spark executors may
-  # reach those CIDRs on these ports (templates/networkpolicies.yaml #5);
-  # nothing else may. NetworkPolicy is CIDR-only, so list what the S3
+  # reach those CIDRs on these ports (templates/networkpolicies.yaml #5), and
+  # the auth gateway while gateway.retiredSparkKey is set (#5b); nothing else
+  # may. NetworkPolicy is CIDR-only, so list what the S3
   # endpoint's host resolves to. Empty renders no rule, so default-deny
   # egress blocks the object store.
   objectStore:
@@ -328,6 +351,24 @@ gateway:
         limits:
           cpu: 50m
           memory: 32Mi
+  # Spark's old object-store key, after Spark is switched off. Stopping
+  # Spark clusters does not revoke a key that user code on one could have
+  # copied, so the key must be rotated or deleted at the object store, and
+  # the verifier refuses row and column rules until the store refuses one
+  # bucket listing signed with it. The listing goes to
+  # allodium-agent.compute.s3Endpoint and s3Region, for the bucket of
+  # polaris.catalog.warehouse (s3://<bucket>[/<path>]); the render fails
+  # unless all three are usable.
+  retiredSparkKey:
+    # Existing Secret in this namespace holding the retired key under
+    # access-key and secret-key. Mounted into the verifier only, never
+    # Envoy, and with the lockdown on it opens the gateway's egress to
+    # networkPolicy.objectStore (templates/networkpolicies.yaml #5b), which
+    # the gateway has only while this is set. The chart never creates it;
+    # the Terraform module does. Must be empty while
+    # allodium-agent.compute.spark.enabled is true; the render fails
+    # otherwise. Empty: no retired key to check.
+    secretName: ""
   ingress:
     # IngressClass that serves *.<domain>. The template's nginx annotations
     # assume ingress-nginx, which also sets the X-Forwarded-Proto: https that

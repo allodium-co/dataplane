@@ -110,14 +110,18 @@ validate the token again themselves, but both accept it without its proof,
 so they are reachable only through the gateway and from inside the data
 plane. NetworkPolicies admit traffic to the Trino coordinators only from the
 gateway and the warehouses' own pods, and to Polaris only from the gateway,
-the warehouses, Spark Connect drivers, the agent's catalog-credential check
-and Polaris's own bootstrap job. Polaris has no Ingress, and nothing outside
+the warehouse coordinators (not their workers), the agent's
+catalog-credential check at start-up, Polaris's own bootstrap job and, only
+in a data plane with Spark switched on, Spark Connect drivers. Polaris has
+no Ingress, and nothing outside
 the namespace reaches it, the control plane included. So a stolen token
 without its key can't be replayed against an engine or the catalog from
 outside the namespace.
 
 Inside the namespace, your users' code runs in three places, and only one of
-them reaches Polaris. Spark executors don't: the driver loads tables, plans
+them reaches Polaris. Spark runs only in a data plane that switches it on
+(see [Spark or row and column rules](#spark-or-row-and-column-rules)); the
+rest of this paragraph is about such a data plane. Spark executors don't: the driver loads tables, plans
 scans and commits, and executors read and write data files with the
 object-store key alone. Spark hands its whole configuration to executors,
 the Spark principal's catalog credential included, so this also keeps
@@ -348,8 +352,8 @@ credentials near expiry with the warehouse's own principal, which holds no
 grants, so a single read that runs longer than the credentials' lifetime
 (about an hour) fails rather than continuing. Catalog-only mode, for object stores without STS, keeps a
 bucket-wide key in the warehouses: there Polaris still enforces which tables
-a user can load, but file reads are not scoped. Spark always holds a
-bucket-wide key and is not a boundary between users.
+a user can load, but file reads are not scoped. Spark, where it is switched
+on, holds a bucket-wide key of its own and is not a boundary between users.
 
 On the catalog host the gateway forwards only the writes the workspace UI
 makes. It forwards a table commit only when the commit changes table
@@ -379,10 +383,11 @@ refuses the rename rather than let it through. Iceberg has no namespace
 rename, so renaming a table is the only way a name changes through the
 gateway.
 
-Spark can commit such references. Iceberg's Spark extensions make
-`add_files`, `register_table` and `rewrite_table_path` callable, and Spark
-reaches Polaris directly, not through the gateway. That adds nothing today,
-because Spark holds a bucket-wide key and is not a boundary between users.
+Spark, where it is switched on, can commit such references. Iceberg's Spark
+extensions make `add_files`, `register_table` and `rewrite_table_path`
+callable, and Spark reaches Polaris directly, not through the gateway. That
+adds nothing today, because Spark holds a bucket-wide key of its own and is
+not a boundary between users.
 If Spark moved to scoped credentials, the gateway's guard alone would not be
 enough.
 
@@ -602,18 +607,19 @@ Turning Iceberg's table statistics off would blank `SHOW STATS` and the
 estimates for every table and every reader, cost every query the
 statistics its plan is chosen by, and leave the scans and `EXPLAIN
 ANALYZE` as they are, so they stay on. The rules
-are enforced by the warehouses only. A Spark Connect cluster reads tables
-with the Spark principal and a bucket-wide key, and anyone whose Polaris
-grants let them load a table can read its files directly with the
-credentials Polaris vends: neither applies a row filter or a mask. A rule
-restricts what Trino returns; the Polaris grant still decides who may read
-the table at all.
+are enforced by the warehouses only. Anyone whose Polaris grants let them
+load a table can read its files directly with the credentials Polaris
+vends, which applies no row filter or mask. A rule restricts what Trino
+returns; the Polaris grant still decides who may read the table at all.
+Spark would apply neither, which is why a data plane has rules or runs
+Spark, never both (see
+[Spark or row and column rules](#spark-or-row-and-column-rules)).
 
 Those vended credentials reach no one but the warehouses only because of
 where a request can come from: from outside, the gateway never asks Polaris
 for them (below); from inside, Polaris's NetworkPolicy admits only the
-gateway, the Trino warehouses, Spark drivers, the agent's start-up check and
-the catalog bootstrap Job. A cluster whose network plugin doesn't enforce
+gateway, the Trino warehouse coordinators, the agent's start-up check and
+the catalog bootstrap Job, and Spark drivers only while Spark is on. A cluster whose network plugin doesn't enforce
 NetworkPolicy ignores that policy without a word, and then a pod that runs a
 user's code could ask Polaris with the user's own token. So the chart runs a
 canary: a pod whose labels Polaris's policy doesn't admit and whose own
@@ -639,8 +645,9 @@ polices some pods some of the time), is off by default, and is read only
 by the verifier at start-up: nothing in the workspace or the control plane
 can set it.
 
-Spark runs your users' code, so it gets no way around the gateway either.
-A Spark Connect driver starts its own executor pods, and that is the only
+Where Spark is switched on, it runs your users' code, so it gets no way
+around the gateway either. A Spark Connect driver starts its own executor
+pods, and that is the only
 thing it may do with the Kubernetes API: its Role covers pods and nothing
 else, so no ConfigMaps, Secrets or Services. Executors run as a separate
 ServiceAccount with no permissions and no API token. Because RBAC can't say
@@ -704,7 +711,7 @@ subnet. Nothing new crosses to the control plane: the API server is your cluster
 The agent itself gets no access to Secrets: its Role grants none, so it
 can't read, overwrite or delete the credentials in its namespace through the
 API. It only names them in the pods it creates, the catalog credentials, the
-storage key and Trino's internal shared secret among them. That last one is
+storage keys and Trino's internal shared secret among them. That last one is
 the secret Trino's nodes sign their calls to each other with. There is one
 per tenant, generated by the agent chart at install and kept on upgrade, and
 it is mounted only into Trino pods. So a compromised Trino node could make
@@ -723,6 +730,53 @@ requests to a pod of its own while that admin reads the history, and reuse
 the token it captured until it expires. That the agent never receives or
 reads a query event is held by its code, which does none of this, not by
 RBAC.
+
+### Spark or row and column rules
+
+A data plane runs Spark Connect clusters or has row and column rules, never
+both. Spark is opt-in per data plane: a setting in your own Terraform
+configuration (`spark_enabled`), off by default, which the control plane
+can't change. A Spark cluster holds a storage key that opens the whole
+bucket and a Polaris principal that can manage every table's content, and
+the user code a driver runs can read both. No row filter or column mask
+holds against someone who can start a Spark job, so the data plane does not
+let the two coexist.
+
+Spark has a storage key of its own, separate from the one Polaris holds, so
+retiring Spark's key never touches the catalog. Only Spark pods are given
+it, and only while Spark is on. With Spark off, the agent stops every
+running Spark cluster and starts none, the Polaris bootstrap job removes
+the Spark principal and its roles, and Polaris admits no connection from a
+Spark driver.
+
+The rules API refuses to create, change or import a rule until Spark is
+off, the Spark principal is absent from Polaris, and, if a retired Spark key
+is configured, that key is dead at the object store. It checks all three on
+every such write. Stopping the clusters does not take back a key that user
+code already copied, so the verifier tests the key itself: it signs one
+request to the bucket with it that lists nothing, and counts the key as
+dead only when the object store answers that the key is unknown or its
+signature invalid. A key that authenticates, even one denied the request,
+counts as live, and an answer the verifier can't read refuses the write.
+Reading, exporting and deleting rules always work: deleting every rule is
+how a data plane goes back to Spark. The check runs only while the retired
+key is configured, so removing that setting before the key is rotated skips
+it.
+
+To test that key, the gateway holds it, mounted only into the verifier, and
+may reach the object store's addresses, only while Spark is off and a
+retired key is configured. At any other time the gateway holds no storage
+key and has no route to the object store. The request reads and writes no
+data.
+
+With Spark on, the agent asks the verifier one yes-or-no question before it
+starts a Spark cluster, on a port that only the agent may reach: may Spark
+start? The answer is yes only when Spark is on and no catalog has a rule.
+The answer stays in the data plane. A no, or no answer at all, refuses the
+start, and the agent reports every refusal, and a cluster stopped because
+Spark is off, to the control plane with one and the same generic message.
+So the control plane learns neither whether Spark is switched off nor
+whether a catalog has rules.
 
 ### Tool hosts
 
@@ -1123,11 +1177,14 @@ only its confidentiality.
   catalog endpoints that hand out storage access or a principal's
   credentials, and never forwards to Polaris's token endpoint. With vended
   credentials, the default, the warehouses hold no
-  object-store key. The bucket-wide key is held by Polaris, which uses it to
-  issue scoped credentials and is reached only through the gateway's
-  filtered catalog host and from inside the data plane; by Spark, which
-  nothing outside its namespace reaches; and in catalog-only mode by the
-  warehouses, which use it to read files for each query.
+  object-store key. Polaris's bucket-wide key is held by Polaris, which uses
+  it to issue scoped credentials and is reached only through the gateway's
+  filtered catalog host and from inside the data plane, and in catalog-only
+  mode by the warehouses, which use it to read files for each query. Where
+  Spark is switched on, Spark holds a bucket-wide key of its own, and
+  nothing outside its namespace reaches it. Where Spark has been switched
+  off and its key retired, the gateway's verifier holds that key only to
+  confirm the object store refuses it.
 - **Detection is limited.** Its queries run as the user its token names, so
   your query log records them under that user's name and subject, where they look
   like the user's own. A catalog grant change through the gateway is not a

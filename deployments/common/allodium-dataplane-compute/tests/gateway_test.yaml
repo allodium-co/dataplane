@@ -2363,3 +2363,256 @@ tests:
       - matchRegex:
           path: data["envoy.yaml"]
           pattern: "(?s)stat_prefix: gateway\\n.*\\n\\s+path_with_escaped_slashes_action: REJECT_REQUEST\\n.*stat_prefix: health\\n"
+
+  # --- The Spark switch and the retired Spark key -----------------------------
+
+  - it: tells the verifier Spark is off and names the Spark principal by default
+    # Always set, so the verifier never falls back to its fail-closed
+    # default and refuses rules on a data plane with Spark off.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_SPARK_ENABLED
+            value: "false"
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_SPARK_PRINCIPAL
+            value: spark
+
+  - it: tells the verifier Spark is on, and the principal's name, when set
+    set:
+      <<: *base
+      allodium-agent.compute.spark.enabled: true
+      polaris.spark.principal.enabled: true
+      polaris.spark.principal.clientId: spark-acme
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_SPARK_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_SPARK_PRINCIPAL
+            value: spark-acme
+
+  - it: mounts the retired Spark key into the verifier and points it at the object store
+    # The verifier signs one bucket listing with the key at the store the
+    # warehouses use, for the catalog's bucket, and accepts rules only once
+    # the store refuses it.
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+      allodium-agent.compute.s3Region: eu-north-1
+      polaris.catalog.warehouse: s3://acme-lake
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RETIRED_SPARK_KEY_DIR
+            value: /var/run/allodium/retired-spark-key
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_ENDPOINT
+            value: https://s3.acme.internal
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_REGION
+            value: eu-north-1
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_BUCKET
+            value: acme-lake
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: retired-spark-key
+            mountPath: /var/run/allodium/retired-spark-key
+            readOnly: true
+      # Only the two keys, and optional, so a missing Secret can only keep
+      # rules refused, never keep the gateway from starting.
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: retired-spark-key
+            secret:
+              secretName: spark-object-store-credentials
+              optional: true
+              items:
+                - key: access-key
+                  path: access-key
+                - key: secret-key
+                  path: secret-key
+
+  - it: takes the bucket from a warehouse location with a path
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: http://minio.storage.svc:9000
+      polaris.catalog.warehouse: s3://acme.lake-01/warehouse/main
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_BUCKET
+            value: acme.lake-01
+      # The agent chart's default region.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_REGION
+            value: us-east-1
+
+  - it: keeps the retired Spark key and the object store away from Envoy
+    # Envoy faces the browser and never talks to the object store.
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: envoy
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: retired-spark-key
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTHZ_RETIRED_SPARK_KEY_DIR
+          any: true
+
+  - it: mounts no retired Spark key and names no object store without one
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: retired-spark-key
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: retired-spark-key
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RETIRED_SPARK_KEY_DIR
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_ENDPOINT
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_REGION
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_OBJECT_STORE_BUCKET
+          any: true
+
+  - it: mounts no retired Spark key while Spark is on
+    # With Spark on, Spark's key is live, not retired; polaris-validate.yaml
+    # fails that render, and the gateway never mounts the key meanwhile.
+    set:
+      <<: *base
+      allodium-agent.compute.spark.enabled: true
+      polaris.spark.principal.enabled: true
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: retired-spark-key
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RETIRED_SPARK_KEY_DIR
+          any: true
+
+  - it: fails with a retired Spark key but no object-store endpoint
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.retiredSparkKey.secretName \"spark-object-store-credentials\" is set but allodium-agent.compute.s3Endpoint is empty"
+
+  - it: fails with a retired Spark key but no object-store region
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+      allodium-agent.compute.s3Region: ""
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allodium-agent.compute.s3Region is empty"
+
+  - it: fails with a retired Spark key and a warehouse that names no S3 bucket
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+      polaris.catalog.warehouse: gs://acme-lake
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.catalog.warehouse \"gs://acme-lake\" is not of the form s3://<bucket>\\[/<path>\\]"
+
+  - it: fails with a retired Spark key and an invalid bucket name
+    set:
+      <<: *base
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      allodium-agent.compute.s3Endpoint: https://s3.acme.internal
+      polaris.catalog.warehouse: s3://Acme_Lake
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "polaris.catalog.warehouse \"s3://Acme_Lake\" is not of the form"

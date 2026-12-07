@@ -8,6 +8,8 @@
 // that stand for IdP groups. For the rules API (ruleapp.AccessManager and
 // ruleapp.TableSchemas) it asks whether a caller's own token may manage
 // access on a catalog, and loads a table's current schema with that token.
+// For the rules API's write gate it asks whether Spark's principal still
+// exists.
 //
 // Every error names the operation and an HTTP status or a transport failure,
 // never a principal or role name, a credential, a token or a response body:
@@ -158,6 +160,30 @@ func (c *Client) EnsurePrincipal(ctx context.Context, name string) error {
 		return err
 	}
 	return expect(op, status, http.StatusCreated, http.StatusConflict)
+}
+
+// PrincipalExists reads principal name with the client's own credential
+// and reports whether Polaris has it: true on 200, false on 404. Any other
+// status is an error, so a caller that needs the principal gone never
+// mistakes a refusal or an outage for its absence. The response, which
+// describes the principal, is never read.
+func (c *Client) PrincipalExists(ctx context.Context, name string) (bool, error) {
+	const op = "read principal"
+	p, err := segment(name)
+	if err != nil {
+		return false, fmt.Errorf("polaris: %s: %w", op, err)
+	}
+	status, _, err := c.call(ctx, request{op: op, method: http.MethodGet, path: "/principals/" + p})
+	if err != nil {
+		return false, err
+	}
+	if status == http.StatusNotFound {
+		return false, nil
+	}
+	if err := expect(op, status, http.StatusOK); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ManagedRoles lists every principal role and keeps those whose

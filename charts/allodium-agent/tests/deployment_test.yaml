@@ -491,8 +491,8 @@ tests:
             value: "19000"
 
   - it: passes the object-store credentials Secret by name, never the keys
-    # The agent puts secretKeyRefs to this Secret into the Trino and Spark
-    # driver pods it creates; the key values never reach its own env.
+    # The agent puts secretKeyRefs to this Secret into catalog-only Trino
+    # pods; the key values never reach its own env.
     set:
       compute.s3CredentialsSecret:
         name: s3-creds
@@ -547,6 +547,7 @@ tests:
     # The agent puts secretKeyRefs to this Secret into the Trino pods and
     # Spark drivers it creates; no credential value reaches its own env.
     set:
+      compute.spark.enabled: true
       compute.catalogCredentialSecret:
         name: cat-creds
         trinoKey: t-cred
@@ -584,6 +585,7 @@ tests:
   - it: mounts only the Trino and Spark keys of the catalog-credentials Secret
     # The Secret also holds the Polaris root credential.
     set:
+      compute.spark.enabled: true
       compute.catalogCredentialSecret.trinoKey: t-cred
       compute.catalogCredentialSecret.sparkKey: s-cred
     asserts:
@@ -596,6 +598,140 @@ tests:
                 path: t-cred
               - key: s-cred
                 path: s-cred
+
+  # --- Spark on or off ------------------------------------------------------------
+  # A data plane runs Spark or has row and column rules, never both. With
+  # Spark off the agent must be handed nothing of Spark's: not its storage
+  # key's Secret, not its catalog credential, and its startup must not wait
+  # on a Spark principal the polaris chart has removed.
+
+  - it: runs with Spark off by default and hands the agent nothing of Spark's
+    set:
+      compute.catalogCredentialSecret.trinoKey: t-cred
+      compute.catalogCredentialSecret.sparkKey: s-cred
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_ENABLED
+            value: "false"
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name =~ /^SPARK_S3_/)]
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.name == "CATALOG_CREDENTIALS_SPARK_KEY")]
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_CREDENTIALS_TRINO_KEY
+            value: "t-cred"
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "catalog-cred")].secret
+          value:
+            secretName: polaris-catalog-credentials
+            items:
+              - key: t-cred
+                path: t-cred
+
+  - it: waits only for the Trino catalog credential with Spark off
+    set:
+      compute.catalogCredentialSecret.trinoKey: t-cred
+      compute.catalogCredentialSecret.sparkKey: s-cred
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: '(?m)^\s*if check "t-cred"; then$'
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: 's-cred'
+
+  - it: hands the agent Spark's own storage key Secret and catalog key with Spark on
+    set:
+      compute.spark.enabled: true
+      compute.spark.credentialsSecret:
+        name: spark-s3
+        accessKeyKey: sak
+        secretKeyKey: ssk
+      compute.catalogCredentialSecret.sparkKey: s-cred
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_ENABLED
+            value: "true"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_S3_CREDENTIALS_SECRET
+            value: "spark-s3"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY
+            value: "sak"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_S3_CREDENTIALS_SECRET_KEY_KEY
+            value: "ssk"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CATALOG_CREDENTIALS_SPARK_KEY
+            value: "s-cred"
+      # Polaris's key stays where it was, for catalog-only warehouses.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: S3_CREDENTIALS_SECRET
+            value: "object-store-credentials"
+      - notExists:
+          path: spec.template.spec.containers[0].env[?(@.valueFrom.secretKeyRef.name == "spark-s3")]
+
+  - it: defaults Spark's storage key to its own Secret, never Polaris's
+    set:
+      compute.spark.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_S3_CREDENTIALS_SECRET
+            value: "spark-object-store-credentials"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY
+            value: "access-key"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_S3_CREDENTIALS_SECRET_KEY_KEY
+            value: "secret-key"
+
+  - it: waits for both the Trino and Spark catalog credentials with Spark on
+    set:
+      compute.spark.enabled: true
+      compute.catalogCredentialSecret.trinoKey: t-cred
+      compute.catalogCredentialSecret.sparkKey: s-cred
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: 'if check "t-cred" \\\s+&& check "s-cred"; then'
+
+  - it: fails the render with Spark on and no Spark credentials Secret name
+    set:
+      compute.spark.enabled: true
+      compute.spark.credentialsSecret.name: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.spark.credentialsSecret.name must name Spark's object-store credentials Secret"
+
+  - it: refuses a compute.spark.enabled that is not a bool
+    # A string "false" is truthy in a template and would hand out Spark's key.
+    set:
+      compute.spark.enabled: "false"
+    asserts:
+      - failedTemplate:
+          errorMessage: 'compute.spark.enabled must be true or false, not "false".'
 
   # compute.jwt.jwksJson holds public signing keys only. A key set carrying
   # secret material fails the render, so it is never stored in the release or

@@ -37,7 +37,7 @@ is.
     {{- end }}
 {{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #2d,
-       #2e, #6b, #8c, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
+       #2e, #5b, #6b, #8c, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- /* "true" when the query-log Collector and service render (see
        _querylog.tpl). #2c, #2d, #17, #17b and #18 depend on it. */}}
@@ -381,9 +381,10 @@ spec:
 # 5. Allow the pods that read and write table data to reach the object store
 #    at networkPolicy.objectStore: the Polaris server, Trino warehouse pods,
 #    Spark Connect drivers and Spark executors, one policy each because a
-#    podSelector can't match all four. The agent, the gateway and the
-#    bootstrap Jobs get nothing. NetworkPolicy is CIDR-only, so cidrs must
-#    cover what the S3 endpoint's host resolves to.
+#    podSelector can't match all four. The agent and the bootstrap Jobs get
+#    nothing, and the gateway only while a retired Spark key is configured
+#    (#5b). NetworkPolicy is CIDR-only, so cidrs must cover what the S3
+#    endpoint's host resolves to.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -444,6 +445,28 @@ spec:
     - Egress
   egress:
     {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
+{{- if and $gateway (include "allodium-dataplane-compute.gateway.retiredSparkKey" $ | fromYaml).secretName }}
+---
+# 5b. Allow the auth gateway to reach the object store at
+#     networkPolicy.objectStore, only while a retired Spark key is
+#     configured (gateway.retiredSparkKey). The verifier signs one bucket
+#     listing with that key to prove the object store refuses it before it
+#     accepts a row or column rule. Nothing else in the gateway talks to the
+#     store, so without a retired key the gateway gets no egress to it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-object-store-egress-gateway
+  namespace: {{ $.Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.labels" $ | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- if $gateway }}
 ---
@@ -1045,16 +1068,23 @@ spec:
 #         catalog.<gateway.domain> here after the verifier checks the token
 #         and its proof, and the verifier calls the management API to sync
 #         each signed-in user's principal;
-#       - Trino warehouse pods (app: trino-warehouse): the warehouse's
-#         Iceberg REST catalog connector, with the Trino principal's
-#         credential;
+#       - Trino warehouse COORDINATORS (app: trino-warehouse, role:
+#         coordinator, as #11 selects them): the warehouse's Iceberg REST
+#         catalog connector, with the Trino principal's credential and each
+#         querying user's token. Workers are not admitted: they read and
+#         write data files with the table-scoped credentials the coordinator
+#         hands them in each split, and anything they could ask Polaris for
+#         is refused to the warehouses' own principal, which holds no
+#         grants;
 #       - Spark Connect drivers (app: spark-cluster with a cluster-id,
-#         selected as #10 selects them): Spark's Iceberg REST catalog
-#         client, with the Spark principal's credential. Only the driver
+#         selected as #10 selects them), only while Spark is on
+#         (allodium-agent.compute.spark.enabled): Spark's Iceberg REST
+#         catalog client, with the Spark principal's credential, which the
+#         Polaris bootstrap job removes while Spark is off. Only the driver
 #         talks to the catalog: it loads tables, plans scans and commits.
 #         Executors read and write data files through the S3FileIO in the
-#         table the driver serializes to them, with the static object-store
-#         keys, and never call Polaris, so they are not admitted. They run
+#         table the driver serializes to them, with Spark's object-store
+#         key, and never call Polaris, so they are not admitted. They run
 #         tenant code, which would otherwise reach the server directly and
 #         replay any user token it got hold of. While the Spark admission
 #         policy is enabled (allodium-agent.compute.sparkAdmissionPolicy),
@@ -1062,8 +1092,12 @@ spec:
 #         executor can never carry app or cluster-id and pass for a driver
 #         here (#8b);
 #       - the agent (app.kubernetes.io/name: allodium-agent): its
-#         wait-for-catalog-credentials init container checks the Trino and
-#         Spark credentials at the token endpoint before the agent starts.
+#         wait-for-catalog-credentials init container checks the Trino
+#         credential, and the Spark one while Spark is on, at the token
+#         endpoint before the agent starts.
+#     So with Spark off no pod that runs user code reaches Polaris
+#     directly: user SQL reaches it only through a coordinator, and tool
+#     sessions only through the gateway, each as the user.
 #     The catalog bootstrap Job (component: bootstrap) also gets the
 #     management port: it polls the server's readiness endpoint there
 #     before creating the catalog and principals through the API. The
@@ -1104,12 +1138,15 @@ spec:
         - podSelector:
             matchLabels:
               app: trino-warehouse
+              role: coordinator
+        {{- if include "allodium-dataplane-compute.sparkEnabled" . }}
         - podSelector:
             matchLabels:
               app: spark-cluster
             matchExpressions:
               - key: cluster-id
                 operator: Exists
+        {{- end }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: allodium-agent

@@ -40,11 +40,12 @@ const storedRuleJSON = `{"id":"0b5d6c1e-0000-4000-8000-000000000001","namespace"
 // fakeRules records each call as one line and answers with err, or with
 // the canned results.
 type fakeRules struct {
-	err   error
-	none  bool
-	calls []string
-	page  ruleapp.HistoryPage
-	data  []byte
+	err    error
+	none   bool
+	calls  []string
+	page   ruleapp.HistoryPage
+	data   []byte
+	status ruleapp.RulesStatus
 }
 
 func (f *fakeRules) record(format string, args ...any) {
@@ -91,6 +92,11 @@ func (f *fakeRules) History(_ context.Context, bearer, cat string, q ruleapp.His
 	}
 	f.record("History %s %s %s %q %d %d", bearer, cat, table, q.RuleID, q.Before, q.Limit)
 	return f.page, f.err
+}
+
+func (f *fakeRules) Status(_ context.Context, bearer, cat string) (ruleapp.RulesStatus, error) {
+	f.record("Status %s %s", bearer, cat)
+	return f.status, f.err
 }
 
 type rulesRequest struct {
@@ -187,6 +193,56 @@ func TestRulesEndpoints(t *testing.T) {
 			}
 			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
 				t.Errorf("Cache-Control = %q", got)
+			}
+		})
+	}
+}
+
+// The status says whether Spark is on and whether a write would get
+// through, as the use case found it, with the closed gate's code.
+func TestRulesStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		status ruleapp.RulesStatus
+		want   string
+	}{
+		{"spark on", ruleapp.RulesStatus{SparkEnabled: true, Reason: ruleapp.CodeSparkEnabled}, `{"spark":"on","rulesAllowed":false,"reason":"spark_enabled"}`},
+		{"spark off, principal still there", ruleapp.RulesStatus{Reason: ruleapp.CodeSparkPrincipalPresent}, `{"spark":"off","rulesAllowed":false,"reason":"spark_principal_present"}`},
+		{"spark off, key still live", ruleapp.RulesStatus{Reason: ruleapp.CodeSparkKeyLive}, `{"spark":"off","rulesAllowed":false,"reason":"spark_key_live"}`},
+		{"spark off, rules allowed", ruleapp.RulesStatus{RulesAllowed: true}, `{"spark":"off","rulesAllowed":true,"reason":""}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &fakeRules{status: tc.status}
+			rec := serveRules(t, svc, discard(), authed(http.MethodGet, RulesStatusPath+"?catalog=lakehouse", ""))
+			assertResponse(t, rec, http.StatusOK, tc.want)
+			if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q", got)
+			}
+			if strings.Join(svc.calls, "\n") != "Status "+callerJWT+" lakehouse" {
+				t.Fatalf("calls = %q", svc.calls)
+			}
+		})
+	}
+}
+
+// A write the gate refuses answers 409 with the gate's code and what to do,
+// from every endpoint that can add a rule, and is not logged: it is the
+// data plane's set-up, not a failure.
+func TestRulesWritesRefusedByTheGate(t *testing.T) {
+	closed := &ruleapp.UnavailableError{Code: ruleapp.CodeSparkKeyLive, Detail: "Rotate or delete that key at the object store."}
+	want := `{"error":"spark_key_live","detail":"Rotate or delete that key at the object store."}`
+	for _, req := range []rulesRequest{
+		authed(http.MethodPost, RulesPath+"?catalog=lakehouse", filterBody),
+		authed(http.MethodPut, RulesPath+"?catalog=lakehouse&id=r1", strings.Replace(filterBody, "{", `{"version":3,`, 1)),
+		{method: http.MethodPost, target: RulesImportPath + "?catalog=lakehouse", body: "{}", contentType: "application/json", auth: ruleAuth},
+	} {
+		t.Run(req.method+" "+req.target, func(t *testing.T) {
+			var logs bytes.Buffer
+			rec := serveRules(t, &fakeRules{err: closed}, slog.New(slog.NewTextHandler(&logs, nil)), req)
+			assertResponse(t, rec, http.StatusConflict, want)
+			if logs.Len() > 0 {
+				t.Fatalf("a closed gate was logged: %s", logs.String())
 			}
 		})
 	}
@@ -333,6 +389,10 @@ func TestRulesRefuseABadQuery(t *testing.T) {
 		{http.MethodGet, RulesHistoryPath + "?catalog=lakehouse&limit=501"},
 		{http.MethodGet, RulesHistoryPath + "?catalog=lakehouse&limit=1.5"},
 		{http.MethodGet, RulesHistoryPath + "?catalog=lakehouse&id=r1"},
+		{http.MethodGet, RulesStatusPath},
+		{http.MethodGet, RulesStatusPath + "?catalog="},
+		{http.MethodGet, RulesStatusPath + "?catalog=lakehouse&catalog=other"},
+		{http.MethodGet, RulesStatusPath + "?catalog=lakehouse&warehouse=wh1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
@@ -427,6 +487,7 @@ func TestRulesAuthentication(t *testing.T) {
 		{method: http.MethodGet, target: RulesExportPath + "?catalog=lakehouse"},
 		{method: http.MethodPost, target: RulesImportPath + "?catalog=lakehouse", body: "{}", contentType: "application/json"},
 		{method: http.MethodGet, target: RulesHistoryPath + "?catalog=lakehouse"},
+		{method: http.MethodGet, target: RulesStatusPath + "?catalog=lakehouse"},
 	}
 	for _, auth := range [][]string{nil, {"DPoP " + callerJWT}, {"Bearer " + callerJWT, "Bearer " + callerJWT}, {"Bearer "}} {
 		for _, req := range targets {
@@ -493,6 +554,13 @@ func TestRulesErrorMapping(t *testing.T) {
 		{"network policy not enforced", fmt.Errorf("x: %w", ruleapp.ErrNetworkPolicyNotEnforced), 409,
 			`{"error":"network_policy_not_enforced","detail":"This cluster does not enforce the network policies that access rules depend on, ` +
 				`so rules cannot be created until it does. An operator must install a network plugin that enforces NetworkPolicy."}`, false},
+		{"gate closed: spark on", &ruleapp.UnavailableError{Code: ruleapp.CodeSparkEnabled, Detail: "Switch Spark off."}, 409,
+			`{"error":"spark_enabled","detail":"Switch Spark off."}`, false},
+		{"gate closed: principal present", &ruleapp.UnavailableError{Code: ruleapp.CodeSparkPrincipalPresent, Detail: "Re-apply the module."}, 409,
+			`{"error":"spark_principal_present","detail":"Re-apply the module."}`, false},
+		{"gate closed: check failed, wrapped", fmt.Errorf("rules: %w", &ruleapp.UnavailableError{Code: ruleapp.CodeSparkCheckFailed, Detail: "Try again."}), 409,
+			`{"error":"spark_check_failed","detail":"Try again."}`, false},
+		{"gate failing rather than closed", errors.New("rules: check whether rules may be written: boom"), 503, `{"error":"rules_unavailable"}`, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -521,6 +589,7 @@ func TestRulesEveryEndpointMapsErrors(t *testing.T) {
 		authed(http.MethodGet, RulesExportPath+"?catalog=lakehouse", ""),
 		{method: http.MethodPost, target: RulesImportPath + "?catalog=lakehouse", body: "{}", contentType: "application/json", auth: ruleAuth},
 		authed(http.MethodGet, RulesHistoryPath+"?catalog=lakehouse", ""),
+		authed(http.MethodGet, RulesStatusPath+"?catalog=lakehouse", ""),
 	} {
 		t.Run(req.method+" "+req.target, func(t *testing.T) {
 			rec := serveRules(t, &fakeRules{err: ruleapp.ErrForbidden}, discard(), req)
@@ -539,6 +608,9 @@ func TestRulesMethodsAndPaths(t *testing.T) {
 		{http.MethodPut, RulesImportPath, http.StatusMethodNotAllowed},
 		{http.MethodGet, RulesImportPath, http.StatusMethodNotAllowed},
 		{http.MethodDelete, RulesHistoryPath, http.StatusMethodNotAllowed},
+		{http.MethodPost, RulesStatusPath, http.StatusMethodNotAllowed},
+		{http.MethodPut, RulesStatusPath, http.StatusMethodNotAllowed},
+		{http.MethodGet, RulesStatusPath + "/", http.StatusNotFound},
 		{http.MethodGet, RulesPath + "/", http.StatusNotFound},
 		{http.MethodGet, RulesPath + "/r1", http.StatusNotFound},
 		{http.MethodGet, RulesExportPath + "/json", http.StatusNotFound},
@@ -607,6 +679,7 @@ func TestRulesPathsMatchTheRouteRenderer(t *testing.T) {
 		{RulesExportPath, gateway.GatewayRulesExportPath},
 		{RulesImportPath, gateway.GatewayRulesImportPath},
 		{RulesHistoryPath, gateway.GatewayRulesHistoryPath},
+		{RulesStatusPath, gateway.GatewayRulesStatusPath},
 	} {
 		if p.handler != p.route {
 			t.Errorf("handler serves %q, route renderer routes %q", p.handler, p.route)

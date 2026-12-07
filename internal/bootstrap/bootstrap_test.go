@@ -173,6 +173,39 @@ func TestLoadConfig_WarehouseVendedCredentials(t *testing.T) {
 	}
 }
 
+// SPARK_ENABLED turns Spark on only on exactly "true": unset, and every other
+// value, a near miss included, leaves it off rather than stopping the agent,
+// so no typo can put Spark beside the rules.
+func TestLoadConfig_SparkEnabled(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string // "" means unset
+		want  bool
+	}{
+		{name: "unset is off", value: "", want: false},
+		{name: "true is on", value: "true", want: true},
+		{name: "false is off", value: "false", want: false},
+		{name: "TRUE is off", value: "TRUE", want: false},
+		{name: "1 is off", value: "1", want: false},
+		{name: "padded true is off", value: " true", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.value != "" {
+				env["SPARK_ENABLED"] = tt.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.SparkEnabled != tt.want {
+				t.Errorf("Executor.SparkEnabled = %v, want %v", cfg.Executor.SparkEnabled, tt.want)
+			}
+		})
+	}
+}
+
 func TestLoadConfig_SparkImagePullPolicy(t *testing.T) {
 	tests := []struct {
 		value   string // "" means unset
@@ -473,6 +506,10 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	env["S3_CREDENTIALS_SECRET"] = "object-store-credentials"
 	env["S3_CREDENTIALS_ACCESS_KEY_KEY"] = "access-key"
 	env["S3_CREDENTIALS_SECRET_KEY_KEY"] = "secret-key"
+	env["SPARK_S3_CREDENTIALS_SECRET"] = "spark-object-store-credentials"
+	env["SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY"] = "spark-access-key"
+	env["SPARK_S3_CREDENTIALS_SECRET_KEY_KEY"] = "spark-secret-key"
+	env["SPARK_ENABLED"] = "true"
 	env["S3_REGION"] = "eu-se-1"
 	env["TRINO_JWT_ISSUER"] = "issuer"
 	env["TRINO_JWT_AUDIENCE"] = "audience"
@@ -592,6 +629,17 @@ func TestLoadConfig_HappyPath(t *testing.T) {
 	}
 	if cfg.Executor.S3CredentialsSecret != wantCreds {
 		t.Errorf("Executor.S3CredentialsSecret = %+v, want %+v", cfg.Executor.S3CredentialsSecret, wantCreds)
+	}
+	wantSparkCreds := executor.S3CredentialsSecret{
+		Name:         env["SPARK_S3_CREDENTIALS_SECRET"],
+		AccessKeyKey: env["SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY"],
+		SecretKeyKey: env["SPARK_S3_CREDENTIALS_SECRET_KEY_KEY"],
+	}
+	if cfg.Executor.SparkS3CredentialsSecret != wantSparkCreds {
+		t.Errorf("Executor.SparkS3CredentialsSecret = %+v, want %+v", cfg.Executor.SparkS3CredentialsSecret, wantSparkCreds)
+	}
+	if !cfg.Executor.SparkEnabled {
+		t.Error("Executor.SparkEnabled = false, want true")
 	}
 	if cfg.Executor.S3Region != env["S3_REGION"] {
 		t.Errorf("Executor.S3Region = %q, want %q", cfg.Executor.S3Region, env["S3_REGION"])

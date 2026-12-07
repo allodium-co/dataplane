@@ -46,6 +46,8 @@ func testCfg() Config {
 		SparkExecutorServiceAccount: "spark-executor",
 		SparkExecutorPriorityClass:  "allodium-spark-executor",
 		S3CredentialsSecret:         testS3Creds,
+		SparkEnabled:                true,
+		SparkS3CredentialsSecret:    testSparkS3Creds,
 		CatalogCredentialsSecret:    testCatalogCreds,
 	}
 }
@@ -109,7 +111,7 @@ func TestT2_InvalidSparkClusterSpec_NoK8sCalls(t *testing.T) {
 
 func TestT2_ValidSparkClusterSpec_MakesK8sCalls(t *testing.T) {
 	fake := &recordingK8s{}
-	e := newWithClient(testCfg(), fake)
+	e := admitted(newWithClient(testCfg(), fake))
 
 	spec := domain.SparkClusterSpec{ID: "sc-valid-001"}
 	if err := e.EnsureSparkClusterRunning(context.Background(), spec); err != nil {
