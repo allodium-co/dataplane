@@ -300,6 +300,34 @@ gateway:
     # the storage chart's Service. #2e opens only Postgres in that
     # namespace, so with the lockdown on a host elsewhere is blocked.
     postgresHost: ""
+    # Row filters and column masks hold only while nothing but the catalog's
+    # own clients reaches Polaris (templates/networkpolicies.yaml #14): a
+    # pod that could reach it could load a protected table and read its
+    # files around every rule. With the rules API on, the chart runs a
+    # canary (templates/netpol-canary.yaml), a pod Polaris's policy does
+    # not admit, and the verifier asks it whether it can connect to Polaris.
+    # While it can, the cluster is not enforcing NetworkPolicy, and the
+    # rules API refuses to create rules.
+    #
+    # TEST STACKS ONLY. true makes the rules API accept rules even then,
+    # for a cluster whose network plugin does not enforce NetworkPolicy
+    # (kind's default, kindnet). Nothing then enforces the policies the
+    # rules depend on, which leaves every protected table's files
+    # reachable from any pod in the namespace. Never set it on a customer
+    # cluster. It is an install setting, read only by the verifier at
+    # start-up; nothing in the workspace or the control plane can change
+    # it.
+    allowUnenforcedNetworkPolicy: false
+    networkPolicyCanary:
+      # The canary is a small HTTP server that answers the verifier's
+      # probes; it holds no data and no credential.
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
+        limits:
+          cpu: 50m
+          memory: 32Mi
   ingress:
     # IngressClass that serves *.<domain>. The template's nginx annotations
     # assume ingress-nginx, which also sets the X-Forwarded-Proto: https that

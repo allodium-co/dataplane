@@ -48,7 +48,9 @@ type catalogGateway struct {
 	token   string
 }
 
-func newCatalogGateway(t *testing.T) *catalogGateway {
+// newCatalogGateway wires the gateway, with each of setup applied to the
+// checker as the composition root applies what it has configured.
+func newCatalogGateway(t *testing.T, setup ...func(*app.Checker) error) *catalogGateway {
 	t.Helper()
 	g := &catalogGateway{issuer: newP256(t), browser: newP256(t)}
 	keys := staticKeys{set: jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
@@ -59,6 +61,11 @@ func newCatalogGateway(t *testing.T) *catalogGateway {
 	}, keys, noReplay{}, nil)
 	if err != nil {
 		t.Fatalf("NewChecker: %v", err)
+	}
+	for _, s := range setup {
+		if err := s(checker); err != nil {
+			t.Fatalf("checker setup: %v", err)
+		}
 	}
 	g.server = extauthz.New(checker, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
 	g.token = g.accessToken(t)
@@ -208,5 +215,65 @@ func TestCatalogWriteAllowsTheWorkspacesOwnRequests(t *testing.T) {
 				t.Fatalf("the browser sees %d %q, want the request forwarded to Polaris", denied.GetStatus().GetCode(), denied.GetBody())
 			}
 		})
+	}
+}
+
+// catalogRules is the data plane's rule store as the gateway reads it: the
+// acme catalog has a row filter on sales.orders and no other rule.
+type catalogRules struct{}
+
+func (catalogRules) RuleTables(_ context.Context, catalog string) ([]domain.TableName, error) {
+	if catalog != "acme" {
+		return nil, nil
+	}
+	return []domain.TableName{{Namespace: []string{"sales"}, Name: "orders"}}, nil
+}
+
+// withRuleStore is the gateway of a data plane whose rule store is on.
+func withRuleStore(c *app.Checker) error { return c.EnableRenameGuard(catalogRules{}) }
+
+// renameBody is the workspace's rename of sales.from to sales.to.
+func renameBody(from, to string) string {
+	return `{"source":{"namespace":["sales"],"name":"` + from + `"},"destination":{"namespace":["sales"],"name":"` + to + `"}}`
+}
+
+const tableRenamePath = "/api/catalog/v1/acme/tables/rename"
+
+// Symptom: a workspace user, signed in with their own DPoP-bound token and
+// allowed by Polaris to rename tables, renames through the gateway's catalog
+// host a table that has an access rule. Rules are stored under a table's
+// name, so once the gateway forwards the rename the table is read without
+// its row filter, and a table renamed onto that name is read under a rule
+// written for another. The gateway must answer 403 protected_table_rename,
+// whichever end of the rename has the rule, and never forward it.
+func TestCatalogRenameRefusesATableWithAccessRules(t *testing.T) {
+	g := newCatalogGateway(t, withRuleStore)
+	for _, tc := range []struct{ name, from, to string }{
+		{"renaming the table away from its rules", "orders", "orders_old"},
+		{"renaming another table onto its name, in other case", "tmp", "ORDERS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := g.send(t, "POST", tableRenamePath, renameBody(tc.from, tc.to))
+
+			if resp.GetStatus().GetCode() == int32(codes.OK) {
+				t.Fatal("the gateway forwards a rename of a table with access rules to Polaris, want it refused")
+			}
+			denied := resp.GetDeniedResponse()
+			if status, body := denied.GetStatus().GetCode(), denied.GetBody(); status != 403 || body != "protected_table_rename" {
+				t.Fatalf("the browser sees %d %q, want 403 \"protected_table_rename\"", status, body)
+			}
+		})
+	}
+}
+
+// Control: renaming a table without access rules still goes through.
+func TestCatalogRenameAllowsATableWithoutAccessRules(t *testing.T) {
+	g := newCatalogGateway(t, withRuleStore)
+
+	resp := g.send(t, "POST", tableRenamePath, renameBody("tmp", "tmp2"))
+
+	if resp.GetStatus().GetCode() != int32(codes.OK) || resp.GetOkResponse() == nil {
+		denied := resp.GetDeniedResponse()
+		t.Fatalf("the browser sees %d %q, want the rename forwarded to Polaris", denied.GetStatus().GetCode(), denied.GetBody())
 	}
 }

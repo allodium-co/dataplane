@@ -642,6 +642,99 @@ tests:
             name: AUTHZ_WAREHOUSE_CATALOG
             value: lakehouse
 
+  - it: points the verifier at the NetworkPolicy canary with the rules API
+    # The canary's Service in this release's namespace, on its probe port.
+    release:
+      namespace: tenant-a-compute
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_NETPOL_CANARY_URL
+            value: http://netpol-canary.tenant-a-compute.svc.cluster.local:9197/probe
+      # Off by default: rules are refused while the canary gets through.
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: AUTHZ_NETPOL_CANARY_URL
+          any: true
+
+  - it: accepts rules on an unenforced cluster only with the test-stack override
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.rules.allowUnenforcedNetworkPolicy: true
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY
+            value: "true"
+
+  - it: omits the override when it is false
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.rules.allowUnenforcedNetworkPolicy: false
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY
+          any: true
+
+  - it: fails on an override that is not a boolean
+    # A string "false" is truthy in a template; it must not turn the
+    # override on.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.rules.allowUnenforcedNetworkPolicy: "false"
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "allowUnenforcedNetworkPolicy must be true or false"
+
+  - it: neither asks the canary nor takes the override without the rules API
+    set:
+      <<: *base
+      gateway.rules.allowUnenforcedNetworkPolicy: true
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_NETPOL_CANARY_URL
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY
+          any: true
+
   - it: connects to the rule store at gateway.rules.postgresHost when set
     set:
       <<: *base

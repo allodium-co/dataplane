@@ -707,7 +707,7 @@ const catalogHost = "catalog.dp.example.com"
 // catalogWritePath is a write the catalog write guard allows without
 // checking a body, so a POST to it on the catalog host reaches the identity
 // sync.
-const catalogWritePath = "/api/catalog/v1/acme/tables/rename"
+const catalogWritePath = "/api/management/v1/catalogs/acme/catalog-roles"
 
 // newSyncingChecker is a checker with identity sync enabled for catalogHost
 // over store, logging to buf.
@@ -985,6 +985,164 @@ func TestCheckCatalogWriteGuardAfterVerify(t *testing.T) {
 
 	if d.Status != 401 || d.Reason != domain.ReasonTokenIssuer || d.Cause != "" {
 		t.Fatalf("decision = %+v, want deny 401 token_issuer", d)
+	}
+}
+
+// --- rename guard ---
+
+const (
+	renamePath = "/api/catalog/v1/acme/tables/rename"
+	// renameOrdersBody renames a table with rules away from its name.
+	renameOrdersBody = `{"source":{"namespace":["sales"],"name":"orders"},"destination":{"namespace":["sales"],"name":"orders_old"}}`
+)
+
+// renameBody is the UI's rename of sales.from to sales.to.
+func renameBody(from, to string) string {
+	return `{"source":{"namespace":["sales"],"name":"` + from + `"},"destination":{"namespace":["sales"],"name":"` + to + `"}}`
+}
+
+// fakeRuleTables answers RuleTables with tables or err, and records the
+// catalogs it was asked about.
+type fakeRuleTables struct {
+	tables []domain.TableName
+	err    error
+
+	mu       sync.Mutex
+	catalogs []string
+}
+
+func (f *fakeRuleTables) RuleTables(_ context.Context, catalog string) ([]domain.TableName, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.catalogs = append(f.catalogs, catalog)
+	return f.tables, f.err
+}
+
+func (f *fakeRuleTables) asked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.catalogs
+}
+
+// salesOrdersRules is a catalog whose one table with rules is sales.orders.
+func salesOrdersRules() *fakeRuleTables {
+	return &fakeRuleTables{tables: []domain.TableName{{Namespace: []string{"sales"}, Name: "orders"}}}
+}
+
+// renameOn is a POST of body to path on host, marked as the catalog route
+// marks it when marked is set.
+func renameOn(host, path, body string, marked bool) scenario {
+	return scenario{host: host, path: path, req: func(r *domain.Request) {
+		r.ContentType = "application/json"
+		r.Body = []byte(body)
+		r.CatalogGuard = marked
+	}}
+}
+
+// A table rename bound for the catalog is refused when its source or its
+// destination has access rules, after the write guard and before the
+// identity sync, and the rule store is read for a rename alone. Every case
+// has identity sync on, so a request is synced exactly when it is allowed.
+func TestCheckRenameGuard(t *testing.T) {
+	cases := []struct {
+		name   string
+		s      scenario
+		tables *fakeRuleTables // nil means the rename guard is off
+		reason domain.Reason   // "" means allow
+		cause  domain.Reason
+		asked  []string // the catalogs the rule store is asked about
+	}{
+		{name: "renaming a protected table is refused", s: renameOn(catalogHost, renamePath, renameOrdersBody, true),
+			tables: salesOrdersRules(), reason: domain.ReasonProtectedTableRename, asked: []string{"acme"}},
+		{name: "renaming onto a protected name is refused, case folded", s: renameOn(catalogHost, renamePath, renameBody("tmp", "ORDERS"), true),
+			tables: salesOrdersRules(), reason: domain.ReasonProtectedTableRename, asked: []string{"acme"}},
+		{name: "the catalog host guards an unmarked rename", s: renameOn(catalogHost, renamePath, renameOrdersBody, false),
+			tables: salesOrdersRules(), reason: domain.ReasonProtectedTableRename, asked: []string{"acme"}},
+		{name: "a marked rename on another host is guarded", s: renameOn(host, renamePath, renameOrdersBody, true),
+			tables: salesOrdersRules(), reason: domain.ReasonProtectedTableRename, asked: []string{"acme"}},
+		{name: "an unprotected table renames", s: renameOn(catalogHost, renamePath, renameBody("tmp", "tmp2"), true),
+			tables: salesOrdersRules(), asked: []string{"acme"}},
+		{name: "the catalog is read percent-decoded", s: renameOn(catalogHost, "/api/catalog/v1/my%20catalog/tables/rename", renameOrdersBody, true),
+			tables: &fakeRuleTables{}, asked: []string{"my catalog"}},
+		{name: "a rule store failure refuses", s: renameOn(catalogHost, renamePath, renameBody("tmp", "tmp2"), true),
+			tables: &fakeRuleTables{err: errors.New("rulestore: list catalog: connection refused")},
+			reason: domain.ReasonRuleStoreUnavailable, asked: []string{"acme"}},
+		{name: "without the guard a protected table renames", s: renameOn(catalogHost, renamePath, renameOrdersBody, true)},
+		{name: "a rename body of another shape is refused unread", s: renameOn(catalogHost, renamePath, `{"source":{"namespace":["sales"],"name":"orders"}}`, true),
+			tables: salesOrdersRules(), reason: domain.ReasonCatalogWriteRefused, cause: domain.CauseCatalogBodySchema},
+		{name: "a table commit does not read the rules", s: tableCommit(catalogHost, uiCommitBody, true), tables: salesOrdersRules()},
+		{name: "a GET of the rename path does not read the rules", s: onMethod(scenario{host: catalogHost, path: renamePath}, "GET"), tables: salesOrdersRules()},
+		{name: "a warehouse statement does not read the rules", s: scenario{}, tables: salesOrdersRules()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			var buf bytes.Buffer
+			c := newSyncingChecker(t, store, &fakeReplay{}, &buf)
+			var asked func() []string
+			if tc.tables != nil {
+				if err := c.EnableRenameGuard(tc.tables); err != nil {
+					t.Fatal(err)
+				}
+				asked = tc.tables.asked
+			}
+			req := tc.s.build(t)
+
+			d := c.Check(context.Background(), req)
+
+			if asked != nil && !slices.Equal(asked(), tc.asked) {
+				t.Errorf("rule store asked about %q, want %q", asked(), tc.asked)
+			}
+			if synced := len(store.takeCalls()) > 0; synced != (tc.reason == "") {
+				t.Errorf("identity synced = %t, want %t", synced, tc.reason == "")
+			}
+			if tc.reason == "" {
+				assertAllowed(t, d, req)
+				return
+			}
+			if d.Allow || d.Status != tc.reason.Status() || d.Reason != tc.reason || d.Cause != tc.cause ||
+				d.WWWAuthenticate != "" || d.SetHeaders != nil {
+				t.Fatalf("decision = %+v, want deny %d %s with cause %q", d, tc.reason.Status(), tc.reason, tc.cause)
+			}
+			if out := buf.String(); strings.Contains(out, "orders") || strings.Contains(out, "sales") {
+				t.Fatalf("log names a table: %q", out)
+			}
+		})
+	}
+}
+
+// A rule store failure is a 503 that logs the store's error, never the
+// rename's names.
+func TestCheckRenameGuardLogsTheRuleStoreFailure(t *testing.T) {
+	var buf bytes.Buffer
+	c := newSyncingChecker(t, newFakeStore(), &fakeReplay{}, &buf)
+	if err := c.EnableRenameGuard(&fakeRuleTables{err: errors.New("rulestore: list catalog: connection refused")}); err != nil {
+		t.Fatal(err)
+	}
+
+	d := c.Check(context.Background(), renameOn(catalogHost, renamePath, renameOrdersBody, true).build(t))
+
+	if d.Status != 503 || d.Reason != domain.ReasonRuleStoreUnavailable {
+		t.Fatalf("decision = %+v, want 503 rule_store_unavailable", d)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "reason=rule_store_unavailable") || !strings.Contains(out, "connection refused") {
+		t.Fatalf("log = %q, want the store's error under its reason", out)
+	}
+	for _, name := range []string{"orders", "sales", "acme"} {
+		if strings.Contains(out, name) {
+			t.Fatalf("log names %q: %q", name, out)
+		}
+	}
+}
+
+func TestEnableRenameGuard(t *testing.T) {
+	c := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{})
+	if err := c.EnableRenameGuard(nil); err == nil || c.ruleTables != nil {
+		t.Fatalf("EnableRenameGuard(nil) = %v, guard set %t; want an error and no guard", err, c.ruleTables != nil)
+	}
+	if err := c.EnableRenameGuard(salesOrdersRules()); err != nil || c.ruleTables == nil {
+		t.Fatalf("EnableRenameGuard = %v, guard set %t; want it set", err, c.ruleTables != nil)
 	}
 }
 

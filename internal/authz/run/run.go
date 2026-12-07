@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -20,6 +22,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
+	"github.com/allodium-co/dataplane/internal/authz/netcanary"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
 	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
@@ -47,6 +50,7 @@ var (
 	_ ruleapp.Store               = (*ruleadapter.Rules)(nil)
 	_ ruleapp.DryRunner           = (*trinodryrun.Runner)(nil)
 	_ ruleapp.DryRunner           = noDryRun{}
+	_ ruleapp.Enforcement         = (*netpolGate)(nil)
 	_ rulebundle.Source           = (*rulestore.Store)(nil)
 )
 
@@ -187,7 +191,11 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // requests with 503 and leaves the rule bundle serving the last rules it
 // read, and a Kubernetes API outage fails only bundle requests from
 // warehouses not recently checked, with 503. An unusable rule bundle salt
-// key file stops it from starting.
+// key file stops it from starting. Nor is the NetworkPolicy canary waited
+// for, and /readyz ignores it: until it confirms that the cluster enforces
+// NetworkPolicy, creating and importing rules is refused with 409 and every
+// other rules request is served as usual, unless the override for test
+// stacks accepts rules regardless.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -207,6 +215,9 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 	defer closeRules()
+	if err := enableRenameGuard(checker, ruleStore); err != nil {
+		return err
+	}
 	ep, err := newEndpoints(cfg, checker, keys, ruleStore)
 	if err != nil {
 		return err
@@ -218,21 +229,28 @@ func Run(ctx context.Context, cfg Config) error {
 	keys.Start(ctx)
 	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
 	defer ep.bundle.start(ctx)()
+	defer ep.netpol.start(ctx)()
 	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activityapi.NewHandler(checker), ep.bundle.handler)
 }
 
 // endpoints are the HTTP handlers that are each served only when
-// configured: nil, or a zero ruleBundle, when off.
+// configured: nil, or a zero ruleBundle or netpolGuard, when off.
 type endpoints struct {
 	catalogs, kernelIdP http.Handler
 	bundle              ruleBundle
+	netpol              netpolGuard
 }
 
 // newEndpoints builds the catalog list, the kernel IdP route and the rule
 // bundle, each as cfg configures it, sharing checker, keys and the rule
-// store.
+// store, and the NetworkPolicy guard the rules API asks before it creates
+// a rule.
 func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStore *rulestore.Store) (endpoints, error) {
-	catalogs, err := newCatalogs(checker, keys, cfg, ruleStore)
+	netpol, err := newNetpolGuard(cfg)
+	if err != nil {
+		return endpoints{}, err
+	}
+	catalogs, err := newCatalogs(checker, keys, cfg, ruleStore, netpol.port())
 	if err != nil {
 		return endpoints{}, err
 	}
@@ -244,7 +262,7 @@ func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStor
 	if err != nil {
 		return endpoints{}, err
 	}
-	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle}, nil
+	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle, netpol: netpol}, nil
 }
 
 // valkeyStores are the replay store and the tool session store, on the
@@ -277,14 +295,15 @@ func newValkeyStores(cfg Config) (valkeyStores, error) {
 // newCatalogs builds the verifier for the gateway's own endpoints and, on
 // it, the handler enableIdentitySync returns: the catalog list, the groups
 // endpoint, the tool sign-in code endpoint and, when store is not nil, the
-// rules API, or nil without the sync.
-func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config, store *rulestore.Store) (http.Handler, error) {
+// rules API, asking enforcement before it creates a rule, or nil without
+// the sync.
+func newCatalogs(checker *app.Checker, keys app.KeySource, cfg Config, store *rulestore.Store, enforcement ruleapp.Enforcement) (http.Handler, error) {
 	tokens, err := catalogapi.NewVerifier(keys, cfg.Policy, nil)
 	if err != nil {
 		return nil, err
 	}
 	signIn := catalogapi.NewSignInHandler(checker, tokens, slog.Default())
-	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: rulesAPIStore(store)})
+	return enableIdentitySync(checker, cfg.IdentitySync, tokens, signIn, rulesSetup{cfg: cfg.Rules, store: rulesAPIStore(store), enforcement: enforcement})
 }
 
 // openRuleStore opens the rule store when cfg enables the rules API, and
@@ -368,11 +387,12 @@ func (b ruleBundle) start(ctx context.Context) (stop func()) {
 	}
 }
 
-// rulesSetup is the rules API's configuration and its store; store is nil
-// when the API is off.
+// rulesSetup is the rules API's configuration, its store and what it asks
+// before it creates a rule; store is nil when the API is off.
 type rulesSetup struct {
-	cfg   RulesConfig
-	store ruleapp.Store
+	cfg         RulesConfig
+	store       ruleapp.Store
+	enforcement ruleapp.Enforcement
 }
 
 // newRulesHandler builds the rules API on the identity sync's Polaris
@@ -395,6 +415,8 @@ func newRulesHandler(rules rulesSetup, client *polaris.Client, tokens catalogapi
 		Groups:   groupDirectory{client},
 		DryRun:   dryRun,
 		Store:    rules.store,
+
+		Enforcement: rules.enforcement,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("rules API: %w", err)
@@ -424,6 +446,159 @@ type noDryRun struct{}
 
 func (noDryRun) DryRun(context.Context, ruleapp.DryRunRequest) (string, error) {
 	return "", ruleapp.ErrWarehouseUnavailable
+}
+
+// unenforcedWarnInterval spaces the warnings of a verifier that accepts
+// rules while NetworkPolicy enforcement is not confirmed: once a minute,
+// not once a request.
+const unenforcedWarnInterval = time.Minute
+
+// netpolGuard is what the rules API asks before it creates a rule, and the
+// canary monitor behind it. Both are nil when the rules API is off; the
+// monitor is nil without a canary.
+type netpolGuard struct {
+	gate    *netpolGate
+	monitor *netcanary.Monitor
+}
+
+// newNetpolGuard builds the guard of cfg's rules API: a monitor of the
+// canary when its URL is set, dialling Polaris at the identity sync's URL
+// as its control, and a gate over it that refuses until the monitor
+// confirms enforcement, unless the override accepts rules regardless.
+// Nothing here dials the canary or Polaris.
+func newNetpolGuard(cfg Config) (netpolGuard, error) {
+	if !cfg.Rules.Enabled() {
+		return netpolGuard{}, nil
+	}
+	monitor, err := newNetpolMonitor(cfg.Rules.NetpolCanaryURL, cfg.IdentitySync.PolarisURL)
+	if err != nil {
+		return netpolGuard{}, err
+	}
+	gate := &netpolGate{allowUnenforced: cfg.Rules.AllowUnenforcedNetworkPolicy, log: slog.Default(), now: time.Now}
+	if monitor != nil {
+		gate.monitor = monitor
+	}
+	if gate.allowUnenforced {
+		slog.Warn("authz: access rules are accepted without NetworkPolicy enforcement " +
+			"(AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY): for test stacks only, never a customer's cluster")
+	}
+	return netpolGuard{gate: gate, monitor: monitor}, nil
+}
+
+// newNetpolMonitor builds the canary's monitor when canaryURL is set, and
+// returns nil otherwise.
+func newNetpolMonitor(canaryURL, polarisURL string) (*netcanary.Monitor, error) {
+	if canaryURL == "" {
+		return nil, nil
+	}
+	control, err := controlAddr(polarisURL)
+	if err != nil {
+		return nil, wrap("AUTHZ_POLARIS_URL", err)
+	}
+	m, err := netcanary.NewMonitor(netcanary.MonitorConfig{CanaryURL: canaryURL, Control: control})
+	if err != nil {
+		return nil, wrap("AUTHZ_NETPOL_CANARY_URL", err)
+	}
+	slog.Info("authz: NetworkPolicy canary enabled; rules are created only while it confirms enforcement",
+		"canary", canaryURL, "control", control)
+	return m, nil
+}
+
+// controlAddr is the host:port of Polaris's base URL, the scheme's default
+// port when it names none: what the verifier dials to show that Polaris is
+// up while the canary cannot reach it.
+func controlAddr(polarisURL string) (string, error) {
+	u, err := url.Parse(polarisURL)
+	if err != nil || u.Hostname() == "" {
+		return "", errors.New("has no host for the NetworkPolicy canary's control to dial")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
+}
+
+// port is the rules API's Enforcement port: nil when the API is off.
+func (g netpolGuard) port() ruleapp.Enforcement {
+	if g.gate == nil {
+		return nil
+	}
+	return g.gate
+}
+
+// start runs the monitor until ctx is done or stop is called; stop returns
+// once it has. Without a monitor there is nothing to run.
+func (g netpolGuard) start(ctx context.Context) (stop func()) {
+	if g.monitor == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.monitor.Run(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// enforcementSource is satisfied by *netcanary.Monitor.
+type enforcementSource interface {
+	Enforced() error
+}
+
+// errNoCanary refuses rules on a rules API configured with neither a
+// canary nor the override, which LoadConfig does not allow.
+var errNoCanary = fmt.Errorf("%w: no NetworkPolicy canary is configured", netcanary.ErrNotEnforced)
+
+// netpolGate answers the rules API from the canary's monitor. With
+// allowUnenforced it accepts every rule, warning at most once per
+// unenforcedWarnInterval while the monitor does not confirm enforcement.
+type netpolGate struct {
+	monitor         enforcementSource // nil without a canary
+	allowUnenforced bool
+	log             *slog.Logger
+	now             func() time.Time
+
+	mu       sync.Mutex
+	warnedAt time.Time
+}
+
+func (g *netpolGate) NetworkPolicyEnforced(ctx context.Context) error {
+	if g.monitor == nil {
+		if g.allowUnenforced {
+			return nil
+		}
+		return errNoCanary
+	}
+	err := g.monitor.Enforced()
+	if err == nil || !g.allowUnenforced {
+		return err
+	}
+	g.warnUnenforced(ctx, err)
+	return nil
+}
+
+// warnUnenforced warns that a rule is accepted without enforcement, unless
+// it did within unenforcedWarnInterval.
+func (g *netpolGate) warnUnenforced(ctx context.Context, err error) {
+	now := g.now()
+	g.mu.Lock()
+	due := g.warnedAt.IsZero() || now.Sub(g.warnedAt) >= unenforcedWarnInterval
+	if due {
+		g.warnedAt = now
+	}
+	g.mu.Unlock()
+	if due {
+		g.log.WarnContext(ctx, "authz: accepting access rules although NetworkPolicy enforcement is not confirmed "+
+			"(AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY)", "err", err)
+	}
 }
 
 // armer is satisfied by *replay.Store.
@@ -527,6 +702,51 @@ func newChecker(policy domain.Config, keys app.KeySource, replay app.ReplayStore
 		return nil, err
 	}
 	return checker, nil
+}
+
+// renameGuardTarget is satisfied by *app.Checker.
+type renameGuardTarget interface {
+	EnableRenameGuard(tables app.RuleTables) error
+}
+
+// enableRenameGuard has target refuse renaming a table that has access
+// rules, as store holds them. Without a store it does nothing: then no
+// table can have rules, and Trino's policy, which reads the rules through
+// the rule bundle, has none to enforce either.
+func enableRenameGuard(target renameGuardTarget, store *rulestore.Store) error {
+	if store == nil {
+		return nil
+	}
+	return target.EnableRenameGuard(ruleTables{store})
+}
+
+// catalogRules lists a catalog's access rules; *rulestore.Store does.
+type catalogRules interface {
+	ListCatalog(ctx context.Context, catalog string) ([]rulestore.Record, error)
+}
+
+// ruleTables is the rule store as an app.RuleTables: the distinct tables a
+// catalog's rules are stored under. The store's errors name the operation
+// and a scrubbed Postgres message, never a row.
+type ruleTables struct {
+	rules catalogRules
+}
+
+func (t ruleTables) RuleTables(ctx context.Context, catalog string) ([]domain.TableName, error) {
+	records, err := t.rules.ListCatalog(ctx, catalog)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	tables := []domain.TableName{}
+	for _, r := range records {
+		key := fmt.Sprintf("%q/%q", r.Namespace, r.Table)
+		if !seen[key] {
+			seen[key] = true
+			tables = append(tables, domain.TableName{Namespace: r.Namespace, Name: r.Table})
+		}
+	}
+	return tables, nil
 }
 
 // newKeySource builds the static or live key source cfg names.

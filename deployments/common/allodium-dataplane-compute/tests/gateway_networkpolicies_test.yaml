@@ -526,6 +526,87 @@ tests:
           path: metadata.name
           value: allow-gateway-postgres-egress
 
+  # --- The NetworkPolicy canary ---------------------------------------------
+  # The verifier asks the canary whether it can reach Polaris; with the
+  # lockdown on, default-deny-ingress would drop that probe without #19.
+
+  - it: admits only the gateway to the canary, on its probe port only
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+    documentSelector:
+      path: metadata.name
+      value: allow-netpol-canary-ingress
+    asserts:
+      - equal:
+          path: spec
+          value:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: allodium-netpol-canary
+                app.kubernetes.io/component: netpol-canary
+            policyTypes:
+              - Ingress
+            ingress:
+              - from:
+                  - podSelector:
+                      matchLabels:
+                        app.kubernetes.io/name: allodium-gateway
+                        app.kubernetes.io/component: gateway
+                ports:
+                  - protocol: TCP
+                    port: 9197
+
+  - it: renders no canary allow without the rules API
+    set: *base
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-netpol-canary-ingress
+
+  - it: renders no canary allow when the gateway does not render
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-netpol-canary-ingress
+
+  - it: renders no canary allow with the lockdown off
+    # Without default-deny-ingress nothing isolates the canary, so the
+    # gateway reaches it without an allow.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+      networkPolicy.enabled: false
+    asserts:
+      - notEqual:
+          path: metadata.name
+          value: allow-netpol-canary-ingress
+
+  - it: lets the canary try Polaris through intra-tenant egress
+    # The canary must be a pod whose egress to Polaris is open, so only
+    # Polaris's ingress policy decides whether it connects: #2 selects every
+    # pod but app: tool-session, and the canary carries no app label.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: access-rules-verifier
+    documentSelector:
+      path: metadata.name
+      value: allow-intra-tenant-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value:
+            matchExpressions:
+              - key: app
+                operator: NotIn
+                values:
+                  - tool-session
+
   - it: fails the policies' render with a rules password Secret but no identity sync
     set:
       <<: *base

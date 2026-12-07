@@ -159,6 +159,12 @@ const (
 	// object-storage credentials with a table load. A browser must never
 	// receive storage credentials, so every forwarded request loses it.
 	gatewayCatalogAccessDelegationHeader = "x-iceberg-access-delegation"
+	// gatewayCatalogGenericTableAccessDelegationHeader is the generic-tables
+	// API's own header asking Polaris for storage access. Polaris 1.9.1
+	// accepts it and ignores it, but a later release may honour it, so every
+	// forwarded request loses it too, rather than relying on an upgrade
+	// being caught here.
+	gatewayCatalogGenericTableAccessDelegationHeader = "polaris-generic-table-access-delegation"
 )
 
 // The method-override headers some HTTP frameworks honour to treat a request
@@ -789,6 +795,7 @@ func gatewayCatalogForward(prefix string) route {
 		Action: &routeAction{Cluster: gatewayCatalogName, Timeout: gatewayRouteTimeout},
 		RequestHeadersToRemove: []string{
 			gatewayCatalogAccessDelegationHeader,
+			gatewayCatalogGenericTableAccessDelegationHeader,
 			gatewayHTTPMethodOverrideHeader,
 			gatewayHTTPMethodHeader,
 			gatewayMethodOverrideHeader,

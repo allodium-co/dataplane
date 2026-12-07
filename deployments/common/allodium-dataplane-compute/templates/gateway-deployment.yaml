@@ -15,6 +15,21 @@
 {{- $rulesDir := "/etc/authz/access-rules" }}
 {{- /* Must equal the port #2e in networkpolicies.yaml opens. */}}
 {{- $rulesDBPort := 5432 }}
+{{- /*
+  The NetworkPolicy canary's port. Must equal $port in netpol-canary.yaml
+  and $netpolCanaryPort in networkpolicies.yaml (#19).
+*/}}
+{{- $netpolCanaryPort := 9197 }}
+{{- /*
+  The test-stack override (gateway.rules.allowUnenforcedNetworkPolicy). Only
+  a boolean true turns it on: a string such as "false" is truthy in a
+  template, and a mistyped value must not quietly open the rules API on an
+  unenforced cluster, so anything but a boolean or null fails the render.
+*/}}
+{{- $allowUnenforced := (($gw.rules | default dict).allowUnenforcedNetworkPolicy) }}
+{{- if not (or (kindIs "invalid" $allowUnenforced) (kindIs "bool" $allowUnenforced)) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.rules.allowUnenforcedNetworkPolicy must be true or false, not %q." (toString $allowUnenforced)) }}
+{{- end }}
 {{- /* Where the verifier finds the CA of Valkey's certificate. */}}
 {{- $valkeyCADir := "/etc/valkey-ca" }}
 {{- /*
@@ -292,6 +307,18 @@ spec:
               value: {{ $rulesDBPort | quote }}
             - name: AUTHZ_RULES_DB_PASSWORD_FILE
               value: {{ printf "%s/password" $rulesDir | quote }}
+            # The NetworkPolicy canary (netpol-canary.yaml), a pod Polaris's
+            # ingress policy does not admit. While it reaches Polaris,
+            # nothing enforces that policy, so the rules it protects could be
+            # read around, and the rules API refuses to create rules.
+            - name: AUTHZ_NETPOL_CANARY_URL
+              value: {{ printf "http://netpol-canary.%s.svc.cluster.local:%d/probe" .Release.Namespace $netpolCanaryPort | quote }}
+            {{- if $allowUnenforced }}
+            # Test stacks only: accept rules though the canary reaches
+            # Polaris. See gateway.rules.allowUnenforcedNetworkPolicy.
+            - name: AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY
+              value: "true"
+            {{- end }}
             {{- if $rules.warehouseNamespace }}
             # Where a rule's expression is dry-run, as the caller with their
             # own token, so Trino type-checks it without returning a row:

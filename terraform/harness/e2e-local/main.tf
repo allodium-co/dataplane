@@ -85,6 +85,9 @@ module "data_plane" {
 
   catalog_admin_group = var.catalog_admin_group
 
+  # Test stacks only; see the variable.
+  allow_rules_without_network_policy_enforcement = var.allow_rules_without_network_policy_enforcement
+
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls

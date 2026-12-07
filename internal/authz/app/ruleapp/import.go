@@ -15,13 +15,18 @@ import (
 // The whole import, the store's write included, has the service's import
 // timeout; past it the import fails with ErrImportTimeout. The token is
 // verified again before the write, so a token that expired during the
-// checks stores nothing.
+// checks stores nothing. Since an import can create rules, it is refused
+// as Create is while the cluster is not known to enforce NetworkPolicy,
+// before the document is read.
 func (s *RuleService) Import(ctx context.Context, bearer, catalog, warehouse string, data []byte, f rules.Format) (ReplaceResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	actor, err := s.authorize(ctx, catalog, bearer)
 	if err != nil {
 		return ReplaceResult{}, timedOut(ctx, err)
+	}
+	if err := s.enforced(ctx); err != nil {
+		return ReplaceResult{}, err
 	}
 	doc, err := s.decode(data, f, catalog)
 	if err != nil {

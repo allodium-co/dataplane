@@ -46,8 +46,8 @@ is.
        the query log both (see _querylog.tpl). #2d depends on it. */}}
 {{- $gatewayReads := include "allodium-dataplane-compute.queryLog.gatewayReads" . }}
 {{- /* The verifier's rules API, or empty when it is off (see _gateway.tpl):
-       the gateway rendering with gateway.rules.passwordSecret set. #2e
-       depends on it. */}}
+       the gateway rendering with gateway.rules.passwordSecret set. #2e and
+       #19 depend on it. */}}
 {{- $rules := include "allodium-dataplane-compute.gateway.rules" . | fromYaml }}
 {{- $queryLogValues := .Values.queryLog | default dict }}
 {{- /* Where the ingress controller runs: the gateway's browser traffic's
@@ -76,6 +76,12 @@ is.
   coordinators.
 */}}
 {{- $ruleBundlePort := 9196 }}
+{{- /*
+  The NetworkPolicy canary's port, served only with the rules API. Must
+  equal $port in netpol-canary.yaml and $netpolCanaryPort in
+  gateway-deployment.yaml. #19 opens it to the gateway.
+*/}}
+{{- $netpolCanaryPort := 9197 }}
 {{- /*
   The Polaris subchart's values, coalesced with its defaults. Its pods carry
   polaris.selectorLabels (name, instance) plus a component label: server for
@@ -120,12 +126,14 @@ spec:
 #     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
 #     Polaris server allow (#14), the agent's xDS allow (#15), the tool
 #     session allow (#16) and the agent's read of a tool pod's activity
-#     (#16b), the query-log Collector allow (#17) and the query-log service
-#     allow (#18). The Polaris subchart's own policy is off in this umbrella
+#     (#16b), the query-log Collector allow (#17), the query-log service
+#     allow (#18) and the NetworkPolicy canary's allow (#19). The Polaris
+#     subchart's own policy is off in this umbrella
 #     (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13, #15, #16
 #     and #16b render only with the gateway, #17 and #18 only with the
-#     Collector. Any new pod that takes traffic from
-#     another pod needs its own allow, or this policy silently drops it.
+#     Collector, #19 only with the rules API. Any new pod that takes
+#     traffic from another pod needs its own allow, or this policy silently
+#     drops it.
 #     Kubelet probes and kubectl port-forward are not affected under Calico.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -1405,4 +1413,45 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $queryLogServicePort }}
+{{- end }}
+{{- if and .Values.networkPolicy.enabled $rules.dbHost }}
+---
+# 19. Admit only the auth gateway to the NetworkPolicy canary
+#     (netpol-canary.yaml), on its probe port. The verifier asks the canary
+#     whether it can reach Polaris, and refuses to create rules while it
+#     can: row filters and column masks hold only while Polaris admits
+#     nothing but the catalog's own clients (#14).
+#     The canary's labels (allodium-dataplane-compute.gateway.netpolCanaryLabels)
+#     match none of #14's sources and not app: tool-session, so intra-tenant
+#     egress (#2) lets it try Polaris and #14 alone decides whether it gets
+#     through, as it would for a pod running user code. It never appears in
+#     #14 and must not: admitting it there would turn the check green on
+#     every cluster.
+#     The probe answers only whether the canary got through, nothing
+#     secret: this rule exists so that default-deny-ingress (#1b) does not
+#     drop the verifier's probes, and admits nobody else because nobody
+#     else asks. The gateway's egress to it is intra-namespace (#2).
+#     Rendered inside networkPolicy.enabled because it only compensates for
+#     default-deny-ingress (#1b), like #6b: with the lockdown off nothing in
+#     this chart selects the canary, and the gateway reaches it unhindered.
+#     Rendered only with the rules API, the canary's one consumer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-netpol-canary-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.netpolCanaryLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ $netpolCanaryPort }}
 {{- end }}

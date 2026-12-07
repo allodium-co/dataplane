@@ -553,6 +553,15 @@ variable "drop_with_purge" {
   nullable    = false
 }
 
+# Test clusters only. The default is the only safe value on a customer
+# cluster: row filters and column masks rest on NetworkPolicy being enforced.
+variable "allow_rules_without_network_policy_enforcement" {
+  description = "For test clusters whose network plugin does not enforce NetworkPolicy only (such as kind's default, kindnet); never set it on a cluster that holds real data. Row filters and column masks hold only while Polaris admits nothing but the catalog's own clients, which a NetworkPolicy enforces. The gateway checks that it is enforced, with a canary pod that Polaris must not admit, and refuses to create row filters or column masks while the canary gets through. true makes it accept them anyway: nothing then enforces the policies they depend on, so any pod in the compute namespace can reach Polaris, and every protected table's files are reachable around the rules. Read only by the gateway at start-up; nothing in the workspace or the control plane can change it."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 # The query log. Every finished Trino query is recorded by an OpenTelemetry
 # Collector in the compute namespace, always: no input turns it off. By
 # default the record goes nowhere outside the cluster. These inputs add

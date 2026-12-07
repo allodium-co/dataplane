@@ -1,0 +1,269 @@
+suite: netpol canary
+templates:
+  - templates/netpol-canary.yaml
+# A complete, valid gateway configuration with a live JWKS, Polaris trusting
+# the same identity, and the rules API on. Tests override single values on
+# top of it.
+set: &base
+  allodium-agent.enabled: true
+  allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
+  allodium-agent.compute.jwt.audience: dataplane-acme
+  allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  allodium-agent.gatewayDomain: lakehouse.acme.internal
+  allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
+  gateway.domain: lakehouse.acme.internal
+  gateway.workspaceOrigin: https://acme.app.allodium.io
+  gateway.tls.secretName: lakehouse-tls
+  gateway.rules.passwordSecret: access-rules-verifier
+  polaris.oidc.enabled: true
+  polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+  polaris.oidc.audience: dataplane-acme
+  polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+  polaris.identitySync.principal.enabled: true
+tests:
+  # --- When it renders ----------------------------------------------------------
+
+  - it: renders a Deployment and a Service with the rules API
+    set: *base
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Deployment
+        documentIndex: 0
+      - isKind:
+          of: Service
+        documentIndex: 1
+      - equal:
+          path: spec.replicas
+          value: 1
+        documentIndex: 0
+
+  - it: renders nothing without the rules API
+    # The verifier is the canary's one client, and it asks only for the
+    # rules API.
+    set:
+      <<: *base
+      gateway.rules.passwordSecret: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing without the gateway, password Secret or not
+    set:
+      <<: *base
+      gateway.domain: ""
+      allodium-agent.gatewayDomain: ""
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders nothing with the agent off
+    set:
+      <<: *base
+      allodium-agent.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: still renders with the lockdown off
+    # Polaris's ingress policy (#14) applies with or without the lockdown,
+    # so the check that it is enforced does too.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  - it: still renders with the test-stack override on
+    # The verifier still asks, and reports what the canary sees; it only
+    # stops refusing rules.
+    set:
+      <<: *base
+      gateway.rules.allowUnenforcedNetworkPolicy: true
+    asserts:
+      - hasDocuments:
+          count: 2
+
+  # --- Labels: a NetworkPolicy contract ---------------------------------------
+
+  - it: labels the pods as the canary and as nothing Polaris admits
+    # Exactly these labels: any of #14's sources' labels would let the
+    # canary through on every cluster, and app: tool-session would take it
+    # out of intra-tenant egress (#2), so another policy would decide.
+    set: *base
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: allodium-netpol-canary
+            app.kubernetes.io/component: netpol-canary
+      - equal:
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: allodium-netpol-canary
+            app.kubernetes.io/component: netpol-canary
+      - notExists:
+          path: spec.template.metadata.labels.app
+
+  - it: selects the canary pods from its Service, on the probe port
+    set: *base
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: metadata.name
+          value: netpol-canary
+      - equal:
+          path: spec.type
+          value: ClusterIP
+      - equal:
+          path: spec.selector
+          value:
+            app.kubernetes.io/name: allodium-netpol-canary
+            app.kubernetes.io/component: netpol-canary
+      - equal:
+          path: spec.ports
+          value:
+            - name: probe
+              port: 9197
+              targetPort: probe
+              protocol: TCP
+
+  # --- The container ------------------------------------------------------------
+
+  - it: runs /app/netpol-canary from the verifier's image, listening on 9197
+    set:
+      <<: *base
+      allodium-agent.image.repository: registry.acme.internal/allodium-agent
+      allodium-agent.image.tag: "1.2.3"
+      allodium-agent.image.pullPolicy: Always
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.acme.internal/allodium-agent:1.2.3
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value: ["/app/netpol-canary"]
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CANARY_LISTEN_ADDR
+            value: ":9197"
+      - equal:
+          path: spec.template.spec.containers[0].ports
+          value:
+            - name: probe
+              containerPort: 9197
+              protocol: TCP
+
+  - it: follows an explicit verifier image and the pull secrets
+    set:
+      <<: *base
+      gateway.authz.image.repository: registry.acme.internal/verifier
+      gateway.authz.image.tag: "9.9.9"
+      allodium-agent.imagePullSecrets:
+        - name: agent-pull
+      gateway.imagePullSecrets:
+        - name: gateway-pull
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.acme.internal/verifier:9.9.9
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: agent-pull
+            - name: gateway-pull
+
+  - it: targets Polaris's Service as host:port
+    set: *base
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CANARY_TARGET
+            value: polaris:8181
+
+  - it: follows a non-default Polaris Service name and API port
+    set:
+      <<: *base
+      polaris.fullnameOverride: catalog
+      polaris.service.apiPort: 9181
+      allodium-agent.compute.icebergRestUrl: http://catalog:9181/api/catalog
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CANARY_TARGET
+            value: catalog:9181
+
+  - it: is hardened like the verifier and has no API token
+    set: *base
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      - notExists:
+          path: spec.template.spec.volumes
+
+  - it: is ready on /healthz and has no liveness probe
+    # Whether it reaches Polaris is its answer, never a reason to restart.
+    set: *base
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /healthz
+            port: probe
+      - notExists:
+          path: spec.template.spec.containers[0].livenessProbe
+
+  - it: takes small resources from values
+    set:
+      <<: *base
+      gateway.rules.networkPolicyCanary.resources:
+        requests:
+          cpu: 5m
+          memory: 8Mi
+        limits:
+          cpu: 20m
+          memory: 24Mi
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 20m
+              memory: 24Mi

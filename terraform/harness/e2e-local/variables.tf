@@ -187,6 +187,19 @@ variable "require_auth" {
   default     = false
 }
 
+# The shared kind stack runs kindnet, which polices some pods some of the
+# time and fails open for the rest, so the gateway's NetworkPolicy canary
+# can reach Polaris there at any moment and the rules API would refuse row
+# filters and column masks at random, failing the rules journeys. A cluster
+# whose network plugin enforces it (the Cilium lockdown cluster) sets
+# TF_VAR_allow_rules_without_network_policy_enforcement=false, so the
+# refusal stays live there and the canary's check is exercised.
+variable "allow_rules_without_network_policy_enforcement" {
+  description = "Accept row filters and column masks though the cluster does not enforce NetworkPolicy: true for the kindnet stack, false on a cluster whose network plugin enforces it."
+  type        = bool
+  default     = true
+}
+
 variable "catalog_admin_group" {
   description = "IdP group that administers the catalog. Not in the downloaded tfvars: it is the customer's own input, and scripts/tenant-tf.sh passes CATALOG_ADMIN_GROUP (default lakehouse-admins)."
   type        = string
