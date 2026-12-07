@@ -1,5 +1,5 @@
 {
-  "version_info": "1d9f43cb9c1f3a287aafb77b0488695cbd35d7f46ec796bbbaf5081481504f09",
+  "version_info": "dbd3d4a2a9447b25f5201a54ba64526ec7890c0ca0e69f55630e9328763c9a57",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -11,6 +11,16 @@
             "wh-w1.lakehouse.example.com"
           ],
           "routes": [
+            {
+              "match": {
+                "safe_regex": {
+                  "regex": ".*;.*"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
             {
               "match": {
                 "path": "/v1/statement"
@@ -61,6 +71,16 @@
             "wh-w2.lakehouse.example.com"
           ],
           "routes": [
+            {
+              "match": {
+                "safe_regex": {
+                  "regex": ".*;.*"
+                }
+              },
+              "direct_response": {
+                "status": 404
+              }
+            },
             {
               "match": {
                 "path": "/v1/statement"

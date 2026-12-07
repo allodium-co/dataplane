@@ -59,7 +59,7 @@ owns_query if input.action.resource.user.user == input.context.identity.user
 # Only the catalogs the agent configures are open: the lakehouse, the tpch
 # sample data, and Trino's own system catalog. The Trino image ships more
 # (memory, jmx, tpcds) that stay loaded beside them. memory in particular is
-# a store on the coordinator outside every Polaris grant, where whatever one
+# a store inside the warehouse, outside every Polaris grant, where whatever one
 # user writes every other user can read. A check without a catalog name is
 # refused, since it can't be shown to be one of these.
 deny contains "the catalog is not available" if {

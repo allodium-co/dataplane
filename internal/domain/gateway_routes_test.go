@@ -185,6 +185,7 @@ func wantWarehouseRoutes(cluster string) []any {
 		return map[string]any{"match": match, "route": map[string]any{"cluster": cluster, "timeout": "60s"}}
 	}
 	return []any{
+		map[string]any{"match": map[string]any{"safe_regex": map[string]any{"regex": ".*;.*"}}, "direct_response": map[string]any{"status": float64(404)}},
 		forward(map[string]any{"path": "/v1/statement"}),
 		forward(map[string]any{"prefix": "/v1/statement/"}),
 		forward(map[string]any{"path": "/v1/info"}),
@@ -221,10 +222,12 @@ func TestRenderGatewayRoutes_WarehouseForwardsOnlyTheClientProtocol(t *testing.T
 		{"GET", "/v1/thread", false},
 		{"GET", "/v1/statementx", false},
 		{"GET", "/", false},
+		{"GET", "/v1/statement/..;/query/20261207_000000_00000_abcde", false},
+		{"GET", "/v1/statement;x/executing/20261207_000000_00000_abcde/y1/2", false},
 	}
 	for _, tc := range cases {
 		r := routeFor(routes, tc.method, tc.path)
-		if got := r != nil; got != tc.forward {
+		if got := r != nil && r["route"] != nil; got != tc.forward {
 			t.Errorf("%s %s forwarded = %v, want %v", tc.method, tc.path, got, tc.forward)
 		}
 	}

@@ -652,7 +652,11 @@ func selectGatewayUpstreams(ups []WarehouseUpstream) (valid []WarehouseUpstream,
 // port to any signed-in user: its query API and web UI show each query's
 // plan and operator statistics, and a plan carries the filter and mask SQL a
 // query ran under, the query-local mask's salt for that very query, and
-// counts of the rows a filter later removed.
+// counts of the rows a filter later removed. A path holding a ';' gets a 404
+// before the forwards: Envoy's normalisation doesn't read "..;" as a dot
+// segment, and a server that strips path parameters before resolving dots
+// would take /v1/statement/..;/query past the statement prefix. Trino's
+// clients never send one.
 func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 	name := gatewayHostPrefix + id
 	forward := func(m routeMatch) route {
@@ -662,6 +666,7 @@ func gatewayVirtualHost(domain, id string, cors corsPolicy) virtualHost {
 		Name:    name,
 		Domains: []string{name + "." + domain},
 		Routes: []route{
+			{Match: routeMatch{SafeRegex: &regexMatcher{Regex: gatewayCatalogMatrixParamRegex}}, DirectResponse: &directResponse{Status: 404}},
 			forward(routeMatch{Path: gatewayStatementPath}),
 			forward(routeMatch{Prefix: gatewayStatementPath + "/"}),
 			forward(routeMatch{Path: gatewayInfoPath}),

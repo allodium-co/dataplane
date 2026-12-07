@@ -514,16 +514,16 @@ contained, each measured on Trino 484 with a reader a rule restricts:
   policy limits each user to their own.
 - **Trino's own HTTP API.** The gateway forwards to a warehouse only the
   client protocol: `/v1/statement` and the paths under it that a client
-  follows and cancels, and `/v1/info`. Every other path gets a 404 from
-  the gateway. Trino serves its query API and web UI on the same port to
+  follows and cancels, and `/v1/info`. Every other path, and any path
+  holding a `;`, gets a 404 from the gateway. Trino serves its query API and web UI on the same port to
   any signed-in user, and they show each of that user's queries in full:
   the plan, with the filter and mask SQL the query ran under and the
   query-local mask's salt for that very query, and the rows each operator
   read, counted before the filter removed any.
 - **Catalogs.** Only the catalogs the agent configures are open:
   `lakehouse`, `tpch` and `system`. The Trino image also loads `memory`,
-  `jmx` and `tpcds`; the policy refuses them. `memory` is a store on the
-  coordinator outside every Polaris grant, where what one user writes every
+  `jmx` and `tpcds`; the policy refuses them. `memory` is a store inside
+  the warehouse, outside every Polaris grant, where what one user writes every
   other user reads. The policy also refuses `CREATE CATALOG` and `DROP
   CATALOG`, which Trino refuses anyway while catalogs are static.
 - **User-defined functions.** Inline SQL functions run like any other SQL,
@@ -536,10 +536,9 @@ contained, each measured on Trino 484 with a reader a rule restricts:
   one.
 - **Table maintenance.** Trino refuses `ALTER TABLE … EXECUTE` (`optimize`,
   `expire_snapshots`, `remove_orphan_files`, `rollback_to_snapshot` and the
-  rest) on a table with a row filter, to every user the filter applies to,
-  writers included. Trino applies that refusal only where a filter applies,
-  so a user whose filter is exactly `true` gets no filter and may run them,
-  as far as Polaris lets them write the table.
+  rest) to every user a row filter or a column mask applies to, writers
+  included. A user to whom neither applies (a filter that is exactly `true`
+  is no filter) may run them, as far as Polaris lets them write the table.
 - **Snapshots, history and copies.** Time travel (`FOR VERSION AS OF`) reads
   the table under its rules. A view has no metadata tables. A table can't
   be copied out of a metadata table, which is refused like any read of it,
