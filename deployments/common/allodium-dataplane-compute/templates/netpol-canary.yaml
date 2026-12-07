@@ -1,0 +1,112 @@
+{{- /*
+  Rendered exactly when the verifier's rules API is: the gateway rendering
+  with gateway.rules.passwordSecret set (see _gateway.tpl). Nothing else
+  asks the canary anything.
+*/}}
+{{- if include "allodium-dataplane-compute.gateway.rules" . }}
+{{- $rules := .Values.gateway.rules | default dict }}
+{{- $canary := $rules.networkPolicyCanary | default dict }}
+{{- /*
+  Must equal $netpolCanaryPort in gateway-deployment.yaml, which builds the
+  verifier's AUTHZ_NETPOL_CANARY_URL from it, and in networkpolicies.yaml
+  (#19).
+*/}}
+{{- $port := 9197 }}
+{{- /* Polaris's Service as host:port, the address every engine dials. */}}
+{{- $polarisTarget := include "allodium-dataplane-compute.polaris.url" . | trimPrefix "http://" }}
+# The NetworkPolicy canary. Row filters and column masks rest on Polaris
+# admitting only the catalog's own clients (networkpolicies.yaml #14); on a
+# cluster whose network plugin does not enforce NetworkPolicy that policy is
+# silently ignored. The canary stands in for a pod running user code whose
+# egress to Polaris is open (intra-tenant egress, #2), so whether it
+# connects is decided by Polaris's ingress policy alone. On each GET /probe
+# it tries to connect to Polaris and answers whether it got through; the
+# verifier refuses to create rules while it does, unless
+# gateway.rules.allowUnenforcedNetworkPolicy is set. It holds no credential,
+# so getting through proves only that the policy let it. Only the gateway
+# may reach it (#19).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: netpol-canary
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.netpolCanaryLabels" . | nindent 4 }}
+spec:
+  # One is enough: an unready canary only makes the verifier refuse new
+  # rules until it is back, and the policy it checks is the same for every
+  # pod with its labels.
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-compute.gateway.netpolCanaryLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-compute.gateway.netpolCanaryLabels" . | nindent 8 }}
+    spec:
+      # The canary talks to no Kubernetes API, so it has no ServiceAccount
+      # of its own, no RBAC and no token.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: canary
+          # The agent image, the verifier's, so the canary is the same
+          # release and pulls from the same place.
+          image: {{ include "allodium-dataplane-compute.gateway.authzImage" . | quote }}
+          imagePullPolicy: {{ include "allodium-dataplane-compute.gateway.authzPullPolicy" . }}
+          command: ["/app/netpol-canary"]
+          env:
+            - name: CANARY_LISTEN_ADDR
+              value: {{ printf ":%d" $port | quote }}
+            - name: CANARY_TARGET
+              value: {{ $polarisTarget | quote }}
+          ports:
+            - name: probe
+              containerPort: {{ $port }}
+              protocol: TCP
+          # Readiness only. Reaching Polaris or not is the canary's answer,
+          # not a fault, so nothing about it should restart the pod; a
+          # liveness probe would only take away the canary the verifier
+          # asks.
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            # nobody, the user the agent image runs as.
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($canary.resources | default dict) | nindent 12 }}
+---
+# Where the verifier asks the canary (AUTHZ_NETPOL_CANARY_URL in
+# gateway-deployment.yaml). No Ingress routes to it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: netpol-canary
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.netpolCanaryLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-compute.gateway.netpolCanaryLabels" . | nindent 4 }}
+  ports:
+    - name: probe
+      port: {{ $port }}
+      targetPort: probe
+      protocol: TCP
+{{- end }}

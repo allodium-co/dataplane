@@ -146,6 +146,14 @@ const (
 	// one the workspace UI makes; see CheckCatalogWrite. It names no rule,
 	// and the rule that refused it goes to Decision.Cause.
 	ReasonCatalogWriteRefused Reason = "catalog_write_refused"
+	// ReasonProtectedTableRename is a table rename on the catalog host whose
+	// source or destination has access rules; see CheckRename. It is its own
+	// reason, not a cause of ReasonCatalogWriteRefused, so the workspace can
+	// tell the user why the rename was refused.
+	ReasonProtectedTableRename Reason = "protected_table_rename"
+	// ReasonRuleStoreUnavailable is a table rename that could not be decided
+	// because the rule store could not say which tables have access rules.
+	ReasonRuleStoreUnavailable Reason = "rule_store_unavailable"
 )
 
 // HTTP statuses a Decision carries. Plain ints keep net/http out of the domain.
@@ -163,18 +171,19 @@ const (
 // every credential problem is a 401 with a DPoP challenge. A tool host
 // refusal is a 403 without a challenge: tool hosts take no DPoP credential.
 // A refused catalog write is a 403 without a challenge too: its credentials
-// verified, and no other credential would make the write acceptable. A
-// subject over its replay quota is a 429 and a warming replay store a 503,
-// neither with a challenge: the credentials are fine, and the client is to
-// wait out the Retry-After and send a fresh proof.
+// verified, and no other credential would make the write acceptable; so is
+// a rename refused for the access rules on its tables. A subject over its
+// replay quota is a 429 and a warming replay store a 503, neither with a
+// challenge: the credentials are fine, and the client is to wait out the
+// Retry-After and send a fresh proof.
 func (r Reason) Status() int {
 	switch r {
-	case ReasonOriginMismatch, ReasonToolAccessDenied, ReasonCatalogWriteRefused:
+	case ReasonOriginMismatch, ReasonToolAccessDenied, ReasonCatalogWriteRefused, ReasonProtectedTableRename:
 		return statusForbidden
 	case ReasonReplayQuotaExceeded:
 		return statusTooManyRequests
 	case ReasonReplayStoreUnavailable, ReasonReplayStoreWarming, ReasonKeySourceUnavailable,
-		ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable:
+		ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable, ReasonRuleStoreUnavailable:
 		return statusServiceUnavailable
 	case ReasonToolSignedIn:
 		return statusFound

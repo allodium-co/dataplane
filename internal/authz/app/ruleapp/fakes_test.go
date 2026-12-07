@@ -329,15 +329,28 @@ func (f *fakeStore) History(_ context.Context, _ string, q HistoryQuery) ([]Chan
 	return f.changes[:min(q.Limit, len(f.changes))], nil
 }
 
+// fakeEnforcement answers err, nil meaning the cluster enforces
+// NetworkPolicy, and counts the questions.
+type fakeEnforcement struct {
+	err   error
+	calls int
+}
+
+func (f *fakeEnforcement) NetworkPolicyEnforced(context.Context) error {
+	f.calls++
+	return f.err
+}
+
 // world is a service over fakes, each reachable from the test.
 type world struct {
-	identity *fakeIdentity
-	access   *fakeAccess
-	schemas  *fakeSchemas
-	groups   *fakeGroups
-	dry      *fakeDryRun
-	store    *fakeStore
-	cfg      Config
+	identity    *fakeIdentity
+	access      *fakeAccess
+	schemas     *fakeSchemas
+	groups      *fakeGroups
+	dry         *fakeDryRun
+	store       *fakeStore
+	enforcement *fakeEnforcement
+	cfg         Config
 }
 
 func newWorld() *world {
@@ -348,6 +361,8 @@ func newWorld() *world {
 		groups:   &fakeGroups{roles: []string{"analysts", "finance"}},
 		dry:      &fakeDryRun{},
 		store:    &fakeStore{},
+
+		enforcement: &fakeEnforcement{},
 	}
 	return w
 }
@@ -355,6 +370,7 @@ func newWorld() *world {
 func (w *world) service() *RuleService {
 	cfg := w.cfg
 	cfg.Identity, cfg.Access, cfg.Schemas, cfg.Groups, cfg.DryRun, cfg.Store = w.identity, w.access, w.schemas, w.groups, w.dry, w.store
+	cfg.Enforcement = w.enforcement
 	s, err := NewRuleService(cfg)
 	if err != nil {
 		panic(err)
@@ -400,3 +416,7 @@ func onTable(r rules.Rule, table string) rules.Rule {
 }
 
 var errDown = errors.New("polaris: HTTP 500")
+
+// errCanaryReached is what an Enforcement port says on a cluster whose
+// canary reached the catalog: its text must never reach the caller.
+var errCanaryReached = errors.New("netcanary: not enforced: canary_reached_target")

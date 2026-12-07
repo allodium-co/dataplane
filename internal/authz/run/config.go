@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -161,6 +162,17 @@ type RulesConfig struct {
 	// that names a warehouse is refused as warehouse_unavailable.
 	WarehouseNamespace string
 	WarehouseCatalog   string
+
+	// NetpolCanaryURL is the NetworkPolicy canary's probe URL. Rules are
+	// created only while the canary, asked every interval, confirms that
+	// the cluster enforces the policy keeping pods that run users' code
+	// away from Polaris: without it a rule can be read around. Required
+	// unless AllowUnenforcedNetworkPolicy is set.
+	NetpolCanaryURL string
+	// AllowUnenforcedNetworkPolicy accepts new rules without that
+	// confirmation. It exists for test stacks whose network plugin does
+	// not enforce NetworkPolicy, and is never on by default.
+	AllowUnenforcedNetworkPolicy bool
 }
 
 // Enabled reports whether the rules API is configured.
@@ -365,7 +377,8 @@ func (l *loader) rules() RulesConfig {
 	switch {
 	case len(missing) == len(rulesDBVars):
 		l.onlyWithRules("AUTHZ_RULES_DB_PORT", "AUTHZ_RULES_DB_NAME", "AUTHZ_RULES_DB_USER",
-			"AUTHZ_WAREHOUSE_NAMESPACE", "AUTHZ_WAREHOUSE_CATALOG")
+			"AUTHZ_WAREHOUSE_NAMESPACE", "AUTHZ_WAREHOUSE_CATALOG",
+			"AUTHZ_NETPOL_CANARY_URL", "AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY")
 		return RulesConfig{}
 	case len(missing) > 0:
 		l.check(fmt.Errorf("the rules API needs %s together; missing %s",
@@ -380,7 +393,56 @@ func (l *loader) rules() RulesConfig {
 		PasswordFile: l.get("AUTHZ_RULES_DB_PASSWORD_FILE"),
 	}}
 	c.WarehouseNamespace, c.WarehouseCatalog = l.warehouses()
+	c.NetpolCanaryURL, c.AllowUnenforcedNetworkPolicy = l.netpolCanary()
 	return c
+}
+
+// netpolCanary reads how the rules API learns that the cluster enforces
+// NetworkPolicy: the canary's URL, required unless the override is true.
+func (l *loader) netpolCanary() (canaryURL string, allowUnenforced bool) {
+	canaryURL = l.canaryURL("AUTHZ_NETPOL_CANARY_URL")
+	allowUnenforced = l.boolean("AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY")
+	if l.get("AUTHZ_NETPOL_CANARY_URL") == "" && !allowUnenforced {
+		l.check(errors.New("the rules API (AUTHZ_RULES_DB_HOST) needs AUTHZ_NETPOL_CANARY_URL, the canary that confirms " +
+			"the cluster enforces NetworkPolicy, unless AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY is true (test stacks only)"))
+	}
+	return canaryURL, allowUnenforced
+}
+
+// canaryURL reads an optional absolute http or https URL without user
+// info. No error quotes the value, so nothing it carries is logged.
+func (l *loader) canaryURL(name string) string {
+	v := l.get(name)
+	if v == "" {
+		return ""
+	}
+	l.check(wrap(name, validateCanaryURL(v)))
+	return v
+}
+
+func validateCanaryURL(v string) error {
+	u, err := url.Parse(v)
+	switch {
+	case err != nil, u.Scheme != "http" && u.Scheme != "https", u.Hostname() == "":
+		return errors.New("must be an absolute http:// or https:// URL with a host")
+	case u.User != nil:
+		return errors.New("must not carry user info")
+	}
+	return nil
+}
+
+// boolean reads an optional "true" or "false"; unset is false. Anything
+// else is an error rather than a guess.
+func (l *loader) boolean(name string) bool {
+	switch v := l.get(name); v {
+	case "true":
+		return true
+	case "", "false":
+		return false
+	default:
+		l.check(fmt.Errorf("%s: %q must be true or false", name, v))
+		return false
+	}
 }
 
 // warehouses reads where rules are dry-run: both of warehouseVars, or

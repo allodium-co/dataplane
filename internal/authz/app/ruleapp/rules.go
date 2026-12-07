@@ -65,6 +65,12 @@ var (
 	// ErrImportTimeout is an import that did not finish within its
 	// deadline. Nothing of it was stored.
 	ErrImportTimeout = errors.New("rules: the import did not finish in time")
+	// ErrNetworkPolicyNotEnforced is a create or an import on a cluster
+	// that is not known to enforce the NetworkPolicies keeping every pod
+	// that runs users' code away from the catalog. A rule is only applied
+	// by the warehouses: a pod that reaches the catalog directly reads
+	// past it, so a rule there would promise what it cannot keep.
+	ErrNetworkPolicyNotEnforced = errors.New("rules: this cluster does not enforce the NetworkPolicies access rules depend on")
 )
 
 // ExpressionRejectedError is Trino's refusal of an expression. Message is
@@ -161,6 +167,16 @@ type DryRunner interface {
 	DryRun(ctx context.Context, req DryRunRequest) (trinoType string, err error)
 }
 
+// Enforcement says whether the cluster enforces the NetworkPolicies that
+// keep every pod running users' code away from the catalog. It is asked
+// before a rule is created, never before one is changed, removed or read:
+// on a cluster that does not enforce them, rules must still be removable.
+type Enforcement interface {
+	// NetworkPolicyEnforced is nil only while enforcement is known; any
+	// error, whatever its cause, refuses the create.
+	NetworkPolicyEnforced(ctx context.Context) error
+}
+
 // Actor is who makes a change: the token's subject and user name.
 type Actor struct {
 	Subject, Name string
@@ -253,6 +269,8 @@ type Config struct {
 	Groups   GroupDirectory
 	DryRun   DryRunner
 	Store    Store
+	// Enforcement is asked before every create and import.
+	Enforcement Enforcement
 
 	// MaxImportRules caps one import; 0 means DefaultMaxImportRules.
 	MaxImportRules int
@@ -285,6 +303,7 @@ type RuleService struct {
 	groups      GroupDirectory
 	dryRun      DryRunner
 	store       Store
+	enforcement Enforcement
 	maxImport   int
 	timeout     time.Duration
 	concurrency int
@@ -298,7 +317,7 @@ func NewRuleService(cfg Config) (*RuleService, error) {
 	}
 	return &RuleService{
 		identity: cfg.Identity, access: cfg.Access, schemas: cfg.Schemas, groups: cfg.Groups,
-		dryRun: cfg.DryRun, store: cfg.Store,
+		dryRun: cfg.DryRun, store: cfg.Store, enforcement: cfg.Enforcement,
 		maxImport:   orDefault(cfg.MaxImportRules, DefaultMaxImportRules),
 		timeout:     orDefault(cfg.ImportTimeout, DefaultImportTimeout),
 		concurrency: orDefault(cfg.DryRunConcurrency, DefaultDryRunConcurrency),
@@ -306,7 +325,7 @@ func NewRuleService(cfg Config) (*RuleService, error) {
 }
 
 func (cfg Config) validate() error {
-	ports := []any{cfg.Identity, cfg.Access, cfg.Schemas, cfg.Groups, cfg.DryRun, cfg.Store}
+	ports := []any{cfg.Identity, cfg.Access, cfg.Schemas, cfg.Groups, cfg.DryRun, cfg.Store, cfg.Enforcement}
 	if slices.Contains(ports, nil) {
 		return errors.New("rules: every port is required")
 	}
@@ -340,6 +359,17 @@ func (s *RuleService) authorize(ctx context.Context, catalog, bearer string) (Ac
 	return actor, nil
 }
 
+// enforced refuses a new rule while the cluster is not known to enforce
+// the NetworkPolicies rules depend on. The port's own error is not
+// returned: why enforcement is unknown is the operator's to read in the
+// verifier's log, not the caller's.
+func (s *RuleService) enforced(ctx context.Context) error {
+	if err := s.enforcement.NetworkPolicyEnforced(ctx); err != nil {
+		return ErrNetworkPolicyNotEnforced
+	}
+	return nil
+}
+
 func (s *RuleService) verify(ctx context.Context, bearer string) (Actor, error) {
 	if bearer == "" {
 		return Actor{}, ErrInvalidToken
@@ -365,10 +395,15 @@ func (s *RuleService) List(ctx context.Context, bearer, catalog string, t TableR
 }
 
 // Create checks r, labels it, and stores it as a new rule of r.Catalog. A
-// Trino-evaluated rule is dry-run on warehouse.
+// Trino-evaluated rule is dry-run on warehouse. While the cluster is not
+// known to enforce the NetworkPolicies rules depend on, it is refused with
+// ErrNetworkPolicyNotEnforced before anything is checked or stored.
 func (s *RuleService) Create(ctx context.Context, bearer, warehouse string, r rules.Rule) (rules.Rule, error) {
 	actor, err := s.authorize(ctx, r.Catalog, bearer)
 	if err != nil {
+		return rules.Rule{}, err
+	}
+	if err := s.enforced(ctx); err != nil {
 		return rules.Rule{}, err
 	}
 	checked, err := s.checkOne(ctx, bearer, warehouse, r)
@@ -379,7 +414,9 @@ func (s *RuleService) Create(ctx context.Context, bearer, warehouse string, r ru
 }
 
 // Update checks r as Create does and makes it rule id of r.Catalog if that
-// rule is at expectedVersion. A rule's table and kind cannot change.
+// rule is at expectedVersion. A rule's table and kind cannot change. It is
+// not refused on a cluster that does not enforce NetworkPolicy: the rule
+// exists already, and an admin must be able to correct it.
 func (s *RuleService) Update(ctx context.Context, bearer, warehouse, id string, expectedVersion int64, r rules.Rule) (rules.Rule, error) {
 	actor, err := s.authorize(ctx, r.Catalog, bearer)
 	if err != nil {

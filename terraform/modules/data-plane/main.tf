@@ -856,9 +856,13 @@ resource "helm_release" "pl_compute" {
         # masks in the storage release's access_rules database. Always on:
         # it needs the gateway's identity sync, which module installs
         # always run (see polaris.identitySync above), and the storage
-        # release always creates the store.
+        # release always creates the store. It refuses to create rules
+        # while the chart's NetworkPolicy canary reaches Polaris, unless
+        # allow_rules_without_network_policy_enforcement is set, which is
+        # for test clusters only.
         rules = {
-          passwordSecret = kubernetes_secret.access_rules_verifier.metadata[0].name
+          passwordSecret               = kubernetes_secret.access_rules_verifier.metadata[0].name
+          allowUnenforcedNetworkPolicy = var.allow_rules_without_network_policy_enforcement
         }
       }
       # The query log: an OpenTelemetry Collector records every finished

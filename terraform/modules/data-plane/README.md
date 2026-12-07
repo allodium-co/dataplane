@@ -319,6 +319,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `query_log_storage_class` | `""` (`storage_class`) | StorageClass for the Collector's disk-queue PVC. Empty uses `storage_class`. |
 | `query_history_retention_months` | `12` | Months of query history Postgres keeps, a whole number from 1 to 120. A row is kept at least this long and at most about a month longer, from when it was stored. See "Query history" below. |
 | `query_log_image` | `""` (published image) | Image for the query-log service and the storage chart's setup and retention Jobs, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/query-log@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/query-log`). |
+| `allow_rules_without_network_policy_enforcement` | `false` | **Test clusters only.** The gateway refuses to create row filters and column masks while a canary pod that Polaris must not admit can reach it, since that means the cluster does not enforce NetworkPolicy and the rules could be read around. `true` accepts them anyway, for a cluster whose network plugin does not enforce NetworkPolicy (such as kind's kindnet); any pod in the compute namespace can then reach Polaris and every protected table's files. Never set it on a cluster that holds real data. See "Network policies" below. |
 | `image_registry_credentials` | `{}` | Pull credentials for registries that require authentication, as `{ <registry> = { username, password } }`, keyed by the registry host with an optional port exactly as it starts an image reference (`registry.example.com`, `registry.example.com:5000`), with no scheme, path or trailing slash. Used for every image the module installs, or the agent starts, from that registry. Stored in Terraform state and in a Secret `image-pull` in each namespace. Sensitive; username and password must not be empty. See "Using a private mirror" below. |
 
 None of these defaults embed a secret — every credential-shaped input has no
@@ -478,6 +479,16 @@ namespace, Postgres admits connections, on 5432, only from the Polaris
 server and its schema bootstrap Job, the query-log service and the auth
 gateway (for its rules API), and those are the only compute pods allowed
 egress to it.
+
+Row filters and column masks depend on these policies being enforced:
+they hold only while nothing but the catalog's own clients reaches
+Polaris. So the compute chart runs a small canary pod, which Polaris's
+policy does not admit and whose own egress to Polaris is open, and the
+gateway asks it whether it can connect. While it can, the cluster is not
+enforcing NetworkPolicy, and the gateway refuses to create row filters
+and column masks. Only the gateway may reach the canary.
+`allow_rules_without_network_policy_enforcement` overrides the refusal,
+for test clusters only.
 
 The allows around the auth gateway:
 

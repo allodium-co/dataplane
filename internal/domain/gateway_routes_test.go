@@ -641,10 +641,112 @@ func wantCatalogVirtualHost() map[string]any {
 }
 
 // wantCatalogForwardHeadersRemoved is what a route to Polaris strips: the
-// header that asks for storage credentials, and every method-override header
-// a framework might read in place of :method.
+// headers that ask for storage access, and every method-override header a
+// framework might read in place of :method.
 func wantCatalogForwardHeadersRemoved() []any {
-	return []any{"x-iceberg-access-delegation", "x-http-method-override", "x-http-method", "x-method-override"}
+	return []any{"x-iceberg-access-delegation", "polaris-generic-table-access-delegation",
+		"x-http-method-override", "x-http-method", "x-method-override"}
+}
+
+// polarisStorageAccessHeaders is every request header Polaris 1.9.1 knows
+// that asks it to hand the caller storage access with a response. It is what
+// that release knows, not what every release will: revisit it on each
+// Polaris upgrade, and add any new one here and to the catalog forwards'
+// removed headers.
+var polarisStorageAccessHeaders = []string{
+	"X-Iceberg-Access-Delegation",
+	"Polaris-Generic-Table-Access-Delegation",
+}
+
+// No catalog response the gateway forwards can carry a storage credential.
+// Every route, on any virtual host, that forwards to the Polaris cluster
+// strips every header that asks Polaris for storage access, so a route added
+// later without them fails here; and the endpoints that hand out storage
+// access are answered by Envoy, for every method, before any forward.
+func TestRenderGatewayRoutes_NoCatalogResponseCarriesStorageAccess(t *testing.T) {
+	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
+		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
+		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
+	if err != nil {
+		t.Fatalf("RenderGatewayRoutes: %v", err)
+	}
+	d := decodeRender(t, out)
+	polaris := clustersAt(d.clusters(t), testCatalog().Host)
+	if len(polaris) == 0 {
+		t.Fatal("no cluster sends to the catalog upstream")
+	}
+	forwards := 0
+	for _, vh := range d.allVirtualHosts(t) {
+		vh := vh.(map[string]any)
+		for _, r := range vh["routes"].([]any) {
+			r := r.(map[string]any)
+			action, _ := r["route"].(map[string]any)
+			if cluster, _ := action["cluster"].(string); !polaris[cluster] {
+				continue
+			}
+			forwards++
+			removed, _ := r["request_headers_to_remove"].([]any)
+			for _, h := range polarisStorageAccessHeaders {
+				if !containsFold(removed, h) {
+					t.Errorf("virtual host %v route %v forwards to Polaris without removing %s", vh["name"], r["match"], h)
+				}
+			}
+		}
+	}
+	if forwards == 0 {
+		t.Fatal("no route forwards to Polaris, so nothing was checked")
+	}
+
+	var routes []any
+	for _, vh := range d.virtualHosts(t) {
+		if vh := vh.(map[string]any); vh["name"] == "catalog" {
+			routes = vh["routes"].([]any)
+		}
+	}
+	for _, path := range []string{
+		"/api/catalog/v1/acme/namespaces/sales/tables/orders/credentials",
+		"/api/catalog/v1/acme/namespaces/sales%1Feu/tables/orders/credentials/",
+		"/api/catalog/v1/acme/namespaces/sales/tables/orders/sign",
+		"/api/catalog/v1/acme/namespaces/sales/tables/orders/plan",
+		"/api/catalog/v1/acme/namespaces/sales/tables/orders/plan/p-123",
+		"/api/catalog/v1/acme/namespaces/sales/tables/orders/tasks",
+	} {
+		for _, method := range []string{"GET", "HEAD", "POST", "PUT", "DELETE"} {
+			r := routeFor(routes, method, path)
+			if r == nil || !reflect.DeepEqual(r["direct_response"], map[string]any{"status": float64(404)}) {
+				t.Errorf("%s %s: first matching route %v, want Envoy's 404", method, path, r)
+			}
+		}
+	}
+}
+
+// clustersAt is the names of the clusters with an endpoint at host.
+func clustersAt(clusters []any, host string) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range clusters {
+		c := c.(map[string]any)
+		la, _ := c["load_assignment"].(map[string]any)
+		eps, _ := la["endpoints"].([]any)
+		for _, ep := range eps {
+			lbs, _ := ep.(map[string]any)["lb_endpoints"].([]any)
+			for _, lb := range lbs {
+				addr := lb.(map[string]any)["endpoint"].(map[string]any)["address"].(map[string]any)["socket_address"].(map[string]any)
+				if addr["address"] == host {
+					out[c["name"].(string)] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+// containsFold reports whether the JSON strings in items hold name, compared
+// as HTTP compares header names: without case.
+func containsFold(items []any, name string) bool {
+	return slices.ContainsFunc(items, func(it any) bool {
+		s, _ := it.(string)
+		return strings.EqualFold(s, name)
+	})
 }
 
 // wantCatalogGuardExtAuthz is the ext_authz check of a route to Polaris: the
@@ -1118,7 +1220,8 @@ func TestRenderGatewayRoutes_CatalogCORSIsItsOwn(t *testing.T) {
 		t.Errorf("catalog CORS origins = %v, want the one workspace origin", catalog["allow_origin_string_match"])
 	}
 	for _, field := range strings.Split(catalog["allow_headers"].(string), ", ") {
-		if field == "x-iceberg-access-delegation" || strings.HasPrefix(field, "x-trino-") {
+		storageAccess := slices.ContainsFunc(polarisStorageAccessHeaders, func(h string) bool { return strings.EqualFold(h, field) })
+		if storageAccess || strings.HasPrefix(field, "x-trino-") {
 			t.Errorf("catalog allow_headers advertises %s", field)
 		}
 	}

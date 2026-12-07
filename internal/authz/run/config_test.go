@@ -586,12 +586,16 @@ func TestLoadConfigKernelIdPErrors(t *testing.T) {
 	}
 }
 
-const testRulesPasswordFile = "/etc/authz/rules-db/password-xyzzy" //nolint:gosec // a mount path, not a credential value
+const (
+	testRulesPasswordFile = "/etc/authz/rules-db/password-xyzzy" //nolint:gosec // a mount path, not a credential value
+	testCanaryURL         = "http://allodium-netpol-canary.acme-compute.svc.cluster.local:9197/probe"
+)
 
 func rulesEnv() map[string]string {
 	env := identitySyncEnv()
 	env["AUTHZ_RULES_DB_HOST"] = " postgres.acme-dataplane.svc "
 	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = testRulesPasswordFile
+	env["AUTHZ_NETPOL_CANARY_URL"] = " " + testCanaryURL + " "
 	return env
 }
 
@@ -613,7 +617,7 @@ func TestLoadConfigRules(t *testing.T) {
 		want := RulesConfig{DB: rulestore.Config{
 			Host: "postgres.acme-dataplane.svc", Port: 5432, Database: "access_rules", User: "access_rules_verifier",
 			PasswordFile: testRulesPasswordFile,
-		}}
+		}, NetpolCanaryURL: testCanaryURL}
 		if cfg.Rules != want || !cfg.Rules.Enabled() || cfg.Rules.DryRunEnabled() {
 			t.Fatalf("rules = %+v, want %+v", cfg.Rules, want)
 		}
@@ -634,6 +638,7 @@ func TestLoadConfigRules(t *testing.T) {
 			DB:                 rulestore.Config{Host: "10.0.0.7", Port: 6432, Database: "rules", User: "verifier", PasswordFile: testRulesPasswordFile},
 			WarehouseNamespace: "acme-compute",
 			WarehouseCatalog:   "lakehouse",
+			NetpolCanaryURL:    testCanaryURL,
 		}
 		if cfg.Rules != want || !cfg.Rules.DryRunEnabled() {
 			t.Fatalf("rules = %+v, want %+v", cfg.Rules, want)
@@ -647,6 +652,49 @@ func TestLoadConfigRules(t *testing.T) {
 			t.Fatalf("rules = %+v, %v", cfg.Rules, err)
 		}
 	})
+}
+
+// The rules API learns from the canary whether the cluster enforces
+// NetworkPolicy; only an explicit override, for test stacks, lets it start
+// without one.
+func TestLoadConfigRulesNetworkPolicyCanary(t *testing.T) {
+	tests := []struct {
+		name      string
+		canary    string // "-" leaves it unset
+		override  string // "-" leaves it unset
+		wantURL   string
+		wantAllow bool
+	}{
+		{name: "canary only", canary: testCanaryURL, override: "-", wantURL: testCanaryURL},
+		{name: "canary, override false", canary: testCanaryURL, override: "false", wantURL: testCanaryURL},
+		{name: "canary, override empty", canary: testCanaryURL, override: " ", wantURL: testCanaryURL},
+		{name: "canary and override", canary: testCanaryURL, override: "true", wantURL: testCanaryURL, wantAllow: true},
+		{name: "override without a canary", canary: "-", override: " true ", wantAllow: true},
+		{name: "https canary", canary: "https://canary.acme:9197/probe", override: "-", wantURL: "https://canary.acme:9197/probe"},
+		{name: "IP canary", canary: "http://10.96.0.12:9197/probe", override: "-", wantURL: "http://10.96.0.12:9197/probe"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := rulesEnv()
+			setOrDelete(env, "AUTHZ_NETPOL_CANARY_URL", tc.canary)
+			setOrDelete(env, "AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY", tc.override)
+			cfg, err := LoadConfig(getenvFrom(env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Rules.NetpolCanaryURL != tc.wantURL || cfg.Rules.AllowUnenforcedNetworkPolicy != tc.wantAllow {
+				t.Fatalf("canary = %q, allow = %v; want %q, %v", cfg.Rules.NetpolCanaryURL, cfg.Rules.AllowUnenforcedNetworkPolicy, tc.wantURL, tc.wantAllow)
+			}
+		})
+	}
+}
+
+func setOrDelete(env map[string]string, name, v string) {
+	if v == "-" {
+		delete(env, name)
+		return
+	}
+	env[name] = v
 }
 
 func TestLoadConfigRulesErrors(t *testing.T) {
@@ -690,6 +738,69 @@ func TestLoadConfigRulesErrors(t *testing.T) {
 				}
 			},
 			want: []string{"the rules API (AUTHZ_RULES_DB_HOST) needs the catalog identity sync (AUTHZ_CATALOG_HOST)"},
+		},
+		{
+			name: "no canary and no override",
+			edit: func(env map[string]string) { delete(env, "AUTHZ_NETPOL_CANARY_URL") },
+			want: []string{"the rules API (AUTHZ_RULES_DB_HOST) needs AUTHZ_NETPOL_CANARY_URL", "unless AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY is true"},
+		},
+		{
+			name: "no canary, override false",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_NETPOL_CANARY_URL")
+				env["AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY"] = "false"
+			},
+			want: []string{"needs AUTHZ_NETPOL_CANARY_URL"},
+		},
+		{
+			name: "override neither true nor false",
+			edit: func(env map[string]string) { env["AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY"] = "yes" },
+			want: []string{`AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY: "yes" must be true or false`},
+		},
+		{
+			name: "override in another case",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_NETPOL_CANARY_URL")
+				env["AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY"] = "TRUE"
+			},
+			want: []string{"must be true or false", "needs AUTHZ_NETPOL_CANARY_URL"},
+		},
+		{
+			name: "canary not a URL",
+			edit: func(env map[string]string) { env["AUTHZ_NETPOL_CANARY_URL"] = "allodium-netpol-canary:9197" },
+			want: []string{"AUTHZ_NETPOL_CANARY_URL: must be an absolute http:// or https:// URL"},
+		},
+		{
+			name: "canary on another scheme",
+			edit: func(env map[string]string) { env["AUTHZ_NETPOL_CANARY_URL"] = "tcp://canary:9197/probe" },
+			want: []string{"AUTHZ_NETPOL_CANARY_URL: must be an absolute"},
+		},
+		{
+			name: "canary without a host",
+			edit: func(env map[string]string) { env["AUTHZ_NETPOL_CANARY_URL"] = "http:///probe" },
+			want: []string{"AUTHZ_NETPOL_CANARY_URL: must be an absolute"},
+		},
+		{
+			name: "canary unparsable",
+			edit: func(env map[string]string) { env["AUTHZ_NETPOL_CANARY_URL"] = "http://[::1/probe" },
+			want: []string{"AUTHZ_NETPOL_CANARY_URL: must be an absolute"},
+		},
+		{
+			name: "canary with user info",
+			edit: func(env map[string]string) { env["AUTHZ_NETPOL_CANARY_URL"] = "http://user:hunter2@canary:9197/probe" },
+			want: []string{"AUTHZ_NETPOL_CANARY_URL: must not carry user info"},
+		},
+		{
+			name: "canary and override without the rules API",
+			edit: func(env map[string]string) {
+				delete(env, "AUTHZ_RULES_DB_HOST")
+				delete(env, "AUTHZ_RULES_DB_PASSWORD_FILE")
+				env["AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY"] = "false"
+			},
+			want: []string{
+				"AUTHZ_NETPOL_CANARY_URL is only used with the rules API (AUTHZ_RULES_DB_HOST)",
+				"AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY is only used with the rules API (AUTHZ_RULES_DB_HOST)",
+			},
 		},
 		{
 			name: "only the warehouse namespace",
@@ -745,6 +856,9 @@ func TestLoadConfigRulesErrors(t *testing.T) {
 			}
 			if strings.Contains(err.Error(), "password-xyzzy") {
 				t.Errorf("error %q names the password file's path", err)
+			}
+			if strings.Contains(err.Error(), "hunter2") {
+				t.Errorf("error %q quotes the canary URL's user info", err)
 			}
 		})
 	}

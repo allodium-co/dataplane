@@ -1,5 +1,5 @@
 {
-  "version_info": "dbd3d4a2a9447b25f5201a54ba64526ec7890c0ca0e69f55630e9328763c9a57",
+  "version_info": "ab3695cb48da7c9e457892ab227c56c0b97b38c4ac9ae189f96c3e7831f61635",
   "resources": [
     {
       "@type": "type.googleapis.com/envoy.config.route.v3.RouteConfiguration",
@@ -312,6 +312,7 @@
               },
               "request_headers_to_remove": [
                 "x-iceberg-access-delegation",
+                "polaris-generic-table-access-delegation",
                 "x-http-method-override",
                 "x-http-method",
                 "x-method-override"
@@ -342,6 +343,7 @@
               },
               "request_headers_to_remove": [
                 "x-iceberg-access-delegation",
+                "polaris-generic-table-access-delegation",
                 "x-http-method-override",
                 "x-http-method",
                 "x-method-override"

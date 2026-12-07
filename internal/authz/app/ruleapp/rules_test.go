@@ -20,7 +20,7 @@ const (
 
 func TestNewRuleService(t *testing.T) {
 	w := newWorld()
-	full := Config{Identity: w.identity, Access: w.access, Schemas: w.schemas, Groups: w.groups, DryRun: w.dry, Store: w.store}
+	full := Config{Identity: w.identity, Access: w.access, Schemas: w.schemas, Groups: w.groups, DryRun: w.dry, Store: w.store, Enforcement: w.enforcement}
 	s, err := NewRuleService(full)
 	if err != nil || s.maxImport != DefaultMaxImportRules || s.timeout != DefaultImportTimeout || s.concurrency != DefaultDryRunConcurrency {
 		t.Fatalf("NewRuleService = %+v, %v; want the defaults", s, err)
@@ -32,6 +32,7 @@ func TestNewRuleService(t *testing.T) {
 		"no groups":        func(c *Config) { c.Groups = nil },
 		"no dry runner":    func(c *Config) { c.DryRun = nil },
 		"no store":         func(c *Config) { c.Store = nil },
+		"no enforcement":   func(c *Config) { c.Enforcement = nil },
 		"negative cap":     func(c *Config) { c.MaxImportRules = -1 },
 		"negative timeout": func(c *Config) { c.ImportTimeout = -time.Second },
 		"negative fan-out": func(c *Config) { c.DryRunConcurrency = -1 },
@@ -130,6 +131,83 @@ func checkRefusal(t *testing.T, err, want error) {
 	}
 	if err == nil || errors.Is(err, ErrForbidden) || errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("err = %v, want an unavailable error", err)
+	}
+}
+
+// On a cluster not known to enforce the NetworkPolicies rules depend on, a
+// catalog admin cannot create a rule, alone or by import: the refusal comes
+// before any schema, group list, dry run or store is touched, and says
+// nothing of why enforcement is unknown.
+func TestNewRulesRefusedWhileNetworkPolicyIsNotEnforced(t *testing.T) {
+	for _, op := range []string{"create", "import"} {
+		t.Run(op, func(t *testing.T) {
+			w := newWorld()
+			w.enforcement.err = errCanaryReached
+			err := operations[op](t.Context(), w.service(), adminTok, catalog)
+			if !errors.Is(err, ErrNetworkPolicyNotEnforced) {
+				t.Fatalf("err = %v, want ErrNetworkPolicyNotEnforced", err)
+			}
+			if strings.Contains(err.Error(), "canary") {
+				t.Fatalf("err = %q carries the port's cause", err)
+			}
+			if got := w.touched(); len(got) != 0 {
+				t.Fatalf("a refused %s touched %v", op, got)
+			}
+			if len(w.store.rules) != 0 {
+				t.Fatalf("stored %v", w.store.rules)
+			}
+		})
+	}
+}
+
+// Once enforcement is known, create and import ask it and go on.
+func TestNewRulesAskForEnforcement(t *testing.T) {
+	for _, op := range []string{"create", "import"} {
+		t.Run(op, func(t *testing.T) {
+			w := newWorld()
+			if err := operations[op](t.Context(), w.service(), adminTok, catalog); err != nil {
+				t.Fatal(err)
+			}
+			if w.enforcement.calls != 1 || len(w.store.rules) != 1 {
+				t.Fatalf("enforcement asked %d times, %d rules stored; want 1 and 1", w.enforcement.calls, len(w.store.rules))
+			}
+		})
+	}
+}
+
+// Who may not manage access learns nothing of the cluster: the catalog
+// refuses them before enforcement is asked.
+func TestRefusedCallerIsNotToldOfEnforcement(t *testing.T) {
+	for _, op := range []string{"create", "import"} {
+		t.Run(op, func(t *testing.T) {
+			w := newWorld()
+			w.enforcement.err = errCanaryReached
+			err := operations[op](t.Context(), w.service(), userTok, catalog)
+			if !errors.Is(err, ErrForbidden) || w.enforcement.calls != 0 {
+				t.Fatalf("err = %v after %d enforcement questions, want ErrForbidden and none", err, w.enforcement.calls)
+			}
+		})
+	}
+}
+
+// Changing, removing and reading rules never asks: on a cluster that does
+// not enforce NetworkPolicy an admin must still be able to take rules
+// away, fix them, and see what there is.
+func TestExistingRulesStayManageableWhileNetworkPolicyIsNotEnforced(t *testing.T) {
+	for _, op := range []string{"list", "update", "delete", "export", "history"} {
+		t.Run(op, func(t *testing.T) {
+			w := newWorld()
+			w.enforcement.err = errCanaryReached
+			stored := filterRule(portableFilter)
+			stored.ID, stored.Version = "rule-1", 1
+			w.store.rules = []rules.Rule{stored}
+			if err := operations[op](t.Context(), w.service(), adminTok, catalog); err != nil {
+				t.Fatalf("%s on a cluster without enforcement = %v, want it to work", op, err)
+			}
+			if w.enforcement.calls != 0 {
+				t.Fatalf("%s asked for enforcement %d times, want never", op, w.enforcement.calls)
+			}
+		})
 	}
 }
 

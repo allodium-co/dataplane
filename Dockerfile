@@ -8,11 +8,14 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /agent ./cmd/agent
 # The auth gateway's verifier ships in the same image; its chart runs it with
 # command ["/app/authz"] as a sidecar next to Envoy.
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /authz ./cmd/authz
+# So does the NetworkPolicy canary the verifier asks before it accepts access
+# rules; its chart runs it with command ["/app/netpol-canary"].
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /netpol-canary ./cmd/netpol-canary
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
-COPY --from=build /agent /authz ./
+COPY --from=build /agent /authz /netpol-canary ./
 USER nobody
 EXPOSE 8090
 CMD ["./agent"]

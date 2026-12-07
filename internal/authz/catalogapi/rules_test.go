@@ -490,6 +490,9 @@ func TestRulesErrorMapping(t *testing.T) {
 		{"store down", errors.New("rulestore: list: connection refused"), 503, `{"error":"rules_unavailable"}`, true},
 		{"catalog down in an import", &ruleapp.IndexError{Index: 4, Err: errors.New("polaris: HTTP 500")}, 503, `{"error":"rules_unavailable"}`, true},
 		{"import timed out", ruleapp.ErrImportTimeout, 504, `{"error":"import_timeout"}`, false},
+		{"network policy not enforced", fmt.Errorf("x: %w", ruleapp.ErrNetworkPolicyNotEnforced), 409,
+			`{"error":"network_policy_not_enforced","detail":"This cluster does not enforce the network policies that access rules depend on, ` +
+				`so rules cannot be created until it does. An operator must install a network plugin that enforces NetworkPolicy."}`, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

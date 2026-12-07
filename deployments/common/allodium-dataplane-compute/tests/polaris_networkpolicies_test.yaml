@@ -139,6 +139,55 @@ tests:
           path: spec.ingress[0].from
           count: 4
 
+  - it: does not admit the NetworkPolicy canary
+    # The canary stands in for a pod Polaris must not admit: the verifier
+    # refuses rules while it gets through. A source that matched its labels
+    # would let it through on every cluster and hide an unenforced policy.
+    # No source may select every pod, nor select on either canary label.
+    set:
+      <<: *gateway
+      gateway.rules.passwordSecret: access-rules-verifier
+    documentSelector:
+      path: metadata.name
+      value: allow-polaris-ingress
+    asserts:
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector: {}
+      - notContains:
+          path: spec.ingress[1].from
+          content:
+            podSelector: {}
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: allodium-netpol-canary
+          any: true
+      - notContains:
+          path: spec.ingress[0].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/component: netpol-canary
+          any: true
+      - notContains:
+          path: spec.ingress[1].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: allodium-netpol-canary
+          any: true
+      - notContains:
+          path: spec.ingress[1].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/component: netpol-canary
+          any: true
+
   - it: follows the Polaris API and management ports when they are overridden
     # NetworkPolicy matches the pod port, which the subchart takes from the
     # same values; a stale port would silently cut every client off.

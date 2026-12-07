@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ const (
 	uiNamespaceCreate    = `{"namespace":["sales"],"properties":{}}`
 	uiGenericTableCreate = `{"name":"g","format":"delta","doc":"d"}`
 	uiCatalogUpdate      = `{"currentEntityVersion":3,"properties":{"default-base-location":"s3://bucket/acme","polaris.config.drop-with-purge.enabled":"true"}}`
+	uiTableRename        = `{"source":{"namespace":["sales"],"name":"orders"},"destination":{"namespace":["sales"],"name":"orders_old"}}`
 	catalogPath          = "/api/management/v1/catalogs/acme"
 )
 
@@ -22,7 +24,13 @@ const (
 	tablePath     = "/api/catalog/v1/acme/namespaces/sales/tables/orders"
 	namespacePath = "/api/catalog/v1/acme/namespaces"
 	genericPath   = "/api/catalog/polaris/v1/acme/namespaces/sales/generic-tables"
+	renamePath    = "/api/catalog/v1/acme/tables/rename"
 )
+
+// rename is a table rename whose body is the JSON object members.
+func rename(members string) Request {
+	return catalogReq("POST", renamePath, "{"+members+"}")
+}
 
 // catalogReq is a request to the catalog host with a JSON body.
 func catalogReq(method, path, body string) Request {
@@ -92,7 +100,8 @@ func TestCheckCatalogWriteAllowsTheWorkspacesWrites(t *testing.T) {
 		{name: "commit with an empty removals list", req: commit(`{"action":"remove-properties","removals":[]}`)},
 		{name: "drop table", req: catalogReq("DELETE", tablePath+"?purgeRequested=true", "")},
 		{name: "drop view", req: catalogReq("DELETE", "/api/catalog/v1/acme/namespaces/sales/views/v", "")},
-		{name: "rename table", req: catalogReq("POST", "/api/catalog/v1/acme/tables/rename", `{"anything":1}`)},
+		{name: "rename table", req: catalogReq("POST", renamePath, uiTableRename)},
+		{name: "rename table across namespaces", req: rename(`"source":{"namespace":["a","b"],"name":"t"},"destination":{"namespace":[],"name":"u"}`)},
 		{name: "create generic table", req: catalogReq("POST", genericPath, uiGenericTableCreate)},
 		{name: "create generic table without doc", req: catalogReq("POST", genericPath, `{"name":"g","format":"delta"}`)},
 		{name: "drop generic table", req: catalogReq("DELETE", genericPath+"/g", "")},
@@ -158,6 +167,14 @@ func TestCheckCatalogWriteRefusesOtherRoutes(t *testing.T) {
 		{name: "PUT the rules import", req: catalogReq("PUT", "/api/allodium/v1/rules/import?catalog=acme", "")},
 		{name: "rules path with a trailing slash", req: catalogReq("POST", "/api/allodium/v1/rules/", "")},
 		{name: "a rule ID in the path", req: catalogReq("DELETE", "/api/allodium/v1/rules/r1", "")},
+		// Iceberg REST has no namespace rename, so a table's name changes
+		// only through the table rename; a path shaped like one is refused,
+		// as is the view rename the UI never sends.
+		{name: "namespace rename", req: catalogReq("POST", namespacePath+"/sales/rename", `{"source":["sales"],"destination":["sales_old"]}`)},
+		{name: "namespaces rename", req: catalogReq("POST", "/api/catalog/v1/acme/namespaces/rename", uiTableRename)},
+		{name: "view rename", req: catalogReq("POST", "/api/catalog/v1/acme/views/rename", uiTableRename)},
+		{name: "PUT a table rename", req: catalogReq("PUT", renamePath, uiTableRename)},
+		{name: "table rename with a trailing slash", req: catalogReq("POST", renamePath+"/", uiTableRename)},
 	}
 	for i := range cases {
 		cases[i].cause = CauseCatalogRouteNotAllowed
@@ -204,6 +221,19 @@ func TestCheckCatalogWriteRefusesBodiesPolarisCouldReadDifferently(t *testing.T)
 		{name: "lone surrogate value", req: setProps(`{"comment":"\ud800"}`), cause: CauseCatalogBodyString},
 		{name: "lone surrogate key", req: setProps(`{"\udc00":"x"}`), cause: CauseCatalogBodyString},
 		{name: "escaped replacement character", req: setProps(`{"comment":"�"}`), cause: CauseCatalogBodyString},
+		// The rename guard decides on the rename's names, so they must be the
+		// names Polaris reads.
+		{name: "rename with gzip", req: with(catalogReq("POST", renamePath, uiTableRename), func(r *Request) { r.ContentEncoding = "gzip" }), cause: CauseCatalogBodyEncoding},
+		{name: "rename without a body", req: catalogReq("POST", renamePath, ""), cause: CauseCatalogBodyEmpty},
+		{name: "rename repeating its source", req: rename(`"source":{"namespace":["sales"],"name":"orders"},` +
+			`"source":{"namespace":["sales"],"name":"tmp"},"destination":{"namespace":["sales"],"name":"x"}}`), cause: CauseCatalogBodyDuplicate},
+		{name: "rename with a case-fold duplicate destination", req: rename(`"source":{"namespace":["sales"],"name":"tmp"},` +
+			`"destination":{"namespace":["sales"],"name":"x"},"Destination":{"namespace":["sales"],"name":"orders"}`), cause: CauseCatalogBodyDuplicate},
+		{name: "rename repeating a name", req: rename(`"source":{"namespace":["sales"],"name":"orders","name":"tmp"},` +
+			`"destination":{"namespace":["sales"],"name":"x"}`), cause: CauseCatalogBodyDuplicate},
+		{name: "rename with a lone surrogate name", req: rename(`"source":{"namespace":["sales"],"name":"\ud800"},` +
+			`"destination":{"namespace":["sales"],"name":"x"}`), cause: CauseCatalogBodyString},
+		{name: "rename with a trailing value", req: catalogReq("POST", renamePath, uiTableRename+uiTableRename), cause: CauseCatalogBodyJSON},
 	})
 }
 
@@ -265,7 +295,136 @@ func TestCheckCatalogWriteRefusesOtherBodyShapes(t *testing.T) {
 		{name: "generic table doc not a string", req: catalogReq("POST", genericPath, `{"name":"g","format":"delta","doc":1}`), cause: CauseCatalogBodySchema},
 		{name: "generic table with properties", req: catalogReq("POST", genericPath, `{"name":"g","format":"delta","properties":{}}`), cause: CauseCatalogBodySchema},
 		{name: "key compared with case", req: catalogReq("POST", genericPath, `{"Name":"g","format":"delta"}`), cause: CauseCatalogBodySchema},
+		{name: "rename without destination", req: rename(`"source":{"namespace":["sales"],"name":"orders"}`), cause: CauseCatalogBodySchema},
+		{name: "rename without source", req: rename(`"destination":{"namespace":["sales"],"name":"orders"}`), cause: CauseCatalogBodySchema},
+		{name: "rename with an extra key", req: rename(`"source":{"namespace":["sales"],"name":"orders"},` +
+			`"destination":{"namespace":["sales"],"name":"x"},"purge":true`), cause: CauseCatalogBodySchema},
+		{name: "rename source with an extra key", req: rename(`"source":{"namespace":["sales"],"name":"orders","catalog":"other"},` +
+			`"destination":{"namespace":["sales"],"name":"x"}`), cause: CauseCatalogBodySchema},
+		{name: "rename destination without namespace", req: rename(`"source":{"namespace":["sales"],"name":"orders"},` +
+			`"destination":{"name":"x"}`), cause: CauseCatalogBodySchema},
+		{name: "rename name not a string", req: rename(`"source":{"namespace":["sales"],"name":1},` +
+			`"destination":{"namespace":["sales"],"name":"x"}`), cause: CauseCatalogBodySchema},
+		{name: "rename namespace a dotted string", req: rename(`"source":{"namespace":"sales","name":"orders"},` +
+			`"destination":{"namespace":["sales"],"name":"x"}`), cause: CauseCatalogBodySchema},
+		{name: "rename source key compared with case", req: rename(`"Source":{"namespace":["sales"],"name":"orders"},` +
+			`"destination":{"namespace":["sales"],"name":"x"}`), cause: CauseCatalogBodySchema},
+		{name: "rename body an array", req: catalogReq("POST", renamePath, `[]`), cause: CauseCatalogBodySchema},
 	})
+}
+
+// CatalogRename reads the catalog from the path, percent-decoded, and the
+// names from the body, for a POST to the table rename route alone.
+func TestCatalogRename(t *testing.T) {
+	cases := []struct {
+		name    string
+		req     Request
+		want    TableRename
+		isRen   bool
+		refused Reason // the cause of a refusal; "" means none
+	}{
+		{name: "the UI's rename", req: catalogReq("POST", renamePath, uiTableRename), isRen: true, want: TableRename{
+			Catalog: "acme", Source: TableName{Namespace: []string{"sales"}, Name: "orders"},
+			Destination: TableName{Namespace: []string{"sales"}, Name: "orders_old"},
+		}},
+		{name: "an encoded catalog with a query", req: catalogReq("POST", "/api/catalog/v1/my%20catalog/tables/rename?x=1",
+			`{"source":{"namespace":["a","b"],"name":"T"},"destination":{"namespace":[],"name":"u"}}`), isRen: true, want: TableRename{
+			Catalog: "my catalog", Source: TableName{Namespace: []string{"a", "b"}, Name: "T"},
+			Destination: TableName{Namespace: []string{}, Name: "u"},
+		}},
+		{name: "a rename body it cannot read", req: rename(`"source":{"namespace":["sales"],"name":"orders"}`), isRen: true, refused: CauseCatalogBodySchema},
+		{name: "a rename with a duplicate key", req: rename(`"source":{},"source":{}`), isRen: true, refused: CauseCatalogBodyDuplicate},
+		{name: "a GET of the rename path", req: catalogReq("GET", renamePath, uiTableRename)},
+		{name: "a view rename", req: catalogReq("POST", "/api/catalog/v1/acme/views/rename", uiTableRename)},
+		{name: "a table commit", req: catalogReq("POST", tablePath, uiTableCommit)},
+		{name: "an encoded slash for a catalog", req: catalogReq("POST", "/api/catalog/v1/a%2Fb/tables/rename", uiTableRename)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, isRen, err := CatalogRename(tc.req)
+			if isRen != tc.isRen {
+				t.Fatalf("is a rename = %t, want %t", isRen, tc.isRen)
+			}
+			if tc.refused != "" {
+				if ReasonOf(err) != ReasonCatalogWriteRefused || CauseOf(err) != tc.refused {
+					t.Fatalf("err = %v, want a catalog refusal with cause %s", err, tc.refused)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("rename = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A table is protected when it names a table with rules the way the rule
+// bundle keys tables for Trino: namespace joined with '.', lower-cased.
+func TestIsProtected(t *testing.T) {
+	protected := []TableName{
+		{Namespace: []string{"sales"}, Name: "orders"},
+		{Namespace: []string{"a", "b"}, Name: "t"},
+	}
+	cases := []struct {
+		name string
+		t    TableName
+		want bool
+	}{
+		{name: "exact", t: TableName{Namespace: []string{"sales"}, Name: "orders"}, want: true},
+		{name: "table name in other case", t: TableName{Namespace: []string{"sales"}, Name: "ORDERS"}, want: true},
+		{name: "namespace in other case", t: TableName{Namespace: []string{"Sales"}, Name: "Orders"}, want: true},
+		{name: "a dotted level for two levels", t: TableName{Namespace: []string{"a.b"}, Name: "t"}, want: true},
+		{name: "two levels", t: TableName{Namespace: []string{"A", "B"}, Name: "T"}, want: true},
+		{name: "another table", t: TableName{Namespace: []string{"sales"}, Name: "orders_old"}},
+		{name: "another namespace", t: TableName{Namespace: []string{"finance"}, Name: "orders"}},
+		{name: "a parent namespace", t: TableName{Namespace: []string{"a"}, Name: "t"}},
+		{name: "no namespace", t: TableName{Name: "orders"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsProtected(protected, tc.t); got != tc.want {
+				t.Fatalf("IsProtected(%v) = %t, want %t", tc.t, got, tc.want)
+			}
+		})
+	}
+	if IsProtected(nil, protected[0]) {
+		t.Fatal("a catalog without rules protects a table")
+	}
+}
+
+// A rename is refused when either end is protected, with a 403 that names
+// the reason and no challenge.
+func TestCheckRename(t *testing.T) {
+	protected := []TableName{{Namespace: []string{"sales"}, Name: "orders"}}
+	orders := TableName{Namespace: []string{"sales"}, Name: "orders"}
+	tmp := TableName{Namespace: []string{"sales"}, Name: "tmp"}
+	cases := []struct {
+		name    string
+		r       TableRename
+		refused bool
+	}{
+		{name: "from a protected table", r: TableRename{Catalog: "acme", Source: orders, Destination: tmp}, refused: true},
+		{name: "onto a protected name", r: TableRename{Catalog: "acme", Source: tmp, Destination: orders}, refused: true},
+		{name: "between unprotected names", r: TableRename{Catalog: "acme", Source: tmp, Destination: TableName{Namespace: []string{"sales"}, Name: "tmp2"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckRename(tc.r, protected)
+			if !tc.refused {
+				if err != nil {
+					t.Fatalf("CheckRename = %v, want allowed", err)
+				}
+				return
+			}
+			d := DenyError(err, Config{}.WithDefaults())
+			if d.Allow || d.Status != 403 || d.Reason != ReasonProtectedTableRename || d.Cause != "" || d.WWWAuthenticate != "" {
+				t.Fatalf("decision = %+v, want 403 protected_table_rename without a challenge", d)
+			}
+		})
+	}
 }
 
 // The guard checks bodies up to exactly the size Envoy buffers for it.
@@ -308,6 +467,7 @@ func FuzzCheckCatalogWrite(f *testing.F) {
 	f.Add("POST", tablePath, "application/json", []byte(uiTableCommit))
 	f.Add("POST", namespacePath, "application/json", []byte(uiNamespaceCreate))
 	f.Add("POST", genericPath, "application/json", []byte(uiGenericTableCreate))
+	f.Add("POST", renamePath, "application/json", []byte(uiTableRename))
 	f.Add("POST", tablePath, "application/json", []byte(`{"updates":[{"action":"add-snapshot"}],"Updates":[]}`))
 	f.Add("POST", tablePath, "application/json", []byte(`{"a":[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]}`))
 	f.Add("DELETE", "/api/catalog/v1/%2e/namespaces/x", "", []byte(nil))

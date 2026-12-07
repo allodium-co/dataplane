@@ -498,7 +498,17 @@ var errorStatuses = []struct {
 	// Its own code, so a client can tell an import too slow to check in
 	// time (fewer rules, or a faster warehouse) from the store being down.
 	{ruleapp.ErrImportTimeout, http.StatusGatewayTimeout, "import_timeout"},
+	// A conflict with the cluster's state rather than with the request:
+	// the same create succeeds unchanged once the cluster enforces
+	// NetworkPolicy, and no retry before then will.
+	{ruleapp.ErrNetworkPolicyNotEnforced, http.StatusConflict, "network_policy_not_enforced"},
 }
+
+// networkPolicyNotEnforcedDetail tells a catalog admin why a create was
+// refused and who can change that. It is fixed text: what the canary
+// found is the operator's to read in the verifier's log.
+const networkPolicyNotEnforcedDetail = "This cluster does not enforce the network policies that access rules depend on, " +
+	"so rules cannot be created until it does. An operator must install a network plugin that enforces NetworkPolicy."
 
 // ruleCodeStatuses are the statuses of the rule model's own error codes.
 var ruleCodeStatuses = map[rules.Code]int{
@@ -542,8 +552,9 @@ func errorStatus(err error) (int, string) {
 
 // errorDetail is what a refusal may tell the caller beyond its code: the
 // index of an imported rule that failed, then Trino's message for an
-// expression it rejected, the two types of a mismatch, or which group
-// field and index named an unknown group. Nothing else from the request.
+// expression it rejected, the two types of a mismatch, which group field
+// and index named an unknown group, or the fixed explanation of a cluster
+// that does not enforce NetworkPolicy. Nothing else from the request.
 func errorDetail(err error) string {
 	var parts []string
 	d := causeDetail(err)
@@ -571,6 +582,8 @@ func causeDetail(err error) string {
 		return fmt.Sprintf("expected %s, got %s", mismatch.Expected, mismatch.Actual)
 	case errors.As(err, &group):
 		return fmt.Sprintf("%s[%d]", group.Field, group.Index)
+	case errors.Is(err, ruleapp.ErrNetworkPolicyNotEnforced):
+		return networkPolicyNotEnforcedDetail
 	case rules.CodeOf(err) == rules.CodeUnsafeSubquery:
 		// Fixed text and an offset, never the expression: it says how to
 		// rewrite the filter, which the caller needs to save it at all.

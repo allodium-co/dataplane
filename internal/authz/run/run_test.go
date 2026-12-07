@@ -36,6 +36,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/app/ruleapp"
 	"github.com/allodium-co/dataplane/internal/authz/catalogapi"
 	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/authz/netcanary"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
@@ -1277,6 +1278,7 @@ func TestRunServesWithTheRulesDatabaseDown(t *testing.T) {
 	env["AUTHZ_RULES_DB_HOST"] = dbHost
 	env["AUTHZ_RULES_DB_PORT"] = dbPort
 	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+	env["AUTHZ_NETPOL_CANARY_URL"] = "http://" + freeAddr(t) + "/probe"
 	cfg, err := LoadConfig(getenvFrom(env))
 	if err != nil {
 		t.Fatal(err)
@@ -1681,6 +1683,7 @@ func TestRunServesTheRuleBundleWithItsDependenciesDown(t *testing.T) {
 	env["AUTHZ_RULES_DB_HOST"] = dbHost
 	env["AUTHZ_RULES_DB_PORT"] = dbPort
 	env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+	env["AUTHZ_NETPOL_CANARY_URL"] = "http://" + freeAddr(t) + "/probe"
 	cfg, err := LoadConfig(getenvFrom(env))
 	if err != nil {
 		t.Fatal(err)
@@ -1703,4 +1706,261 @@ func TestRunServesTheRuleBundleWithItsDependenciesDown(t *testing.T) {
 	}
 	assertChecksDecide(t, env["AUTHZ_GRPC_ADDR"])
 	stopRun(t, cancel, done)
+}
+
+// netpolCanary is a NetworkPolicy canary that answers every probe with
+// result, and counts the probes.
+type netpolCanary struct {
+	srv    *httptest.Server
+	probes atomic.Int64
+}
+
+func newNetpolCanary(t *testing.T, result netcanary.Result) *netpolCanary {
+	t.Helper()
+	c := &netpolCanary{}
+	c.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		c.probes.Add(1)
+		_, _ = w.Write([]byte(`{"target":"` + string(result) + `"}`))
+	}))
+	t.Cleanup(c.srv.Close)
+	return c
+}
+
+// postRule creates a row filter on lakehouse with token and returns the
+// answer.
+func postRule(t *testing.T, base, token string) (int, string) {
+	t.Helper()
+	body := `{"namespace":["sales"],"table":"orders","kind":"row_filter","all_readers":true,"groups":null,"filter":"region = 'eu'"}`
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, base+catalogapi.RulesPath+"?catalog=lakehouse", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST rules: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+// A catalog admin cannot create a rule while the canary does not confirm
+// that the cluster enforces NetworkPolicy: a canary that reached Polaris,
+// or one that does not answer, refuses the create with 409 before the
+// rule store is touched. A canary that is blocked while the verifier
+// reaches Polaris lets it through, and so does the override for test
+// stacks, whatever the canary says. The verifier is ready throughout.
+func TestRunRefusesNewRulesUntilTheCanaryConfirmsEnforcement(t *testing.T) {
+	tests := []struct {
+		name     string
+		canary   netcanary.Result // "" is a canary that is not there
+		override string
+		refused  bool
+	}{
+		{name: "canary reached Polaris", canary: netcanary.Reached, refused: true},
+		{name: "canary not there", refused: true},
+		{name: "canary blocked", canary: netcanary.Blocked},
+		{name: "canary reached Polaris, override", canary: netcanary.Reached, override: "true"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newRefusingDB(t)
+			iss := newIssuer(t)
+			env := runEnv(t)
+			env["AUTHZ_JWKS_JSON"] = iss.jwks
+			env["AUTHZ_GRPC_ADDR"] = freeAddr(t)
+			env["AUTHZ_HEALTH_ADDR"] = freeAddr(t)
+			env["AUTHZ_CATALOG_HOST"] = "catalog.lakehouse.acme.internal"
+			env["AUTHZ_POLARIS_URL"] = fakePolarisAdmin(t).URL
+			env["AUTHZ_POLARIS_CREDENTIAL_FILE"] = writeFile(t, "id:secret")
+			env["AUTHZ_CATALOGS_ADDR"] = freeAddr(t)
+			dbHost, dbPort, _ := net.SplitHostPort(db.addr())
+			env["AUTHZ_RULES_DB_HOST"] = dbHost
+			env["AUTHZ_RULES_DB_PORT"] = dbPort
+			env["AUTHZ_RULES_DB_PASSWORD_FILE"] = writeFile(t, "pw\n")
+			env["AUTHZ_RULES_ALLOW_UNENFORCED_NETWORK_POLICY"] = tc.override
+			probed := func() bool { return true }
+			if tc.canary == "" {
+				env["AUTHZ_NETPOL_CANARY_URL"] = "http://" + freeAddr(t) + "/probe"
+			} else {
+				canary := newNetpolCanary(t, tc.canary)
+				env["AUTHZ_NETPOL_CANARY_URL"] = canary.srv.URL + "/probe"
+				probed = func() bool { return canary.probes.Load() > 0 }
+			}
+			cfg, err := LoadConfig(getenvFrom(env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- Run(ctx, cfg) }()
+
+			waitReady(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz")
+			waitFor(t, "the monitor to ask the canary", probed)
+			base := "http://" + env["AUTHZ_CATALOGS_ADDR"]
+			if tc.refused {
+				// Long enough for the first round to have finished.
+				time.Sleep(100 * time.Millisecond)
+				code, body := postRule(t, base, iss.token(t))
+				if code != http.StatusConflict || !strings.Contains(body, `"error":"network_policy_not_enforced"`) ||
+					!strings.Contains(body, "An operator must install a network plugin that enforces NetworkPolicy.") {
+					t.Fatalf("POST rules = %d %s, want 409 network_policy_not_enforced", code, body)
+				}
+				if n := db.count(); n != 0 {
+					t.Fatalf("a refused create dialled Postgres %d times, want none", n)
+				}
+			} else {
+				waitFor(t, "a create to get past the canary", func() bool {
+					code, _ := postRule(t, base, iss.token(t))
+					return code != http.StatusConflict
+				})
+			}
+			if got := httpGet(t, "http://"+env["AUTHZ_HEALTH_ADDR"]+"/readyz"); got != http.StatusOK {
+				t.Fatalf("/readyz = %d, want 200 whatever the canary says", got)
+			}
+			stopRun(t, cancel, done)
+		})
+	}
+}
+
+func TestControlAddr(t *testing.T) {
+	tests := map[string]string{
+		"http://polaris:8181":                  "polaris:8181",
+		"http://polaris:8181/api/catalog":      "polaris:8181",
+		"http://polaris":                       "polaris:80",
+		"https://polaris.acme.svc":             "polaris.acme.svc:443",
+		"http://[fd00::7]:8181":                "[fd00::7]:8181",
+		"http://allodium-polaris.acme.svc:181": "allodium-polaris.acme.svc:181",
+	}
+	for in, want := range tests {
+		if got, err := controlAddr(in); err != nil || got != want {
+			t.Errorf("controlAddr(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "polaris:8181", "http://[::1"} {
+		if got, err := controlAddr(bad); err == nil {
+			t.Errorf("controlAddr(%q) = %q, want an error", bad, got)
+		}
+	}
+}
+
+// fakeEnforced answers err as a monitor's Enforced does.
+type fakeEnforced struct{ err error }
+
+func (f fakeEnforced) Enforced() error { return f.err }
+
+func TestNetpolGate(t *testing.T) {
+	red := &netcanary.NotEnforcedError{Cause: netcanary.CauseCanaryReachedTarget}
+	tests := []struct {
+		name    string
+		monitor enforcementSource
+		allow   bool
+		want    error // nil: accepted
+		warns   bool
+	}{
+		{name: "confirmed", monitor: fakeEnforced{}},
+		{name: "not confirmed", monitor: fakeEnforced{err: red}, want: netcanary.ErrNotEnforced},
+		{name: "not confirmed, override", monitor: fakeEnforced{err: red}, allow: true, warns: true},
+		{name: "confirmed, override", monitor: fakeEnforced{}, allow: true},
+		{name: "no canary", want: netcanary.ErrNotEnforced},
+		{name: "no canary, override", allow: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			g := &netpolGate{monitor: tc.monitor, allowUnenforced: tc.allow, log: slog.New(slog.NewTextHandler(&logs, nil)), now: time.Now}
+			err := g.NetworkPolicyEnforced(t.Context())
+			if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("NetworkPolicyEnforced = %v, want %v", err, tc.want)
+			}
+			if warned := strings.Contains(logs.String(), "level=WARN"); warned != tc.warns {
+				t.Fatalf("warned = %v, want %v: %s", warned, tc.warns, logs.String())
+			}
+		})
+	}
+}
+
+// With the override, a cluster that does not enforce NetworkPolicy is
+// warned about at most once a minute, however many rules are created.
+func TestNetpolGateWarnsAtMostOnceAMinute(t *testing.T) {
+	var logs bytes.Buffer
+	now := time.Unix(1_800_000_000, 0)
+	g := &netpolGate{
+		monitor:         fakeEnforced{err: &netcanary.NotEnforcedError{Cause: netcanary.CauseStale}},
+		allowUnenforced: true,
+		log:             slog.New(slog.NewTextHandler(&logs, nil)),
+		now:             func() time.Time { return now },
+	}
+	for _, step := range []time.Duration{0, time.Second, 58 * time.Second, time.Second, time.Second} {
+		now = now.Add(step)
+		if err := g.NetworkPolicyEnforced(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(logs.String(), "level=WARN"); n != 2 || !strings.Contains(logs.String(), "stale") {
+		t.Fatalf("warned %d times, want 2 (at 0 s and 60 s), naming the cause:\n%s", n, logs.String())
+	}
+}
+
+func TestNewNetpolGuard(t *testing.T) {
+	idSync := IdentitySyncConfig{CatalogHost: "catalog.lakehouse.acme.internal", PolarisURL: "http://polaris:8181", CredentialFile: "/c"}
+	rules := RulesConfig{DB: rulestore.Config{Host: "postgres", PasswordFile: "/p"}}
+	t.Run("off without the rules API", func(t *testing.T) {
+		g, err := newNetpolGuard(Config{IdentitySync: idSync})
+		if err != nil || g.port() != nil || g.monitor != nil {
+			t.Fatalf("guard = %+v, %v; want none", g, err)
+		}
+		g.start(t.Context())()
+	})
+	t.Run("a canary refuses until its first round", func(t *testing.T) {
+		r := rules
+		r.NetpolCanaryURL = "http://canary:9197/probe"
+		g, err := newNetpolGuard(Config{IdentitySync: idSync, Rules: r})
+		if err != nil || g.monitor == nil {
+			t.Fatalf("guard = %+v, %v; want a monitor", g, err)
+		}
+		var ne *netcanary.NotEnforcedError
+		if err := g.port().NetworkPolicyEnforced(t.Context()); !errors.As(err, &ne) || ne.Cause != netcanary.CauseUnmeasured {
+			t.Fatalf("NetworkPolicyEnforced = %v, want unmeasured", err)
+		}
+	})
+	t.Run("the override without a canary accepts", func(t *testing.T) {
+		r := rules
+		r.AllowUnenforcedNetworkPolicy = true
+		g, err := newNetpolGuard(Config{IdentitySync: idSync, Rules: r})
+		if err != nil || g.monitor != nil || g.port().NetworkPolicyEnforced(t.Context()) != nil {
+			t.Fatalf("guard = %+v, %v; want one that accepts without a monitor", g, err)
+		}
+		g.start(t.Context())()
+	})
+	t.Run("neither refuses", func(t *testing.T) {
+		g, err := newNetpolGuard(Config{IdentitySync: idSync, Rules: rules})
+		if err != nil || !errors.Is(g.port().NetworkPolicyEnforced(t.Context()), netcanary.ErrNotEnforced) {
+			t.Fatalf("guard = %+v, %v; want one that refuses", g, err)
+		}
+	})
+	t.Run("no Polaris host for the control", func(t *testing.T) {
+		r := rules
+		r.NetpolCanaryURL = "http://canary:9197/probe"
+		if _, err := newNetpolGuard(Config{Rules: r}); err == nil || !strings.Contains(err.Error(), "AUTHZ_POLARIS_URL") {
+			t.Fatalf("err = %v, want AUTHZ_POLARIS_URL named", err)
+		}
+	})
+}
+
+// The rules API is not built without its Enforcement port.
+func TestNewRulesHandlerNeedsEnforcement(t *testing.T) {
+	client, err := polaris.New("http://127.0.0.1:1", filepath.Join(t.TempDir(), "cred"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRulesHandler(rulesSetup{store: fakeRuleStore{}}, client, noTokens{}); err == nil {
+		t.Fatal("newRulesHandler built the rules API without an Enforcement port")
+	}
+	h, err := newRulesHandler(rulesSetup{store: fakeRuleStore{}, enforcement: &netpolGate{allowUnenforced: true}}, client, noTokens{})
+	if err != nil || h == nil {
+		t.Fatalf("newRulesHandler = %v, %v; want the rules API", h, err)
+	}
 }

@@ -77,6 +77,17 @@ type Checker struct {
 	// activity records the requests the tool path admits; see
 	// recordToolActivity.
 	activity *ActivityRecorder
+	// ruleTables, when set, names the tables with access rules, which the
+	// rename guard keeps from being renamed. See EnableRenameGuard.
+	ruleTables RuleTables
+}
+
+// RuleTables names the tables that have access rules.
+type RuleTables interface {
+	// RuleTables returns every table of catalog that has at least one access
+	// rule, as the rule store names it. Its errors are logged, so they must
+	// not carry a credential, a table name or a rule.
+	RuleTables(ctx context.Context, catalog string) ([]domain.TableName, error)
 }
 
 // NewChecker returns a Checker for cfg, with defaults applied. It refuses an
@@ -108,9 +119,10 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 // runs user code. The tool path verifies DPoP credentials on the kernel
 // status route alone, and forwards none.
 //
-// A catalog write must also pass the catalog write guard. It runs after the
-// credentials verify, so it says nothing to a caller who has none, and
-// before the identity sync, so a refused write never touches Polaris.
+// A catalog write must also pass the catalog write guard and, when it is a
+// table rename, the rename guard. Both run after the credentials verify, so
+// they say nothing to a caller who has none, and before the identity sync,
+// so a refused write never touches Polaris.
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
 	if domain.IsToolRequest(req) {
 		return c.checkTool(ctx, req)
@@ -118,6 +130,9 @@ func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision
 	token, err := c.verify(ctx, req)
 	if err == nil {
 		err = c.guardCatalogWrite(req)
+	}
+	if err == nil {
+		err = c.guardRename(ctx, req)
 	}
 	if err == nil {
 		err = c.syncIdentity(ctx, req, token)
@@ -129,16 +144,55 @@ func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision
 }
 
 // guardCatalogWrite applies domain.CheckCatalogWrite to a request bound for
-// the catalog: one whose route carries the catalog guard mark, or one to the
-// catalog host whatever its route. Either is enough, so a catalog route that
-// lost its mark is still guarded, and so is the catalog host before identity
-// sync is enabled on a route that has the mark.
+// the catalog.
 func (c *Checker) guardCatalogWrite(req domain.Request) error {
-	onCatalogHost := c.catalogHost != "" && requestHost(req.Host) == c.catalogHost
-	if !req.CatalogGuard && !onCatalogHost {
+	if !c.boundForCatalog(req) {
 		return nil
 	}
 	return domain.CheckCatalogWrite(req)
+}
+
+// boundForCatalog reports whether req is for the catalog: its route carries
+// the catalog guard mark, or it is to the catalog host whatever its route.
+// Either is enough, so a catalog route that lost its mark is still guarded,
+// and so is the catalog host before identity sync is enabled on a route that
+// has the mark.
+func (c *Checker) boundForCatalog(req domain.Request) bool {
+	onCatalogHost := c.catalogHost != "" && requestHost(req.Host) == c.catalogHost
+	return req.CatalogGuard || onCatalogHost
+}
+
+// EnableRenameGuard makes the checker refuse a table rename bound for the
+// catalog whose source or destination has access rules, as tables reports
+// them. Without it every rename the catalog write guard passes is allowed,
+// which is right only where no rule store is configured, so no table can
+// have rules. Call it before the checker serves requests; it is not safe to
+// call concurrently with Check.
+func (c *Checker) EnableRenameGuard(tables RuleTables) error {
+	if tables == nil {
+		return errors.New("authz checker: rule tables are nil")
+	}
+	c.ruleTables = tables
+	return nil
+}
+
+// guardRename runs after guardCatalogWrite has passed req, and reads the
+// rule store for a table rename alone. A store error denies: a rename that
+// may strip a table of its rules is never assumed fine (fail closed). The
+// log names neither the tables nor the catalog.
+func (c *Checker) guardRename(ctx context.Context, req domain.Request) error {
+	if c.ruleTables == nil || !c.boundForCatalog(req) {
+		return nil
+	}
+	rename, ok, err := domain.CatalogRename(req)
+	if !ok || err != nil {
+		return err
+	}
+	protected, err := c.ruleTables.RuleTables(ctx, rename.Catalog)
+	if err != nil {
+		return c.portFailed(ctx, domain.ReasonRuleStoreUnavailable, "rule store is unavailable", err)
+	}
+	return domain.CheckRename(rename, protected)
 }
 
 // EnableIdentitySync makes the checker sync the token's principal into the
@@ -291,8 +345,9 @@ func (c *Checker) keySourceUnavailable(ctx context.Context, err error) error {
 // sees a 503 and nothing about its cause. Port errors come from the key set
 // fetch, whose inputs are the jwks_uri and public keys; the replay store,
 // whose inputs are hashes of the proof's jkt and jti and of the token's sub;
-// and the identity store, whose errors IdentitySync wraps without the
-// token's sub or groups. So err never carries a credential. An outage fails
+// the identity store, whose errors IdentitySync wraps without the token's
+// sub or groups; and the rule tables, whose errors RuleTables keeps free of
+// names and rules. So err never carries a credential. An outage fails
 // every request, so the log is rate-limited per reason.
 func (c *Checker) portFailed(ctx context.Context, reason domain.Reason, detail string, err error) error {
 	c.logLimited(ctx, slog.LevelError, reason, "authz: dependency failed", "err", err)

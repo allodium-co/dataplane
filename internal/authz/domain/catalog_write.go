@@ -86,6 +86,11 @@ func route(method, pattern string, body func(jsonValue) error) catalogRoute {
 	return catalogRoute{method: method, pattern: strings.Split(pattern, "/"), body: body}
 }
 
+// tableRenamePattern is Iceberg REST's table rename; its '*' is the catalog.
+// Iceberg has no namespace rename, so this is the one way a table's name
+// changes through the gateway.
+const tableRenamePattern = "/api/catalog/v1/*/tables/rename"
+
 // catalogWriteRoutes is every write the gateway forwards from the catalog
 // host. A '*' segment matches one path segment that names something; every
 // other segment matches only itself. Iceberg's table create, register,
@@ -100,7 +105,7 @@ var catalogWriteRoutes = []catalogRoute{
 	route("POST", "/api/catalog/v1/*/namespaces/*/tables/*", checkTableCommit),
 	route("DELETE", "/api/catalog/v1/*/namespaces/*/tables/*", nil),
 	route("DELETE", "/api/catalog/v1/*/namespaces/*/views/*", nil),
-	route("POST", "/api/catalog/v1/*/tables/rename", nil),
+	route("POST", tableRenamePattern, checkTableRename),
 	// Polaris generic tables: create and drop one.
 	route("POST", "/api/catalog/polaris/v1/*/namespaces/*/generic-tables", checkGenericTableCreate),
 	route("DELETE", "/api/catalog/polaris/v1/*/namespaces/*/generic-tables/*", nil),
@@ -158,14 +163,19 @@ func isCatalogRead(method string) bool {
 }
 
 func matchCatalogRoute(method, path string) (catalogRoute, bool) {
-	path, _, _ = strings.Cut(path, "?")
-	segments := strings.Split(path, "/")
+	segments := pathSegments(path)
 	for _, r := range catalogWriteRoutes {
 		if r.method == method && matchSegments(r.pattern, segments) {
 			return r, true
 		}
 	}
 	return catalogRoute{}, false
+}
+
+// pathSegments is path without its query, split on '/'.
+func pathSegments(path string) []string {
+	path, _, _ = strings.Cut(path, "?")
+	return strings.Split(path, "/")
 }
 
 // matchSegments requires as many segments as the pattern has, so a trailing
@@ -559,6 +569,15 @@ func checkTableCommit(v jsonValue) error {
 	}, "updates")
 }
 
+// checkTableRename is the rename the UI sends: the table's identifier before
+// and after, and nothing else.
+func checkTableRename(v jsonValue) error {
+	return checkFields(v, fields{
+		"source":      checkTableIdentifier,
+		"destination": checkTableIdentifier,
+	}, "source", "destination")
+}
+
 func checkTableIdentifier(v jsonValue) error {
 	return checkFields(v, fields{
 		"namespace": checkStringArray,
@@ -673,4 +692,93 @@ func checkGenericTableCreate(v jsonValue) error {
 		"format": checkString,
 		"doc":    checkString,
 	}, "name", "format")
+}
+
+// The rename guard.
+//
+// Access rules are stored under a table's name, not under the table, so
+// renaming a table that has rules would leave them on a name no table has,
+// and renaming another table to that name would give it rules written for a
+// different one. The checker refuses both on the catalog host, the same two
+// Trino's policy refuses for a rename sent as SQL.
+
+// TableName is a table of one catalog as the rule store names it: its
+// namespace levels and its name.
+type TableName struct {
+	Namespace []string
+	Name      string
+}
+
+// TableRename is a table rename sent to the catalog host: the catalog it is
+// in and the table's name before and after.
+type TableRename struct {
+	// Catalog is the Polaris catalog name, percent-decoded from the path:
+	// the name the rule store keys a catalog's rules on.
+	Catalog     string
+	Source      TableName
+	Destination TableName
+}
+
+// CatalogRename returns the rename req asks for, and true, when req is a
+// POST to the table rename route, and false for every other request. It
+// checks the body as CheckCatalogWrite does, so a rename body it cannot read
+// is a catalog refusal, never a rename let through unread.
+func CatalogRename(req Request) (TableRename, bool, error) {
+	segments := pathSegments(req.Path)
+	if req.Method != "POST" || !matchSegments(strings.Split(tableRenamePattern, "/"), segments) {
+		return TableRename{}, false, nil
+	}
+	var body jsonValue
+	err := checkCatalogBody(req, func(v jsonValue) error {
+		body = v
+		return checkTableRename(v)
+	})
+	if err != nil {
+		return TableRename{}, true, err
+	}
+	// matchSegments has already checked that the catalog segment decodes.
+	catalog, _ := url.PathUnescape(segments[4])
+	source, _ := body.member("source")
+	destination, _ := body.member("destination")
+	return TableRename{Catalog: catalog, Source: tableNameOf(source), Destination: tableNameOf(destination)}, true, nil
+}
+
+// tableNameOf reads an identifier that checkTableIdentifier has passed.
+func tableNameOf(identifier jsonValue) TableName {
+	ns, _ := identifier.member("namespace")
+	name, _ := identifier.member("name")
+	t := TableName{Namespace: make([]string, len(ns.items)), Name: name.str}
+	for i, level := range ns.items {
+		t.Namespace[i] = level.str
+	}
+	return t
+}
+
+// CheckRename refuses r when its source or its destination is a protected
+// table: one of the catalog's tables that have access rules.
+func CheckRename(r TableRename, protected []TableName) error {
+	if IsProtected(protected, r.Source) || IsProtected(protected, r.Destination) {
+		return NewError(ReasonProtectedTableRename, "the rename names a table with access rules")
+	}
+	return nil
+}
+
+// IsProtected reports whether t is one of the protected tables, matched the
+// way the rule bundle keys tables for Trino: namespace levels joined with
+// '.', and the table name, both lower-cased. So ["Sales"].Orders matches
+// ["sales"].orders, and ["a.b"].t matches ["a","b"].t: Trino cannot tell
+// such tables apart either, and matching more only refuses more.
+func IsProtected(protected []TableName, t TableName) bool {
+	key := t.ruleKey()
+	for _, p := range protected {
+		if p.ruleKey() == key {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleKey is the key the rule bundle files t under.
+func (t TableName) ruleKey() [2]string {
+	return [2]string{strings.ToLower(strings.Join(t.Namespace, ".")), strings.ToLower(t.Name)}
 }

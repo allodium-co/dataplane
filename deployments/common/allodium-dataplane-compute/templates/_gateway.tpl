@@ -286,6 +286,22 @@ app.kubernetes.io/component: valkey
 {{- end -}}
 
 {{- /*
+The NetworkPolicy canary's pod labels (netpol-canary.yaml). The canary
+stands in for a pod running user code whose egress to Polaris is open, so
+whether it connects is decided by Polaris's ingress policy
+(allow-polaris-ingress) alone. So these labels must match none of the
+sources that policy admits (the gateway, app: trino-warehouse, app:
+spark-cluster, the agent, the Polaris bootstrap Job), and must not carry
+app: tool-session, which would take the canary out of intra-tenant egress
+and let a different policy decide. A name of its own, not
+allodium-gateway, for the same reason.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.netpolCanaryLabels" -}}
+app.kubernetes.io/name: allodium-netpol-canary
+app.kubernetes.io/component: netpol-canary
+{{- end -}}
+
+{{- /*
 The Secret holding the Valkey password under the key "password": the
 caller's existing Secret, or the one this chart generates.
 */ -}}

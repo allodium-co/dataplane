@@ -370,6 +370,15 @@ through the gateway or a warehouse can point a table at another table's
 files, which Polaris alone would not stop: it checks the locations a commit
 sets, not the files its snapshots list.
 
+Rules are attached to table names, so the gateway also refuses a table
+rename on the catalog host whose source or destination has a row filter or
+a column mask, matching names the way the warehouses do (case-insensitively,
+namespace levels joined with a dot), the same two renames Trino refuses. It
+reads the access-rule store for each rename, and a store it can't read
+refuses the rename rather than let it through. Iceberg has no namespace
+rename, so renaming a table is the only way a name changes through the
+gateway.
+
 Spark can commit such references. Iceberg's Spark extensions make
 `add_files`, `register_table` and `rewrite_table_path` callable, and Spark
 reaches Polaris directly, not through the gateway. That adds nothing today,
@@ -599,6 +608,36 @@ grants let them load a table can read its files directly with the
 credentials Polaris vends: neither applies a row filter or a mask. A rule
 restricts what Trino returns; the Polaris grant still decides who may read
 the table at all.
+
+Those vended credentials reach no one but the warehouses only because of
+where a request can come from: from outside, the gateway never asks Polaris
+for them (below); from inside, Polaris's NetworkPolicy admits only the
+gateway, the Trino warehouses, Spark drivers, the agent's start-up check and
+the catalog bootstrap Job. A cluster whose network plugin doesn't enforce
+NetworkPolicy ignores that policy without a word, and then a pod that runs a
+user's code could ask Polaris with the user's own token. So the chart runs a
+canary: a pod whose labels Polaris's policy doesn't admit and whose own
+egress to Polaris is open, which holds no credential. Every 30 seconds the
+verifier asks it to connect to Polaris, and connects to Polaris itself to
+show Polaris is up. Only while the canary can't get through and the verifier
+can does the rules API accept a new rule; until the first such check, when
+the canary or the verifier can't tell, and while the canary gets through, it
+refuses to create or import rules, with a message saying the cluster doesn't
+enforce the network policies rules depend on. Changing, removing, reading
+and exporting rules stay possible. The verifier logs every change of the
+canary's result, so an operator sees when enforcement stops; rules saved
+before it stopped keep applying in Trino, but the files under them are no
+longer out of reach. The verifier trusts whatever serves the canary's
+Service, which selects pods by label, and only the agent can create pods
+with labels of its choosing, as long as Spark's admission policy is on: it
+keeps the pods a Spark driver starts to `spark-` labels, and without it a
+driver could start a pod posing as the canary. One install setting, the Terraform module's
+`allow_rules_without_network_policy_enforcement`, makes the rules API
+accept rules regardless. It exists for test clusters whose network
+plugin doesn't reliably enforce NetworkPolicy (kind's default, kindnet,
+polices some pods some of the time), is off by default, and is read only
+by the verifier at start-up: nothing in the workspace or the control plane
+can set it.
 
 Spark runs your users' code, so it gets no way around the gateway either.
 A Spark Connect driver starts its own executor pods, and that is the only
@@ -1077,10 +1116,13 @@ only its confidentiality.
   user is no way around this: code in a tool pod reaches the engines only
   through your ingress and the gateway.
 - **It acts through the engines, as a user.** Storage credentials aren't
-  handed out. The gateway strips the header that asks Polaris to vend them
-  with a table load, refuses the catalog endpoints that hand out storage
-  access or a principal's credentials, and never forwards to Polaris's token
-  endpoint. With vended credentials, the default, the warehouses hold no
+  handed out. The gateway strips both headers that ask Polaris to vend them
+  (Iceberg's, with a table load, and Polaris's own for generic tables, which
+  Polaris 1.9.1 ignores but a later release may not), and a test fails if
+  any catalog route that forwards to Polaris keeps either. It refuses the
+  catalog endpoints that hand out storage access or a principal's
+  credentials, and never forwards to Polaris's token endpoint. With vended
+  credentials, the default, the warehouses hold no
   object-store key. The bucket-wide key is held by Polaris, which uses it to
   issue scoped credentials and is reached only through the gateway's
   filtered catalog host and from inside the data plane; by Spark, which
