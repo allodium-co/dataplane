@@ -500,13 +500,24 @@ renaming a table that has rules, renaming another table onto such a name,
 renaming a column of a table with masks, and renaming a schema that holds
 a table with rules.
 
-What the rules promise is which rows and values a query returns. A
-reader's own conditions that fail on a hidden row are kept from running on
-it, and we test those probes on every Trino version we ship, but a reader
-who can run arbitrary SQL may still infer facts about hidden rows through
-timing or statistics: `SHOW STATS` and `EXPLAIN` show table-wide
-statistics, and the filter and mask SQL itself, to anyone who may read the
-table. Treat a rule's text as visible to the readers it governs. The rules
+What the rules promise is which rows and values a query returns. They
+are not a barrier against a reader who writes SQL to probe the rows they
+hide. Trino may evaluate a reader's own conditions on rows a filter hides
+before the filter removes them, and a condition that fails there, such as
+a cast of a hidden value or a division that is zero only for it, shows that
+value in its error, or answers yes or no about it. The rules API's
+refusal of `IN (SELECT …)` and the policy's refusal of
+`allow_unsafe_pushdown` close the simplest of these, but a reader who
+pins the filter's own key in their query (`WHERE region = 'EU' AND …`)
+still gets their condition evaluated on the rows of that key: measured
+on Trino 484, and a Trino behaviour we don't patch. We test these probes
+on every Trino version we ship and record what they reveal, so a change
+either way shows up. A value that must stay hidden even from such probing
+needs a column mask as well: every condition a reader writes sees the
+mask's output, never the stored value. Timing and statistics are not
+covered either: `SHOW STATS` and `EXPLAIN` show table-wide statistics, and
+the filter and mask SQL itself, to anyone who may read the table, so treat
+a rule's text as visible to the readers it governs. The rules
 are enforced by the warehouses only. A Spark Connect cluster reads tables
 with the Spark principal and a bucket-wide key, and anyone whose Polaris
 grants let them load a table can read its files directly with the
