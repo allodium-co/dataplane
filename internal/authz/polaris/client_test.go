@@ -1261,7 +1261,9 @@ func TestTableSchemaRequest(t *testing.T) {
 			if _, err := c.TableSchema(t.Context(), tc.catalog, tc.namespace, tc.table, "user-token"); err != nil {
 				t.Fatal(err)
 			}
-			if want := "GET " + tc.path + "?snapshots=refs"; s.uris[0] != want {
+			// No snapshots=refs: Polaris refuses it for a table with more
+			// than one snapshot.
+			if want := "GET " + tc.path; s.uris[0] != want {
 				t.Fatalf("request = %s, want %s", s.uris[0], want)
 			}
 			h := s.headers[0]
