@@ -191,9 +191,10 @@ variable "require_auth" {
 # time and fails open for the rest, so the gateway's NetworkPolicy canary
 # can reach Polaris there at any moment and the rules API would refuse row
 # filters and column masks at random, failing the rules journeys. A cluster
-# whose network plugin enforces it (the Cilium lockdown cluster) sets
-# TF_VAR_allow_rules_without_network_policy_enforcement=false, so the
-# refusal stays live there and the canary's check is exercised.
+# whose network plugin enforces it, such as the Cilium lockdown cluster,
+# must set TF_VAR_allow_rules_without_network_policy_enforcement=false for
+# its install, or the refusal is off there too and the canary's check goes
+# unexercised.
 variable "allow_rules_without_network_policy_enforcement" {
   description = "Accept row filters and column masks though the cluster does not enforce NetworkPolicy: true for the kindnet stack, false on a cluster whose network plugin enforces it."
   type        = bool

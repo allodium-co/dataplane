@@ -29,7 +29,10 @@
 // The verifier trusts the answer of whatever serves the canary's Service.
 // Only a pod carrying the canary's labels is selected by it, and only the
 // agent, which creates every pod that runs users' code with labels of its
-// own choosing, can create pods with arbitrary labels; users' code cannot.
-// A pod that could pose as the canary and answer "blocked" falsely is
-// therefore no less trusted than the agent that would have to create it.
+// own choosing, can create pods with arbitrary labels. Users' code cannot
+// while the Spark admission policy is on: it is what keeps the executor
+// pods a Spark driver creates to spark- labels, and without it a driver
+// could start a pod that poses as the canary. A pod that could pose as the
+// canary and answer "blocked" falsely is therefore no less trusted than the
+// agent that would have to create it.
 package netcanary

@@ -629,8 +629,9 @@ canary's result, so an operator sees when enforcement stops; rules saved
 before it stopped keep applying in Trino, but the files under them are no
 longer out of reach. The verifier trusts whatever serves the canary's
 Service, which selects pods by label, and only the agent can create pods
-with labels of its choosing; Spark's admission policy keeps executors to
-`spark-` labels. One install setting, the Terraform module's
+with labels of its choosing, as long as Spark's admission policy is on: it
+keeps the pods a Spark driver starts to `spark-` labels, and without it a
+driver could start a pod posing as the canary. One install setting, the Terraform module's
 `allow_rules_without_network_policy_enforcement`, makes the rules API
 accept rules regardless. It exists for test clusters whose network
 plugin doesn't reliably enforce NetworkPolicy (kind's default, kindnet,
