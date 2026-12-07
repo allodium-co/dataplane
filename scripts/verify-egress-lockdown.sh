@@ -23,11 +23,17 @@
 #                  Postgres
 #   gateway      — the auth gateway: reaches the query-log reader, not Postgres
 #   driver       — a Spark Connect driver: reaches the API server through
-#                  allow-spark-driver-apiserver-egress, and the Polaris API
-#                  port through allow-polaris-ingress; no internet, no
-#                  control-plane Postgres
+#                  allow-spark-driver-apiserver-egress; no internet, no
+#                  control-plane Postgres. It reaches the Polaris API port
+#                  through allow-polaris-ingress only while Spark is on (the
+#                  agent's SPARK_ENABLED), and not at all while it is off
 #   executor     — a Spark executor: no API server, no internet, not Polaris
 #                  (it runs tenant code and never needs the catalog)
+# and, for the Polaris API port alone (allow-polaris-ingress):
+#   polaris-coordinator, polaris-gateway — a warehouse coordinator and the
+#                  auth gateway: reach it
+#   worker, tool — a warehouse worker and a tool session pod: don't; with
+#                  Spark off no pod that runs user code reaches Polaris
 # In the storage namespace, which has no namespace-wide lockdown, so what these
 # reach is decided by Postgres's and the reader's own policies alone:
 #   unlabelled     — any pod: not Postgres, the query-log reader, or the
@@ -328,6 +334,24 @@ POLARIS_PORT=$(kubectl get service polaris -n "$COMPUTE_NS" \
   -o jsonpath='{.spec.ports[?(@.name=="api")].port}' 2>/dev/null || true)
 POLARIS_PORT=${POLARIS_PORT:-8181}
 
+# Whether Spark is switched on, as the agent runs it: drivers reach Polaris
+# only then. Anything but exactly "true" is off, as the agent reads it.
+SPARK=0
+spark_env=$(kubectl get deployment -n "$COMPUTE_NS" -l app.kubernetes.io/name=allodium-agent \
+  -o jsonpath='{.items[0].spec.template.spec.containers[?(@.name=="agent")].env[?(@.name=="SPARK_ENABLED")].value}' 2>/dev/null || true)
+if [ "$spark_env" = true ]; then
+  SPARK=1
+  pass "Spark is on in $COMPUTE_NS: Spark drivers must reach Polaris"
+else
+  pass "Spark is off in $COMPUTE_NS: no Spark driver may reach Polaris"
+fi
+
+# Whether the auth gateway runs here, which Polaris admits.
+GATEWAY=0
+if [ -n "$(kubectl get deployment -n "$COMPUTE_NS" -l app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway -o name 2>/dev/null || true)" ]; then
+  GATEWAY=1
+fi
+
 # kindnet (kind's default CNI) fails open, so on it the BLOCKED checks are
 # reported but not counted (see check_blocked).
 if kubectl get daemonset kindnet -n kube-system >/dev/null 2>&1; then
@@ -427,6 +451,7 @@ probe "$COMPUTE_NS" any "" "
   nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_nonagent=\$?\"
   nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns=\$?\"
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_any=\$?\"
+  nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_any=\$?\"
   ${ql_any}
   ${reader_any}
 "
@@ -520,6 +545,27 @@ probe "$COMPUTE_NS" executor "spark-role=executor" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_executor=\$?\"
 "
 
+# Who reaches the Polaris API port. The coordinator and gateway probes carry
+# their workloads' exact labels and are the controls for the worker and tool
+# probes: all four probe the same Service from the same namespace. No
+# warehouse or gateway ReplicaSet adopts a bare pod without its
+# pod-template-hash. The tool probe lacks the managed-by label, so the agent
+# never takes it for a session of its own.
+probe "$COMPUTE_NS" polaris-coordinator "app=trino-warehouse,role=coordinator,warehouse-id=egress-probe" "
+  nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_coordinator=\$?\"
+"
+probe "$COMPUTE_NS" worker "app=trino-warehouse,role=worker,warehouse-id=egress-probe" "
+  nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_worker=\$?\"
+"
+probe "$COMPUTE_NS" tool "app=tool-session" "
+  nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_tool=\$?\"
+"
+if [ "$GATEWAY" = 1 ]; then
+  probe "$COMPUTE_NS" polaris-gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
+    nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_gateway=\$?\"
+  "
+fi
+
 # ── Storage namespace probes ─────────────────────────────────────────────────
 # Nothing in the storage namespace denies egress, so a probe here is held only
 # by the policy on the receiving end: Postgres's and the reader's ingress, and
@@ -586,6 +632,12 @@ check_blocked pg_core_driver     "allodium-controlplane Postgres (postgres.allod
 check_blocked external_ip_executor "External internet (1.1.1.1:80) from Spark executor pod"
 check_blocked apiserver_executor "Kubernetes API server (kubernetes.default:443) from Spark executor pod"
 check_blocked polaris_executor   "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark executor pod"
+check_blocked polaris_any        "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from unlabelled pod"
+check_blocked polaris_worker     "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from warehouse worker pod"
+check_blocked polaris_tool       "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from tool session pod"
+if [ "$SPARK" != 1 ]; then
+  check_blocked polaris_driver   "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark driver pod (Spark is off)"
+fi
 
 section "Egress ALLOWED (expect: zero exit)"
 
@@ -603,7 +655,15 @@ if [ "$DRIVER_APISERVER_NP" = 1 ]; then
 else
   apiserver_policy_missing allow-spark-driver-apiserver-egress
 fi
-check_allowed polaris_driver "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark driver pod"
+if [ "$SPARK" = 1 ]; then
+  check_allowed polaris_driver "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from Spark driver pod (Spark is on)"
+fi
+check_allowed polaris_coordinator "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from warehouse coordinator pod"
+if [ "$GATEWAY" = 1 ]; then
+  check_allowed polaris_gateway "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from gateway pod"
+else
+  echo "  (skip — no gateway Deployment in $COMPUTE_NS)"
+fi
 
 # ── Postgres from the storage namespace ──────────────────────────────────────
 section "Postgres ingress from $STORAGE_NS (expect: blocked)"
