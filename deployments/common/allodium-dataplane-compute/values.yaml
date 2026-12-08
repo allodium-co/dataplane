@@ -106,9 +106,10 @@ networkPolicy:
   # The Polaris bootstrap Job and Spark Connect drivers get the same reach: a
   # driver runs in client mode and starts its own executor pods, within its
   # Role and the Spark admission policy. So does the auth gateway, whose
-  # verifier only creates TokenReviews, to identify the warehouses that poll
-  # it for the access rules (templates/networkpolicies.yaml #7, #8, #8b,
-  # #8c).
+  # verifier creates TokenReviews, to identify the warehouses that poll it for
+  # the access rules, and watches the agent's one ClusterSpec, for the service
+  # accounts machine clients authenticate as (templates/networkpolicies.yaml
+  # #7, #8, #8b, #8c).
   # Calico enforces egress against the POST-DNAT apiserver endpoint, so this must
   # list the API server endpoint's own addresses, each as /32 (IPv4) or /128
   # (IPv6) — the control-plane node in kind — not the Service ClusterIP and not
