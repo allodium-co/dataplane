@@ -13,13 +13,14 @@ import (
 )
 
 // AccessToken is a verified access token: signed by the issuer, for this
-// data plane, a DPoP access token, currently valid, and bound to a browser
-// key.
+// data plane and currently valid. On the browser path it is a DPoP access
+// token bound to a browser key; on the machine path an unbound token minted
+// for a machine client, with JKT empty.
 type AccessToken struct {
 	// Subject is the token's sub, for access logs. It may be empty.
 	Subject string
 	// JKT is the RFC 7638 SHA-256 thumbprint of the browser key the token is
-	// bound to (cnf.jkt, RFC 9449 §6.1).
+	// bound to (cnf.jkt, RFC 9449 §6.1). It is empty for a machine token.
 	JKT string
 	// Groups is the token's groups claim: nil when absent, a single string
 	// becomes one group. The catalog maps these to principal roles; nothing
@@ -32,6 +33,9 @@ type AccessToken struct {
 	// when it is absent or not a string. It names a user for people to
 	// read, the name Trino's current_user shows, and decides nothing.
 	PreferredUsername string
+	// Expiry is the token's exp. Only the machine token cache reads it, to
+	// know how long a token it holds may still be served.
+	Expiry time.Time
 	// raw is the compact token, kept for the proof's ath check and for the
 	// Bearer header Trino receives. Unexported so it is not logged by
 	// accident when the struct is.
@@ -59,6 +63,24 @@ type tokenClaims struct {
 	// one of the wrong shape is dropped rather than refusing a token that
 	// is otherwise valid.
 	PreferredUsername looseString `json:"preferred_username"`
+	// AuthorizedParty is the client the issuer minted the token for. Only
+	// the machine path reads it, so it is decoded loosely and an odd value
+	// cannot make a browser token malformed.
+	AuthorizedParty looseString `json:"azp"`
+	// MachineMarker is set only when the marker claim is JSON true. It is
+	// decoded loosely for the same reason as AuthorizedParty: the browser
+	// path never reads it.
+	MachineMarker looseTrue `json:"allodium_machine"`
+}
+
+// looseTrue is a claim that is true only when it is the JSON literal true;
+// every other value, the string "true" included, is false and never an error.
+type looseTrue bool
+
+func (b *looseTrue) UnmarshalJSON(data []byte) error {
+	var v bool
+	*b = looseTrue(json.Unmarshal(data, &v) == nil && v)
+	return nil
 }
 
 // looseString is a claim kept when it is a JSON string and empty otherwise.
@@ -162,28 +184,48 @@ var ErrUnknownKeyID = errors.New("authz: no key in the issuer key set has the ac
 // unknown kid fails with an Error wrapping ErrUnknownKeyID, and retrying with
 // a newer set is up to the caller.
 func VerifyAccessToken(raw string, keys jose.JSONWebKeySet, cfg Config, now time.Time) (AccessToken, error) {
-	if raw == "" || len(raw) > maxTokenBytes {
-		return AccessToken{}, NewError(ReasonTokenMalformed, "access token is empty or too large")
-	}
-	jws, err := jose.ParseSignedCompact(raw, signatureAlgs(cfg.TokenAlgs))
-	if err != nil {
-		return AccessToken{}, NewError(ReasonTokenMalformed, "access token is not a compact JWS with an accepted algorithm")
-	}
-	payload, err := verifyWithKeySet(jws, keys)
+	claims, err := verifiedClaims(raw, keys, cfg.TokenAlgs)
 	if err != nil {
 		return AccessToken{}, err
-	}
-	var claims tokenClaims
-	if err := json.Unmarshal(payload, &claims); err != nil {
-		return AccessToken{}, NewError(ReasonTokenMalformed, "access token claims are not valid")
 	}
 	if err := claims.validate(cfg, now); err != nil {
 		return AccessToken{}, err
 	}
-	return AccessToken{
-		Subject: claims.Subject, JKT: claims.jkt(), Groups: claims.Groups, Roles: claims.Roles,
-		PreferredUsername: string(claims.PreferredUsername), raw: raw,
-	}, nil
+	return claims.accessToken(raw), nil
+}
+
+// verifiedClaims parses raw as a compact JWS signed with one of algs,
+// verifies it against keys and decodes its claims. It checks no claim: that
+// is up to the policy of the path the token arrived on.
+func verifiedClaims(raw string, keys jose.JSONWebKeySet, algs []string) (tokenClaims, error) {
+	if raw == "" || len(raw) > maxTokenBytes {
+		return tokenClaims{}, NewError(ReasonTokenMalformed, "access token is empty or too large")
+	}
+	jws, err := jose.ParseSignedCompact(raw, signatureAlgs(algs))
+	if err != nil {
+		return tokenClaims{}, NewError(ReasonTokenMalformed, "access token is not a compact JWS with an accepted algorithm")
+	}
+	payload, err := verifyWithKeySet(jws, keys)
+	if err != nil {
+		return tokenClaims{}, err
+	}
+	var claims tokenClaims
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return tokenClaims{}, NewError(ReasonTokenMalformed, "access token claims are not valid")
+	}
+	return claims, nil
+}
+
+// accessToken is the AccessToken for claims that have passed a policy.
+func (c tokenClaims) accessToken(raw string) AccessToken {
+	t := AccessToken{
+		Subject: c.Subject, JKT: c.jkt(), Groups: c.Groups, Roles: c.Roles,
+		PreferredUsername: string(c.PreferredUsername), raw: raw,
+	}
+	if c.Expiry != nil {
+		t.Expiry = c.Expiry.Time()
+	}
+	return t
 }
 
 // verifyWithKeySet tries every key carrying the token's kid; RFC 7517 allows
@@ -248,4 +290,104 @@ func checkLifetime(exp, nbf *jwt.NumericDate, leeway time.Duration, now time.Tim
 func (c tokenClaims) jkt() string {
 	jkt, _ := c.Confirmation["jkt"].(string)
 	return jkt
+}
+
+// MachineMarkerClaim is the claim the issuer sets to JSON true on every
+// token it mints for a machine client, and on no other. A machine token is
+// refused without it, so a token minted for some other client of the same
+// issuer and audience cannot pass as one.
+const MachineMarkerClaim = "allodium_machine"
+
+// machineTokenType is the typ claim of the unbound access token the issuer
+// mints for a machine client: it holds no browser key, so it is no DPoP
+// token.
+const machineTokenType = "Bearer"
+
+// MachinePolicy is the verification policy for a token minted for a machine
+// client. Issuer is configuration, not a constant, so the tokens can come
+// from any issuer whose keys the app layer is given.
+type MachinePolicy struct {
+	// Issuer is the exact iss the token must carry.
+	Issuer string
+	// Audience is the data-plane audience; the token must name it and only it.
+	Audience string
+	// TokenAlgs are the signature algorithms accepted.
+	TokenAlgs []string
+	// Leeway is the clock skew tolerated on exp and nbf.
+	Leeway time.Duration
+}
+
+// VerifyMachineToken verifies a token the gateway minted for the machine
+// client clientID, against the issuer's key set. It parses and selects keys
+// exactly as VerifyAccessToken does, and like it never refetches: an
+// unknown kid fails with an error wrapping ErrUnknownKeyID. Every failure is
+// a machine denial whose cause names the check, so it answers like any other
+// refused machine request.
+//
+// The token comes from the gateway's own token source, not from the client,
+// so a failure here is a misprovisioned client or issuer rather than an
+// attack. It is checked anyway: what it allows is a query as its subject.
+func VerifyMachineToken(raw string, keys jose.JSONWebKeySet, p MachinePolicy, clientID string, now time.Time) (AccessToken, error) {
+	claims, err := verifiedClaims(raw, keys, p.TokenAlgs)
+	if err != nil {
+		return AccessToken{}, asMachineDenial(err)
+	}
+	if err := claims.validateIssued(p, now); err != nil {
+		return AccessToken{}, err
+	}
+	if err := claims.validateMachine(clientID); err != nil {
+		return AccessToken{}, err
+	}
+	return claims.accessToken(raw), nil
+}
+
+// asMachineDenial turns a token check's error into a machine denial with
+// its reason as the cause, keeping what it wraps, so errors.Is still finds
+// ErrUnknownKeyID.
+func asMachineDenial(err error) error {
+	var e *Error
+	if !errors.As(err, &e) {
+		return MachineDenied(ReasonTokenMalformed, "machine token failed an unknown check")
+	}
+	return &Error{Reason: ReasonMachineAccessDenied, code: e.Reason, detail: e.detail, cause: e.cause}
+}
+
+// validateIssued checks the claims that say who issued the token, for whom
+// and for how long, in the same order and with the same audience rule as
+// validate, but for an unbound Bearer token.
+func (c tokenClaims) validateIssued(p MachinePolicy, now time.Time) error {
+	if c.Issuer != p.Issuer {
+		return MachineDenied(ReasonTokenIssuer, "machine token issuer is not the configured issuer")
+	}
+	if len(c.Audience) != 1 || c.Audience[0] != p.Audience {
+		return MachineDenied(ReasonTokenAudience, "machine token audience is not exactly the data-plane audience")
+	}
+	if c.Type != machineTokenType {
+		return MachineDenied(ReasonTokenType, "machine token is not a Bearer access token")
+	}
+	if err := checkLifetime(c.Expiry, c.NotBefore, p.Leeway, now); err != nil {
+		return asMachineDenial(err)
+	}
+	return nil
+}
+
+// validateMachine checks that the token is one minted for clientID and
+// nothing more. A key binding means the issuer took the token for a
+// browser's. workspace_admin is never granted to a machine client, so a
+// token naming it is refused rather than allowed to administer the
+// workspace from a script.
+func (c tokenClaims) validateMachine(clientID string) error {
+	switch {
+	case c.jkt() != "":
+		return MachineDenied(ReasonTokenBound, "machine token carries a cnf.jkt key binding")
+	case !bool(c.MachineMarker):
+		return MachineDenied(ReasonMachineMarker, "machine token lacks the machine marker claim")
+	case clientID == "" || string(c.AuthorizedParty) != clientID:
+		return MachineDenied(ReasonMachineAZP, "machine token was minted for another client")
+	case c.Subject == "":
+		return MachineDenied(ReasonTokenMalformed, "machine token has no sub")
+	case slices.Contains(c.Roles, WorkspaceAdminRole):
+		return MachineDenied(ReasonMachineRole, "machine token carries the workspace admin role")
+	}
+	return nil
 }

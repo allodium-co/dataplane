@@ -183,7 +183,8 @@ func (r Reason) Status() int {
 	case ReasonReplayQuotaExceeded:
 		return statusTooManyRequests
 	case ReasonReplayStoreUnavailable, ReasonReplayStoreWarming, ReasonKeySourceUnavailable,
-		ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable, ReasonRuleStoreUnavailable:
+		ReasonIdentitySyncUnavailable, ReasonToolStoreUnavailable, ReasonRuleStoreUnavailable,
+		ReasonMachineBackendUnavailable:
 		return statusServiceUnavailable
 	case ReasonToolSignedIn:
 		return statusFound
