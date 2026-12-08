@@ -90,6 +90,10 @@ type mockWorkload struct {
 	toolActivity      map[string]domain.ToolSessionActivity
 	toolActivityErr   error
 	toolActivityCalls int
+
+	machine      domain.GatewayMachineStatus
+	machineErr   error
+	machineCalls int
 }
 
 func (m *mockWorkload) WarehouseIDs(_ context.Context) []string {
@@ -170,6 +174,10 @@ func (m *mockWorkload) EnsureToolSessionStopped(_ context.Context, id string) er
 func (m *mockWorkload) ToolSessionActivity(_ context.Context) (map[string]domain.ToolSessionActivity, error) {
 	m.toolActivityCalls++
 	return m.toolActivity, m.toolActivityErr
+}
+func (m *mockWorkload) GatewayMachineStatus(_ context.Context) (domain.GatewayMachineStatus, error) {
+	m.machineCalls++
+	return m.machine, m.machineErr
 }
 
 func newReconciler(store *mockSpecStore, workload *mockWorkload) *Reconciler {
@@ -1714,5 +1722,138 @@ func TestReconcileToolSession_NewAgentWatchesOneTimeoutFirst(t *testing.T) {
 	}
 	if got := f.passAt(t, 4*time.Hour, started); got != idleStatus(60) {
 		t.Fatalf("a timeout after the agent started: %+v, want stopped as idle", got)
+	}
+}
+
+// --- gateway machine status ---
+
+var (
+	machineT0   = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	machineKeys = &clusterspec.JWKS{Keys: []clusterspec.JWK{{Kty: "EC", Crv: "P-256", X: "x", Y: "y", Kid: "k1"}}}
+)
+
+func machineAccounts(ids ...string) []clusterspec.ServiceAccountSpec {
+	out := make([]clusterspec.ServiceAccountSpec, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, clusterspec.ServiceAccountSpec{ClientID: id, DisplayName: id, Enabled: true})
+	}
+	return out
+}
+
+func machineUse(id string, after time.Duration, ip string) clusterspec.ServiceAccountStatus {
+	return clusterspec.ServiceAccountStatus{ClientID: id, LastUsedAt: machineT0.Add(after), LastUsedIP: ip}
+}
+
+func assertReportedUse(t *testing.T, got, want []clusterspec.ServiceAccountStatus) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("status.serviceAccounts = %+v, want %+v", got, want)
+	}
+}
+
+// Each pass reports the gateway's keys as read.
+func TestReconcile_ReportsGatewayKeys(t *testing.T) {
+	store := &mockSpecStore{}
+	wl := &mockWorkload{machine: domain.GatewayMachineStatus{Keys: machineKeys}}
+	newReconciler(store, wl).reconcile(context.Background())
+	if wl.machineCalls != 1 {
+		t.Errorf("gateway machine status read %d times, want once per pass", wl.machineCalls)
+	}
+	if store.patchedStatus.GatewayKeys != machineKeys {
+		t.Errorf("status.gatewayKeys = %+v, want %+v", store.patchedStatus.GatewayKeys, machineKeys)
+	}
+}
+
+// Last use is reported only for accounts in desired state, sorted by client
+// ID, and an account's last use never goes backwards when a restarted
+// gateway pod reports an older one, or none.
+func TestReconcile_ServiceAccountUseFilteredAndMonotonic(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{ServiceAccounts: machineAccounts("svc-b", "svc-a")}}
+	wl := &mockWorkload{machine: domain.GatewayMachineStatus{ServiceAccounts: []clusterspec.ServiceAccountStatus{
+		machineUse("svc-b", time.Hour, "10.0.0.2"),
+		machineUse("svc-gone", time.Hour, "10.0.0.9"),
+		machineUse("svc-a", time.Minute, "10.0.0.1"),
+	}}}
+	r := newReconciler(store, wl)
+	r.reconcile(context.Background())
+	assertReportedUse(t, store.patchedStatus.ServiceAccounts, []clusterspec.ServiceAccountStatus{
+		machineUse("svc-a", time.Minute, "10.0.0.1"),
+		machineUse("svc-b", time.Hour, "10.0.0.2"),
+	})
+
+	// svc-a used again; svc-b's pod restarted and remembers an older use.
+	wl.machine.ServiceAccounts = []clusterspec.ServiceAccountStatus{
+		machineUse("svc-a", 2*time.Hour, "10.0.0.3"),
+		machineUse("svc-b", 0, "10.0.0.4"),
+	}
+	r.reconcile(context.Background())
+	assertReportedUse(t, store.patchedStatus.ServiceAccounts, []clusterspec.ServiceAccountStatus{
+		machineUse("svc-a", 2*time.Hour, "10.0.0.3"),
+		machineUse("svc-b", time.Hour, "10.0.0.2"),
+	})
+
+	// Every pod restarted and remembers nothing.
+	wl.machine.ServiceAccounts = nil
+	r.reconcile(context.Background())
+	assertReportedUse(t, store.patchedStatus.ServiceAccounts, []clusterspec.ServiceAccountStatus{
+		machineUse("svc-a", 2*time.Hour, "10.0.0.3"),
+		machineUse("svc-b", time.Hour, "10.0.0.2"),
+	})
+}
+
+// A pass that cannot read the gateway, or reads no keys, reports the keys
+// and last uses of the last reading rather than none, and still writes its
+// status.
+func TestReconcile_GatewayMachineReadErrorKeepsLastReading(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{ServiceAccounts: machineAccounts("svc-a")}}
+	wl := &mockWorkload{machine: domain.GatewayMachineStatus{
+		Keys:            machineKeys,
+		ServiceAccounts: []clusterspec.ServiceAccountStatus{machineUse("svc-a", time.Hour, "10.0.0.1")},
+	}}
+	r := newReconciler(store, wl)
+	r.reconcile(context.Background())
+
+	wl.machine, wl.machineErr = domain.GatewayMachineStatus{}, errors.New("no ready gateway pod answered")
+	r.reconcile(context.Background())
+	if store.patchCalls != 2 {
+		t.Fatalf("status patched %d times, want every pass despite the read error", store.patchCalls)
+	}
+	if store.patchedStatus.GatewayKeys != machineKeys {
+		t.Errorf("after a read error, status.gatewayKeys = %+v, want the last keys read", store.patchedStatus.GatewayKeys)
+	}
+	assertReportedUse(t, store.patchedStatus.ServiceAccounts, []clusterspec.ServiceAccountStatus{machineUse("svc-a", time.Hour, "10.0.0.1")})
+
+	wl.machineErr = nil
+	r.reconcile(context.Background())
+	if store.patchedStatus.GatewayKeys != machineKeys {
+		t.Errorf("after a reading with no keys, status.gatewayKeys = %+v, want the last keys read", store.patchedStatus.GatewayKeys)
+	}
+}
+
+// An account removed from desired state is no longer reported, and its last
+// use is forgotten: a gateway that no longer reports it does not bring it
+// back when the account is created again.
+func TestReconcile_RemovedServiceAccountDropped(t *testing.T) {
+	store := &mockSpecStore{spec: domain.ClusterSpec{ServiceAccounts: machineAccounts("svc-a", "svc-b")}}
+	wl := &mockWorkload{machine: domain.GatewayMachineStatus{ServiceAccounts: []clusterspec.ServiceAccountStatus{
+		machineUse("svc-a", time.Hour, "10.0.0.1"),
+		machineUse("svc-b", time.Hour, "10.0.0.2"),
+	}}}
+	r := newReconciler(store, wl)
+	r.reconcile(context.Background())
+
+	store.spec.ServiceAccounts = machineAccounts("svc-b")
+	wl.machine.ServiceAccounts = nil
+	r.reconcile(context.Background())
+	assertReportedUse(t, store.patchedStatus.ServiceAccounts, []clusterspec.ServiceAccountStatus{machineUse("svc-b", time.Hour, "10.0.0.2")})
+
+	store.spec.ServiceAccounts = machineAccounts("svc-a", "svc-b")
+	r.reconcile(context.Background())
+	assertReportedUse(t, store.patchedStatus.ServiceAccounts, []clusterspec.ServiceAccountStatus{machineUse("svc-b", time.Hour, "10.0.0.2")})
+
+	store.spec.ServiceAccounts = nil
+	r.reconcile(context.Background())
+	if len(store.patchedStatus.ServiceAccounts) != 0 {
+		t.Errorf("with no accounts desired, status.serviceAccounts = %+v, want none", store.patchedStatus.ServiceAccounts)
 	}
 }

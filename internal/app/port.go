@@ -72,6 +72,12 @@ type WorkloadManager interface {
 	// the gateway's activity could not be read, and no session is stopped
 	// for idleness this pass.
 	ToolSessionActivity(ctx context.Context) (map[string]domain.ToolSessionActivity, error)
+
+	// GatewayMachineStatus is what the gateway's ready pods observed about
+	// machine clients: their public signing keys and each service account's
+	// last use. A pod that does not answer is left out; an error means none
+	// answered.
+	GatewayMachineStatus(ctx context.Context) (domain.GatewayMachineStatus, error)
 }
 
 type SpecStore interface {

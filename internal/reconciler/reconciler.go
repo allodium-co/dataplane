@@ -146,10 +146,15 @@ func (s *SpecStore) createSpec(ctx context.Context, spec *clusterspec.ClusterSpe
 // to empty. Under JSON merge patch (RFC 7396) an omitted key keeps its old
 // value, so without an explicit [] removing the last warehouse, Spark cluster
 // or tool session would never reach the CR's spec, and its stale entry would
-// stay in .status reporting "running" to the control plane forever. Nested
-// omitempty fields (e.g. SparkClusterSpec.Packages) need no entry: they live
-// inside list elements, and merge patch replaces a list wholesale.
-var clearableSpecLists = []string{"warehouses", "sparkClusters", "toolSessions"}
+// stay in .status reporting "running" to the control plane forever. Removing
+// the last service account is a revocation: without its [] the gateway, which
+// reads the accounts from the CR, would keep accepting the revoked account's
+// secret. Nested omitempty fields (e.g. SparkClusterSpec.Packages) need no
+// entry: they live inside list elements, and merge patch replaces a list
+// wholesale. The status's gatewayKeys, an object, has no entry on purpose:
+// the agent reports the last keys it read until it reads others, so an
+// omitted key keeping the old value is what it wants.
+var clearableSpecLists = []string{"warehouses", "sparkClusters", "toolSessions", "serviceAccounts"}
 
 // specMergePatch builds the merge-patch body for .spec. It serializes spec as
 // the contract defines it — so a field added to the contract later still

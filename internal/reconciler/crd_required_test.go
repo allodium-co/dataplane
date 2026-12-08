@@ -196,7 +196,9 @@ func TestCRDRequiredMatchesContractOmitempty(t *testing.T) {
 	// walk mistake would pass the guard by checking nothing.
 	wantPaths := []string{
 		".spec", ".spec.warehouses[]", ".spec.sparkClusters[]", ".spec.toolSessions[]",
+		".spec.serviceAccounts[]", ".spec.serviceAccounts[].secrets[]",
 		".status", ".status.warehouses[]", ".status.sparkClusters[]", ".status.toolSessions[]",
+		".status.gatewayKeys", ".status.gatewayKeys.keys[]", ".status.serviceAccounts[]",
 	}
 	for _, v := range loadCRDVersions(t) {
 		t.Run(v.Name, func(t *testing.T) {
