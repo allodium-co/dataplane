@@ -195,6 +195,69 @@ func Namespace(t testing.TB) string {
 	return name
 }
 
+// ServiceAccountAccess creates the ServiceAccount ns/name and returns what
+// a pod running as it is given to reach the API server: the server's https
+// base URL, and the paths of files holding the CA that signs its
+// certificate and a token the TokenRequest API issued for the account, as
+// the kubelet mounts them. The API server authenticates that token as
+// system:serviceaccount:<ns>:<name>, so what the account may do is what the
+// test grants it with RBAC, and nothing by default.
+func ServiceAccountAccess(t testing.TB, ns, name string) (apiServer, caFile, tokenFile string) {
+	t.Helper()
+	c := config(t)
+	base, _, err := rest.DefaultServerUrlFor(c)
+	if err != nil {
+		t.Fatalf("k8stest: API server URL: %v", err)
+	}
+	k8s := Client(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sa, _ := json.Marshal(map[string]any{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": map[string]any{"name": name}})
+	if st, err := k8s.Post(ctx, "/api/v1/namespaces/"+ns+"/serviceaccounts", sa); err != nil || st != http.StatusCreated {
+		t.Fatalf("k8stest: create ServiceAccount %s/%s: HTTP %d, %v", ns, name, st, err)
+	}
+	token := requestToken(ctx, t, c, strings.TrimSuffix(base.String(), "/")+"/api/v1/namespaces/"+ns+"/serviceaccounts/"+name+"/token")
+	dir := t.TempDir()
+	caFile, tokenFile = filepath.Join(dir, "ca.crt"), filepath.Join(dir, "token")
+	if err := os.WriteFile(caFile, c.CAData, 0o600); err != nil {
+		t.Fatalf("k8stest: write CA: %v", err)
+	}
+	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
+		t.Fatalf("k8stest: write token: %v", err)
+	}
+	return strings.TrimSuffix(base.String(), "/"), caFile, tokenFile
+}
+
+// requestToken asks the TokenRequest API at url for a token of an hour, as
+// the admin user, and returns it.
+func requestToken(ctx context.Context, t testing.TB, c *rest.Config, url string) string {
+	t.Helper()
+	httpClient, err := rest.HTTPClientFor(c)
+	if err != nil {
+		t.Fatalf("k8stest: HTTP client for envtest: %v", err)
+	}
+	body := `{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}`
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("k8stest: token request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("k8stest: token request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out struct {
+		Status struct {
+			Token string `json:"token"`
+		} `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != http.StatusCreated || out.Status.Token == "" {
+		t.Fatalf("k8stest: token request: HTTP %d, %v", resp.StatusCode, err)
+	}
+	return out.Status.Token
+}
+
 // assetsDir is where the envtest binaries are: KUBEBUILDER_ASSETS when set,
 // otherwise the newest version `make envtest` installed for this platform
 // under root/bin/envtest/k8s, or "" when there is none.
