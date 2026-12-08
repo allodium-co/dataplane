@@ -117,7 +117,7 @@ func tokenFor(t *testing.T, sub string, edit func(map[string]any)) string {
 // adminToken is carol's token, carrying the workspace admin role.
 func adminToken(t *testing.T) string {
 	t.Helper()
-	return tokenFor(t, "carol", func(c map[string]any) { c["allodium_roles"] = []string{"workspace_admin"} })
+	return tokenFor(t, "carol", func(c map[string]any) { c["allodium_roles"] = []string{"workspace:admin"} })
 }
 
 func verifierOver(t *testing.T, keys KeySource) *TokenVerifier {
@@ -268,8 +268,8 @@ func TestReadAPIShowsANonAdminOnlyTheirOwnQueries(t *testing.T) {
 	}
 }
 
-// Only a token whose allodium_roles holds workspace:admin or
-// workspace_admin reads every user's queries; filters then narrow them.
+// Only a token whose allodium_roles holds workspace:admin reads every
+// user's queries; filters then narrow them.
 func TestReadAPIShowsAnAdminEveryonesQueries(t *testing.T) {
 	db, _ := readStore(t)
 	srv := readServer(t, db)
@@ -293,19 +293,27 @@ func TestReadAPIShowsAnAdminEveryonesQueries(t *testing.T) {
 	}
 }
 
-// Symptom: a workspace admin whose token names the role by its area:level
-// name, workspace:admin, sees only their own queries in the query history,
-// while one whose token says workspace_admin sees everyone's. Through the
-// real read handler, verifier and reader over the store, a token carrying
-// either name, alone or together, reads every user's queries.
-func TestReadAPIShowsEitherAdminRoleNameEveryonesQueries(t *testing.T) {
+// Symptom: a user whose token's allodium_roles names only workspace_admin,
+// the retired name of the workspace admin role, must see only their own
+// queries in the query history, while a token naming workspace:admin, alone
+// or among other roles, sees everyone's. The retired name grants nothing:
+// whoever still holds it is an ordinary user. Through the real read handler,
+// verifier and reader over the store.
+func TestReadAPIRefusesTheOldAdminRoleName(t *testing.T) {
 	db, _ := readStore(t)
 	srv := readServer(t, db)
+
+	t.Run("workspace_admin alone", func(t *testing.T) {
+		token := tokenFor(t, "alice", func(c map[string]any) { c["allodium_roles"] = []string{"workspace_admin"} })
+		p := requirePage(t, getQueries(t, srv, token, ""))
+		if p.Scope != "own" {
+			t.Errorf("scope %q, want own", p.Scope)
+		}
+		requireIDs(t, p, aliceOrder)
+	})
 	for name, roles := range map[string][]string{
 		"workspace:admin alone":     {"workspace:admin"},
 		"workspace:admin in others": {"viewer", "workspace:admin"},
-		"workspace_admin alone":     {"workspace_admin"},
-		"both names":                {"workspace:admin", "workspace_admin"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			token := tokenFor(t, "carol", func(c map[string]any) { c["allodium_roles"] = roles })
@@ -455,10 +463,6 @@ func TestReadAPINeverMakesAnAdminOtherwise(t *testing.T) {
 		{name: "no role claim"},
 		{name: "another role", token: func(c map[string]any) { c["allodium_roles"] = []string{"other_role"} }},
 		{name: "an empty role claim", token: func(c map[string]any) { c["allodium_roles"] = []string{} }},
-		{name: "workspace_admin in realm_access", token: func(c map[string]any) {
-			c["realm_access"] = map[string]any{"roles": []string{"workspace_admin"}}
-		}},
-		{name: "workspace_admin in groups", token: func(c map[string]any) { c["groups"] = []string{"workspace_admin"} }},
 		{name: "workspace:admin in realm_access", token: func(c map[string]any) {
 			c["realm_access"] = map[string]any{"roles": []string{"workspace:admin"}}
 		}},
@@ -467,7 +471,7 @@ func TestReadAPINeverMakesAnAdminOtherwise(t *testing.T) {
 			c["allodium_roles"] = []string{"Workspace:Admin", "workspace:", "workspace:admins", "workspace"}
 		}},
 		{name: "headers claiming admin", header: http.Header{
-			"X-Allodium-Roles": {"workspace_admin"}, "X-Workspace-Admin": {"true"}, "X-Forwarded-User": {"bob"},
+			"X-Allodium-Roles": {"workspace:admin"}, "X-Workspace-Admin": {"true"}, "X-Forwarded-User": {"bob"},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -488,7 +492,7 @@ func TestReadAPINeverMakesAnAdminOtherwise(t *testing.T) {
 		requireError(t, r, http.StatusBadRequest, `{"error":"invalid_parameter"}`)
 	})
 	for name, claim := range map[string]any{
-		"role claim a string": "workspace_admin",
+		"role claim a string": "workspace:admin",
 		"role claim null":     nil,
 		"role claim [1]":      []any{1},
 	} {
@@ -537,7 +541,7 @@ func TestReadAPIRefusesTokensThatDoNotVerify(t *testing.T) {
 		"not bound to a browser key":  bearer(tokenFor(t, "alice", func(c map[string]any) { delete(c, "cnf") })),
 		"unsigned claims":             bearer("eyJhbGciOiJub25lIn0.eyJzdWIiOiJhbGljZSJ9."),
 		"not a token at all":          bearer("alice"),
-		"an admin token for no one":   bearer(tokenFor(t, "", func(c map[string]any) { c["allodium_roles"] = []string{"workspace_admin"} })),
+		"an admin token for no one":   bearer(tokenFor(t, "", func(c map[string]any) { c["allodium_roles"] = []string{"workspace:admin"} })),
 		"a valid token as a cookie":   {"Cookie": {"token=" + valid}},
 		"a valid token as a DPoP hdr": {"Dpop": {valid}},
 	} {

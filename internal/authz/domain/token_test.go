@@ -256,8 +256,8 @@ func TestVerifyAccessTokenGroups(t *testing.T) {
 }
 
 // The role claim is an array of strings or absent; anything else is a
-// malformed token, never "no roles", and only workspace:admin or
-// workspace_admin in it makes the caller an admin.
+// malformed token, never "no roles", and only workspace:admin in it makes
+// the caller an admin.
 func TestVerifyAccessTokenRoles(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -267,38 +267,27 @@ func TestVerifyAccessTokenRoles(t *testing.T) {
 		fails bool
 	}{
 		{name: "absent", edit: func(map[string]any) {}},
-		{name: "admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace_admin"} },
-			want: []string{"workspace_admin"}, admin: true},
-		{name: "admin among others", edit: func(c map[string]any) { c["allodium_roles"] = []string{"viewer", "workspace_admin"} },
-			want: []string{"viewer", "workspace_admin"}, admin: true},
-		{name: "area:level admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace:admin"} },
+		{name: "admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace:admin"} },
 			want: []string{"workspace:admin"}, admin: true},
-		{name: "area:level admin among others", edit: func(c map[string]any) { c["allodium_roles"] = []string{"viewer", "workspace:admin"} },
+		{name: "admin among others", edit: func(c map[string]any) { c["allodium_roles"] = []string{"viewer", "workspace:admin"} },
 			want: []string{"viewer", "workspace:admin"}, admin: true},
-		{name: "both admin names", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace_admin", "workspace:admin"} },
-			want: []string{"workspace_admin", "workspace:admin"}, admin: true},
-		{name: "area:level role differs in case", edit: func(c map[string]any) { c["allodium_roles"] = []string{"Workspace:Admin"} },
+		{name: "role differs in case", edit: func(c map[string]any) { c["allodium_roles"] = []string{"Workspace:Admin"} },
 			want: []string{"Workspace:Admin"}},
 		{name: "area only", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace"} },
 			want: []string{"workspace"}},
-		{name: "area:level admin in realm_access only", edit: func(c map[string]any) {
-			c["realm_access"] = map[string]any{"roles": []string{"workspace:admin"}}
-		}},
 		{name: "other role", edit: func(c map[string]any) { c["allodium_roles"] = []string{"other_role"} },
 			want: []string{"other_role"}},
 		{name: "empty array", edit: func(c map[string]any) { c["allodium_roles"] = []string{} }, want: []string{}},
-		{name: "role differs in case", edit: func(c map[string]any) { c["allodium_roles"] = []string{"Workspace_Admin"} },
-			want: []string{"Workspace_Admin"}},
 		{name: "admin in realm_access only", edit: func(c map[string]any) {
-			c["realm_access"] = map[string]any{"roles": []string{"workspace_admin"}}
+			c["realm_access"] = map[string]any{"roles": []string{"workspace:admin"}}
 		}},
-		{name: "admin in groups only", edit: func(c map[string]any) { c["groups"] = []string{"workspace_admin"} }},
-		{name: "single string", edit: func(c map[string]any) { c["allodium_roles"] = "workspace_admin" }, fails: true},
+		{name: "admin in groups only", edit: func(c map[string]any) { c["groups"] = []string{"workspace:admin"} }},
+		{name: "single string", edit: func(c map[string]any) { c["allodium_roles"] = "workspace:admin" }, fails: true},
 		{name: "null", edit: func(c map[string]any) { c["allodium_roles"] = nil }, fails: true},
 		{name: "number", edit: func(c map[string]any) { c["allodium_roles"] = 1 }, fails: true},
-		{name: "object", edit: func(c map[string]any) { c["allodium_roles"] = map[string]any{"workspace_admin": true} }, fails: true},
+		{name: "object", edit: func(c map[string]any) { c["allodium_roles"] = map[string]any{"workspace:admin": true} }, fails: true},
 		{name: "array with a non-string", edit: func(c map[string]any) { c["allodium_roles"] = []any{1} }, fails: true},
-		{name: "admin beside a non-string", edit: func(c map[string]any) { c["allodium_roles"] = []any{"workspace_admin", 1} }, fails: true},
+		{name: "admin beside a non-string", edit: func(c map[string]any) { c["allodium_roles"] = []any{"workspace:admin", 1} }, fails: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
