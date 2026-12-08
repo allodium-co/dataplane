@@ -203,7 +203,7 @@ nothing else; CORS admits the workspace's origin alone, with credentials
 off. The reader verifies the forwarded token again against the issuer's
 keys and decides from the token alone whose queries it may return: the
 caller's own, matched on the token's subject, or every user's when the token's `allodium_roles` claim names
-`workspace_admin`. No filter, cursor or header widens that, and every page
+`workspace:admin`, or `workspace_admin`, the name it replaces. No filter, cursor or header widens that, and every page
 is bounded in size and time span. NetworkPolicies isolate the reader's pods:
 only the gateway's pods may reach it, and it may reach only Postgres, the
 cluster DNS and, for the issuer's key set, the control plane's endpoint
@@ -212,7 +212,7 @@ URL, so your ingress controller's access log, in your cluster, can record
 it; the gateway and the reader log neither it nor any query text. The agent renders the gateway's route
 to it, as it renders every route, but never calls it and never receives a
 record: no query history crosses its connection to the control plane.
-`workspace_admin` is a realm role, so an admin of one workspace reads the
+`workspace:admin` is a realm role, so an admin of one workspace reads the
 history of every workspace of the tenant.
 
 With warehouse authentication on, which the Terraform module always sets
@@ -1128,15 +1128,16 @@ realm writes them.
   catalog grants apply. Membership of your `catalog_admin_group` makes the
   user catalog admin. You choose the group's name; the realm decides who is
   in it.
-- **`allodium_roles`** naming `workspace_admin` lets the user read every
-  user's query history, in every workspace of the tenant.
+- **`allodium_roles`** naming `workspace:admin`, or `workspace_admin`, the
+  name it replaces, lets the user read every user's query history, in every
+  workspace of the tenant.
 
 ### What a compromised control plane could do
 
 If the control plane were compromised, or we acted against you, it could:
 
 - **Obtain a token the data plane accepts** for any user of the tenant, with
-  any groups and roles, catalog admin and `workspace_admin` included, for any
+  any groups and roles, catalog admin and `workspace:admin` included, for any
   of the tenant's workspaces. DPoP doesn't prevent it: the control plane
   binds such a token to a key of its own.
 - **Turn password sign-in back on**, as the break-glass does, and sign in
