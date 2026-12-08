@@ -434,6 +434,11 @@ func (c tokenClaims) validateMachine(clientID string) error {
 		return MachineDenied(ReasonMachineAZP, "machine token was minted for another client")
 	case c.Subject == "":
 		return MachineDenied(ReasonTokenMalformed, "machine token has no sub")
+	case c.PreferredUsername == "":
+		// The warehouses run a query as the token's preferred_username and
+		// refuse a token without one, so a client provisioned without it is
+		// refused here, under its own cause, rather than by Trino.
+		return MachineDenied(ReasonMachineUsername, "machine token has no preferred_username")
 	case c.accessToken("").WorkspaceAdmin():
 		return MachineDenied(ReasonMachineRole, "machine token carries the workspace admin role")
 	}

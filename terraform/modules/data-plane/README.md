@@ -51,6 +51,11 @@ control-plane credential.
   and nothing else. The gateway uses them to check the token each warehouse
   presents when it fetches its access rules. The warehouses run as a
   ServiceAccount, `allodium-warehouse`, that holds no permissions.
+- A Role and RoleBinding `gateway-clusterspec-reader` in the compute
+  namespace that let the auth gateway get, list and watch the agent's one
+  ClusterSpec, by name, and nothing else. Each gateway replica reads the
+  service accounts machine clients authenticate as from it, so a disabled,
+  deleted or rotated account is refused at once.
 - A PriorityClass `allodium-spark-executor.<compute namespace>`
   (cluster-scoped, value 0, never preempts other pods, not a global default)
   that every Spark executor must carry, and a ResourceQuota in the compute
@@ -110,7 +115,9 @@ filesystem dependency on anything outside itself.
   ClusterRoles and ClusterRoleBindings, all cluster-scoped. To bind the
   gateway's role, Kubernetes also requires those credentials to hold what it
   grants (`create` on `tokenreviews.authentication.k8s.io`), or the `bind`
-  verb on it.
+  verb on it. The same holds for the gateway's ClusterSpec role (`get`,
+  `list` and `watch` on `clusterspecs.lakehouse.allodium.dev`), which the
+  credentials already hold when they can create the agent's Role.
 - The credentials the Kubernetes provider uses must be able to list
   `customresourcedefinitions` (`apiextensions.k8s.io`), cluster-wide, for the
   CRD schema check (see "Cluster CRDs and upgrades" below).

@@ -91,7 +91,7 @@ func (g *machineGateway) serviceAccountToken(t *testing.T, roles []string) strin
 	now := time.Now()
 	claims := map[string]any{
 		"iss": catalogIssuer, "sub": dbtServiceAccount, "aud": catalogAudience, "typ": "Bearer",
-		"azp": dbtClientID, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
+		"azp": dbtClientID, "preferred_username": dbtServiceAccount, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
 	}
 	if roles != nil {

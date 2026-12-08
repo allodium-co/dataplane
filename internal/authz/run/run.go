@@ -205,7 +205,12 @@ func Main(ctx context.Context, getenv func(string) string) int {
 // for, and /readyz ignores it: until it confirms that the cluster enforces
 // NetworkPolicy, creating and importing rules is refused with 409 and every
 // other rules request is served as usual, unless the override for test
-// stacks accepts rules regardless.
+// stacks accepts rules regardless. With machine access, an unusable signing
+// key file stops it from starting, but neither the IdP's token endpoint nor
+// the Kubernetes API the service accounts are watched through is waited
+// for: until the watch has read them, and whenever it has not confirmed
+// them recently, Basic requests are denied with 503, and an IdP outage
+// denies with 503 the Basic requests that need a fresh token.
 func Run(ctx context.Context, cfg Config) error {
 	keys, err := newKeySource(cfg, os.ReadFile)
 	if err != nil {
@@ -240,7 +245,8 @@ func Run(ctx context.Context, cfg Config) error {
 	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
 	defer ep.bundle.start(ctx)()
 	defer ep.netpol.start(ctx)()
-	activity := activityapi.NewHandler(checker, newSparkAdmission(cfg.Spark.Enabled, ruleStore))
+	defer ep.machine.start(ctx)()
+	activity := activityapi.NewHandler(checker, newSparkAdmission(cfg.Spark.Enabled, ruleStore), ep.machine)
 	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activity, ep.bundle.handler)
 }
 
@@ -290,17 +296,19 @@ func (a sparkAdmission) SparkAdmission(ctx context.Context) (bool, error) {
 }
 
 // endpoints are the HTTP handlers that are each served only when
-// configured: nil, or a zero ruleBundle or netpolGuard, when off.
+// configured, nil, or a zero ruleBundle or netpolGuard, when off; and the
+// machine path, whose status is served either way, zero when off.
 type endpoints struct {
 	catalogs, kernelIdP http.Handler
 	bundle              ruleBundle
 	netpol              netpolGuard
+	machine             machineAccess
 }
 
-// newEndpoints builds the catalog list, the kernel IdP route and the rule
-// bundle, each as cfg configures it, sharing checker, keys and the rule
-// store, and the NetworkPolicy guard the rules API asks before it creates
-// a rule.
+// newEndpoints builds the catalog list, the kernel IdP route, the rule
+// bundle and the machine path, each as cfg configures it, sharing checker,
+// keys and the rule store, and the NetworkPolicy guard the rules API asks
+// before it creates a rule.
 func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStore *rulestore.Store) (endpoints, error) {
 	netpol, err := newNetpolGuard(cfg)
 	if err != nil {
@@ -318,7 +326,11 @@ func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStor
 	if err != nil {
 		return endpoints{}, err
 	}
-	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle, netpol: netpol}, nil
+	machinePath, err := enableMachineAccess(cfg, checker, os.ReadFile)
+	if err != nil {
+		return endpoints{}, err
+	}
+	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle, netpol: netpol, machine: machinePath}, nil
 }
 
 // valkeyStores are the replay store and the tool session store, on the

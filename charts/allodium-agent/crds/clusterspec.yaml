@@ -10,7 +10,7 @@ metadata:
     # this CRD changes; a tenant's install refuses a cluster whose revision is
     # older than the one it ships.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "3"
+    lakehouse.allodium.dev/schema-revision: "4"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -177,6 +177,52 @@ spec:
                         type: integer
                         format: int32
                         description: Minutes the session may go without activity before the agent stops it. The agent clamps it to 15-480 and reads 0 or unset as the default, 60, so no session runs forever.
+                # Shapes only, no limits or patterns: the contract's Validate,
+                # applied by the gateway, decides which accounts are served,
+                # and treats a malformed one as absent, so revoked. A stricter
+                # schema here would refuse the whole spec write and leave every
+                # account, revoked ones included, as it was.
+                serviceAccounts:
+                  type: array
+                  description: Machine identities the gateway accepts with HTTP Basic credentials. Each carries only the salted hashes of its secrets, never a secret. Removing an account revokes it.
+                  items:
+                    type: object
+                    required: [clientId, displayName]
+                    properties:
+                      clientId:
+                        type: string
+                        description: svc- followed by a lowercase DNS label; the user-id of the account's Basic credentials.
+                      displayName:
+                        type: string
+                        description: The name people gave the account, for logs and audit.
+                      enabled:
+                        type: boolean
+                        description: The gateway accepts the account's secrets only when true. Unset means disabled.
+                      secrets:
+                        type: array
+                        description: Secret slots, the current one and the one being rotated to. A secret that matches any unexpired slot is accepted.
+                        items:
+                          type: object
+                          required: [alg]
+                          properties:
+                            alg:
+                              type: string
+                              description: The hash, e.g. hmac-sha256. A slot whose alg the gateway does not know never matches.
+                            salt:
+                              type: string
+                              format: byte
+                              description: The slot's HMAC key, base64.
+                            hash:
+                              type: string
+                              format: byte
+                              description: The HMAC of the secret, base64.
+                            expiresAt:
+                              type: string
+                              format: date-time
+                              description: When the slot stops matching. Exactly one of expiresAt and neverExpires is set.
+                            neverExpires:
+                              type: boolean
+                              description: The slot has no expiry.
             status:
               type: object
               description: Observed state written by the agent after each reconcile cycle.
@@ -237,3 +283,44 @@ spec:
                 agentVersion:
                   type: string
                   description: Version string of the agent that last reconciled this spec.
+                gatewayKeys:
+                  type: object
+                  description: The gateway's public signing keys, a JSON Web Key Set. The control plane registers them with the identity provider for every service account; there is no member for a private key, so none can be stored.
+                  properties:
+                    keys:
+                      type: array
+                      items:
+                        type: object
+                        required: [kty, crv, "x", "y", kid]
+                        properties:
+                          kty:
+                            type: string
+                          crv:
+                            type: string
+                          # x and y are quoted here and in required: YAML 1.1,
+                          # which Helm and kubectl parse with, reads a bare y
+                          # as the boolean true.
+                          "x":
+                            type: string
+                          "y":
+                            type: string
+                          kid:
+                            type: string
+                          use:
+                            type: string
+                          alg:
+                            type: string
+                serviceAccounts:
+                  type: array
+                  description: When the gateway last accepted each service account's secret, and from which client IP. An account not used since the agent started may be missing.
+                  items:
+                    type: object
+                    required: [clientId]
+                    properties:
+                      clientId:
+                        type: string
+                      lastUsedAt:
+                        type: string
+                        format: date-time
+                      lastUsedIp:
+                        type: string

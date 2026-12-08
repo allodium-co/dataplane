@@ -24,6 +24,12 @@ holds:
   its idle timeout, its phase, and the fixed code `idle` when the agent
   stopped it for idleness. **No notebook content, cell code, outputs, or
   activity times.**
+- Service accounts, the machine identities dbt, JDBC drivers and BI tools
+  use: each one's client ID, display name, whether it is enabled, and up to
+  two salted hashes of its secret with their expiries, in desired state;
+  the auth gateway's public signing keys, and when and from which client IP
+  each account was last used, in observed state. **Never a secret, a token
+  or a private key.** See [Machine clients](#machine-clients).
 - Compute usage telemetry, for metering and billing.
 - **Customer user identities** (usernames / emails, via the broker login flow)
   and **management actions** (who started / stopped / scaled what — the audit
@@ -471,7 +477,9 @@ a token of the warehouses' own ServiceAccount, `allodium-warehouse`,
 bound to a running pod. That ServiceAccount holds no permissions, and no
 Spark or tool pod can run as it. To ask, the verifier has a token of its
 own, mounted into it and not into Envoy, a cluster role that allows
-creating TokenReviews and nothing else, and egress to the API server's
+creating TokenReviews and nothing else (beside it, a namespaced role to
+read the one ClusterSpec; see [Machine clients](#machine-clients)), and
+egress to the API server's
 addresses (`api_server_cidrs`). No shared secret is involved. With the
 namespace lockdown on, a NetworkPolicy also admits only warehouse
 coordinators to the port. Every warehouse queries the same catalog, so
@@ -738,6 +746,70 @@ requests to a pod of its own while that admin reads the history, and reuse
 the token it captured until it expires. That the agent never receives or
 reads a query event is held by its code, which does none of this, not by
 RBAC.
+
+### Machine clients
+
+dbt, JDBC drivers and BI tools can't hold a key in a browser, so they reach
+a warehouse with a service account's client ID and secret, sent as
+`Authorization: Basic`. What that path accepts, and where the secret goes:
+
+- **Basic is accepted on warehouse hosts only** (`wh-<id>.<your domain>`),
+  never on the catalog host or a tool host, and only for the statement API:
+  submitting a statement, polling and cancelling it through the `nextUri`
+  Trino returns, and `GET /v1/info`. A Basic request with a DPoP or Origin
+  header is refused, so a browser can't send one, and every refusal is the
+  same 401 with no reason given. Clients never send a Bearer token
+  themselves.
+- **The secret stops at the gateway.** The control plane generates a
+  secret, shows it once and keeps only a hash. Desired state carries each
+  account's client ID, display name, whether it is enabled and up to two
+  secret slots (an HMAC-SHA256 with a random salt per slot, and an expiry
+  or "never"), so a secret can be rotated without downtime. Each replica of
+  the gateway's verifier watches the agent's one ClusterSpec itself,
+  through a role that allows reading that object and nothing else, and
+  checks a secret against the hashes locally. A disabled, deleted, rotated
+  or expired account is refused as soon as the agent writes the new desired
+  state, on every replica, with no call to the realm. A secret of the wrong
+  format or checksum is refused before anything is hashed. A replica that
+  has not confirmed its view of desired state for two minutes refuses every
+  Basic request with a 503, rather than keep accepting an account that may
+  have been revoked.
+- **The token comes from the realm, minted by the gateway.** For an
+  accepted secret the verifier asks the realm for an access token with
+  client credentials, as the account's `svc-<name>` client, authenticated
+  by a signature with a P-256 key generated in your data plane. The chart
+  generates that key at install and keeps it on upgrade, in the
+  `gateway-machine-key` Secret, which only the verifier container mounts;
+  the agent's role grants no access to Secrets. The private key never
+  leaves your data plane: its public half goes up in observed state, and
+  the control plane registers it on each `svc-*` client. The client accepts
+  no other credential, so the secret is useless at the realm's token
+  endpoint. The verifier checks the minted token like any other, and also
+  against a machine policy: an unbound Bearer token, exactly this
+  workspace's audience, an `azp` naming the client the Basic credential
+  named, the hard-coded claim `allodium_machine: true` (a JSON boolean,
+  which the control plane's realm configuration must emit for every
+  `svc-*` client), a `preferred_username`, which Trino runs the query as
+  (`service-account-svc-<name>`), and no workspace admin role. Trino then gets it exactly
+  as it gets a browser user's token, and the identity sync gives the
+  account's subject its Polaris roles from its groups.
+- **The cache is per replica.** A minted token is reused for at most five
+  minutes, keyed by an HMAC of the client ID and secret under a key each
+  replica draws at start-up and never shares. The secret is checked against
+  desired state on every request before the cache, and a change to an
+  account evicts its tokens on every replica, each through its own watch. A
+  mint already in flight when a revocation lands is still served to the
+  requests waiting for it, for at most one mint timeout (five seconds). If
+  the realm is down, a replica keeps serving a cached token until it
+  expires; a revocation still evicts it first.
+- **What goes up**: the gateway's public key set, and each account's last
+  use, the time and the client IP your ingress reported. The agent reads
+  both from each verifier replica's internal port, which only the agent may
+  reach.
+- **Not yet**: throttling failed attempts per client IP. Every Basic
+  request reaches the local check. Secrets carry 256 bits of entropy, so
+  guessing one is not the risk; load is, and the format check runs first to
+  keep a junk secret cheap.
 
 ### Spark or row and column rules
 
@@ -1119,6 +1191,9 @@ the data plane accepts. This section says what follows from that.
   workspace's data-plane audience, bound to that key. It does so as the
   realm's `dataplane-exchanger` client, authenticated with a private key the
   control plane holds.
+- **A service account's token comes from the same realm**, minted by the
+  gateway as the account's `svc-<name>` client with a key your data plane
+  holds (see [Machine clients](#machine-clients)).
 - **A notebook's kernel gets its own token from the same realm**, through
   the workspace's kernel client, bound to a key born in its pod (see
   [What a tool pod holds](#what-a-tool-pod-holds-and-what-it-can-reach)).
@@ -1168,6 +1243,10 @@ If the control plane were compromised, or we acted against you, it could:
 - **Change a user's realm groups**, which needs no forged token at all. The
   user's next token carries the new groups, and the gateway gives their
   principal the matching roles, catalog admin included.
+- **Create a service account** with groups it chooses and a secret it
+  knows, and use it like one of your machine clients; or register a key of
+  its own on a `svc-*` client and get that client's tokens from the realm
+  without the gateway. Neither reaches beyond the user tokens above.
 - **Add a signing key to the realm.** The data plane trusts it with no
   notice. The gateway fetches the key set again when a token names a key it
   doesn't know, at most every 30 seconds, and every five minutes regardless,

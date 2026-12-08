@@ -49,6 +49,7 @@ const (
 	ReasonMachineMarker         Reason = "machine_marker"
 	ReasonMachineAZP            Reason = "machine_azp"
 	ReasonMachineRole           Reason = "machine_role"
+	ReasonMachineUsername       Reason = "machine_username"
 	ReasonTokenBound            Reason = "token_bound"
 )
 
@@ -93,6 +94,10 @@ func IsBasic(authorization string) bool {
 // so printing or logging the struct cannot leak it.
 type ClientCredentials struct {
 	ClientID string
+	// ClientIP is the client's address as the request's ClientIP carries
+	// it, raw and unparsed. It is for recording where a credential was
+	// used, never for deciding whether to accept it.
+	ClientIP string
 	secret   string
 }
 
@@ -172,7 +177,12 @@ func MachinePrecheck(req Request, warehouses WarehouseHosts) (ClientCredentials,
 	case !MachinePathAllowed(req.Method, req.Path):
 		return ClientCredentials{}, MachineDenied(ReasonBasicPathNotAllowed, "path is not part of the statement API")
 	}
-	return parseBasic(req.Authorization)
+	creds, err := parseBasic(req.Authorization)
+	if err != nil {
+		return ClientCredentials{}, err
+	}
+	creds.ClientIP = req.ClientIP
+	return creds, nil
 }
 
 // parseBasic accepts exactly "Basic " and the padded standard base64 of

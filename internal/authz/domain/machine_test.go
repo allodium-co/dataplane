@@ -138,6 +138,26 @@ func TestMachinePrecheck(t *testing.T) {
 	}
 }
 
+// The client's address reaches the credential verifier, so it can record
+// where a credential was used; a refused request carries none.
+func TestMachinePrecheckCarriesTheClientIP(t *testing.T) {
+	hosts := NewWarehouseHosts(testDomain)
+	req := machineRequest()
+	req.ClientIP = "203.0.113.7"
+	c, err := MachinePrecheck(req, hosts)
+	if err != nil {
+		t.Fatalf("MachinePrecheck: %v", err)
+	}
+	if c.ClientIP != req.ClientIP {
+		t.Fatalf("ClientIP = %q, want %q", c.ClientIP, req.ClientIP)
+	}
+
+	req.Authorization = "Basic !!!"
+	if c, err := MachinePrecheck(req, hosts); err == nil || c.ClientIP != "" {
+		t.Fatalf("malformed credential: ClientIP = %q, err = %v; want none and an error", c.ClientIP, err)
+	}
+}
+
 func insert(s string, at int, what string) string { return s[:at] + what + s[at:] }
 
 func TestWarehouseHostsZeroValueMatchesNothing(t *testing.T) {
@@ -335,6 +355,8 @@ func TestVerifyMachineToken(t *testing.T) {
 		{name: "marker as a number", mutate: set(MachineMarkerClaim, 1), cause: ReasonMachineMarker},
 		{name: "azp of another client", mutate: set("azp", "other-client"), cause: ReasonMachineAZP},
 		{name: "no azp", mutate: del("azp"), cause: ReasonMachineAZP},
+		{name: "no preferred_username", mutate: del("preferred_username"), cause: ReasonMachineUsername},
+		{name: "empty preferred_username", mutate: set("preferred_username", ""), cause: ReasonMachineUsername},
 		{name: "no sub", mutate: del("sub"), cause: ReasonTokenMalformed},
 		{name: "workspace admin", mutate: set("allodium_roles", []string{"compute:user", WorkspaceAdminRole}), cause: ReasonMachineRole},
 		{name: "roles not an array", mutate: set("allodium_roles", "compute:user"), cause: ReasonTokenMalformed},

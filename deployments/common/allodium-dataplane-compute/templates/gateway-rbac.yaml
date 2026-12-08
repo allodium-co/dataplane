@@ -5,9 +5,23 @@
   bound to its own gateway.
 */}}
 {{- $name := printf "allodium-gateway-tokenreview-%s" .Release.Namespace }}
+{{- /*
+  The agent's ClusterSpec, read exactly as gateway-deployment.yaml reads it
+  for AUTHZ_CLUSTER_SPEC_NAME: reconciler.clusterSpecName, in the release
+  namespace, where the agent's own Role lets it read and write ClusterSpecs.
+  gateway-deployment.yaml fails the render on an empty name; this template
+  only renders no Role then, so it never grants one on "".
+*/}}
+{{- $reconciler := (index .Values "allodium-agent" | default dict).reconciler | default dict }}
+{{- $clusterSpecName := "default" }}
+{{- if hasKey $reconciler "clusterSpecName" }}
+{{- $clusterSpecName = $reconciler.clusterSpecName | default "" | toString | trim }}
+{{- end }}
 # The gateway pods' identity. Only the verifier container holds a token for
 # it, through its own projected volume (gateway-deployment.yaml), so no
-# token is mounted by default and Envoy never gets one.
+# token is mounted by default and Envoy never gets one. Its rights are the
+# ClusterRole below, for TokenReviews, and the Role below, for reading the
+# agent's one ClusterSpec; nothing else.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -22,8 +36,9 @@ automountServiceAccountToken: false
 # that poll the rule bundle by their projected ServiceAccount tokens. A
 # TokenReview reads and changes nothing in the cluster, and the answer is
 # about the token the caller already holds. A ClusterRole because
-# tokenreviews is a cluster-scoped resource; nothing else is granted, not
-# even subjectaccessreviews, which system:auth-delegator would add.
+# tokenreviews is a cluster-scoped resource; nothing else is granted
+# cluster-wide, not even subjectaccessreviews, which system:auth-delegator
+# would add.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -49,4 +64,45 @@ subjects:
   - kind: ServiceAccount
     name: gateway
     namespace: {{ .Release.Namespace }}
+{{- if $clusterSpecName }}
+---
+# What else the verifier may read: the agent's one ClusterSpec, for the
+# service accounts machine clients authenticate as. Each verifier replica
+# watches it itself, so a service account the control plane disables,
+# deletes or rotates is refused at once on every replica, and a new replica
+# has the accounts as it starts. Besides the compute shape the CR carries
+# only service accounts' client IDs, display names and secret hashes, never
+# a secret. get, list and watch on that one name, and not its status or any
+# other resource; the gateway writes nothing. The API server authorizes a
+# list or watch against resourceNames only when it carries the field
+# selector metadata.name=<that name>, so the verifier's watch must set it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gateway-clusterspec-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["lakehouse.allodium.dev"]
+    resources: ["clusterspecs"]
+    resourceNames: [{{ $clusterSpecName | quote }}]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gateway-clusterspec-reader
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gateway-clusterspec-reader
+subjects:
+  - kind: ServiceAccount
+    name: gateway
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}
