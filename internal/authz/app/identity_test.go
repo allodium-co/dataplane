@@ -388,8 +388,8 @@ func TestIdentitySyncEmptySubject(t *testing.T) {
 // The principal holds the catalog admin principal role exactly while the
 // user holds the platform's catalog admin role: assigned when the token's
 // roles name it, revoked when they do not, beside the groups' roles and with
-// every revocation before any assignment. A token with no roles at all, a
-// notebook kernel's, leaves the role as it is.
+// every revocation before any assignment. Any token but a workspace
+// session's, a notebook kernel's, leaves the role as it is.
 func TestIdentitySyncCatalogAdmin(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -398,13 +398,13 @@ func TestIdentitySyncCatalogAdmin(t *testing.T) {
 		wantWrites []string
 		wantRoles  []string
 	}{
-		{name: "holder is assigned the role", id: Identity{CatalogAdmin: true, HasRoles: true},
+		{name: "holder is assigned the role", id: Identity{CatalogAdmin: true, WorkspaceSession: true},
 			wantWrites: []string{"AssignRole user-42 catalog:admin"}, wantRoles: []string{"catalog:admin"}},
 		{name: "holder that has it is left alone", id: Identity{CatalogAdmin: true}, assigned: []string{"catalog:admin"},
 			wantRoles: []string{"catalog:admin"}},
-		{name: "non-holder loses the role", id: Identity{HasRoles: true}, assigned: []string{"catalog:admin"},
+		{name: "non-holder loses the role", id: Identity{WorkspaceSession: true}, assigned: []string{"catalog:admin"},
 			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
-		{name: "non-holder without it is left alone", id: Identity{HasRoles: true}},
+		{name: "non-holder without it is left alone", id: Identity{WorkspaceSession: true}},
 		{name: "a token without roles keeps the role", id: Identity{Groups: []string{"analysts"}}, assigned: []string{"analysts", "catalog:admin"},
 			wantRoles: []string{"analysts", "catalog:admin"}},
 		{name: "a token without roles assigns nothing", id: Identity{Groups: []string{"analysts"}},
@@ -412,7 +412,7 @@ func TestIdentitySyncCatalogAdmin(t *testing.T) {
 		{name: "holder with groups revokes first", id: Identity{Groups: []string{"analysts"}, CatalogAdmin: true}, assigned: []string{"engineers"},
 			wantWrites: []string{"RevokeRole user-42 engineers", "AssignRole user-42 analysts", "AssignRole user-42 catalog:admin"},
 			wantRoles:  []string{"analysts", "catalog:admin"}},
-		{name: "non-holder with groups revokes first", id: Identity{Groups: []string{"analysts"}, HasRoles: true}, assigned: []string{"engineers", "catalog:admin"},
+		{name: "non-holder with groups revokes first", id: Identity{Groups: []string{"analysts"}, WorkspaceSession: true}, assigned: []string{"engineers", "catalog:admin"},
 			wantWrites: []string{"RevokeRole user-42 engineers", "RevokeRole user-42 catalog:admin", "AssignRole user-42 analysts"},
 			wantRoles:  []string{"analysts"}},
 		{name: "unmanaged roles stay as they are", id: Identity{CatalogAdmin: true}, assigned: []string{"service_admin"},
@@ -452,14 +452,14 @@ func TestIdentitySyncGroupNeverDecidesCatalogAdmin(t *testing.T) {
 			wantWrites: []string{"AssignRole user-42 analysts"}, wantRoles: []string{"analysts"}},
 		{name: "a group of the role's name keeps nothing", id: Identity{Groups: []string{"catalog:admin"}}, assigned: []string{"catalog:admin"},
 			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
-		{name: "a group of the role's name, with roles, keeps nothing", id: Identity{Groups: []string{"catalog:admin"}, HasRoles: true}, assigned: []string{"catalog:admin"},
+		{name: "a group of the role's name, in a session, keeps nothing", id: Identity{Groups: []string{"catalog:admin"}, WorkspaceSession: true}, assigned: []string{"catalog:admin"},
 			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
 		{name: "marked role, group of its name, grants nothing", marked: true, id: Identity{Groups: []string{"catalog:admin"}}},
 		{name: "marked role, holder, is assigned once", marked: true, id: Identity{CatalogAdmin: true},
 			wantWrites: []string{"AssignRole user-42 catalog:admin"}, wantRoles: []string{"catalog:admin"}},
 		{name: "marked role, holder that has it, keeps it", marked: true, id: Identity{CatalogAdmin: true}, assigned: []string{"catalog:admin"},
 			wantRoles: []string{"catalog:admin"}},
-		{name: "marked role, non-holder, is revoked once", marked: true, id: Identity{HasRoles: true}, assigned: []string{"catalog:admin"},
+		{name: "marked role, non-holder, is revoked once", marked: true, id: Identity{WorkspaceSession: true}, assigned: []string{"catalog:admin"},
 			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
 	}
 	for _, tc := range cases {
@@ -856,10 +856,12 @@ func TestIdentitySyncConcurrentCatalogAdminSerialize(t *testing.T) {
 		errs := make(chan error, 2)
 
 		go func() {
-			errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, CatalogAdmin: true, HasRoles: true})
+			errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, CatalogAdmin: true, WorkspaceSession: true})
 		}()
 		synctest.Wait() // the leader is inside EnsurePrincipal
-		go func() { errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, HasRoles: true}) }()
+		go func() {
+			errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, WorkspaceSession: true})
+		}()
 		synctest.Wait()
 		wantCalls(t, store.takeCalls(), "EnsurePrincipal user-42")
 		close(store.block)
@@ -877,10 +879,10 @@ func TestIdentitySyncConcurrentCatalogAdminSerialize(t *testing.T) {
 	})
 }
 
-// A kernel's token carries no roles and so leaves the catalog admin role as
-// it is. A token that does carry roles, without that one, arriving while the
-// kernel's sync runs with the same groups, must not share its result: it
-// waits, then revokes the role.
+// A kernel's token is no workspace session's and so leaves the catalog
+// admin role as it is. A workspace session's token without that role,
+// arriving while the kernel's sync runs with the same groups, must not share
+// its result: it waits, then revokes the role.
 func TestIdentitySyncRoleBearingTokenDoesNotShareKernelSync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newFakeStore("analysts")
@@ -893,7 +895,7 @@ func TestIdentitySyncRoleBearingTokenDoesNotShareKernelSync(t *testing.T) {
 		go func() { errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}}) }()
 		synctest.Wait() // the kernel's sync is inside EnsurePrincipal
 		go func() {
-			errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, HasRoles: true})
+			errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, WorkspaceSession: true})
 		}()
 		synctest.Wait()
 		wantCalls(t, store.takeCalls(), "EnsurePrincipal user-42")

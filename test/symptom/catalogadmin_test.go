@@ -402,7 +402,7 @@ func wantStatus(t *testing.T, what string, got, want int) {
 func TestCatalogAdminRoleMakesItsHolderTheCatalogAdmin(t *testing.T) {
 	g := newCatalogAdminGateway(t)
 
-	alice := g.signIn(t, "alice", []string{"compute:user", catalogAdminRole}, nil)
+	alice := g.signIn(t, "alice", []string{"workspace:viewer", "compute:user", catalogAdminRole}, nil)
 	g.browseCatalog(t, alice)
 	if !g.polaris.holdsCatalogAdmin("alice") {
 		t.Fatal("Alice holds catalog:admin and her principal lacks the catalog:admin principal role after a catalog request, so Polaris refuses her token")
@@ -410,7 +410,7 @@ func TestCatalogAdminRoleMakesItsHolderTheCatalogAdmin(t *testing.T) {
 	wantStatus(t, "the groups list, for Alice holding catalog:admin,", g.callGroups(t, alice, http.MethodGet, ""), http.StatusOK)
 	wantStatus(t, "creating a group's role, for Alice holding catalog:admin,", g.callGroups(t, alice, http.MethodPost, `{"name":"analysts"}`), http.StatusCreated)
 
-	alice = g.signIn(t, "alice", []string{"compute:user"}, nil)
+	alice = g.signIn(t, "alice", []string{"workspace:viewer", "compute:user"}, nil)
 	g.browseCatalog(t, alice)
 	if g.polaris.holdsCatalogAdmin("alice") {
 		t.Fatal("Alice signed in again without catalog:admin and her principal still holds the catalog:admin principal role after a catalog request")
@@ -419,20 +419,23 @@ func TestCatalogAdminRoleMakesItsHolderTheCatalogAdmin(t *testing.T) {
 }
 
 // Symptom: Alice holds catalog:admin and runs a notebook beside the Access
-// pages. Her kernel's tokens carry her groups but no roles at all. A kernel
-// request must not take the catalog admin role from her principal, or Polaris
-// refuses her browser's next request, whose token asks for it. The control:
+// pages. Her kernel's tokens carry her groups and at most a compute role,
+// never her other roles. A kernel request must not take the catalog admin
+// role from her principal, or Polaris refuses her browser's next request,
+// whose token asks for it. The control:
 // a kernel token naming a group called catalog:admin takes away an
 // assignment, since Polaris would read that group as asking for the role.
 func TestCatalogAdminRoleSurvivesHerNotebook(t *testing.T) {
 	g := newCatalogAdminGateway(t)
 
-	browser := g.signIn(t, "alice", []string{"compute:user", catalogAdminRole}, nil)
+	browser := g.signIn(t, "alice", []string{"workspace:viewer", "compute:user", catalogAdminRole}, nil)
 	g.browseCatalog(t, browser)
-	kernel := g.signIn(t, "alice", nil, []string{"analysts"})
-	g.browseCatalog(t, kernel)
-	if !g.polaris.holdsCatalogAdmin("alice") {
-		t.Fatal("Alice's notebook kernel sent a catalog request and her principal lost the catalog:admin principal role, so Polaris refuses her browser's next request")
+	for _, roles := range [][]string{nil, {"compute:user"}} {
+		kernel := g.signIn(t, "alice", roles, []string{"analysts"})
+		g.browseCatalog(t, kernel)
+		if !g.polaris.holdsCatalogAdmin("alice") {
+			t.Fatalf("Alice's notebook kernel (roles %q) sent a catalog request and her principal lost the catalog:admin principal role, so Polaris refuses her browser's next request", roles)
+		}
 	}
 	wantStatus(t, "the groups list, for Alice's browser after her kernel's request,", g.callGroups(t, browser, http.MethodGet, ""), http.StatusOK)
 
@@ -448,7 +451,7 @@ func TestCatalogAdminRoleSurvivesHerNotebook(t *testing.T) {
 func TestCatalogAdminRoleIsNotGrantedToOthers(t *testing.T) {
 	g := newCatalogAdminGateway(t)
 
-	bob := g.signIn(t, "bob", []string{"compute:user"}, []string{"analysts"})
+	bob := g.signIn(t, "bob", []string{"workspace:viewer", "compute:user"}, []string{"analysts"})
 	g.browseCatalog(t, bob)
 
 	wantStatus(t, "the groups list, for Bob,", g.callGroups(t, bob, http.MethodGet, ""), http.StatusForbidden)
@@ -464,7 +467,7 @@ func TestCatalogAdminRoleIsNotGrantedToOthers(t *testing.T) {
 func TestCatalogAdminGroupNameGrantsNothing(t *testing.T) {
 	g := newCatalogAdminGateway(t)
 
-	carol := g.signIn(t, "carol", []string{"compute:user"}, []string{catalogAdminRole})
+	carol := g.signIn(t, "carol", []string{"workspace:viewer", "compute:user"}, []string{catalogAdminRole})
 	g.browseCatalog(t, carol)
 
 	if g.polaris.holdsCatalogAdmin("carol") {

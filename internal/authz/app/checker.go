@@ -245,7 +245,9 @@ func (c *Checker) syncIdentity(ctx context.Context, req domain.Request, token do
 	if token.Subject == "" {
 		return domain.NewError(domain.ReasonTokenMalformed, "access token has no sub to name the catalog principal")
 	}
-	if err := c.identity.Sync(ctx, token.Subject, Identity{Groups: token.Groups, CatalogAdmin: token.CatalogAdmin(), HasRoles: len(token.Roles) > 0}); err != nil {
+	if err := c.identity.Sync(ctx, token.Subject, Identity{
+		Groups: token.Groups, CatalogAdmin: token.CatalogAdmin(), WorkspaceSession: token.HasAnyRole(domain.WorkspaceViewerRole),
+	}); err != nil {
 		return c.portFailed(ctx, domain.ReasonIdentitySyncUnavailable, "catalog identity sync is unavailable", err)
 	}
 	return nil

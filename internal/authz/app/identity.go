@@ -104,11 +104,13 @@ type Identity struct {
 	// CatalogAdminPrincipalRole. It comes from that claim alone, never from
 	// Groups.
 	CatalogAdmin bool
-	// HasRoles is whether the token's allodium_roles claim holds any value.
-	// A token without one says nothing about the catalog admin role: a
-	// notebook kernel's tokens carry groups but never roles, while every
-	// token a signed-in user's workspace session holds carries at least one.
-	HasRoles bool
+	// WorkspaceSession is whether the token is a signed-in user's workspace
+	// token, whose roles are the user's whole set: its allodium_roles names
+	// the workspace viewer role, which every such token carries. Only such a
+	// token's lack of the catalog admin role says the user has lost it. A
+	// notebook kernel's token carries at most a compute role, and so says
+	// nothing about the catalog admin role either way.
+	WorkspaceSession bool
 }
 
 // DefaultIdentitySyncTTL is how long a principal is trusted to exist, and the
@@ -126,11 +128,11 @@ const maxIdentitySyncEntries = 10_000
 // every group that passes ValidGroupName such a role. It also makes the
 // principal hold CatalogAdminPrincipalRole exactly while the user holds the
 // platform's catalog admin role: assigned when the token's roles name it,
-// revoked when the token carries roles without it. A token that carries no
-// roles, as a notebook kernel's never does, leaves the assignment as it is:
-// it requests no catalog admin role from Polaris, so the assignment is not
-// active on its requests, and revoking would break the same user's
-// concurrent browser requests, whose tokens do request it. The one exception
+// revoked when a workspace session's token lacks it. Any other token, a
+// notebook kernel's, leaves the assignment as it is: it requests no catalog
+// admin role from Polaris, so the assignment is not active on its requests,
+// and revoking would break the same user's concurrent browser requests,
+// whose tokens do request it. The one exception
 // is a token whose groups name CatalogAdminPrincipalRole, which Polaris reads
 // as a request for it: that revokes, so a group of that name can never
 // activate an assignment its member no longer holds. That role is never
@@ -544,8 +546,8 @@ func difference(a, b map[string]bool) []string {
 
 // catalogAdminWanted reports whether id's principal should hold
 // CatalogAdminPrincipalRole, and whether id decides that at all. Roles that
-// name the catalog admin role want it; roles without it do not. With no
-// roles, only a group named like the role decides, against it: Polaris reads
+// name the catalog admin role want it; a workspace session's roles without
+// it do not. Otherwise only a group named like the role decides, against it: Polaris reads
 // that group as a request for the role, which must not find a stale
 // assignment. id.Groups is read unfiltered, since ValidGroupName rejects that
 // name and Polaris's filter passes it.
@@ -553,7 +555,7 @@ func catalogAdminWanted(id Identity) (want, decided bool) {
 	switch {
 	case id.CatalogAdmin:
 		return true, true
-	case id.HasRoles:
+	case id.WorkspaceSession:
 		return false, true
 	case slices.Contains(id.Groups, CatalogAdminPrincipalRole):
 		return false, true
@@ -562,11 +564,11 @@ func catalogAdminWanted(id Identity) (want, decided bool) {
 }
 
 // identityHash identifies an Identity: groupsHash of its groups, prefixed
-// with whether it carries roles and holds the catalog admin role. Two
+// with whether it is a workspace session's and holds the catalog admin role. Two
 // identities that differ only in those hash apart, so concurrent syncs of
 // them never share a result.
 func identityHash(id Identity) string {
-	return fmt.Sprintf("roles=%t,catalog-admin=%t:%s", id.HasRoles, id.CatalogAdmin, groupsHash(id.Groups))
+	return fmt.Sprintf("session=%t,catalog-admin=%t:%s", id.WorkspaceSession, id.CatalogAdmin, groupsHash(id.Groups))
 }
 
 // groupsHash identifies a group set: a SHA-256 of the sorted, de-duplicated

@@ -776,7 +776,7 @@ func TestCheckIdentitySync(t *testing.T) {
 			s:         scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", []string{"catalog:admin"})},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42"}},
 		{name: "warehouse statement assigns the catalog admin role",
-			s:         scenario{token: setClaim("allodium_roles", []string{"catalog:admin"})},
+			s:         scenario{token: setClaim("allodium_roles", []string{"compute:user", "catalog:admin"})},
 			wantCalls: []string{"EnsurePrincipal user-42", "ManagedRoles", "AssignedRoles user-42", "AssignRole user-42 catalog:admin"}},
 		{name: "catalog host GET syncs too",
 			s:         onMethod(scenario{host: catalogHost, path: catalogWritePath, token: setClaim("groups", []string{"analysts"})}, "GET"),

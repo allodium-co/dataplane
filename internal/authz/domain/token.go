@@ -183,6 +183,13 @@ func (t AccessToken) MonitorsQueries() bool {
 	return t.HasAnyRole(ComputeMonitorRole, ComputeManagerRole, WorkspaceAdminRole)
 }
 
+// WorkspaceViewerRole is the allodium_roles value every signed-in user's
+// workspace token carries: the control plane issues a data-plane token only
+// to a session holding it, and every workspace role includes it. A notebook
+// kernel's token never carries it, so it marks a token whose roles are the
+// user's whole set.
+const WorkspaceViewerRole = "workspace:viewer"
+
 // CatalogAdminRole is the allodium_roles value that makes the caller the
 // catalog's administrator, in the platform's area:level role names.
 const CatalogAdminRole = "catalog:admin"
