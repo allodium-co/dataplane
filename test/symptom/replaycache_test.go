@@ -103,7 +103,8 @@ type browser struct {
 	token string
 }
 
-// signIn is a user signing in to the workspace as sub, with a fresh key.
+// signIn is a user signing in to the workspace as sub, with a fresh key and
+// the compute:user role, so the warehouse admits their statements.
 func (g *replayGateway) signIn(t *testing.T, sub string) browser {
 	t.Helper()
 	b := browser{key: newP256(t)}
@@ -114,7 +115,8 @@ func (g *replayGateway) signIn(t *testing.T, sub string) browser {
 	b.token = signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: g.issuer, KeyID: catalogIssuerKID}}, nil, map[string]any{
 		"iss": catalogIssuer, "sub": sub, "aud": catalogAudience, "typ": "DPoP",
 		"iat": g.now.Unix(), "exp": g.now.Add(15 * time.Minute).Unix(),
-		"cnf": map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
+		"cnf":            map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
+		"allodium_roles": []string{"compute:user"},
 	})
 	return b
 }

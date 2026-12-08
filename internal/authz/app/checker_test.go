@@ -204,7 +204,8 @@ func (s scenario) build(t *testing.T) domain.Request {
 	tc := map[string]any{
 		"iss": issuer, "sub": "user-42", "aud": audience,
 		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "typ": "DPoP",
-		"cnf": map[string]any{"jkt": jkt(t, k.browser)},
+		"cnf":            map[string]any{"jkt": jkt(t, k.browser)},
+		"allodium_roles": []string{domain.ComputeUserRole},
 	}
 	if s.token != nil {
 		s.token(tc)
@@ -985,6 +986,90 @@ func TestCheckCatalogWriteGuardAfterVerify(t *testing.T) {
 
 	if d.Status != 401 || d.Reason != domain.ReasonTokenIssuer || d.Cause != "" {
 		t.Fatalf("decision = %+v, want deny 401 token_issuer", d)
+	}
+}
+
+// --- compute role ---
+
+// withRoles sets the token's allodium_roles; nil removes the claim.
+func withRoles(roles []string) func(map[string]any) {
+	return func(c map[string]any) {
+		if roles == nil {
+			delete(c, "allodium_roles")
+			return
+		}
+		c["allodium_roles"] = roles
+	}
+}
+
+// A warehouse request is refused with a 403 and no challenge unless the
+// token's allodium_roles names compute:user, compute:manager or
+// workspace:admin, and the refusal reaches neither the catalog guards nor
+// the identity sync. The catalog host takes a token without any compute
+// role.
+func TestCheckComputeRole(t *testing.T) {
+	cases := []struct {
+		name    string
+		s       scenario
+		refused bool
+	}{
+		{name: "compute:user", s: scenario{token: withRoles([]string{domain.ComputeUserRole})}},
+		{name: "compute:manager", s: scenario{token: withRoles([]string{domain.ComputeManagerRole})}},
+		{name: "workspace:admin", s: scenario{token: withRoles([]string{domain.WorkspaceAdminRole})}},
+		{name: "no role claim", s: scenario{token: withRoles(nil)}, refused: true},
+		{name: "workspace:viewer", s: scenario{token: withRoles([]string{"workspace:viewer"})}, refused: true},
+		{name: "compute:monitor", s: scenario{token: withRoles([]string{domain.ComputeMonitorRole})}, refused: true},
+		{name: "the legacy admin name", s: scenario{token: withRoles([]string{"workspace_admin"})}, refused: true},
+		{name: "a result page without a role", s: onMethod(scenario{token: withRoles(nil)}, "GET"), refused: true},
+		{name: "a marked catalog write to a warehouse host without a role",
+			s: func() scenario { s := tableCommit(host, addSnapshotBody, true); s.token = withRoles(nil); return s }(), refused: true},
+		{name: "catalog host without a role", s: scenario{host: catalogHost, path: catalogWritePath, token: withRoles(nil)}},
+		{name: "catalog host GET without a role", s: onMethod(scenario{host: catalogHost, path: catalogTablePath, token: withRoles(nil)}, "GET")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			rs := &fakeReplay{}
+			req := tc.s.build(t)
+
+			d := newSyncingChecker(t, store, rs, &bytes.Buffer{}).Check(context.Background(), req)
+
+			synced := len(store.takeCalls()) > 0
+			if !tc.refused {
+				assertAllowed(t, d, req)
+				return
+			}
+			if d.Allow || d.Status != 403 || d.Reason != domain.ReasonComputeRoleRequired || d.Cause != "" ||
+				d.WWWAuthenticate != "" || d.SetHeaders != nil || d.RemoveHeaders != nil {
+				t.Fatalf("decision = %+v, want deny 403 compute_role_required without a challenge", d)
+			}
+			if synced {
+				t.Fatal("a request refused for its role synced the catalog identity")
+			}
+			if len(rs.keys) == 0 {
+				t.Fatal("the role was decided before the proof was claimed")
+			}
+		})
+	}
+}
+
+// The role is checked only once the credentials verify: a warehouse request
+// without a compute role and without valid credentials is challenged for
+// credentials, and learns nothing about roles.
+func TestCheckComputeRoleAfterVerify(t *testing.T) {
+	for name, s := range map[string]scenario{
+		"wrong issuer": {token: func(c map[string]any) {
+			delete(c, "allodium_roles")
+			c["iss"] = "https://evil.example.com"
+		}},
+		"no proof": {token: withRoles(nil), req: func(r *domain.Request) { r.DPoP = "" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newTestChecker(t, &fakeKeys{set: keySet()}, &fakeReplay{}).Check(context.Background(), s.build(t))
+			if d.Status != 401 || d.Reason == domain.ReasonComputeRoleRequired || d.WWWAuthenticate == "" {
+				t.Fatalf("decision = %+v, want a 401 credential challenge", d)
+			}
+		})
 	}
 }
 

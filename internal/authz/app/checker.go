@@ -128,10 +128,7 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 // see checkMachine. Without it, Basic is just another scheme the DPoP path
 // refuses.
 //
-// A catalog write must also pass the catalog write guard and, when it is a
-// table rename, the rename guard. Both run after the credentials verify, so
-// they say nothing to a caller who has none, and before the identity sync,
-// so a refused write never touches Polaris.
+// Once the credentials verify, the request must pass admit.
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
 	if domain.IsToolRequest(req) {
 		return c.checkTool(ctx, req)
@@ -141,18 +138,31 @@ func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision
 	}
 	token, err := c.verify(ctx, req)
 	if err == nil {
-		err = c.guardCatalogWrite(req)
-	}
-	if err == nil {
-		err = c.guardRename(ctx, req)
-	}
-	if err == nil {
-		err = c.syncIdentity(ctx, req, token)
+		err = c.admit(ctx, req, token)
 	}
 	if err != nil {
 		return domain.DenyError(err, c.cfg)
 	}
 	return domain.Allow(token)
+}
+
+// admit runs the checks on a browser request whose credentials verified. A
+// request to a warehouse host must carry a compute role; a catalog write
+// must pass the catalog write guard and, when it is a table rename, the
+// rename guard. All of them run after the credentials verify, so they say
+// nothing to a caller who has none, and before the identity sync, so a
+// refused request never touches Polaris.
+func (c *Checker) admit(ctx context.Context, req domain.Request, token domain.AccessToken) error {
+	if err := domain.CheckComputeRole(req, token); err != nil {
+		return err
+	}
+	if err := c.guardCatalogWrite(req); err != nil {
+		return err
+	}
+	if err := c.guardRename(ctx, req); err != nil {
+		return err
+	}
+	return c.syncIdentity(ctx, req, token)
 }
 
 // guardCatalogWrite applies domain.CheckCatalogWrite to a request bound for

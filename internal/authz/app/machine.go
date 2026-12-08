@@ -133,12 +133,17 @@ func (c *Checker) RevokeMachineClient(clientID string) {
 }
 
 // checkMachine decides a Basic request. Once its token is in hand it is
-// allowed exactly as a browser request is: Trino gets the token as a Bearer
-// and as the extra credential, the impersonation headers are stripped, and a
-// statement submission syncs the token's principal first. Every refusal is
-// the same 401, every outage the same 503; see domain.DenyMachine.
+// held to the same compute role as a browser's, with no allowance for being
+// a machine's, and then allowed exactly as a browser request is: Trino gets
+// the token as a Bearer and as the extra credential, the impersonation
+// headers are stripped, and a statement submission syncs the token's
+// principal first. Every refusal is the same 401, every outage the same 503;
+// see domain.DenyMachine.
 func (c *Checker) checkMachine(ctx context.Context, req domain.Request) domain.Decision {
 	token, err := c.machineToken(ctx, req)
+	if err == nil {
+		err = domain.CheckComputeRole(req, token)
+	}
 	if err == nil {
 		err = c.syncIdentity(ctx, req, token)
 	}

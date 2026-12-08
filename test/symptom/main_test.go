@@ -1,8 +1,9 @@
 // Package symptom holds tests written from what a user or the control plane
 // would see go wrong, run through the agent's real wiring against a real
 // Kubernetes API server (k8stest) with the chart's CRDs installed, and a fake
-// control plane on the other end of the gRPC stream where one is needed. None
-// needs a cluster or the shared stack. Each stays in the suite as the
+// control plane on the other end of the gRPC stream where one is needed, and
+// a real Postgres (pgtest) where a test reads a store. None needs a cluster
+// or the shared stack. Each stays in the suite as the
 // regression test for its symptom. They live in one package so the whole
 // suite shares one API server per run.
 package symptom
@@ -10,16 +11,28 @@ package symptom
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/allodium-co/dataplane/internal/k8stest"
+	"github.com/allodium-co/dataplane/internal/pgtest"
 	"github.com/allodium-co/dataplane/internal/reconciler"
 )
 
+// TestMain runs the suite on one API server and, for the tests that read
+// a store, one Postgres server, stopping both once the tests have run. A
+// Postgres left running fails the run as an API server left running does.
 func TestMain(m *testing.M) {
-	os.Exit(k8stest.Main(m))
+	code := k8stest.Main(m)
+	if err := pgtest.Stop(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
 }
 
 // specName is the ClusterSpec CR the agent reconciles, as the chart names it.

@@ -164,6 +164,9 @@ const (
 	// ReasonRuleStoreUnavailable is a table rename that could not be decided
 	// because the rule store could not say which tables have access rules.
 	ReasonRuleStoreUnavailable Reason = "rule_store_unavailable"
+	// ReasonComputeRoleRequired is a request to a warehouse host whose token
+	// names no role that lets its holder run queries; see CheckComputeRole.
+	ReasonComputeRoleRequired Reason = "compute_role_required"
 )
 
 // HTTP statuses a Decision carries. Plain ints keep net/http out of the domain.
@@ -182,13 +185,16 @@ const (
 // refusal is a 403 without a challenge: tool hosts take no DPoP credential.
 // A refused catalog write is a 403 without a challenge too: its credentials
 // verified, and no other credential would make the write acceptable; so is
-// a rename refused for the access rules on its tables. A subject over its
-// replay quota is a 429 and a warming replay store a 503, neither with a
-// challenge: the credentials are fine, and the client is to wait out the
-// Retry-After and send a fresh proof.
+// a rename refused for the access rules on its tables, and a warehouse
+// request whose token names no compute role, which no other credential the
+// client holds would change. A subject over its replay quota is a 429 and a
+// warming replay store a 503, neither with a challenge: the credentials are
+// fine, and the client is to wait out the Retry-After and send a fresh
+// proof.
 func (r Reason) Status() int {
 	switch r {
-	case ReasonOriginMismatch, ReasonToolAccessDenied, ReasonCatalogWriteRefused, ReasonProtectedTableRename:
+	case ReasonOriginMismatch, ReasonToolAccessDenied, ReasonCatalogWriteRefused, ReasonProtectedTableRename,
+		ReasonComputeRoleRequired:
 		return statusForbidden
 	case ReasonReplayQuotaExceeded:
 		return statusTooManyRequests

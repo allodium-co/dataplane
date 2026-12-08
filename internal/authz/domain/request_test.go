@@ -65,6 +65,7 @@ func TestDeny(t *testing.T) {
 		{reason: ReasonCatalogWriteRefused, status: 403},
 		{reason: ReasonProtectedTableRename, status: 403},
 		{reason: ReasonRuleStoreUnavailable, status: 503},
+		{reason: ReasonComputeRoleRequired, status: 403},
 		{reason: ReasonMissingToken, status: 401, challenge: `DPoP algs="ES256"`},
 		{reason: ReasonBadAuthScheme, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},
 		{reason: ReasonTokenExpired, status: 401, challenge: `DPoP algs="ES256", error="invalid_token"`},

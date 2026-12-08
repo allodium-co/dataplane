@@ -307,6 +307,80 @@ func TestVerifyAccessTokenRoles(t *testing.T) {
 	}
 }
 
+// The compute predicates read allodium_roles alone, exactly: Use is
+// compute:user, compute:manager or workspace:admin; Monitor is
+// compute:monitor, compute:manager or workspace:admin. The legacy admin name
+// grants neither.
+func TestAccessTokenComputeRoles(t *testing.T) {
+	cases := []struct {
+		name           string
+		roles          []string
+		uses, monitors bool
+	}{
+		{name: "absent"},
+		{name: "empty", roles: []string{}},
+		{name: "compute:user", roles: []string{ComputeUserRole}, uses: true},
+		{name: "compute:manager", roles: []string{ComputeManagerRole}, uses: true, monitors: true},
+		{name: "compute:monitor", roles: []string{ComputeMonitorRole}, monitors: true},
+		{name: "workspace:admin", roles: []string{WorkspaceAdminRole}, uses: true, monitors: true},
+		{name: "user and monitor", roles: []string{ComputeUserRole, ComputeMonitorRole}, uses: true, monitors: true},
+		{name: "among others", roles: []string{"workspace:viewer", ComputeUserRole}, uses: true},
+		{name: "workspace:viewer", roles: []string{"workspace:viewer"}},
+		{name: "legacy admin name", roles: []string{"workspace_admin"}},
+		{name: "near misses", roles: []string{"Compute:User", "compute:Monitor", "compute:", "compute:managers", "compute"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tok := AccessToken{Roles: tc.roles}
+			if got := tok.UsesCompute(); got != tc.uses {
+				t.Errorf("UsesCompute() = %v, want %v", got, tc.uses)
+			}
+			if got := tok.MonitorsQueries(); got != tc.monitors {
+				t.Errorf("MonitorsQueries() = %v, want %v", got, tc.monitors)
+			}
+		})
+	}
+}
+
+func TestAccessTokenHasAnyRole(t *testing.T) {
+	tok := AccessToken{Roles: []string{"a", "b"}}
+	for _, tc := range []struct {
+		roles []string
+		want  bool
+	}{
+		{roles: []string{"a"}, want: true},
+		{roles: []string{"x", "b"}, want: true},
+		{roles: []string{"x"}},
+		{roles: []string{"A"}},
+		{},
+	} {
+		if got := tok.HasAnyRole(tc.roles...); got != tc.want {
+			t.Errorf("HasAnyRole(%q) = %v, want %v", tc.roles, got, tc.want)
+		}
+	}
+	if (AccessToken{}).HasAnyRole("a") {
+		t.Error("a token without roles has one")
+	}
+}
+
+// A compute role anywhere but allodium_roles grants nothing.
+func TestVerifyAccessTokenComputeRolesOnlyFromAllodiumRoles(t *testing.T) {
+	all := []string{ComputeUserRole, ComputeManagerRole, ComputeMonitorRole, WorkspaceAdminRole}
+	for name, edit := range map[string]func(map[string]any){
+		"realm_access": func(c map[string]any) { c["realm_access"] = map[string]any{"roles": all} },
+		"groups":       func(c map[string]any) { c["groups"] = all },
+		"scope":        func(c map[string]any) { c["scope"] = "compute:user compute:manager compute:monitor" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := VerifyAccessToken(newToken(t, edit), testKeySet(), testConfig(), testNow)
+			wantReason(t, err, "")
+			if got.UsesCompute() || got.MonitorsQueries() {
+				t.Fatalf("roles in %s granted UsesCompute=%v MonitorsQueries=%v", name, got.UsesCompute(), got.MonitorsQueries())
+			}
+		})
+	}
+}
+
 // preferred_username is a display name: kept when it is a string, and
 // dropped, never refusing the token, when it is anything else.
 func TestVerifyAccessTokenPreferredUsername(t *testing.T) {

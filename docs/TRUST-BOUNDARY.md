@@ -74,17 +74,23 @@ the control plane relays is the one that issues the workspace its access
 token, and that token is useless without a key the browser generated and
 can't export. Query text is your data too. Query history lives in the
 data plane's query log: kept in your data plane, under the retention you
-set, and readable by each user for their own queries and by your workspace
-admins for everyone's. The workspace reads it straight from the data plane,
+set, and readable by each user for their own queries and, for everyone's,
+by the users whose `allodium_roles` names `compute:monitor`,
+`compute:manager` or `workspace:admin`. The workspace reads it straight from the data plane,
 at `query-log.<domain>` behind the gateway; the control plane never relays
 or stores it. The SQL editor keeps its worksheets, and for now its own
 copy of the history, in the browser's local storage. Every link into the
 editor hands it a query through the browser's session storage, never in a
 URL. Trino keeps recent queries in the coordinator's memory, in your
 cluster. The live view of a warehouse's
-running queries is visible to any user of the workspace, while the history
-is not: there each user reads only their own queries, and only a workspace
-admin reads everyone's. Every finished query is recorded, by an OpenTelemetry
+running queries is visible to every user who may reach the warehouse, and
+the gateway forwards a request to a warehouse only when its token's
+`allodium_roles` names `compute:user`, `compute:manager` or
+`workspace:admin`; any other user is refused with a 403, while the catalog
+and the query history stay open to them. The history is narrower than the
+live view: there each user reads only their own queries, and only a user
+whose `allodium_roles` names `compute:monitor`, `compute:manager` or
+`workspace:admin` reads everyone's. Every finished query is recorded, by an OpenTelemetry
 Collector in your data plane, as one log record carrying the query text,
 user, warehouse, timings, status, error, row and byte counts and the tables
 read and written, never results, and kept in a database of its own in your
@@ -203,7 +209,7 @@ nothing else; CORS admits the workspace's origin alone, with credentials
 off. The reader verifies the forwarded token again against the issuer's
 keys and decides from the token alone whose queries it may return: the
 caller's own, matched on the token's subject, or every user's when the token's `allodium_roles` claim names
-`workspace:admin`. No filter, cursor or header widens that, and every page
+`compute:monitor`, `compute:manager` or `workspace:admin`. No filter, cursor or header widens that, and every page
 is bounded in size and time span. NetworkPolicies isolate the reader's pods:
 only the gateway's pods may reach it, and it may reach only Postgres, the
 cluster DNS and, for the issuer's key set, the control plane's endpoint
@@ -212,8 +218,8 @@ URL, so your ingress controller's access log, in your cluster, can record
 it; the gateway and the reader log neither it nor any query text. The agent renders the gateway's route
 to it, as it renders every route, but never calls it and never receives a
 record: no query history crosses its connection to the control plane.
-The role is a realm role, so an admin of one workspace reads the
-history of every workspace of the tenant.
+These are realm roles, so a role that shows a user everyone's history in
+one workspace shows it to them in every workspace of the tenant.
 
 With warehouse authentication on, which the Terraform module always sets
 up, a warehouse runs each query as the user its token names, and no one else.
@@ -1128,8 +1134,13 @@ realm writes them.
   catalog grants apply. Membership of your `catalog_admin_group` makes the
   user catalog admin. You choose the group's name; the realm decides who is
   in it.
-- **`allodium_roles`** naming `workspace:admin` lets the user read every
-  user's query history, in every workspace of the tenant.
+- **`allodium_roles`** naming `compute:user`, `compute:manager` or
+  `workspace:admin` lets the user reach a warehouse: the gateway refuses
+  every request to a warehouse host from a token naming none of them,
+  whether a browser or a machine client sends it. Naming `compute:monitor`,
+  `compute:manager` or `workspace:admin` lets the user read every user's
+  query history, in every workspace of the tenant. `compute:monitor` alone
+  does not let the user reach a warehouse.
 
 ### What a compromised control plane could do
 
