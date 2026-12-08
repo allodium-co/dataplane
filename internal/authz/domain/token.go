@@ -136,17 +136,11 @@ func (r *rolesClaim) UnmarshalJSON(b []byte) error {
 // admin of the workspace, in the platform's area:level role names.
 const WorkspaceAdminRole = "workspace:admin"
 
-// LegacyWorkspaceAdminRole is the name WorkspaceAdminRole replaces. A
-// control plane that still issues it must keep its admins, so it is
-// accepted beside the new name until no issuer emits it.
-const LegacyWorkspaceAdminRole = "workspace_admin"
-
 // WorkspaceAdmin reports whether the token's allodium_roles claim names
-// WorkspaceAdminRole or LegacyWorkspaceAdminRole, exactly. It is the only
-// thing that does: realm_access, groups and anything else a request carries
-// never make the caller an admin.
+// WorkspaceAdminRole, exactly. It is the only thing that does: realm_access,
+// groups and anything else a request carries never make the caller an admin.
 func (t AccessToken) WorkspaceAdmin() bool {
-	return slices.Contains(t.Roles, WorkspaceAdminRole) || slices.Contains(t.Roles, LegacyWorkspaceAdminRole)
+	return slices.Contains(t.Roles, WorkspaceAdminRole)
 }
 
 // noSubject stands in for the sub of a token that has none. Every such
@@ -388,8 +382,8 @@ func (c tokenClaims) validateIssued(p MachinePolicy, now time.Time) error {
 // validateMachine checks that the token is one minted for clientID and
 // nothing more. A key binding means the issuer took the token for a
 // browser's. The workspace admin role is never granted to a machine client,
-// so a token naming it, under any name WorkspaceAdmin accepts, is refused
-// rather than allowed to administer the workspace from a script.
+// so a token naming it is refused rather than allowed to administer the
+// workspace from a script.
 func (c tokenClaims) validateMachine(clientID string) error {
 	switch {
 	case c.jkt() != "":

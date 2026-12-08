@@ -97,7 +97,6 @@ def ok(label: str, result) -> None:
 print(f"\nPrincipal roles:")
 ok("account_admin",  post("/api/management/v1/principal-roles", {"principalRole": {"name": "account_admin"}}))
 ok("metastore_admin", post("/api/management/v1/principal-roles", {"principalRole": {"name": "metastore_admin"}}))
-ok("workspace_admin", post("/api/management/v1/principal-roles", {"principalRole": {"name": "workspace_admin"}}))
 
 # ---------------------------------------------------------------------------
 # Catalog roles on the lakehouse catalog
@@ -163,7 +162,6 @@ print("""
 Principal roles (assign to Polaris principals / Keycloak users):
   account_admin   — full platform + catalog control
   metastore_admin — catalog structure + grants
-  workspace_admin — compute only (no catalog role)
 
 Catalog roles (grant directly to principals or principal roles):
   catalog_admin   — CATALOG_MANAGE_ACCESS + CATALOG_MANAGE_CONTENT
