@@ -250,7 +250,11 @@ verify-agent-rbac:
 #   front of a Spark Connect cluster started by the agent's own executor:
 #   a valid tenant token reaches Spark Connect; no token, a malformed,
 #   tampered, expired, alg:none, wrong-issuer, wrong-audience or foreign-key
-#   token is refused by the auth-proxy. Code on the driver cannot read other
+#   token is refused by the auth-proxy. It also requires spark:user or
+#   workspace:admin in the token's allodium_roles claim and answers
+#   PermissionDenied otherwise (no claim, empty, not an array, or only
+#   compute:user, compute:manager or the legacy workspace_admin); a token
+#   with either role gets through. Code on the driver cannot read other
 #   users' tokens: nothing listens on Envoy's admin port inside the driver
 #   pod, the Spark container sees no Envoy hot-restart socket, and the
 #   caller's token never reaches the upstream (a copy of the driver's

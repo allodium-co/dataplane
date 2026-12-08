@@ -139,7 +139,9 @@ Python process on the driver. Code running there can read the Spark
 principal's credential and act as that principal, which shares nothing
 between users that Spark doesn't already (see below). That code never sees
 the tokens of the cluster's users: the driver's auth-proxy verifies each
-caller's token and removes it before the request reaches Spark Connect, and
+caller's token, refuses one whose `allodium_roles` names neither
+`spark:user` nor `workspace:admin`, and removes it before the request
+reaches Spark Connect, and
 it runs with no admin interface and no hot-restart socket, through which
 code in the pod could stop it and take over its port. Spark Connect itself
 knows a caller only by the user name the client chose, so the auth-proxy's
@@ -1145,6 +1147,13 @@ realm writes them.
   `compute:manager` or `workspace:admin` lets the user read every user's
   query history, in every workspace of the tenant. `compute:monitor` alone
   does not let the user reach a warehouse.
+- **`allodium_roles`** naming `spark:user` or `workspace:admin` lets the
+  user use a Spark cluster: the driver's auth-proxy refuses a verified
+  token naming neither with `PermissionDenied`, before the request reaches
+  Spark Connect. `compute:manager` does not include it, because a Spark
+  cluster reads all of the tenant's data whatever the catalog grants. A
+  notebook kernel's token carries no Spark role (at most `compute:user`),
+  so code in a tool cannot use a Spark cluster as its owner.
 
 ### What a compromised control plane could do
 
