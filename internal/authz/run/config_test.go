@@ -517,7 +517,7 @@ func TestLoadConfigKernelIdPErrors(t *testing.T) {
 				delete(env, "AUTHZ_KERNEL_TOKEN_ENDPOINT")
 				env["AUTHZ_JWKS_CA_FILE"] = "/ca.crt"
 			},
-			want: []string{"AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI or AUTHZ_KERNEL_TOKEN_ENDPOINT"},
+			want: []string{"AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI, AUTHZ_KERNEL_TOKEN_ENDPOINT or AUTHZ_MACHINE_TOKEN_ENDPOINT"},
 		},
 		{
 			name: "plain http token endpoint",
@@ -1278,5 +1278,243 @@ func TestLoadConfigSparkErrors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+const (
+	testMachineKeyFile       = "/etc/authz/machine-key/key-frobozz.pem"                                            //nolint:gosec // a mount path, not a credential value
+	testMachineTokenEndpoint = "http://keycloak.acme-dataplane.svc:8080/realms/acme/protocol/openid-connect/token" //nolint:gosec // an endpoint URL, not a credential value
+)
+
+// machineEnv is baseEnv with machine access fully configured, as the chart
+// renders it, inside a pod.
+func machineEnv() map[string]string {
+	env := baseEnv()
+	env["AUTHZ_MACHINE_WAREHOUSE_DOMAIN"] = " warehouses.acme.example.com "
+	env["AUTHZ_MACHINE_KEY_FILE"] = testMachineKeyFile
+	env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = testMachineTokenEndpoint
+	env["AUTHZ_CLUSTER_SPEC_NAMESPACE"] = "acme-compute"
+	env["AUTHZ_CLUSTER_SPEC_NAME"] = "allodium"
+	env["KUBERNETES_SERVICE_HOST"] = "10.96.0.1"
+	env["KUBERNETES_SERVICE_PORT"] = "443"
+	return env
+}
+
+func TestLoadConfigMachine(t *testing.T) {
+	t.Run("none set disables it", func(t *testing.T) {
+		env := baseEnv()
+		env["KUBERNETES_SERVICE_HOST"] = "10.96.0.1"
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Machine.Enabled() || cfg.Machine != (MachineConfig{}) {
+			t.Fatalf("machine = %+v, want zero", cfg.Machine)
+		}
+	})
+	t.Run("all set enable it", func(t *testing.T) {
+		cfg, err := LoadConfig(getenvFrom(machineEnv()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := MachineConfig{ //nolint:gosec // a mount path and an endpoint, not credential values
+			WarehouseDomain:      "warehouses.acme.example.com",
+			KeyFile:              testMachineKeyFile,
+			TokenEndpoint:        testMachineTokenEndpoint,
+			ClusterSpecNamespace: "acme-compute",
+			ClusterSpecName:      "allodium",
+			APIServer:            testKubernetesAPIBase,
+			APICAFile:            "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+			APITokenFile:         "/var/run/secrets/kubernetes.io/serviceaccount/token",
+		}
+		if cfg.Machine != want || !cfg.Machine.Enabled() {
+			t.Fatalf("machine = %+v, want %+v", cfg.Machine, want)
+		}
+	})
+	t.Run("beside the rule bundle, on the same API server", func(t *testing.T) {
+		env := ruleBundleEnv()
+		maps.Copy(env, machineEnv())
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil || !cfg.Machine.Enabled() || !cfg.RuleBundle.Enabled() || cfg.Machine.APIServer != cfg.RuleBundle.APIServer {
+			t.Fatalf("machine = %+v, rule bundle = %+v, %v", cfg.Machine, cfg.RuleBundle, err)
+		}
+	})
+	t.Run("the CA file is used for the token endpoint with static keys", func(t *testing.T) {
+		env := machineEnv()
+		env["AUTHZ_JWKS_CA_FILE"] = "/etc/authz/ca/ca.crt"
+		cfg, err := LoadConfig(getenvFrom(env))
+		if err != nil || cfg.JWKSCAFile != "/etc/authz/ca/ca.crt" {
+			t.Fatalf("ca = %q, %v", cfg.JWKSCAFile, err)
+		}
+	})
+	t.Run("an https token endpoint and a dotted name", func(t *testing.T) {
+		env := machineEnv()
+		env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = "https://idp.acme.example.com/realms/acme/protocol/openid-connect/token"
+		env["AUTHZ_CLUSTER_SPEC_NAME"] = "allodium.v1"
+		if _, err := LoadConfig(getenvFrom(env)); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestLoadConfigMachineErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		edit func(env map[string]string)
+		want []string
+	}{
+		{
+			name: "only the domain",
+			edit: func(env map[string]string) {
+				for _, k := range machineVars[1:] {
+					delete(env, k)
+				}
+			},
+			want: []string{"machine access needs AUTHZ_MACHINE_WAREHOUSE_DOMAIN, AUTHZ_MACHINE_KEY_FILE, AUTHZ_MACHINE_TOKEN_ENDPOINT, " +
+				"AUTHZ_CLUSTER_SPEC_NAMESPACE, AUTHZ_CLUSTER_SPEC_NAME together; missing AUTHZ_MACHINE_KEY_FILE, " +
+				"AUTHZ_MACHINE_TOKEN_ENDPOINT, AUTHZ_CLUSTER_SPEC_NAMESPACE, AUTHZ_CLUSTER_SPEC_NAME"},
+		},
+		{name: "no key file", edit: func(env map[string]string) { delete(env, "AUTHZ_MACHINE_KEY_FILE") }, want: []string{"missing AUTHZ_MACHINE_KEY_FILE"}},
+		{name: "a blank token endpoint", edit: func(env map[string]string) { env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = " " }, want: []string{"missing AUTHZ_MACHINE_TOKEN_ENDPOINT"}},
+		{name: "no namespace", edit: func(env map[string]string) { delete(env, "AUTHZ_CLUSTER_SPEC_NAMESPACE") }, want: []string{"missing AUTHZ_CLUSTER_SPEC_NAMESPACE"}},
+		{name: "no name", edit: func(env map[string]string) { delete(env, "AUTHZ_CLUSTER_SPEC_NAME") }, want: []string{"missing AUTHZ_CLUSTER_SPEC_NAME"}},
+		{
+			name: "a domain with a port",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_WAREHOUSE_DOMAIN"] = "warehouses.acme.example.com:443" },
+			want: []string{"AUTHZ_MACHINE_WAREHOUSE_DOMAIN:", "lower-case DNS name without a port"},
+		},
+		{
+			name: "an upper-case domain",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_WAREHOUSE_DOMAIN"] = "Warehouses.acme.example.com" },
+			want: []string{"AUTHZ_MACHINE_WAREHOUSE_DOMAIN:"},
+		},
+		{
+			name: "a URL for a domain",
+			edit: func(env map[string]string) {
+				env["AUTHZ_MACHINE_WAREHOUSE_DOMAIN"] = "https://warehouses.acme.example.com"
+			},
+			want: []string{"AUTHZ_MACHINE_WAREHOUSE_DOMAIN:"},
+		},
+		{
+			name: "a token endpoint without a scheme",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = "keycloak/realms/acme/token" },
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must be an absolute http:// or https:// URL with a host"},
+		},
+		{
+			name: "a token endpoint on another scheme",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = "ftp://keycloak/token" },
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must be an absolute"},
+		},
+		{
+			name: "a token endpoint with user info",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = "https://gw:secret@keycloak/token" },
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must not carry user info"},
+		},
+		{
+			name: "a token endpoint with a query",
+			edit: func(env map[string]string) {
+				env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = testMachineTokenEndpoint + "?secret=1"
+			},
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must not carry a query or a fragment"},
+		},
+		{
+			name: "a token endpoint with an empty query",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = testMachineTokenEndpoint + "?" },
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must not carry a query or a fragment"},
+		},
+		{
+			name: "a token endpoint with a fragment",
+			edit: func(env map[string]string) {
+				env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = testMachineTokenEndpoint + "#secret"
+			},
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must not carry a query or a fragment"},
+		},
+		{
+			name: "a token endpoint that does not parse",
+			edit: func(env map[string]string) { env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = "https://gw:secret@keycloak/%zz" },
+			want: []string{"AUTHZ_MACHINE_TOKEN_ENDPOINT: must be an absolute"},
+		},
+		{
+			name: "an upper-case namespace",
+			edit: func(env map[string]string) { env["AUTHZ_CLUSTER_SPEC_NAMESPACE"] = "Acme" },
+			want: []string{`AUTHZ_CLUSTER_SPEC_NAMESPACE: "Acme" is not a Kubernetes namespace name`},
+		},
+		{
+			name: "a dotted namespace",
+			edit: func(env map[string]string) { env["AUTHZ_CLUSTER_SPEC_NAMESPACE"] = "acme.compute" },
+			want: []string{"AUTHZ_CLUSTER_SPEC_NAMESPACE:"},
+		},
+		{
+			name: "a namespace past 63 characters",
+			edit: func(env map[string]string) { env["AUTHZ_CLUSTER_SPEC_NAMESPACE"] = strings.Repeat("a", 64) },
+			want: []string{"AUTHZ_CLUSTER_SPEC_NAMESPACE:"},
+		},
+		{
+			name: "a name with a slash",
+			edit: func(env map[string]string) { env["AUTHZ_CLUSTER_SPEC_NAME"] = "allodium/status" },
+			want: []string{`AUTHZ_CLUSTER_SPEC_NAME: "allodium/status" is not a Kubernetes object name`},
+		},
+		{
+			name: "a name past 253 characters",
+			edit: func(env map[string]string) { env["AUTHZ_CLUSTER_SPEC_NAME"] = strings.Repeat("a", 254) },
+			want: []string{"AUTHZ_CLUSTER_SPEC_NAME:"},
+		},
+		{
+			name: "outside a pod",
+			edit: func(env map[string]string) {
+				delete(env, "KUBERNETES_SERVICE_HOST")
+				delete(env, "KUBERNETES_SERVICE_PORT")
+			},
+			want: []string{"machine access watches the ClusterSpec's service accounts with the Kubernetes API, and needs " +
+				"KUBERNETES_SERVICE_HOST, KUBERNETES_SERVICE_PORT, which every pod has; missing KUBERNETES_SERVICE_HOST, KUBERNETES_SERVICE_PORT"},
+		},
+		{
+			name: "every problem at once",
+			edit: func(env map[string]string) {
+				env["AUTHZ_MACHINE_WAREHOUSE_DOMAIN"] = "-bad-"
+				env["AUTHZ_MACHINE_TOKEN_ENDPOINT"] = "keycloak"
+				env["AUTHZ_CLUSTER_SPEC_NAMESPACE"] = "_"
+				env["AUTHZ_CLUSTER_SPEC_NAME"] = "_"
+				delete(env, "AUTHZ_ISSUER")
+			},
+			want: []string{
+				"AUTHZ_MACHINE_WAREHOUSE_DOMAIN:", "AUTHZ_MACHINE_TOKEN_ENDPOINT:", "AUTHZ_CLUSTER_SPEC_NAMESPACE:",
+				"AUTHZ_CLUSTER_SPEC_NAME:", "AUTHZ_ISSUER is required",
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := machineEnv()
+			tc.edit(env)
+			_, err := LoadConfig(getenvFrom(env))
+			if err == nil {
+				t.Fatal("LoadConfig succeeded")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("error %q does not contain %q", err, w)
+				}
+			}
+			if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "frobozz") {
+				t.Errorf("error %q quotes the token endpoint or names the key file's path", err)
+			}
+		})
+	}
+}
+
+// The names Kubernetes accepts for a namespace and a ClusterSpec are
+// accepted.
+func TestLoadConfigMachineAcceptsKubernetesNames(t *testing.T) {
+	for _, tc := range []struct{ namespace, name string }{
+		{"a", "b"},
+		{"ns-1", "spec.with.dots"},
+		{strings.Repeat("a", 63), strings.Repeat("b", 253)},
+	} {
+		env := machineEnv()
+		env["AUTHZ_CLUSTER_SPEC_NAMESPACE"], env["AUTHZ_CLUSTER_SPEC_NAME"] = tc.namespace, tc.name
+		if _, err := LoadConfig(getenvFrom(env)); err != nil {
+			t.Errorf("%q/%q: %v", tc.namespace, tc.name, err)
+		}
 	}
 }

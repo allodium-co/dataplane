@@ -3,10 +3,11 @@
 // behind the ext_authz gRPC server, serves health probes and, with the
 // catalog identity sync, the catalog list and the IdP groups and, when
 // configured, the rules API for a catalog's row filters and column masks,
-// the tool session activity and the Spark admission the agent reads and,
-// when configured, the tool pods' route to the IdP's token endpoint and the rule bundle the
-// warehouses' policy sidecars enforce. It is the testable body of
-// cmd/authz, which go test never executes.
+// the tool session activity, the Spark admission and the machine-access
+// status the agent reads and, when configured, the tool pods' route to the
+// IdP's token endpoint, the rule bundle the warehouses' policy sidecars
+// enforce and machine clients' Basic credentials on warehouse hosts. It is
+// the testable body of cmd/authz, which go test never executes.
 package run
 
 import (
@@ -27,6 +28,7 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
 	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
+	"github.com/allodium-co/dataplane/internal/authz/machine"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/rulebundle"
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
@@ -67,7 +69,7 @@ type Config struct {
 	JWKSJSON string
 	// JWKSCAFile is an optional PEM bundle added to the system roots for
 	// the JWKSURI fetch and, the IdP being the same, for the kernel IdP
-	// route's token requests.
+	// route's and the machine path's token requests.
 	JWKSCAFile string
 
 	ValkeyAddr     string
@@ -105,6 +107,53 @@ type Config struct {
 	// written. It is always read: the agent's Spark admission needs it
 	// whether or not the rules API runs.
 	Spark SparkConfig
+
+	// Machine takes machine clients' Basic credentials on warehouse hosts;
+	// its zero value disables it, and every Basic request is refused.
+	Machine MachineConfig
+}
+
+// machineVars must be set together to take machine clients' Basic
+// credentials.
+var machineVars = []string{
+	"AUTHZ_MACHINE_WAREHOUSE_DOMAIN", "AUTHZ_MACHINE_KEY_FILE", "AUTHZ_MACHINE_TOKEN_ENDPOINT",
+	"AUTHZ_CLUSTER_SPEC_NAMESPACE", "AUTHZ_CLUSTER_SPEC_NAME",
+}
+
+// MachineConfig enables the machine path: clients such as dbt, JDBC drivers
+// and BI tools send a service account's client ID and secret as Basic
+// credentials to a warehouse host, the gateway checks them against the
+// service accounts in desired state, and forwards the request with a token
+// it mints for that account. Set all of machineVars, or none.
+type MachineConfig struct {
+	// WarehouseDomain is the domain the warehouse hosts wh-<id>.<domain> are
+	// under, a lower-case DNS name without a port. Basic credentials are
+	// taken on those hosts and no other.
+	WarehouseDomain string
+	// KeyFile is the PEM file of the EC P-256 key the gateway signs its
+	// client assertions to the IdP with. It is read once, at start-up.
+	KeyFile string
+	// TokenEndpoint is the IdP realm's token endpoint, where the tokens are
+	// minted: the same IdP whose keys verify browser tokens.
+	TokenEndpoint string
+	// ClusterSpecNamespace and ClusterSpecName locate the ClusterSpec the
+	// agent writes desired state into, whose service accounts are watched.
+	ClusterSpecNamespace string
+	ClusterSpecName      string
+
+	// APIServer is the Kubernetes API's base URL, from kubernetesVars. The
+	// watch dials it after start-up and is never waited for.
+	APIServer string
+	// APICAFile and APITokenFile are the verifier's own ServiceAccount
+	// mount, at the kubelet's standard paths.
+	APICAFile    string
+	APITokenFile string
+}
+
+// Enabled reports whether machine clients' Basic credentials are taken.
+func (c MachineConfig) Enabled() bool {
+	return c.WarehouseDomain != "" && c.KeyFile != "" && c.TokenEndpoint != "" &&
+		c.ClusterSpecNamespace != "" && c.ClusterSpecName != ""
 }
 
 // retiredSparkKeyVars must be set together to check that the object store
@@ -138,7 +187,8 @@ var ruleBundleVars = []string{
 }
 
 // kubernetesVars are what the kubelet sets in every pod to reach the API
-// server; the rule bundle reviews warehouses' tokens there.
+// server; the rule bundle reviews warehouses' tokens there, and the machine
+// path watches the ClusterSpec's service accounts.
 var kubernetesVars = []string{"KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"}
 
 // RuleBundleConfig enables the rule bundle the warehouses' OPA sidecars
@@ -306,6 +356,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Rules:          l.rules(),
 		RuleBundle:     l.ruleBundle(),
 		Spark:          l.spark(),
+		Machine:        l.machine(),
 	}
 	l.check(validateKeySource(cfg))
 	l.check(validateRulesNeedSync(cfg))
@@ -322,8 +373,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 }
 
 // validateKeySource requires exactly one key source, an https jwks_uri, and
-// a CA bundle only where it is used: the jwks_uri fetch or the kernel IdP
-// route.
+// a CA bundle only where it is used: the jwks_uri fetch, the kernel IdP
+// route or the machine path's token requests.
 func validateKeySource(cfg Config) error {
 	switch {
 	case cfg.JWKSURI != "" && cfg.JWKSJSON != "":
@@ -331,7 +382,7 @@ func validateKeySource(cfg Config) error {
 	case cfg.JWKSURI == "" && cfg.JWKSJSON == "":
 		return errors.New("one of AUTHZ_JWKS_URI and AUTHZ_JWKS_JSON is required")
 	case caFileUnused(cfg):
-		return errors.New("AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI or AUTHZ_KERNEL_TOKEN_ENDPOINT")
+		return errors.New("AUTHZ_JWKS_CA_FILE is only used with AUTHZ_JWKS_URI, AUTHZ_KERNEL_TOKEN_ENDPOINT or AUTHZ_MACHINE_TOKEN_ENDPOINT")
 	case cfg.JWKSURI != "":
 		return wrap("AUTHZ_JWKS_URI", jwks.ValidateURI(cfg.JWKSURI))
 	default:
@@ -352,7 +403,7 @@ func validateRulesNeedSync(cfg Config) error {
 // caFileUnused reports whether a CA bundle is set that nothing fetches
 // through.
 func caFileUnused(cfg Config) bool {
-	return cfg.JWKSCAFile != "" && cfg.JWKSURI == "" && !cfg.KernelIdP.Enabled()
+	return cfg.JWKSCAFile != "" && cfg.JWKSURI == "" && !cfg.KernelIdP.Enabled() && !cfg.Machine.Enabled()
 }
 
 // identitySync reads the catalog identity sync settings: all of
@@ -518,7 +569,7 @@ func (l *loader) ruleBundle() RuleBundleConfig {
 		SaltKeyFile:    l.get("AUTHZ_RULE_BUNDLE_SALT_KEY_FILE"),
 		Audience:       l.get("AUTHZ_RULE_BUNDLE_AUDIENCE"),
 		ServiceAccount: l.get("AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT"),
-		APIServer:      l.apiServer(),
+		APIServer:      l.apiServer("the rule bundle reviews warehouses' tokens"),
 		APICAFile:      rulebundle.DefaultAPICAFile,
 		APITokenFile:   rulebundle.DefaultAPITokenFile,
 	}
@@ -526,6 +577,71 @@ func (l *loader) ruleBundle() RuleBundleConfig {
 	l.noControl("AUTHZ_RULE_BUNDLE_AUDIENCE", c.Audience, "an audience")
 	l.check(wrap("AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT", validateServiceAccount(c.ServiceAccount)))
 	return c
+}
+
+// machine reads the machine path's settings: all of machineVars, or none.
+// No error quotes the token endpoint, which could carry user info, or names
+// the key file's path.
+func (l *loader) machine() MachineConfig {
+	missing := l.missing(machineVars)
+	switch {
+	case len(missing) == len(machineVars):
+		return MachineConfig{}
+	case len(missing) > 0:
+		l.check(fmt.Errorf("machine access needs %s together; missing %s",
+			strings.Join(machineVars, ", "), strings.Join(missing, ", ")))
+		return MachineConfig{}
+	}
+	c := MachineConfig{
+		WarehouseDomain:      l.get("AUTHZ_MACHINE_WAREHOUSE_DOMAIN"),
+		KeyFile:              l.get("AUTHZ_MACHINE_KEY_FILE"),
+		TokenEndpoint:        l.get("AUTHZ_MACHINE_TOKEN_ENDPOINT"),
+		ClusterSpecNamespace: l.get("AUTHZ_CLUSTER_SPEC_NAMESPACE"),
+		ClusterSpecName:      l.get("AUTHZ_CLUSTER_SPEC_NAME"),
+		APIServer:            l.apiServer("machine access watches the ClusterSpec's service accounts"),
+		APICAFile:            rulebundle.DefaultAPICAFile,
+		APITokenFile:         rulebundle.DefaultAPITokenFile,
+	}
+	l.check(wrap("AUTHZ_MACHINE_WAREHOUSE_DOMAIN", validateWarehouseDomain(c.WarehouseDomain)))
+	l.check(wrap("AUTHZ_MACHINE_TOKEN_ENDPOINT", validateMachineTokenEndpoint(c.TokenEndpoint)))
+	if !namespaceName.MatchString(c.ClusterSpecNamespace) {
+		l.check(fmt.Errorf("AUTHZ_CLUSTER_SPEC_NAMESPACE: %q is not a Kubernetes namespace name: a DNS label of at most 63 lower-case letters, digits and '-'", c.ClusterSpecNamespace))
+	}
+	if !objectName.MatchString(c.ClusterSpecName) || len(c.ClusterSpecName) > maxSubdomainLen {
+		l.check(fmt.Errorf("AUTHZ_CLUSTER_SPEC_NAME: %q is not a Kubernetes object name: a DNS subdomain of at most 253 lower-case letters, digits, '-' and '.'", c.ClusterSpecName))
+	}
+	return c
+}
+
+// validateWarehouseDomain applies the checker's own domain rule, so a bad
+// domain is reported with every other problem at load time instead of on
+// its own once wiring starts. A zero Checker and backends that are never
+// asked suffice: EnableMachineAccess checks the domain before anything else
+// and dials nothing.
+func validateWarehouseDomain(domain string) error {
+	var probe app.Checker
+	return probe.EnableMachineAccess(app.MachineAccess{
+		WarehouseDomain: domain,
+		Credentials:     machine.NewAccounts(nil, nil),
+		Tokens:          new(machine.KeycloakTokens),
+	})
+}
+
+// validateMachineTokenEndpoint accepts what the token source does: an
+// absolute http(s) URL without user info, which would be sent as a
+// credential, and without query or fragment, which have no place in the
+// client assertion's audience. The error never quotes the value.
+func validateMachineTokenEndpoint(v string) error {
+	u, err := url.Parse(v)
+	switch {
+	case err != nil, u.Scheme != "http" && u.Scheme != "https", u.Host == "":
+		return errors.New("must be an absolute http:// or https:// URL with a host")
+	case u.User != nil:
+		return errors.New("must not carry user info")
+	case u.RawQuery != "" || u.ForceQuery || u.Fragment != "":
+		return errors.New("must not carry a query or a fragment")
+	}
+	return nil
 }
 
 // spark reads the Spark-or-rules switch, Spark's principal and the retired
@@ -629,27 +745,41 @@ func (l *loader) noControl(name, value, what string) {
 }
 
 // apiServer is the Kubernetes API's base URL from kubernetesVars, which the
-// kubelet sets in every pod.
-func (l *loader) apiServer() string {
+// kubelet sets in every pod. use says what needs it, for the error.
+func (l *loader) apiServer(use string) string {
 	if missing := l.missing(kubernetesVars); len(missing) > 0 {
-		l.check(fmt.Errorf("the rule bundle reviews warehouses' tokens with the Kubernetes API, and needs %s, which every pod has; missing %s",
-			strings.Join(kubernetesVars, ", "), strings.Join(missing, ", ")))
+		l.check(fmt.Errorf("%s with the Kubernetes API, and needs %s, which every pod has; missing %s",
+			use, strings.Join(kubernetesVars, ", "), strings.Join(missing, ", ")))
 		return ""
 	}
 	port := l.port("KUBERNETES_SERVICE_PORT", 0)
 	return "https://" + net.JoinHostPort(l.get("KUBERNETES_SERVICE_HOST"), strconv.Itoa(port))
 }
 
-// serviceAccountUser is a ServiceAccount's username: a DNS label namespace
-// and a DNS subdomain name, as Kubernetes names them.
-var serviceAccountUser = regexp.MustCompile(`^system:serviceaccount:([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?):([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$`)
+// dnsLabel and dnsSubdomain are Kubernetes' names for a namespace and for
+// most objects, a ServiceAccount or a custom resource among them. A
+// subdomain is at most maxSubdomainLen long, which the pattern leaves to
+// the caller.
+const (
+	dnsLabel        = `[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?`
+	dnsSubdomain    = `[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*`
+	maxSubdomainLen = 253
+)
+
+var (
+	// serviceAccountUser is a ServiceAccount's username: a DNS label
+	// namespace and a DNS subdomain name.
+	serviceAccountUser = regexp.MustCompile(`^system:serviceaccount:(` + dnsLabel + `):(` + dnsSubdomain + `)$`)
+	namespaceName      = regexp.MustCompile(`^` + dnsLabel + `$`)
+	objectName         = regexp.MustCompile(`^` + dnsSubdomain + `$`)
+)
 
 // validateServiceAccount requires a ServiceAccount's full username, so a
 // bare name, which would match no token, fails at start-up instead of
 // refusing every warehouse.
 func validateServiceAccount(user string) error {
 	m := serviceAccountUser.FindStringSubmatch(user)
-	if m == nil || len(m[3]) > 253 {
+	if m == nil || len(m[3]) > maxSubdomainLen {
 		return fmt.Errorf("%q is not system:serviceaccount:<namespace>:<name>", user)
 	}
 	return nil
