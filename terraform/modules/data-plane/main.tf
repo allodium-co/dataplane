@@ -893,7 +893,8 @@ resource "helm_release" "pl_compute" {
         domain          = var.dataplane_domain
         workspaceOrigin = var.workspace_origin
         ingress = {
-          className = var.ingress_class_name
+          className        = var.ingress_class_name
+          trustedProxyHops = var.ingress_trusted_proxy_hops
         }
         tls = {
           secretName = var.tls.secret_name

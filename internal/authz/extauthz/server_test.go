@@ -123,6 +123,32 @@ func TestCheckMapsRequest(t *testing.T) {
 	}
 }
 
+// The client address is Envoy's source address, the client it derived with
+// the trusted hop count, and the decision log names it. An
+// X-Forwarded-For header is never read: a client writes that one.
+func TestCheckMapsClientAddressAndScheme(t *testing.T) {
+	s, fc, logs := newServer(domain.Decision{Status: 401, Reason: domain.ReasonTokenExpired})
+	req := checkRequest()
+	req.Attributes.Source = &authv3.AttributeContext_Peer{Address: &corev3.Address{
+		Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
+			Address:       "203.0.113.9",
+			PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 0},
+		}},
+	}}
+	headers := req.GetAttributes().GetRequest().GetHttp().GetHeaders()
+	headers["x-forwarded-proto"] = "https"
+	headers["x-forwarded-for"] = "6.6.6.6"
+	if _, err := s.Check(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if fc.got.ClientIP != "203.0.113.9" || fc.got.ForwardedProto != "https" {
+		t.Fatalf("client = %q, scheme = %q; want 203.0.113.9 and https", fc.got.ClientIP, fc.got.ForwardedProto)
+	}
+	if line := logLine(t, logs); line["client_ip"] != "203.0.113.9" {
+		t.Fatalf("log line = %v, want client_ip 203.0.113.9", line)
+	}
+}
+
 func TestCheckAllow(t *testing.T) {
 	s, _, logs := newServer(domain.Decision{
 		Allow:         true,

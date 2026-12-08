@@ -16,14 +16,15 @@ data:
     admin:
       address:
         socket_address: { address: 127.0.0.1, port_value: 9901 }
-    # No client is internal. By default this Envoy treats any RFC1918 address
-    # in X-Forwarded-For as internal and then honours client-sent request
-    # headers such as x-envoy-upstream-rq-timeout-ms and x-envoy-retry-on, so
-    # a browser on a private network could tune timeouts and retries against
-    # the warehouses. An empty internal_address_config does not change that
-    # in this Envoy; this runtime guard does. Envoy still logs
-    # "internal_address_config is not configured" at start, announcing this
-    # behaviour as its coming default.
+    # No client is internal. By default this Envoy treats a client with an
+    # RFC1918 address (the one it takes from X-Forwarded-For, see
+    # use_remote_address below) as internal and then honours client-sent
+    # request headers such as x-envoy-upstream-rq-timeout-ms and
+    # x-envoy-retry-on, so a browser on a private network could tune timeouts
+    # and retries against the warehouses. An empty internal_address_config
+    # does not change that in this Envoy; this runtime guard does. Envoy
+    # still logs "internal_address_config is not configured" at start,
+    # announcing this behaviour as its coming default.
     layered_runtime:
       layers:
         - name: static
@@ -70,12 +71,32 @@ data:
                     normalize_path: true
                     merge_slashes: true
                     path_with_escaped_slashes_action: REJECT_REQUEST
-                    # The ingress is the edge, not Envoy. Envoy keeps the
-                    # X-Forwarded-For and X-Forwarded-Proto the ingress set:
-                    # Trino builds the nextUri it returns from
-                    # X-Forwarded-Proto and Host, and must hand the browser
-                    # https URLs although this hop is plain HTTP.
-                    use_remote_address: false
+                    # Envoy derives the client address itself, trusting
+                    # gateway.ingress.trustedProxyHops proxies in front of
+                    # it. It appends the peer that connected to
+                    # X-Forwarded-For and takes as the client the entry
+                    # that many places before the one it appended, the
+                    # address the outermost trusted proxy saw. That address
+                    # is what the verifier receives as the client and what
+                    # the access log records. Envoy also drops client-sent
+                    # x-envoy-* headers, and with at least one trusted hop
+                    # it keeps the X-Forwarded-Proto the ingress set: Trino
+                    # builds the nextUri it returns from X-Forwarded-Proto
+                    # and Host, and must hand the browser https URLs
+                    # although this hop is plain HTTP. With no trusted hop
+                    # Envoy would overwrite it with http, so the render
+                    # refuses 0 (templates/gateway-validate.yaml).
+                    #
+                    # A hop count cannot tell which peer connected: Envoy
+                    # trusts whatever X-Forwarded-For and X-Forwarded-Proto
+                    # the connecting peer sends. They are the ingress's only
+                    # because, with the lockdown on, nothing but the ingress
+                    # controller's namespace may connect to this port
+                    # (templates/networkpolicies.yaml #6b). Without that
+                    # policy enforced, any pod that reaches this port can
+                    # set the client address and the scheme.
+                    use_remote_address: true
+                    xff_num_trusted_hops: {{ int .Values.gateway.ingress.trustedProxyHops }}
                     rds:
                       route_config_name: warehouses
                       config_source:
@@ -133,8 +154,14 @@ data:
                           # let the verifier check a catalog write's body as
                           # Polaris will read it: it refuses a media type,
                           # encoding or length Polaris's JSON parser might
-                          # read differently from the verifier. Every other
-                          # header stays out of the verifier.
+                          # read differently from the verifier.
+                          # x-forwarded-proto is the scheme the ingress
+                          # received the request on, which Envoy keeps (see
+                          # use_remote_address above). Every other header
+                          # stays out of the verifier: in particular not
+                          # x-forwarded-for, since the verifier takes the
+                          # client address from the source address Envoy
+                          # derived, never from a header a client can write.
                           #
                           # No with_request_body here: a warehouse's SQL
                           # statements must never be buffered to the
@@ -152,6 +179,7 @@ data:
                               - exact: content-type
                               - exact: content-encoding
                               - exact: content-length
+                              - exact: x-forwarded-proto
                           grpc_service:
                             envoy_grpc:
                               cluster_name: authz
@@ -165,6 +193,13 @@ data:
                     # and no path: the Authorization and DPoP headers are
                     # bearer credentials and a query string can carry user
                     # data. The verifier logs the subject of each decision.
+                    # downstream_remote_address is the client address Envoy
+                    # derived from X-Forwarded-For (see use_remote_address
+                    # above); downstream_direct_remote_address is the peer
+                    # that connected, normally the ingress controller. Every
+                    # client showing up as one node or load-balancer address
+                    # means a proxy in front lost the source address, or
+                    # trustedProxyHops is lower than the proxies that append.
                     access_log:
                       - name: envoy.access_loggers.stdout
                         typed_config:
@@ -182,6 +217,7 @@ data:
                               upstream_cluster: "%UPSTREAM_CLUSTER%"
                               upstream_host: "%UPSTREAM_HOST%"
                               downstream_remote_address: "%DOWNSTREAM_REMOTE_ADDRESS%"
+                              downstream_direct_remote_address: "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS%"
         - name: health
           # For the kubelet only: the Service does not expose this port.
           # Answered by Envoy itself, so it reports whether Envoy is up and

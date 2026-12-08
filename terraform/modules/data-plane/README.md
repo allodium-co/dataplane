@@ -143,7 +143,9 @@ filesystem dependency on anything outside itself.
 - An ingress controller that serves `*.<dataplane_domain>` over HTTPS on
   port 443, terminating TLS with the certificate from `tls`, and sets
   `X-Forwarded-Proto: https` on what it forwards to the gateway. No other
-  port is supported. See "Ingress controller" and "Domain and TLS" below.
+  port is supported. The client's source address must survive any load
+  balancer in front of it, or the gateway sees every client as that load
+  balancer. See "Ingress controller" and "Domain and TLS" below.
 - No service-mesh sidecar injection into the compute namespace. Istio and
   Linkerd add labels and volumes to every pod, and the Spark admission policy
   admits only plain executor pods, so injected executors are denied and Spark
@@ -322,6 +324,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `tool_gateway_ca_bundle` | `""` | PEM CA certificate(s) that signed the certificate for `*.<dataplane_domain>` (see `tls`), needed only when it does not chain to a public root (a private or self-signed issuer). Mounted read-only into the tool containers only, where the notebook kernel trusts it for its calls to the gateway. Public certificates only; a private key is refused. Empty: system roots. |
 | `ingress_controller_namespace` | `ingress-nginx` | Namespace your ingress controller's pods run in, e.g. `kube-system` on RKE2. The gateway admits traffic only from it, and tool pods may reach it on 443, so a wrong value drops every browser request. Both rules cover every pod in the namespace, so prefer one that holds only the controller. A DNS-1123 label. See "Ingress controller" below. |
 | `ingress_class_name` | `nginx` | IngressClass of the controller that serves the gateway's wildcard Ingress. The Ingress carries ingress-nginx annotations (timeouts, body size), which another controller ignores and needs equivalents for. A DNS subdomain of at most 253 characters. |
+| `ingress_trusted_proxy_hops` | `1` | Number of proxies in front of the gateway that each append to `X-Forwarded-For`, the ingress controller included: `1` for ingress-nginx alone, `2` for an L7 load balancer that appends in front of a controller that also appends. The gateway takes the client address that many entries back. A whole number from 1 to 10. See "Ingress controller" below. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 | `query_log_exporters` | `{}` | Extra destinations for the query log, as `{ <exporter ID> = <config> }`: each key an OpenTelemetry Collector exporter ID (`type[/name]`, e.g. `splunk_hec/audit`, `otlp_http/siem`) from the contrib distribution, each config passed as given. Add `sending_queue = { enabled = true, storage = "file_storage/queue" }` to queue on disk. No credentials here: reference `query_log_exporter_env` as `$${env:NAME}`. `debug` and `otlp_http/query-log` are refused. Every destination receives your users' query text. See "Query log" below. |
 | `query_log_exporter_env` | `[]` | Environment variables for the Collector, each `{ name, secret_name, secret_key }` read from a Secret you create in the compute namespace, so an exporter's credential never lands in a ConfigMap. |
@@ -1006,7 +1009,41 @@ the module doesn't install one. It needs:
   gateway. Trino builds the `nextUri` it hands the browser, the URL the
   browser fetches each query's next page of results from, from that header;
   without it, the browser is sent `http://` URLs it won't fetch from an
-  `https` page. ingress-nginx sets it by default.
+  `https` page. ingress-nginx sets it by default. The gateway passes it on
+  as it arrives, so it must be the controller's, not the client's.
+- **The client's source address, and the number of proxies that report
+  it.** The gateway takes the client address from `X-Forwarded-For`,
+  `ingress_trusted_proxy_hops` entries back from the peer that connected
+  (default `1`: the ingress controller alone reports the address it
+  received the request from, last in the header, as ingress-nginx does),
+  and records it in its decisions and access
+  log. Count every proxy that appends, the controller included: an L7 load
+  balancer that appends in front of a controller that also appends is `2`.
+  Too low a count records a proxy as every client; too high lets a client
+  choose its own address. The source address must also survive every load
+  balancer up to the controller, or every client appears as a load-balancer
+  or node address (the access log's `downstream_remote_address`, with the
+  connecting peer in `downstream_direct_remote_address`):
+  - An AWS NLB with IP targets needs client IP preservation, or PROXY
+    protocol v2 with the controller configured to read it.
+  - A passthrough `LoadBalancer` Service in front of the controller needs
+    `externalTrafficPolicy: Local`.
+  - An L7 load balancer in front of ingress-nginx needs ingress-nginx's
+    `use-forwarded-headers`, with `proxy-real-ip-cidr` narrowed to the load
+    balancer's addresses: its default, `0.0.0.0/0`, lets any client set
+    `X-Forwarded-For`. ingress-nginx then forwards only the client address
+    it read, so the count stays `1` unless its
+    `compute-full-forwarded-for` is on.
+  - Through AWS PrivateLink every client appears as the NLB.
+
+  The client address and scheme are trustworthy only with the data plane's
+  default-deny policies enforced: the gateway then admits traffic only from
+  `ingress_controller_namespace`, and takes both from whatever connects. A
+  hop count cannot tell the controller from another pod that connects
+  directly, so with the policies off, or on a CNI that doesn't enforce
+  them, any pod that reaches the gateway can set its own client address
+  and scheme. Every pod in that namespace is trusted like the controller
+  (see below).
 - **Its namespace and class**, in `ingress_controller_namespace` (default
   `ingress-nginx`) and `ingress_class_name` (default `nginx`). Under the
   data plane's default-deny policies the gateway admits traffic only from

@@ -166,7 +166,10 @@ networkPolicy:
   # (templates/networkpolicies.yaml #6b), so it must be where the controller
   # pods run, or every request through the Ingress is dropped. Tool session
   # pods may reach this namespace on 443 and nothing else but DNS (#16), so
-  # a wrong value also cuts them off from the gateway.
+  # a wrong value also cuts them off from the gateway. The same admission is
+  # what makes the client address and scheme the gateway passes its verifier
+  # trustworthy: only this namespace connects to Envoy's request port, so
+  # widening it lets another pod set them.
   ingressController:
     namespace: ingress-nginx
   # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
@@ -372,8 +375,25 @@ gateway:
   ingress:
     # IngressClass that serves *.<domain>. The template's nginx annotations
     # assume ingress-nginx, which also sets the X-Forwarded-Proto: https that
-    # Trino needs to hand the browser https URLs.
+    # Trino needs to hand the browser https URLs, and puts the address it
+    # received each request from last in X-Forwarded-For.
     className: nginx
+    # Number of proxies in front of the gateway that each add the address
+    # they received the request from at the end of X-Forwarded-For, the
+    # ingress controller included: 1 for ingress-nginx, which by default
+    # replaces the header with that address; 2 for an L7 load balancer that
+    # appends in front of a controller that also appends.
+    # Envoy takes the client address that many entries back, and passes it
+    # to the verifier and its access log. A whole number from 1 to 10; at
+    # least 1 because Envoy's own hop is plain HTTP, and with no trusted hop
+    # it would replace the ingress's X-Forwarded-Proto: https, which Trino
+    # needs, with http. Too low a count records a proxy as every client; too
+    # high lets a client choose its own address. The count is sound only
+    # while nothing but the ingress controller can connect to the gateway,
+    # which the lockdown enforces (templates/networkpolicies.yaml #6b):
+    # without it, any pod that reaches the gateway can set the client
+    # address and the scheme.
+    trustedProxyHops: 1
     # Extra Ingress annotations, merged over the template's (the nginx
     # timeouts and body size, and the cert-manager issuer). Do not enable
     # nginx CORS here: Envoy answers CORS, and two layers would send

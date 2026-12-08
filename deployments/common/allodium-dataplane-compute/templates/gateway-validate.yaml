@@ -1,9 +1,9 @@
 {{- /*
   Render-time validation of the gateway inputs. This template never emits an
   object: it only fails the render when the values in the `gateway` block
-  could not be served safely, so a bad domain, origin or certificate source
-  is caught at `helm template` / `terraform apply` rather than when the
-  gateway that consumes them is installed.
+  could not be served safely, so a bad domain, origin, certificate source or
+  trusted proxy count is caught at `helm template` / `terraform apply`
+  rather than when the gateway that consumes them is installed.
 
   The checks run only when gateway.domain is set. An empty domain means the
   caller has not configured browser access, and the chart renders exactly
@@ -61,6 +61,21 @@
 {{- if not (has $issuerKind (list "Issuer" "ClusterIssuer")) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.tls.certManager.issuerKind %q must be Issuer or ClusterIssuer." $issuerKind) }}
 {{- end }}
+{{- end }}
+
+{{- /*
+  Envoy takes the client address trustedProxyHops entries back in
+  X-Forwarded-For. At least 1: with no trusted hop Envoy overwrites the
+  ingress's X-Forwarded-Proto with the scheme of its own plain-HTTP hop, and
+  Trino would hand the browser http URLs. Values files reach the template as
+  float64 and --set as int64, so a whole float counts as an integer. No
+  `default` here: it would turn 0 into the default instead of refusing it.
+*/}}
+{{- $ingress := $gw.ingress | default dict }}
+{{- $hops := $ingress.trustedProxyHops }}
+{{- $hopsWhole := or (kindIs "int" $hops) (kindIs "int64" $hops) (and (kindIs "float64" $hops) (eq $hops (floor $hops))) }}
+{{- if or (not $hopsWhole) (lt (int $hops) 1) (gt (int $hops) 10) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.ingress.trustedProxyHops %v must be a whole number from 1 to 10: the number of proxies in front of the gateway that each append to X-Forwarded-For, the ingress controller included (1 for ingress-nginx alone). Envoy takes the client address that many entries back, and with 0 it would overwrite the ingress's X-Forwarded-Proto: https with http." $hops) }}
 {{- end }}
 {{- else }}
 {{- $agent := index .Values "allodium-agent" | default dict }}
