@@ -355,6 +355,8 @@ func TestVerifyMachineToken(t *testing.T) {
 		{name: "marker as a number", mutate: set(MachineMarkerClaim, 1), cause: ReasonMachineMarker},
 		{name: "azp of another client", mutate: set("azp", "other-client"), cause: ReasonMachineAZP},
 		{name: "no azp", mutate: del("azp"), cause: ReasonMachineAZP},
+		{name: "no preferred_username", mutate: del("preferred_username"), cause: ReasonMachineUsername},
+		{name: "empty preferred_username", mutate: set("preferred_username", ""), cause: ReasonMachineUsername},
 		{name: "no sub", mutate: del("sub"), cause: ReasonTokenMalformed},
 		{name: "workspace admin", mutate: set("allodium_roles", []string{"compute:user", WorkspaceAdminRole}), cause: ReasonMachineRole},
 		{name: "roles not an array", mutate: set("allodium_roles", "compute:user"), cause: ReasonTokenMalformed},

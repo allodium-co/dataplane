@@ -49,6 +49,7 @@ const (
 	ReasonMachineMarker         Reason = "machine_marker"
 	ReasonMachineAZP            Reason = "machine_azp"
 	ReasonMachineRole           Reason = "machine_role"
+	ReasonMachineUsername       Reason = "machine_username"
 	ReasonTokenBound            Reason = "token_bound"
 )
 

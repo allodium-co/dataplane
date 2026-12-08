@@ -789,7 +789,8 @@ a warehouse with a service account's client ID and secret, sent as
   workspace's audience, an `azp` naming the client the Basic credential
   named, the hard-coded claim `allodium_machine: true` (a JSON boolean,
   which the control plane's realm configuration must emit for every
-  `svc-*` client), and no workspace admin role. Trino then gets it exactly
+  `svc-*` client), a `preferred_username`, which Trino runs the query as
+  (`service-account-svc-<name>`), and no workspace admin role. Trino then gets it exactly
   as it gets a browser user's token, and the identity sync gives the
   account's subject its Polaris roles from its groups.
 - **The cache is per replica.** A minted token is reused for at most five

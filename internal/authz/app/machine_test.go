@@ -140,7 +140,7 @@ func (f *fakeTokenSource) sign(id MachineIdentity) (string, error) {
 	c := map[string]any{
 		"iss": f.issuer, "sub": machineSub, "aud": audience, "typ": "Bearer",
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
-		"azp": id.ClientID, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
+		"azp": id.ClientID, "preferred_username": "service-account-" + id.ClientID, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
 		"allodium_roles": []string{domain.ComputeUserRole},
 	}
 	f.mu.Lock()
