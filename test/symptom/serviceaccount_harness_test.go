@@ -536,7 +536,8 @@ func (r *saRealm) serviceAccountToken(clientID string) (string, error) {
 	return obj.CompactSerialize()
 }
 
-// signIn is a user signing in to the workspace with a fresh browser key.
+// signIn is a user who may run queries signing in to the workspace with a
+// fresh browser key.
 func (r *saRealm) signIn(t *testing.T) browser {
 	t.Helper()
 	b := browser{key: newP256(t)}
@@ -548,7 +549,8 @@ func (r *saRealm) signIn(t *testing.T) browser {
 	b.token = signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: r.key, KeyID: catalogIssuerKID}}, nil, map[string]any{
 		"iss": catalogIssuer, "sub": catalogUserSub, "aud": catalogAudience, "typ": "DPoP",
 		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
-		"cnf": map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
+		"cnf":            map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
+		"allodium_roles": []string{"compute:user"},
 	})
 	return b
 }

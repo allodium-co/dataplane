@@ -63,6 +63,10 @@ func TestKeycloakContract(t *testing.T) {
 		if !slices.Equal(token.Roles, []string{kcaComputeUser}) {
 			t.Errorf("allodium_roles = %q, want exactly [%q]", token.Roles, kcaComputeUser)
 		}
+		warehouse := domain.Request{Method: "POST", Host: "wh-contract.lakehouse.example", Path: "/v1/statement"}
+		if err := domain.CheckComputeRole(warehouse, token); err != nil {
+			t.Errorf("warehouse role check refused the minted token: %v", err)
+		}
 		if token.Subject == "" {
 			t.Error("token has no sub")
 		}
