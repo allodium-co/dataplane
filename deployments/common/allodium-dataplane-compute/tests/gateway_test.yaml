@@ -2265,9 +2265,9 @@ tests:
           pattern: "encode_raw_headers"
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\s+- exact: content-type\\s+- exact: content-encoding\\s+- exact: content-length\\s+- exact: x-forwarded-proto\\n"
-      # The verifier takes the client address from the source address Envoy
-      # derived; X-Forwarded-For is a header a client writes.
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\s+- exact: content-type\\s+- exact: content-encoding\\s+- exact: content-length\\s+- exact: x-forwarded-proto\\s+- exact: x-envoy-external-address\\n"
+      # The verifier takes the client address from the x-envoy-external-address
+      # Envoy writes; X-Forwarded-For is a list a client starts.
       - notMatchRegex:
           path: data["envoy.yaml"]
           pattern: "(?m)^\\s*- (exact|prefix|suffix|contains|safe_regex): .*x-forwarded-for"

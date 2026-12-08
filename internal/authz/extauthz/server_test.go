@@ -123,21 +123,23 @@ func TestCheckMapsRequest(t *testing.T) {
 	}
 }
 
-// The client address is Envoy's source address, the client it derived with
-// the trusted hop count, and the decision log names it. An
-// X-Forwarded-For header is never read: a client writes that one.
+// The client address is the x-envoy-external-address Envoy writes as the
+// edge, and the decision log names it. Neither the CheckRequest's source
+// address, which is the peer that connected (the ingress controller), nor
+// an X-Forwarded-For header, which a client starts, is read.
 func TestCheckMapsClientAddressAndScheme(t *testing.T) {
 	s, fc, logs := newServer(domain.Decision{Status: 401, Reason: domain.ReasonTokenExpired})
 	req := checkRequest()
 	req.Attributes.Source = &authv3.AttributeContext_Peer{Address: &corev3.Address{
 		Address: &corev3.Address_SocketAddress{SocketAddress: &corev3.SocketAddress{
-			Address:       "203.0.113.9",
-			PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 0},
+			Address:       "10.244.0.5",
+			PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: 41052},
 		}},
 	}}
 	headers := req.GetAttributes().GetRequest().GetHttp().GetHeaders()
+	headers["x-envoy-external-address"] = "203.0.113.9"
 	headers["x-forwarded-proto"] = "https"
-	headers["x-forwarded-for"] = "6.6.6.6"
+	headers["x-forwarded-for"] = "6.6.6.6,203.0.113.9,10.244.0.5"
 	if _, err := s.Check(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}

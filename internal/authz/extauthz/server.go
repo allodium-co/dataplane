@@ -68,7 +68,7 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 		s.logDecision(ctx, d, domain.Request{})
 		return denied(d), nil
 	}
-	r := toDomain(httpReq, req.GetAttributes().GetContextExtensions(), req.GetAttributes().GetSource())
+	r := toDomain(httpReq, req.GetAttributes().GetContextExtensions())
 	d := s.checker.Check(ctx, r)
 	s.logDecision(ctx, d, r)
 	if d.Allow {
@@ -78,11 +78,11 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 }
 
 // toDomain copies what the checker needs: the request's method, host, path,
-// headers and body, the context extensions its route set, and the client
-// address Envoy derived. Envoy lower-cases header names, so the lookups are
-// exact. The extensions come from Envoy's route configuration, never from
-// the client; their keys are the ones the gateway's route renderer writes.
-func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string, src *authv3.AttributeContext_Peer) domain.Request {
+// headers and body, and the context extensions its route set. Envoy
+// lower-cases header names, so the lookups are exact. The extensions come
+// from Envoy's route configuration, never from the client; their keys are
+// the ones the gateway's route renderer writes.
+func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) domain.Request {
 	headers := h.GetHeaders()
 	return domain.Request{
 		Method:          h.GetMethod(),
@@ -115,10 +115,11 @@ func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string, src
 		// Like the tool marks, the catalog guard mark comes from the route
 		// alone. It only ever adds a check.
 		CatalogGuard: ext[gateway.GatewayCatalogGuardKey] != "",
-		// Envoy's source address is the client it derived from
-		// X-Forwarded-For with the trusted hop count, not the direct peer,
-		// so the verifier never reads a client address out of a header.
-		ClientIP:       src.GetAddress().GetSocketAddress().GetAddress(),
+		// Envoy writes x-envoy-external-address itself, as the edge, from
+		// X-Forwarded-For and the trusted hop count, over any copy the
+		// client sent. The CheckRequest's source address is the peer that
+		// connected, the ingress controller, not the client.
+		ClientIP:       headers["x-envoy-external-address"],
 		ForwardedProto: headers["x-forwarded-proto"],
 	}
 }
@@ -137,8 +138,8 @@ func requestBody(h *authv3.AttributeContext_HttpRequest) []byte {
 }
 
 // logDecision writes one line per decision. It names the request by method,
-// host and the client address Envoy derived only: the path can carry a query string with user data or a
-// sign-in code, the Authorization, DPoP and Cookie headers are bearer
+// host and the client address Envoy derived only: the path can carry a
+// query string with user data or a sign-in code, the Authorization, DPoP and Cookie headers are bearer
 // credentials, and the body is user data. cause is the specific reason
 // behind a deliberately vague public one; it never reaches the response.
 func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Request) {
