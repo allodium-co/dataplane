@@ -36,10 +36,12 @@ type gatewayMachineAnswer struct {
 // and merges it. A pod that does not answer is skipped with a warning rather
 // than failing the reading: every pod signs with the keys of the same Secret,
 // so one pod's keys are all of them, and last use is best effort, kept by the
-// control plane at its latest. Only when no pod answers is it an error.
+// control plane at its latest. Only when no pod answers is it an error. A
+// data plane without the gateway has no machine path, so it reads nothing
+// and reports no keys and no use.
 func (e *Executor) GatewayMachineStatus(ctx context.Context) (domain.GatewayMachineStatus, error) {
 	if e.cfg.GatewayActivityPort == 0 {
-		return domain.GatewayMachineStatus{}, errNoGatewayActivityPort
+		return domain.GatewayMachineStatus{}, nil
 	}
 	pods, err := e.listGatewayPods(ctx)
 	if err != nil {

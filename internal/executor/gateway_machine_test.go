@@ -205,8 +205,6 @@ func TestGatewayMachineStatus_Failures(t *testing.T) {
 		setup   func(t *testing.T, f *activityFixture)
 		wantErr string
 	}{
-		{name: "no activity port configured", wantErr: "GATEWAY_ACTIVITY_PORT",
-			setup: func(t *testing.T, f *activityFixture) { f.oneGateway(t, ok); f.e.cfg.GatewayActivityPort = 0 }},
 		{name: "the gateway pods cannot be listed", wantErr: "list gateway pods: boom",
 			setup: func(_ *testing.T, f *activityFixture) {
 				f.k8s.getByPath[activityGatewayPodsPath] = fakeGetResp{err: errors.New("boom")}
@@ -240,6 +238,21 @@ func TestGatewayMachineStatus_Failures(t *testing.T) {
 				t.Fatalf("GatewayMachineStatus = %+v, %v; want an error containing %q", got, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// A data plane without the gateway has no machine path: it reads no pod and
+// reports nothing, without an error to log on every pass.
+func TestGatewayMachineStatus_NoGateway(t *testing.T) {
+	f := newActivityFixture(t)
+	gw := f.oneGateway(t, `{"keys":{"keys":[]},"serviceAccounts":[]}`)
+	f.e.cfg.GatewayActivityPort = 0
+	got, err := f.e.GatewayMachineStatus(context.Background())
+	if err != nil || got.Keys != nil || got.ServiceAccounts != nil {
+		t.Fatalf("GatewayMachineStatus = %+v, %v; want nothing and no error", got, err)
+	}
+	if n := gw.hits.Load(); n != 0 {
+		t.Errorf("the gateway was asked %d times, want none", n)
 	}
 }
 

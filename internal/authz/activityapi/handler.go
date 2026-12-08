@@ -55,8 +55,9 @@ type MachineStatus interface {
 }
 
 // machineJSON is what the agent decodes with the same contract types. With
-// no keys the agent reports none, which tells the control plane that this
-// data plane cannot serve service accounts.
+// no keys the field is left out, and the agent keeps reporting the last keys
+// it read, so a gateway restart does not make the control plane's registered
+// keys flap.
 type machineJSON struct {
 	Keys            *clusterspec.JWKS                  `json:"keys,omitempty"`
 	ServiceAccounts []clusterspec.ServiceAccountStatus `json:"serviceAccounts"`
