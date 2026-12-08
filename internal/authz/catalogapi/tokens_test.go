@@ -109,9 +109,39 @@ func TestVerifierReadsGroups(t *testing.T) {
 					c["groups"] = tc.groups
 				}
 			})
-			got, err := v.Groups(t.Context(), token)
-			if err != nil || strings.Join(got, ",") != tc.want {
-				t.Fatalf("Groups = %v, %v; want %s", got, err, tc.want)
+			got, err := v.AdminClaims(t.Context(), token)
+			if err != nil || strings.Join(got.Groups, ",") != tc.want || got.CatalogAdmin {
+				t.Fatalf("AdminClaims = %+v, %v; want groups %s and no catalog admin", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// The catalog admin role comes from allodium_roles alone, exactly; a group
+// of its name is just a group.
+func TestVerifierReadsCatalogAdmin(t *testing.T) {
+	k := newIssuerKey(t)
+	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
+	tests := []struct {
+		name string
+		edit func(map[string]any)
+		want bool
+	}{
+		{name: "role", edit: func(c map[string]any) { c["allodium_roles"] = []string{"compute:user", "catalog:admin"} }, want: true},
+		{name: "role and groups", edit: func(c map[string]any) {
+			c["allodium_roles"] = []string{"catalog:admin"}
+			c["groups"] = []string{"analysts"}
+		}, want: true},
+		{name: "other roles", edit: func(c map[string]any) { c["allodium_roles"] = []string{"compute:user", "workspace:admin"} }},
+		{name: "role differs in case", edit: func(c map[string]any) { c["allodium_roles"] = []string{"Catalog:Admin"} }},
+		{name: "role as a group", edit: func(c map[string]any) { c["groups"] = []string{"catalog:admin"} }},
+		{name: "no roles", edit: func(map[string]any) {}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := v.AdminClaims(t.Context(), accessToken(t, k, tc.edit))
+			if err != nil || got.CatalogAdmin != tc.want {
+				t.Fatalf("AdminClaims = %+v, %v; want catalog admin %v", got, err, tc.want)
 			}
 		})
 	}
@@ -121,7 +151,10 @@ func TestVerifierRefusesWhatExtAuthzWould(t *testing.T) {
 	k := newIssuerKey(t)
 	other := newIssuerKey(t)
 	v := newTestVerifier(t, staticKeys{set: keySetOf(k)})
-	withGroups := func(c map[string]any) { c["groups"] = []string{"lakehouse-admins"} }
+	withGroups := func(c map[string]any) {
+		c["groups"] = []string{"lakehouse-admins"}
+		c["allodium_roles"] = []string{"catalog:admin"}
+	}
 	tests := map[string]string{
 		"other signer":       accessToken(t, other, withGroups),
 		"other issuer":       accessToken(t, k, func(c map[string]any) { withGroups(c); c["iss"] = "https://evil.example.com" }),
@@ -130,14 +163,15 @@ func TestVerifierRefusesWhatExtAuthzWould(t *testing.T) {
 		"not a DPoP token":   accessToken(t, k, func(c map[string]any) { withGroups(c); c["typ"] = "Bearer" }),
 		"unbound":            accessToken(t, k, func(c map[string]any) { withGroups(c); delete(c, "cnf") }),
 		"malformed groups":   accessToken(t, k, func(c map[string]any) { c["groups"] = map[string]any{"x": 1} }),
+		"malformed roles":    accessToken(t, k, func(c map[string]any) { c["allodium_roles"] = "catalog:admin" }),
 		"unsigned claims":    "eyJhbGciOiJub25lIn0.eyJncm91cHMiOlsibGFrZWhvdXNlLWFkbWlucyJdfQ.",
 		"not a token at all": "admin-token",
 	}
 	for name, token := range tests {
 		t.Run(name, func(t *testing.T) {
-			got, err := v.Groups(t.Context(), token)
-			if !errors.Is(err, ErrInvalidToken) || got != nil {
-				t.Fatalf("Groups = %v, %v; want ErrInvalidToken", got, err)
+			got, err := v.AdminClaims(t.Context(), token)
+			if !errors.Is(err, ErrInvalidToken) || got.Groups != nil || got.CatalogAdmin {
+				t.Fatalf("AdminClaims = %+v, %v; want ErrInvalidToken", got, err)
 			}
 		})
 	}
@@ -225,10 +259,10 @@ func TestVerifierKeySetUnavailable(t *testing.T) {
 	k := newIssuerKey(t)
 	v := newTestVerifier(t, staticKeys{err: errors.New("jwks: fetch: HTTP 503")})
 	token := accessToken(t, k, func(map[string]any) {})
-	_, groupsErr := v.Groups(t.Context(), token)
+	_, adminErr := v.AdminClaims(t.Context(), token)
 	_, subjectErr := v.Subject(t.Context(), token)
 	_, _, identityErr := v.Identity(t.Context(), token)
-	for _, err := range []error{groupsErr, subjectErr, identityErr} {
+	for _, err := range []error{adminErr, subjectErr, identityErr} {
 		if err == nil || errors.Is(err, ErrInvalidToken) || !strings.Contains(err.Error(), "HTTP 503") {
 			t.Fatalf("err = %v, want the key set failure", err)
 		}

@@ -150,7 +150,7 @@ func newTestSync(t *testing.T, store IdentityStore, clock *fakeClock) *IdentityS
 
 func mustSync(t *testing.T, s *IdentitySync, subject string, groups ...string) {
 	t.Helper()
-	if err := s.Sync(context.Background(), subject, groups); err != nil {
+	if err := s.Sync(context.Background(), subject, Identity{Groups: groups}); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 }
@@ -350,7 +350,7 @@ func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
 			store.errs[method] = outage
 			s := newTestSync(t, store, &fakeClock{t: now})
 
-			err := s.Sync(context.Background(), "user-42", []string{"analysts", "marketing"})
+			err := s.Sync(context.Background(), "user-42", Identity{Groups: []string{"analysts", "marketing"}})
 			if !errors.Is(err, outage) {
 				t.Fatalf("Sync error = %v, want the store's error wrapped", err)
 			}
@@ -377,10 +377,129 @@ func TestIdentitySyncPolarisUnavailableFailsClosed(t *testing.T) {
 func TestIdentitySyncEmptySubject(t *testing.T) {
 	store := newFakeStore("analysts")
 	s := newTestSync(t, store, &fakeClock{t: now})
-	if err := s.Sync(context.Background(), "", []string{"analysts"}); err == nil {
+	if err := s.Sync(context.Background(), "", Identity{Groups: []string{"analysts"}}); err == nil {
 		t.Fatal("empty subject synced")
 	}
 	wantCalls(t, store.takeCalls())
+}
+
+// --- the catalog admin role ---
+
+// The principal holds the catalog admin principal role exactly while the
+// token holds the platform's catalog admin role: assigned when it does,
+// revoked when it does not, beside the groups' roles and with every
+// revocation before any assignment.
+func TestIdentitySyncCatalogAdmin(t *testing.T) {
+	cases := []struct {
+		name       string
+		id         Identity
+		assigned   []string
+		wantWrites []string
+		wantRoles  []string
+	}{
+		{name: "holder is assigned the role", id: Identity{CatalogAdmin: true},
+			wantWrites: []string{"AssignRole user-42 catalog:admin"}, wantRoles: []string{"catalog:admin"}},
+		{name: "holder that has it is left alone", id: Identity{CatalogAdmin: true}, assigned: []string{"catalog:admin"},
+			wantRoles: []string{"catalog:admin"}},
+		{name: "non-holder loses the role", assigned: []string{"catalog:admin"},
+			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
+		{name: "non-holder without it is left alone"},
+		{name: "holder with groups revokes first", id: Identity{Groups: []string{"analysts"}, CatalogAdmin: true}, assigned: []string{"engineers"},
+			wantWrites: []string{"RevokeRole user-42 engineers", "AssignRole user-42 analysts", "AssignRole user-42 catalog:admin"},
+			wantRoles:  []string{"analysts", "catalog:admin"}},
+		{name: "non-holder with groups revokes first", id: Identity{Groups: []string{"analysts"}}, assigned: []string{"engineers", "catalog:admin"},
+			wantWrites: []string{"RevokeRole user-42 engineers", "RevokeRole user-42 catalog:admin", "AssignRole user-42 analysts"},
+			wantRoles:  []string{"analysts"}},
+		{name: "unmanaged roles stay as they are", id: Identity{CatalogAdmin: true}, assigned: []string{"service_admin"},
+			wantWrites: []string{"AssignRole user-42 catalog:admin"}, wantRoles: []string{"catalog:admin", "service_admin"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore("analysts", "engineers")
+			store.unmanaged = []string{CatalogAdminPrincipalRole, "service_admin"}
+			store.assigned["user-42"] = tc.assigned
+			s := newTestSync(t, store, &fakeClock{t: now})
+
+			if err := s.Sync(context.Background(), "user-42", tc.id); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+
+			wantCalls(t, writes(store.takeCalls()), tc.wantWrites...)
+			wantCalls(t, store.rolesOf("user-42"), tc.wantRoles...)
+		})
+	}
+}
+
+// No group can stand for the catalog admin role, whatever its name and even
+// if the role were marked as managed out of band: the role is never created
+// for a group, and only the token's catalog admin flag assigns or revokes it,
+// once.
+func TestIdentitySyncGroupNeverDecidesCatalogAdmin(t *testing.T) {
+	cases := []struct {
+		name       string
+		marked     bool
+		id         Identity
+		assigned   []string
+		wantWrites []string
+		wantRoles  []string
+	}{
+		{name: "a group of the role's name grants nothing", id: Identity{Groups: []string{"catalog:admin", "analysts"}},
+			wantWrites: []string{"AssignRole user-42 analysts"}, wantRoles: []string{"analysts"}},
+		{name: "a group of the role's name keeps nothing", id: Identity{Groups: []string{"catalog:admin"}}, assigned: []string{"catalog:admin"},
+			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
+		{name: "marked role, group of its name, grants nothing", marked: true, id: Identity{Groups: []string{"catalog:admin"}}},
+		{name: "marked role, holder, is assigned once", marked: true, id: Identity{CatalogAdmin: true},
+			wantWrites: []string{"AssignRole user-42 catalog:admin"}, wantRoles: []string{"catalog:admin"}},
+		{name: "marked role, holder that has it, keeps it", marked: true, id: Identity{CatalogAdmin: true}, assigned: []string{"catalog:admin"},
+			wantRoles: []string{"catalog:admin"}},
+		{name: "marked role, non-holder, is revoked once", marked: true, assigned: []string{"catalog:admin"},
+			wantWrites: []string{"RevokeRole user-42 catalog:admin"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore("analysts")
+			if tc.marked {
+				store.managed = append(store.managed, CatalogAdminPrincipalRole)
+			} else {
+				store.unmanaged = []string{CatalogAdminPrincipalRole}
+			}
+			store.assigned["user-42"] = tc.assigned
+			s := newTestSync(t, store, &fakeClock{t: now})
+
+			if err := s.Sync(context.Background(), "user-42", tc.id); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+
+			calls := store.takeCalls()
+			if slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "CreateManagedRole catalog:admin") }) {
+				t.Fatalf("store calls = %q, want no role created for the group", calls)
+			}
+			wantCalls(t, writes(calls), tc.wantWrites...)
+			wantCalls(t, store.rolesOf("user-42"), tc.wantRoles...)
+		})
+	}
+}
+
+// Assigning the catalog admin role failing, as when the role does not exist,
+// fails the sync closed, with the caches emptied as for any store error.
+func TestIdentitySyncCatalogAdminAssignFailureFailsClosed(t *testing.T) {
+	store := newFakeStore("analysts")
+	missing := errors.New("polaris: assign principal role: HTTP 404")
+	store.errs["AssignRole"] = missing
+	s := newTestSync(t, store, &fakeClock{t: now})
+
+	err := s.Sync(context.Background(), "user-42", Identity{CatalogAdmin: true})
+
+	if !errors.Is(err, missing) {
+		t.Fatalf("Sync error = %v, want the store's error wrapped", err)
+	}
+	if strings.Contains(err.Error(), "user-42") {
+		t.Fatalf("error names the subject: %v", err)
+	}
+	if len(s.principals) != 0 || s.managedOK {
+		t.Fatalf("a failed sync left the caches: principals %v, managed roles cached %v", s.principals, s.managedOK)
+	}
+	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 catalog:admin")
 }
 
 // --- every sync reads the assignments ---
@@ -526,7 +645,7 @@ func TestIdentitySyncEnsurePrincipalCachedForTTL(t *testing.T) {
 	}
 
 	store.errs["AssignedRoles"] = errors.New("polaris: 404 principal not found")
-	if err := s.Sync(context.Background(), "user-42", []string{"analysts"}); err == nil {
+	if err := s.Sync(context.Background(), "user-42", Identity{Groups: []string{"analysts"}}); err == nil {
 		t.Fatal("Sync succeeded despite the store error")
 	}
 	delete(store.errs, "AssignedRoles")
@@ -570,7 +689,7 @@ func TestIdentitySyncManagedRolesCachedForTTL(t *testing.T) {
 	wantCalls(t, writes(calls), "AssignRole user-44 analysts")
 
 	store.errs["AssignRole"] = errors.New("polaris: 503 Service Unavailable")
-	if err := s.Sync(context.Background(), "user-45", []string{"analysts"}); err == nil {
+	if err := s.Sync(context.Background(), "user-45", Identity{Groups: []string{"analysts"}}); err == nil {
 		t.Fatal("Sync succeeded despite the store error")
 	}
 	delete(store.errs, "AssignRole")
@@ -635,7 +754,7 @@ func TestIdentitySyncConcurrentMissesSyncOnce(t *testing.T) {
 		s := newTestSync(t, store, &fakeClock{t: now})
 		const n = 8
 		errs := make(chan error, n)
-		call := func() { errs <- s.Sync(t.Context(), "user-42", []string{"analysts"}) }
+		call := func() { errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}}) }
 
 		go call()
 		synctest.Wait() // the leader is inside EnsurePrincipal
@@ -665,7 +784,7 @@ func TestIdentitySyncConcurrentMissesShareFailure(t *testing.T) {
 		store.block = make(chan struct{})
 		s := newTestSync(t, store, &fakeClock{t: now})
 		errs := make(chan error, 2)
-		call := func() { errs <- s.Sync(t.Context(), "user-42", []string{"analysts"}) }
+		call := func() { errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}}) }
 
 		go call()
 		synctest.Wait()
@@ -695,12 +814,12 @@ func TestIdentitySyncWaiterCancelled(t *testing.T) {
 		store.block = make(chan struct{})
 		s := newTestSync(t, store, &fakeClock{t: now})
 		leader := make(chan error, 1)
-		go func() { leader <- s.Sync(t.Context(), "user-42", []string{"analysts"}) }()
+		go func() { leader <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}}) }()
 		synctest.Wait()
 
 		ctx, cancel := context.WithCancel(t.Context())
 		waiter := make(chan error, 1)
-		go func() { waiter <- s.Sync(ctx, "user-42", []string{"analysts"}) }()
+		go func() { waiter <- s.Sync(ctx, "user-42", Identity{Groups: []string{"analysts"}}) }()
 		synctest.Wait()
 		cancel()
 		if err := <-waiter; !errors.Is(err, context.Canceled) {
@@ -718,6 +837,39 @@ func TestIdentitySyncWaiterCancelled(t *testing.T) {
 	})
 }
 
+// A call whose token differs from the running sync's only in the catalog
+// admin role does not share that sync's result: it waits, then syncs its own,
+// so the role a signed-out admin lost is revoked even when their old token's
+// sync was still running.
+func TestIdentitySyncConcurrentCatalogAdminSerialize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newFakeStore("analysts")
+		store.block = make(chan struct{})
+		s := newTestSync(t, store, &fakeClock{t: now})
+		errs := make(chan error, 2)
+
+		go func() {
+			errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}, CatalogAdmin: true})
+		}()
+		synctest.Wait() // the leader is inside EnsurePrincipal
+		go func() { errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}}) }()
+		synctest.Wait()
+		wantCalls(t, store.takeCalls(), "EnsurePrincipal user-42")
+		close(store.block)
+
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+		}
+		wantCalls(t, writes(store.takeCalls()),
+			"AssignRole user-42 analysts", "AssignRole user-42 catalog:admin",
+			"RevokeRole user-42 catalog:admin",
+		)
+		wantCalls(t, store.rolesOf("user-42"), "analysts")
+	})
+}
+
 // A call with another group set waits for the subject's running sync instead
 // of interleaving with it, then syncs its own set.
 func TestIdentitySyncConcurrentGroupSetsSerialize(t *testing.T) {
@@ -727,9 +879,9 @@ func TestIdentitySyncConcurrentGroupSetsSerialize(t *testing.T) {
 		s := newTestSync(t, store, &fakeClock{t: now})
 		errs := make(chan error, 2)
 
-		go func() { errs <- s.Sync(t.Context(), "user-42", []string{"finance"}) }()
+		go func() { errs <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"finance"}}) }()
 		synctest.Wait() // the leader is inside EnsurePrincipal
-		go func() { errs <- s.Sync(t.Context(), "user-42", nil) }()
+		go func() { errs <- s.Sync(t.Context(), "user-42", Identity{}) }()
 		synctest.Wait()
 		wantCalls(t, store.takeCalls(), "EnsurePrincipal user-42")
 		close(store.block)
@@ -755,12 +907,12 @@ func TestIdentitySyncWaiterForOtherGroupsCancelled(t *testing.T) {
 		store.block = make(chan struct{})
 		s := newTestSync(t, store, &fakeClock{t: now})
 		leader := make(chan error, 1)
-		go func() { leader <- s.Sync(t.Context(), "user-42", []string{"analysts"}) }()
+		go func() { leader <- s.Sync(t.Context(), "user-42", Identity{Groups: []string{"analysts"}}) }()
 		synctest.Wait()
 
 		ctx, cancel := context.WithCancel(t.Context())
 		waiter := make(chan error, 1)
-		go func() { waiter <- s.Sync(ctx, "user-42", nil) }()
+		go func() { waiter <- s.Sync(ctx, "user-42", Identity{}) }()
 		synctest.Wait()
 		cancel()
 		if err := <-waiter; !errors.Is(err, context.Canceled) {
@@ -808,7 +960,7 @@ func TestIdentitySyncConcurrentLastSyncWins(t *testing.T) {
 		wg.Go(func() {
 			groups := sets[(i/2)%len(sets)]
 			ctx := context.WithValue(context.Background(), groupsKey{}, groups)
-			if err := s.Sync(ctx, subjects[i%2], groups); err != nil {
+			if err := s.Sync(ctx, subjects[i%2], Identity{Groups: groups}); err != nil {
 				t.Errorf("Sync: %v", err)
 			}
 		})
@@ -867,6 +1019,28 @@ func TestGroupsHash(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := groupsHash(tc.a) == groupsHash(tc.b); got != tc.equal {
+				t.Fatalf("hashes equal = %v, want %v", got, tc.equal)
+			}
+		})
+	}
+}
+
+func TestIdentityHash(t *testing.T) {
+	cases := []struct {
+		name  string
+		a, b  Identity
+		equal bool
+	}{
+		{name: "same groups and role", equal: true,
+			a: Identity{Groups: []string{"x", "y"}, CatalogAdmin: true}, b: Identity{Groups: []string{"y", "x"}, CatalogAdmin: true}},
+		{name: "same groups, no role", equal: true, a: Identity{Groups: []string{"x"}}, b: Identity{Groups: []string{"x"}}},
+		{name: "the role alone differs", a: Identity{Groups: []string{"x"}, CatalogAdmin: true}, b: Identity{Groups: []string{"x"}}},
+		{name: "the role alone, no groups", a: Identity{CatalogAdmin: true}, b: Identity{}},
+		{name: "a group named like the role is not the role", a: Identity{Groups: []string{"catalog:admin"}}, b: Identity{CatalogAdmin: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := identityHash(tc.a) == identityHash(tc.b); got != tc.equal {
 				t.Fatalf("hashes equal = %v, want %v", got, tc.equal)
 			}
 		})

@@ -54,10 +54,13 @@ func chartRoleFilter(t *testing.T) string {
 // members; a group ValidGroupName passes and the filter drops is assigned a
 // role that is never activated. So the filter must be ValidGroupName's rule,
 // written for Java (Polaris keeps a group when String.matches accepts it).
-// RE2 has no lookahead, so the expected Java expression is built from the
-// rule's parts and compared as text: the reserved names, quoted, refused by
-// a lookahead, then groupNamePattern itself, whose syntax Java reads the
-// same way.
+// The filter also passes exactly CatalogAdminPrincipalRole, which Polaris
+// reads from allodium_roles and the sync assigns from that claim alone; no
+// other value may pass beside the groups. RE2 has no lookahead, so the
+// expected Java expression is built from the rule's parts and compared as
+// text: the catalog admin role, quoted, as one alternative; the reserved
+// names, quoted, refused by a lookahead, then groupNamePattern itself, whose
+// syntax Java reads the same way, as the other.
 func TestPolarisRoleFilterPassesExactlyTheGroupsTheSyncGrants(t *testing.T) {
 	pattern := groupNamePattern.String()
 	shape, ok := strings.CutPrefix(pattern, "^")
@@ -68,7 +71,8 @@ func TestPolarisRoleFilterPassesExactlyTheGroupsTheSyncGrants(t *testing.T) {
 	for i, name := range reservedGroupNames {
 		reserved[i] = regexp.QuoteMeta(name)
 	}
-	want := "^(?!(?:" + strings.Join(reserved, "|") + ")$)" + shape
+	groups := "(?!(?:" + strings.Join(reserved, "|") + ")$)" + strings.TrimSuffix(shape, "$")
+	want := "^(?:" + regexp.QuoteMeta(CatalogAdminPrincipalRole) + "|" + groups + ")$"
 
 	if got := chartRoleFilter(t); got != want {
 		t.Errorf("the Polaris chart's %s is\n  %s\nbut ValidGroupName's rule written for Java is\n  %s\nChange both together.", roleFilterEnv, got, want)

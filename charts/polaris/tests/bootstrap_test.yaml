@@ -103,7 +103,7 @@ tests:
     asserts:
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
-          pattern: '(-X|--request)\s+(PUT|POST|DELETE|PATCH|GET)\s+"(\$API/api/management|\$ADMIN_ROLE_URL)'
+          pattern: '(-X|--request)\s+(PUT|POST|DELETE|PATCH|GET)\s+"(\$API/api/management|\$ADMIN_ROLE_URL|\$PLATFORM_ROLE_URL)'
       - notMatchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(-X|--request)\s+(PUT|DELETE|GET)\b'
@@ -484,6 +484,80 @@ tests:
       - equal:
           path: stringData["identity-sync-credential"]
           value: ""
+
+  # --- catalog:admin principal role ---------------------------------------------
+  # The gateway's identity sync assigns this role from allodium_roles and
+  # never creates it, so the job keeps it whether or not an admin group is
+  # set.
+
+  - it: keeps the catalog:admin principal role, marked, holding catalog_admin
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PLATFORM_ROLE_JSON
+            value: '{"principalRole":{"name":"catalog:admin","properties":{"allodium.platform-role":"catalog:admin"}}}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*PLATFORM_ROLE_URL="\$API/api/management/v1/principal-roles/catalog:admin"$'
+      # Created with no tolerated error code: a 409 would mean a role of that
+      # name appeared since the read, and it may not be marked.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*api POST "\$API/api/management/v1/principal-roles" "\$PLATFORM_ROLE_JSON" >/dev/null$'
+      # An existing role is used only if already marked, never rewritten.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'grep -Eq ''"allodium\\\.platform-role"\[\[:space:\]\]\*:\[\[:space:\]\]\*"catalog:admin"'''
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'ERROR: principal role catalog:admin exists but is not marked allodium.platform-role=catalog:admin\.'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(PUT|DELETE) "\$PLATFORM_ROLE_URL"'
+      # Assigned only when absent: Polaris answers a repeated assignment with
+      # a duplicate-key 500.
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?m)^\s*ensure_catalog_role "catalog:admin" catalog_admin$'
+
+  - it: keeps the catalog:admin principal role beside a legacy admin group
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      catalog.adminGroup: data-admins
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: PLATFORM_ROLE_JSON
+            value: '{"principalRole":{"name":"catalog:admin","properties":{"allodium.platform-role":"catalog:admin"}}}'
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)ensure_catalog_role "catalog:admin" catalog_admin.*ensure_catalog_role "\$CATALOG_ADMIN_GROUP" catalog_admin'
+
+  - it: handles the catalog:admin principal role after every credential is written
+    # A refusal there must not stop a fresh install's credentials reaching
+    # the Secret.
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      identitySync.principal.enabled: true
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)trino-credential.*spark-credential.*identity-sync-credential.*PLATFORM_ROLE_URL='
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '(?s)PLATFORM_ROLE_URL=.*write_credential '
+
+  - it: never deletes the catalog:admin principal role
+    # The sync revokes it from a user; the role itself stays for the next
+    # holder.
+    template: templates/job-bootstrap-catalog.yaml
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'DELETE "\$(PLATFORM_ROLE_URL|API/api/management/v1/principal-roles/catalog:admin)'
 
   # --- Catalog admin group --------------------------------------------------------
 

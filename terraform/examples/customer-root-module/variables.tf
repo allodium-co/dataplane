@@ -121,8 +121,9 @@ variable "jwks_uri" {
 }
 
 variable "catalog_admin_group" {
-  description = "IdP group that administers the catalog from day one, like a Databricks metastore admin: its members get the catalog's catalog_admin role. Set it in your terraform.tfvars; the control plane does not issue it."
+  description = "Deprecated, and removed in a later release: leave empty. Holders of the catalog:admin role, granted in the accounts app, administer the catalog. Still honoured beside that role until then: when set, the members of this IdP group also get the catalog's catalog_admin role."
   type        = string
+  default     = ""
 }
 
 variable "dataplane_domain" {

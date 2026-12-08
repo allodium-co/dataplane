@@ -358,6 +358,9 @@ func TestMachineRefusalsAreUniform(t *testing.T) {
 		{name: "minted token without a compute role", setup: func(f *machineFixture) {
 			f.tokens.setClaims(func(c map[string]any) { delete(c, "allodium_roles") })
 		}, cause: domain.ReasonComputeRoleRequired, verifyCall: true, mintCall: true},
+		{name: "minted token for a catalog admin", setup: func(f *machineFixture) {
+			f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{domain.CatalogAdminRole} })
+		}, cause: domain.ReasonMachineRole, verifyCall: true, mintCall: true},
 		{name: "minted token from another issuer", setup: func(f *machineFixture) {
 			f.tokens.setClaims(func(c map[string]any) { c["iss"] = "https://idp.example.com/realms/other" })
 		}, cause: domain.ReasonTokenIssuer, verifyCall: true, mintCall: true},

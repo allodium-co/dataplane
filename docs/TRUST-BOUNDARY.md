@@ -1212,9 +1212,18 @@ realm writes them.
 
 - **`groups`** is the user's realm group membership. The gateway's identity
   sync turns it into the user's Polaris principal roles, so it decides which
-  catalog grants apply. Membership of your `catalog_admin_group` makes the
-  user catalog admin. You choose the group's name; the realm decides who is
-  in it.
+  catalog grants apply. Membership of your `catalog_admin_group`, deprecated
+  and still honoured until a later release removes it, also makes the user
+  catalog admin. You choose the group's name; the realm decides who is in
+  it.
+- **`allodium_roles`** naming `catalog:admin` makes the user catalog admin.
+  You grant the role in the accounts app, the realm writes it into the
+  token, and the gateway's identity sync assigns the user the `catalog:admin`
+  principal role that holds the catalog's `catalog_admin`, and revokes it
+  when a later token no longer carries the role. It arrives in the verified
+  token the data plane already receives; nothing about the catalog goes back
+  to the control plane. Polaris's role filter passes no other
+  `area:level` value of this claim.
 - **`allodium_roles`** naming `compute:user`, `compute:manager` or
   `workspace:admin` lets the user reach a warehouse: the gateway refuses
   every request to a warehouse host from a token naming none of them,
@@ -1240,9 +1249,10 @@ If the control plane were compromised, or we acted against you, it could:
   binds such a token to a key of its own.
 - **Turn password sign-in back on**, as the break-glass does, and sign in
   as a realm user without your IdP.
-- **Change a user's realm groups**, which needs no forged token at all. The
-  user's next token carries the new groups, and the gateway gives their
-  principal the matching roles, catalog admin included.
+- **Change a user's realm groups or roles**, which needs no forged token at
+  all. The user's next token carries the new groups and `allodium_roles`,
+  and the gateway gives their principal the matching roles, catalog admin
+  included.
 - **Create a service account** with groups it chooses and a secret it
   knows, and use it like one of your machine clients; or register a key of
   its own on a `svc-*` client and get that client's tokens from the realm

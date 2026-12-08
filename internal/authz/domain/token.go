@@ -183,6 +183,18 @@ func (t AccessToken) MonitorsQueries() bool {
 	return t.HasAnyRole(ComputeMonitorRole, ComputeManagerRole, WorkspaceAdminRole)
 }
 
+// CatalogAdminRole is the allodium_roles value that makes the caller the
+// catalog's administrator, in the platform's area:level role names.
+const CatalogAdminRole = "catalog:admin"
+
+// CatalogAdmin reports whether the token's allodium_roles claim names
+// CatalogAdminRole, exactly. It is the only thing that does: a group of
+// that name, realm_access and anything else a request carries never make
+// the caller the catalog's administrator.
+func (t AccessToken) CatalogAdmin() bool {
+	return t.HasAnyRole(CatalogAdminRole)
+}
+
 // noSubject stands in for the sub of a token that has none. Every such
 // token is one subject to the replay quota, so leaving sub out of a token
 // cannot buy a budget of its own.
@@ -423,7 +435,10 @@ func (c tokenClaims) validateIssued(p MachinePolicy, now time.Time) error {
 // nothing more. A key binding means the issuer took the token for a
 // browser's. The workspace admin role is never granted to a machine client,
 // so a token naming it is refused rather than allowed to administer the
-// workspace from a script.
+// workspace from a script. The catalog admin role is refused the same way:
+// the identity sync would otherwise make the machine's principal catalog
+// administrator, and Polaris would activate that for every statement the
+// script runs.
 func (c tokenClaims) validateMachine(clientID string) error {
 	switch {
 	case c.jkt() != "":
@@ -441,6 +456,8 @@ func (c tokenClaims) validateMachine(clientID string) error {
 		return MachineDenied(ReasonMachineUsername, "machine token has no preferred_username")
 	case c.accessToken("").WorkspaceAdmin():
 		return MachineDenied(ReasonMachineRole, "machine token carries the workspace admin role")
+	case c.accessToken("").CatalogAdmin():
+		return MachineDenied(ReasonMachineRole, "machine token carries the catalog admin role")
 	}
 	return nil
 }

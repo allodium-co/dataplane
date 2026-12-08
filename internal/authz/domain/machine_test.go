@@ -359,6 +359,7 @@ func TestVerifyMachineToken(t *testing.T) {
 		{name: "empty preferred_username", mutate: set("preferred_username", ""), cause: ReasonMachineUsername},
 		{name: "no sub", mutate: del("sub"), cause: ReasonTokenMalformed},
 		{name: "workspace admin", mutate: set("allodium_roles", []string{"compute:user", WorkspaceAdminRole}), cause: ReasonMachineRole},
+		{name: "catalog admin", mutate: set("allodium_roles", []string{"compute:user", CatalogAdminRole}), cause: ReasonMachineRole},
 		{name: "roles not an array", mutate: set("allodium_roles", "compute:user"), cause: ReasonTokenMalformed},
 		{name: "unknown kid", kid: "rotated-away", cause: ReasonTokenSignature},
 	}

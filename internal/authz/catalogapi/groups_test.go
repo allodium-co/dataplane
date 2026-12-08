@@ -15,28 +15,33 @@ import (
 
 const adminGroup = "lakehouse-admins"
 
-// fakeTokens maps a bearer token to its groups; any other token does not
+// fakeTokens maps a bearer token to its claims; any other token does not
 // verify. err, when set, is returned for every token.
 type fakeTokens struct {
-	groups map[string][]string
+	claims map[string]AdminClaims
 	err    error
 }
 
-func (f fakeTokens) Groups(_ context.Context, bearer string) ([]string, error) {
+func (f fakeTokens) AdminClaims(_ context.Context, bearer string) (AdminClaims, error) {
 	if f.err != nil {
-		return nil, f.err
+		return AdminClaims{}, f.err
 	}
-	g, ok := f.groups[bearer]
+	c, ok := f.claims[bearer]
 	if !ok {
-		return nil, fmt.Errorf("%w: bad signature", ErrInvalidToken)
+		return AdminClaims{}, fmt.Errorf("%w: bad signature", ErrInvalidToken)
 	}
-	return g, nil
+	return c, nil
 }
 
-var tokens = fakeTokens{groups: map[string][]string{
-	"admin-token": {"analysts", adminGroup},
-	"user-token":  {"analysts"},
-	"none-token":  nil,
+var tokens = fakeTokens{claims: map[string]AdminClaims{
+	"admin-token":         {Groups: []string{"analysts", adminGroup}},
+	"user-token":          {Groups: []string{"analysts"}},
+	"none-token":          {},
+	"catalog-admin-token": {Groups: []string{"analysts"}, CatalogAdmin: true},
+	// A group of the catalog admin role's name, without the role.
+	"role-as-group-token": {Groups: []string{"catalog:admin"}},
+	// An empty group, which an empty admin group must not match.
+	"empty-group-token": {Groups: []string{""}},
 }}
 
 // fakeGroups records the names it was asked to create.
@@ -64,7 +69,7 @@ type groupsRequest struct {
 	auth               []string
 }
 
-func serveGroups(t *testing.T, dir GroupDirectory, tk TokenGroups, admin string, log *slog.Logger, req groupsRequest) *httptest.ResponseRecorder {
+func serveGroups(t *testing.T, dir GroupDirectory, tk TokenAdminClaims, admin string, log *slog.Logger, req groupsRequest) *httptest.ResponseRecorder {
 	t.Helper()
 	var body io.Reader = http.NoBody
 	if req.body != "" {
@@ -175,11 +180,36 @@ func TestValidGroupName(t *testing.T) {
 	}
 }
 
+// The platform's catalog admin role admits its holder whether or not a
+// legacy admin group is configured, and the legacy admin group still admits
+// its members.
+func TestGroupsAdmitsCatalogAdmins(t *testing.T) {
+	tests := []struct {
+		name, admin, token string
+	}{
+		{name: "catalog admin, no admin group configured", admin: "", token: "catalog-admin-token"},
+		{name: "catalog admin, admin group configured", admin: adminGroup, token: "catalog-admin-token"},
+		{name: "legacy admin group member", admin: adminGroup, token: "admin-token"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name+"/GET", func(t *testing.T) {
+			dir := &fakeGroups{roles: []string{"analysts"}}
+			req := groupsRequest{method: http.MethodGet, path: GroupsPath, auth: []string{"Bearer " + tc.token}}
+			assertResponse(t, serveGroups(t, dir, tokens, tc.admin, discard(), req), http.StatusOK, `{"groups":[{"name":"analysts"}]}`)
+		})
+		t.Run(tc.name+"/POST", func(t *testing.T) {
+			dir := &fakeGroups{created: true}
+			req := groupsRequest{method: http.MethodPost, path: GroupsPath, body: `{"name":"analysts"}`, auth: []string{"Bearer " + tc.token}}
+			assertResponse(t, serveGroups(t, dir, tokens, tc.admin, discard(), req), http.StatusCreated, `{"name":"analysts"}`)
+		})
+	}
+}
+
 func TestGroupsAuthorization(t *testing.T) {
 	tests := []struct {
 		name       string
 		admin      string
-		tokens     TokenGroups
+		tokens     TokenAdminClaims
 		auth       []string
 		wantStatus int
 		wantBody   string
@@ -188,7 +218,12 @@ func TestGroupsAuthorization(t *testing.T) {
 		{name: "no groups claim", admin: adminGroup, tokens: tokens, auth: []string{"Bearer none-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
 		{name: "admin group differs in case", admin: "Lakehouse-Admins", tokens: tokens, auth: []string{"Bearer admin-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
 		{name: "no admin group configured", admin: "", tokens: tokens, auth: []string{"Bearer admin-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
-		{name: "no admin group and no token", admin: "", tokens: tokens, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
+		{name: "no admin group, not a catalog admin", admin: "", tokens: tokens, auth: []string{"Bearer user-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
+		{name: "no admin group, an empty group", admin: "", tokens: tokens, auth: []string{"Bearer empty-group-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
+		{name: "catalog admin role as a group", admin: "", tokens: tokens, auth: []string{"Bearer role-as-group-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
+		{name: "catalog admin role as a group, admin group configured", admin: adminGroup, tokens: tokens, auth: []string{"Bearer role-as-group-token"}, wantStatus: http.StatusForbidden, wantBody: `{"error":"forbidden"}`},
+		{name: "no admin group and no token", admin: "", tokens: tokens, wantStatus: http.StatusUnauthorized, wantBody: `{"error":"unauthorized"}`},
+		{name: "no admin group, token does not verify", admin: "", tokens: tokens, auth: []string{"Bearer forged"}, wantStatus: http.StatusUnauthorized, wantBody: `{"error":"unauthorized"}`},
 		{name: "no token", admin: adminGroup, tokens: tokens, wantStatus: http.StatusUnauthorized, wantBody: `{"error":"unauthorized"}`},
 		{name: "DPoP scheme", admin: adminGroup, tokens: tokens, auth: []string{"DPoP admin-token"}, wantStatus: http.StatusUnauthorized, wantBody: `{"error":"unauthorized"}`},
 		{name: "two headers", admin: adminGroup, tokens: tokens, auth: []string{"Bearer admin-token", "Bearer admin-token"}, wantStatus: http.StatusUnauthorized, wantBody: `{"error":"unauthorized"}`},

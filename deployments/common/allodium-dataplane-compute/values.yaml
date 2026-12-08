@@ -291,9 +291,10 @@ gateway:
   # gateway-identity-sync credential from polaris-catalog-credentials. That
   # principal holds service_admin, full Polaris administration, since Polaris
   # has no narrower grant for managing principals. The same credential
-  # serves the gateway's catalog list and, to members of
-  # polaris.catalog.adminGroup only, /api/allodium/v1/groups, which lists
-  # and creates the principal roles that stand for IdP groups. Also off when
+  # serves the gateway's catalog list and, to holders of the catalog:admin
+  # role (and to members of the deprecated polaris.catalog.adminGroup while
+  # it is set), /api/allodium/v1/groups, which lists and creates the
+  # principal roles that stand for IdP groups. Also off when
   # polaris.catalog.enabled or polaris.identitySync.principal.enabled is false,
   # since nothing then provisions the credential, so the principal, off by
   # default, must be turned on alongside the gateway. Required whenever the

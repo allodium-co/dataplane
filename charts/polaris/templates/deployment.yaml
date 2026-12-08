@@ -198,11 +198,15 @@ spec:
             # default and token.token-type stays unset: either would reject
             # the DPoP-bound token (typ "DPoP", cnf.jkt) Polaris receives.
             #
-            # Roles come from `groups` only. Pinning the path also stops
-            # Quarkus from falling back to Keycloak's realm_access/roles when
-            # groups is empty.
+            # Roles come from `groups` and `allodium_roles` only. Quarkus
+            # reads this as a comma-separated list of claim paths and merges
+            # both claims into one role set, so Polaris cannot tell which
+            # claim a value came from: the filter below decides what each
+            # value may request. Pinning the paths also stops Quarkus from
+            # falling back to Keycloak's realm_access/roles when both are
+            # empty.
             - name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
-              value: "groups"
+              value: "groups,allodium_roles"
             # An IdP may send groups as a single string when a user has one
             # group. The gateway reads that string as one group, whole;
             # Quarkus would split it on this separator, a Java regex that
@@ -219,22 +223,36 @@ spec:
             # unset: Polaris principal ids are its own, not the IdP's.
             - name: POLARIS_OIDC_PRINCIPAL_MAPPER_NAME_CLAIM_PATH
               value: "sub"
-            # Polaris keeps the groups this regex fully matches (Java
-            # String.matches on the raw group, before mapping) and drops the
+            # Polaris keeps the role values this regex fully matches (Java
+            # String.matches on the raw value, before mapping) and drops the
             # rest. It refuses with 401 a token that requests a role not
             # granted to the principal, so the filter passes exactly the
-            # groups the gateway's identity sync creates and assigns a
-            # principal role for: the gateway's group-role name rule, minus
-            # its reserved names. The two must stay equal: a group this
-            # passes and the sync does not grant locks its members out of
-            # the catalog. Among the reserved names, ALL would become
-            # PRINCIPAL_ROLE:ALL, which Polaris reads as "every role granted
-            # to the principal"; the others are Polaris's and the engines'
-            # own roles, never a group's.
+            # values the gateway's identity sync assigns a principal role
+            # for: catalog:admin, and the gateway's group-role name rule
+            # minus its reserved names. The two must stay equal: a value
+            # this passes and the sync does not grant locks its holder out
+            # of the catalog.
+            #
+            # catalog:admin is the platform role whose holders administer
+            # the catalog; the sync assigns the principal role of that exact
+            # name from allodium_roles, and the bootstrap job keeps it. Every
+            # other allodium_roles value is area:level too, and the colon
+            # fails the group-name part, so it is dropped and requests
+            # nothing. No group the sync grants can be named catalog:admin,
+            # since the group-name rule has no colon. A group of that literal
+            # name in `groups` requests the role as well, but the sync
+            # assigns it only from allodium_roles, so such a group can at
+            # most get its member refused, never grant the role.
+            #
+            # Among the reserved names, ALL would become PRINCIPAL_ROLE:ALL,
+            # which Polaris reads as "every role granted to the principal";
+            # the others are Polaris's and the engines' own roles, never a
+            # group's.
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER
-              value: "^(?!(?:service_admin|ALL|trino-catalog-reader|spark-catalog-writer)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
-            # Each group that passes becomes PRINCIPAL_ROLE:<group>, the form
-            # Polaris activates.
+              value: "^(?:catalog:admin|(?!(?:service_admin|ALL|trino-catalog-reader|spark-catalog-writer)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+            # Each value that passes becomes PRINCIPAL_ROLE:<value>, the form
+            # Polaris activates. Polaris strips the prefix by position, so
+            # PRINCIPAL_ROLE:catalog:admin names the role catalog:admin.
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REGEX
               value: "^.*$"
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT

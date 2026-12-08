@@ -315,8 +315,10 @@ type IdentitySyncConfig struct {
 	// endpoint are served on. They share the sync's Polaris URL and
 	// credential, so they run only with the sync.
 	CatalogsAddr string
-	// CatalogAdminGroup is the IdP group whose members may list and create
-	// IdP groups' principal roles. Empty: nobody may.
+	// CatalogAdminGroup is the legacy admin group: the IdP group whose
+	// members may list and create IdP groups' principal roles, accepted
+	// beside the platform's catalog admin role, which may always. Empty: only
+	// holders of that role may.
 	CatalogAdminGroup string
 }
 

@@ -338,8 +338,10 @@ spec:
             - name: AUTHZ_CATALOGS_ADDR
               value: "127.0.0.1:9193"
             {{- with dig "catalog" "adminGroup" "" (.Values.polaris | default dict) }}
-            # Only the group Polaris gives catalog_admin may list and create
-            # IdP groups' principal roles. Unset, nobody may.
+            # Holders of the catalog:admin role may list and create IdP
+            # groups' principal roles whatever this is. The deprecated admin
+            # group, the one Polaris also gives catalog_admin, may too while
+            # it is set.
             - name: AUTHZ_CATALOG_ADMIN_GROUP
               value: {{ . | quote }}
             {{- end }}

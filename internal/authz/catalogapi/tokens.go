@@ -14,11 +14,11 @@ import (
 var ErrInvalidToken = errors.New("catalogapi: the bearer token does not verify")
 
 // Verifier reads the claims of the token Envoy forwards: the groups claim
-// for the groups endpoint, the subject for a tool sign-in code, and the
-// subject and user name a rule change is recorded under. It
-// verifies the token again, with ext_authz's key source and policy, rather
-// than decode claims it has not checked. The DPoP proof is not checked
-// again: ext_authz has already spent it.
+// and the catalog admin role for the groups endpoint, the subject for a tool
+// sign-in code, and the subject and user name a rule change is recorded
+// under. It verifies the token again, with ext_authz's key source and
+// policy, rather than decode claims it has not checked. The DPoP proof is
+// not checked again: ext_authz has already spent it.
 type Verifier struct {
 	keys   app.KeySource
 	policy domain.Config
@@ -37,14 +37,16 @@ func NewVerifier(keys app.KeySource, policy domain.Config, now func() time.Time)
 	return &Verifier{keys: keys, policy: policy.WithDefaults(), now: now}, nil
 }
 
-// Groups returns bearer's groups claim. A token that does not verify is
-// ErrInvalidToken; any other error means the key set is unavailable.
-func (v *Verifier) Groups(ctx context.Context, bearer string) ([]string, error) {
+// AdminClaims returns bearer's groups claim and whether its allodium_roles
+// claim holds the platform's catalog admin role. A token that does not
+// verify is ErrInvalidToken; any other error means the key set is
+// unavailable.
+func (v *Verifier) AdminClaims(ctx context.Context, bearer string) (AdminClaims, error) {
 	token, err := v.verify(ctx, bearer)
 	if err != nil {
-		return nil, err
+		return AdminClaims{}, err
 	}
-	return token.Groups, nil
+	return AdminClaims{Groups: token.Groups, CatalogAdmin: token.CatalogAdmin()}, nil
 }
 
 // Subject returns bearer's sub. A token that does not verify, or that names

@@ -40,7 +40,7 @@ var (
 	_ app.IdentityStore           = identityStore{}
 	_ app.CatalogDirectory        = catalogDirectory{}
 	_ catalogapi.GroupDirectory   = groupDirectory{}
-	_ catalogapi.TokenGroups      = (*catalogapi.Verifier)(nil)
+	_ catalogapi.TokenAdminClaims = (*catalogapi.Verifier)(nil)
 	_ catalogapi.TokenSubject     = (*catalogapi.Verifier)(nil)
 	_ catalogapi.SignInCodeIssuer = (*app.Checker)(nil)
 	_ app.ToolSessionStore        = (*toolstore.Store)(nil)
@@ -871,10 +871,10 @@ func readCA(path string, readFile func(string) ([]byte, error)) ([]byte, error) 
 }
 
 // catalogTokens reads the claims the gateway's own endpoints need: the
-// groups endpoint's caller's groups and a rule change's author. It is
-// satisfied by *catalogapi.Verifier.
+// groups endpoint's caller's groups and catalog admin role, and a rule
+// change's author. It is satisfied by *catalogapi.Verifier.
 type catalogTokens interface {
-	catalogapi.TokenGroups
+	catalogapi.TokenAdminClaims
 	catalogapi.TokenIdentity
 }
 

@@ -105,11 +105,13 @@ tests:
           content:
             name: QUARKUS_OIDC_TOKEN_AUDIENCE
             value: "dataplane"
+      # Both claims, comma-separated: Quarkus reads the path as a list and
+      # merges the claims into one role set.
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: QUARKUS_OIDC_ROLES_ROLE_CLAIM_PATH
-            value: "groups"
+            value: "groups,allodium_roles"
       # A single-string groups claim is one group to the gateway, so Quarkus
       # must never split it: the separator is a regex that never matches.
       - contains:
@@ -137,15 +139,16 @@ tests:
             name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
             value: "PRINCIPAL_ROLE:$0"
       # Polaris refuses a token that requests a role the principal does not
-      # hold, so only groups the gateway's identity sync grants a role for
-      # may pass: its group-role name rule, minus the reserved names. ALL
-      # among them would map to PRINCIPAL_ROLE:ALL, every role the principal
-      # holds. Polaris keeps groups that fully match the filter.
+      # hold, so only values the gateway's identity sync grants a role for
+      # may pass: catalog:admin, and its group-role name rule minus the
+      # reserved names. ALL among them would map to PRINCIPAL_ROLE:ALL, every
+      # role the principal holds. Polaris keeps values that fully match the
+      # filter.
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER
-            value: "^(?!(?:service_admin|ALL|trino-catalog-reader|spark-catalog-writer)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+            value: "^(?:catalog:admin|(?!(?:service_admin|ALL|trino-catalog-reader|spark-catalog-writer)$)[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
       # Principals are matched by name only.
       - notContains:
           path: spec.template.spec.containers[0].env
@@ -182,6 +185,33 @@ tests:
             - name: config
               mountPath: /deployments/config
               readOnly: true
+
+  - it: lets catalog:admin and no other area:level role through the role filter
+    # allodium_roles and groups reach the filter as one set. Every
+    # allodium_roles value is area:level; only catalog:admin has a principal
+    # role the sync assigns, so any other would get its holder refused. The
+    # Java filter cannot run here (RE2 has no lookahead), so this pins its
+    # shape: catalog:admin is a whole alternative under the anchors, and
+    # every other colon in the filter opens a (?: group, so the group
+    # character class has none and no other area:level literal can pass.
+    set:
+      oidc.enabled: true
+      oidc.issuer: https://idp.example.com/realms/acme
+      oidc.audience: dataplane
+      oidc.jwksUri: https://idp.example.com/realms/acme/certs
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER")].value
+          pattern: '^\^\(\?:catalog:admin\|([^:]|\(\?:)*\)\$$'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[?(@.name == "POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_FILTER")].value
+          pattern: 'workspace|compute'
+      # The mapping keeps the value whole, colon included.
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
+            value: "PRINCIPAL_ROLE:$0"
 
   - it: trusts the system CAs plus the CA Secret for the jwksUri fetch, projecting only its key
     set:

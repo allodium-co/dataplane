@@ -42,11 +42,22 @@ type GroupDirectory interface {
 	CreateManagedRole(ctx context.Context, name string) (bool, error)
 }
 
-// TokenGroups returns the groups claim of a bearer token, or an error
-// wrapping ErrInvalidToken when the token does not verify. *Verifier
-// satisfies it.
-type TokenGroups interface {
-	Groups(ctx context.Context, bearer string) ([]string, error)
+// AdminClaims is what a verified token says about whether its caller may
+// administer IdP groups' principal roles.
+type AdminClaims struct {
+	// Groups is the token's groups claim, read for the legacy admin group.
+	Groups []string
+	// CatalogAdmin is whether the token's allodium_roles claim holds the
+	// platform's catalog admin role. It comes from that claim alone, never
+	// from Groups.
+	CatalogAdmin bool
+}
+
+// TokenAdminClaims returns the AdminClaims of a bearer token, both from one
+// verification, or an error wrapping ErrInvalidToken when the token does not
+// verify. *Verifier satisfies it.
+type TokenAdminClaims interface {
+	AdminClaims(ctx context.Context, bearer string) (AdminClaims, error)
 }
 
 type groupJSON struct {
@@ -58,9 +69,11 @@ type groupListJSON struct {
 }
 
 // NewGroupsHandler serves GET and POST GroupsPath from dir to callers whose
-// token's groups include adminGroup. With adminGroup empty every request is
-// forbidden. Any other method on GroupsPath gets 405 and any other path 404.
-func NewGroupsHandler(dir GroupDirectory, tokens TokenGroups, adminGroup string, log *slog.Logger) http.Handler {
+// verified token holds the platform's catalog admin role, and to those whose
+// token's groups include adminGroup, the legacy admin group, when adminGroup
+// is not empty. Everyone else is forbidden. Any other method on GroupsPath
+// gets 405 and any other path 404.
+func NewGroupsHandler(dir GroupDirectory, tokens TokenAdminClaims, adminGroup string, log *slog.Logger) http.Handler {
 	h := &groupsHandler{dir: dir, tokens: tokens, adminGroup: adminGroup, log: log}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+GroupsPath, h.list)
@@ -70,7 +83,7 @@ func NewGroupsHandler(dir GroupDirectory, tokens TokenGroups, adminGroup string,
 
 type groupsHandler struct {
 	dir        GroupDirectory
-	tokens     TokenGroups
+	tokens     TokenAdminClaims
 	adminGroup string
 	log        *slog.Logger
 }
@@ -118,29 +131,33 @@ func (h *groupsHandler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorize writes the refusal and reports false unless the caller's token
-// verifies and its groups include adminGroup.
+// verifies and admits them.
 func (h *groupsHandler) authorize(w http.ResponseWriter, r *http.Request) bool {
-	if h.adminGroup == "" {
-		writeJSON(w, http.StatusForbidden, errorJSON{Error: "forbidden"})
-		return false
-	}
 	token, ok := bearerToken(r.Header.Values("Authorization"))
 	if !ok {
 		writeJSON(w, http.StatusUnauthorized, errorJSON{Error: "unauthorized"})
 		return false
 	}
-	groups, err := h.tokens.Groups(r.Context(), token)
+	claims, err := h.tokens.AdminClaims(r.Context(), token)
 	switch {
 	case errors.Is(err, ErrInvalidToken):
 		writeJSON(w, http.StatusUnauthorized, errorJSON{Error: "unauthorized"})
 	case err != nil:
 		h.unavailable(w, r, err)
-	case !slices.Contains(groups, h.adminGroup):
+	case !h.admits(claims):
 		writeJSON(w, http.StatusForbidden, errorJSON{Error: "forbidden"})
 	default:
 		return true
 	}
 	return false
+}
+
+// admits reports whether claims make their caller an administrator of IdP
+// groups' roles: the platform's catalog admin role, or membership of the
+// legacy admin group when one is configured. An empty adminGroup admits no
+// one by group, so a token with an empty group in its claim gains nothing.
+func (h *groupsHandler) admits(claims AdminClaims) bool {
+	return claims.CatalogAdmin || (h.adminGroup != "" && slices.Contains(claims.Groups, h.adminGroup))
 }
 
 func (h *groupsHandler) unavailable(w http.ResponseWriter, r *http.Request, err error) {

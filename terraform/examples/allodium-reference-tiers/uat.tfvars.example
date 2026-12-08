@@ -29,7 +29,8 @@ control_plane_cidrs = ["CHANGE_ME/32"] # CIDR block uat's control-plane endpoint
 api_server_cidrs    = ["CHANGE_ME/32"] # uat cluster's API server endpoint IP(s): kubectl get endpoints kubernetes -n default
 object_store_cidrs  = ["CHANGE_ME/32"] # what uat's s3_endpoint host resolves to
 
-catalog_admin_group = "lakehouse-admins" # IdP group that administers uat's catalog; set here, never issued by the control plane
+# Catalog administrators hold the catalog:admin role, granted in the accounts
+# app. catalog_admin_group is deprecated; leave it unset.
 
 # control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
 # (jwt_issuer, jwt_audience, jwks_uri and optionally jwks_json) are NOT set here — they come from the allodium-<workspace>.auto.tfvars file issued

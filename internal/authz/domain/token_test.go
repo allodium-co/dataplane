@@ -381,6 +381,40 @@ func TestVerifyAccessTokenComputeRolesOnlyFromAllodiumRoles(t *testing.T) {
 	}
 }
 
+// Only catalog:admin in allodium_roles, exactly, makes the caller the
+// catalog's administrator: never a group of that name, realm_access, another
+// case, or the workspace admin role.
+func TestVerifyAccessTokenCatalogAdmin(t *testing.T) {
+	cases := []struct {
+		name  string
+		edit  func(map[string]any)
+		admin bool
+	}{
+		{name: "absent", edit: func(map[string]any) {}},
+		{name: "catalog admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"catalog:admin"} }, admin: true},
+		{name: "catalog admin among others", edit: func(c map[string]any) {
+			c["allodium_roles"] = []string{"compute:user", "catalog:admin"}
+		}, admin: true},
+		{name: "differs in case", edit: func(c map[string]any) { c["allodium_roles"] = []string{"Catalog:Admin"} }},
+		{name: "area only", edit: func(c map[string]any) { c["allodium_roles"] = []string{"catalog"} }},
+		{name: "underscore spelling", edit: func(c map[string]any) { c["allodium_roles"] = []string{"catalog_admin"} }},
+		{name: "workspace admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace:admin"} }},
+		{name: "in groups only", edit: func(c map[string]any) { c["groups"] = []string{"catalog:admin"} }},
+		{name: "in realm_access only", edit: func(c map[string]any) {
+			c["realm_access"] = map[string]any{"roles": []string{"catalog:admin"}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := VerifyAccessToken(newToken(t, tc.edit), testKeySet(), testConfig(), testNow)
+			wantReason(t, err, "")
+			if got.CatalogAdmin() != tc.admin {
+				t.Errorf("CatalogAdmin() = %v, want %v", got.CatalogAdmin(), tc.admin)
+			}
+		})
+	}
+}
+
 // preferred_username is a display name: kept when it is a string, and
 // dropped, never refusing the token, when it is anything else.
 func TestVerifyAccessTokenPreferredUsername(t *testing.T) {

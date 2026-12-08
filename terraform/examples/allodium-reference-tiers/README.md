@@ -90,7 +90,7 @@ short version:
 | `postgres_storage_size` | yes | dev runs smaller; uat sizes closer to prd |
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |
 | `jwt_issuer`, `jwt_audience`, `jwks_uri` (and optionally `jwks_json`) | yes | each tier's workspace has its own tenant identity, issued in the same `*.auto.tfvars`; required, because the auth gateway verifies every browser request against it |
-| `catalog_admin_group` | yes | set in each tier's own tfvars, never issued by the control plane: catalog access is decided on the data-plane side |
+| `catalog_admin_group` | yes | deprecated and optional, removed in a later release: catalog administrators are the holders of the `catalog:admin` role, granted in the accounts app. Until then a tier may still name an IdP group in its own tfvars |
 | `control_plane_cidrs` | yes | each tier's control plane resolves to a different address |
 | `api_server_cidrs` | yes | each tier's cluster has its own API server endpoints |
 | `dataplane_domain`, `workspace_origin`, `tls` | yes | each tier has its own domain, wildcard certificate and workspace UI origin |

@@ -33,10 +33,8 @@ tls = { secret_name = "lakehouse-tls" }
 # or a cert-manager issuer that issues it:
 # tls = { cert_manager = { issuer_kind = "ClusterIssuer", issuer_name = "letsencrypt" } }
 
-# The IdP group that administers the catalog from the first install, matched
-# against the groups claim of your users' access tokens. Your choice: the
-# control plane neither stores nor issues it.
-catalog_admin_group = "lakehouse-admins"
+# Catalog administrators hold the catalog:admin role, granted in the accounts
+# app. catalog_admin_group is deprecated and still honoured; leave it unset.
 
 # control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
 # (jwt_issuer, jwt_audience, jwks_uri and optionally jwks_json) are NOT set here — they come from the allodium-<workspace>.auto.tfvars file you
