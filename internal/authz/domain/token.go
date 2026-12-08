@@ -27,8 +27,9 @@ type AccessToken struct {
 	// becomes one group. The catalog maps these to principal roles; nothing
 	// else in the gateway reads them.
 	Groups []string
-	// Roles is the token's allodium_roles claim: nil when absent. Only
-	// WorkspaceAdmin reads it.
+	// Roles is the token's allodium_roles claim: nil when absent. It is
+	// read through HasAnyRole and the predicates built on it, never
+	// compared by hand.
 	Roles []string
 	// PreferredUsername is the token's preferred_username claim, or empty
 	// when it is absent or not a string. It names a user for people to
@@ -140,7 +141,46 @@ const WorkspaceAdminRole = "workspace:admin"
 // WorkspaceAdminRole, exactly. It is the only thing that does: realm_access,
 // groups and anything else a request carries never make the caller an admin.
 func (t AccessToken) WorkspaceAdmin() bool {
-	return slices.Contains(t.Roles, WorkspaceAdminRole)
+	return t.HasAnyRole(WorkspaceAdminRole)
+}
+
+// The compute roles of allodium_roles, in the platform's area:level role
+// names. Manager includes Use and Monitor; Monitor alone does not include
+// Use.
+const (
+	// ComputeUserRole lets the caller run queries on the workspace's
+	// warehouses.
+	ComputeUserRole = "compute:user"
+	// ComputeManagerRole lets the caller manage the workspace's compute, and
+	// so also use it and monitor it.
+	ComputeManagerRole = "compute:manager"
+	// ComputeMonitorRole lets the caller watch every user's queries without
+	// running any.
+	ComputeMonitorRole = "compute:monitor"
+)
+
+// HasAnyRole reports whether the token's allodium_roles claim names at
+// least one of roles, compared exactly: no case folding, no prefix match.
+// realm_access, groups and anything else a request carries never grant a
+// role.
+func (t AccessToken) HasAnyRole(roles ...string) bool {
+	return slices.ContainsFunc(roles, func(r string) bool { return slices.Contains(t.Roles, r) })
+}
+
+// UsesCompute reports whether the token's allodium_roles claim lets the
+// caller run queries on a warehouse: ComputeUserRole, ComputeManagerRole or
+// WorkspaceAdminRole. It is the only thing that does: realm_access, groups
+// and anything else a request carries never do.
+func (t AccessToken) UsesCompute() bool {
+	return t.HasAnyRole(ComputeUserRole, ComputeManagerRole, WorkspaceAdminRole)
+}
+
+// MonitorsQueries reports whether the token's allodium_roles claim lets the
+// caller read every user's queries: ComputeMonitorRole, ComputeManagerRole
+// or WorkspaceAdminRole. It is the only thing that does: realm_access,
+// groups and anything else a request carries never do.
+func (t AccessToken) MonitorsQueries() bool {
+	return t.HasAnyRole(ComputeMonitorRole, ComputeManagerRole, WorkspaceAdminRole)
 }
 
 // noSubject stands in for the sub of a token that has none. Every such

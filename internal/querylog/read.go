@@ -32,7 +32,8 @@ const statementTimeout = "SET LOCAL statement_timeout = '10s'"
 // caller's verified token alone, never from the request's filters or
 // cursor.
 type Scope struct {
-	// All is true only for a workspace admin.
+	// All is true only for a caller who reads every user's queries
+	// (Caller.SeesAll).
 	All bool
 	// Subject is the caller's sub, which the query log records as each
 	// query's user_id, and as its user_name on rows recorded before Trino
@@ -64,8 +65,8 @@ type Filter struct {
 	// subject, and must find that user's queries whichever column holds it.
 	// It never widens a read, since the scope is ANDed in on its own.
 	User string
-	// Subject matches the queries ownedBy it, as the own scope does, so an
-	// admin can ask for their own queries alone.
+	// Subject matches the queries ownedBy it, as the own scope does, so a
+	// caller who reads every user's queries can ask for their own alone.
 	Subject string
 	// Warehouse matches warehouse_id exactly.
 	Warehouse string

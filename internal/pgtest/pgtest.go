@@ -4,7 +4,8 @@
 // login, partition routing, and catalog ownership.
 //
 // One server serves a whole test binary: its TestMain calls
-// os.Exit(pgtest.Main(m)). It starts on the first test that asks for it, so
+// os.Exit(pgtest.Main(m)), or, when another harness already runs the tests,
+// calls Stop once they have run. It starts on the first test that asks for it, so
 // a run that filters every such test out pays nothing. initdb runs with
 // password authentication for every connection, local or TCP, so a test
 // that connects as a role exercises that role's password and its CONNECT
@@ -19,7 +20,7 @@
 // Postgres absent.
 //
 // A test binary that panics, or hits go test's -timeout, exits without
-// reaching Main's stop and leaves its postgres running; kill it by hand
+// reaching Stop and leaves its postgres running; kill it by hand
 // (pgrep -fl pgtest-).
 //
 // The package name ends in "test" so scripts/crap.json leaves it out of the
@@ -71,18 +72,29 @@ var (
 // it leaves postgres running on the machine.
 func Main(m *testing.M) int {
 	code := m.Run()
+	if err := Stop(); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	return code
+}
+
+// Stop stops the server if a test started it and removes its runtime
+// directory, for a TestMain whose tests some other harness's Main runs. Its
+// error means postgres may still be running, and should fail the run.
+func Stop() error {
+	var err error
 	if server != nil {
-		if err := server.Stop(); err != nil {
-			fmt.Fprintf(os.Stderr, "pgtest: stop postgres: %v\n", err)
-			if code == 0 {
-				code = 1
-			}
+		if stopErr := server.Stop(); stopErr != nil {
+			err = fmt.Errorf("pgtest: stop postgres: %w", stopErr)
 		}
 	}
 	if runtimeDir != "" {
 		_ = os.RemoveAll(runtimeDir)
 	}
-	return code
+	return err
 }
 
 // start boots the server once per binary. It records why it could not rather

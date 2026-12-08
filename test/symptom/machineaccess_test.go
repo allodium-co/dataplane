@@ -44,11 +44,23 @@ type machineGateway struct {
 	browser *ecdsa.PrivateKey
 	// realmToken is the token the realm mints for the dbt client.
 	realmToken string
+	// logs is what the ext_authz server logs, its decision lines included.
+	logs *bytes.Buffer
 }
 
+// newMachineGateway is the gateway of a data plane whose realm grants the
+// dbt client's service account compute:user, so it may run queries.
 func newMachineGateway(t *testing.T) *machineGateway {
 	t.Helper()
-	g := &machineGateway{issuer: newP256(t), browser: newP256(t)}
+	return newMachineGatewayGranting(t, []string{"compute:user"})
+}
+
+// newMachineGatewayGranting is the gateway of a data plane whose realm
+// grants the dbt client's service account roles in allodium_roles; nil
+// leaves the claim out.
+func newMachineGatewayGranting(t *testing.T, roles []string) *machineGateway {
+	t.Helper()
+	g := &machineGateway{issuer: newP256(t), browser: newP256(t), logs: &bytes.Buffer{}}
 	keys := staticKeys{set: jose.JSONWebKeySet{Keys: []jose.JSONWebKey{
 		{Key: &g.issuer.PublicKey, KeyID: catalogIssuerKID, Algorithm: "ES256", Use: "sig"},
 	}}}
@@ -58,7 +70,7 @@ func newMachineGateway(t *testing.T) *machineGateway {
 	if err != nil {
 		t.Fatalf("NewChecker: %v", err)
 	}
-	g.realmToken = g.serviceAccountToken(t)
+	g.realmToken = g.serviceAccountToken(t, roles)
 	if err := checker.EnableMachineAccess(app.MachineAccess{
 		WarehouseDomain: warehouseDomain,
 		Credentials:     clientRegistry{dbtClientID: dbtClientSecret},
@@ -66,21 +78,26 @@ func newMachineGateway(t *testing.T) *machineGateway {
 	}); err != nil {
 		t.Fatalf("EnableMachineAccess: %v", err)
 	}
-	g.server = extauthz.New(checker, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	g.server = extauthz.New(checker, slog.New(slog.NewTextHandler(g.logs, nil)))
 	return g
 }
 
 // serviceAccountToken is the access token the realm mints for the dbt
 // client's service account with client credentials: unbound, for the data
-// plane's audience, naming the client and marked as a machine token.
-func (g *machineGateway) serviceAccountToken(t *testing.T) string {
+// plane's audience, naming the client and marked as a machine token, with
+// roles as its allodium_roles unless roles is nil.
+func (g *machineGateway) serviceAccountToken(t *testing.T, roles []string) string {
 	t.Helper()
 	now := time.Now()
-	return signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: g.issuer, KeyID: catalogIssuerKID}}, nil, map[string]any{
+	claims := map[string]any{
 		"iss": catalogIssuer, "sub": dbtServiceAccount, "aud": catalogAudience, "typ": "Bearer",
 		"azp": dbtClientID, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
-	})
+	}
+	if roles != nil {
+		claims["allodium_roles"] = roles
+	}
+	return signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: g.issuer, KeyID: catalogIssuerKID}}, nil, claims)
 }
 
 // clientRegistry is the data plane's machine clients and their secrets.

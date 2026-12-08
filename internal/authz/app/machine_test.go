@@ -141,6 +141,7 @@ func (f *fakeTokenSource) sign(id MachineIdentity) (string, error) {
 		"iss": f.issuer, "sub": machineSub, "aud": audience, "typ": "Bearer",
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
 		"azp": id.ClientID, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
+		"allodium_roles": []string{domain.ComputeUserRole},
 	}
 	f.mu.Lock()
 	edit := f.claims
@@ -354,6 +355,9 @@ func TestMachineRefusalsAreUniform(t *testing.T) {
 		{name: "minted token for the workspace admin", setup: func(f *machineFixture) {
 			f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{domain.WorkspaceAdminRole} })
 		}, cause: domain.ReasonMachineRole, verifyCall: true, mintCall: true},
+		{name: "minted token without a compute role", setup: func(f *machineFixture) {
+			f.tokens.setClaims(func(c map[string]any) { delete(c, "allodium_roles") })
+		}, cause: domain.ReasonComputeRoleRequired, verifyCall: true, mintCall: true},
 		{name: "minted token from another issuer", setup: func(f *machineFixture) {
 			f.tokens.setClaims(func(c map[string]any) { c["iss"] = "https://idp.example.com/realms/other" })
 		}, cause: domain.ReasonTokenIssuer, verifyCall: true, mintCall: true},
@@ -384,6 +388,54 @@ func TestMachineRefusalsAreUniform(t *testing.T) {
 				first = &d
 			} else if !reflect.DeepEqual(d, *first) {
 				t.Fatalf("decision = %+v, differs from %+v", d, *first)
+			}
+		})
+	}
+}
+
+// A machine client is held to the compute role a browser user is: its
+// minted token must name compute:user or compute:manager, or the request is
+// refused with the machine path's one 401 and the role check as its cause,
+// before the principal is synced into the catalog.
+func TestMachineNeedsAComputeRole(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		roles   []string
+		allowed bool
+	}{
+		{name: "compute:user", roles: []string{domain.ComputeUserRole}, allowed: true},
+		{name: "compute:manager", roles: []string{domain.ComputeManagerRole}, allowed: true},
+		{name: "no role claim"},
+		{name: "compute:monitor", roles: []string{domain.ComputeMonitorRole}},
+		{name: "another role", roles: []string{"workspace:viewer"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMachineFixture(t)
+			store := newFakeStore()
+			sync, err := NewIdentitySync(store, 0, f.clock.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.c.EnableIdentitySync(catalogHost, sync); err != nil {
+				t.Fatal(err)
+			}
+			f.tokens.setClaims(func(c map[string]any) {
+				delete(c, "allodium_roles")
+				if tc.roles != nil {
+					c["allodium_roles"] = tc.roles
+				}
+			})
+
+			d := f.submit(t)
+
+			synced := len(store.takeCalls()) > 0
+			if tc.allowed {
+				wantMachineAllowed(t, d, f.tokens.last())
+				return
+			}
+			wantMachineDenied(t, d, 401, domain.ReasonComputeRoleRequired)
+			if synced {
+				t.Fatal("a machine request refused for its role synced the catalog identity")
 			}
 		})
 	}

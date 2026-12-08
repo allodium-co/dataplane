@@ -44,9 +44,10 @@ func NewTokenVerifier(keys KeySource, issuer, audience string, now func() time.T
 }
 
 // Authenticate verifies bearer and returns its caller: the token's sub,
-// and whether its allodium_roles claim makes them a workspace admin. A
-// token that does not verify, or names no subject, is ErrUnauthenticated;
-// any other error means the key set is unavailable.
+// and whether its allodium_roles claim lets them read every user's queries
+// (domain.AccessToken.MonitorsQueries). A token that does not verify, or
+// names no subject, is ErrUnauthenticated; any other error means the key
+// set is unavailable.
 func (v *TokenVerifier) Authenticate(ctx context.Context, bearer string) (Caller, error) {
 	token, err := v.verify(ctx, bearer)
 	if err != nil {
@@ -55,7 +56,7 @@ func (v *TokenVerifier) Authenticate(ctx context.Context, bearer string) (Caller
 	if token.Subject == "" {
 		return Caller{}, fmt.Errorf("%w: no subject", ErrUnauthenticated)
 	}
-	return Caller{Subject: token.Subject, Admin: token.WorkspaceAdmin()}, nil
+	return Caller{Subject: token.Subject, SeesAll: token.MonitorsQueries()}, nil
 }
 
 // verify checks bearer against the current key set, and once more against

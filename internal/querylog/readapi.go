@@ -33,9 +33,10 @@ type Caller struct {
 	// Subject is the token's sub, which the query log records as the
 	// subject of each query the user ran.
 	Subject string
-	// Admin is true only for a workspace admin, who reads every user's
-	// queries.
-	Admin bool
+	// SeesAll is true only for a caller whose allodium_roles names
+	// compute:monitor, compute:manager or workspace:admin, who reads every
+	// user's queries.
+	SeesAll bool
 }
 
 // Authenticator turns the bearer token the gateway forwards into the
@@ -54,7 +55,7 @@ type QueryLister interface {
 }
 
 // NewReadHandler is the read API: GET QueriesPath answers one page of the
-// caller's queries, or every user's for a workspace admin, as JSON; GET
+// caller's queries, or every user's for a caller who SeesAll, as JSON; GET
 // /healthz answers 200 while the process serves, without touching the
 // database or the key set. Every response is Cache-Control: no-store, since
 // it carries query text. It logs only statuses, counts, parameter names and
@@ -99,7 +100,7 @@ func (h *readAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_parameter", bad.name)
 		return
 	}
-	h.answer(w, r, Scope{All: caller.Admin, Subject: caller.Subject}, f)
+	h.answer(w, r, Scope{All: caller.SeesAll, Subject: caller.Subject}, f)
 }
 
 // authenticate answers 401 for a request without exactly one Bearer
