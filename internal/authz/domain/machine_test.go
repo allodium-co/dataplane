@@ -371,6 +371,16 @@ func TestVerifyMachineTokenUnknownKidRefreshes(t *testing.T) {
 	}
 }
 
+// The JWS decoder skips line breaks, so a minted token carrying one would
+// verify and reach Trino's headers; it is refused before that.
+func TestVerifyMachineTokenRefusesStrayCharacters(t *testing.T) {
+	raw := signToken(t, testKID, machineClaims(nil))
+	for _, bad := range []string{raw + "\n", raw[:20] + "\r\n" + raw[20:], raw + " ", raw + ","} {
+		_, err := VerifyMachineToken(bad, testKeySet(), testMachinePolicy(), testClientID, testNow)
+		wantMachineCause(t, err, ReasonTokenMalformed)
+	}
+}
+
 func TestVerifyMachineTokenRefusesAnEmptyClient(t *testing.T) {
 	raw := signToken(t, testKID, machineClaims(func(c map[string]any) { delete(c, "azp") }))
 	_, err := VerifyMachineToken(raw, testKeySet(), testMachinePolicy(), "", testNow)

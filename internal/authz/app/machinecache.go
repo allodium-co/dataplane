@@ -168,6 +168,9 @@ func (c *Checker) mint(ctx context.Context, key string, id MachineIdentity) (dom
 	cache.breaker.success()
 	minted := c.now()
 	token, err := c.verifyMinted(ctx, raw, id, minted)
+	if domain.ReasonOf(err) == domain.ReasonMachineAccessDenied {
+		cache.evict(key)
+	}
 	if err != nil {
 		return domain.AccessToken{}, err
 	}
@@ -177,13 +180,14 @@ func (c *Checker) mint(ctx context.Context, key string, id MachineIdentity) (dom
 
 // mintFailed is the outcome of a mint that failed. A refusal is the issuer
 // answering, so it closes the breaker rather than counting toward it, and
-// it evicts the cached token: the issuer no longer stands behind it. An
+// it evicts every token cached for the client, under any of its secrets:
+// the issuer no longer stands behind the client. An
 // outage counts toward the breaker and falls back on the cached token.
 func (c *Checker) mintFailed(ctx context.Context, key string, id MachineIdentity, err error) (domain.AccessToken, error) {
 	cache := c.machine.cache
 	if errors.Is(err, ErrTokenRefused) {
 		cache.breaker.success()
-		cache.evict(key)
+		cache.revokeClient(id.ClientID)
 		c.logLimited(ctx, slog.LevelWarn, logMachineMintRefused, "authz: token issuer refused a machine client the credential verifier accepted",
 			"client_id", id.ClientID, "err", err)
 		return domain.AccessToken{}, domain.MachineDenied(domain.ReasonTokenRefused, "token issuer refused the machine identity")
@@ -211,8 +215,9 @@ func (c *Checker) serveStale(ctx context.Context, key string, retryAfter time.Du
 // verifyMinted checks a freshly minted token against the machine policy,
 // with the same one-shot key refresh for an unknown kid as a browser token.
 // A token that fails is a misprovisioned client or issuer, so it is logged
-// at error level, and never cached. One that expires sooner than expected
-// is served, with a warning.
+// at error level, and never cached; mint evicts the token cached before it
+// too, since the issuer no longer mints one the policy accepts. One that
+// expires sooner than expected is served, with a warning.
 func (c *Checker) verifyMinted(ctx context.Context, raw string, id MachineIdentity, minted time.Time) (domain.AccessToken, error) {
 	m := c.machine
 	token, err := c.verifyToken(ctx, m.keys, func(keys jose.JSONWebKeySet) (domain.AccessToken, error) {

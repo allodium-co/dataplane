@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -328,6 +329,9 @@ type MachinePolicy struct {
 // so a failure here is a misprovisioned client or issuer rather than an
 // attack. It is checked anyway: what it allows is a query as its subject.
 func VerifyMachineToken(raw string, keys jose.JSONWebKeySet, p MachinePolicy, clientID string, now time.Time) (AccessToken, error) {
+	if !isCompactJWSText(raw) {
+		return AccessToken{}, MachineDenied(ReasonTokenMalformed, "machine token holds a character no compact JWS has")
+	}
 	claims, err := verifiedClaims(raw, keys, p.TokenAlgs)
 	if err != nil {
 		return AccessToken{}, asMachineDenial(err)
@@ -339,6 +343,16 @@ func VerifyMachineToken(raw string, keys jose.JSONWebKeySet, p MachinePolicy, cl
 		return AccessToken{}, err
 	}
 	return claims.accessToken(raw), nil
+}
+
+// isCompactJWSText reports whether raw is only base64url and the dots
+// between a compact JWS's parts. The JWS decoder skips line breaks, so a
+// token with one would verify; a browser token is held to this by Precheck,
+// and a minted token, which skips Precheck, must be held to it here before
+// Allow writes it into the headers Trino reads.
+func isCompactJWSText(raw string) bool {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+	return strings.Trim(raw, alphabet) == ""
 }
 
 // asMachineDenial turns a token check's error into a machine denial with

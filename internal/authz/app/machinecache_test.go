@@ -133,6 +133,38 @@ func TestMachineCacheEvictsOnARefusedMint(t *testing.T) {
 	wantMachineDenied(t, f.submit(t), 503, domain.ReasonMachineBackendUnavailable)
 }
 
+// A refused mint drops the client's tokens cached under its other secret
+// too, as while a rotation keeps both valid: the issuer refuses the client,
+// not the secret.
+func TestMachineCacheRefusedMintEvictsTheWholeClient(t *testing.T) {
+	const alias = "etl-second-secret"
+	f := newMachineFixture(t)
+	f.verifier.id = &MachineIdentity{ClientID: machineClient}
+	f.verifier.setSecret(alias, "second")
+	second := machineRequest("POST", path)
+	second.Authorization = basicAuth(alias, "second")
+
+	f.submit(t)
+	f.clock.advance(3 * time.Minute)
+	f.check(t, second)
+	f.clock.advance(2 * time.Minute)
+	f.tokens.setErr(errIssuerRefuses)
+	wantMachineDenied(t, f.submit(t), 401, domain.ReasonTokenRefused)
+	wantMachineDenied(t, f.check(t, second), 401, domain.ReasonTokenRefused)
+}
+
+// A fresh mint that fails the policy drops the token cached before it, so
+// an issuer outage that follows cannot bring it back.
+func TestMachineCachePolicyFailureEvictsTheOlderToken(t *testing.T) {
+	f := newMachineFixture(t)
+	f.submit(t)
+	f.clock.advance(domain.MachineTokenMaxAge)
+	f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{domain.WorkspaceAdminRole} })
+	wantMachineDenied(t, f.submit(t), 401, domain.ReasonMachineRole)
+	f.tokens.setErr(errIssuerDown)
+	wantMachineDenied(t, f.submit(t), 503, domain.ReasonMachineBackendUnavailable)
+}
+
 func TestRevokeMachineClient(t *testing.T) {
 	f := newMachineFixture(t)
 	other := "bi-client"
