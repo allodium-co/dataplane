@@ -1002,7 +1002,11 @@ tool pod.
   places:
   - the ingress controller on 443, the same way a browser reaches the
     gateway, with TLS and the same token and proof checks, so a kernel's
-    query is checked like a browser's;
+    query is checked like a browser's, compute role included. A kernel's
+    token carries `compute:user` and no other platform role, and only for
+    an owner whose roles include it, so code in the tool can run its
+    owner's queries but never read other users' query history or manage
+    compute;
   - the gateway's sign-in route (`gateway-idp`, port 9194);
   - DNS.
 

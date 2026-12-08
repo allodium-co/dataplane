@@ -180,6 +180,92 @@ func TestWarehouseAdmitsAComputeUserAndOtherHostsStayOpen(t *testing.T) {
 	}
 }
 
+// kernelToken is the access token a notebook tool's identity container
+// holds for the tool's owner: issued to the workspace's kernel client, bound
+// to the container's own DPoP key, with only the basic scope, so no
+// preferred_username; roles is its allodium_roles, nil leaving the claim out.
+func (g *workspaceGateway) kernelToken(t *testing.T, roles []string) string {
+	t.Helper()
+	thumb, err := (&jose.JSONWebKey{Key: &g.browser.PublicKey}).Thumbprint(crypto.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	claims := map[string]any{
+		"iss": catalogIssuer, "sub": catalogUserSub, "aud": catalogAudience, "typ": "DPoP",
+		"azp": "dataplane-kernel-ws-1", "scope": "basic",
+		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
+		"cnf": map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
+	}
+	if roles != nil {
+		claims["allodium_roles"] = roles
+	}
+	return signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: g.issuer, KeyID: catalogIssuerKID}}, nil, claims)
+}
+
+// sendFromKernel asks the gateway about a notebook kernel's statement to
+// host, as the Trino client in the tool pod sends it through the ingress:
+// the kernel token and a fresh proof of the container's key, and no Origin,
+// since no browser sends it.
+func (g *workspaceGateway) sendFromKernel(t *testing.T, token, host string) *authv3.CheckResponse {
+	t.Helper()
+	ath := sha256.Sum256([]byte(token))
+	proof := signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: g.browser}, (&jose.SignerOptions{EmbedJWK: true}).WithType("dpop+jwt"), map[string]any{
+		"jti": strconv.FormatInt(time.Now().UnixNano(), 36), "htm": "POST",
+		"htu": "https://" + host + "/v1/statement", "iat": time.Now().Unix(),
+		"ath": base64.RawURLEncoding.EncodeToString(ath[:]),
+	})
+	resp, err := g.server.Check(t.Context(), &authv3.CheckRequest{Attributes: &authv3.AttributeContext{
+		Request: &authv3.AttributeContext_Request{Http: &authv3.AttributeContext_HttpRequest{
+			Method: "POST", Host: host, Path: "/v1/statement",
+			Headers: map[string]string{"authorization": "DPoP " + token, "dpop": proof},
+		}},
+	}})
+	if err != nil {
+		t.Fatalf("Check(POST %s/v1/statement): %v", host, err)
+	}
+	return resp
+}
+
+// Symptom: a notebook kernel is a second way to a warehouse. A user with no
+// compute role who obtains a kernel token, which needs no tool session of
+// theirs, sends its SQL to the warehouse host and the gateway forwards it.
+// A kernel token is held to the same compute role as a browser's: one
+// naming none is refused 403 compute_role_required. Control: a kernel token
+// carrying compute:user, the one platform role a kernel token is given for
+// an owner allowed to use compute, has its statement forwarded, so notebook
+// SQL keeps working.
+func TestNotebookKernelNeedsAComputeRole(t *testing.T) {
+	t.Run("kernel token without a compute role", func(t *testing.T) {
+		g := newWorkspaceGateway(t)
+
+		resp := g.sendFromKernel(t, g.kernelToken(t, nil), salesWarehouse)
+
+		if resp.GetStatus().GetCode() == int32(codes.OK) {
+			t.Fatal("the gateway forwards the kernel's statement to the warehouse, want it refused")
+		}
+		denied := resp.GetDeniedResponse()
+		if status, body := denied.GetStatus().GetCode(), denied.GetBody(); status != 403 || body != "compute_role_required" {
+			t.Fatalf("the kernel sees %d %q, want 403 \"compute_role_required\"", status, body)
+		}
+	})
+
+	t.Run("kernel token with compute:user", func(t *testing.T) {
+		g := newWorkspaceGateway(t)
+		token := g.kernelToken(t, []string{"compute:user"})
+
+		resp := g.sendFromKernel(t, token, salesWarehouse)
+
+		if resp.GetStatus().GetCode() != int32(codes.OK) || resp.GetOkResponse() == nil {
+			denied := resp.GetDeniedResponse()
+			t.Fatalf("the kernel sees %d %q, want its statement forwarded", denied.GetStatus().GetCode(), denied.GetBody())
+		}
+		if got := forwardedHeaders(resp)["authorization"]; got != "Bearer "+token {
+			t.Fatalf("Trino gets authorization %q, want the kernel's token as Bearer", got)
+		}
+	})
+}
+
 // Symptom: a dbt project's machine client, whose service account the realm
 // gives no compute role, queries a warehouse over HTTP Basic and the gateway
 // forwards it, so a client nobody allowed to use compute runs queries. The
