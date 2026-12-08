@@ -138,6 +138,26 @@ func TestMachinePrecheck(t *testing.T) {
 	}
 }
 
+// The client's address reaches the credential verifier, so it can record
+// where a credential was used; a refused request carries none.
+func TestMachinePrecheckCarriesTheClientIP(t *testing.T) {
+	hosts := NewWarehouseHosts(testDomain)
+	req := machineRequest()
+	req.ClientIP = "203.0.113.7"
+	c, err := MachinePrecheck(req, hosts)
+	if err != nil {
+		t.Fatalf("MachinePrecheck: %v", err)
+	}
+	if c.ClientIP != req.ClientIP {
+		t.Fatalf("ClientIP = %q, want %q", c.ClientIP, req.ClientIP)
+	}
+
+	req.Authorization = "Basic !!!"
+	if c, err := MachinePrecheck(req, hosts); err == nil || c.ClientIP != "" {
+		t.Fatalf("malformed credential: ClientIP = %q, err = %v; want none and an error", c.ClientIP, err)
+	}
+}
+
 func insert(s string, at int, what string) string { return s[:at] + what + s[at:] }
 
 func TestWarehouseHostsZeroValueMatchesNothing(t *testing.T) {
