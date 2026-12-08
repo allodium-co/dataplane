@@ -689,12 +689,15 @@ spec:
 #     API server can check, with a TokenReview per new token. Without this,
 #     where the CNI polices pod-to-own-node traffic, the review fails, the
 #     verifier answers 503, and warehouses refuse the queries they cannot
-#     check against current rules.
+#     check against current rules. The verifier also watches the agent's
+#     ClusterSpec for the service accounts machine clients authenticate as;
+#     without this it has none, and refuses every Basic credential.
 #     The gateway's Valkey pods carry another component label and are not
 #     selected.
 #     It widens nothing else at the Kubernetes layer: the gateway's
-#     ClusterRole only creates TokenReviews (gateway-rbac.yaml), and only
-#     the verifier container holds the ServiceAccount's token. The rule
+#     ClusterRole only creates TokenReviews, its Role only reads that one
+#     ClusterSpec (gateway-rbac.yaml), and only the verifier container
+#     holds the ServiceAccount's token. The rule
 #     covers the whole gateway pod, so Envoy shares the network reach, with
 #     no credential to use it.
 #     Same destination and ports as #7. Rendered only with the gateway.
@@ -800,12 +803,13 @@ spec:
 #     The rule covers the whole gateway pod, so Envoy shares it, on the
 #     control-plane port only. The verifier's kernel IdP route relays tool
 #     pods' token requests to the issuer's token endpoint over this same
-#     rule, since the issuer is the same IdP.
+#     rule, since the issuer is the same IdP, and so do its mints of
+#     machine clients' service account tokens.
 #     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production
 #     networkPolicy.controlPlane.cidrs must list the CIDR the jwksUri host
 #     resolves to, or default-deny silently blocks the fetch and the gateway
 #     denies every browser request, and the issuer host's CIDR too if it
-#     differs, or kernel sign-in fails.
+#     differs, or kernel sign-in and every machine client fail.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

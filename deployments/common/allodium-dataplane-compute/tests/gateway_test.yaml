@@ -4,6 +4,7 @@ templates:
   - templates/gateway-deployment.yaml
   - templates/gateway-idp-service.yaml
   - templates/gateway-ingress.yaml
+  - templates/gateway-machine-key-secret.yaml
   - templates/gateway-mask-salt-secret.yaml
   - templates/gateway-rbac.yaml
   - templates/gateway-rules-service.yaml
@@ -1276,6 +1277,123 @@ tests:
             name: rule-bundle
           any: true
 
+  - it: mounts the machine key into the verifier only
+    # The private half of the key every service account's client
+    # authenticates with. Envoy faces the browser and never mints a token, so
+    # only the verifier's container mounts it, and the root-owned file can be
+    # world-readable without an fsGroup.
+    set: *base
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: machine-key
+            mountPath: /etc/authz/machine-key
+            readOnly: true
+      # A directory mount, so the file is the key Secret's key.pem alone.
+      - notExists:
+          path: spec.template.spec.containers[1].volumeMounts[?(@.name == "machine-key")].subPath
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: machine-key
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /etc/authz/machine-key
+          any: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: machine-key
+            secret:
+              secretName: gateway-machine-key
+              defaultMode: 0444
+              items:
+                - key: key.pem
+                  path: key.pem
+      - notExists:
+          path: spec.template.spec.securityContext.fsGroup
+
+  - it: turns machine access on with the gateway, against the agent's ClusterSpec and the issuer's token endpoint
+    # The issuer's trailing slash is dropped before the endpoint path, as
+    # for the kernel route; no workspaceId is needed.
+    set:
+      <<: *base
+      allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme/
+      polaris.oidc.issuer: https://idp.acme.internal/realms/acme/
+    release:
+      name: t
+      namespace: tenant-compute
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_MACHINE_WAREHOUSE_DOMAIN
+            value: lakehouse.acme.internal
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_MACHINE_KEY_FILE
+            value: /etc/authz/machine-key/key.pem
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_MACHINE_TOKEN_ENDPOINT
+            value: https://idp.acme.internal/realms/acme/protocol/openid-connect/token
+      # The agent chart's default reconciler.clusterSpecName, in this
+      # release's namespace, where the agent's Role lets it keep its CR.
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CLUSTER_SPEC_NAMESPACE
+            value: tenant-compute
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CLUSTER_SPEC_NAME
+            value: default
+      # The API server credential the watch needs is mounted with it.
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: kube-api-access
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
+
+  - it: watches the ClusterSpec the agent is given
+    set:
+      <<: *base
+      allodium-agent.reconciler.clusterSpecName: acme-spec
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: AUTHZ_CLUSTER_SPEC_NAME
+            value: acme-spec
+
+  - it: fails without a ClusterSpec name, since the verifier would know no service account
+    set:
+      <<: *base
+      allodium-agent.reconciler.clusterSpecName: ""
+    template: templates/gateway-deployment.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: allodium-agent.reconciler.clusterSpecName is empty
+
   - it: gives the verifier alone an API server token of the gateway ServiceAccount
     # The verifier reviews warehouses' tokens with it. Nothing is mounted
     # into every container, so Envoy, which faces the browser, holds no API
@@ -2200,8 +2318,8 @@ tests:
       - notExists:
           path: spec.template.metadata.annotations["checksum/tls"]
 
-  - it: keeps Valkey's CA, the mask salt and the API token mounts beside the optional ones
-    # All three are always mounted. The identity sync is on in the base
+  - it: keeps Valkey's CA, the mask salt, the machine key and the API token mounts beside the optional ones
+    # All four are always mounted. The identity sync is on in the base
     # values; the control-plane CA is the other optional mount.
     set:
       <<: *base
@@ -2222,6 +2340,9 @@ tests:
               readOnly: true
             - name: mask-salt
               mountPath: /etc/authz/mask-salt
+              readOnly: true
+            - name: machine-key
+              mountPath: /etc/authz/machine-key
               readOnly: true
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
