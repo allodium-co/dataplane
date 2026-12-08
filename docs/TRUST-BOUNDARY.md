@@ -1152,8 +1152,8 @@ realm writes them.
   token naming neither with `PermissionDenied`, before the request reaches
   Spark Connect. `compute:manager` does not include it, because a Spark
   cluster reads all of the tenant's data whatever the catalog grants. A
-  notebook kernel's token carries only `compute:user`, so code in a tool
-  cannot use a Spark cluster as its owner.
+  notebook kernel's token carries no Spark role (at most `compute:user`),
+  so code in a tool cannot use a Spark cluster as its owner.
 
 ### What a compromised control plane could do
 
