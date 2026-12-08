@@ -331,8 +331,11 @@ func (g *catalogAdminGateway) signIn(t *testing.T, sub string, roles, groups []s
 	claims := map[string]any{
 		"iss": catalogIssuer, "sub": sub, "aud": catalogAudience, "typ": "DPoP",
 		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
-		"cnf":            map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
-		"allodium_roles": roles,
+		"cnf": map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
+	}
+	// A notebook kernel's token carries no roles claim at all.
+	if roles != nil {
+		claims["allodium_roles"] = roles
 	}
 	if groups != nil {
 		claims["groups"] = groups
@@ -413,6 +416,31 @@ func TestCatalogAdminRoleMakesItsHolderTheCatalogAdmin(t *testing.T) {
 		t.Fatal("Alice signed in again without catalog:admin and her principal still holds the catalog:admin principal role after a catalog request")
 	}
 	wantStatus(t, "the groups list, for Alice after losing catalog:admin,", g.callGroups(t, alice, http.MethodGet, ""), http.StatusForbidden)
+}
+
+// Symptom: Alice holds catalog:admin and runs a notebook beside the Access
+// pages. Her kernel's tokens carry her groups but no roles at all. A kernel
+// request must not take the catalog admin role from her principal, or Polaris
+// refuses her browser's next request, whose token asks for it. The control:
+// a kernel token naming a group called catalog:admin takes away an
+// assignment, since Polaris would read that group as asking for the role.
+func TestCatalogAdminRoleSurvivesHerNotebook(t *testing.T) {
+	g := newCatalogAdminGateway(t)
+
+	browser := g.signIn(t, "alice", []string{"compute:user", catalogAdminRole}, nil)
+	g.browseCatalog(t, browser)
+	kernel := g.signIn(t, "alice", nil, []string{"analysts"})
+	g.browseCatalog(t, kernel)
+	if !g.polaris.holdsCatalogAdmin("alice") {
+		t.Fatal("Alice's notebook kernel sent a catalog request and her principal lost the catalog:admin principal role, so Polaris refuses her browser's next request")
+	}
+	wantStatus(t, "the groups list, for Alice's browser after her kernel's request,", g.callGroups(t, browser, http.MethodGet, ""), http.StatusOK)
+
+	forged := g.signIn(t, "alice", nil, []string{catalogAdminRole})
+	g.browseCatalog(t, forged)
+	if g.polaris.holdsCatalogAdmin("alice") {
+		t.Fatal("a kernel token naming a group called catalog:admin left the catalog:admin principal role assigned for Polaris to activate")
+	}
 }
 
 // Control: Bob never held catalog:admin. The groups endpoint refuses him

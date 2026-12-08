@@ -1220,7 +1220,9 @@ realm writes them.
   You grant the role in the accounts app, the realm writes it into the
   token, and the gateway's identity sync assigns the user the `catalog:admin`
   principal role that holds the catalog's `catalog_admin`, and revokes it
-  when a later token no longer carries the role. It arrives in the verified
+  when a later token carries roles without it. A notebook kernel's token
+  carries no roles and leaves the assignment as it is, but it never asks
+  Polaris for the role either. It arrives in the verified
   token the data plane already receives; nothing about the catalog goes back
   to the control plane. Polaris's role filter passes no other
   `area:level` value of this claim.

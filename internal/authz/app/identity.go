@@ -104,6 +104,11 @@ type Identity struct {
 	// CatalogAdminPrincipalRole. It comes from that claim alone, never from
 	// Groups.
 	CatalogAdmin bool
+	// HasRoles is whether the token's allodium_roles claim holds any value.
+	// A token without one says nothing about the catalog admin role: a
+	// notebook kernel's tokens carry groups but never roles, while every
+	// token a signed-in user's workspace session holds carries at least one.
+	HasRoles bool
 }
 
 // DefaultIdentitySyncTTL is how long a principal is trusted to exist, and the
@@ -119,10 +124,18 @@ const maxIdentitySyncEntries = 10_000
 // IdentitySync makes the catalog principal named by a token's subject exist
 // and hold exactly the managed principal roles named by its groups, and makes
 // every group that passes ValidGroupName such a role. It also makes the
-// principal hold CatalogAdminPrincipalRole exactly while the token holds the
-// platform's catalog admin role: assigned when the token holds it, revoked
-// when it does not. That role is never created by the sync; a store without
-// it fails the sync of every token that holds the role.
+// principal hold CatalogAdminPrincipalRole exactly while the user holds the
+// platform's catalog admin role: assigned when the token's roles name it,
+// revoked when the token carries roles without it. A token that carries no
+// roles, as a notebook kernel's never does, leaves the assignment as it is:
+// it requests no catalog admin role from Polaris, so the assignment is not
+// active on its requests, and revoking would break the same user's
+// concurrent browser requests, whose tokens do request it. The one exception
+// is a token whose groups name CatalogAdminPrincipalRole, which Polaris reads
+// as a request for it: that revokes, so a group of that name can never
+// activate an assignment its member no longer holds. That role is never
+// created by the sync; a store without it fails the sync of every token that
+// holds the role.
 //
 // Polaris turns each group in a token into a requested principal role and
 // answers 401 when any requested role is not assigned to the principal. So a
@@ -322,7 +335,7 @@ func (s *IdentitySync) reconcile(ctx context.Context, subject string, id Identit
 		return fmt.Errorf("identity sync: list assigned roles: %w", err)
 	}
 	assign, revoke := roleChanges(groups, managed, assigned)
-	adminAssign, adminRevoke := catalogAdminChange(id.CatalogAdmin, assigned)
+	adminAssign, adminRevoke := catalogAdminChange(id, assigned)
 	return s.apply(ctx, subject, append(assign, adminAssign...), append(revoke, adminRevoke...))
 }
 
@@ -482,8 +495,13 @@ func roleChanges(groups, managed, assigned []string) (assign, revoke []string) {
 }
 
 // catalogAdminChange is the diff for CatalogAdminPrincipalRole: desired when
-// the token holds the catalog admin role, current when it is among assigned.
-func catalogAdminChange(desired bool, assigned []string) (assign, revoke []string) {
+// id holds the catalog admin role, current when it is among assigned, and no
+// change at all when id does not decide it (see catalogAdminWanted).
+func catalogAdminChange(id Identity, assigned []string) (assign, revoke []string) {
+	desired, decided := catalogAdminWanted(id)
+	if !decided {
+		return nil, nil
+	}
 	current := slices.Contains(assigned, CatalogAdminPrincipalRole)
 	switch {
 	case desired && !current:
@@ -524,16 +542,31 @@ func difference(a, b map[string]bool) []string {
 	return out
 }
 
-// identityHash identifies an Identity: groupsHash of its groups, marked when
-// it holds the catalog admin role. Two identities that differ only in that
-// role hash apart, so concurrent syncs of them never share a result.
-func identityHash(id Identity) string {
-	h := groupsHash(id.Groups)
-	if id.CatalogAdmin {
-		// A hex digest never holds a colon, so no group set hashes to this.
-		return "catalog-admin:" + h
+// catalogAdminWanted reports whether id's principal should hold
+// CatalogAdminPrincipalRole, and whether id decides that at all. Roles that
+// name the catalog admin role want it; roles without it do not. With no
+// roles, only a group named like the role decides, against it: Polaris reads
+// that group as a request for the role, which must not find a stale
+// assignment. id.Groups is read unfiltered, since ValidGroupName rejects that
+// name and Polaris's filter passes it.
+func catalogAdminWanted(id Identity) (want, decided bool) {
+	switch {
+	case id.CatalogAdmin:
+		return true, true
+	case id.HasRoles:
+		return false, true
+	case slices.Contains(id.Groups, CatalogAdminPrincipalRole):
+		return false, true
 	}
-	return h
+	return false, false
+}
+
+// identityHash identifies an Identity: groupsHash of its groups, prefixed
+// with whether it carries roles and holds the catalog admin role. Two
+// identities that differ only in those hash apart, so concurrent syncs of
+// them never share a result.
+func identityHash(id Identity) string {
+	return fmt.Sprintf("roles=%t,catalog-admin=%t:%s", id.HasRoles, id.CatalogAdmin, groupsHash(id.Groups))
 }
 
 // groupsHash identifies a group set: a SHA-256 of the sorted, de-duplicated

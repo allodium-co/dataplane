@@ -1148,8 +1148,10 @@ On every install and upgrade the Polaris bootstrap Job makes sure that:
   roles to existing principal roles.
 
 The auth gateway assigns the `catalog:admin` principal role to a user whose
-token carries `catalog:admin`, and revokes it from a user whose token no
-longer does; it never creates or deletes the role itself. A user granted the
+token carries `catalog:admin`, and revokes it from a user whose token
+carries their roles without it; it never creates or deletes the role itself.
+A notebook kernel's token carries no roles, so it leaves the assignment as it
+is, and Polaris never activates the role for it. A user granted the
 role in the accounts app gets it at their first request after signing in
 again, once their new token carries it, and a user whose role is revoked
 loses it the same way. Polaris activates the role only for a token that
