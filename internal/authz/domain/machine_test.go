@@ -337,6 +337,7 @@ func TestVerifyMachineToken(t *testing.T) {
 		{name: "no azp", mutate: del("azp"), cause: ReasonMachineAZP},
 		{name: "no sub", mutate: del("sub"), cause: ReasonTokenMalformed},
 		{name: "workspace admin", mutate: set("allodium_roles", []string{"compute:user", WorkspaceAdminRole}), cause: ReasonMachineRole},
+		{name: "legacy workspace admin", mutate: set("allodium_roles", []string{LegacyWorkspaceAdminRole}), cause: ReasonMachineRole},
 		{name: "roles not an array", mutate: set("allodium_roles", "compute:user"), cause: ReasonTokenMalformed},
 		{name: "unknown kid", kid: "rotated-away", cause: ReasonTokenSignature},
 	}

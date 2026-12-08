@@ -373,9 +373,9 @@ func (c tokenClaims) validateIssued(p MachinePolicy, now time.Time) error {
 
 // validateMachine checks that the token is one minted for clientID and
 // nothing more. A key binding means the issuer took the token for a
-// browser's. workspace_admin is never granted to a machine client, so a
-// token naming it is refused rather than allowed to administer the
-// workspace from a script.
+// browser's. The workspace admin role is never granted to a machine client,
+// so a token naming it, under any name WorkspaceAdmin accepts, is refused
+// rather than allowed to administer the workspace from a script.
 func (c tokenClaims) validateMachine(clientID string) error {
 	switch {
 	case c.jkt() != "":
@@ -386,7 +386,7 @@ func (c tokenClaims) validateMachine(clientID string) error {
 		return MachineDenied(ReasonMachineAZP, "machine token was minted for another client")
 	case c.Subject == "":
 		return MachineDenied(ReasonTokenMalformed, "machine token has no sub")
-	case slices.Contains(c.Roles, WorkspaceAdminRole):
+	case c.accessToken("").WorkspaceAdmin():
 		return MachineDenied(ReasonMachineRole, "machine token carries the workspace admin role")
 	}
 	return nil
