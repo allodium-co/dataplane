@@ -268,8 +268,8 @@ func TestReadAPIShowsANonAdminOnlyTheirOwnQueries(t *testing.T) {
 	}
 }
 
-// Only a token whose allodium_roles holds workspace_admin reads every
-// user's queries; filters then narrow them.
+// Only a token whose allodium_roles holds workspace:admin or
+// workspace_admin reads every user's queries; filters then narrow them.
 func TestReadAPIShowsAnAdminEveryonesQueries(t *testing.T) {
 	db, _ := readStore(t)
 	srv := readServer(t, db)

@@ -212,7 +212,7 @@ URL, so your ingress controller's access log, in your cluster, can record
 it; the gateway and the reader log neither it nor any query text. The agent renders the gateway's route
 to it, as it renders every route, but never calls it and never receives a
 record: no query history crosses its connection to the control plane.
-`workspace:admin` is a realm role, so an admin of one workspace reads the
+Either name is a realm role, so an admin of one workspace reads the
 history of every workspace of the tenant.
 
 With warehouse authentication on, which the Terraform module always sets
