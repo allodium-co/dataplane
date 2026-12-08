@@ -1,9 +1,10 @@
 // Package app holds the auth gateway's use case: deciding whether Envoy may
-// forward a browser request to a warehouse or the catalog. It composes the
-// pure checks in internal/authz/domain with what they cannot do themselves,
-// reading the issuer's key set, remembering used proofs and syncing the
-// catalog's principals, behind the ports declared here. No framework
-// imports.
+// forward a browser request to a warehouse or the catalog, or a machine
+// client's to a warehouse. It composes the pure checks in
+// internal/authz/domain with what they cannot do themselves, reading the
+// issuer's key set, remembering used proofs, syncing the catalog's
+// principals and checking and minting machine credentials, behind the ports
+// declared here. No framework imports.
 package app
 
 import (
@@ -80,6 +81,9 @@ type Checker struct {
 	// ruleTables, when set, names the tables with access rules, which the
 	// rename guard keeps from being renamed. See EnableRenameGuard.
 	ruleTables RuleTables
+	// machine, when set, decides Basic requests from machine clients. See
+	// EnableMachineAccess.
+	machine *machineAccess
 }
 
 // RuleTables names the tables that have access rules.
@@ -119,6 +123,11 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 // runs user code. The tool path verifies DPoP credentials on the kernel
 // status route alone, and forwards none.
 //
+// A Basic request, once machine access is enabled, is decided on the
+// machine path, which swaps the client's credential for a token it mints;
+// see checkMachine. Without it, Basic is just another scheme the DPoP path
+// refuses.
+//
 // A catalog write must also pass the catalog write guard and, when it is a
 // table rename, the rename guard. Both run after the credentials verify, so
 // they say nothing to a caller who has none, and before the identity sync,
@@ -126,6 +135,9 @@ func NewChecker(cfg domain.Config, keys KeySource, replay ReplayStore, now func(
 func (c *Checker) Check(ctx context.Context, req domain.Request) domain.Decision {
 	if domain.IsToolRequest(req) {
 		return c.checkTool(ctx, req)
+	}
+	if c.machine != nil && domain.IsBasic(req.Authorization) {
+		return c.checkMachine(ctx, req)
 	}
 	token, err := c.verify(ctx, req)
 	if err == nil {
@@ -296,7 +308,9 @@ func (c *Checker) verify(ctx context.Context, req domain.Request) (domain.Access
 		return domain.AccessToken{}, err
 	}
 	now := c.now()
-	token, err := c.verifyToken(ctx, creds.Token, now)
+	token, err := c.verifyToken(ctx, c.keys, func(keys jose.JSONWebKeySet) (domain.AccessToken, error) {
+		return domain.VerifyAccessToken(creds.Token, keys, c.cfg, now)
+	})
 	if err != nil {
 		return domain.AccessToken{}, err
 	}
@@ -310,22 +324,27 @@ func (c *Checker) verify(ctx context.Context, req domain.Request) (domain.Access
 	return token, nil
 }
 
-func (c *Checker) verifyToken(ctx context.Context, raw string, now time.Time) (domain.AccessToken, error) {
-	keys, err := c.keys.KeySet(ctx)
+// tokenVerifier verifies one token against a key set, failing with an error
+// wrapping domain.ErrUnknownKeyID when the token's kid is in none of its keys.
+type tokenVerifier func(keys jose.JSONWebKeySet) (domain.AccessToken, error)
+
+// verifyToken verifies a token with verify against the keys from src.
+func (c *Checker) verifyToken(ctx context.Context, src KeySource, verify tokenVerifier) (domain.AccessToken, error) {
+	keys, err := src.KeySet(ctx)
 	if err != nil {
 		return domain.AccessToken{}, c.keySourceUnavailable(ctx, err)
 	}
-	token, err := domain.VerifyAccessToken(raw, keys, c.cfg, now)
+	token, err := verify(keys)
 	if !errors.Is(err, domain.ErrUnknownKeyID) {
 		return token, err
 	}
-	return c.verifyWithRefreshedKeys(ctx, raw, now, err)
+	return c.verifyWithRefreshedKeys(ctx, src, verify, err)
 }
 
 // verifyWithRefreshedKeys retries a token whose kid was unknown, once, with
 // a refreshed set. Without a refresher the original denial stands.
-func (c *Checker) verifyWithRefreshedKeys(ctx context.Context, raw string, now time.Time, unknownKid error) (domain.AccessToken, error) {
-	r, ok := c.keys.(KeyRefresher)
+func (c *Checker) verifyWithRefreshedKeys(ctx context.Context, src KeySource, verify tokenVerifier, unknownKid error) (domain.AccessToken, error) {
+	r, ok := src.(KeyRefresher)
 	if !ok {
 		return domain.AccessToken{}, unknownKid
 	}
@@ -333,7 +352,7 @@ func (c *Checker) verifyWithRefreshedKeys(ctx context.Context, raw string, now t
 	if err != nil {
 		return domain.AccessToken{}, c.keySourceUnavailable(ctx, err)
 	}
-	return domain.VerifyAccessToken(raw, keys, c.cfg, now)
+	return verify(keys)
 }
 
 func (c *Checker) keySourceUnavailable(ctx context.Context, err error) error {
@@ -345,9 +364,10 @@ func (c *Checker) keySourceUnavailable(ctx context.Context, err error) error {
 // sees a 503 and nothing about its cause. Port errors come from the key set
 // fetch, whose inputs are the jwks_uri and public keys; the replay store,
 // whose inputs are hashes of the proof's jkt and jti and of the token's sub;
-// the identity store, whose errors IdentitySync wraps without the token's
-// sub or groups; and the rule tables, whose errors RuleTables keeps free of
-// names and rules. So err never carries a credential. An outage fails
+// the machine credential verifier, whose errors its contract keeps free of
+// the secret; the identity store, whose errors IdentitySync wraps without
+// the token's sub or groups; and the rule tables, whose errors RuleTables
+// keeps free of names and rules. So err never carries a credential. An outage fails
 // every request, so the log is rate-limited per reason.
 func (c *Checker) portFailed(ctx context.Context, reason domain.Reason, detail string, err error) error {
 	c.logLimited(ctx, slog.LevelError, reason, "authz: dependency failed", "err", err)
