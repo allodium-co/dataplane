@@ -2265,7 +2265,12 @@ tests:
           pattern: "encode_raw_headers"
       - matchRegex:
           path: data["envoy.yaml"]
-          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\s+- exact: content-type\\s+- exact: content-encoding\\s+- exact: content-length\\n"
+          pattern: "(?s)allowed_headers:\\s+patterns:\\s+- exact: authorization\\s+- exact: dpop\\s+- exact: origin\\s+- exact: cookie\\s+- exact: upgrade\\s+- exact: sec-fetch-dest\\s+- exact: content-type\\s+- exact: content-encoding\\s+- exact: content-length\\s+- exact: x-forwarded-proto\\s+- exact: x-envoy-external-address\\n"
+      # The verifier takes the client address from the x-envoy-external-address
+      # Envoy writes; X-Forwarded-For is a list a client starts.
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?m)^\\s*- (exact|prefix|suffix|contains|safe_regex): .*x-forwarded-for"
 
   - it: sends the verifier a body's media type, encoding and length but buffers no body itself
     # The verifier checks a catalog write's body and refuses one Polaris
@@ -2333,9 +2338,43 @@ tests:
       - notMatchRegex:
           path: data["envoy.yaml"]
           pattern: "path_config_source|/etc/envoy/routes"
+
+  - it: derives the client address itself, trusting one proxy by default
+    # Envoy is the edge: it takes the client one X-Forwarded-For entry back
+    # from the peer it appends and keeps the ingress's X-Forwarded-Proto.
+    # Both settings sit in the gateway listener, before the health listener.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
       - matchRegex:
           path: data["envoy.yaml"]
+          pattern: "(?s)stat_prefix: gateway\\n.*\\n\\s+use_remote_address: true\\n\\s+xff_num_trusted_hops: 1\\n.*stat_prefix: health\\n"
+      - notMatchRegex:
+          path: data["envoy.yaml"]
           pattern: "use_remote_address: false"
+      - notMatchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)stat_prefix: health\\n.*(use_remote_address|xff_num_trusted_hops)"
+
+  - it: trusts as many proxies as gateway.ingress.trustedProxyHops names
+    set:
+      <<: *base
+      gateway.ingress.trustedProxyHops: 2
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)stat_prefix: gateway\\n.*\\n\\s+use_remote_address: true\\n\\s+xff_num_trusted_hops: 2\\n.*stat_prefix: health\\n"
+
+  - it: logs both the derived client address and the peer that connected
+    # A lost source address shows up as every client logging one node or
+    # load-balancer address; the direct address tells the two apart.
+    set: *base
+    template: templates/gateway-envoy-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["envoy.yaml"]
+          pattern: "(?s)access_log:\\n.*json_format:\\n.*\\n\\s+downstream_remote_address: \"%DOWNSTREAM_REMOTE_ADDRESS%\"\\n\\s+downstream_direct_remote_address: \"%DOWNSTREAM_DIRECT_REMOTE_ADDRESS%\"\\n.*- name: health\\n"
 
   - it: dials the agent's xDS Service over HTTP/2 with keepalive pings
     set: *base

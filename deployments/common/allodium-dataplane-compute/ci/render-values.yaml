@@ -23,7 +23,8 @@
 # module does by default: Spark off on both the agent and Polaris's Spark
 # principal, and Spark's own key Secret by the name the module gives it. It
 # sets the checksum of Polaris's object-store key, which the module always
-# passes, so the render covers its pod-template annotation. Placeholder
+# passes, so the render covers its pod-template annotation. It sets the
+# gateway's trusted proxy count, which the module always passes. Placeholder
 # values.
 allodium-agent:
   enabled: true
@@ -85,6 +86,8 @@ gateway:
   workspaceOrigin: https://acme.app.example.com
   tls:
     secretName: dataplane-tls
+  ingress:
+    trustedProxyHops: 1
   rules:
     passwordSecret: access-rules-verifier
   retiredSparkKey:

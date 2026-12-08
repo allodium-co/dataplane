@@ -554,6 +554,21 @@ variable "ingress_class_name" {
   }
 }
 
+# The gateway takes the client address from X-Forwarded-For, this many
+# entries back. It is sound only while nothing but the ingress controller can
+# connect to the gateway, which the default-deny lockdown enforces.
+variable "ingress_trusted_proxy_hops" {
+  description = "Number of proxies in front of the gateway that each append the address they received a request from to X-Forwarded-For, your ingress controller included: 1 for ingress-nginx alone, 2 for an L7 load balancer that appends in front of a controller that also appends. The gateway takes the client address that many entries back and records it as the client in its decisions and access log. Too low a count records a proxy as every client; too high lets a client choose its own address. At least 1, because the gateway needs the X-Forwarded-Proto your controller sets. The client address is trustworthy only while the gateway admits nothing but your ingress controller's namespace and every proxy in front preserves the source address (see README.md, \"Ingress controller\"). A whole number from 1 to 10."
+  type        = number
+  default     = 1
+  nullable    = false
+
+  validation {
+    condition     = floor(var.ingress_trusted_proxy_hops) == var.ingress_trusted_proxy_hops && var.ingress_trusted_proxy_hops >= 1 && var.ingress_trusted_proxy_hops <= 10
+    error_message = "ingress_trusted_proxy_hops must be a whole number from 1 to 10: the number of proxies in front of the gateway that append to X-Forwarded-For, your ingress controller included (1 for ingress-nginx alone). 0 is refused because the gateway would then replace your controller's X-Forwarded-Proto: https with http, and warehouses would hand browsers http URLs."
+  }
+}
+
 # Set by the customer, never issued by the control plane: catalog access is
 # the customer's to decide (docs/TRUST-BOUNDARY.md).
 variable "catalog_admin_group" {

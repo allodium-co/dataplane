@@ -143,3 +143,67 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "is not a valid parent domain"
+
+  # Envoy takes the client address trustedProxyHops entries back in
+  # X-Forwarded-For; with 0 it would overwrite the ingress's
+  # X-Forwarded-Proto: https with http, and Trino would hand browsers http
+  # URLs.
+  - it: accepts the most trusted proxies there are, 10
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.ingress.trustedProxyHops: 10
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails on 0 trusted proxies, which would turn the scheme Trino sees into http
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.ingress.trustedProxyHops: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.ingress.trustedProxyHops 0 must be a whole number from 1 to 10"
+
+  - it: fails on a negative trusted proxy count
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.ingress.trustedProxyHops: -1
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.ingress.trustedProxyHops -1 must be a whole number from 1 to 10"
+
+  - it: fails on more than 10 trusted proxies
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.ingress.trustedProxyHops: 11
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.ingress.trustedProxyHops 11 must be a whole number from 1 to 10"
+
+  - it: fails on a fractional trusted proxy count
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.ingress.trustedProxyHops: 1.5
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.ingress.trustedProxyHops 1.5 must be a whole number from 1 to 10"
+
+  - it: fails on a trusted proxy count that is not a number
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.ingress.trustedProxyHops: two
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.ingress.trustedProxyHops two must be a whole number from 1 to 10"

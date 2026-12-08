@@ -508,6 +508,11 @@ spec:
 #     traffic reaches them only through the gateway, which checks the proof
 #     (#11, #14). Selecting more pods here would open them to ingress-nginx,
 #     and policies are additive, so no other policy could take that back.
+#     This rule is also what makes the client address and scheme the gateway
+#     passes its verifier trustworthy: Envoy takes both from the
+#     X-Forwarded-For and X-Forwarded-Proto of whoever connects to its
+#     request port, which only the ingress controller's namespace may, so
+#     admitting another source there lets that source set them.
 #     Rendered inside networkPolicy.enabled because it only compensates for
 #     default-deny-ingress (#1b). With the lockdown off nothing in this chart
 #     selects the gateway, and it needs no allow: every request Envoy takes
@@ -515,7 +520,9 @@ spec:
 #     what any pod could then send the IdP directly, the activity port
 #     tells any pod only which tool sessions exist and when each was last
 #     used, never whose they are or what was done in them, and the rule
-#     bundle answers only a caller holding a warehouse's token.
+#     bundle answers only a caller holding a warehouse's token. The client
+#     address and scheme the verifier sees are then not trustworthy, though:
+#     any pod that reaches Envoy's request port can set them.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

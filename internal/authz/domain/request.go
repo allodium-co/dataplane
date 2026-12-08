@@ -81,6 +81,16 @@ type Request struct {
 	// CatalogGuard is set by the context extension of a catalog route that
 	// forwards to Polaris: its writes must pass CheckCatalogWrite.
 	CatalogGuard bool
+	// ClientIP is the client's address as Envoy derived it, the raw
+	// x-envoy-external-address header Envoy writes as the edge: the
+	// X-Forwarded-For entry the gateway's trusted hop count points at,
+	// which is the address the ingress observed. The verifier never parses
+	// X-Forwarded-For itself.
+	ClientIP string
+	// ForwardedProto is the raw X-Forwarded-Proto header value: the scheme
+	// the ingress received the request on, which Envoy keeps from its
+	// nearest hop.
+	ForwardedProto string
 }
 
 // Reason is a stable machine-readable code for why a request was denied. It

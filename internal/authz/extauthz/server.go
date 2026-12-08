@@ -115,6 +115,12 @@ func toDomain(h *authv3.AttributeContext_HttpRequest, ext map[string]string) dom
 		// Like the tool marks, the catalog guard mark comes from the route
 		// alone. It only ever adds a check.
 		CatalogGuard: ext[gateway.GatewayCatalogGuardKey] != "",
+		// Envoy writes x-envoy-external-address itself, as the edge, from
+		// X-Forwarded-For and the trusted hop count, over any copy the
+		// client sent. The CheckRequest's source address is the peer that
+		// connected, the ingress controller, not the client.
+		ClientIP:       headers["x-envoy-external-address"],
+		ForwardedProto: headers["x-forwarded-proto"],
 	}
 }
 
@@ -131,9 +137,9 @@ func requestBody(h *authv3.AttributeContext_HttpRequest) []byte {
 	return nil
 }
 
-// logDecision writes one line per decision. It names the request by method
-// and host only: the path can carry a query string with user data or a
-// sign-in code, the Authorization, DPoP and Cookie headers are bearer
+// logDecision writes one line per decision. It names the request by method,
+// host and the client address Envoy derived only: the path can carry a
+// query string with user data or a sign-in code, the Authorization, DPoP and Cookie headers are bearer
 // credentials, and the body is user data. cause is the specific reason
 // behind a deliberately vague public one; it never reaches the response.
 func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Request) {
@@ -149,6 +155,7 @@ func (s *Server) logDecision(ctx context.Context, d domain.Decision, r domain.Re
 		"subject", d.Subject,
 		"method", r.Method,
 		"host", r.Host,
+		"client_ip", r.ClientIP,
 	)
 }
 
