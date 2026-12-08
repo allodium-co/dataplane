@@ -4,11 +4,13 @@
 // wrapper sets the variable and the images the check needs.
 //
 // TestSparkConnectAuth proves that a Spark Connect cluster the agent starts
-// lets no request reach Spark Connect without a valid tenant token: its
-// auth-proxy sidecar (Envoy jwt_authn) answers a missing, malformed,
-// tampered, expired, unsigned, wrong-issuer or foreign-key token with
-// Unauthenticated and a wrong-audience one with PermissionDenied, and
-// forwards a valid one.
+// lets no request reach Spark Connect without a valid tenant token that
+// grants Spark use: its auth-proxy sidecar (Envoy jwt_authn) answers a
+// missing, malformed, tampered, expired, unsigned, wrong-issuer or
+// foreign-key token with Unauthenticated and a wrong-audience one with
+// PermissionDenied; its role check (Envoy RBAC) answers a verified token
+// whose allodium_roles claim does not name spark:user or workspace:admin
+// with PermissionDenied; and it forwards a valid token carrying either role.
 //
 // The auth-proxy's access log names each caller by the verified token's
 // preferred_username and sub, and logs neither the token nor any claim
@@ -246,8 +248,8 @@ func (h *harness) check(t *testing.T, keySource func(*executor.Config)) {
 
 // probeAll is the check itself. It first waits for a valid token to reach
 // Spark Connect, since a refusal before then proves nothing; then every
-// defective token must be refused; then the valid token must still get
-// through.
+// defective token must be refused; then each other role set that grants
+// Spark use, and the valid token again, must get through.
 func (h *harness) probeAll(t *testing.T, fw *forwarder) {
 	ctx := t.Context()
 	valid := h.tenant.sign(t, validClaims)
@@ -268,6 +270,15 @@ func (h *harness) probeAll(t *testing.T, fw *forwarder) {
 			continue
 		}
 		t.Logf("%s: %s %q", c.name, st.Code(), st.Message())
+	}
+
+	for _, c := range admitCases(t, h.tenant) {
+		st := probe(ctx, fw, c.token)
+		if !accepted(st) {
+			t.Errorf("%s: got %s %q, want Unimplemented %q from Spark Connect: the role grants Spark use", c.name, st.Code(), st.Message(), methodNotFound)
+			continue
+		}
+		t.Logf("%s: %s %q (reached Spark Connect)", c.name, st.Code(), st.Message())
 	}
 
 	if st := probe(ctx, fw, valid); !accepted(st) {

@@ -13,6 +13,22 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	// Registered so protojson can resolve each typed_config the bootstrap
+	// carries; an Any of an unregistered type fails to decode.
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/access_loggers/stream/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/jwt_authn/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/network/dns_resolver/getaddrinfo/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // A minimal but structurally valid RSA JWK for tests. The values are not a real
@@ -391,6 +407,197 @@ func TestDeriveSparkConnectAuth_DriverCannotTakeTokens(t *testing.T) {
 	}
 }
 
+// sparkAuthKeySources are the two ways the sidecar gets its keys, each
+// rendered into a full bootstrap by the tests that must hold for both.
+var sparkAuthKeySources = []struct {
+	name   string
+	ti     TenantIdentity
+	caPath string
+}{
+	{name: "local_jwks", ti: identity("https://kc/realms/tenant-a", "spark-a", testJWK)},
+	{name: "remote_jwks", ti: TenantIdentity{Issuer: "https://kc/realms/tenant-a", Audience: "spark-a", JWKSURI: "https://kc.example.com/certs"}, caPath: "/etc/envoy/control-plane-ca/ca.crt"},
+}
+
+// renderSparkAuth derives the sidecar config for ti and returns the
+// bootstrap both as JSON text and decoded.
+func renderSparkAuth(t *testing.T, ti TenantIdentity, caPath string) (string, map[string]any) {
+	t.Helper()
+	auth, err := DeriveSparkConnectAuth(ti, 15002, 15003, "/etc/envoy/envoy.json", caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boot map[string]any
+	if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
+		t.Fatalf("Envoy config is not valid JSON: %v", err)
+	}
+	return auth.EnvoyConfig, boot
+}
+
+// httpFilters walks a rendered bootstrap to the HCM's http_filters.
+func httpFilters(boot map[string]any) []any {
+	hcm := boot["static_resources"].(map[string]any)["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
+	return hcm["http_filters"].([]any)
+}
+
+// TestDeriveSparkConnectAuth_RoleCheckBetweenAuthnAndRouter covers where the
+// role check sits: after jwt_authn, which verifies the token and writes the
+// payload the check reads, and before the router, so a refused request is
+// never forwarded to Spark Connect. Anything else in between, or a different
+// order, would either check an unverified payload or forward first.
+func TestDeriveSparkConnectAuth_RoleCheckBetweenAuthnAndRouter(t *testing.T) {
+	for _, tt := range sparkAuthKeySources {
+		t.Run(tt.name, func(t *testing.T) {
+			_, boot := renderSparkAuth(t, tt.ti, tt.caPath)
+			var got []string
+			for _, f := range httpFilters(boot) {
+				got = append(got, fmt.Sprint(f.(map[string]any)["name"]))
+			}
+			want := []string{"envoy.filters.http.jwt_authn", "envoy.filters.http.rbac", "envoy.filters.http.router"}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("http_filters = %v, want exactly %v", got, want)
+			}
+		})
+	}
+}
+
+// TestDeriveSparkConnectAuth_AdmitsOnlySparkRoles covers what the role check
+// admits: an ALLOW policy whose every principal matches one role exactly in
+// the verified token's allodium_roles list, read from jwt_authn's payload
+// metadata. The admitted set is exactly spark:user and workspace:admin. The
+// legacy workspace_admin name, compute:user and compute:manager admit
+// nobody, and no principal admits on anything other than that claim.
+func TestDeriveSparkConnectAuth_AdmitsOnlySparkRoles(t *testing.T) {
+	for _, tt := range sparkAuthKeySources {
+		t.Run(tt.name, func(t *testing.T) {
+			_, boot := renderSparkAuth(t, tt.ti, tt.caPath)
+			rbac := httpFilters(boot)[1].(map[string]any)
+			typed := rbac["typed_config"].(map[string]any)
+			if typed["@type"] != "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC" {
+				t.Fatalf("rbac @type = %v", typed["@type"])
+			}
+			rules := typed["rules"].(map[string]any)
+			if rules["action"] != "ALLOW" {
+				t.Errorf("rules.action = %v, want ALLOW: a request matching no policy must be refused", rules["action"])
+			}
+			admitted := admittedRoles(t, rules["policies"].(map[string]any))
+			want := map[string]bool{"spark:user": true, "workspace:admin": true}
+			if !reflect.DeepEqual(admitted, want) {
+				t.Errorf("admitted roles = %v, want exactly %v", admitted, want)
+			}
+			for _, role := range []string{"workspace_admin", "compute:user", "compute:manager"} {
+				if admitted[role] {
+					t.Errorf("role %q must not admit a caller to a Spark cluster", role)
+				}
+			}
+		})
+	}
+}
+
+// admittedRoles reads back the roles an RBAC ALLOW policy set admits,
+// failing on any permission or principal that would admit on something other
+// than an exact allodium_roles entry.
+func admittedRoles(t *testing.T, policies map[string]any) map[string]bool {
+	t.Helper()
+	admitted := map[string]bool{}
+	for name, p := range policies {
+		policy := p.(map[string]any)
+		if perms := fmt.Sprint(policy["permissions"]); perms != "[map[any:true]]" {
+			t.Errorf("policy %s permissions = %s, want only any:true", name, perms)
+		}
+		for _, pr := range policy["principals"].([]any) {
+			m, ok := pr.(map[string]any)["metadata"].(map[string]any)
+			if !ok || len(pr.(map[string]any)) != 1 {
+				t.Errorf("policy %s principal %v is not a single metadata matcher", name, pr)
+				continue
+			}
+			if m["filter"] != "envoy.filters.http.jwt_authn" || fmt.Sprint(m["path"]) != "[map[key:jwt_payload] map[key:allodium_roles]]" {
+				t.Errorf("policy %s principal matches %v %v, want jwt_authn's jwt_payload/allodium_roles", name, m["filter"], m["path"])
+				continue
+			}
+			match := m["value"].(map[string]any)["list_match"].(map[string]any)["one_of"].(map[string]any)["string_match"].(map[string]any)
+			exact, ok := match["exact"].(string)
+			if !ok || len(match) != 1 {
+				t.Errorf("policy %s principal string_match = %v, want a single exact role", name, match)
+				continue
+			}
+			admitted[exact] = true
+		}
+	}
+	return admitted
+}
+
+// TestDeriveSparkConnectAuth_BootstrapIsTypedEnvoyConfig decodes the whole
+// rendered bootstrap into Envoy's own protos and runs their validation rules,
+// each embedded typed_config included. protojson refuses an unknown field and
+// an Any whose type is not registered, so a misspelled field or @type
+// anywhere in the bootstrap fails here instead of crash-looping the sidecar.
+func TestDeriveSparkConnectAuth_BootstrapIsTypedEnvoyConfig(t *testing.T) {
+	for _, tt := range sparkAuthKeySources {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, _ := renderSparkAuth(t, tt.ti, tt.caPath)
+			var boot bootstrapv3.Bootstrap
+			if err := protojson.Unmarshal([]byte(cfg), &boot); err != nil {
+				t.Fatalf("bootstrap does not decode as envoy.config.bootstrap.v3.Bootstrap: %v", err)
+			}
+			validateEnvoyConfig(t, &boot, "bootstrap")
+		})
+	}
+}
+
+// validateEnvoyConfig runs m's validation rules, then unpacks every Any it
+// holds and validates that too: a message's own ValidateAll checks an Any's
+// presence, not what it carries.
+func validateEnvoyConfig(t *testing.T, m proto.Message, at string) {
+	t.Helper()
+	if v, ok := m.(interface{ ValidateAll() error }); ok {
+		if err := v.ValidateAll(); err != nil {
+			t.Errorf("%s: %v", at, err)
+		}
+	}
+	for _, a := range nestedAnys(m.ProtoReflect()) {
+		inner, err := a.UnmarshalNew()
+		if err != nil {
+			t.Errorf("%s: unpack %s: %v", at, a.GetTypeUrl(), err)
+			continue
+		}
+		validateEnvoyConfig(t, inner, a.GetTypeUrl())
+	}
+}
+
+// nestedAnys is every Any set in m's fields, at any depth, without
+// descending into the Anys themselves.
+func nestedAnys(m protoreflect.Message) []*anypb.Any {
+	var out []*anypb.Any
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsMap():
+			if fd.MapValue().Message() != nil {
+				v.Map().Range(func(_ protoreflect.MapKey, mv protoreflect.Value) bool {
+					out = append(out, anysIn(mv.Message())...)
+					return true
+				})
+			}
+		case fd.Message() == nil:
+		case fd.IsList():
+			for i := range v.List().Len() {
+				out = append(out, anysIn(v.List().Get(i).Message())...)
+			}
+		default:
+			out = append(out, anysIn(v.Message())...)
+		}
+		return true
+	})
+	return out
+}
+
+// anysIn is m itself when it is an Any, else the Anys nested in it.
+func anysIn(m protoreflect.Message) []*anypb.Any {
+	if a, ok := m.Interface().(*anypb.Any); ok {
+		return []*anypb.Any{a}
+	}
+	return nestedAnys(m)
+}
+
 // TestDeriveSparkConnectAuth_AccessLogNamesCaller covers what the sidecar's
 // access log records of the verified token: the caller's preferred_username
 // and sub, which are the only truthful record of who used a cluster since
@@ -399,7 +606,8 @@ func TestDeriveSparkConnectAuth_DriverCannotTakeTokens(t *testing.T) {
 // come from Envoy's payload_in_metadata through the DYNAMIC_METADATA
 // formatter, and the log carries nothing else: no other claim, no request
 // header, never the token. None is consulted by jwt_authn's accept/reject
-// "requires" rule, so a token without a claim (e.g. any older token) still
+// "requires" rule, nor by the role check, which reads allodium_roles alone, so
+// a token without one of these claims (e.g. any older token) still
 // authenticates.
 func TestDeriveSparkConnectAuth_AccessLogNamesCaller(t *testing.T) {
 	auth, err := DeriveSparkConnectAuth(identity("https://kc/realms/tenant-a", "spark-a", testJWK), 15002, 15003, "/x", "")

@@ -242,9 +242,11 @@ func (a TrinoJWTAuth) Lines() string {
 // pluggable JWKS/issuer/audience validation without a compiled JVM gRPC
 // interceptor, so the same TenantIdentity is enforced by an Envoy sidecar's
 // jwt_authn filter fronting the gRPC port. EnvoyConfig is a complete Envoy v3
-// bootstrap (JSON) that listens on ListenPort, requires a tenant-signed JWT on
-// every request, and forwards to the Spark Connect server on UpstreamPort
-// (loopback). This keeps a single identity model across both engines.
+// bootstrap (JSON) that listens on ListenPort, requires on every request a
+// tenant-signed JWT whose allodium_roles claim names spark:user or
+// workspace:admin (see sparkUserRoles), and forwards to the Spark Connect
+// server on UpstreamPort (loopback). This keeps a single identity model across
+// both engines.
 type SparkConnectAuth struct {
 	// EnvoyConfig is the full Envoy bootstrap document (JSON) the sidecar runs.
 	EnvoyConfig string
@@ -294,8 +296,28 @@ const jwtAuthnFilterName = "envoy.filters.http.jwt_authn"
 // payloadInMetadataKey is the JwtProvider.payload_in_metadata key Envoy stores
 // the verified JWT's decoded claims under (as dynamic metadata, namespace
 // jwtAuthnFilterName) once jwt_authn accepts a request. Set on the provider
-// below and read back by the access log format in envoyBootstrap.
+// below and read back by the role check (sparkRoleRBACFilter) and the access
+// log format in envoyBootstrap.
 const payloadInMetadataKey = "jwt_payload"
+
+// allodiumRolesClaim is the token claim carrying the caller's platform roles,
+// a JSON array of strings. The control plane sets it on the data-plane tokens
+// it exchanges for a workspace's users; a token without it holds no role.
+const allodiumRolesClaim = "allodium_roles"
+
+// sparkUserRoles are the allodium_roles values that let a caller use a Spark
+// cluster; a verified token naming none of them is refused. Using Spark is a
+// permission of its own, spark:user, and a workspace admin holds every
+// permission, so workspace:admin carries it too. compute:manager deliberately
+// does not: a Spark cluster reads all of the tenant's data whatever the
+// catalog grants, so managing compute must not imply reading it. Each value
+// is matched exactly, so a near miss or another spelling of either name
+// admits nobody.
+var sparkUserRoles = []string{"spark:user", "workspace:admin"}
+
+// rbacFilterName is the Envoy http_filters entry name for the RBAC filter that
+// enforces sparkUserRoles.
+const rbacFilterName = "envoy.filters.http.rbac"
 
 // jwtClaimFormat is the Envoy access-log command that prints claim from the
 // verified token's payload, which jwt_authn stores as dynamic metadata.
@@ -330,10 +352,15 @@ func jwtClaimFormat(claim string) string {
 // control plane's protocol mappers): forensic/detection value distinguishing
 // a federated-IdP login from a bootstrap local-user one, per the decision
 // that broker-realm-key compromise, not upstream-IdP chaining, is the actual
-// trust boundary. None of these is enforced. A token without a claim (issued
-// before the mappers existed, or any token source that never set it) still
-// authenticates normally — the access log field is simply empty;
-// jwt_authn's accept/reject decision never looks at it.
+// trust boundary. None of these four is enforced. A token without one of
+// them (issued before the mappers existed, or any token source that never
+// set it) still authenticates normally — the access log field is simply
+// empty; neither jwt_authn nor the role check looks at it.
+//
+// The one claim that is enforced is allodium_roles: after jwt_authn verifies
+// the token, an RBAC filter admits the request only if that claim is an
+// array naming one of sparkUserRoles, and otherwise answers 403, which a
+// gRPC client receives as PermissionDenied.
 func DeriveSparkConnectAuth(ti TenantIdentity, listenPort, upstreamPort int, configPath, jwksCAPath string) (SparkConnectAuth, error) {
 	if !ti.Configured() {
 		return SparkConnectAuth{}, nil
@@ -508,7 +535,10 @@ func jwksCluster(host string, port int, caFile string) map[string]any {
 // audience pinned, signature checked against keys), and proxies to the Spark
 // Connect server on 127.0.0.1:upstreamPort over HTTP/2. A request with no
 // token, an expired token, or a token whose iss/aud/signature does not match
-// is rejected by Envoy before it can reach Spark Connect (fail-closed).
+// is rejected by Envoy before it can reach Spark Connect (fail-closed). A
+// verified token must also carry spark:user or workspace:admin in its
+// allodium_roles claim (sparkRoleRBACFilter); one that does not is refused
+// with 403 before the router, so it never reaches Spark Connect either.
 //
 // The driver Envoy fronts runs users' code, and every container in the pod
 // shares its network namespace, so the bootstrap gives that code nothing to
@@ -527,11 +557,11 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 		"from_headers": []map[string]any{
 			{"name": "authorization", "value_prefix": "Bearer "},
 		},
-		// Stash the verified token's decoded claims as dynamic metadata so the
-		// access log below can name the caller and their login provenance
-		// — detection/forensics only; never consulted by jwt_authn's
-		// own accept/reject decision, so a token without these claims still
-		// authenticates normally.
+		// Stash the verified token's decoded claims as dynamic metadata. The
+		// role check reads allodium_roles from it, and the access log below
+		// reads the caller's name and login provenance. jwt_authn's own
+		// accept/reject decision never consults the payload; only the RBAC
+		// filter after it gates on a claim.
 		"payload_in_metadata": payloadInMetadataKey,
 	}
 	provider[keys.field] = keys.config
@@ -562,8 +592,11 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 				}},
 			}},
 		},
+		// Order matters: the role check reads the payload jwt_authn writes,
+		// and both must decide before the router forwards anything.
 		"http_filters": []map[string]any{
 			{"name": jwtAuthnFilterName, "typed_config": jwtAuthn},
+			sparkRoleRBACFilter(),
 			{
 				"name": "envoy.filters.http.router",
 				"typed_config": map[string]any{
@@ -582,7 +615,7 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 		// analogous to its logLoginProvenance. All four are read back from
 		// payload_in_metadata above and named one by one: the whole payload
 		// would log every claim the IdP adds later, and the token itself
-		// never appears. None of them is an authorization gate; a token
+		// never appears. None of these four is an authorization gate; a token
 		// lacking one authenticates identically and its field is simply empty.
 		"access_log": []map[string]any{
 			{
@@ -632,6 +665,48 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 				}},
 			}},
 			"clusters": clusters,
+		},
+	}
+}
+
+// sparkRoleRBACFilter is the RBAC filter that admits a request only when the
+// verified token's allodium_roles claim, read from the payload jwt_authn
+// stores as dynamic metadata, is a list holding one of sparkUserRoles
+// exactly. The principals of one policy are OR'd, one per role. A claim that
+// is absent, empty, or not a list (the bare string "spark:user") matches no
+// principal, so the request is refused with 403, which Envoy's local reply
+// turns into grpc-status PermissionDenied for a gRPC caller.
+func sparkRoleRBACFilter() map[string]any {
+	principals := make([]map[string]any, 0, len(sparkUserRoles))
+	for _, role := range sparkUserRoles {
+		principals = append(principals, map[string]any{
+			// Principal.metadata, not sourced_metadata: the pinned auth-proxy
+			// image's Envoy refuses a bootstrap naming sourced_metadata, and
+			// later Envoys accept metadata with only a deprecation warning.
+			"metadata": map[string]any{
+				"filter": jwtAuthnFilterName,
+				"path":   []map[string]any{{"key": payloadInMetadataKey}, {"key": allodiumRolesClaim}},
+				"value": map[string]any{
+					"list_match": map[string]any{
+						"one_of": map[string]any{"string_match": map[string]any{"exact": role}},
+					},
+				},
+			},
+		})
+	}
+	return map[string]any{
+		"name": rbacFilterName,
+		"typed_config": map[string]any{
+			"@type": "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC",
+			"rules": map[string]any{
+				"action": "ALLOW",
+				"policies": map[string]any{
+					"spark-users": map[string]any{
+						"permissions": []map[string]any{{"any": true}},
+						"principals":  principals,
+					},
+				},
+			},
 		},
 	}
 }

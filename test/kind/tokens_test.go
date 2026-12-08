@@ -64,12 +64,16 @@ func (k signingKey) jwks(t *testing.T) string {
 // tokenLifetime is how long a token is valid from its iat.
 const tokenLifetime = 15 * time.Minute
 
-// claims are the registered claims every token carries. ttl is measured
-// from now and may be negative, for a token that has already expired; such
-// a token was issued tokenLifetime before it expired.
+// claims are the registered claims every token carries, and its platform
+// roles. ttl is measured from now and may be negative, for a token that has
+// already expired; such a token was issued tokenLifetime before it expired.
+// roles is the allodium_roles claim as it is put in the token, normally a
+// []string; a nil roles leaves the claim out, and any other value, such as a
+// bare string, goes in as it is, for a claim of the wrong shape.
 type claims struct {
 	issuer, audience string
 	ttl              time.Duration
+	roles            any
 }
 
 func (c claims) payload() map[string]any {
@@ -79,7 +83,7 @@ func (c claims) payload() map[string]any {
 	if c.ttl < 0 {
 		iat = exp.Add(-tokenLifetime)
 	}
-	return map[string]any{
+	p := map[string]any{
 		"iss":                c.issuer,
 		"aud":                c.audience,
 		"sub":                checkSubject,
@@ -87,6 +91,17 @@ func (c claims) payload() map[string]any {
 		"iat":                iat.Unix(),
 		"exp":                exp.Unix(),
 	}
+	if c.roles != nil {
+		p["allodium_roles"] = c.roles
+	}
+	return p
+}
+
+// withRoles is c with its allodium_roles claim set to roles, or left out
+// when roles is nil.
+func (c claims) withRoles(roles any) claims {
+	c.roles = roles
+	return c
 }
 
 // sign is a compact RS256 JWT (RFC 7515 section 3.1) for c, signed with k.
@@ -140,8 +155,28 @@ func tamper(t *testing.T, token string) string {
 	return strings.Join(parts, ".")
 }
 
-// validClaims are the claims of a token the tenant's auth-proxy accepts.
-var validClaims = claims{issuer: checkIssuer, audience: checkAudience, ttl: tokenLifetime}
+// validClaims are the claims of a token the tenant's auth-proxy accepts:
+// the tenant's issuer and audience, unexpired, and spark:user, the role that
+// lets a caller use a Spark cluster.
+var validClaims = claims{issuer: checkIssuer, audience: checkAudience, ttl: tokenLifetime, roles: []string{"spark:user"}}
+
+// admitCase is a tenant-signed token carrying roles other than validClaims'
+// that the auth-proxy must still let through.
+type admitCase struct {
+	name  string
+	token string
+}
+
+// admitCases are the role sets besides spark:user alone that admit a caller:
+// workspace:admin, which holds every permission, and spark:user among other
+// roles, so the role is found wherever it sits in the claim.
+func admitCases(t *testing.T, tenant signingKey) []admitCase {
+	t.Helper()
+	return []admitCase{
+		{name: "workspace:admin", token: tenant.sign(t, validClaims.withRoles([]string{"workspace:admin"}))},
+		{name: "spark:user among other roles", token: tenant.sign(t, validClaims.withRoles([]string{"compute:user", "spark:user"}))},
+	}
+}
 
 // rejectCase is a token the auth-proxy must refuse, with the one defect it
 // carries and the gRPC code the refusal arrives as. An empty token sends no
@@ -154,13 +189,18 @@ type rejectCase struct {
 
 // rejectCases are the tokens the auth-proxy must refuse. Each one but the
 // foreign key is signed by the tenant's own key, and each carries the
-// tenant's issuer and audience unless its defect is one of those, so it is
-// refused for its named defect alone.
+// tenant's issuer and audience and validClaims' spark:user role unless its
+// defect is one of those, so it is refused for its named defect alone.
 //
 // Envoy's jwt_authn answers an audience it does not accept with HTTP 403,
-// which reaches a gRPC client as PermissionDenied, and every other refusal
-// with 401, which reaches it as Unauthenticated. Neither is a code Spark
-// Connect sends for an unknown method, so both mean the request stopped at
+// which reaches a gRPC client as PermissionDenied, and every other token it
+// cannot verify with 401, which reaches it as Unauthenticated. A verified
+// token whose allodium_roles claim is not an array naming spark:user or
+// workspace:admin exactly is refused by the auth-proxy's role check with 403,
+// PermissionDenied too: no claim, an empty one, a bare string, roles that do
+// not include Spark use (compute:user, compute:manager), the legacy
+// workspace_admin name, and a near miss. None of these is a code Spark
+// Connect sends for an unknown method, so each means the request stopped at
 // the auth-proxy.
 //
 // The expired token expired an hour ago, not minutes: a kind node's clock can
@@ -183,5 +223,13 @@ func rejectCases(t *testing.T, tenant, foreign signingKey) []rejectCase {
 		{name: "wrong issuer", token: tenant.sign(t, wrongIssuer), want: codes.Unauthenticated},
 		{name: "wrong audience", token: tenant.sign(t, wrongAudience), want: codes.PermissionDenied},
 		{name: "foreign key", token: foreign.sign(t, validClaims), want: codes.Unauthenticated},
+		{name: "no allodium_roles", token: tenant.sign(t, validClaims.withRoles(nil)), want: codes.PermissionDenied},
+		{name: "compute:user only", token: tenant.sign(t, validClaims.withRoles([]string{"compute:user"})), want: codes.PermissionDenied},
+		{name: "compute:manager only", token: tenant.sign(t, validClaims.withRoles([]string{"compute:manager"})), want: codes.PermissionDenied},
+		{name: "legacy workspace_admin", token: tenant.sign(t, validClaims.withRoles([]string{"workspace_admin"})), want: codes.PermissionDenied},
+		{name: "empty allodium_roles", token: tenant.sign(t, validClaims.withRoles([]string{})), want: codes.PermissionDenied},
+		{name: "allodium_roles a string, not an array", token: tenant.sign(t, validClaims.withRoles("spark:user")), want: codes.PermissionDenied},
+		{name: "near miss Spark:User", token: tenant.sign(t, validClaims.withRoles([]string{"Spark:User"})), want: codes.PermissionDenied},
+		{name: "near miss spark:users", token: tenant.sign(t, validClaims.withRoles([]string{"spark:users"})), want: codes.PermissionDenied},
 	}
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# verify-spark-connect-auth.sh — live check of the auth-proxy (Envoy jwt_authn)
-# in front of a Spark Connect cluster the agent starts.
+# verify-spark-connect-auth.sh — live check of the auth-proxy (Envoy jwt_authn
+# and RBAC) in front of a Spark Connect cluster the agent starts.
 #
 # Runs TestSparkConnectAuth (test/kind), which starts a Spark cluster through
 # the agent's own executor in a throwaway namespace, once with the tenant's
@@ -9,10 +9,14 @@
 # tenant token reaches Spark Connect and that a missing, malformed, tampered,
 # expired, alg:none, wrong-issuer, wrong-audience or foreign-key token is
 # refused by the auth-proxy (Unauthenticated; PermissionDenied for the
-# audience, which Envoy answers with 403). It also checks that code on the
-# driver, which the cluster's users share, cannot read their tokens: nothing
-# listens on Envoy's admin port (9901) inside the driver pod, the Spark
-# container sees no Envoy hot-restart socket, and a valid
+# audience, which Envoy answers with 403). The auth-proxy also requires
+# spark:user or workspace:admin in the token's allodium_roles claim: a valid
+# token with either role gets through, and one with no claim, an empty or
+# non-array one, or only other roles (compute:user, compute:manager, the
+# legacy workspace_admin) is refused with PermissionDenied. It also checks
+# that code on the driver, which the cluster's users share, cannot read their
+# tokens: nothing listens on Envoy's admin port (9901) inside the driver pod,
+# the Spark container sees no Envoy hot-restart socket, and a valid
 # request reaches the upstream without its authorization header, shown by a
 # copy of the driver's auth-proxy with a recorder in Spark Connect's place.
 # The driver's auth-proxy access log must name the caller by the token's
