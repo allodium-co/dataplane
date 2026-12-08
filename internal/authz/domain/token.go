@@ -110,14 +110,20 @@ func (r *rolesClaim) UnmarshalJSON(b []byte) error {
 }
 
 // WorkspaceAdminRole is the allodium_roles value that makes the caller an
-// admin of the workspace.
-const WorkspaceAdminRole = "workspace_admin"
+// admin of the workspace, in the platform's area:level role names.
+const WorkspaceAdminRole = "workspace:admin"
+
+// LegacyWorkspaceAdminRole is the name WorkspaceAdminRole replaces. A
+// control plane that still issues it must keep its admins, so it is
+// accepted beside the new name until no issuer emits it.
+const LegacyWorkspaceAdminRole = "workspace_admin"
 
 // WorkspaceAdmin reports whether the token's allodium_roles claim names
-// WorkspaceAdminRole. It is the only thing that does: realm_access, groups
-// and anything else a request carries never make the caller an admin.
+// WorkspaceAdminRole or LegacyWorkspaceAdminRole, exactly. It is the only
+// thing that does: realm_access, groups and anything else a request carries
+// never make the caller an admin.
 func (t AccessToken) WorkspaceAdmin() bool {
-	return slices.Contains(t.Roles, WorkspaceAdminRole)
+	return slices.Contains(t.Roles, WorkspaceAdminRole) || slices.Contains(t.Roles, LegacyWorkspaceAdminRole)
 }
 
 // noSubject stands in for the sub of a token that has none. Every such

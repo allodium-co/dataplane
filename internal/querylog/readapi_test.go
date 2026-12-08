@@ -268,8 +268,8 @@ func TestReadAPIShowsANonAdminOnlyTheirOwnQueries(t *testing.T) {
 	}
 }
 
-// Only a token whose allodium_roles holds workspace_admin reads every
-// user's queries; filters then narrow them.
+// Only a token whose allodium_roles holds workspace:admin or
+// workspace_admin reads every user's queries; filters then narrow them.
 func TestReadAPIShowsAnAdminEveryonesQueries(t *testing.T) {
 	db, _ := readStore(t)
 	srv := readServer(t, db)
@@ -289,6 +289,31 @@ func TestReadAPIShowsAnAdminEveryonesQueries(t *testing.T) {
 				t.Errorf("scope %q, want all", p.Scope)
 			}
 			requireIDs(t, p, tc.want)
+		})
+	}
+}
+
+// Symptom: a workspace admin whose token names the role by its area:level
+// name, workspace:admin, sees only their own queries in the query history,
+// while one whose token says workspace_admin sees everyone's. Through the
+// real read handler, verifier and reader over the store, a token carrying
+// either name, alone or together, reads every user's queries.
+func TestReadAPIShowsEitherAdminRoleNameEveryonesQueries(t *testing.T) {
+	db, _ := readStore(t)
+	srv := readServer(t, db)
+	for name, roles := range map[string][]string{
+		"workspace:admin alone":     {"workspace:admin"},
+		"workspace:admin in others": {"viewer", "workspace:admin"},
+		"workspace_admin alone":     {"workspace_admin"},
+		"both names":                {"workspace:admin", "workspace_admin"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			token := tokenFor(t, "carol", func(c map[string]any) { c["allodium_roles"] = roles })
+			p := requirePage(t, getQueries(t, srv, token, ""))
+			if p.Scope != "all" {
+				t.Errorf("scope %q, want all", p.Scope)
+			}
+			requireIDs(t, p, allOrder)
 		})
 	}
 }
@@ -434,6 +459,13 @@ func TestReadAPINeverMakesAnAdminOtherwise(t *testing.T) {
 			c["realm_access"] = map[string]any{"roles": []string{"workspace_admin"}}
 		}},
 		{name: "workspace_admin in groups", token: func(c map[string]any) { c["groups"] = []string{"workspace_admin"} }},
+		{name: "workspace:admin in realm_access", token: func(c map[string]any) {
+			c["realm_access"] = map[string]any{"roles": []string{"workspace:admin"}}
+		}},
+		{name: "workspace:admin in groups", token: func(c map[string]any) { c["groups"] = []string{"workspace:admin"} }},
+		{name: "a near miss of workspace:admin", token: func(c map[string]any) {
+			c["allodium_roles"] = []string{"Workspace:Admin", "workspace:", "workspace:admins", "workspace"}
+		}},
 		{name: "headers claiming admin", header: http.Header{
 			"X-Allodium-Roles": {"workspace_admin"}, "X-Workspace-Admin": {"true"}, "X-Forwarded-User": {"bob"},
 		}},
