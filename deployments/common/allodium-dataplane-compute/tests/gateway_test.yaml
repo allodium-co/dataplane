@@ -2341,9 +2341,8 @@ tests:
 
   - it: derives the client address itself, trusting one proxy by default
     # Envoy is the edge: it takes the client one X-Forwarded-For entry back
-    # from the peer it appends, keeps the ingress's X-Forwarded-Proto, and
-    # drops client-sent x-envoy-* headers. Both settings sit in the gateway
-    # listener, before the health listener.
+    # from the peer it appends and keeps the ingress's X-Forwarded-Proto.
+    # Both settings sit in the gateway listener, before the health listener.
     set: *base
     template: templates/gateway-envoy-config.yaml
     asserts:

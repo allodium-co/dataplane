@@ -78,12 +78,15 @@ data:
                     # that many places before the one it appended, the
                     # address the outermost trusted proxy saw. That address
                     # is what the verifier receives as the client and what
-                    # the access log records. Envoy also drops client-sent
-                    # x-envoy-* headers, and with at least one trusted hop
-                    # it keeps the X-Forwarded-Proto the ingress set: Trino
-                    # builds the nextUri it returns from X-Forwarded-Proto
-                    # and Host, and must hand the browser https URLs
-                    # although this hop is plain HTTP. With no trusted hop
+                    # the access log records. As the edge Envoy also drops
+                    # the client-sent x-envoy-* control headers it knows,
+                    # but not every x-envoy-* header, so nothing may trust
+                    # one Envoy does not write itself (it does write
+                    # x-envoy-external-address, below). With at least one
+                    # trusted hop it keeps the X-Forwarded-Proto the ingress
+                    # set: Trino builds the nextUri it returns from
+                    # X-Forwarded-Proto and Host, and must hand the browser
+                    # https URLs although this hop is plain HTTP. With no trusted hop
                     # Envoy would overwrite it with http, so the render
                     # refuses 0 (templates/gateway-validate.yaml).
                     #
