@@ -44,6 +44,8 @@ on:
       - "terraform/**"
       - ".github/workflows/**"
       - ".claude/scripts/**"
+      - ".claude/hooks/**"
+      - ".golangci.yml"
   push:
     branches: [main]
     paths:
@@ -64,6 +66,8 @@ on:
       - "terraform/**"
       - ".github/workflows/**"
       - ".claude/scripts/**"
+      - ".claude/hooks/**"
+      - ".golangci.yml"
 
 concurrency:
   group: ci-${{ github.ref }}

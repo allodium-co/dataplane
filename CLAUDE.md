@@ -129,8 +129,8 @@ comment — never mark such an issue done on the code alone.
 single code path, or a test that fails when the reason stops holding. The
 gate enforces it: `nocomments` fails any comment on a Go line you add,
 except a directive or a nolint in its one-line form (see **Quality gate**).
-Comments already in the tree stay until the pass issues remove them; don't
-copy their style, and don't add to them when you edit nearby.
+Comments already in the tree are not checked until a change touches their
+line; don't copy their style, and don't add to them when you edit nearby.
 
 Outside Go (charts, Terraform, shell, workflows), nothing gates comments
 yet. There a comment says **why**, in terms that stay true for as long as

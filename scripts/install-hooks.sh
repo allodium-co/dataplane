@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# install-hooks.sh — install this checkout's git hooks: pre-commit runs
+# install-hooks.sh — install the repo's git hooks: pre-commit runs
 # `make precommit` (build + lint, including nocomments), pre-push runs
-# `make prepush` (the whole fast gate, .claude/scripts/gate.sh).
-# Works from a worktree too: hooks go into the git directory git names.
+# `make prepush` (the whole fast gate, .claude/scripts/gate.sh). Hooks live
+# in the common git directory, so they apply to the main checkout and every
+# worktree of it. An existing pre-commit or pre-push hook is replaced. The
+# hooks clear the GIT_* variables git sets for them, or every git command the
+# gate and its tests run, in any directory, would act on this repo.
 #
 # Usage: scripts/install-hooks.sh  OR  make install-hooks
 
@@ -16,7 +19,9 @@ install_hook() {
   cat > "$HOOKS_DIR/$name" <<HOOK_SCRIPT
 #!/usr/bin/env bash
 set -euo pipefail
-make -C "\$(git rev-parse --show-toplevel)" $target
+root="\$(git rev-parse --show-toplevel)"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+make -C "\$root" $target
 HOOK_SCRIPT
   chmod +x "$HOOKS_DIR/$name"
   echo "  installed: $HOOKS_DIR/$name -> make $target"

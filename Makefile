@@ -437,7 +437,7 @@ arch-test-integration:
 # ---------------------------------------------------------------------------
 # lint — go vet, golangci-lint on what changed since LINT_BASE (the tree
 # carries older findings), and nocomments on the Go lines added since the
-# merge base with origin/main, uncommitted and untracked files included: a Go
+# merge base with NOCOMMENTS_BASE (origin/main), uncommitted and untracked files included: a Go
 # comment that is not a directive or a nolint in nocomments' one-line form
 # fails. Run by precommit, .claude/scripts/gate.sh and its Stop hook; CI runs
 # the same checks in its go job.
@@ -446,11 +446,12 @@ arch-test-integration:
 # install-hooks — install both hooks into this checkout's git directory.
 # ---------------------------------------------------------------------------
 LINT_BASE ?= main
+NOCOMMENTS_BASE ?= origin/main
 
 lint:
 	@go vet ./...
 	@golangci-lint run --new-from-rev=$(LINT_BASE) ./...
-	@go tool nocomments -since origin/main
+	@go tool nocomments -since $(NOCOMMENTS_BASE)
 
 precommit:
 	@go build -o /dev/null ./...

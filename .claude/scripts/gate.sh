@@ -24,8 +24,10 @@
 
 set -uo pipefail
 
-REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
-cd "$REPO_ROOT"
+# From the script's own path, not git: a git hook runs this with GIT_DIR set,
+# and then rev-parse --show-toplevel answers with the current directory.
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$REPO_ROOT" || exit 2
 
 SECTIONS=("$@")
 [ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py rego lint)
@@ -45,7 +47,7 @@ run_go() {
   # go vet, golangci-lint (new issues vs LINT_BASE) and nocomments (Go lines
   # added since the merge base with origin/main). Same checks as the go job
   # in ci.yml.
-  step "make lint (vet, golangci-lint vs $LINT_BASE, nocomments vs origin/main)"
+  step "make lint (vet, golangci-lint vs $LINT_BASE, nocomments vs ${NOCOMMENTS_BASE:-origin/main})"
   make -s lint LINT_BASE="$LINT_BASE" || fail "make lint"
   # The symptom tests boot a real kube-apiserver and etcd (internal/k8stest).
   # KUBEBUILDER_ASSETS pins them to the Makefile's ENVTEST_K8S_VERSION, and
