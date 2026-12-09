@@ -56,7 +56,8 @@
 # ---------------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog and keeps its storage config
 # in line with the s3 values, grants the catalog_admin role manage rights and
-# gives that role to catalog.adminGroup, via the Polaris management API.
+# gives that role to the catalog:admin principal role and, while the legacy
+# setting is honoured, to catalog.adminGroup, via the Polaris management API.
 # Idempotent: every write first checks for, or tolerates, what already
 # exists, or (the storage config) writes the same thing again, and any other
 # answer from Polaris fails the attempt. Mirrors the upstream polaris-setup
@@ -122,6 +123,8 @@ spec:
               value: {{ dict "catalog" (dict "name" .Values.catalog.name "type" "INTERNAL" "properties" (dict "default-base-location" .Values.catalog.warehouse) "storageConfigInfo" $storage) | toJson | quote }}
             - name: STORAGE_CONFIG_JSON
               value: {{ $storage | toJson | quote }}
+            - name: PLATFORM_ROLE_JSON
+              value: {{ dict "principalRole" (dict "name" "catalog:admin" "properties" (dict "allodium.platform-role" "catalog:admin")) | toJson | quote }}
             {{- with .Values.catalog.adminGroup }}
             - name: CATALOG_ADMIN_GROUP
               value: {{ . | quote }}
@@ -601,11 +604,57 @@ spec:
               fi
               {{- end }}
 
+              # ---------------------------------------------------------------
+              # The catalog:admin principal role. The gateway's identity sync
+              # assigns it to a user whose verified token carries catalog:admin
+              # in allodium_roles, and revokes it when the role is gone, but
+              # never creates it, so this job keeps it on every run, holding
+              # catalog_admin. The colon in its name keeps every IdP group
+              # role from sharing it: the gateway's group names have none.
+              # The colon is legal in a URL path segment, so the name goes
+              # into the URL as it is. After every credential is written, so
+              # a refusal here never stops a fresh install's credentials.
+              # ---------------------------------------------------------------
+
+              PLATFORM_ROLE_URL="$API/api/management/v1/principal-roles/catalog:admin"
+              STAGE="reading principal role catalog:admin"
+              RESP=$(curl -s -w '\n%{http_code}' \
+                -H "Authorization: Bearer $TOKEN" "$PLATFORM_ROLE_URL")
+              CODE=$(printf '%s\n' "$RESP" | tail -n 1)
+              BODY=$(printf '%s\n' "$RESP" | sed '$d')
+              if [ "$CODE" = "404" ]; then
+                # Not create_if_absent: a 409 would mean a role of that name
+                # appeared since the read, and it may not be marked.
+                STAGE="creating principal role catalog:admin"
+                api POST "$API/api/management/v1/principal-roles" "$PLATFORM_ROLE_JSON" >/dev/null
+                echo "Principal role catalog:admin created."
+              elif [ "$CODE" = "200" ]; then
+                # A role of that name made outside this job may carry grants
+                # nobody meant to give every catalog:admin holder, so it is
+                # not adopted.
+                if printf '%s' "$BODY" | grep -Eq '"allodium\.platform-role"[[:space:]]*:[[:space:]]*"catalog:admin"'; then
+                  echo "Principal role catalog:admin already marked allodium.platform-role=catalog:admin."
+                else
+                  echo "ERROR: principal role catalog:admin exists but is not marked allodium.platform-role=catalog:admin." >&2
+                  echo "It was not made by this job. Check its grants, then delete it or mark it yourself, and run the install again." >&2
+                  exit 1
+                fi
+              else
+                echo "ERROR: reading principal role catalog:admin returned HTTP $CODE: $BODY" >&2
+                exit 1
+              fi
+
+              STAGE="assigning catalog_admin on $CATALOG to principal role catalog:admin"
+              ensure_catalog_role "catalog:admin" catalog_admin
+
               {{- if .Values.catalog.adminGroup }}
               # ---------------------------------------------------------------
-              # The customer's catalog admin group. The gateway's identity sync
-              # gives a user every principal role marked allodium.idp-group=true
-              # that is named in the user's groups claim, so this role carries
+              # The customer's catalog admin group: the legacy way to name
+              # the catalog's administrators, still honoured beside
+              # catalog:admin and to be removed in a later release. The
+              # gateway's identity sync gives a user every principal role
+              # marked allodium.idp-group=true that is named in the user's
+              # groups claim, so this role carries
               # catalog_admin to the group: CATALOG_MANAGE_ACCESS and
               # CATALOG_MANAGE_METADATA, granted by Polaris when it creates the
               # catalog, and CATALOG_MANAGE_CONTENT, granted above. Nothing is

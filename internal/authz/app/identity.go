@@ -23,9 +23,9 @@ import (
 //
 // An implementation needs Polaris's service_admin role, because Polaris has
 // no narrower privilege for managing principals and their roles. Only roles
-// the implementation reports from ManagedRoles are ever assigned or revoked
-// through it, and CreateManagedRole only ever creates such roles; every other
-// role and assignment is left as it is.
+// the implementation reports from ManagedRoles, and CatalogAdminPrincipalRole,
+// are ever assigned or revoked through it, and CreateManagedRole only ever
+// creates managed roles; every other role and assignment is left as it is.
 //
 // Errors are logged, so they must not carry the store's own credential.
 type IdentityStore interface {
@@ -81,6 +81,39 @@ func ValidGroupName(name string) bool {
 	return groupNamePattern.MatchString(name) && !slices.Contains(reservedGroupNames, name)
 }
 
+// CatalogAdminPrincipalRole is the principal role that holds the catalog's
+// catalog_admin catalog role. The sync assigns it to exactly the principals
+// whose token holds the platform's catalog admin role.
+//
+// The Polaris chart's bootstrap job creates the role under this name, and the
+// chart's OIDC principal-roles mapper passes exactly this name from the
+// token's allodium_roles claim; both must stay equal to it. The colon keeps
+// it out of reach of groups: ValidGroupName rejects it, so no group, and no
+// role the groups endpoint creates, can be or claim it. The bootstrap job
+// marks it as a platform role, never as managed by the IdP, so ManagedRoles
+// and the groups list never show it.
+const CatalogAdminPrincipalRole = "catalog:admin"
+
+// Identity is what a verified token says about its principal's principal
+// roles.
+type Identity struct {
+	// Groups is the token's groups claim.
+	Groups []string
+	// CatalogAdmin is whether the token's allodium_roles claim holds the
+	// platform's catalog admin role, and so whether the principal holds
+	// CatalogAdminPrincipalRole. It comes from that claim alone, never from
+	// Groups.
+	CatalogAdmin bool
+	// WorkspaceSession is whether the token is a signed-in user's workspace
+	// token, whose roles are the user's whole set: its allodium_roles names
+	// the workspace viewer role, which every such token carries, and it was
+	// not minted for a notebook kernel. Only such a token's lack of the
+	// catalog admin role says the user has lost it. A kernel's token carries
+	// only what its client's scope lets through, and so says nothing about
+	// the catalog admin role either way.
+	WorkspaceSession bool
+}
+
 // DefaultIdentitySyncTTL is how long a principal is trusted to exist, and the
 // managed-role list to be current, when no TTL is configured. A sync's result
 // is never cached, so the TTL does not delay correcting any assignment.
@@ -93,7 +126,19 @@ const maxIdentitySyncEntries = 10_000
 
 // IdentitySync makes the catalog principal named by a token's subject exist
 // and hold exactly the managed principal roles named by its groups, and makes
-// every group that passes ValidGroupName such a role.
+// every group that passes ValidGroupName such a role. It also makes the
+// principal hold CatalogAdminPrincipalRole exactly while the user holds the
+// platform's catalog admin role: assigned when the token's roles name it,
+// revoked when a workspace session's token lacks it. Any other token, a
+// notebook kernel's, leaves the assignment as it is: it requests no catalog
+// admin role from Polaris, so the assignment is not active on its requests,
+// and revoking would break the same user's concurrent browser requests,
+// whose tokens do request it. The one exception
+// is a token whose groups name CatalogAdminPrincipalRole, which Polaris reads
+// as a request for it: that revokes, so a group of that name can never
+// activate an assignment its member no longer holds. That role is never
+// created by the sync; a store without it fails the sync of every token that
+// holds the role.
 //
 // Polaris turns each group in a token into a requested principal role and
 // answers 401 when any requested role is not assigned to the principal. So a
@@ -127,10 +172,10 @@ const maxIdentitySyncEntries = 10_000
 // marked, which is the same outcome.
 //
 // Syncs of one subject on one replica never interleave. Across replicas they
-// can: the same user sending two tokens with different groups at the same
-// moment to two replicas can briefly leave Polaris matching the other token,
-// until that user's next request. That needs the user to have legitimately
-// held both group sets moments apart.
+// can: the same user sending two tokens with different groups, or one with
+// the catalog admin role and one without, at the same moment to two replicas
+// can briefly leave Polaris matching the other token, until that user's next
+// request. That needs the user to have legitimately held both moments apart.
 type IdentitySync struct {
 	store      IdentityStore
 	ttl        time.Duration
@@ -148,18 +193,18 @@ type IdentitySync struct {
 	managedOK     bool
 	managedExpiry time.Time
 	// inflight holds the sync running for a subject. It is keyed by subject
-	// alone, not by subject and group set, so two syncs of one principal never
+	// alone, not by subject and identity, so two syncs of one principal never
 	// interleave: one's read racing the other's writes could leave Polaris
-	// matching neither group set.
+	// matching neither token.
 	inflight map[string]*syncCall
 }
 
-// syncCall is one sync in progress, for the group set hashed in groups. err
+// syncCall is one sync in progress, for the identity hashed in identity. err
 // is written before done is closed and read only after.
 type syncCall struct {
-	groups string
-	done   chan struct{}
-	err    error
+	identity string
+	done     chan struct{}
+	err      error
 }
 
 // NewIdentitySync returns an IdentitySync over store. A ttl of 0 means
@@ -187,26 +232,26 @@ func NewIdentitySync(store IdentityStore, ttl time.Duration, now func() time.Tim
 	}, nil
 }
 
-// Sync brings subject's principal in line with groups. After any error the
-// next call tries again from the store.
+// Sync brings subject's principal in line with id. After any error the next
+// call tries again from the store.
 //
 // A call that finds a sync of the same subject running waits for it. It
-// shares that sync's result when the group sets are the same; otherwise it
-// syncs its own group set once that sync is done, so the call that arrived
+// shares that sync's result when the identities are the same; otherwise it
+// syncs its own identity once that sync is done, so the call that arrived
 // last decides the assignments.
 //
 // Errors wrap the store's error but never name the subject or the groups.
-func (s *IdentitySync) Sync(ctx context.Context, subject string, groups []string) error {
+func (s *IdentitySync) Sync(ctx context.Context, subject string, id Identity) error {
 	if subject == "" {
 		return errors.New("identity sync: subject is empty")
 	}
-	hash := groupsHash(groups)
+	hash := identityHash(id)
 	for {
 		call, lead := s.claim(subject, hash)
 		if lead {
-			return s.lead(ctx, subject, call, groups)
+			return s.lead(ctx, subject, call, id)
 		}
-		if call.groups == hash {
+		if call.identity == hash {
 			return call.wait(ctx)
 		}
 		if err := call.settled(ctx); err != nil {
@@ -216,7 +261,7 @@ func (s *IdentitySync) Sync(ctx context.Context, subject string, groups []string
 }
 
 // claim returns the sync already running for subject (lead false), or
-// registers a new one for the group set hashed in hash for the caller to
+// registers a new one for the identity hashed in hash for the caller to
 // lead (lead true).
 func (s *IdentitySync) claim(subject, hash string) (call *syncCall, lead bool) {
 	s.mu.Lock()
@@ -224,17 +269,17 @@ func (s *IdentitySync) claim(subject, hash string) (call *syncCall, lead bool) {
 	if running, ok := s.inflight[subject]; ok {
 		return running, false
 	}
-	call = &syncCall{groups: hash, done: make(chan struct{})}
+	call = &syncCall{identity: hash, done: make(chan struct{})}
 	s.inflight[subject] = call
 	return call, true
 }
 
 // lead runs the sync for subject and publishes its result. The deferred
 // finish runs even if the store panics, so waiters are never left blocked.
-func (s *IdentitySync) lead(ctx context.Context, subject string, call *syncCall, groups []string) error {
+func (s *IdentitySync) lead(ctx context.Context, subject string, call *syncCall, id Identity) error {
 	call.err = errors.New("identity sync: aborted")
 	defer s.finish(subject, call)
-	call.err = s.reconcile(ctx, subject, groups)
+	call.err = s.reconcile(ctx, subject, id)
 	return call.err
 }
 
@@ -271,12 +316,12 @@ func (c *syncCall) settled(ctx context.Context) error {
 	}
 }
 
-// reconcile creates the roles groups lack, reads the principal's assignments
-// from the store and applies the diff. The assignments are read fresh every
-// time; only the principal's existence and the managed-role list may come
-// from the caches.
-func (s *IdentitySync) reconcile(ctx context.Context, subject string, groups []string) error {
-	groups = slices.DeleteFunc(slices.Clone(groups), func(g string) bool { return !ValidGroupName(g) })
+// reconcile creates the roles id's groups lack, reads the principal's
+// assignments from the store and applies the diff, CatalogAdminPrincipalRole
+// included. The assignments are read fresh every time; only the principal's
+// existence and the managed-role list may come from the caches.
+func (s *IdentitySync) reconcile(ctx context.Context, subject string, id Identity) error {
+	groups := slices.DeleteFunc(slices.Clone(id.Groups), func(g string) bool { return !ValidGroupName(g) })
 	if err := s.ensurePrincipal(ctx, subject); err != nil {
 		return fmt.Errorf("identity sync: ensure principal: %w", err)
 	}
@@ -293,7 +338,8 @@ func (s *IdentitySync) reconcile(ctx context.Context, subject string, groups []s
 		return fmt.Errorf("identity sync: list assigned roles: %w", err)
 	}
 	assign, revoke := roleChanges(groups, managed, assigned)
-	return s.apply(ctx, subject, assign, revoke)
+	adminAssign, adminRevoke := catalogAdminChange(id, assigned)
+	return s.apply(ctx, subject, append(assign, adminAssign...), append(revoke, adminRevoke...))
 }
 
 // ensurePrincipal creates subject's principal unless it is known to exist.
@@ -440,11 +486,33 @@ func (s *IdentitySync) apply(ctx context.Context, subject string, assign, revoke
 // role is not managed and an unmanaged assignment are both outside the diff, so
 // a token can never grant or take away a role the IdP does not manage. Both
 // results are sorted, for a deterministic order of writes.
+//
+// CatalogAdminPrincipalRole is outside this diff even if it were marked as
+// managed: only catalogAdminChange decides it, so no group can.
 func roleChanges(groups, managed, assigned []string) (assign, revoke []string) {
 	isManaged := setOf(managed)
+	delete(isManaged, CatalogAdminPrincipalRole)
 	desired := setOf(filter(groups, isManaged))
 	current := setOf(filter(assigned, isManaged))
 	return difference(desired, current), difference(current, desired)
+}
+
+// catalogAdminChange is the diff for CatalogAdminPrincipalRole: desired when
+// id holds the catalog admin role, current when it is among assigned, and no
+// change at all when id does not decide it (see catalogAdminWanted).
+func catalogAdminChange(id Identity, assigned []string) (assign, revoke []string) {
+	desired, decided := catalogAdminWanted(id)
+	if !decided {
+		return nil, nil
+	}
+	current := slices.Contains(assigned, CatalogAdminPrincipalRole)
+	switch {
+	case desired && !current:
+		return []string{CatalogAdminPrincipalRole}, nil
+	case !desired && current:
+		return nil, []string{CatalogAdminPrincipalRole}
+	}
+	return nil, nil
 }
 
 func setOf(names []string) map[string]bool {
@@ -475,6 +543,33 @@ func difference(a, b map[string]bool) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// catalogAdminWanted reports whether id's principal should hold
+// CatalogAdminPrincipalRole, and whether id decides that at all. Roles that
+// name the catalog admin role want it; a workspace session's roles without
+// it do not. Otherwise only a group named like the role decides, against
+// it: Polaris reads that group as a request for the role, which must not
+// find a stale assignment. id.Groups is read unfiltered, since
+// ValidGroupName rejects that name and Polaris's filter passes it.
+func catalogAdminWanted(id Identity) (want, decided bool) {
+	switch {
+	case id.CatalogAdmin:
+		return true, true
+	case id.WorkspaceSession:
+		return false, true
+	case slices.Contains(id.Groups, CatalogAdminPrincipalRole):
+		return false, true
+	}
+	return false, false
+}
+
+// identityHash identifies an Identity: groupsHash of its groups, prefixed
+// with whether it is a workspace session's and holds the catalog admin role. Two
+// identities that differ only in those hash apart, so concurrent syncs of
+// them never share a result.
+func identityHash(id Identity) string {
+	return fmt.Sprintf("session=%t,catalog-admin=%t:%s", id.WorkspaceSession, id.CatalogAdmin, groupsHash(id.Groups))
 }
 
 // groupsHash identifies a group set: a SHA-256 of the sorted, de-duplicated

@@ -149,19 +149,28 @@ persistence:
 # bootstrap jobs) are tried first, and anything they don't verify falls back
 # to OIDC against the tenant issuer below.
 #
-# A user token maps to the Polaris principal named by its `sub` claim, and its
-# `groups` claim (array of strings) maps one-to-one to PRINCIPAL_ROLE:<group>.
-# Polaris activates exactly the roles the token requests, and only if every
-# one of them is granted to that principal: a request for a role the
-# principal does not hold is refused with 401, and a token that requests no
-# role activates none. So only groups the browser auth gateway's identity
-# sync turns into granted principal roles may reach Polaris: a group passes
-# when its name follows the gateway's group-role rule (1-64 letters, digits,
-# '.', '_' and '-', starting with a letter or digit) and is none of
-# service_admin, ALL, trino-catalog-reader and spark-catalog-writer. Every
-# other group is dropped before mapping, so it neither grants anything nor
-# fails the request. ALL matters most: Polaris reads PRINCIPAL_ROLE:ALL as
-# "every granted role".
+# A user token maps to the Polaris principal named by its `sub` claim. Its
+# `groups` and `allodium_roles` claims (arrays of strings) are read as one
+# set of values, each mapped one-to-one to PRINCIPAL_ROLE:<value>; Polaris
+# cannot tell which claim a value came from. Polaris activates exactly the
+# roles the token requests, and only if every one of them is granted to that
+# principal: a request for a role the principal does not hold is refused with
+# 401, and a token that requests no role activates none. So only values the
+# browser auth gateway's identity sync turns into granted principal roles may
+# reach Polaris, and a value passes when it is either
+#   - exactly catalog:admin, the platform role whose holders administer the
+#     catalog. The sync assigns the principal role of that name from
+#     `allodium_roles` alone, and the bootstrap job keeps it (see catalog
+#     below). Every other `allodium_roles` value is area:level too, and its
+#     colon fails the group rule below, so it is dropped. A group literally
+#     named catalog:admin requests the role too but is never granted it, so
+#     at most its member is refused; or
+#   - a group name following the gateway's group-role rule (1-64 letters,
+#     digits, '.', '_' and '-', starting with a letter or digit) that is none
+#     of service_admin, ALL, trino-catalog-reader and spark-catalog-writer.
+# Every other value is dropped before mapping, so it neither grants anything
+# nor fails the request. ALL matters most: Polaris reads PRINCIPAL_ROLE:ALL
+# as "every granted role".
 # The principals themselves are created elsewhere; a token whose `sub` names
 # no principal is rejected.
 #
@@ -309,19 +318,31 @@ networkPolicy:
 
 # -----------------------------------------------------------------------
 # Bootstrap Job — creates the default catalog, grants the catalog_admin
-# role manage rights and gives that role to adminGroup, via the management
-# API. Idempotent (skips what is present), except the catalog's storage
-# config, which it rewrites from the s3 values on every run. Runs as a fresh
-# Job on every install and upgrade.
+# role manage rights and gives that role to the catalog:admin principal role
+# (and to adminGroup, when set), via the management API. Idempotent (skips
+# what is present), except the catalog's storage config, which it rewrites
+# from the s3 values on every run. Runs as a fresh Job on every install and
+# upgrade.
+#
+# Holders of the platform role catalog:admin administer the catalog, like a
+# Databricks metastore admin. Every run ensures a principal role named
+# exactly catalog:admin, marked allodium.platform-role=catalog:admin and
+# holding the catalog's catalog_admin role. The gateway's identity sync
+# assigns it to a user whose verified token carries catalog:admin in
+# `allodium_roles`, and revokes it when the role is gone, but never creates
+# it. Its name has a colon, so no IdP group role can share it. An existing
+# role of that name not marked so is refused, not adopted.
 # -----------------------------------------------------------------------
 catalog:
   enabled: true
   name: lakehouse
   warehouse: "s3://lakehouse"     # default-base-location for the catalog
-  # IdP group that administers this catalog, like a Databricks metastore
-  # admin. When set, every run ensures a principal role of this exact name,
-  # marked allodium.idp-group=true so the gateway's identity sync assigns it
-  # to the group's members, and holding the catalog's catalog_admin role:
+  # Deprecated, and removed in a later release: the catalog:admin platform
+  # role above replaces it. Still honoured beside that role until then.
+  # IdP group that administers this catalog. When set, every run ensures a
+  # principal role of this exact name, marked allodium.idp-group=true so the
+  # gateway's identity sync assigns it to the group's members, and holding
+  # the catalog's catalog_admin role:
   # create and drop namespaces and tables, read and write their data, and
   # grant access on the catalog. It does not hold service_admin, so it cannot
   # create principals; the only principal roles it can create are IdP-group

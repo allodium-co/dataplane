@@ -145,8 +145,9 @@ variable "jwks_uri" {
 }
 
 variable "catalog_admin_group" {
-  description = "[tier-specific] IdP group that administers this tier's catalog from day one, like a Databricks metastore admin. Set in this tier's tfvars; the control plane does not issue it."
+  description = "[tier-specific] Deprecated, and removed in a later release: leave empty. Holders of the catalog:admin role, granted in the accounts app, administer this tier's catalog. Still honoured beside that role until then: when set in this tier's tfvars, the members of this IdP group also get the catalog's catalog_admin role."
   type        = string
+  default     = ""
 }
 
 # Browser access -------------------------------------------------------------------

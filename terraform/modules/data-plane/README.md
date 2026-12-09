@@ -194,8 +194,6 @@ module "data_plane" {
   jwt_audience = var.jwt_audience
   jwks_uri     = var.jwks_uri
 
-  catalog_admin_group = var.catalog_admin_group
-
   dataplane_domain = "lakehouse.acme.internal"
   workspace_origin = "https://acme.app.allodium.io"
   tls              = { secret_name = "lakehouse-tls" }
@@ -299,7 +297,6 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
 | `jwks_uri` | The HTTPS JWKS endpoint the access tokens are signed with, fetched live so key rotation needs no redeploy (see "Egress"). Required: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. `jwks_json`, a static JWKS document (RFC 7517, PUBLIC keys only), may be set alongside it but cannot replace it. |
-| `catalog_admin_group` | The IdP group that administers the catalog from day one, like a Databricks metastore admin (e.g. `lakehouse-admins`). Your own choice, set in your `terraform.tfvars`: the control plane neither stores nor issues it. 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `https://<name>.<dataplane_domain>`, on port 443 only. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
 | `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
@@ -313,6 +310,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `storage_credential_mode` | `vended` | How the Trino warehouses get access to table files. `vended`: the warehouses hold no key, and Polaris vends each query credentials scoped to its tables; needs STS AssumeRole on the store. `catalog_only`: for stores without STS (e.g. Cloudflare R2, Backblaze B2), and weaker: Polaris still decides which tables each user can load, but the warehouses read files with the bucket-wide key, so file reads are not scoped. See "Storage credentials" below. |
 | `s3_sts_endpoint` | `""` (on AWS `https://sts.<s3_region>.amazonaws.com`, elsewhere STS at `s3_endpoint`) | STS endpoint Polaris calls in `vended` mode, when the store's STS does not answer at `s3_endpoint`. `scheme://host[:port]`, no path. Its host must resolve within `object_store_cidrs`; its port is opened alongside `s3_endpoint`'s. Refused in `catalog_only` mode. |
 | `s3_role_arn` | `""` | IAM role Polaris assumes to vend credentials, e.g. `arn:aws:iam::123456789012:role/acme-lakehouse-polaris`. Required on AWS in `vended` mode; the role must read and write the bucket, and `s3_access_key` must be allowed to assume it. Refused in `catalog_only` mode. |
+| `catalog_admin_group` | `""` | **Deprecated**, removed in a later release: leave it empty. Holders of the `catalog:admin` role, granted in the accounts app, administer the catalog. Until then this input is still honoured beside that role: when set, the members of this IdP group also administer the catalog (e.g. `lakehouse-admins`). 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `drop_with_purge` | `true` | Whether a `DROP TABLE` may purge, which is the only way SQL engines drop a table: it then deletes the table's files. `false` refuses every `DROP TABLE` sent through a warehouse; views can be dropped either way. See "Dropping tables and views" below. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes. |
@@ -1129,13 +1127,52 @@ for a private chart registry go in that provider's configuration, not here.
 ## Catalog administrator
 
 What each user can see and do in the catalog is decided by Polaris RBAC.
-Polaris starts with no role for your users, so `catalog_admin_group` names
-the one IdP group that administers the catalog from the first install, like
-a Databricks metastore admin. You set it in your own Terraform configuration
-(`terraform.tfvars`, next to the issued `allodium-<workspace>.auto.tfvars`):
-who administers your catalog is yours to decide, so the control plane
-neither stores nor issues it. On every install and upgrade the Polaris
-bootstrap Job makes sure that:
+Polaris starts with no role for your users, so the platform role
+`catalog:admin` makes its holders administer the catalog from the first
+install, like a Databricks metastore admin. Grant it to a user in the
+accounts app. It reaches the data plane in the user's access token, in the
+`allodium_roles` claim the gateway and Polaris already verify, and nothing
+about the catalog is sent back to the control plane.
+
+On every install and upgrade the Polaris bootstrap Job makes sure that:
+
+- a Polaris principal role named exactly `catalog:admin` exists, with the
+  property `allodium.platform-role=catalog:admin`. If a principal role of
+  that name already exists without the property, the Job fails rather than
+  hand that role's grants to every holder: check its grants, then delete it
+  or mark it yourself. No IdP group's role can take the name, since group
+  names have no colon.
+- that principal role holds the catalog's `catalog_admin` catalog role.
+  `catalog_admin` can create and drop namespaces and tables, read and write
+  them, and grant privileges on the catalog to catalog roles and catalog
+  roles to existing principal roles.
+
+The auth gateway assigns the `catalog:admin` principal role to a user whose
+token carries `catalog:admin`, and revokes it from a user whose workspace
+token (every signed-in user's names `workspace:viewer`) does not; it never
+creates or deletes the role itself. A notebook kernel's token carries at most
+a compute role, so it leaves the assignment as it is, and Polaris never
+activates the role for it. A user granted the
+role in the accounts app gets it at their first request after signing in
+again, once their new token carries it, and a user whose role is revoked
+loses it the same way. Polaris activates the role only for a token that
+carries `catalog:admin`.
+
+Catalog administrators administer the catalog, not Polaris: they cannot
+create principals. The only principal roles they can create are the ones
+that stand for IdP groups, through the gateway's `/api/allodium/v1/groups`:
+each is created with the property `allodium.idp-group=true` and no grants,
+so administrators can then grant it catalog roles. A name already taken by a
+principal role without that property is refused, never marked. The gateway
+creates each user's principal when the user signs in.
+
+### The deprecated `catalog_admin_group`
+
+`catalog_admin_group` is the earlier way to name the catalog's
+administrators: one IdP group. It is still honoured beside `catalog:admin`
+and will be removed in a later release, so grant `catalog:admin` to the
+group's members in the accounts app and then leave the input empty, its
+default. While it is set, the bootstrap Job also makes sure that:
 
 - a Polaris principal role named exactly `catalog_admin_group` exists, with
   the property `allodium.idp-group=true`. The auth gateway gives a signed-in
@@ -1145,29 +1182,18 @@ bootstrap Job makes sure that:
   property, the Job fails rather than hand that role's grants to the group:
   mark it yourself, or choose another group.
 - that principal role holds the catalog's `catalog_admin` catalog role.
-  `catalog_admin` can create and drop namespaces and tables, read and write
-  them, and grant privileges on the catalog to catalog roles and catalog
-  roles to existing principal roles.
 
-The gateway assigns the role to the group's members on their next request
+The gateway assigns that role to the group's members on their next request
 after the Job has marked it: a replica that has not yet seen it marked
 finds out when it goes to create the group's role and Polaris reports that
 a marked one exists.
 
-The group administers the catalog, not Polaris: its members cannot create
-principals. The only principal roles they can create are the ones that
-stand for IdP groups, through the gateway's `/api/allodium/v1/groups`: each
-is created with the property `allodium.idp-group=true` and no grants, so
-members can then grant it catalog roles. A name already taken by a
-principal role without that property is refused, never marked. The gateway
-creates each user's principal when the user signs in.
-
-The Job never revokes or deletes anything. When you change
-`catalog_admin_group`, the new group gets the role and the old group keeps
-its own until you delete its principal role through the Polaris management
-API (`DELETE /api/management/v1/principal-roles/<old group>`) as Polaris's
-root principal: port-forward the `polaris` Service in the compute namespace
-and use the root credential in the `polaris-catalog-credentials` Secret.
+The Job never revokes or deletes a group's role. When you change or clear
+`catalog_admin_group`, the old group keeps its role until you delete its
+principal role through the Polaris management API
+(`DELETE /api/management/v1/principal-roles/<old group>`) as Polaris's root
+principal: port-forward the `polaris` Service in the compute namespace and
+use the root credential in the `polaris-catalog-credentials` Secret.
 
 An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<revision>`
 means this Job failed. `kubectl logs -n <compute namespace> -l job-name=polaris-bootstrap-<revision> --prefix --tail=-1`
@@ -1270,11 +1296,13 @@ refuse the upgrade on purpose:
 Polaris refuses a user's request with `401` when the user's access token
 names a group that Polaris does not know as one of the user's principal
 roles. The auth gateway therefore gives every signed-in user a principal
-role for each group in their token whose name follows the
-`catalog_admin_group` rule (1 to 64 letters, digits, `.`, `_` and `-`,
-starting with a letter or digit, and none of `service_admin`, `ALL`,
-`trino-catalog-reader`, `spark-catalog-writer`), and Polaris ignores every
-other group in the token. A group whose name falls outside that rule
+role for each group in their token whose name follows the group-name rule
+(1 to 64 letters, digits, `.`, `_` and `-`, starting with a letter or
+digit, and none of `service_admin`, `ALL`, `trino-catalog-reader`,
+`spark-catalog-writer`), and Polaris ignores every other group in the
+token. Of the platform roles in the token's `allodium_roles` claim, Polaris
+reads only `catalog:admin` (see "Catalog administrator"); the others all
+contain a colon, which no group name has, and are ignored the same way. A group whose name falls outside that rule
 therefore never carries catalog access: rename it in your IdP to use it in
 Polaris grants. A role the gateway creates holds no grants until someone
 grants it access. If a principal role of a group's name already exists and

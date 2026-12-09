@@ -10,6 +10,8 @@ import (
 	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
+
+	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
 func TestVerifyAccessToken(t *testing.T) {
@@ -376,6 +378,75 @@ func TestVerifyAccessTokenComputeRolesOnlyFromAllodiumRoles(t *testing.T) {
 			wantReason(t, err, "")
 			if got.UsesCompute() || got.MonitorsQueries() {
 				t.Fatalf("roles in %s granted UsesCompute=%v MonitorsQueries=%v", name, got.UsesCompute(), got.MonitorsQueries())
+			}
+		})
+	}
+}
+
+// Only catalog:admin in allodium_roles, exactly, makes the caller the
+// catalog's administrator: never a group of that name, realm_access, another
+// case, or the workspace admin role.
+func TestVerifyAccessTokenCatalogAdmin(t *testing.T) {
+	cases := []struct {
+		name  string
+		edit  func(map[string]any)
+		admin bool
+	}{
+		{name: "absent", edit: func(map[string]any) {}},
+		{name: "catalog admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"catalog:admin"} }, admin: true},
+		{name: "catalog admin among others", edit: func(c map[string]any) {
+			c["allodium_roles"] = []string{"compute:user", "catalog:admin"}
+		}, admin: true},
+		{name: "differs in case", edit: func(c map[string]any) { c["allodium_roles"] = []string{"Catalog:Admin"} }},
+		{name: "area only", edit: func(c map[string]any) { c["allodium_roles"] = []string{"catalog"} }},
+		{name: "underscore spelling", edit: func(c map[string]any) { c["allodium_roles"] = []string{"catalog_admin"} }},
+		{name: "workspace admin", edit: func(c map[string]any) { c["allodium_roles"] = []string{"workspace:admin"} }},
+		{name: "in groups only", edit: func(c map[string]any) { c["groups"] = []string{"catalog:admin"} }},
+		{name: "in realm_access only", edit: func(c map[string]any) {
+			c["realm_access"] = map[string]any{"roles": []string{"catalog:admin"}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := VerifyAccessToken(newToken(t, tc.edit), testKeySet(), testConfig(), testNow)
+			wantReason(t, err, "")
+			if got.CatalogAdmin() != tc.admin {
+				t.Errorf("CatalogAdmin() = %v, want %v", got.CatalogAdmin(), tc.admin)
+			}
+		})
+	}
+}
+
+// A token is a notebook kernel's when its azp is a kernel client, whatever
+// roles it carries; an azp of any other shape is not, and never refuses the
+// token.
+func TestVerifyAccessTokenKernel(t *testing.T) {
+	if KernelClientIDPrefix != gateway.ToolKernelClientIDPrefix {
+		t.Fatalf("KernelClientIDPrefix = %q, the agent names kernel clients %q", KernelClientIDPrefix, gateway.ToolKernelClientIDPrefix)
+	}
+	cases := []struct {
+		name   string
+		azp    any
+		kernel bool
+	}{
+		{name: "absent"},
+		{name: "kernel client", azp: "dataplane-kernel-ws-1", kernel: true},
+		{name: "workspace client", azp: "allodium-workspace"},
+		{name: "prefix not at the start", azp: "x-dataplane-kernel-ws-1"},
+		{name: "prefix in another case", azp: "Dataplane-Kernel-ws-1"},
+		{name: "not a string", azp: []string{"dataplane-kernel-ws-1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := VerifyAccessToken(newToken(t, func(c map[string]any) {
+				c["allodium_roles"] = []string{"compute:user", "workspace:viewer"}
+				if tc.azp != nil {
+					c["azp"] = tc.azp
+				}
+			}), testKeySet(), testConfig(), testNow)
+			wantReason(t, err, "")
+			if got.Kernel != tc.kernel {
+				t.Errorf("Kernel = %v, want %v", got.Kernel, tc.kernel)
 			}
 		})
 	}

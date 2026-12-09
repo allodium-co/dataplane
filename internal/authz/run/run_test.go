@@ -519,8 +519,8 @@ func TestEnableIdentitySync(t *testing.T) {
 // noTokens verifies no token.
 type noTokens struct{}
 
-func (noTokens) Groups(context.Context, string) ([]string, error) {
-	return nil, catalogapi.ErrInvalidToken
+func (noTokens) AdminClaims(context.Context, string) (catalogapi.AdminClaims, error) {
+	return catalogapi.AdminClaims{}, catalogapi.ErrInvalidToken
 }
 
 func (noTokens) Identity(context.Context, string) (string, string, error) {
