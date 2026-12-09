@@ -65,11 +65,17 @@ func TestComputeChartToolPolicyAdmitsTheGatewayToTheIdentityPort(t *testing.T) {
 		t.Fatal("tool-session-isolation has no ingress rules")
 	}
 	ingress, _, _ := strings.Cut(afterIngress, "\n  egress:\n")
-	if !strings.Contains(ingress, "allodium-dataplane-compute.gateway.labels") {
-		t.Error("tool-session-isolation's ingress admits no traffic from the gateway")
+	var gatewayRule string
+	for rule := range strings.SplitSeq(ingress, "\n    - from:\n") {
+		if strings.Contains(rule, "allodium-dataplane-compute.gateway.labels") {
+			gatewayRule = rule
+		}
 	}
-	if want := "port: " + ToolIdentityPortName + "\n"; !strings.Contains(ingress, want) {
-		t.Errorf("tool-session-isolation's ingress must admit %q, the port the gateway routes the identity host to", strings.TrimSpace(want))
+	if gatewayRule == "" {
+		t.Fatal("tool-session-isolation's ingress has no rule admitting the gateway")
+	}
+	if want := "port: " + ToolIdentityPortName + "\n"; !strings.Contains(gatewayRule, want) {
+		t.Errorf("tool-session-isolation's gateway rule must admit %q, the port the gateway routes the identity host to", strings.TrimSpace(want))
 	}
 }
 

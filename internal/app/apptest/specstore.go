@@ -29,7 +29,7 @@ func SpecStoreConformance(t *testing.T, newStore NewSpecStore) {
 		requireObserved(ctx, t, store, firstStatus())
 	})
 
-	t.Run("a later PatchStatus replaces the earlier status, emptied lists included", func(t *testing.T) {
+	t.Run("a later PatchStatus replaces every status list and the scalars it sets, emptied lists included", func(t *testing.T) {
 		store := newStore(t, specWithWarehouses("wh-a")).Store
 		ctx := waitContext(t)
 		patch(ctx, t, store, firstStatus())
