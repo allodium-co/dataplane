@@ -204,7 +204,7 @@ func (cfg Config) url() string {
 // newline, which an editor or a shell adds, is not part of it.
 func passwordFrom(path string) func(context.Context, *pgx.ConnConfig) error {
 	return func(_ context.Context, cc *pgx.ConnConfig) error {
-		b, err := os.ReadFile(path) //nolint:gosec // the path is the deployment's own mount, not user input
+		b, err := os.ReadFile(path)
 		if err != nil {
 			// The rules API logs this on every failed request, so keep the
 			// cause (missing, permission denied) and drop the mount path.

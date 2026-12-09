@@ -21,7 +21,7 @@ func TestMain(m *testing.M) {
 
 const (
 	catalog          = "lakehouse"
-	verifierPassword = "adapter-test-pw" //nolint:gosec // a throwaway test server's password
+	verifierPassword = "adapter-test-pw"
 )
 
 var (

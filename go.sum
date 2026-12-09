@@ -6,8 +6,8 @@ github.com/alicebob/miniredis/v2 v2.40.0 h1:6IgTQbvm2JiMYZ8yur/acNJzVjtSOWCelxXb
 github.com/alicebob/miniredis/v2 v2.40.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
 github.com/allodium-co/contract v0.7.0 h1:kLrxXqIKaEmnoTdLRXGMa/O8fVkzQK00NkpG8wHkWf0=
 github.com/allodium-co/contract v0.7.0/go.mod h1:KYY9NYQhNOhbzMTTAaLyksK1tqbaWP6FIJAl3KsIxV4=
-github.com/allodium-co/crap v0.0.0-20261004140244-5e202465e9a4 h1:mLIs+TTZ8ReozfT3eequKMNNH+dePH6IjijPY0Nfbb0=
-github.com/allodium-co/crap v0.0.0-20261004140244-5e202465e9a4/go.mod h1:syBT7jJvTiLfQweEooMYJAupgu2zhD9lNreSqkVHc8E=
+github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e h1:DdmKAM5I0lPpdnmvxnGvhJVGfrLWH4whsy0vEHtP9z8=
+github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e/go.mod h1:syBT7jJvTiLfQweEooMYJAupgu2zhD9lNreSqkVHc8E=
 github.com/antlr4-go/antlr/v4 v4.13.0 h1:lxCg3LAv+EUK6t1i0y1V6/SLeUi0eKEKdhQAlS8TVTI=
 github.com/antlr4-go/antlr/v4 v4.13.0/go.mod h1:pfChB/xh/Unjila75QW7+VU4TSnWnnk9UTnmpPaOR2g=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=

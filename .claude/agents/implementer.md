@@ -19,9 +19,12 @@ wrong list in one message far cheaper than you can rediscover it.
 ## Loop
 
 1. **Read the files the brief names**, including its convention examples.
-   Charts and the module here carry dense comments explaining *why* a value is
-   what it is (Linear issue keys like `ALL-150`). Keep that style and keep
-   those comments accurate when you change what they describe. Load the skill
+   **Write no comments in Go**: encode the reason as a name, a type, a single
+   code path or a test. `make lint` (in the gate) fails any comment on a Go
+   line you add, except a directive or a one-line nolint in the form
+   CLAUDE.md gives. Charts and the module carry comments explaining *why* a
+   value is what it is; keep those accurate when you change what they
+   describe, without issue IDs or change history. Load the skill
    that matches the work: `helm-charts`, `terraform-module`,
    `release-pipeline`, or a `golang-*` skill.
 2. **Write the change and its tests together.**

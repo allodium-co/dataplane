@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	testToken = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJl" //nolint:gosec // a made-up token for a fake coordinator
+	testToken = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJl"
 	// coordinator is where the template puts warehouse wh-abc12345 in
 	// namespace compute.
 	coordinator = "trino-wh-abc12.compute.svc.cluster.local:8080"

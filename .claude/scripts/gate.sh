@@ -12,7 +12,7 @@
 # wants the matching change to the other.
 #
 # Usage:
-#   .claude/scripts/gate.sh                 # everything: go (incl. crap), helm, tf, py, rego, lint
+#   .claude/scripts/gate.sh                 # everything: go (incl. lint, nocomments, crap), helm, tf, py, rego, lint
 #   .claude/scripts/gate.sh go helm         # just the named sections
 #
 # Exit 0 only if every section that ran is green. Leaves the working tree
@@ -24,8 +24,10 @@
 
 set -uo pipefail
 
-REPO_ROOT="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
-cd "$REPO_ROOT"
+# From the script's own path, not git: a git hook runs this with GIT_DIR set,
+# and then rev-parse --show-toplevel answers with the current directory.
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$REPO_ROOT" || exit 2
 
 SECTIONS=("$@")
 [ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py rego lint)
@@ -42,10 +44,11 @@ LINT_BASE="${LINT_BASE:-main}"
 run_go() {
   step "go build"
   go build -o /dev/null ./... || fail "go build"
-  step "go vet"
-  go vet ./... || fail "go vet"
-  step "golangci-lint (new issues vs $LINT_BASE)"
-  golangci-lint run --new-from-rev="$LINT_BASE" ./... || fail "golangci-lint"
+  # go vet, golangci-lint (new issues vs LINT_BASE) and nocomments (Go lines
+  # added since the merge base with origin/main). Same checks as the go job
+  # in ci.yml.
+  step "make lint (vet, golangci-lint vs $LINT_BASE, nocomments vs ${NOCOMMENTS_BASE:-origin/main})"
+  make -s lint LINT_BASE="$LINT_BASE" || fail "make lint"
   # The symptom tests boot a real kube-apiserver and etcd (internal/k8stest).
   # KUBEBUILDER_ASSETS pins them to the Makefile's ENVTEST_K8S_VERSION, and
   # ENVTEST_REQUIRED=1 makes them fail rather than skip if the binaries are

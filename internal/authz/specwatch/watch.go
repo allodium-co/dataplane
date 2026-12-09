@@ -199,7 +199,7 @@ func dialVerified(caFile string) func(ctx context.Context, network, addr string)
 }
 
 func loadRoots(caFile string) (*x509.CertPool, error) {
-	b, err := os.ReadFile(caFile) //nolint:gosec // the path is the pod's own mount, not request input
+	b, err := os.ReadFile(caFile)
 	if err != nil {
 		return nil, fmt.Errorf("specwatch: read the API server's CA: %w", err)
 	}
@@ -212,7 +212,7 @@ func loadRoots(caFile string) (*x509.CertPool, error) {
 
 // readToken reads the replica's own token without surrounding whitespace.
 func readToken(path string) (string, error) {
-	b, err := os.ReadFile(path) //nolint:gosec // the path is the pod's own mount, not request input
+	b, err := os.ReadFile(path)
 	if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
 		return "", fmt.Errorf("specwatch: read the service account token: %w", pe.Err)
 	}
@@ -277,7 +277,7 @@ func (w *Watcher) follow(ctx context.Context, seen string, apply func([]clusters
 	events := w.stream(wctx, seen)
 	defer func() {
 		cancel()
-		for range events { //nolint:revive // drained so the reader goroutine exits before the next list
+		for range events {
 		}
 	}()
 	tick := time.NewTicker(w.confirmEvery)
@@ -408,7 +408,7 @@ func (w *Watcher) do(ctx context.Context, u string) (*http.Response, error) {
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
-	resp, err := w.client.Do(req) //nolint:gosec // the URL is the API server the kubelet names, never request input
+	resp, err := w.client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("specwatch: %w", err)
 	}

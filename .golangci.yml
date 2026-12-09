@@ -10,7 +10,12 @@ linters:
     - revive
     - gocritic
     - godox
+    - nolintlint
   settings:
+    nolintlint:
+      require-specific: true
+      require-explanation: true
+      allow-unused: false
     revive:
       rules:
         - name: unused-parameter
@@ -30,6 +35,11 @@ linters:
     presets:
       - common-false-positives
       - std-error-handling
+    rules:
+      - path: _test\.go$
+        linters:
+          - gosec
+        text: G101|G124
 
 formatters:
   enable:

@@ -29,7 +29,7 @@ const (
 	warehouseDomain   = "dp.example.com"
 	salesWarehouse    = "wh-sales.dp.example.com"
 	dbtClientID       = "dbt-prod"
-	dbtClientSecret   = "dbt-Secret-7f3a9c" //nolint:gosec // a test fixture, not a real credential
+	dbtClientSecret   = "dbt-Secret-7f3a9c"
 	dbtServiceAccount = "service-account-dbt-prod"
 	queryNextURI      = "/v1/statement/queued/20261208_101010_00001_abcde/y1a2b3c4/1"
 )

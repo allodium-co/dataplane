@@ -57,7 +57,7 @@ const (
 	// replica watches the ClusterSpec with.
 	saGatewaySA = "gateway"
 	// saTokenPath is the realm's token endpoint path on the fake realm.
-	saTokenPath = "/realms/acme/protocol/openid-connect/token" //nolint:gosec // a URL path, not a credential
+	saTokenPath = "/realms/acme/protocol/openid-connect/token"
 	// saReplayPrefix is the gateway's key prefix for DPoP proofs in Valkey.
 	saReplayPrefix = "authz:dpop:"
 )

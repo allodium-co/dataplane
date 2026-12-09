@@ -30,7 +30,7 @@ const (
 	jwksAppLabel     = "spark-auth-check-jwks"
 	jwksCASecretName = "jwks-ca"
 	jwksCAKey        = "ca.crt"
-	jwksTLSSecret    = "jwks-tls" //nolint:gosec // a Secret's name, not a credential
+	jwksTLSSecret    = "jwks-tls"
 	jwksDocConfigMap = "jwks-document"
 	jwksDocDir       = "/srv/jwks"
 	jwksTLSDir       = "/srv/tls"

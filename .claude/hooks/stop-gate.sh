@@ -28,8 +28,7 @@ run() {
 
 if touched '\.go$|(^|/)go\.(mod|sum)$'; then
   run go build -o /dev/null ./...
-  run go vet ./...
-  run golangci-lint run --new-from-rev="${LINT_BASE:-main}" ./...
+  run make -s lint LINT_BASE="${LINT_BASE:-main}"
 fi
 touched '^(charts|deployments)/' && run .claude/scripts/gate.sh helm
 # The chart's CRDs are checked against the module's copy in the tf section.

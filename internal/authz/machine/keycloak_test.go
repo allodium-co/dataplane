@@ -26,7 +26,7 @@ import (
 const (
 	kcClientID = "svc-dbt"
 	// kcToken stands in for the access token Keycloak issues.
-	kcToken = "eyJhbGciOiJSUzI1NiJ9.eyJhenAiOiJzdmMtZGJ0In0.dG9rZW4tc2lnbmF0dXJl" //nolint:gosec // G101: fixture, not a credential
+	kcToken = "eyJhbGciOiJSUzI1NiJ9.eyJhenAiOiJzdmMtZGJ0In0.dG9rZW4tc2lnbmF0dXJl"
 )
 
 var kcNow = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)

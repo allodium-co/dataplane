@@ -129,7 +129,7 @@ func TestAllow(t *testing.T) {
 	if !d.Allow || d.Status != 0 || d.Reason != "" || d.WWWAuthenticate != "" || d.Subject != "user-42" {
 		t.Fatalf("unexpected decision %+v", d)
 	}
-	wantSet := map[string]string{ //nolint:gosec // a test token, not a credential
+	wantSet := map[string]string{
 		"authorization":            "Bearer a.b.c",
 		"x-trino-extra-credential": "token=a.b.c",
 		"x-trino-trace-token":      "user-42",

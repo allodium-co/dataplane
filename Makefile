@@ -88,7 +88,7 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
         verify-controlplane-egress \
         dp-deps dp-unit-test chart-registry push-local-charts \
         arch-test arch-test-integration \
-        crap envtest
+        crap envtest lint precommit prepush install-hooks
 
 # ===========================================================================
 # Data-plane inner loop
@@ -433,6 +433,35 @@ arch-test:
 arch-test-integration:
 	@test -n "$(TENANT)" || { echo "usage: make arch-test-integration TENANT=<name>" >&2; exit 1; }
 	@bash scripts/arch-test.sh --integration TENANT=$(TENANT)
+
+# ---------------------------------------------------------------------------
+# lint — go vet, golangci-lint on what changed since LINT_BASE (the tree
+# carries older findings), and nocomments on the Go lines added since the
+# merge base with NOCOMMENTS_BASE (origin/main), uncommitted and untracked files included: a Go
+# comment that is not a directive or a nolint in nocomments' one-line form
+# fails. Run by precommit, .claude/scripts/gate.sh and its Stop hook; CI runs
+# the same checks in its go job.
+# precommit — build + lint, for the pre-commit hook.
+# prepush — the whole fast gate (.claude/scripts/gate.sh), for the pre-push hook.
+# install-hooks — install both hooks into this checkout's git directory.
+# ---------------------------------------------------------------------------
+LINT_BASE ?= main
+NOCOMMENTS_BASE ?= origin/main
+
+lint:
+	@go vet ./...
+	@golangci-lint run --new-from-rev=$(LINT_BASE) ./...
+	@go tool nocomments -since $(NOCOMMENTS_BASE)
+
+precommit:
+	@go build -o /dev/null ./...
+	@$(MAKE) --no-print-directory lint
+
+prepush:
+	@.claude/scripts/gate.sh
+
+install-hooks:
+	@bash scripts/install-hooks.sh
 
 # ---------------------------------------------------------------------------
 # crap — CRAP gate (github.com/allodium-co/crap, pinned as a go.mod tool):

@@ -21,7 +21,7 @@ import (
 // exercised against temp files in tests while New() keeps reading the real
 // mount.
 const (
-	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // a mount path, not a credential value
+	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // G101: a mount path, not a credential value
 	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 

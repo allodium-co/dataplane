@@ -231,7 +231,7 @@ func TestLoadConfigIdentitySync(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := IdentitySyncConfig{ //nolint:gosec // a mount path, not a credential value
+		want := IdentitySyncConfig{
 			CatalogHost:    "catalog.lakehouse.acme.internal",
 			PolarisURL:     "http://polaris:8181",
 			CredentialFile: "/etc/authz/polaris/identity-sync-credential",
@@ -452,7 +452,7 @@ func TestLoadConfigKernelIdP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := KernelIdPConfig{ //nolint:gosec // a public client ID and an endpoint, not credentials
+		want := KernelIdPConfig{
 			ClientID:      "dataplane-kernel-ws-7f3a",
 			TokenEndpoint: "https://idp.acme.internal/realms/acme/protocol/openid-connect/token",
 			Addr:          ":9194",
@@ -590,7 +590,7 @@ func TestLoadConfigKernelIdPErrors(t *testing.T) {
 }
 
 const (
-	testRulesPasswordFile = "/etc/authz/rules-db/password-xyzzy" //nolint:gosec // a mount path, not a credential value
+	testRulesPasswordFile = "/etc/authz/rules-db/password-xyzzy"
 	testCanaryURL         = "http://allodium-netpol-canary.acme-compute.svc.cluster.local:9197/probe"
 )
 
@@ -868,7 +868,7 @@ func TestLoadConfigRulesErrors(t *testing.T) {
 }
 
 const (
-	testSaltKeyFile       = "/etc/authz/rule-bundle/salt-plugh" //nolint:gosec // a mount path, not a credential value
+	testSaltKeyFile       = "/etc/authz/rule-bundle/salt-plugh"
 	testBundleSA          = "system:serviceaccount:acme-compute:allodium-warehouse"
 	testBundleAudience    = "allodium-rule-bundle"
 	testKubernetesAPIBase = "https://10.96.0.1:443"
@@ -903,7 +903,7 @@ func TestLoadConfigRuleBundle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := RuleBundleConfig{ //nolint:gosec // mount paths, not credential values
+		want := RuleBundleConfig{
 			Addr: ":9196", Catalog: "lakehouse", SaltKeyFile: testSaltKeyFile,
 			Audience: testBundleAudience, ServiceAccount: testBundleSA,
 			APIServer:    testKubernetesAPIBase,
@@ -1282,8 +1282,8 @@ func TestLoadConfigSparkErrors(t *testing.T) {
 }
 
 const (
-	testMachineKeyFile       = "/etc/authz/machine-key/key-frobozz.pem"                                            //nolint:gosec // a mount path, not a credential value
-	testMachineTokenEndpoint = "http://keycloak.acme-dataplane.svc:8080/realms/acme/protocol/openid-connect/token" //nolint:gosec // an endpoint URL, not a credential value
+	testMachineKeyFile       = "/etc/authz/machine-key/key-frobozz.pem"
+	testMachineTokenEndpoint = "http://keycloak.acme-dataplane.svc:8080/realms/acme/protocol/openid-connect/token"
 )
 
 // machineEnv is baseEnv with machine access fully configured, as the chart
@@ -1317,7 +1317,7 @@ func TestLoadConfigMachine(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := MachineConfig{ //nolint:gosec // a mount path and an endpoint, not credential values
+		want := MachineConfig{
 			WarehouseDomain:      "warehouses.acme.example.com",
 			KeyFile:              testMachineKeyFile,
 			TokenEndpoint:        testMachineTokenEndpoint,

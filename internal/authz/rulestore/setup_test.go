@@ -16,13 +16,13 @@ import (
 
 // The password carries a quote and a backslash, which only server-side
 // quoting gets right.
-const verifierPassword = `verifier-'pw\1` //nolint:gosec // a throwaway test server's password
+const verifierPassword = `verifier-'pw\1`
 
 // bystander is a login role Setup knows nothing of, standing in for PUBLIC:
 // every other role on the cluster.
 const (
 	bystander         = "bystander"
-	bystanderPassword = "bystander-pw" //nolint:gosec // a throwaway test server's password
+	bystanderPassword = "bystander-pw"
 )
 
 // resetInstall removes what an earlier test in this binary left, so the

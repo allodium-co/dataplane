@@ -110,7 +110,7 @@ const (
 	ReasonTokenAudience          Reason = "token_audience"
 	ReasonTokenType              Reason = "token_type"
 	ReasonTokenExpired           Reason = "token_expired"
-	ReasonTokenNotYetValid       Reason = "token_not_yet_valid" //nolint:gosec // a reason code, not a credential value
+	ReasonTokenNotYetValid       Reason = "token_not_yet_valid" //nolint:gosec // G101: a reason code, not a credential value
 	ReasonTokenUnbound           Reason = "token_unbound"
 	ReasonProofMissing           Reason = "proof_missing"
 	ReasonProofMalformed         Reason = "proof_malformed"
@@ -407,12 +407,12 @@ func Allow(token AccessToken) Decision {
 
 // trinoTraceTokenHeader is the header Trino records as a query's trace
 // token, in its query events.
-const trinoTraceTokenHeader = "x-trino-trace-token" //nolint:gosec // a header name, not a credential value
+const trinoTraceTokenHeader = "x-trino-trace-token" //nolint:gosec // G101: a header name, not a credential value
 
 // trinoExtraCredentialHeader carries Trino's per-query extra credentials as
 // comma-separated name=value pairs. The gateway's value is a single pair, and
 // Precheck has already refused a token containing a comma or whitespace.
-const trinoExtraCredentialHeader = "x-trino-extra-credential" //nolint:gosec // a header name, not a credential value
+const trinoExtraCredentialHeader = "x-trino-extra-credential" //nolint:gosec // G101: a header name, not a credential value
 
 // trinoTokenCredential is the extra credential the Iceberg REST catalog, in
 // a user session, uses as the bearer token for Polaris instead of exchanging

@@ -73,7 +73,7 @@ const (
 // names are the gateway's (internal/authz/domain), which keeps them
 // unexported; these must match them.
 const (
-	extraCredentialHeader = "X-Trino-Extra-Credential" //nolint:gosec // a header name, not a credential value
+	extraCredentialHeader = "X-Trino-Extra-Credential" //nolint:gosec // G101: a header name, not a credential value
 	tokenCredential       = "token"
 )
 

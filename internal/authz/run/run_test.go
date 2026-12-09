@@ -912,7 +912,7 @@ func TestNewCheckerEnablesToolSessions(t *testing.T) {
 }
 
 func testKernelIdP(addr string) KernelIdPConfig {
-	return KernelIdPConfig{ //nolint:gosec // a public client ID and an endpoint, not credentials
+	return KernelIdPConfig{
 		ClientID:      "dataplane-kernel-ws-7f3a",
 		TokenEndpoint: "https://idp.acme.internal/realms/acme/protocol/openid-connect/token",
 		Addr:          addr,
@@ -1360,8 +1360,8 @@ func getRules(t *testing.T, base, token string) (int, string) {
 }
 
 const (
-	testBundleToken   = "bundle-token-7f3a"   //nolint:gosec // a test fixture, not a credential
-	testVerifierToken = "verifier-token-21c8" //nolint:gosec // a test fixture, not a credential
+	testBundleToken   = "bundle-token-7f3a"
+	testVerifierToken = "verifier-token-21c8"
 )
 
 // fakeKubeAPI is a Kubernetes API server that, asked by the verifier with

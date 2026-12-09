@@ -651,7 +651,7 @@ func TestSparkDriverStartCmd_WritesPrivateDefaults(t *testing.T) {
 	}
 	// World-readable, as a ConfigMap mount's files are, so the copy is
 	// private only if the start command's umask makes it so.
-	if err := os.Chmod(srcDefaults, 0o644); err != nil { //nolint:gosec // a test fixture that must be readable by all
+	if err := os.Chmod(srcDefaults, 0o644); err != nil { //nolint:gosec // G302: a test fixture that must be readable by all
 		t.Fatal(err)
 	}
 

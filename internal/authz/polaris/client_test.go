@@ -730,7 +730,7 @@ func TestValidateURL(t *testing.T) {
 		{url: "http://polaris:8181?x=1"},
 		{url: "http://polaris:8181?"},
 		{url: "http://polaris:8181#frag"},
-		{url: "http://user:pw@polaris:8181"}, //nolint:gosec // a rejected input, not a credential
+		{url: "http://user:pw@polaris:8181"},
 		{url: "http://polaris:8181/%zz"},
 	}
 	for _, tc := range tests {

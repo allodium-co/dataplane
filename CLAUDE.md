@@ -35,9 +35,10 @@ builds, which run only in CI.
 .claude/scripts/gate.sh helm tf     # just the sections you touched
 ```
 
-- **go** — build, vet, `golangci-lint --new-from-rev=main`, `go test`. Lint is
-  diffed against `main` because the tree carries ~20 older findings; new code
-  must be clean, the backlog is not your task. `go test` includes the
+- **go** — build, `make lint`, `go test`. `make lint` is vet,
+  `golangci-lint --new-from-rev=main` and `nocomments`. Lint is diffed
+  against `main` because the tree carries ~20 older findings; new code must
+  be clean, the backlog is not your task. `go test` includes the
   `test/symptom` suite against a real API server (envtest); gate and CI fetch
   its binaries with `make envtest`.
 - **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
@@ -63,6 +64,16 @@ builds, which run only in CI.
   the version of the sidecar image, and the two pins move together.
 - **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
   `scripts/*.sh`.
+- **nocomments** (inside **go**, via `make lint`) — the `crap` repo's
+  second tool, pinned the same way: `go tool nocomments -since origin/main`
+  fails any comment on a Go line added since the merge base with
+  `origin/main`, uncommitted and untracked files included. Directives
+  (`//go:…`) pass, and so does a nolint in exactly this one-line form,
+  reason at most 80 characters with no `.` or `;`:
+  `//nolint:gosec // G304: reason` or `//nolint:<linter> // reason`.
+  `nolintlint` refuses a nolint that suppresses nothing, names no linter or
+  gives no reason. gosec's G101/G124 are excluded in `_test.go` files as a
+  class, so a test fixture needs no nolint. See **Comments** below.
 - **crap** (inside **go**) — [allodium-co/crap](https://github.com/allodium-co/crap),
   pinned as a `go.mod` tool, scores the `go test` coverage profile with
   `scripts/crap.json`: any function above CRAP 8 fails. CRAP ≥ CC, so above
@@ -71,10 +82,12 @@ builds, which run only in CI.
   `go tool crap -config scripts/crap.json -changed HEAD` (or `make crap`).
   Never add an exclude, `//crap:ignore` or a baseline to get green.
 
-**The Makefile is stale for testing — do not use it as a gate.** `dp-unit-test`
-still `cd`s into `platform/agent`, which no longer exists; `make arch-test` fails on those paths, not on the code; and
-`scripts/install-hooks.sh` calls a `make unit-test` that does not exist. This is
-known and parked. The cluster targets (`up-tenant`, `verify-*`,
+**The Makefile's test targets are stale — do not use them as a gate.**
+`dp-unit-test` still `cd`s into `platform/agent`, which no longer exists, and
+`make arch-test` fails on those paths, not on the code. This is known and
+parked. What does work: `make lint`, `make precommit` (build + lint) and
+`make prepush` (`gate.sh`), which `make install-hooks` wires into the
+pre-commit and pre-push hooks. The cluster targets (`up-tenant`, `verify-*`,
 `arch-test-integration`) need the shared kind cluster from the
 controlplane repo — **never run them from a subagent**.
 
@@ -83,7 +96,8 @@ gate. On **SessionStart** it runs `~/.claude/allodium/worktree-setup`, which
 copies the vendored subcharts a fresh worktree lacks; it is a no-op in the main
 checkout and on a machine without the script. On **Stop**,
 `.claude/hooks/stop-gate.sh` runs the `gate.sh` sections whose files are
-uncommitted (Go without its tests, Helm, Terraform, Python, lint) and refuses the stop
+uncommitted (Go build and `make lint` without the tests, Helm, Terraform,
+Python, lint) and refuses the stop
 while one is red. A second stop in the same turn goes through, so stopping on
 purpose to ask a question still works — say that you are.
 
@@ -111,13 +125,19 @@ comment — never mark such an issue done on the code alone.
 
 ## Comments
 
-A comment explains **why** the code is the way it is, in terms that stay true
-for as long as the code does. Never put Linear IDs (`ALL-123`), old tracker
-IDs, PR numbers or change history ("added for", "fixed in", "previously",
-"was") in code, tests, YAML, HCL or scripts. That is what commit messages, PR
-titles and branch names are for, and `git blame` / `git log -L` find it from
-the line. A comment that only makes sense next to an issue is noise that goes
-stale the next time someone edits the code: state the constraint itself.
+**No comments in Go.** Encode the reason instead: as a name, a type, a
+single code path, or a test that fails when the reason stops holding. The
+gate enforces it: `nocomments` fails any comment on a Go line you add,
+except a directive or a nolint in its one-line form (see **Quality gate**).
+Comments already in the tree are not checked until a change touches their
+line; don't copy their style, and don't add to them when you edit nearby.
+
+Outside Go (charts, Terraform, shell, workflows), nothing gates comments
+yet. There a comment says **why**, in terms that stay true for as long as
+the code does. Never put Linear IDs (`ALL-123`), old tracker IDs, PR numbers
+or change history ("added for", "fixed in", "previously", "was") in code,
+tests, YAML, HCL or scripts. That is what commit messages, PR titles and
+branch names are for, and `git blame` / `git log -L` find it from the line.
 
 ## Skills
 

@@ -25,7 +25,7 @@ require (
 
 require (
 	cel.dev/expr v0.25.2 // indirect
-	github.com/allodium-co/crap v0.0.0-20261004140244-5e202465e9a4 // indirect
+	github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -102,5 +102,6 @@ require (
 
 tool (
 	github.com/allodium-co/crap/cmd/crap
+	github.com/allodium-co/crap/cmd/nocomments
 	sigs.k8s.io/controller-runtime/tools/setup-envtest
 )
