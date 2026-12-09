@@ -38,9 +38,6 @@ test/symptom/                   ← symptom tests against a real API server via 
 
 ## Architecture & trust
 
-- [TARGET-ARCHITECTURE.md](TARGET-ARCHITECTURE.md) — data-plane agent internals,
-  authorization, onboarding, and the reconcile model. (Boundary invariant is
-  [docs/TRUST-BOUNDARY.md](docs/TRUST-BOUNDARY.md)'s job.)
 - [docs/TRUST-BOUNDARY.md](docs/TRUST-BOUNDARY.md) — the public trust guarantee: what can
   and cannot cross from the data plane into the control plane.
 - [docs/EXTENSION.md](docs/EXTENSION.md) — how to swap or add a compute engine (fork the

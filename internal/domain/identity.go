@@ -24,7 +24,6 @@ import (
 // audience, plus either an embedded JWKS public key set or a live JWKS URI.
 // It is embedded per tenant so the data plane validates request JWTs locally —
 // no live call back to the control plane or to Keycloak on the query path
-// (TARGET-ARCHITECTURE.md "Identity — validation is data-plane-local").
 //
 // This is a pure domain value: the rules for turning it into Trino's JWT
 // authenticator configuration live here (DeriveTrinoJWTAuth) so the decision
