@@ -628,7 +628,7 @@ func closedPort(t *testing.T) uint16 {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return uint16(port) //nolint:gosec // a TCP port always fits
+	return uint16(port) //nolint:gosec // G115: a TCP port always fits
 }
 
 // When Postgres cannot take the batch, the Collector is told to retry it

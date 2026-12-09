@@ -28,7 +28,7 @@ type Dial = func(ctx context.Context, network, addr string) (net.Conn, error)
 // It fails when the file cannot be read or holds no PEM certificate. The
 // error names the file, never its contents.
 func LoadRoots(caFile string) (*x509.CertPool, error) {
-	b, err := os.ReadFile(caFile) //nolint:gosec // the path is the operator's configuration, not request input
+	b, err := os.ReadFile(caFile)
 	if err != nil {
 		return nil, fmt.Errorf("valkeytls: read CA file: %w", err)
 	}

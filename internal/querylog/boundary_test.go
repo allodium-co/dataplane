@@ -14,7 +14,7 @@ const module = "github.com/allodium-co/dataplane"
 func deps(t *testing.T, pkgs ...string) []string {
 	t.Helper()
 	args := append([]string{"list", "-deps"}, pkgs...)
-	out, err := exec.CommandContext(t.Context(), "go", args...).Output() //nolint:gosec // fixed package paths
+	out, err := exec.CommandContext(t.Context(), "go", args...).Output()
 	if err != nil {
 		t.Fatalf("go list -deps %v: %v", pkgs, err)
 	}

@@ -8,7 +8,7 @@ import (
 )
 
 // The key and secret of AWS's own SigV4 examples, which open nothing.
-var awsExampleKey = credentials{accessKey: "AKIAIOSFODNN7EXAMPLE", secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"} //nolint:gosec // AWS's published example key
+var awsExampleKey = credentials{accessKey: "AKIAIOSFODNN7EXAMPLE", secretKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}
 
 func TestSignV4(t *testing.T) {
 	tests := []struct {

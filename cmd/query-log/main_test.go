@@ -77,7 +77,7 @@ func libpqEnv(t *testing.T, cfg *pgx.ConnConfig) {
 }
 
 // passwords are the store roles' passwords on a throwaway test server.
-var passwords = map[string]string{ //nolint:gosec // a throwaway test server's passwords
+var passwords = map[string]string{
 	"QUERY_LOG_WRITER_PASSWORD":      "writer-pw",
 	"QUERY_LOG_READER_PASSWORD":      "reader-pw",
 	"QUERY_LOG_MAINTAINER_PASSWORD":  "maintainer-pw",

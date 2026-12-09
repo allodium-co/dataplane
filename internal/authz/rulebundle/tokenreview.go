@@ -22,7 +22,7 @@ import (
 // ServiceAccount token and the cluster's CA, and how long one TokenReview
 // may take before the bundle request it serves is answered with 503.
 const (
-	DefaultAPITokenFile  = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // a mount path, not a credential value
+	DefaultAPITokenFile  = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // G101: a mount path, not a credential value
 	DefaultAPICAFile     = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	DefaultReviewTimeout = 5 * time.Second
 
@@ -106,7 +106,7 @@ func dialVerified(caFile string) func(ctx context.Context, network, addr string)
 }
 
 func loadRoots(caFile string) (*x509.CertPool, error) {
-	b, err := os.ReadFile(caFile) //nolint:gosec // the path is the pod's own mount, not request input
+	b, err := os.ReadFile(caFile)
 	if err != nil {
 		return nil, fmt.Errorf("rulebundle: read the API server's CA: %w", err)
 	}
@@ -184,7 +184,7 @@ func (r *Reviewer) post(ctx context.Context, token string) (tokenReviewStatus, e
 	if err != nil {
 		return tokenReviewStatus{}, err
 	}
-	resp, err := r.client.Do(req) //nolint:gosec // the URL is the API server the kubelet names, never request input
+	resp, err := r.client.Do(req) //nolint:gosec // G704: the URL is the API server the kubelet names, never request input
 	if err != nil {
 		return tokenReviewStatus{}, fmt.Errorf("rulebundle: token review: %w", err)
 	}
@@ -214,7 +214,7 @@ func (r *Reviewer) request(ctx context.Context, token string) (*http.Request, er
 	if err != nil {
 		return nil, fmt.Errorf("rulebundle: token review: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.cfg.APIServer+tokenReviewPath, bytes.NewReader(body)) //nolint:gosec // the URL is the API server the kubelet names, never request input
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, r.cfg.APIServer+tokenReviewPath, bytes.NewReader(body)) //nolint:gosec // G704: the URL is the API server the kubelet names, never request input
 	if err != nil {
 		return nil, fmt.Errorf("rulebundle: token review: %w", err)
 	}
@@ -226,7 +226,7 @@ func (r *Reviewer) request(ctx context.Context, token string) (*http.Request, er
 
 // readToken reads the verifier's own token without surrounding whitespace.
 func readToken(path string) (string, error) {
-	b, err := os.ReadFile(path) //nolint:gosec // the path is the pod's own mount, not request input
+	b, err := os.ReadFile(path) //nolint:gosec // G703: the path is the pod's own mount, not request input
 	if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
 		return "", fmt.Errorf("rulebundle: read the verifier's service account token: %w", pe.Err)
 	}

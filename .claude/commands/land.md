@@ -153,10 +153,10 @@ deployed part.
 
 **b. The symptom test — the default.** It lives in `test/symptom`, beside the
 tests for the same area or in a new file named for what the control plane or
-user sees, with a comment that states the symptom. `internal/k8stest` boots a
-real kube-apiserver and etcd from envtest, one per test binary, with the
-chart's CRDs installed; `k8stest.Client(t)` is the production
-`*k8sclient.Client` pointed at it, and `k8stest.Namespace(t)` a fresh
+user sees, with a test name that states the symptom (no comment: the gate
+refuses Go comments). `internal/k8stest` boots a real kube-apiserver and
+etcd from envtest, one per test binary, with the chart's CRDs installed;
+`k8stest.Client(t)` is the production `*k8sclient.Client` pointed at it, and `k8stest.Namespace(t)` a fresh
 namespace. The contract's `agentpbtest.NewFakeControlPlane(t)` is the other
 end of the agent's gRPC stream: it accepts the real connector's stream, sends
 desired frames and waits for the frames the agent sends back. Imitate

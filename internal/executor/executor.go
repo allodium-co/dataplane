@@ -276,7 +276,7 @@ type S3CredentialsSecret struct {
 // SDK's default chain reads.
 const (
 	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
-	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY" //nolint:gosec // an env var name, not a credential value
+	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY" //nolint:gosec // G101: an env var name, not a credential value
 )
 
 // CatalogCredentialsSecret is a Secret name and the data keys of the Trino and
@@ -293,8 +293,8 @@ type CatalogCredentialsSecret struct {
 // are never written into a ConfigMap: anyone who can read ConfigMaps in
 // Namespace must not get a catalog principal.
 const (
-	trinoCatalogCredentialEnv = "TRINO_CATALOG_CREDENTIAL" //nolint:gosec // an env var name, not a credential value
-	sparkCatalogCredentialEnv = "SPARK_CATALOG_CREDENTIAL" //nolint:gosec // an env var name, not a credential value
+	trinoCatalogCredentialEnv = "TRINO_CATALOG_CREDENTIAL" //nolint:gosec // G101: an env var name, not a credential value
+	sparkCatalogCredentialEnv = "SPARK_CATALOG_CREDENTIAL" //nolint:gosec // G101: an env var name, not a credential value
 )
 
 // TrinoInternalSecret is a Secret name and the data key of Trino's internal

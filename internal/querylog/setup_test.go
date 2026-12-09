@@ -16,10 +16,10 @@ import (
 // Passwords carry a quote and a backslash, which only server-side quoting
 // gets right.
 const (
-	writerPassword     = `writer-'pw\1`     //nolint:gosec // a throwaway test server's password
-	readerPassword     = `reader-'pw\1`     //nolint:gosec // a throwaway test server's password
-	maintainerPassword = `maintainer-'pw\1` //nolint:gosec // a throwaway test server's password
-	polarisPassword    = `polaris-'pw\1`    //nolint:gosec // a throwaway test server's password
+	writerPassword     = `writer-'pw\1`
+	readerPassword     = `reader-'pw\1`
+	maintainerPassword = `maintainer-'pw\1`
+	polarisPassword    = `polaris-'pw\1`
 )
 
 const (

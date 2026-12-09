@@ -257,7 +257,7 @@ func freePort() (uint32, error) {
 	if !ok {
 		return 0, fmt.Errorf("find a free port: unexpected address %v", l.Addr())
 	}
-	return uint32(addr.Port), nil //nolint:gosec // a TCP port always fits
+	return uint32(addr.Port), nil //nolint:gosec // G115: a TCP port always fits
 }
 
 func randomHex() (string, error) {

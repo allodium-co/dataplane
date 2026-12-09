@@ -1,10 +1,11 @@
 name: CI
 
 # Pull-request and push-to-main checks for this repo: go build/vet/test/lint
-# (the tests include symptom tests against a real API server, via envtest)
-# and the CRAP gate, helm lint/unittest/template plus an evaluation of the
-# Spark admission policy's CEL and a check that every umbrella render names
-# only images a customer cluster can pull (and that the check still refuses
+# (the tests include symptom tests against a real API server, via envtest),
+# the CRAP gate and nocomments on the Go lines a change adds, helm
+# lint/unittest/template plus an evaluation of the Spark admission policy's
+# CEL and a check that every umbrella render names only images a customer
+# cluster can pull (and that the check still refuses
 # renders that do not), terraform fmt/validate plus a check that the
 # CRD copies in the chart and the module match, pytest on the marimo image's
 # kernel identity package, opa fmt/check/test on the Trino warehouses' access
@@ -78,8 +79,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # Full history: golangci-lint's --new-from-rev below needs the base
-          # commit present locally to diff against.
+          # Full history: golangci-lint's --new-from-rev and nocomments'
+          # -since below need the base commit present locally to diff against.
           fetch-depth: 0
 
       - uses: actions/setup-go@v7
@@ -141,6 +142,15 @@ jobs:
         with:
           version: v2.12.2
           args: --new-from-rev=${{ steps.lint_base.outputs.rev }}
+
+      # A Go comment that is not a directive, or a nolint not in nocomments'
+      # one-line form, fails, on the lines added since the same base as the
+      # step above. The checkout's full history holds the merge base. Same
+      # check as `make lint`, which gate.sh runs.
+      - name: nocomments (added lines only)
+        env:
+          LINT_REV: ${{ steps.lint_base.outputs.rev }}
+        run: go tool nocomments -since "$LINT_REV"
 
   helm:
     name: helm

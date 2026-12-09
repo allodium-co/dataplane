@@ -312,7 +312,7 @@ func TestMachineClientNeedsAComputeRole(t *testing.T) {
 const (
 	historyAliceSub = "7d6f2b0e-5a41-4c1e-9b3a-a11ce0000001"
 	historyBobSub   = "7d6f2b0e-5a41-4c1e-9b3a-b0b000000002"
-	historyPassword = "symptom-query-log-pw" //nolint:gosec // a throwaway test server's password
+	historyPassword = "symptom-query-log-pw"
 )
 
 // queryHistory is the query log's store, installed by the real Setup on the

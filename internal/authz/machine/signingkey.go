@@ -43,7 +43,7 @@ type SigningKey struct {
 // can never load a key other than the one meant. Errors name the path and
 // the reason, never the file's contents.
 func LoadSigningKey(path string) (*SigningKey, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // G304: operator-configured path of the mounted key Secret
+	data, err := os.ReadFile(path)
 	if err != nil {
 		// The *PathError already names the path.
 		return nil, fmt.Errorf("machine signing key: %w", err)

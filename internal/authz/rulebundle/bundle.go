@@ -121,7 +121,7 @@ var errEmptySalt = errors.New("holds no salt secret")
 // whitespace. An empty secret is refused: every catalog's key would then be
 // public. The error never holds the file's contents or its path, only why.
 func ReadSaltSecret(path string) ([]byte, error) {
-	b, err := os.ReadFile(path) //nolint:gosec // the path is the deployment's own mount, not request input
+	b, err := os.ReadFile(path)
 	if pe := (*fs.PathError)(nil); errors.As(err, &pe) {
 		return nil, fmt.Errorf("cannot read it: %w", pe.Err)
 	}

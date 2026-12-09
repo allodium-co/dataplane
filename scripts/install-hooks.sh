@@ -1,33 +1,26 @@
 #!/usr/bin/env bash
-# install-hooks.sh — install git hooks for this repo.
-#
-# Installs a pre-commit hook that runs 'make arch-test' (unit mode, no k8s)
-# followed by 'make unit-test' (full go test ./... for all modules).
-# P0 architecture test failures and any unit test failures block the commit.
+# install-hooks.sh — install this checkout's git hooks: pre-commit runs
+# `make precommit` (build + lint, including nocomments), pre-push runs
+# `make prepush` (the whole fast gate, .claude/scripts/gate.sh).
+# Works from a worktree too: hooks go into the git directory git names.
 #
 # Usage: scripts/install-hooks.sh  OR  make install-hooks
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-HOOKS_DIR="$REPO_ROOT/.git/hooks"
+HOOKS_DIR="$(git -C "$(dirname "$0")" rev-parse --path-format=absolute --git-path hooks)"
+mkdir -p "$HOOKS_DIR"
 
-if [ ! -d "$HOOKS_DIR" ]; then
-  echo "error: .git/hooks not found — run from inside a git repo" >&2
-  exit 1
-fi
-
-HOOK="$HOOKS_DIR/pre-commit"
-
-cat > "$HOOK" <<'HOOK_SCRIPT'
+install_hook() {
+  local name="$1" target="$2"
+  cat > "$HOOKS_DIR/$name" <<HOOK_SCRIPT
 #!/usr/bin/env bash
-# pre-commit — run P0 architecture tests + full Go unit tests before every commit.
-# To bypass in an emergency: git commit --no-verify
 set -euo pipefail
-REPO_ROOT="$(git rev-parse --show-toplevel)"
-make -C "$REPO_ROOT" arch-test
-make -C "$REPO_ROOT" unit-test
+make -C "\$(git rev-parse --show-toplevel)" $target
 HOOK_SCRIPT
+  chmod +x "$HOOKS_DIR/$name"
+  echo "  installed: $HOOKS_DIR/$name -> make $target"
+}
 
-chmod +x "$HOOK"
-echo "  installed: .git/hooks/pre-commit → make arch-test && make unit-test"
+install_hook pre-commit precommit
+install_hook pre-push prepush

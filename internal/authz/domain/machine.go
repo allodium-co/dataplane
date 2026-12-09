@@ -44,8 +44,8 @@ const (
 	ReasonBasicOriginPresent    Reason = "basic_origin_present"
 	ReasonBasicHostNotWarehouse Reason = "basic_host_not_warehouse"
 	ReasonBasicPathNotAllowed   Reason = "basic_path_not_allowed"
-	ReasonCredentialRefused     Reason = "credential_refused" //nolint:gosec // a reason code, not a credential value
-	ReasonTokenRefused          Reason = "token_refused"      //nolint:gosec // a reason code, not a credential value
+	ReasonCredentialRefused     Reason = "credential_refused" //nolint:gosec // G101: a reason code, not a credential value
+	ReasonTokenRefused          Reason = "token_refused"
 	ReasonMachineMarker         Reason = "machine_marker"
 	ReasonMachineAZP            Reason = "machine_azp"
 	ReasonMachineRole           Reason = "machine_role"

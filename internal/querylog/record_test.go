@@ -60,7 +60,7 @@ func unixNano(s string) uint64 {
 	if err != nil {
 		panic(err)
 	}
-	return uint64(t.UnixNano()) //nolint:gosec // fixture times are after 1970
+	return uint64(t.UnixNano())
 }
 
 // selectRecord is what the Collector's transform/trino processor makes of

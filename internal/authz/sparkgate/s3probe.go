@@ -132,7 +132,7 @@ func (p *keyProbe) send(ctx context.Context, cred credentials) (int, string, err
 		return 0, "", errors.New("sparkgate: probe the retired key: cannot build the request")
 	}
 	signV4(req, cred, p.region, p.now())
-	resp, err := p.client.Do(req) //nolint:gosec // the URL is the deployment's own object store, never request input
+	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, "", fmt.Errorf("sparkgate: probe the retired key: %w", withoutURL(err))
 	}
@@ -183,7 +183,7 @@ func (p *keyProbe) readKey() (credentials, error) {
 // since a hand-made Secret often ends in a newline and a key never holds
 // whitespace. The contents never reach an error.
 func readKeyFile(dir, name string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // the path is the deployment's own mount, not request input
+	data, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return "", fmt.Errorf("sparkgate: read the retired key's %s: %w", name, err)
 	}

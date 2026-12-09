@@ -315,7 +315,7 @@ func TestProbeFollowsNoRedirect(t *testing.T) {
 	elsewhere := newFakeS3(t, 403, s3Error("InvalidAccessKeyId"))
 	s := newSetup(t, 0, "")
 	s.s3.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, elsewhere.srv.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect) //nolint:gosec // one test server redirecting to another
+		http.Redirect(w, r, elsewhere.srv.URL+r.URL.RequestURI(), http.StatusTemporaryRedirect) //nolint:gosec // G710: one test server redirecting to another
 	})
 	s.requireCode(t, s.gate(t).RulesAllowed(t.Context()), ruleapp.CodeSparkCheckFailed)
 	if seen := elsewhere.seen(); len(seen) != 0 {

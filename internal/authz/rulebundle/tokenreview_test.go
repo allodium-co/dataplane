@@ -26,8 +26,8 @@ import (
 const (
 	testAudience       = "allodium-rule-bundle"
 	testServiceAccount = "system:serviceaccount:allodium-compute:allodium-warehouse"
-	testWarehouseToken = "warehouse-token-9c1e" //nolint:gosec // a test fixture, not a credential
-	testOwnToken       = "verifier-token-4b2d"  //nolint:gosec // a test fixture, not a credential
+	testWarehouseToken = "warehouse-token-9c1e"
+	testOwnToken       = "verifier-token-4b2d"
 )
 
 // fakeAPIServer is a Kubernetes API server that answers TokenReviews with

@@ -31,8 +31,8 @@ import (
 const (
 	testNS       = "allodium-compute"
 	testName     = "default"
-	testTokenOne = "replica-token-one-7f3a" //nolint:gosec // a test fixture, not a credential
-	testTokenTwo = "replica-token-two-91c4" //nolint:gosec // a test fixture, not a credential
+	testTokenOne = "replica-token-one-7f3a"
+	testTokenTwo = "replica-token-two-91c4"
 
 	objPath  = "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/" + testNS + "/clusterspecs/" + testName
 	collPath = "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/" + testNS + "/clusterspecs"

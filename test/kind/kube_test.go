@@ -144,8 +144,8 @@ func createNamespace(t *testing.T, c cluster, before func(ctx context.Context) e
 const (
 	driverServiceAccount   = "spark"
 	executorServiceAccount = "spark-executor"
-	s3SecretName           = "spark-auth-check-s3"      //nolint:gosec // a Secret's name, not a credential
-	catalogSecretName      = "spark-auth-check-catalog" //nolint:gosec // a Secret's name, not a credential
+	s3SecretName           = "spark-auth-check-s3"
+	catalogSecretName      = "spark-auth-check-catalog"
 	driverRoleName         = "spark-auth-check-driver"
 )
 
