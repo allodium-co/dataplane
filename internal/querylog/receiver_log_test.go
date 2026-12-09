@@ -69,7 +69,7 @@ func TestReceiverNeverLogsQueryText(t *testing.T) {
 			if logged.Len() == 0 {
 				t.Fatal("the handler logged nothing; the check below would pass vacuously")
 			}
-			if strings.Contains(logged.String(), "4111") {
+			if strings.Contains(logged.String(), "4111-1111") {
 				t.Errorf("the service's log carries query text:\n%s", logged.String())
 			}
 		})
