@@ -249,8 +249,6 @@ func streamMetadata(agentID, workspaceID, enrollmentToken, agentVersion string) 
 	return metadata.Pairs(pairs...)
 }
 
-// openStream attaches streamMetadata to ctx and opens the StreamCommands
-// call on conn.
 func (c *Connector) openStream(ctx context.Context, conn *grpc.ClientConn) (agentpb.AgentService_StreamCommandsClient, error) {
 	md := streamMetadata(c.agentID, c.workspaceID, c.enrollmentToken, c.agentVersion)
 	streamCtx := metadata.NewOutgoingContext(ctx, md)

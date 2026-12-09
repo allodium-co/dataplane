@@ -72,7 +72,6 @@ func newCatalogGateway(t *testing.T, setup ...func(*app.Checker) error) *catalog
 	return g
 }
 
-// staticKeys is the issuer's published key set.
 type staticKeys struct{ set jose.JSONWebKeySet }
 
 func (k staticKeys) KeySet(context.Context) (jose.JSONWebKeySet, error) { return k.set, nil }

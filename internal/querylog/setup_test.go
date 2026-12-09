@@ -498,7 +498,6 @@ WHERE attname = 'user_id' AND NOT attisdropped
 	return n
 }
 
-// partitionNames lists the store's partitions.
 func partitionNames(t *testing.T) []string {
 	t.Helper()
 	names, err := queryStrings(t.Context(), pgtest.AdminConn(t, Database),

@@ -21,7 +21,6 @@ package domain
 // renderers, the verifier, the tool image's identity sidecar and the compute
 // chart's NetworkPolicies.
 const (
-	// ToolIdentityContainerName names the identity sidecar container.
 	ToolIdentityContainerName = "identity"
 	// ToolIdentityPortName names the identity container's browser-facing
 	// port on the pod and the Service. The gateway routes the session's

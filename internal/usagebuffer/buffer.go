@@ -195,7 +195,6 @@ func storedSampleID(v []byte) string {
 	return rep.SampleID
 }
 
-// Len returns the number of buffered (unacknowledged) samples.
 func (b *Buffer) Len() int {
 	n := 0
 	_ = b.db.View(func(tx *bbolt.Tx) error {
@@ -236,7 +235,6 @@ func (b *Buffer) Ack(sampleID string) error {
 	return nil
 }
 
-// keysFor returns the bbolt keys of the in-flight samples sent with sampleID.
 func (b *Buffer) keysFor(sampleID string) []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -251,7 +249,6 @@ func (b *Buffer) forget(key string) int {
 	return b.forgetLocked(key)
 }
 
-// forgetLocked is forget for a caller that holds b.mu.
 func (b *Buffer) forgetLocked(key string) int {
 	d, ok := b.inflight[key]
 	if !ok {
@@ -266,7 +263,6 @@ func (b *Buffer) forgetLocked(key string) int {
 	return d.sends
 }
 
-// without returns keys minus key.
 func without(keys []string, key string) []string {
 	out := keys[:0]
 	for _, k := range keys {
@@ -439,7 +435,6 @@ func (b *Buffer) resendAfter(attempts int) time.Duration {
 	return min(d, b.maxResendInterval)
 }
 
-// recordSend records that the sample at key, with sampleID, is being sent now.
 func (b *Buffer) recordSend(key, sampleID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -155,7 +155,6 @@ func forwarded(resp *authv3.CheckResponse) bool {
 	return resp.GetStatus().GetCode() == int32(codes.OK) && resp.GetOkResponse() != nil
 }
 
-// mustForward fails unless the gateway forwards resp's request.
 func mustForward(t *testing.T, resp *authv3.CheckResponse, what string) {
 	t.Helper()
 	if !forwarded(resp) {

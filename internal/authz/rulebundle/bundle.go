@@ -114,7 +114,6 @@ func SaltKey(secret []byte, catalog string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// errEmptySalt is ReadSaltSecret's refusal of a file with nothing in it.
 var errEmptySalt = errors.New("holds no salt secret")
 
 // ReadSaltSecret reads the salt secret from path, without surrounding

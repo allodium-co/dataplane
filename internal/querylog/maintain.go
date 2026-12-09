@@ -153,7 +153,6 @@ func PartitionName(month time.Time) string {
 	return "records_" + month.UTC().Format("200601")
 }
 
-// monthStart is midnight UTC on the first of t's month.
 func monthStart(t time.Time) time.Time {
 	y, m, _ := t.UTC().Date()
 	return time.Date(y, m, 1, 0, 0, 0, 0, time.UTC)

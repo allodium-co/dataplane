@@ -481,7 +481,6 @@ func TestWarehouse_CatalogCredentialOnlyBySecretRef(t *testing.T) {
 	}
 }
 
-// vended returns cfg with vended credentials on.
 func vended(cfg Config) Config {
 	cfg.WarehouseVendedCredentials = true
 	return cfg

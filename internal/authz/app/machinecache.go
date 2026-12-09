@@ -84,7 +84,6 @@ func (mc *machineCache) get(key string) (machineEntry, bool) {
 	return e, ok
 }
 
-// fresh returns the entry for key if it is fresh at now.
 func (mc *machineCache) fresh(key string, now time.Time) (machineEntry, bool) {
 	e, ok := mc.get(key)
 	return e, ok && e.fresh(now)

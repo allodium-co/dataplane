@@ -20,8 +20,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// --- fake machine ports ---
-
 const (
 	warehouseDomain = "dp.example.com"
 	machineClient   = "etl-client"
@@ -283,8 +281,6 @@ func wantMachineDenied(t *testing.T, d domain.Decision, status int, cause domain
 		t.Fatalf("a machine denial challenges: %q", d.WWWAuthenticate)
 	}
 }
-
-// --- tests ---
 
 func TestMachineAllowForwardsTheMintedToken(t *testing.T) {
 	f := newMachineFixture(t)

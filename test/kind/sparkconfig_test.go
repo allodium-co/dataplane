@@ -46,7 +46,6 @@ import (
 const configEnableEnv = "ALLODIUM_KIND_SPARK_CONFIG"
 
 const (
-	// configMethod is Spark Connect's Config RPC.
 	configMethod = "/spark.connect.SparkConnectService/Config"
 	// configUserID is the user_context.user_id of every Config call; Spark
 	// Connect refuses a request without one.

@@ -35,7 +35,6 @@ const (
 	readKID      = "issuer-1"
 )
 
-// newP256 is a fresh signing key.
 func newP256(t *testing.T) *ecdsa.PrivateKey {
 	t.Helper()
 	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -512,7 +511,6 @@ func TestReadAPINeverMakesAnAdminOtherwise(t *testing.T) {
 	}
 }
 
-// fakeLister records the read it was asked for and answers page or err.
 type fakeLister struct {
 	called bool
 	scope  Scope
@@ -832,7 +830,6 @@ func TestReadAPIParsesParameters(t *testing.T) {
 	}
 }
 
-// fakeAuth answers every bearer token with caller or err.
 type fakeAuth struct {
 	caller Caller
 	err    error

@@ -265,7 +265,6 @@ func runUsagePath(t *testing.T, ns string, cp *agentpbtest.FakeControlPlane) {
 	runAgent(t, connector.New(cp.Addr(), "agent-1", "ws-1", "", "test", false, nil, buf, nil, nil))
 }
 
-// waitBuffered waits until buf holds a sample.
 func waitBuffered(t *testing.T, buf *usagebuffer.Buffer) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

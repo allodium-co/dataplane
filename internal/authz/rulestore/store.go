@@ -90,7 +90,6 @@ type Key struct {
 	Table     string
 }
 
-// Record is one stored rule.
 type Record struct {
 	ID string
 	Key
@@ -223,7 +222,6 @@ func passwordFrom(path string) func(context.Context, *pgx.ConnConfig) error {
 	}
 }
 
-// Close closes the pool's connections.
 func (s *Store) Close() {
 	s.pool.Close()
 }
@@ -248,7 +246,6 @@ func scanRecord(row scanner) (Record, error) {
 
 func collectRecord(row pgx.CollectableRow) (Record, error) { return scanRecord(row) }
 
-// List returns one table's rules.
 func (s *Store) List(ctx context.Context, k Key) ([]Record, error) {
 	rows, _ := s.pool.Query(ctx, "SELECT "+ruleColumns+" FROM access_rules.rules WHERE catalog = $1 AND namespace = $2 AND table_name = $3"+ruleOrder,
 		k.Catalog, namespace(k.Namespace), k.Table) // CollectRows reports the error
@@ -256,7 +253,6 @@ func (s *Store) List(ctx context.Context, k Key) ([]Record, error) {
 	return recs, dbError("list", err)
 }
 
-// ListCatalog returns every rule in a catalog.
 func (s *Store) ListCatalog(ctx context.Context, catalog string) ([]Record, error) {
 	recs, err := listCatalog(ctx, s.pool, catalog)
 	return recs, dbError("list catalog", err)
@@ -279,7 +275,6 @@ func listCatalog(ctx context.Context, q querier, catalog string) ([]Record, erro
 	return pgx.CollectRows(rows, collectRecord)
 }
 
-// Get returns one rule of a catalog.
 func (s *Store) Get(ctx context.Context, catalog, id string) (Record, error) {
 	if !validID(id) {
 		return Record{}, ErrNotFound

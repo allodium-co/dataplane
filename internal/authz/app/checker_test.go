@@ -25,8 +25,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// --- fake ports ---
-
 type fakeKeys struct {
 	set   jose.JSONWebKeySet
 	err   error
@@ -85,8 +83,6 @@ func (f *fakeReplay) Claim(_ context.Context, key, owner string, ttl time.Durati
 	f.seen[key] = true
 	return domain.ProofClaim{Outcome: outcome}, nil
 }
-
-// --- fixtures: real keys, real signed tokens and proofs ---
 
 const (
 	issuer   = "https://idp.example.com/realms/acme"
@@ -262,8 +258,6 @@ func newTestChecker(t *testing.T, ks KeySource, rs ReplayStore) *Checker {
 	}
 	return c
 }
-
-// --- tests ---
 
 func TestCheck(t *testing.T) {
 	k := loadKeys()
@@ -701,8 +695,6 @@ func TestCheckLogsPortFailures(t *testing.T) {
 	}
 }
 
-// --- identity sync ---
-
 const catalogHost = "catalog.dp.example.com"
 
 // catalogWritePath is a write the catalog write guard allows without
@@ -910,8 +902,6 @@ func TestCheckIdentitySyncAfterReplayClaim(t *testing.T) {
 	})
 }
 
-// --- catalog write guard ---
-
 const (
 	catalogTablePath = "/api/catalog/v1/acme/namespaces/sales/tables/orders"
 	uiCommitBody     = `{"identifier":{"namespace":["sales"],"name":"orders"},"requirements":[],` +
@@ -998,8 +988,6 @@ func TestCheckCatalogWriteGuardAfterVerify(t *testing.T) {
 	}
 }
 
-// --- compute role ---
-
 // withRoles sets the token's allodium_roles; nil removes the claim.
 func withRoles(roles []string) func(map[string]any) {
 	return func(c map[string]any) {
@@ -1081,8 +1069,6 @@ func TestCheckComputeRoleAfterVerify(t *testing.T) {
 		})
 	}
 }
-
-// --- rename guard ---
 
 const (
 	renamePath = "/api/catalog/v1/acme/tables/rename"

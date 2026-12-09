@@ -134,7 +134,6 @@ func applySchema(ctx context.Context, admin *pgx.ConnConfig) error {
 	return nil
 }
 
-// runSteps runs steps in order and stops at the first error.
 func runSteps(steps ...func() error) error {
 	for _, step := range steps {
 		if err := step(); err != nil {

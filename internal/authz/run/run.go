@@ -1057,7 +1057,6 @@ func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys rea
 	return err
 }
 
-// httpServer is an HTTP server and the listener it serves on.
 type httpServer struct {
 	srv *http.Server
 	ln  net.Listener

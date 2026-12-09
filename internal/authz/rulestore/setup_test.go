@@ -40,7 +40,6 @@ func resetInstall(t *testing.T) {
 	}
 }
 
-// requireCode requires err to be a Postgres error with one of codes.
 func requireCode(t *testing.T, err error, what string, codes ...string) {
 	t.Helper()
 	var pgErr *pgconn.PgError

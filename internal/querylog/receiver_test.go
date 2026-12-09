@@ -125,7 +125,6 @@ type reply struct {
 	body   []byte
 }
 
-// post sends body to url with the given headers.
 func post(t *testing.T, method, url string, header map[string]string, body []byte) reply {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, url, bytes.NewReader(body))
@@ -685,7 +684,6 @@ func TestReceiverStoresABatchWhollyOrNotAtAll(t *testing.T) {
 	requireStored(t, selectRow(), failedRow())
 }
 
-// waitFor polls cond until it holds or ten seconds pass.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

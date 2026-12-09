@@ -233,13 +233,11 @@ func TestHandlerBeforeTheFirstBuild(t *testing.T) {
 	}
 }
 
-// longPoll is a held request's outcome.
 type longPoll struct {
 	rec  *httptest.ResponseRecorder
 	took time.Duration
 }
 
-// startPoll sends a long poll for etag in the background.
 func startPoll(ctx context.Context, h http.Handler, etag, prefer string) <-chan longPoll {
 	done := make(chan longPoll, 1)
 	go func() {
@@ -250,7 +248,6 @@ func startPoll(ctx context.Context, h http.Handler, etag, prefer string) <-chan 
 	return done
 }
 
-// waitForWaiters waits until h holds n long polls.
 func waitForWaiters(t *testing.T, h http.Handler, n int64) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

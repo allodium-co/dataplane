@@ -179,7 +179,6 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	return b, nil
 }
 
-// tooLargeOr turns the wire limit's error into errBodyTooLarge.
 func tooLargeOr(err error) error {
 	var maxErr *http.MaxBytesError
 	if errors.As(err, &maxErr) {

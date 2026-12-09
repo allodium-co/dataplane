@@ -461,7 +461,6 @@ type proxy struct {
 	delay  time.Duration
 	marker []byte
 
-	// accepted counts the connections made to the proxy.
 	accepted atomic.Int32
 	// armed is true until the marker's command is swallowed, and faultDone
 	// closes once it has been: Valkey has run it, the client has no reply.

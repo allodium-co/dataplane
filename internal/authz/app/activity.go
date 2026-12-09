@@ -31,8 +31,6 @@ type ActivityRecorder struct {
 	last map[string]time.Time
 }
 
-// NewActivityRecorder returns a recorder that keeps an entry for retention
-// and at most maxEntries entries.
 func NewActivityRecorder(retention time.Duration, maxEntries int) *ActivityRecorder {
 	return &ActivityRecorder{retention: retention, maxEntries: maxEntries, last: map[string]time.Time{}}
 }

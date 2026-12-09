@@ -101,7 +101,6 @@ type ClientCredentials struct {
 	secret   string
 }
 
-// NewClientCredentials returns the credentials of clientID with secret.
 func NewClientCredentials(clientID, secret string) ClientCredentials {
 	return ClientCredentials{ClientID: clientID, secret: secret}
 }
@@ -256,8 +255,6 @@ func MachinePathAllowed(method, path string) bool {
 	return false
 }
 
-// isStatementSubpath reports whether path is under /v1/statement/ with no
-// dot segment.
 func isStatementSubpath(path string) bool {
 	if !machinePathPattern.MatchString(path) {
 		return false
@@ -312,8 +309,6 @@ func DenyMachine(err error) Decision {
 	}
 }
 
-// machineUnavailable is the 503 of a machine request that could not be
-// decided, with Retry-After when after is set.
 func machineUnavailable(cause Reason, after time.Duration) Decision {
 	d := Decision{
 		Status: statusServiceUnavailable, Reason: ReasonMachineBackendUnavailable, Cause: cause,

@@ -27,7 +27,6 @@ type Catalog struct {
 // Errors are logged, so they must not carry a credential, a token or a
 // catalog name.
 type CatalogDirectory interface {
-	// ListCatalogs returns every catalog.
 	ListCatalogs(ctx context.Context) ([]Catalog, error)
 	// CanBrowse reports whether bearer may list the namespaces at catalog's
 	// root: true when the catalog answers with success, false when it

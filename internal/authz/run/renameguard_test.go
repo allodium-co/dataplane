@@ -13,7 +13,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 )
 
-// renameGuardSpy records the rule tables it is given.
 type renameGuardSpy struct {
 	tables app.RuleTables
 	calls  int
@@ -76,7 +75,6 @@ func TestEnableRenameGuard(t *testing.T) {
 	})
 }
 
-// fakeCatalogRules answers ListCatalog with records or err.
 type fakeCatalogRules struct {
 	records []rulestore.Record
 	err     error

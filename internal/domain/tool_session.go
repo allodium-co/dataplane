@@ -197,7 +197,6 @@ type ToolTrustedProxies struct {
 	Value string `json:"value"`
 }
 
-// ToolSize is the resources of one size of a tool.
 type ToolSize struct {
 	Requests ToolResources `json:"requests"`
 	Limits   ToolResources `json:"limits"`
@@ -355,7 +354,6 @@ func (id ToolIdentity) checkPorts(toolPort int) error {
 
 func toolValidPort(p int) bool { return p >= 1 && p <= maxPort }
 
-// toolDistinctPorts reports whether no two of ports are the same.
 func toolDistinctPorts(ports ...int) bool {
 	seen := make(map[int]bool, len(ports))
 	for _, p := range ports {
@@ -436,7 +434,6 @@ func ToolVolumeName(tool, ownerSub string) string {
 	return "tool-" + tool + "-" + hex.EncodeToString(sum[:])[:toolVolumeHashLen]
 }
 
-// ToolSessionOrigin is the public origin a session is served at.
 func ToolSessionOrigin(id, gatewayDomain string) string {
 	return "https://" + ToolSessionName(id) + "." + gatewayDomain
 }

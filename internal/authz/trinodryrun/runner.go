@@ -86,7 +86,6 @@ var (
 	trinoCatalogPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 )
 
-// Config configures a Runner.
 type Config struct {
 	// Namespace is the warehouses' Kubernetes namespace. Required.
 	Namespace string
@@ -119,7 +118,6 @@ type Runner struct {
 	http         *http.Client
 }
 
-// New returns a Runner for cfg.
 func New(cfg Config) (*Runner, error) {
 	cfg.Port = cmp.Or(cfg.Port, domain.WarehouseTrinoPort)
 	cfg.TrinoCatalog = cmp.Or(cfg.TrinoCatalog, domain.WarehouseTrinoCatalog)
@@ -281,7 +279,6 @@ func (r *Runner) statement(ctx context.Context, req ruleapp.DryRunRequest) (*htt
 	return hr, nil
 }
 
-// quoteIdent double-quotes a Trino identifier, doubling any quote in it.
 func quoteIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
@@ -500,7 +497,6 @@ func (q *query) result() (string, error) {
 	return t, nil
 }
 
-// next is the GET that polls nextUri.
 func (q *query) next(ctx context.Context, nextURI string) (*http.Request, error) {
 	target, err := q.follow(nextURI)
 	if err != nil {

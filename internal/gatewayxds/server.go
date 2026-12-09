@@ -37,7 +37,6 @@ type sharedSnapshot struct{}
 
 func (sharedSnapshot) ID(*corev3.Node) string { return snapshotKey }
 
-// Server is the gateway's ADS server.
 type Server struct {
 	cache   cachev3.SnapshotCache
 	tracker *tracker

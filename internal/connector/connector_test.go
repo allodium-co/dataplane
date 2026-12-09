@@ -110,7 +110,6 @@ func stubSystemCertPool(t *testing.T, stub func() (*x509.CertPool, error)) {
 	systemCertPool = stub
 }
 
-// poolOf builds a fresh pool from PEM certificates.
 func poolOf(t *testing.T, pems ...[]byte) *x509.CertPool {
 	t.Helper()
 	pool := x509.NewCertPool()

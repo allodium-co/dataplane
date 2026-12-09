@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// --- fake identity store ---
-
 // fakeStore is an in-memory catalog that records every call as
 // "Method arg...". Methods in errs fail with that error.
 type fakeStore struct {
@@ -133,7 +131,6 @@ func (f *fakeStore) rolesOf(principal string) []string {
 	return roles
 }
 
-// fakeClock is a settable clock.
 type fakeClock struct{ t time.Time }
 
 func (c *fakeClock) now() time.Time          { return c.t }
@@ -161,8 +158,6 @@ func wantCalls(t *testing.T, got []string, want ...string) {
 		t.Fatalf("store calls = %q, want %q", got, want)
 	}
 }
-
-// --- the sync ---
 
 func TestIdentitySyncFirstSight(t *testing.T) {
 	store := newFakeStore("analysts", "engineers")
@@ -383,8 +378,6 @@ func TestIdentitySyncEmptySubject(t *testing.T) {
 	wantCalls(t, store.takeCalls())
 }
 
-// --- the catalog admin role ---
-
 // The principal holds the catalog admin principal role exactly while the
 // user holds the platform's catalog admin role: assigned when the token's
 // roles name it, revoked when they do not, beside the groups' roles and with
@@ -509,8 +502,6 @@ func TestIdentitySyncCatalogAdminAssignFailureFailsClosed(t *testing.T) {
 	wantCalls(t, writes(store.takeCalls()), "AssignRole user-42 catalog:admin")
 }
 
-// --- every sync reads the assignments ---
-
 // Another gateway replica can change a principal's assignments at any time,
 // so no sync trusts an earlier one, even with the same groups within the TTL.
 func TestIdentitySyncEveryCallReadsAssignments(t *testing.T) {
@@ -617,8 +608,6 @@ func TestIdentitySyncAlternatingGroupSetsAlwaysResync(t *testing.T) {
 		wantCalls(t, store.rolesOf("user-42"), groups...)
 	}
 }
-
-// --- the caches of facts that are safe when stale ---
 
 func countCalls(calls []string, call string) int {
 	n := 0
@@ -749,8 +738,6 @@ func TestIdentitySyncStaysBoundedWhenNothingExpired(t *testing.T) {
 		t.Fatal("the newest principal was not cached")
 	}
 }
-
-// --- concurrency ---
 
 // Concurrent calls for one subject and group set run one sync; the others
 // wait for it.

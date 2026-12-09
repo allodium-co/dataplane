@@ -29,12 +29,10 @@ type Rules struct {
 
 var _ ruleapp.Store = (*Rules)(nil)
 
-// New returns the rules API's store over s.
 func New(s *rulestore.Store) *Rules {
 	return &Rules{store: s}
 }
 
-// List returns one table's rules.
 func (r *Rules) List(ctx context.Context, catalog string, t ruleapp.TableRef) ([]rules.Rule, error) {
 	recs, err := r.store.List(ctx, rulestore.Key{Catalog: catalog, Namespace: t.Namespace, Table: t.Table})
 	if err != nil {
@@ -43,7 +41,6 @@ func (r *Rules) List(ctx context.Context, catalog string, t ruleapp.TableRef) ([
 	return rulesOf(recs)
 }
 
-// ListCatalog returns every rule of a catalog.
 func (r *Rules) ListCatalog(ctx context.Context, catalog string) ([]rules.Rule, error) {
 	recs, err := r.store.ListCatalog(ctx, catalog)
 	if err != nil {
@@ -52,7 +49,6 @@ func (r *Rules) ListCatalog(ctx context.Context, catalog string) ([]rules.Rule, 
 	return rulesOf(recs)
 }
 
-// Get returns one rule of a catalog.
 func (r *Rules) Get(ctx context.Context, catalog, id string) (rules.Rule, error) {
 	rec, err := r.store.Get(ctx, catalog, id)
 	if err != nil {
@@ -61,7 +57,6 @@ func (r *Rules) Get(ctx context.Context, catalog, id string) (rules.Rule, error)
 	return ruleOf(rec)
 }
 
-// Create stores rule as a new rule.
 func (r *Rules) Create(ctx context.Context, rule rules.Rule, a ruleapp.Actor) (rules.Rule, error) {
 	rec, err := recordOf(rule)
 	if err != nil {

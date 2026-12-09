@@ -165,8 +165,6 @@ func (c *Checker) admit(ctx context.Context, req domain.Request, token domain.Ac
 	return c.syncIdentity(ctx, req, token)
 }
 
-// guardCatalogWrite applies domain.CheckCatalogWrite to a request bound for
-// the catalog.
 func (c *Checker) guardCatalogWrite(req domain.Request) error {
 	if !c.boundForCatalog(req) {
 		return nil
@@ -340,7 +338,6 @@ func (c *Checker) verify(ctx context.Context, req domain.Request) (domain.Access
 // wrapping domain.ErrUnknownKeyID when the token's kid is in none of its keys.
 type tokenVerifier func(keys jose.JSONWebKeySet) (domain.AccessToken, error)
 
-// verifyToken verifies a token with verify against the keys from src.
 func (c *Checker) verifyToken(ctx context.Context, src KeySource, verify tokenVerifier) (domain.AccessToken, error) {
 	keys, err := src.KeySet(ctx)
 	if err != nil {

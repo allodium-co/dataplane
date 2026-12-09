@@ -56,7 +56,6 @@ var grantParams = map[string][]string{
 // verifier relays for exactly one, its own workspace's.
 var clientIDPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(gateway.ToolKernelClientIDPrefix) + `[A-Za-z0-9-]+$`)
 
-// ValidateClientID accepts a workspace's kernel client ID.
 func ValidateClientID(id string) error {
 	if !clientIDPattern.MatchString(id) {
 		return fmt.Errorf("kernelidp: client ID %q must be %s followed by letters, digits and '-'", id, gateway.ToolKernelClientIDPrefix)

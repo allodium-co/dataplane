@@ -76,7 +76,6 @@ const (
 // errEventTooLarge ends a watch stream whose event exceeds maxEventBytes.
 var errEventTooLarge = errors.New("specwatch: a watch event exceeds the size limit")
 
-// Config configures a Watcher.
 type Config struct {
 	// APIServer is the Kubernetes API's base URL, https://host:port.
 	APIServer string

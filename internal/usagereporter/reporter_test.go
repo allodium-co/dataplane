@@ -378,8 +378,6 @@ func TestUsageFrameRoundTrips(t *testing.T) {
 	}
 }
 
-// --- listPods error branches (ALL-167 split) ---
-
 func TestSample_ListPodsGetError(t *testing.T) {
 	r := newReporter(&fakeK8s{err: errors.New("dial tcp: connection refused")})
 	_, err := r.Sample(context.Background())
@@ -453,7 +451,6 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 			[2]string{"1", "2Gi"}, [2]string{"250m", "512Mi"}),
 		// not-ready tool session — excluded
 		mkPod(toolLabels("ts-2", "marimo"), "Running", "False", "1", "2Gi"),
-		// Spark driver
 		withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "250m", "2Gi"), "driver-uid"),
 	}
 	executors := []map[string]any{
@@ -523,8 +520,6 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 		t.Errorf("Sample report mismatch:\n got  %+v\n want %+v", rep, want)
 	}
 }
-
-// --- Spark clusters ---
 
 // sparkDriverLabels are the labels the executor stamps on a Spark cluster's
 // driver Deployment, and so on its pod.
@@ -794,8 +789,6 @@ func TestSample_IdenticalReplicasReportExactRequest(t *testing.T) {
 		t.Errorf("CPU = %v x %d, want exactly 0.1 x 3", q, n)
 	}
 }
-
-// --- sampleOnce logging ---
 
 // captureLogs routes slog to a buffer for the rest of the test.
 func captureLogs(t *testing.T) *bytes.Buffer {

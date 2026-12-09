@@ -100,13 +100,11 @@ func specContainers(spec map[string]any) []map[string]any {
 	return slices.Concat(containers, inits)
 }
 
-// specVolumes is a pod spec's volumes.
 func specVolumes(spec map[string]any) []map[string]any {
 	v, _ := spec["volumes"].([]map[string]any)
 	return v
 }
 
-// opaDataDoc parses the sidecar's data document.
 func opaDataDoc(t *testing.T, raw string) map[string]any {
 	t.Helper()
 	var doc map[string]any
@@ -206,7 +204,6 @@ func assertTokenMountedOnlyByOPA(t *testing.T, spec map[string]any) {
 	}
 }
 
-// secretVolumes is the names of a pod spec's Secret volumes.
 func secretVolumes(spec map[string]any) []string {
 	var names []string
 	for _, v := range specVolumes(spec) {
@@ -217,7 +214,6 @@ func secretVolumes(spec map[string]any) []string {
 	return names
 }
 
-// assertOPANoSecretMount checks the opa container mounts no Secret volume.
 func assertOPANoSecretMount(t *testing.T, spec, opa map[string]any) {
 	t.Helper()
 	for _, m := range opa["volumeMounts"].([]map[string]any) {

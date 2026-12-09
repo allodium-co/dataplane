@@ -56,7 +56,6 @@ const (
 	// saGatewaySA is the gateway's ServiceAccount, whose token each
 	// replica watches the ClusterSpec with.
 	saGatewaySA = "gateway"
-	// saTokenPath is the realm's token endpoint path on the fake realm.
 	saTokenPath = "/realms/acme/protocol/openid-connect/token"
 	// saReplayPrefix is the gateway's key prefix for DPoP proofs in Valkey.
 	saReplayPrefix = "authz:dpop:"
@@ -404,14 +403,12 @@ func (r *saRealm) createClient(clientID string) {
 	r.clients[clientID] = true
 }
 
-// mints is how many tokens the realm minted.
 func (r *saRealm) mints() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.minted)
 }
 
-// lastToken is the token the realm last minted.
 func (r *saRealm) lastToken() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()

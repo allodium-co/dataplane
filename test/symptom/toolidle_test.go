@@ -215,7 +215,6 @@ func markServing(ctx context.Context, t *testing.T, k8s *k8sclient.Client, ns, n
 	}
 }
 
-// unixAt is the Unix time d after the session started.
 func (w *idleSession) unixAt(d time.Duration) int64 { return w.started.Add(d).Unix() }
 
 // passAt moves the clock to d after the session started and has the

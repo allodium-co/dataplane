@@ -34,7 +34,6 @@ type RequestAuthenticator interface {
 	Authenticate(ctx context.Context, authorization string) error
 }
 
-// HandlerConfig configures NewHandler.
 type HandlerConfig struct {
 	// Cache is the catalog's bundle. Nil means the verifier has no rule
 	// store, and every request is refused with 503: an empty bundle would

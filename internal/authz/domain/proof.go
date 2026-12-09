@@ -21,7 +21,6 @@ const proofType = "dpop+jwt"
 
 // Proof is a verified DPoP proof (RFC 9449 §4.3), not yet checked for replay.
 type Proof struct {
-	// JTI is the proof's unique identifier.
 	JTI string
 	// JKT is the RFC 7638 SHA-256 thumbprint of the key that signed the
 	// proof; it equals the access token's cnf.jkt.
@@ -148,7 +147,6 @@ func checkProofHeader(raw string, cfg Config) error {
 	return nil
 }
 
-// decodeSegment decodes the first segment of a compact JWS into v.
 func decodeSegment(raw string, v any) error {
 	seg, _, _ := strings.Cut(raw, ".")
 	b, err := base64.RawURLEncoding.DecodeString(seg)
@@ -187,7 +185,6 @@ func (c proofClaims) validate(req Request, accessToken string, cfg Config, now t
 	return nil
 }
 
-// checkIssuedAt requires iat within [now−ProofMaxAge, now+ProofMaxFuture].
 func checkIssuedAt(iat *jwt.NumericDate, cfg Config, now time.Time) error {
 	if iat == nil {
 		return NewError(ReasonProofIAT, "proof has no iat")

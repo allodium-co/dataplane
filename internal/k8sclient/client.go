@@ -25,7 +25,6 @@ const (
 	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 
-// WatchEvent is a single event from a Kubernetes watch stream.
 type WatchEvent struct {
 	Type   string          `json:"type"`
 	Object json.RawMessage `json:"object"`

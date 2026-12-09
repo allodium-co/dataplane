@@ -50,7 +50,6 @@ type NotEnforcedError struct {
 
 func (e *NotEnforcedError) Error() string { return fmt.Sprintf("%s: %s", ErrNotEnforced, e.Cause) }
 
-// Is makes the error match ErrNotEnforced.
 func (e *NotEnforcedError) Is(target error) bool { return target == ErrNotEnforced }
 
 const (
@@ -75,7 +74,6 @@ const (
 // MonitorConfig configures a Monitor. Zero durations, and a nil Client,
 // Dial, Now or Log, take the defaults.
 type MonitorConfig struct {
-	// CanaryURL is the canary's probe URL.
 	CanaryURL string
 	// Control is Polaris's host:port as the verifier dials it.
 	Control string
@@ -210,7 +208,6 @@ func (m *Monitor) round(ctx context.Context) finding {
 	return finding{}
 }
 
-// askCanary asks the canary to probe and reads its answer.
 func (m *Monitor) askCanary(ctx context.Context) finding {
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.CanaryTimeout)
 	defer cancel()
@@ -233,7 +230,6 @@ func (m *Monitor) askCanary(ctx context.Context) finding {
 	return findingOf(body.Target)
 }
 
-// findingOf is what the canary's result says.
 func findingOf(r Result) finding {
 	switch r {
 	case Blocked:

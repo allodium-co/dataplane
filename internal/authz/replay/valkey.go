@@ -245,7 +245,6 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
-// Close releases the connection pool.
 func (s *Store) Close() error {
 	return s.client.Close()
 }

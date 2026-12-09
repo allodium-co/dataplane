@@ -103,7 +103,6 @@ func (e *UnavailableError) Error() string {
 	return fmt.Sprintf("%s: %s", ErrRulesUnavailable, e.Code)
 }
 
-// Is makes the error match ErrRulesUnavailable.
 func (e *UnavailableError) Is(target error) bool { return target == ErrRulesUnavailable }
 
 // ExpressionRejectedError is Trino's refusal of an expression. Message is
@@ -115,7 +114,6 @@ type ExpressionRejectedError struct {
 
 func (e *ExpressionRejectedError) Error() string { return ErrExpressionRejected.Error() }
 
-// Is makes the error match ErrExpressionRejected.
 func (e *ExpressionRejectedError) Is(target error) bool { return target == ErrExpressionRejected }
 
 // TypeMismatchError is an expression whose type is not its rule's: a row
@@ -129,7 +127,6 @@ func (e *TypeMismatchError) Error() string {
 	return fmt.Sprintf("%s: expected %s, got %s", ErrTypeMismatch, e.Expected, e.Actual)
 }
 
-// Is makes the error match ErrTypeMismatch.
 func (e *TypeMismatchError) Is(target error) bool { return target == ErrTypeMismatch }
 
 // UnknownGroupError names the unknown group by its field and index, never
@@ -143,7 +140,6 @@ func (e *UnknownGroupError) Error() string {
 	return fmt.Sprintf("%s: %s[%d]", ErrUnknownGroup, e.Field, e.Index)
 }
 
-// Is makes the error match ErrUnknownGroup.
 func (e *UnknownGroupError) Is(target error) bool { return target == ErrUnknownGroup }
 
 // Identity verifies a bearer token. Its error wraps ErrInvalidToken for a
@@ -229,7 +225,6 @@ type Actor struct {
 	Subject, Name string
 }
 
-// TableRef names one table of a catalog.
 type TableRef struct {
 	Namespace []string
 	Table     string
@@ -308,7 +303,6 @@ type Store interface {
 	History(ctx context.Context, catalog string, q HistoryQuery) ([]Change, error)
 }
 
-// Config is the service's ports and limits.
 type Config struct {
 	Identity Identity
 	Access   AccessManager
@@ -490,7 +484,6 @@ func (s *RuleService) Status(ctx context.Context, bearer, catalog string) (Rules
 	return st, nil
 }
 
-// gateStatus is the write gate's answer as a RulesStatus.
 func (s *RuleService) gateStatus(ctx context.Context) (RulesStatus, error) {
 	err := s.gateOpen(ctx)
 	if err == nil {
@@ -503,7 +496,6 @@ func (s *RuleService) gateStatus(ctx context.Context) (RulesStatus, error) {
 	return RulesStatus{SparkEnabled: closed.Code == CodeSparkEnabled, Reason: closed.Code}, nil
 }
 
-// List returns one table's rules.
 func (s *RuleService) List(ctx context.Context, bearer, catalog string, t TableRef) ([]rules.Rule, error) {
 	if _, err := s.authorize(ctx, catalog, bearer); err != nil {
 		return nil, err
@@ -572,7 +564,6 @@ func (s *RuleService) Delete(ctx context.Context, bearer, catalog, id string, ex
 	return s.store.Delete(ctx, catalog, id, expectedVersion, actor)
 }
 
-// Export returns catalog's full rule set as a document in format f.
 func (s *RuleService) Export(ctx context.Context, bearer, catalog string, f rules.Format) ([]byte, error) {
 	if _, err := s.authorize(ctx, catalog, bearer); err != nil {
 		return nil, err

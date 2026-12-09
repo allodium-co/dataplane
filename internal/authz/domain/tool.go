@@ -601,7 +601,6 @@ func ToolFramedSetCookie(sessionID string) string {
 	return ToolCookieName + "=" + sessionID + "; Path=/; Secure; HttpOnly; SameSite=None; Partitioned"
 }
 
-// setCookie is the Set-Cookie value s's redirect gives the browser.
 func (s ToolSignIn) setCookie(sessionID string) string {
 	if s.Framed {
 		return ToolFramedSetCookie(sessionID)
@@ -623,7 +622,6 @@ func CheckToolGrant(g ToolGrant, route ToolRoute) error {
 	return nil
 }
 
-// NewToolSession is the session a grant redeemed at now starts.
 func NewToolSession(g ToolGrant, now time.Time) ToolSession {
 	return ToolSession{
 		SessionID:  g.SessionID,

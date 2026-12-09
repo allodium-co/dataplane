@@ -115,7 +115,6 @@ func (f *fakePolaris) callLog() []string {
 	return append([]string(nil), f.calls...)
 }
 
-// clock is a settable time source.
 type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }

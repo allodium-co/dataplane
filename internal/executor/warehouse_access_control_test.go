@@ -59,13 +59,11 @@ func acTestConfigs() map[string]Config {
 	}
 }
 
-// podContainers returns a rendered Deployment's pod containers.
 func podContainers(t *testing.T, dep map[string]any) []map[string]any {
 	t.Helper()
 	return podSpecOf(t, dep)["containers"].([]map[string]any)
 }
 
-// containerNames lists containers' names in order.
 func containerNames(containers []map[string]any) []string {
 	names := make([]string, 0, len(containers))
 	for _, c := range containers {

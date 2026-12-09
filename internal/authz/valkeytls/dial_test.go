@@ -16,7 +16,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/valkeytls/valkeytlstest"
 )
 
-// dialAndClose dials addr with d and closes the connection it gets.
 func dialAndClose(t *testing.T, d valkeytls.Dial, addr string) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

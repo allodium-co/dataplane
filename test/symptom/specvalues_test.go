@@ -334,8 +334,6 @@ func observedWarehouse(id string) observedFunc {
 	}
 }
 
-// readObserved reads the workload's phase and message from the observed
-// status once.
 func readObserved(ctx context.Context, store *reconciler.SpecStore, observed observedFunc) (clusterspec.Phase, string, bool) {
 	status, err := store.ObservedStatus(ctx)
 	if err != nil {
@@ -447,8 +445,6 @@ func requireRefused(t *testing.T, phase clusterspec.Phase, message, field string
 	}
 }
 
-// waitForWarehouseStatus polls the ClusterSpec's observed status until the
-// agent reports the warehouse id in it.
 func waitForWarehouseStatus(ctx context.Context, t *testing.T, store *reconciler.SpecStore, id string) clusterspec.WarehouseStatus {
 	t.Helper()
 	return waitForStatus(ctx, t, store, "warehouse "+id, func(s *clusterspec.ClusterStatus) (clusterspec.WarehouseStatus, bool) {
@@ -494,7 +490,6 @@ func waitForStatus[S any](ctx context.Context, t *testing.T, store *reconciler.S
 	}
 }
 
-// getObject reads the object at path once, and reports whether it exists.
 func getObject(ctx context.Context, t *testing.T, k8s *k8sclient.Client, path string) ([]byte, bool) {
 	t.Helper()
 	body, status, err := k8s.Get(ctx, path)

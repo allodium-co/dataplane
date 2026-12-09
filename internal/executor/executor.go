@@ -313,7 +313,6 @@ type TrinoRuleBundle struct {
 	ServiceAccount string
 }
 
-// configured reports whether coordinators pull a rule bundle.
 func (b TrinoRuleBundle) configured() bool { return b.URL != "" }
 
 // k8sAPI is the k8s surface used by the executor. The concrete implementation
@@ -345,7 +344,6 @@ type Executor struct {
 	admitSpark func(context.Context) error
 }
 
-// clock is the current time on the agent's clock.
 func (e *Executor) clock() time.Time {
 	if e.now == nil {
 		return time.Now()
@@ -406,8 +404,6 @@ func (e *Executor) deploymentIDs(ctx context.Context, what, app, owner, idLabel 
 	return ids
 }
 
-// listDeploymentLabels is the labels of every Deployment in the agent's
-// namespace that matches selector.
 func (e *Executor) listDeploymentLabels(ctx context.Context, selector string) ([]map[string]string, error) {
 	path := "/apis/apps/v1/namespaces/" + e.cfg.Namespace + "/deployments?labelSelector=" + selector
 	body, status, err := e.k8s.Get(ctx, path)
@@ -466,7 +462,6 @@ func (e *Executor) sparkS3CredentialEnv() []map[string]any {
 	return s3SecretEnv(e.cfg.SparkS3CredentialsSecret)
 }
 
-// s3SecretEnv is the container env that reads an object-store key from ref.
 func s3SecretEnv(ref S3CredentialsSecret) []map[string]any {
 	return []map[string]any{
 		secretKeyEnv(awsAccessKeyIDEnv, ref.Name, orDef(ref.AccessKeyKey, "access-key")),

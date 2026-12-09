@@ -122,8 +122,6 @@ type selectedDeployment struct {
 
 func (d *selectedDeployment) podLabels() map[string]string { return d.Spec.Template.Metadata.Labels }
 
-// selects reports whether the Deployment's selector matches a pod labelled
-// labels.
 func (d *selectedDeployment) selects(labels map[string]string) bool {
 	for k, v := range d.Spec.Selector.MatchLabels {
 		if labels[k] != v {

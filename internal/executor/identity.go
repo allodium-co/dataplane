@@ -336,7 +336,6 @@ func (e *Executor) resolveSparkClusterAuth() (sparkClusterAuth, error) {
 	return auth, nil
 }
 
-// sparkAuthProxyImage returns the configured Envoy sidecar image or the default.
 func (e *Executor) sparkAuthProxyImage() string {
 	if img := strings.TrimSpace(e.cfg.SparkAuthProxyImage); img != "" {
 		return img

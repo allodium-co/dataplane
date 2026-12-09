@@ -10,8 +10,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// --- the recorder ---
-
 func TestActivityRecorderKeepsTheLatestTime(t *testing.T) {
 	r := NewActivityRecorder(time.Hour, 10)
 	r.Record("s1", now.Add(2*time.Minute))
@@ -144,8 +142,6 @@ func TestActivityRecorderIsSafeForConcurrentUse(t *testing.T) {
 		}
 	}
 }
-
-// --- the checker's hook ---
 
 func TestToolActivityStartsEmpty(t *testing.T) {
 	r := newToolRig(t)

@@ -150,7 +150,6 @@ type MachineConfig struct {
 	APITokenFile string
 }
 
-// Enabled reports whether machine clients' Basic credentials are taken.
 func (c MachineConfig) Enabled() bool {
 	return c.WarehouseDomain != "" && c.KeyFile != "" && c.TokenEndpoint != "" &&
 		c.ClusterSpecNamespace != "" && c.ClusterSpecName != ""
@@ -221,7 +220,6 @@ type RuleBundleConfig struct {
 	APITokenFile string
 }
 
-// Enabled reports whether the rule bundle is served.
 func (c RuleBundleConfig) Enabled() bool {
 	return c.Addr != "" && c.Catalog != "" && c.SaltKeyFile != "" && c.Audience != "" && c.ServiceAccount != ""
 }
@@ -260,12 +258,10 @@ type RulesConfig struct {
 	AllowUnenforcedNetworkPolicy bool
 }
 
-// Enabled reports whether the rules API is configured.
 func (c RulesConfig) Enabled() bool {
 	return c.DB.Host != "" && c.DB.PasswordFile != ""
 }
 
-// DryRunEnabled reports whether rules can be dry-run on a warehouse.
 func (c RulesConfig) DryRunEnabled() bool {
 	return c.WarehouseNamespace != "" && c.WarehouseCatalog != ""
 }
@@ -286,7 +282,6 @@ type KernelIdPConfig struct {
 	Addr string
 }
 
-// Enabled reports whether the route is configured.
 func (c KernelIdPConfig) Enabled() bool {
 	return c.ClientID != "" && c.TokenEndpoint != ""
 }
@@ -322,7 +317,6 @@ type IdentitySyncConfig struct {
 	CatalogAdminGroup string
 }
 
-// Enabled reports whether the sync is configured.
 func (c IdentitySyncConfig) Enabled() bool {
 	return c.CatalogHost != "" && c.PolarisURL != "" && c.CredentialFile != ""
 }
@@ -853,7 +847,6 @@ func (l *loader) loopbackAddr(name, def string) string {
 	return v
 }
 
-// missing returns the names among names that are unset.
 func (l *loader) missing(names []string) []string {
 	var out []string
 	for _, n := range names {

@@ -143,7 +143,6 @@ func (s *removal) path(group, resource, name string) string {
 	return "/" + group + "/namespaces/" + s.ns + "/" + resource + "/" + name
 }
 
-// exists reads the object at path once, and reports whether it exists.
 func (s *removal) exists(t *testing.T, path string) bool {
 	t.Helper()
 	_, st, err := s.k8s.Get(s.ctx, path)

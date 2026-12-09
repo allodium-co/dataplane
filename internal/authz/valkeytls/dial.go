@@ -82,7 +82,6 @@ func Refuse(context.Context, string, string) (net.Conn, error) {
 	return nil, errNoDialer
 }
 
-// OrRefuse returns d, or Refuse when d is nil.
 func OrRefuse(d Dial) Dial {
 	if d == nil {
 		return Refuse

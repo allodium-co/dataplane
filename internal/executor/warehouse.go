@@ -38,7 +38,6 @@ func (e *Executor) whCoordPath(warehouseID string) string {
 	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", e.cfg.Namespace, whShortName(warehouseID))
 }
 
-// whCoordinator names a warehouse's coordinator pods in a status message.
 var whCoordinator = workloadRole{subject: "the Trino coordinator", mainContainer: "trino"}
 
 // WarehousePhase is the phase of a warehouse's coordinator: stopped when its
@@ -69,8 +68,6 @@ func (e *Executor) WarehousePhase(ctx context.Context, warehouseID string) (doma
 	return phase, message, nil
 }
 
-// getWhCoordDeployment reads the warehouse's coordinator Deployment, with
-// found=false when it does not exist.
 func (e *Executor) getWhCoordDeployment(ctx context.Context, warehouseID string) (workloadDeployment, bool, error) {
 	var dep workloadDeployment
 	body, status, err := e.k8s.Get(ctx, e.whCoordPath(warehouseID))
@@ -832,7 +829,6 @@ func withServiceAccount(spec map[string]any, sa string) map[string]any {
 	return spec
 }
 
-// buildWhPodDeployment renders a Trino Deployment.
 func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any, extras whPodExtras, env []map[string]any) map[string]any {
 	memReqMi := heapSizeGb*1024 + 512
 	memLimMi := heapSizeGb*1024 + 1024

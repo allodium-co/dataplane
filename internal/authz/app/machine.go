@@ -68,7 +68,6 @@ type MachineAccess struct {
 	Keys KeySource
 }
 
-// machineAccess is the machine path's configuration and state.
 type machineAccess struct {
 	hosts       domain.WarehouseHosts
 	credentials CredentialVerifier

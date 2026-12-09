@@ -12,8 +12,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// --- mock ports ---
-
 type mockSpecStore struct {
 	spec     domain.ClusterSpec
 	getErr   error
@@ -184,15 +182,12 @@ func newReconciler(store *mockSpecStore, workload *mockWorkload) *Reconciler {
 	return NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, workload, nil)
 }
 
-// --- error handling ---
-
 func TestReconcile_GetSpecError(t *testing.T) {
 	store := &mockSpecStore{getErr: errors.New("CRD not found")}
 	wl := &mockWorkload{}
 	r := newReconciler(store, wl)
 	r.reconcile(context.Background())
 
-	// No workload calls and no status patch when spec read fails.
 	if len(wl.startedWarehouseIDs) != 0 || len(wl.startedScIDs) != 0 {
 		t.Error("no workload action expected when spec read fails")
 	}
@@ -211,8 +206,6 @@ func TestReconcile_PatchStatusError(t *testing.T) {
 	// Should not panic — patch failure is logged and swallowed.
 	r.reconcile(context.Background())
 }
-
-// --- watch-driven reconcile cycle ---
 
 func TestWatchAndReconcile_TriggersReconcileOnChange(t *testing.T) {
 	store := &mockSpecStore{
@@ -259,8 +252,6 @@ func TestWatchAndReconcile_ReturnsCtxErrWhenAlreadyCancelled(t *testing.T) {
 		t.Errorf("watchAndReconcile err = %v, want context.Canceled", err)
 	}
 }
-
-// --- watchTick: the per-iteration select, isolated from the 30s resync ticker ---
 
 func TestWatchTick_CtxDoneReturnsCtxErr(t *testing.T) {
 	r := newReconciler(&mockSpecStore{}, &mockWorkload{})
@@ -397,8 +388,6 @@ func TestRun_TriggerCausesAReconcile(t *testing.T) {
 	awaitGet("after Trigger")
 }
 
-// --- Run: initial reconcile, then the watch/retry loop ---
-
 // cancelOnWatchStore cancels ctx as a side effect of Watch returning, modelling
 // "the watch stream ended because the agent is shutting down" rather than a
 // transient disconnect.
@@ -476,8 +465,6 @@ func TestRun_RetriesAfterWatchErrorThenCtxCancelledDuringWait(t *testing.T) {
 		t.Fatal("Run did not return after ctx was cancelled during the retry wait")
 	}
 }
-
-// --- warehouse reconcile tests ---
 
 func TestReconcileWarehouse_StartsWhenStopped(t *testing.T) {
 	store := &mockSpecStore{spec: domain.ClusterSpec{
@@ -594,8 +581,6 @@ func TestReconcileWarehouse_EmptySpecNoOp(t *testing.T) {
 		t.Errorf("expected no warehouse statuses, got %v", store.patchedStatus.Warehouses)
 	}
 }
-
-// --- spark cluster reconcile tests ---
 
 func TestReconcileSparkCluster_StartsWhenStopped(t *testing.T) {
 	store := &mockSpecStore{spec: domain.ClusterSpec{
@@ -747,8 +732,6 @@ func TestReconcileSparkCluster_EmptySpecNoOp(t *testing.T) {
 	}
 }
 
-// --- status always carries agent version and timestamp ---
-
 func TestReconcile_StatusCarriesAgentVersion(t *testing.T) {
 	store := &mockSpecStore{spec: domain.ClusterSpec{}}
 	wl := &mockWorkload{}
@@ -766,8 +749,6 @@ func TestReconcile_StatusCarriesAgentVersion(t *testing.T) {
 		t.Errorf("LastReconcileTime not RFC3339: %v", err)
 	}
 }
-
-// --- gateway route sync ---
 
 type mockRouteTable struct {
 	err   error
@@ -1230,8 +1211,6 @@ func TestReconcileWarehouse_ErrorPhase(t *testing.T) {
 	}
 }
 
-// --- tool sessions ---
-
 const (
 	testToolSessionA = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	testToolSessionB = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1410,8 +1389,6 @@ func TestReconcileToolSession_EndedPodRestartsOverTwoPasses(t *testing.T) {
 		t.Errorf("second pass statuses = %+v, want %+v", store.patchedStatus.ToolSessions, want)
 	}
 }
-
-// --- idle tool sessions ---
 
 var idleStart = time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
 
@@ -1724,8 +1701,6 @@ func TestReconcileToolSession_NewAgentWatchesOneTimeoutFirst(t *testing.T) {
 		t.Fatalf("a timeout after the agent started: %+v, want stopped as idle", got)
 	}
 }
-
-// --- gateway machine status ---
 
 var (
 	machineT0   = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)

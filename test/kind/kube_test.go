@@ -91,7 +91,6 @@ func agentClient(t *testing.T, config *rest.Config) *k8sclient.Client {
 	return k8sclient.NewWithBaseURL(strings.TrimSuffix(base.String(), "/"), "", httpClient)
 }
 
-// randomHex is n random bytes, hex-encoded.
 func randomHex(t *testing.T, n int) string {
 	t.Helper()
 	b := make([]byte, n)

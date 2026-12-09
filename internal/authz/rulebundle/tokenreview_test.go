@@ -104,7 +104,6 @@ func (f *fakeAPIServer) count() int {
 	return f.reviews
 }
 
-// caFile writes the server's certificate as a PEM CA file.
 func (f *fakeAPIServer) caFile(t *testing.T) string {
 	t.Helper()
 	return writeTemp(t, "ca.crt", string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.srv.Certificate().Raw})))
