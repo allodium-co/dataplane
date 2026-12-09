@@ -39,6 +39,10 @@ import (
 // it.
 const catalogAdminRole = "catalog:admin"
 
+// catalogKernelClient is the client a notebook kernel's token is minted for
+// in workspace acme.
+const catalogKernelClient = "dataplane-kernel-acme"
+
 // catalogBrowsePath is a catalog request every signed-in user makes: listing
 // a catalog's namespaces.
 const catalogBrowsePath = "/api/catalog/v1/acme/namespaces"
@@ -322,6 +326,19 @@ type session struct {
 // allodium_roles and their IdP groups in groups.
 func (g *catalogAdminGateway) signIn(t *testing.T, sub string, roles, groups []string) session {
 	t.Helper()
+	return g.mint(t, sub, "", roles, groups)
+}
+
+// kernelSignIn is the user's notebook kernel signing in: the token is minted
+// for the workspace's kernel client, and carries the user's groups and
+// whichever of their roles that client's scope lets through.
+func (g *catalogAdminGateway) kernelSignIn(t *testing.T, sub string, roles, groups []string) session {
+	t.Helper()
+	return g.mint(t, sub, catalogKernelClient, roles, groups)
+}
+
+func (g *catalogAdminGateway) mint(t *testing.T, sub, azp string, roles, groups []string) session {
+	t.Helper()
 	s := session{browser: newP256(t)}
 	thumb, err := (&jose.JSONWebKey{Key: &s.browser.PublicKey}).Thumbprint(crypto.SHA256)
 	if err != nil {
@@ -333,7 +350,11 @@ func (g *catalogAdminGateway) signIn(t *testing.T, sub string, roles, groups []s
 		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
 		"cnf": map[string]any{"jkt": base64.RawURLEncoding.EncodeToString(thumb)},
 	}
-	// A notebook kernel's token carries no roles claim at all.
+	if azp != "" {
+		claims["azp"] = azp
+	}
+	// A notebook kernel whose client's scope lets no role through gets a
+	// token with no roles claim at all.
 	if roles != nil {
 		claims["allodium_roles"] = roles
 	}
@@ -419,19 +440,21 @@ func TestCatalogAdminRoleMakesItsHolderTheCatalogAdmin(t *testing.T) {
 }
 
 // Symptom: Alice holds catalog:admin and runs a notebook beside the Access
-// pages. Her kernel's tokens carry her groups and at most a compute role,
-// never her other roles. A kernel request must not take the catalog admin
+// pages. Her kernel's tokens carry her groups and only the roles its
+// client's scope lets through: none, or a compute role together with
+// workspace:viewer, which Keycloak adds because the compute role's
+// composite includes it. A kernel request must not take the catalog admin
 // role from her principal, or Polaris refuses her browser's next request,
-// whose token asks for it. The control:
-// a kernel token naming a group called catalog:admin takes away an
-// assignment, since Polaris would read that group as asking for the role.
+// whose token asks for it. The control: a kernel token naming a group
+// called catalog:admin takes away an assignment, since Polaris would read
+// that group as asking for the role.
 func TestCatalogAdminRoleSurvivesHerNotebook(t *testing.T) {
 	g := newCatalogAdminGateway(t)
 
 	browser := g.signIn(t, "alice", []string{"workspace:viewer", "compute:user", catalogAdminRole}, nil)
 	g.browseCatalog(t, browser)
-	for _, roles := range [][]string{nil, {"compute:user"}} {
-		kernel := g.signIn(t, "alice", roles, []string{"analysts"})
+	for _, roles := range [][]string{nil, {"compute:user", "workspace:viewer"}} {
+		kernel := g.kernelSignIn(t, "alice", roles, []string{"analysts"})
 		g.browseCatalog(t, kernel)
 		if !g.polaris.holdsCatalogAdmin("alice") {
 			t.Fatalf("Alice's notebook kernel (roles %q) sent a catalog request and her principal lost the catalog:admin principal role, so Polaris refuses her browser's next request", roles)
@@ -439,7 +462,7 @@ func TestCatalogAdminRoleSurvivesHerNotebook(t *testing.T) {
 	}
 	wantStatus(t, "the groups list, for Alice's browser after her kernel's request,", g.callGroups(t, browser, http.MethodGet, ""), http.StatusOK)
 
-	forged := g.signIn(t, "alice", nil, []string{catalogAdminRole})
+	forged := g.kernelSignIn(t, "alice", []string{"compute:user", "workspace:viewer"}, []string{catalogAdminRole})
 	g.browseCatalog(t, forged)
 	if g.polaris.holdsCatalogAdmin("alice") {
 		t.Fatal("a kernel token naming a group called catalog:admin left the catalog:admin principal role assigned for Polaris to activate")

@@ -35,6 +35,11 @@ type AccessToken struct {
 	// when it is absent or not a string. It names a user for people to
 	// read, the name Trino's current_user shows, and decides nothing.
 	PreferredUsername string
+	// Kernel is whether the token was minted for a notebook kernel's client:
+	// its azp starts with KernelClientIDPrefix. Such a token holds only the
+	// roles the kernel client's scope lets through, expanded by Keycloak's
+	// composites, so the roles it lacks say nothing about the user's.
+	Kernel bool
 	// Expiry is the token's exp. Only the machine token cache reads it, to
 	// know how long a token it holds may still be served.
 	Expiry time.Time
@@ -65,9 +70,10 @@ type tokenClaims struct {
 	// one of the wrong shape is dropped rather than refusing a token that
 	// is otherwise valid.
 	PreferredUsername looseString `json:"preferred_username"`
-	// AuthorizedParty is the client the issuer minted the token for. Only
-	// the machine path reads it, so it is decoded loosely and an odd value
-	// cannot make a browser token malformed.
+	// AuthorizedParty is the client the issuer minted the token for. It
+	// decides no access on the browser path, only whether the token is a
+	// kernel's, so it is decoded loosely and an odd value cannot make a
+	// browser token malformed.
 	AuthorizedParty looseString `json:"azp"`
 	// MachineMarker is set only when the marker claim is JSON true. It is
 	// decoded loosely for the same reason as AuthorizedParty: the browser
@@ -183,11 +189,18 @@ func (t AccessToken) MonitorsQueries() bool {
 	return t.HasAnyRole(ComputeMonitorRole, ComputeManagerRole, WorkspaceAdminRole)
 }
 
+// KernelClientIDPrefix begins the ID of every workspace's notebook kernel
+// client, the client a kernel's tokens are minted for. It is the agent's
+// ToolKernelClientIDPrefix, spelled out here because the query log builds
+// from this package and shares no package with the agent.
+const KernelClientIDPrefix = "dataplane-kernel-"
+
 // WorkspaceViewerRole is the allodium_roles value every signed-in user's
 // workspace token carries: the control plane issues a data-plane token only
 // to a session holding it, and every workspace role includes it. A notebook
-// kernel's token never carries it, so it marks a token whose roles are the
-// user's whole set.
+// kernel's token can carry it too, through the composite of a compute role
+// its scope lets through, so on its own it does not mark a token whose roles
+// are the user's whole set.
 const WorkspaceViewerRole = "workspace:viewer"
 
 // CatalogAdminRole is the allodium_roles value that makes the caller the
@@ -275,6 +288,7 @@ func (c tokenClaims) accessToken(raw string) AccessToken {
 	t := AccessToken{
 		Subject: c.Subject, JKT: c.jkt(), Groups: c.Groups, Roles: c.Roles,
 		PreferredUsername: string(c.PreferredUsername), raw: raw,
+		Kernel: strings.HasPrefix(string(c.AuthorizedParty), KernelClientIDPrefix),
 	}
 	if c.Expiry != nil {
 		t.Expiry = c.Expiry.Time()

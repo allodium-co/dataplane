@@ -1221,9 +1221,11 @@ realm writes them.
   token, and the gateway's identity sync assigns the user the `catalog:admin`
   principal role that holds the catalog's `catalog_admin`, and revokes it
   when a later workspace token (one naming `workspace:viewer`, as every
-  signed-in user's does) lacks the role. A notebook kernel's token carries
-  at most a compute role, so it leaves the assignment as it is, and it never
-  asks Polaris for the role either. It arrives in the verified
+  signed-in user's does) lacks the role. A notebook kernel's token (its
+  `azp` a `dataplane-kernel-` client) carries only what that client's scope
+  lets through, `workspace:viewer` included when a compute role brings it,
+  so it leaves the assignment as it is, and it never asks Polaris for the
+  role either. It arrives in the verified
   token the data plane already receives; nothing about the catalog goes back
   to the control plane. Polaris's role filter passes no other
   `area:level` value of this claim.

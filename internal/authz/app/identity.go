@@ -106,10 +106,11 @@ type Identity struct {
 	CatalogAdmin bool
 	// WorkspaceSession is whether the token is a signed-in user's workspace
 	// token, whose roles are the user's whole set: its allodium_roles names
-	// the workspace viewer role, which every such token carries. Only such a
-	// token's lack of the catalog admin role says the user has lost it. A
-	// notebook kernel's token carries at most a compute role, and so says
-	// nothing about the catalog admin role either way.
+	// the workspace viewer role, which every such token carries, and it was
+	// not minted for a notebook kernel. Only such a token's lack of the
+	// catalog admin role says the user has lost it. A kernel's token carries
+	// only what its client's scope lets through, and so says nothing about
+	// the catalog admin role either way.
 	WorkspaceSession bool
 }
 
@@ -547,9 +548,9 @@ func difference(a, b map[string]bool) []string {
 // catalogAdminWanted reports whether id's principal should hold
 // CatalogAdminPrincipalRole, and whether id decides that at all. Roles that
 // name the catalog admin role want it; a workspace session's roles without
-// it do not. Otherwise only a group named like the role decides, against it: Polaris reads
-// that group as a request for the role, which must not find a stale
-// assignment. id.Groups is read unfiltered, since ValidGroupName rejects that
+// it do not. Otherwise only a group named like the role decides, against
+// it: Polaris reads that group as a request for the role, which must not
+// find a stale assignment. id.Groups is read unfiltered, since ValidGroupName rejects that
 // name and Polaris's filter passes it.
 func catalogAdminWanted(id Identity) (want, decided bool) {
 	switch {
