@@ -1380,7 +1380,5 @@ change.
 
 ---
 
-*For the data plane's own architecture and the reasoning behind these decisions, see
-[TARGET-ARCHITECTURE.md](../TARGET-ARCHITECTURE.md) in this repository. This document is
-the load-bearing summary; where it and the code disagree, the code — and a bug
-report — win.*
+*This document is the load-bearing summary of the data plane's guarantees; where it
+and the code disagree, the code — and a bug report — win.*
