@@ -550,8 +550,8 @@ func difference(a, b map[string]bool) []string {
 // name the catalog admin role want it; a workspace session's roles without
 // it do not. Otherwise only a group named like the role decides, against
 // it: Polaris reads that group as a request for the role, which must not
-// find a stale assignment. id.Groups is read unfiltered, since ValidGroupName rejects that
-// name and Polaris's filter passes it.
+// find a stale assignment. id.Groups is read unfiltered, since
+// ValidGroupName rejects that name and Polaris's filter passes it.
 func catalogAdminWanted(id Identity) (want, decided bool) {
 	switch {
 	case id.CatalogAdmin:
