@@ -440,12 +440,8 @@ func (c tokenClaims) validateIssued(p MachinePolicy, now time.Time) error {
 
 // validateMachine checks that the token is one minted for clientID and
 // nothing more. A key binding means the issuer took the token for a
-// browser's. The workspace admin role is never granted to a machine client,
-// so a token naming it is refused rather than allowed to administer the
-// workspace from a script. The catalog admin role is refused the same way:
-// the identity sync would otherwise make the machine's principal catalog
-// administrator, and Polaris would activate that for every statement the
-// script runs.
+// browser's, and a role no machine client is granted is refused by
+// machineRoleDenial.
 func (c tokenClaims) validateMachine(clientID string) error {
 	switch {
 	case c.jkt() != "":
@@ -461,9 +457,21 @@ func (c tokenClaims) validateMachine(clientID string) error {
 		// refuse a token without one, so a client provisioned without it is
 		// refused here, under its own cause, rather than by Trino.
 		return MachineDenied(ReasonMachineUsername, "machine token has no preferred_username")
-	case c.accessToken("").WorkspaceAdmin():
+	}
+	return c.accessToken("").machineRoleDenial()
+}
+
+// machineRoleDenial refuses a machine token that names a role no machine
+// client is granted. The workspace admin role is refused rather than allowed
+// to administer the workspace from a script. The catalog admin role is
+// refused the same way: the identity sync would otherwise make the machine's
+// principal catalog administrator, and Polaris would activate that for every
+// statement the script runs.
+func (t AccessToken) machineRoleDenial() error {
+	switch {
+	case t.WorkspaceAdmin():
 		return MachineDenied(ReasonMachineRole, "machine token carries the workspace admin role")
-	case c.accessToken("").CatalogAdmin():
+	case t.CatalogAdmin():
 		return MachineDenied(ReasonMachineRole, "machine token carries the catalog admin role")
 	}
 	return nil
