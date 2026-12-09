@@ -451,6 +451,7 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 			[2]string{"1", "2Gi"}, [2]string{"250m", "512Mi"}),
 		// not-ready tool session — excluded
 		mkPod(toolLabels("ts-2", "marimo"), "Running", "False", "1", "2Gi"),
+		// Spark driver
 		withUID(mkPod(sparkDriverLabels("sc-1"), "Running", "True", "250m", "2Gi"), "driver-uid"),
 	}
 	executors := []map[string]any{

@@ -72,6 +72,7 @@ func TestT2_WarehouseSpecRejectsHostileInputs(t *testing.T) {
 		{"worker_mode: shell injection", func(w *WarehouseSpec) { w.WorkerMode = "static; /bin/sh" }},
 		{"worker_mode: unknown", func(w *WarehouseSpec) { w.WorkerMode = "raw-manifest" }},
 		{"worker_mode: yaml override", func(w *WarehouseSpec) { w.WorkerMode = "keda\nimage: evil" }},
+		// Numeric invariants
 		{"heap_size_gb: zero", func(w *WarehouseSpec) { w.HeapSizeGb = 0 }},
 		{"heap_size_gb: negative", func(w *WarehouseSpec) { w.HeapSizeGb = -1 }},
 		{"heap_size_gb: large negative", func(w *WarehouseSpec) { w.HeapSizeGb = -999999 }},
@@ -81,6 +82,7 @@ func TestT2_WarehouseSpecRejectsHostileInputs(t *testing.T) {
 		// Workers enabled but no worker heap resolved.
 		{"keda: no worker heap", func(w *WarehouseSpec) { w.WorkerMode = "keda"; w.WorkerHeapSizeGb = 0 }},
 		{"static: no worker heap", func(w *WarehouseSpec) { w.WorkerMode = "static"; w.WorkerHeapSizeGb = 0 }},
+		// Missing required fields
 		{"id: empty", func(w *WarehouseSpec) { w.ID = "" }},
 		{"name: empty", func(w *WarehouseSpec) { w.Name = "" }},
 	}
