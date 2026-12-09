@@ -357,7 +357,7 @@ func (b *Buffer) flushPending(ctx context.Context, send func(*agentpb.UsageRepor
 		if next.overdue {
 			overdue++
 		}
-		if err := send(next.rep); err != nil {
+		if err := b.markSentThenSend(next, send); err != nil {
 			// Connection lost — stop sending. The caller's per-connection ctx
 			// will end and a reconnect resends the sample.
 			slog.Debug("usagebuffer: send failed, retaining sample for replay", "err", err)
@@ -373,10 +373,11 @@ type due struct {
 	overdue bool
 }
 
-// nextDue finds the oldest due sample after key after (from the start when
-// after is nil), decodes it and records it as sent. It records the send
-// before it happens because the control plane's ack can arrive before send
-// returns. It returns nil when no sample after after is due.
+func (b *Buffer) markSentThenSend(next *due, send func(*agentpb.UsageReport) error) error {
+	b.recordSend(string(next.key), next.rep.SampleID)
+	return send(next.rep)
+}
+
 func (b *Buffer) nextDue(after []byte) (*due, error) {
 	var next *due
 	err := b.db.View(func(tx *bbolt.Tx) error {
@@ -390,7 +391,6 @@ func (b *Buffer) nextDue(after []byte) (*due, error) {
 			if err := json.Unmarshal(v, &rep); err != nil {
 				return fmt.Errorf("decode buffered usage sample: %w", err)
 			}
-			b.recordSend(string(k), rep.SampleID)
 			next = &due{key: append([]byte(nil), k...), rep: &rep, overdue: overdue}
 			return nil
 		}
