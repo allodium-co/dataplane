@@ -729,7 +729,7 @@ func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[
 		toolEnvVar("ALLODIUM_OWNER_SUB", s.OwnerSub),
 		toolEnvVar("ALLODIUM_TOOL_ORIGIN", ToolSessionOrigin(s.ID, c.GatewayDomain)),
 		toolEnvVar("ALLODIUM_GATEWAY_DOMAIN", c.GatewayDomain),
-		toolEnvVar("ALLODIUM_KERNEL_CLIENT_ID", ToolKernelClientIDPrefix+c.WorkspaceID),
+		toolEnvVar("ALLODIUM_KERNEL_CLIENT_ID", ToolKernelClientID(c.WorkspaceID)),
 		toolEnvVar("ALLODIUM_KERNEL_SCOPE", c.Audience),
 		toolEnvVar("ALLODIUM_KERNEL_REDIRECT_URI", toolKernelRedirectURI(s.ID, c.GatewayDomain)),
 		toolEnvVar("ALLODIUM_IDP_AUTH_ENDPOINT", toolOIDCEndpoint(c.Issuer, "auth")),

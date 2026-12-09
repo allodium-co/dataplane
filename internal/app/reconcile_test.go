@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,11 +28,17 @@ type mockSpecStore struct {
 	observed      domain.ClusterStatus
 	observedErr   error
 	observedCalls int
+
+	mu       sync.Mutex
+	watchers []func()
 }
 
 func (m *mockSpecStore) Get(_ context.Context) (*domain.ClusterSpec, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.getCalls++
-	return &m.spec, m.getErr
+	spec := m.spec
+	return &spec, m.getErr
 }
 
 func (m *mockSpecStore) ObservedStatus(_ context.Context) (*domain.ClusterStatus, error) {
@@ -44,12 +52,44 @@ func (m *mockSpecStore) ObservedStatus(_ context.Context) (*domain.ClusterStatus
 func (m *mockSpecStore) PatchStatus(_ context.Context, status domain.ClusterStatus) error {
 	m.patchCalls++
 	m.patchedStatus = status
-	return m.patchErr
+	if m.patchErr != nil {
+		return m.patchErr
+	}
+	if status.GatewayKeys == nil {
+		status.GatewayKeys = m.observed.GatewayKeys
+	}
+	m.observed = status
+	return nil
 }
 
-func (m *mockSpecStore) Watch(_ context.Context, onChange func()) error {
+func (m *mockSpecStore) Watch(ctx context.Context, onChange func()) error {
+	m.mu.Lock()
 	m.watchCalled = true
-	return m.watchErr
+	if m.watchErr != nil {
+		m.mu.Unlock()
+		return m.watchErr
+	}
+	m.watchers = append(m.watchers, onChange)
+	m.mu.Unlock()
+	onChange()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (m *mockSpecStore) setSpec(_ context.Context, spec *domain.ClusterSpec) error {
+	m.mu.Lock()
+	m.spec = *spec
+	watchers := slices.Clone(m.watchers)
+	m.mu.Unlock()
+	for _, onChange := range watchers {
+		onChange()
+	}
+	return nil
+}
+
+func NewMockSpecStoreForConformance(initial *domain.ClusterSpec) (SpecStore, func(context.Context, *domain.ClusterSpec) error) {
+	m := &mockSpecStore{spec: *initial}
+	return m, m.setSpec
 }
 
 type mockWorkload struct {
@@ -237,6 +277,50 @@ type watchOnceStore struct {
 func (w *watchOnceStore) Watch(_ context.Context, onChange func()) error {
 	onChange()
 	return nil
+}
+
+type specChangedOnWatchStore struct {
+	*mockSpecStore
+	changed    domain.ClusterSpec
+	afterPatch func()
+}
+
+func (s *specChangedOnWatchStore) Watch(ctx context.Context, onChange func()) error {
+	_ = s.setSpec(ctx, &s.changed)
+	onChange()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s *specChangedOnWatchStore) PatchStatus(ctx context.Context, status domain.ClusterStatus) error {
+	err := s.mockSpecStore.PatchStatus(ctx, status)
+	s.afterPatch()
+	return err
+}
+
+func TestWatchAndReconcile_ReadsTheSpecAfreshOnEachChangeNotification(t *testing.T) {
+	store := &specChangedOnWatchStore{
+		mockSpecStore: &mockSpecStore{spec: domain.ClusterSpec{Warehouses: []domain.WarehouseSpec{{ID: "wh-before", Profile: "s"}}}},
+		changed:       domain.ClusterSpec{Warehouses: []domain.WarehouseSpec{{ID: "wh-after", Profile: "s"}}},
+		afterPatch:    func() {},
+	}
+	wl := &mockWorkload{}
+	r := NewReconciler(ReconcilerConfig{AgentVersion: "test"}, store, wl, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r.reconcile(ctx)
+
+	store.afterPatch = cancel
+	if err := r.watchAndReconcile(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("watchAndReconcile err = %v, want it to end on the cancel after the notified pass", err)
+	}
+
+	if want := []string{"wh-before", "wh-after"}; !slices.Equal(wl.startedWarehouseIDs, want) {
+		t.Errorf("started %v, want %v: the pass a change notification caused must act on the changed spec", wl.startedWarehouseIDs, want)
+	}
+	if got := store.patchedStatus.Warehouses; len(got) != 1 || got[0].ID != "wh-after" {
+		t.Errorf("status after the notified pass reports %+v, want only wh-after", got)
+	}
 }
 
 func TestWatchAndReconcile_ReturnsCtxErrWhenAlreadyCancelled(t *testing.T) {
