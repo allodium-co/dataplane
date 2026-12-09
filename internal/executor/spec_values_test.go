@@ -227,6 +227,31 @@ func TestSparkClusterConfigStale_OnlyARefusedSpecIsInvalid(t *testing.T) {
 	}
 }
 
+func TestWarehouseConfigStale_OnlyARefusedSpecIsInvalid(t *testing.T) {
+	cfg := Config{Namespace: "ns", TrinoImage: "trino:test", S3CredentialsSecret: testS3Creds, CatalogCredentialsSecret: testCatalogCreds}
+	valid := domain.WarehouseSpec{ID: "wh-abc12345", Name: "w", Profile: "s", HeapSizeGb: 2, MaxQueryMemoryPerNode: "1500MB", HeapHeadroom: "1GB"}
+	if _, err := newWithClient(cfg, &recordingK8s{}).WarehouseConfigStale(context.Background(), valid); err != nil {
+		t.Fatalf("control: the stale check of a valid warehouse failed: %v", err)
+	}
+
+	refused := valid
+	refused.MaxQueryMemoryPerNode = "768MB\nfoo=bar"
+	_, err := newWithClient(cfg, &recordingK8s{}).WarehouseConfigStale(context.Background(), refused)
+	if !errors.Is(err, domain.ErrInvalidSpec) {
+		t.Errorf("refused spec: error %v does not match domain.ErrInvalidSpec", err)
+	}
+
+	noCatalogSecret := cfg
+	noCatalogSecret.CatalogCredentialsSecret = CatalogCredentialsSecret{}
+	_, err = newWithClient(noCatalogSecret, &recordingK8s{}).WarehouseConfigStale(context.Background(), valid)
+	if err == nil {
+		t.Fatal("control: a config with no catalog credentials Secret passed the check")
+	}
+	if errors.Is(err, domain.ErrInvalidSpec) {
+		t.Errorf("agent config error %q matches domain.ErrInvalidSpec", err)
+	}
+}
+
 // assertRefused fails unless err names field and quotes value, so the
 // control plane's status says which value it sent was refused.
 func assertRefused(t *testing.T, err error, field, value string) {

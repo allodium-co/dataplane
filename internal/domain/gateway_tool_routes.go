@@ -299,7 +299,7 @@ func appendGatewayTools(vhs []virtualHost, clusters []cluster, domain, workspace
 		clusters = append(clusters, gatewayCluster(gatewayToolHostPrefix+t.SessionID, t.Host, t.Port))
 		if t.hasIdentity() {
 			vhs = append(vhs, gatewayToolIdentityVirtualHost(domain, workspaceOrigin, t))
-			clusters = append(clusters, gatewayCluster(ToolIdentityHostPrefix+t.SessionID, t.Host, t.IdentityPort))
+			clusters = append(clusters, gatewayCluster(ToolIdentityHostLabel(t.SessionID), t.Host, t.IdentityPort))
 			callbacks = append(callbacks, gatewayToolCallbackRoute(domain, t.SessionID))
 		}
 	}
@@ -366,7 +366,7 @@ func gatewayDuration(d time.Duration) string {
 // gatewayToolLandingURL is the kernel's login on the session's identity
 // host, which a sign-in code redeemed on the tool host is chained to.
 func gatewayToolLandingURL(domain, sessionID string) string {
-	return "https://" + ToolIdentityHostPrefix + sessionID + "." + domain + ToolKernelLoginPath
+	return "https://" + ToolIdentityHostLabel(sessionID) + "." + domain + ToolKernelLoginPath
 }
 
 // gatewayToolIdentityVirtualHost answers exactly k-<id>.<domain> and routes
@@ -392,7 +392,7 @@ func gatewayToolLandingURL(domain, sessionID string) string {
 // chained from the tool host among them, and lands it on the kernel's login
 // on this same host.
 func gatewayToolIdentityVirtualHost(domain, workspaceOrigin string, t ToolUpstream) virtualHost {
-	name := ToolIdentityHostPrefix + t.SessionID
+	name := ToolIdentityHostLabel(t.SessionID)
 	status := gatewayToolIdentityRoute(t,
 		routeMatch{
 			Path:    ToolKernelStatusPath,
@@ -419,7 +419,7 @@ func gatewayToolIdentityVirtualHost(domain, workspaceOrigin string, t ToolUpstre
 func gatewayToolIdentityRoute(t ToolUpstream, match routeMatch, filters routeFilterConfig) route {
 	return route{
 		Match:                  match,
-		Action:                 &routeAction{Cluster: ToolIdentityHostPrefix + t.SessionID, Timeout: gatewayToolIdentityTimeout},
+		Action:                 &routeAction{Cluster: ToolIdentityHostLabel(t.SessionID), Timeout: gatewayToolIdentityTimeout},
 		RequestHeadersToRemove: gatewayToolRequestHeadersToRemove(),
 		TypedPerFilterConfig:   filters,
 	}
@@ -507,7 +507,7 @@ func gatewayToolCallbackRoute(domain, sessionID string) route {
 		Match: routeMatch{Path: "/" + sessionID},
 		Redirect: &redirectAction{
 			HTTPSRedirect: true,
-			HostRedirect:  ToolIdentityHostPrefix + sessionID + "." + domain,
+			HostRedirect:  ToolIdentityHostLabel(sessionID) + "." + domain,
 			PathRedirect:  ToolKernelCallbackPath,
 			ResponseCode:  gatewayToolCallbackResponseCode,
 		},

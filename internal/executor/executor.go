@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/allodium-co/dataplane/internal/app"
 	"github.com/allodium-co/dataplane/internal/domain"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
@@ -323,6 +324,11 @@ type k8sAPI interface {
 	Delete(ctx context.Context, path string) error
 	Patch(ctx context.Context, path string, body []byte) error
 }
+
+var (
+	_ app.WorkloadManager = (*Executor)(nil)
+	_ app.RouteTable      = (*Executor)(nil)
+)
 
 type Executor struct {
 	cfg     Config
