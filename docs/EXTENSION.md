@@ -14,7 +14,7 @@ for v1, not an omission:
 > a component means **forking and building from source**. We did **not** build a
 > generic component-registry / plugin abstraction, because per-tenant zero-fork
 > engine swapping provides little value at small scale and would be a large
-> refactor of the agent core. A source-available data plane already delivers the
+> refactor of the agent core. An open-source data plane already delivers the
 > audit, trust, and fork path without it.
 
 So: **to swap or add an engine, you fork this repository and build your own

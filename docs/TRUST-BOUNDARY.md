@@ -1355,7 +1355,7 @@ The correct, complete statement is:
 Authorization to your data is rooted in our sign-in service; see
 [What you trust us with](#what-you-trust-us-with-who-issues-data-plane-tokens).
 
-## Why you can believe it: it is source-available and testable
+## Why you can believe it: it is open source and testable
 
 - **This data plane is the code you run.** The agent, the charts, and the
   Terraform module are in this repository for you to audit and to fork.

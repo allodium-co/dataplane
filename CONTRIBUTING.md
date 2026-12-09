@@ -1,7 +1,7 @@
 # Contributing to Allodium dataplane
 
 This is the data plane you run in your **own** environment — the Kubernetes
-agent, the Helm charts, and the Terraform module. It is source-available so you
+agent, the Helm charts, and the Terraform module. It is open source so you
 can **audit it, run it, and fork it**. Contributions that improve auditability,
 security, and operability are very welcome.
 
@@ -45,6 +45,9 @@ writing code.
      tenant-isolation tests).
    - Charts: `helm lint` and a template render; verify no secret is defaulted to
      a real value and NetworkPolicies/RBAC stay least-privilege.
+   - Allodium's own loop against a full local stack is in
+     [docs/local-development.md](docs/local-development.md). It needs the
+     private control-plane repository.
 4. **Update docs** (`docs/`, chart `values.yaml` comments) for anything
    user-facing.
 5. **Open a PR** referencing the issue. By submitting, you agree your
