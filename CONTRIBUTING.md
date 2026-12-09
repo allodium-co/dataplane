@@ -1,7 +1,7 @@
 # Contributing to Allodium dataplane
 
 This is the data plane you run in your **own** environment — the Kubernetes
-agent, the Helm charts, and the Terraform module. It is source-available so you
+agent, the Helm charts, and the Terraform module. It is open source so you
 can **audit it, run it, and fork it**. Contributions that improve auditability,
 security, and operability are very welcome.
 

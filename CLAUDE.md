@@ -4,11 +4,14 @@ The customer-run half of the Allodium lakehouse: Helm charts for Polaris,
 Postgres and the reconciler **agent** (Go 1.26, module
 `github.com/allodium-co/dataplane`, ~6.6k lines), which spawns the Trino
 warehouses and Spark Connect clusters users create, and the Terraform module a
-customer applies to install it all. Mostly YAML and HCL by volume; read
-[README.md](README.md) for the layout.
+customer applies to install it all. Mostly YAML and HCL by volume.
 
-The repo is **private**; what it publishes is **public** — the agent image and
-the charts on GHCR, and the Terraform module through a public mirror repo.
+The repo is **public**, and so is what it publishes: the agent image and the
+charts on GHCR, and the Terraform module. The README, `docs/` and the charts
+must make sense without the private repositories; agent instructions such as
+this file may point into them. The local-stack loop
+(`up-tenant`, tenant S3 settings, credentials after the host sleeps) is
+documented in the controlplane checkout, in `docs/dataplane/local-development.md`.
 Anything under `charts/`, `deployments/common/` or `terraform/modules/` is a
 customer-facing surface, not internal code.
 
