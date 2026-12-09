@@ -65,6 +65,8 @@ type Connector struct {
 	// connector_test.go can inject a stub that fails or blocks without a real
 	// gRPC dial. Never settable by a caller of New.
 	runOnceFn func(context.Context) error
+
+	extraDialOpts []grpc.DialOption
 }
 
 // DesiredApplier receives the desired compute state pushed down by the control
@@ -219,10 +221,10 @@ var systemCertPool = x509.SystemCertPool
 // is lazy (no network I/O happens here); a dial "failure" at this point is a
 // malformed target, not connectivity.
 func (c *Connector) dial() (*grpc.ClientConn, error) {
-	conn, err := grpc.NewClient(
-		c.controlPlaneURL,
+	opts := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(transportCredentials(c.useTLS, c.caBundlePEM)),
-	)
+	}, c.extraDialOpts...)
+	conn, err := grpc.NewClient(c.controlPlaneURL, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("dial: %w", err)
 	}
