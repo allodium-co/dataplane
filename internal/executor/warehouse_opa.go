@@ -36,7 +36,6 @@ var whOPAAuthzPolicy string
 const defaultTrinoOPAImage = "openpolicyagent/opa@sha256:12cecac5a174368f7d3f09d3a19d040ebe0c91d576e520335ae7a985a26e39d3"
 
 const (
-	// whOPAContainerName names the sidecar in the coordinator pod.
 	whOPAContainerName = "opa"
 	// whOPAAddr is where the sidecar serves its API: loopback, so only the
 	// containers of the coordinator's own pod can query it, and it is no
@@ -177,7 +176,6 @@ const whAccessControlProperties = "access-control.name=opa\n" +
 	"opa.log-responses=false\n" +
 	"opa.allow-permission-management-operations=true\n"
 
-// trinoOPAImage returns the configured OPA sidecar image or the default.
 func (e *Executor) trinoOPAImage() string {
 	if img := strings.TrimSpace(e.cfg.TrinoOPAImage); img != "" {
 		return img

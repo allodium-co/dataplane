@@ -227,8 +227,6 @@ func writeBody(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// holdsCatalogAdmin reports whether principal holds the catalog admin
-// principal role in Polaris.
 func (f *fakeCatalogPolaris) holdsCatalogAdmin(principal string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

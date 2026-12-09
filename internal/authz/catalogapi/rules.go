@@ -276,7 +276,6 @@ func (h *rulesHandler) delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// exportTypes are the media types an export is served as.
 var exportTypes = map[rules.Format]string{rules.FormatJSON: "application/json", rules.FormatYAML: "application/yaml"}
 
 // export answers 200 with the catalog's document, as a download.
@@ -306,7 +305,6 @@ func (h *rulesHandler) export(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// importFormats are the media types an import may be sent as.
 var importFormats = map[string]rules.Format{
 	"application/json":   rules.FormatJSON,
 	"application/yaml":   rules.FormatYAML,
@@ -543,7 +541,6 @@ var errorStatuses = []struct {
 const networkPolicyNotEnforcedDetail = "This cluster does not enforce the network policies that access rules depend on, " +
 	"so rules cannot be created until it does. An operator must install a network plugin that enforces NetworkPolicy."
 
-// ruleCodeStatuses are the statuses of the rule model's own error codes.
 var ruleCodeStatuses = map[rules.Code]int{
 	rules.CodeInvalidRule:       http.StatusBadRequest,
 	rules.CodeInvalidExpression: http.StatusBadRequest,
@@ -636,7 +633,6 @@ func causeDetail(err error) string {
 	return ""
 }
 
-// ruleDetail is a rules.Error's Detail.
 func ruleDetail(err error) string {
 	var e *rules.Error
 	if errors.As(err, &e) {

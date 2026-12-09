@@ -184,7 +184,6 @@ func (s *session) sendNext(heartbeat <-chan time.Time) error {
 	}
 }
 
-// sendObserved sends one observed-status frame.
 func (s *session) sendObserved(obs *clusterspec.ClusterStatus) error {
 	if err := s.stream.Send(&agentpb.AgentMessage{Observed: obs}); err != nil {
 		slog.Warn("connector: send observed status error", "err", err)

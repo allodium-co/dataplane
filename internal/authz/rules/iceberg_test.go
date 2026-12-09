@@ -94,7 +94,6 @@ func TestIcebergRowFilter(t *testing.T) {
 	}
 }
 
-// assertJSON compares got, encoded, with the JSON want.
 func assertJSON(t *testing.T, got any, want string) {
 	t.Helper()
 	data, err := json.Marshal(got)

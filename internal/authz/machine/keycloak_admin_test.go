@@ -444,7 +444,6 @@ func kcaSameSet(a, b []string) bool {
 	return slices.Equal(a, b)
 }
 
-// kcaFetchJSON GETs url and decodes it into into.
 func kcaFetchJSON(t *testing.T, client *http.Client, u string, into any) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, u, nil)

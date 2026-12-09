@@ -41,7 +41,6 @@ const (
 // unknown, and the request is answered 503.
 var ErrRefused = errors.New("rulebundle: token refused")
 
-// ReviewerConfig configures a Reviewer.
 type ReviewerConfig struct {
 	// APIServer is the Kubernetes API's base URL, https://host:port.
 	APIServer string
@@ -178,7 +177,6 @@ func firstNonEmpty(vs []string) string {
 	return ""
 }
 
-// post creates the TokenReview and returns its status.
 func (r *Reviewer) post(ctx context.Context, token string) (tokenReviewStatus, error) {
 	req, err := r.request(ctx, token)
 	if err != nil {

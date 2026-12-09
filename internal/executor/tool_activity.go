@@ -309,7 +309,6 @@ func activityTime(sec int64) time.Time {
 	return time.Unix(sec, 0)
 }
 
-// latest is the later of a and b.
 func latest(a, b time.Time) time.Time {
 	if b.After(a) {
 		return b

@@ -143,12 +143,10 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	if proxy == nil {
 		t.Fatal("expected an auth-proxy sidecar container when auth is enabled")
 	}
-	// The sidecar owns the "grpc" port the Service targets, on the exposed port.
 	proxyPort := proxy["ports"].([]map[string]any)[0]
 	if proxyPort["name"] != "grpc" || proxyPort["containerPort"] != sparkConnectPort {
 		t.Errorf("auth-proxy must own the exposed grpc port: %v", proxyPort)
 	}
-	// The Spark container must be rebound off the "grpc" name to the internal port.
 	spark := containerByName(containers, pre)
 	sparkPort := spark["ports"].([]map[string]any)[0]
 	if sparkPort["name"] == "grpc" {
@@ -180,7 +178,6 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	if args, _ := proxy["args"].([]string); !slices.Contains(args, "--disable-hot-restart") {
 		t.Errorf("auth-proxy must run Envoy with --disable-hot-restart: %v", proxy["args"])
 	}
-	// The Envoy config must be mounted into the sidecar.
 	mounts := proxy["volumeMounts"].([]map[string]any)
 	if mounts[0]["mountPath"] != sparkEnvoyConfigPath || mounts[0]["subPath"] != sparkEnvoyConfigKey {
 		t.Errorf("auth-proxy must mount the Envoy config at %s: %v", sparkEnvoyConfigPath, mounts[0])

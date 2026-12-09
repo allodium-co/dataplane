@@ -138,7 +138,6 @@ func TestDeriveTrinoJWTAuth_Configured(t *testing.T) {
 	if len(auth.KeyFiles) != 1 || auth.KeyFiles[0].Name != "test-key-1.pem" || auth.KeyDir != "/etc/trino/jwt" {
 		t.Errorf("expected one test-key-1.pem key file under /etc/trino/jwt, got dir=%q files=%v", auth.KeyDir, auth.KeyFiles)
 	}
-	// Lines() must be deterministic and contain the type=JWT line.
 	if l1, l2 := auth.Lines(), auth.Lines(); l1 != l2 {
 		t.Error("Lines() is not deterministic")
 	}
@@ -313,7 +312,6 @@ func TestDeriveSparkConnectAuth_Configured(t *testing.T) {
 		t.Errorf("config path = %q", auth.ConfigPath)
 	}
 
-	// The rendered bootstrap must be valid JSON and a well-formed Envoy config.
 	var boot map[string]any
 	if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
 		t.Fatalf("Envoy config is not valid JSON: %v\n%s", err, auth.EnvoyConfig)
@@ -355,7 +353,6 @@ func TestDeriveSparkConnectAuth_WrongTenantRejected(t *testing.T) {
 	if err := json.Unmarshal([]byte(auth.EnvoyConfig), &boot); err != nil {
 		t.Fatal(err)
 	}
-	// Walk to the jwt_authn provider and assert issuer + audiences are pinned.
 	hcm := boot["static_resources"].(map[string]any)["listeners"].([]any)[0].(map[string]any)["filter_chains"].([]any)[0].(map[string]any)["filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)
 	provider := hcm["http_filters"].([]any)[0].(map[string]any)["typed_config"].(map[string]any)["providers"].(map[string]any)["tenant"].(map[string]any)
 	if provider["issuer"] != "https://kc/realms/tenant-a" {
@@ -807,8 +804,6 @@ func TestDeriveSparkConnectAuth_BadJWKSURI(t *testing.T) {
 		})
 	}
 }
-
-// --- static JWKS → per-kid PEM conversion (ALL-170) ---
 
 func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 

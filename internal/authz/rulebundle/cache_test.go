@@ -15,7 +15,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/rulestore"
 )
 
-// fakeClock is a settable clock.
 type fakeClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -136,7 +135,6 @@ func TestCacheHasNoBundleUntilAGoodRead(t *testing.T) {
 	}
 }
 
-// docOf reads the document out of the cache's current bundle.
 func docOf(t *testing.T, c *Cache) Document {
 	t.Helper()
 	cur, _ := c.current()

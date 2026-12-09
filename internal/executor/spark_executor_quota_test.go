@@ -15,7 +15,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// testQuota is a small executor quota: 20 pods, 4 CPU, 16Gi.
 func testQuota() SparkExecutorQuota {
 	return SparkExecutorQuota{Pods: 20, CPU: resource.MustParse("4"), Memory: resource.MustParse("16Gi")}
 }

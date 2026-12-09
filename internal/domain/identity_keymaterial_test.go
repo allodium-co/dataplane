@@ -77,7 +77,6 @@ func mustJSON(t *testing.T, v any) string {
 	return string(b)
 }
 
-// withMember returns the JWK object raw with one extra member set.
 func withMember(t *testing.T, raw, name string, value any) string {
 	t.Helper()
 	var m map[string]any

@@ -77,7 +77,6 @@ func readStore(t *testing.T) (*pgxpool.Pool, time.Time) {
 	return pool(t, pgtest.Config(t, ReaderRole, readerPassword, Database)), base
 }
 
-// recordedAt is the seeded row id's recorded_at.
 func recordedAt(t *testing.T, base time.Time, id string) time.Time {
 	t.Helper()
 	for _, r := range seedRows {

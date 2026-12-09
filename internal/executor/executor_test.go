@@ -519,7 +519,6 @@ func TestCatalogCredentialEnv_DefaultKeys(t *testing.T) {
 // syntax.
 var catalogCredentialLiteral = regexp.MustCompile(`\.credential=([^$]|\$[^{]|$)`)
 
-// postedName is the metadata.name of a posted object.
 func postedName(t *testing.T, body []byte) string {
 	t.Helper()
 	var obj struct {
@@ -552,8 +551,6 @@ type podContainer struct {
 	Env  []map[string]any `json:"env"`
 }
 
-// deploymentContainers decodes the pod template containers of a posted
-// Deployment.
 func deploymentContainers(t *testing.T, body []byte) []podContainer {
 	t.Helper()
 	var dep struct {

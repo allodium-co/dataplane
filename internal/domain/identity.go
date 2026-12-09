@@ -814,7 +814,6 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 				"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
 				"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
 			},
-			// KeyFiles and KeyDir remain zero — no static file to mount or embed.
 		}
 		if path := strings.TrimSpace(jwksTrustStorePath); path != "" {
 			auth.Properties[trinoJWKTrustStoreProperty] = path
@@ -997,7 +996,6 @@ func validateKeyID(kid string) error {
 	return nil
 }
 
-// publicKey builds the crypto public key for the JWK's key type.
 func (k jwk) publicKey() (any, error) {
 	switch k.Kty {
 	case "RSA":

@@ -29,7 +29,6 @@ var testSaltSecret = []byte("s3cret-salt-key")
 // printf 'allodium sha-256-query-local\0lakehouse' | openssl dgst -sha256 -hmac s3cret-salt-key.
 const testSaltKey = "52077a3655cd7e953efb807b3841daa6182ed261bdec6aed45c38281abfa615f"
 
-// testValidUntil is a fixed issue time plus the validity.
 var testValidUntil = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC).Add(DefaultValidity)
 
 func TestSaltKey(t *testing.T) {

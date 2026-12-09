@@ -17,6 +17,5 @@ type (
 	WarehouseStatus    = clusterspec.WarehouseStatus
 	SparkClusterStatus = clusterspec.SparkClusterStatus
 
-	// Phase is the typed lifecycle phase for compute workloads.
 	Phase = clusterspec.Phase
 )

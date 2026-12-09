@@ -172,7 +172,6 @@ func matchCatalogRoute(method, path string) (catalogRoute, bool) {
 	return catalogRoute{}, false
 }
 
-// pathSegments is path without its query, split on '/'.
 func pathSegments(path string) []string {
 	path, _, _ = strings.Cut(path, "?")
 	return strings.Split(path, "/")
@@ -298,7 +297,6 @@ func checkBodyText(body []byte) error {
 // the UI sends nests four levels.
 const maxJSONDepth = 16
 
-// jsonKind is the type of a jsonValue.
 type jsonKind int
 
 const (

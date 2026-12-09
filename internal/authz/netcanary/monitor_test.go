@@ -58,7 +58,6 @@ const (
 	unresolvedBody = `{"target":"unresolved"}`
 )
 
-// clock is a settable Now.
 type clock struct {
 	mu sync.Mutex
 	t  time.Time

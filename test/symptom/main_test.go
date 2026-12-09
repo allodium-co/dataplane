@@ -70,7 +70,6 @@ func sameJSON(t *testing.T, a, b any) (bool, string, string) {
 	return string(ja) == string(jb), string(ja), string(jb)
 }
 
-// requireSameJSON fails the test unless got serialises as want does.
 func requireSameJSON(t *testing.T, what string, want, got any) {
 	t.Helper()
 	if ok, w, g := sameJSON(t, want, got); !ok {

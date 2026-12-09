@@ -21,7 +21,6 @@ import (
 // Header values are raw: absent headers are "", and Envoy joins duplicate
 // headers with ',' so a value can carry more than one occurrence.
 type Request struct {
-	// Method is the HTTP method, e.g. "POST".
 	Method string
 	// Host is :authority as received; it may include a port.
 	Host string
@@ -245,7 +244,6 @@ func (e *Error) Error() string {
 	return "authz: " + string(e.Reason) + ": " + e.detail
 }
 
-// Unwrap exposes the internal cause, if any, to errors.Is.
 func (e *Error) Unwrap() error {
 	return e.cause
 }
@@ -260,8 +258,6 @@ func CauseOf(err error) Reason {
 	return ""
 }
 
-// retryAfterOf returns how long err says to wait before retrying, or 0 when
-// err says nothing.
 func retryAfterOf(err error) time.Duration {
 	var e *Error
 	if errors.As(err, &e) {
@@ -461,7 +457,6 @@ func parseAuthorization(h string) (string, error) {
 	return token, nil
 }
 
-// parseDPoPHeader requires exactly one DPoP header value of bounded size.
 func parseDPoPHeader(h string) (string, error) {
 	switch {
 	case h == "":

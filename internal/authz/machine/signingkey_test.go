@@ -28,7 +28,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/machine"
 )
 
-// skPEM encodes der as one PEM block of type typ.
 func skPEM(typ string, der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der})
 }

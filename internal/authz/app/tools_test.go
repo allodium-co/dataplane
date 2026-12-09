@@ -18,8 +18,6 @@ import (
 	gateway "github.com/allodium-co/dataplane/internal/domain"
 )
 
-// --- fake tool session store ---
-
 type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }
@@ -117,8 +115,6 @@ func (v vanishingStore) TouchSession(context.Context, string, domain.ToolSession
 	return false, nil
 }
 
-// --- fixtures ---
-
 const (
 	toolSID          = "s1"
 	toolOwner        = "user-42"
@@ -209,8 +205,6 @@ func assertToolDenied(t *testing.T, d domain.Decision, cause domain.Reason) {
 		t.Fatalf("decision = %+v, want the 403 caused by %s", d, cause)
 	}
 }
-
-// --- tests ---
 
 func TestToolRedirect(t *testing.T) {
 	r := newToolRig(t)

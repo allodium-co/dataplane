@@ -13,7 +13,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/domain"
 )
 
-// recordingK8s is a fake k8sAPI that records every call made by the executor.
 type recordingK8s struct {
 	posts   []string
 	deletes []string

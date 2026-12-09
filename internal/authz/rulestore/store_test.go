@@ -39,7 +39,6 @@ func writePassword(t *testing.T, path, password string) {
 	}
 }
 
-// openStore opens a Store as the verifier against the test server.
 func openStore(t *testing.T, passwordFile string) *Store {
 	t.Helper()
 	cfg := pgtest.Admin(t)

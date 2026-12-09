@@ -53,7 +53,6 @@ func (e *Executor) ToolSessionPhase(ctx context.Context, id string) (domain.Phas
 	return e.requireToolService(ctx, name, phase)
 }
 
-// toolServiceMissing is the message of a session whose pod has no Service.
 const toolServiceMissing = "the session's Service is missing"
 
 // requireToolService returns phase when the session's Service exists, and

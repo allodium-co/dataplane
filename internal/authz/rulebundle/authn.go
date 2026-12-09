@@ -34,7 +34,6 @@ type TokenReviewer interface {
 	Review(ctx context.Context, token string) (pod string, err error)
 }
 
-// accepted is a remembered acceptance.
 type accepted struct {
 	pod   string
 	until time.Time
@@ -65,7 +64,6 @@ type AuthenticatorConfig struct {
 	Log *slog.Logger
 }
 
-// NewAuthenticator returns an Authenticator asking reviewer.
 func NewAuthenticator(reviewer TokenReviewer, cfg AuthenticatorConfig) *Authenticator {
 	a := &Authenticator{
 		reviewer: reviewer,
@@ -113,7 +111,6 @@ func (a *Authenticator) Authenticate(ctx context.Context, authorization string) 
 	return nil
 }
 
-// bearer is the credential of a Bearer Authorization header.
 func bearer(header string) (string, bool) {
 	scheme, cred, ok := strings.Cut(header, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || cred == "" {

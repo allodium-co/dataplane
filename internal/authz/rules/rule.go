@@ -87,7 +87,6 @@ func within(where string, err error) error {
 	return err
 }
 
-// Kind is a rule's kind.
 type Kind string
 
 const (

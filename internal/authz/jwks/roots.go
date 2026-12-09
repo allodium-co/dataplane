@@ -6,8 +6,6 @@ import (
 	"log/slog"
 )
 
-// errNoCertificates is returned for a CA bundle that holds no PEM
-// certificate.
 var errNoCertificates = errors.New("jwks: CA bundle contains no PEM certificate")
 
 // systemCertPool is the source of the system roots, a variable so the tests

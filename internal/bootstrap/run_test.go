@@ -69,8 +69,6 @@ func TestWireDesiredState_NoSpecStore(t *testing.T) {
 	}
 }
 
-// fakeHealthChecker is a healthChecker double so healthzHandler can be
-// tested without a real *connector.Connector.
 type fakeHealthChecker struct {
 	connected bool
 }

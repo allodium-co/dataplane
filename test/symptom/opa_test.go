@@ -31,7 +31,6 @@ type opaDeployment struct {
 	} `json:"spec"`
 }
 
-// containers lists the Deployment's pod containers by name.
 func (d opaDeployment) containers() map[string]opaContainer {
 	out := map[string]opaContainer{}
 	for _, c := range d.Spec.Template.Spec.Containers {

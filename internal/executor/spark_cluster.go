@@ -103,8 +103,6 @@ func (e *Executor) SparkClusterPhase(ctx context.Context, c domain.SparkClusterS
 	return phase, message, nil
 }
 
-// getScDeployment reads the Spark cluster's driver Deployment, with
-// found=false when it does not exist.
 func (e *Executor) getScDeployment(ctx context.Context, clusterID string) (workloadDeployment, bool, error) {
 	var dep workloadDeployment
 	name := scShortName(clusterID)

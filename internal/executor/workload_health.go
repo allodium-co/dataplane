@@ -214,8 +214,6 @@ func shortRun(t *containerTerminated) bool {
 	return t.FinishedAt.Sub(t.StartedAt) < crashLoopWindow
 }
 
-// longRunning reports whether the container has been running for at least
-// crashLoopWindow.
 func longRunning(r *containerRunning, now time.Time) bool {
 	return r != nil && now.Sub(r.StartedAt) >= crashLoopWindow
 }

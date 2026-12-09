@@ -61,7 +61,6 @@ func authURICfg() Config {
 	}
 }
 
-// configMapData extracts the ConfigMap "data" map from a built resource.
 func configMapData(t *testing.T, cm map[string]any) map[string]string {
 	t.Helper()
 	raw, ok := cm["data"].(map[string]string)
@@ -278,7 +277,6 @@ func TestBuildWhConfigMap_InternalSecretNotEmbedded(t *testing.T) {
 			t.Errorf("%s must reference the secret via env substitution:\n%s", key, data[key])
 		}
 	}
-	// No ConfigMap value may contain a raw 64-hex-char secret literal.
 	for k, v := range data {
 		if hexSecretRE.MatchString(v) {
 			t.Errorf("ConfigMap key %q appears to embed a raw secret value: %s", k, v)
@@ -487,8 +485,6 @@ func TestInternalSecretEnv_DefaultKey(t *testing.T) {
 	}
 }
 
-// --- JWKS URI mode tests ---
-
 // TestResolveWarehouseAuth_JWKSURI verifies that a live JWKS URI wires Trino auth
 // with the URI as the key-file value (no embedded file).
 func TestResolveWarehouseAuth_JWKSURI(t *testing.T) {
@@ -584,9 +580,6 @@ func TestEnsureWarehouseRunning_URIMode_Succeeds(t *testing.T) {
 	}
 }
 
-// --- JWKS fetch CA bundle tests ---
-
-// podSpecOf returns spec.template.spec of a built Deployment.
 func podSpecOf(t *testing.T, dep map[string]any) map[string]any {
 	t.Helper()
 	spec := dep["spec"].(map[string]any)
@@ -594,12 +587,10 @@ func podSpecOf(t *testing.T, dep map[string]any) map[string]any {
 	return tmpl["spec"].(map[string]any)
 }
 
-// findJWKSCA returns the volume or mount in list named jwksCAVolumeName, or nil.
 func findJWKSCA(list []map[string]any) map[string]any {
 	return findNamed(list, jwksCAVolumeName)
 }
 
-// findNamed returns the entry in list whose name is name, or nil.
 func findNamed(list []map[string]any, name string) map[string]any {
 	for _, m := range list {
 		if m["name"] == name {

@@ -31,7 +31,6 @@ func atIndex(i int, err error) error {
 	return &IndexError{Index: i, Err: err}
 }
 
-// checkOne is check of a single rule.
 func (s *RuleService) checkOne(ctx context.Context, bearer, warehouse string, r rules.Rule) (rules.Rule, error) {
 	out, err := s.check(ctx, bearer, warehouse, []rules.Rule{r})
 	if ie := (*IndexError)(nil); errors.As(err, &ie) {

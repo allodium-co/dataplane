@@ -55,7 +55,6 @@ const (
 // error response is dropped.
 var errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
-// KeycloakConfig configures NewKeycloakTokens.
 type KeycloakConfig struct {
 	// TokenEndpoint is the realm's token endpoint, an absolute http(s) URL
 	// with no user info, query or fragment. It is also the client

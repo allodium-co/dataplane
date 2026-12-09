@@ -120,7 +120,6 @@ func prepareCluster(ctx context.Context, admin *pgx.ConnConfig, cfg SetupConfig)
 	)
 }
 
-// runSteps runs steps in order and stops at the first error.
 func runSteps(steps ...func() error) error {
 	for _, step := range steps {
 		if err := step(); err != nil {

@@ -79,7 +79,6 @@ func TestHealthHandlers(t *testing.T) {
 	}
 }
 
-// denyAll is a checker that denies every request with a fixed reason.
 type denyAll struct{}
 
 func (denyAll) Check(context.Context, domain.Request) domain.Decision {
@@ -434,7 +433,6 @@ func writeFile(t *testing.T, content string) string {
 	return p
 }
 
-// recordingTarget records EnableIdentitySync calls.
 type recordingTarget struct {
 	calls []string
 	sync  *app.IdentitySync
@@ -516,7 +514,6 @@ func TestEnableIdentitySync(t *testing.T) {
 	}
 }
 
-// noTokens verifies no token.
 type noTokens struct{}
 
 func (noTokens) AdminClaims(context.Context, string) (catalogapi.AdminClaims, error) {
@@ -529,7 +526,6 @@ func (noTokens) Identity(context.Context, string) (string, string, error) {
 
 type fakeReplay struct{}
 
-// fakeArmer counts Arm calls and answers each with left and err.
 type fakeArmer struct {
 	mu    sync.Mutex
 	calls int
@@ -1611,7 +1607,6 @@ func TestNewRuleBundle(t *testing.T) {
 	})
 }
 
-// waitFor polls cond for up to 10 s.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -1851,7 +1846,6 @@ func TestControlAddr(t *testing.T) {
 	}
 }
 
-// fakeEnforced answers err as a monitor's Enforced does.
 type fakeEnforced struct{ err error }
 
 func (f fakeEnforced) Enforced() error { return f.err }

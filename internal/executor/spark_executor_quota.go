@@ -45,7 +45,6 @@ func (q SparkExecutorQuota) configured() bool {
 	return q.Pods != 0 || !q.CPU.IsZero() || !q.Memory.IsZero()
 }
 
-// hard is the quota's limits as amounts.
 func (q SparkExecutorQuota) hard() quotaAmounts {
 	return quotaAmounts{pods: int64(q.Pods), milliCPU: q.CPU.MilliValue(), memory: q.Memory.Value()}
 }
@@ -64,7 +63,6 @@ func (a quotaAmounts) minus(b quotaAmounts) quotaAmounts {
 	return quotaAmounts{pods: a.pods - b.pods, milliCPU: a.milliCPU - b.milliCPU, memory: a.memory - b.memory}
 }
 
-// fitsIn reports whether a fits in room on every amount the quota counts.
 func (a quotaAmounts) fitsIn(room quotaAmounts) bool {
 	return a.pods <= room.pods && a.milliCPU <= room.milliCPU && a.memory <= room.memory
 }
@@ -345,7 +343,6 @@ func (e *Executor) sparkExecutorUsage(ctx context.Context, clusterID string) (in
 	return have, used, nil
 }
 
-// podUIDs is the set of the pods' UIDs.
 func podUIDs(pods []podUID) map[string]bool {
 	uids := make(map[string]bool, len(pods))
 	for _, p := range pods {
@@ -378,8 +375,6 @@ func sparkExecutorUse(pods []executorPod, drivers map[string]bool, class string)
 	return have, used
 }
 
-// listPods lists the pods matching selector in the agent's namespace, decoded
-// as T.
 func listPods[T any](ctx context.Context, e *Executor, selector string) ([]T, error) {
 	body, status, err := e.k8s.Get(ctx, e.namespacePath("pods")+"?labelSelector="+selector)
 	if err != nil {

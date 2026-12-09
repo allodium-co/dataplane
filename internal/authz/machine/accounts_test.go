@@ -20,7 +20,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/machine"
 )
 
-// The checker takes Accounts as its credential verifier.
 var _ app.CredentialVerifier = (*machine.Accounts)(nil)
 
 var t0 = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)

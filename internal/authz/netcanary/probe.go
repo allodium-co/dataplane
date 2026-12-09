@@ -18,7 +18,6 @@ import (
 // Result is what one probe found out about the target.
 type Result string
 
-// The probe's results.
 const (
 	// Reached is a TCP connection to the target: nothing stops a pod that
 	// Polaris's ingress policy does not admit.
@@ -31,7 +30,6 @@ const (
 	Unresolved Result = "unresolved"
 )
 
-// The probe server's paths.
 const (
 	ProbePath  = "/probe"
 	HealthPath = "/healthz"
@@ -160,7 +158,6 @@ func (p *Prober) attempt(ctx context.Context) Result {
 	return Blocked
 }
 
-// probeResponse is the probe's answer.
 type probeResponse struct {
 	Target Result `json:"target"`
 }

@@ -222,7 +222,6 @@ func (d *saDataPlane) send(t *testing.T, desired *clusterspec.ClusterSpec) time.
 	return sent
 }
 
-// specHolds waits for the CR's spec to hold desired exactly.
 func (d *saDataPlane) specHolds(ctx context.Context, t *testing.T, desired *clusterspec.ClusterSpec) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)

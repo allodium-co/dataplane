@@ -10,7 +10,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// ErrInvalidToken marks a bearer token that does not verify.
 var ErrInvalidToken = errors.New("catalogapi: the bearer token does not verify")
 
 // Verifier reads the claims of the token Envoy forwards: the groups claim

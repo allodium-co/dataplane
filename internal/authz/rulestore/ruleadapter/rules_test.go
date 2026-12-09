@@ -90,7 +90,6 @@ func requireErr(t *testing.T, err, want error, what string) {
 	}
 }
 
-// sameJSON compares two values by their JSON.
 func sameJSON(t *testing.T, got, want any) bool {
 	t.Helper()
 	norm := func(v any) any {

@@ -63,7 +63,6 @@ var columns = []column{
 	{"tables_read_truncated", "trino.query.tables_read_truncated", parseBool},
 }
 
-// columnsByAttr finds a log attribute's column.
 var columnsByAttr = func() map[string]column {
 	m := make(map[string]column, len(columns))
 	for _, c := range columns {
@@ -165,7 +164,6 @@ func parseStrings(v *commonpb.AnyValue) (any, bool) {
 	return out, true
 }
 
-// jsonAttributes turns attributes into a JSON object's members.
 func jsonAttributes(kvs []*commonpb.KeyValue) map[string]any {
 	m := make(map[string]any, len(kvs))
 	for _, kv := range kvs {

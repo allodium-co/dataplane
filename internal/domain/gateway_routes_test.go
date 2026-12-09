@@ -721,7 +721,6 @@ func TestRenderGatewayRoutes_NoCatalogResponseCarriesStorageAccess(t *testing.T)
 	}
 }
 
-// clustersAt is the names of the clusters with an endpoint at host.
 func clustersAt(clusters []any, host string) map[string]bool {
 	out := map[string]bool{}
 	for _, c := range clusters {
