@@ -223,6 +223,7 @@ var systemCertPool = x509.SystemCertPool
 func (c *Connector) dial() (*grpc.ClientConn, error) {
 	opts := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(transportCredentials(c.useTLS, c.caBundlePEM)),
+		grpc.WithDefaultCallOptions(grpc.CallContentSubtype(agentpb.ContentSubtype)),
 	}, c.extraDialOpts...)
 	conn, err := grpc.NewClient(c.controlPlaneURL, opts...)
 	if err != nil {
