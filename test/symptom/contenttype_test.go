@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/allodium-co/contract/agentpb"
 	"github.com/allodium-co/contract/agentpbtest"
 
 	"github.com/allodium-co/dataplane/internal/connector"
@@ -26,7 +25,7 @@ func TestAgentStreamDeclaresItsJSONCodec(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Accept: %v", err)
 	}
-	want := "application/grpc+" + agentpb.ContentSubtype
+	want := "application/grpc+json"
 	if got := stream.Metadata().Get("content-type"); !slices.Equal(got, []string{want}) {
 		t.Fatalf("agent stream content-type = %q, want [%s]", got, want)
 	}
