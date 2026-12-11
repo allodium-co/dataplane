@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/allodium-co/contract/clusterspec"
@@ -752,7 +753,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 	labels := whLabels(w.ID)
 	labels["role"] = "coordinator"
 	selector := map[string]string{"app": appLabel, "warehouse-id": w.ID, "role": "coordinator"}
-	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, 1, labels, selector, mounts, extras, env)
+	return e.buildWhPodDeployment(pre, cmName, heapSizeGb, trinoVCPUs(w.VCPUs, heapSizeGb), 1, labels, selector, mounts, extras, env)
 }
 
 // coordJWKSCATrust returns what gives the coordinator its JWKS-fetch trust file,
@@ -796,7 +797,7 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 		{"name": "config", "mountPath": "/etc/trino/catalog/tpch.properties", "subPath": "tpch.properties"},
 		{"name": "config", "mountPath": "/etc/trino/catalog/lakehouse.properties", "subPath": "lakehouse.properties"},
 	}
-	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, replicas, labels, selector, mounts, whPodExtras{}, e.whPodEnv(auth))
+	return e.buildWhPodDeployment(workerName, cmName, heapSizeGb, trinoVCPUs(w.WorkerVCPUs, heapSizeGb), replicas, labels, selector, mounts, whPodExtras{}, e.whPodEnv(auth))
 }
 
 // whPodExtras is what a Trino pod carries beyond the trino container and the
@@ -829,9 +830,20 @@ func withServiceAccount(spec map[string]any, sa string) map[string]any {
 	return spec
 }
 
-func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, replicas int, labels, selector map[string]string, mounts []map[string]any, extras whPodExtras, env []map[string]any) map[string]any {
+func trinoVCPUs(vcpus, heapSizeGb int) int {
+	if vcpus > 0 {
+		return vcpus
+	}
+	if derived := heapSizeGb / 2; derived > 1 {
+		return derived
+	}
+	return 1
+}
+
+func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, vcpus, replicas int, labels, selector map[string]string, mounts []map[string]any, extras whPodExtras, env []map[string]any) map[string]any {
 	memReqMi := heapSizeGb*1024 + 512
 	memLimMi := heapSizeGb*1024 + 1024
+	cpu := strconv.Itoa(vcpus)
 	container := map[string]any{
 		"name": "trino", "image": e.cfg.TrinoImage, "imagePullPolicy": "IfNotPresent",
 		"ports": []map[string]any{{"name": "http", "containerPort": trinoPort, "protocol": "TCP"}},
@@ -844,8 +856,8 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, repl
 			"initialDelaySeconds": 30, "periodSeconds": 20,
 		},
 		"resources": map[string]any{
-			"requests": map[string]any{"memory": fmt.Sprintf("%dMi", memReqMi), "cpu": "500m"},
-			"limits":   map[string]any{"memory": fmt.Sprintf("%dMi", memLimMi)},
+			"requests": map[string]any{"memory": fmt.Sprintf("%dMi", memReqMi), "cpu": cpu},
+			"limits":   map[string]any{"memory": fmt.Sprintf("%dMi", memLimMi), "cpu": cpu},
 		},
 		"volumeMounts": mounts,
 		"env":          env,

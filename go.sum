@@ -4,8 +4,8 @@ github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/alicebob/miniredis/v2 v2.40.0 h1:6IgTQbvm2JiMYZ8yur/acNJzVjtSOWCelxXbk/LUBXc=
 github.com/alicebob/miniredis/v2 v2.40.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
-github.com/allodium-co/contract v0.9.0 h1:aZtzllmbtKggUGwNV6TFgqR3w8L+Imm+PI2NZk4e7OU=
-github.com/allodium-co/contract v0.9.0/go.mod h1:KYY9NYQhNOhbzMTTAaLyksK1tqbaWP6FIJAl3KsIxV4=
+github.com/allodium-co/contract v0.10.1-0.20261211162118-dd817ab815d3 h1:oarLWLc36RwpeDNv9P0cQYOQz8f4yYPBKUskzBT2aJg=
+github.com/allodium-co/contract v0.10.1-0.20261211162118-dd817ab815d3/go.mod h1:KYY9NYQhNOhbzMTTAaLyksK1tqbaWP6FIJAl3KsIxV4=
 github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e h1:DdmKAM5I0lPpdnmvxnGvhJVGfrLWH4whsy0vEHtP9z8=
 github.com/allodium-co/crap v0.0.0-20261209154133-96529118ee2e/go.mod h1:syBT7jJvTiLfQweEooMYJAupgu2zhD9lNreSqkVHc8E=
 github.com/antlr4-go/antlr/v4 v4.13.0 h1:lxCg3LAv+EUK6t1i0y1V6/SLeUi0eKEKdhQAlS8TVTI=

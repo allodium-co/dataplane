@@ -107,13 +107,16 @@ func TestWarehouseConfigHash(t *testing.T) {
 		image.TrinoImage = "trino:other"
 		heap := hashTestSpec("")
 		heap.HeapSizeGb = 4
+		vcpus := hashTestSpec("")
+		vcpus.VCPUs = 4
 		catalog := hashTestCfg()
 		catalog.IcebergRestURL = "http://polaris:8181/api/catalog"
 		for name, got := range map[string]string{
-			"trino image":      mustConfigHash(t, image, hashTestSpec("")),
-			"coordinator heap": mustConfigHash(t, hashTestCfg(), heap),
-			"catalog uri":      mustConfigHash(t, catalog, hashTestSpec("")),
-			"auth on":          mustConfigHash(t, authCfg(), hashTestSpec("")),
+			"trino image":       mustConfigHash(t, image, hashTestSpec("")),
+			"coordinator heap":  mustConfigHash(t, hashTestCfg(), heap),
+			"coordinator vcpus": mustConfigHash(t, hashTestCfg(), vcpus),
+			"catalog uri":       mustConfigHash(t, catalog, hashTestSpec("")),
+			"auth on":           mustConfigHash(t, authCfg(), hashTestSpec("")),
 		} {
 			if got == base {
 				t.Errorf("%s: hash unchanged by a change to the rendered config", name)

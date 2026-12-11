@@ -10,7 +10,7 @@ metadata:
     # this CRD changes; a tenant's install refuses a cluster whose revision is
     # older than the one it ships.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "4"
+    lakehouse.allodium.dev/schema-revision: "5"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -77,6 +77,10 @@ spec:
                         type: integer
                         minimum: 1
                         description: JVM heap size in GB for the Trino coordinator (control-plane-resolved; never zero).
+                      vcpus:
+                        type: integer
+                        minimum: 0
+                        description: vCPUs for the Trino coordinator (control-plane-resolved; 0 falls back to a heap-derived value).
                       max_query_memory_per_node:
                         type: string
                         description: Trino query.max-memory-per-node, e.g. "768MB".
@@ -98,6 +102,10 @@ spec:
                         type: integer
                         minimum: 0
                         description: JVM heap size in GB for worker pods (control-plane-resolved when workers are enabled).
+                      worker_vcpus:
+                        type: integer
+                        minimum: 0
+                        description: vCPUs for each worker pod (control-plane-resolved; 0 falls back to a heap-derived value).
                       worker_min_replicas:
                         type: integer
                         minimum: 0

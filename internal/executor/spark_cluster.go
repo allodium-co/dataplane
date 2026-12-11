@@ -745,7 +745,7 @@ func (e *Executor) buildScAuthProxyContainer(auth sparkClusterAuth) map[string]a
 		},
 		"resources": map[string]any{
 			"requests": map[string]any{"memory": "64Mi", "cpu": "50m"},
-			"limits":   map[string]any{"memory": "128Mi"},
+			"limits":   map[string]any{"memory": "128Mi", "cpu": "200m"},
 		},
 		"volumeMounts": mounts,
 	}

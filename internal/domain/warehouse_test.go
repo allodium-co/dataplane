@@ -29,6 +29,8 @@ func TestWarehouseSpecValidate(t *testing.T) {
 		{"invalid worker mode", func(w *WarehouseSpec) { w.WorkerMode = "raw-manifest" }, true},
 		{"zero heap rejected", func(w *WarehouseSpec) { w.HeapSizeGb = 0 }, true},
 		{"negative heap", func(w *WarehouseSpec) { w.HeapSizeGb = -1 }, true},
+		{"negative vcpus", func(w *WarehouseSpec) { w.VCPUs = -1 }, true},
+		{"negative worker vcpus", func(w *WarehouseSpec) { w.WorkerVCPUs = -1 }, true},
 		{"workers without worker heap", func(w *WarehouseSpec) {
 			w.WorkerMode = "keda"
 			w.WorkerHeapSizeGb = 0

@@ -229,7 +229,7 @@ func assertOPAMemory(t *testing.T, opa map[string]any) {
 	t.Helper()
 	want := map[string]any{
 		"requests": map[string]any{"memory": "128Mi", "cpu": "50m"},
-		"limits":   map[string]any{"memory": "256Mi"},
+		"limits":   map[string]any{"memory": "256Mi", "cpu": "200m"},
 	}
 	if !reflect.DeepEqual(opa["resources"], want) {
 		t.Errorf("opa resources = %v, want %v", opa["resources"], want)

@@ -76,6 +76,8 @@ func TestT2_WarehouseSpecRejectsHostileInputs(t *testing.T) {
 		{"heap_size_gb: zero", func(w *WarehouseSpec) { w.HeapSizeGb = 0 }},
 		{"heap_size_gb: negative", func(w *WarehouseSpec) { w.HeapSizeGb = -1 }},
 		{"heap_size_gb: large negative", func(w *WarehouseSpec) { w.HeapSizeGb = -999999 }},
+		{"vcpus: negative", func(w *WarehouseSpec) { w.VCPUs = -1 }},
+		{"worker_vcpus: negative", func(w *WarehouseSpec) { w.WorkerVCPUs = -1 }},
 		{"worker_min_replicas: negative", func(w *WarehouseSpec) { w.WorkerMinReplicas = -1 }},
 		{"worker_max_replicas: negative", func(w *WarehouseSpec) { w.WorkerMaxReplicas = -1 }},
 		{"idle_timeout_mins: negative", func(w *WarehouseSpec) { w.IdleTimeoutMins = -1 }},
