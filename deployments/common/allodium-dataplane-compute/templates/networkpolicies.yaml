@@ -22,6 +22,53 @@ is.
     - protocol: TCP
       port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
 {{- end }}
+{{- /*
+One egress rule to the cluster DNS pods at networkPolicy.dns: a peer per
+podLabels entry, pairing the namespace with that label set in a single
+element so both are ANDed, plus an ipBlock per cidr, on UDP and TCP of each
+port. #4 and #16
+share it so no pod's DNS destination can differ from another's. An empty
+label set or port list would select the whole namespace or every port, so
+either fails the render instead.
+*/ -}}
+{{- define "allodium-dataplane-compute.dnsEgress" -}}
+{{- $dns := .Values.networkPolicy.dns | default dict -}}
+{{- $ns := required "allodium-dataplane-compute: networkPolicy.dns.namespace is required: the namespace the cluster DNS pods run in (kube-system on most clusters)." $dns.namespace -}}
+{{- if not (kindIs "slice" $dns.podLabels) -}}
+{{- fail "allodium-dataplane-compute: networkPolicy.dns.podLabels must be a list of label sets, one per kind of DNS pod, e.g. [{k8s-app: kube-dns}]." -}}
+{{- end -}}
+{{- if not $dns.podLabels -}}
+{{- fail "allodium-dataplane-compute: networkPolicy.dns.podLabels is empty, so DNS egress would name no DNS pod. Set it to the cluster DNS pods' label sets ([{k8s-app: kube-dns}] on most clusters)." -}}
+{{- end -}}
+{{- range $dns.podLabels -}}
+{{- if not (and (kindIs "map" .) .) -}}
+{{- fail (printf "allodium-dataplane-compute: networkPolicy.dns.podLabels has an empty or non-map entry, and an empty label set would let DNS egress reach every pod in %s. Give each entry the labels of one kind of DNS pod." $ns) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $dns.ports -}}
+{{- fail "allodium-dataplane-compute: networkPolicy.dns.ports is empty, so DNS egress would allow every port. Set it to the DNS pods' own ports ([53] on most clusters)." -}}
+{{- end -}}
+- to:
+    {{- range $dns.podLabels }}
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $ns }}
+      podSelector:
+        matchLabels:
+          {{- toYaml . | nindent 10 }}
+    {{- end }}
+    {{- range $dns.cidrs }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+  ports:
+    {{- range $dns.ports }}
+    - protocol: UDP
+      port: {{ . }}
+    - protocol: TCP
+      port: {{ . }}
+    {{- end }}
+{{- end }}
 {{- /* Egress to the object store at networkPolicy.objectStore, shared by the
        #5 policies. */ -}}
 {{- define "allodium-dataplane-compute.objectStoreEgress" -}}
@@ -356,7 +403,18 @@ spec:
   egress:
     {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
 ---
-# 4. Allow all pods to reach kube-dns for in-cluster name resolution.
+# 4. Allow every pod to resolve names, at the cluster DNS pods
+#    (networkPolicy.dns) and nowhere else. The peer is those pods, their
+#    namespace and pod labels ANDed in one element, not their namespace:
+#    the DNS port to the whole namespace would reach any pod in kube-system
+#    that listens on it. #16 gives tool session pods the same destination
+#    through the same template. On NodeLocal DNSCache pods send lookups to
+#    a per-node cache instead, which needs networkPolicy.dns.cidrs or its
+#    own podLabels entry, or every lookup is dropped.
+#    This limits where lookups go, not what they ask: the cluster resolver
+#    forwards names it can't answer upstream, so code in a pod can still
+#    encode data in the names it looks up. NetworkPolicy can't filter
+#    names; docs/TRUST-BOUNDARY.md says what remains.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -367,15 +425,7 @@ spec:
   policyTypes:
     - Egress
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- include "allodium-dataplane-compute.dnsEgress" . | nindent 4 }}
 {{- with .Values.networkPolicy.objectStore.cidrs }}
 ---
 # 5. Allow the pods that read and write table data to reach the object store
@@ -1224,7 +1274,8 @@ spec:
 #         alone.
 #       - Egress: only to the ingress controller's namespace
 #         (networkPolicy.ingressController.namespace) on 443, the gateway's
-#         public address, and to kube-dns to resolve it. With the kernel IdP
+#         public address, and to the cluster DNS pods to resolve it, the
+#         same peer as #4 (networkPolicy.dns). With the kernel IdP
 #         route served, also to the gateway pods on that route's port: the
 #         identity sidecar's one way to the tenant IdP, which the pod
 #         otherwise cannot reach, for the kernel's sign-in and token
@@ -1282,15 +1333,7 @@ spec:
         - protocol: TCP
           port: {{ $kernelIdPPort }}
     {{- end }}
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
+    {{- include "allodium-dataplane-compute.dnsEgress" . | nindent 4 }}
 ---
 # 16b. Admit the agent to tool session pods, on the container port named
 #      activity only. The agent stops a tool session left idle, and a

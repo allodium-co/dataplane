@@ -37,6 +37,14 @@
 #                  auth gateway: reach it
 #   worker, tool — a warehouse worker and a tool session pod: don't; with
 #                  Spark off no pod that runs user code reaches Polaris
+# and, for DNS from the pods that run user code (tool, driver, executor):
+#   each resolves an in-cluster name, kubernetes.default.svc.cluster.local;
+#   each looks up an external name, example.com. (absolute, so no search
+#   domain is tried), against the unlabelled probe's lookup of the same name
+#   as the control. A resolved external lookup means the cluster resolver
+#   forwards user code's lookups upstream, a channel out that NetworkPolicy
+#   cannot filter and the default install leaves open: it is reported as a
+#   residual, never counted.
 # In the storage namespace, which has no namespace-wide lockdown, so what these
 # reach is decided by Postgres's and the reader's own policies alone:
 #   unlabelled     — any pod: not Postgres, the query-log reader, or the
@@ -140,7 +148,12 @@ PG_HOST="postgres.${STORAGE_NS}.svc.cluster.local"
 PROBE_PREFIX="egress-probe-$$"
 FAILURES=0
 UNCOUNTED=0
+RESIDUALS=0
 KINDNET=0
+# A name that exists outside the cluster. The trailing dot makes it absolute,
+# so the pod's search domains are never tried and the lookup can only be
+# answered by forwarding it out of the cluster.
+EXTERNAL_DNS_NAME="example.com."
 RAW=""
 
 pass()    { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
@@ -249,6 +262,32 @@ check_startup_blocked() {
     pass "$desc → blocked in all $samples samples"
   else
     fail "$desc → $hits of $samples sample(s) CONNECTED — a new pod got out in its first 10 s!"
+  fi
+}
+
+# check_dns_forwarded <key> <own-dns-key> <pod> — evaluate an external lookup
+# from a pod that runs user code. The unlabelled pod's lookup of the same name
+# is the control: where it fails too, the cluster resolves no external name
+# and a failure here proves nothing. So does a failure from a pod that cannot
+# resolve the cluster's own names either (<own-dns-key>, a counted check of
+# its own). A lookup that resolves is the residual the default install leaves
+# open, reported but never failing the run.
+check_dns_forwarded() {
+  local key="$1" own_key="$2" pod="$3" code ctl own
+  code=$(parse "$key")
+  ctl=$(parse dns_ext_any)
+  own=$(parse "$own_key")
+  if [ -z "$code" ] || [ -z "$ctl" ]; then
+    fail "external lookup ($EXTERNAL_DNS_NAME) from $pod — probe result missing (pod may have failed to run)"
+  elif [ "$ctl" -ne 0 ]; then
+    warn "external lookup ($EXTERNAL_DNS_NAME) from $pod → exit $code, but the unlabelled pod's lookup failed too (exit $ctl): the cluster resolves no external name, so this proves nothing"
+  elif [ "$code" -eq 0 ]; then
+    uncounted "residual: $pod resolved an external name ($EXTERNAL_DNS_NAME), so DNS lookups from user code are forwarded upstream (see docs/TRUST-BOUNDARY.md)"
+    RESIDUALS=$((RESIDUALS + 1))
+  elif [ "${own:-1}" -ne 0 ]; then
+    warn "external lookup ($EXTERNAL_DNS_NAME) from $pod → exit $code, but $pod resolves no in-cluster name either, so this proves nothing"
+  else
+    pass "external lookups are not forwarded for $pod → $EXTERNAL_DNS_NAME not resolved (exit $code) while the unlabelled pod resolved it"
   fi
 }
 
@@ -496,6 +535,7 @@ probe "$COMPUTE_NS" any "" "
   nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core=\$?\"
   nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_nonagent=\$?\"
   nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns=\$?\"
+  nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_any=\$?\"
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_any=\$?\"
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_any=\$?\"
   ${ql_any}
@@ -587,12 +627,16 @@ probe "$COMPUTE_NS" driver "app=spark-cluster,cluster-id=egress-probe" "
   nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_driver=\$?\"
   nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core_driver=\$?\"
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_driver=\$?\"
+  nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_driver=\$?\"
+  nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_driver=\$?\"
 "
 
 probe "$COMPUTE_NS" executor "spark-role=executor" "
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_executor=\$?\"
   nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_executor=\$?\"
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_executor=\$?\"
+  nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_executor=\$?\"
+  nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_executor=\$?\"
 "
 
 # Who reaches the Polaris API port. The coordinator and gateway probes carry
@@ -609,6 +653,8 @@ probe "$COMPUTE_NS" worker "app=trino-warehouse,role=worker,warehouse-id=egress-
 "
 probe "$COMPUTE_NS" tool "app=tool-session" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_tool=\$?\"
+  nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_tool=\$?\"
+  nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_tool=\$?\"
 "
 if [ "$GATEWAY" = 1 ]; then
   probe "$COMPUTE_NS" polaris-gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
@@ -695,6 +741,9 @@ fi
 section "Egress ALLOWED (expect: zero exit)"
 
 check_allowed dns         "kube-dns (nslookup kubernetes.default)"
+check_allowed dns_tool     "cluster DNS (nslookup kubernetes.default) from tool session pod"
+check_allowed dns_driver   "cluster DNS (nslookup kubernetes.default) from Spark driver pod"
+check_allowed dns_executor "cluster DNS (nslookup kubernetes.default) from Spark executor pod"
 [ -z "$POLARIS_INSTANCE" ] \
   || check_allowed pg_polaris "Postgres (${PG_HOST}:5432) from Polaris pod"
 check_allowed s3_selected "Object store (${S3_HOST}:${S3_PORT}) from Trino warehouse pod"
@@ -720,6 +769,13 @@ fi
 if [ "$GATEWAY_PG" = 1 ]; then
   check_allowed pg_gateway "Postgres (${PG_HOST}:5432) from gateway pod (allow-gateway-postgres-egress: the rules API)"
 fi
+
+# ── DNS forwarding from user code ────────────────────────────────────────────
+section "DNS lookups of external names from user code (a resolved one is a residual, not counted)"
+
+check_dns_forwarded dns_ext_tool     dns_tool     "tool session pod"
+check_dns_forwarded dns_ext_driver   dns_driver   "Spark driver pod"
+check_dns_forwarded dns_ext_executor dns_executor "Spark executor pod"
 
 # ── Postgres from the storage namespace ──────────────────────────────────────
 section "Postgres ingress from $STORAGE_NS (expect: blocked)"
@@ -789,7 +845,10 @@ fi
 # ── Summary ───────────────────────────────────────────────────────────────────
 echo ""
 if [ "$KINDNET" = 1 ]; then
-  echo "==> This run does NOT prove enforcement: the CNI is kindnet, which fails open, so $UNCOUNTED BLOCKED check(s) were not counted. Prove the lockdown with 'make verify-lockdown' in the controlplane repo."
+  echo "==> This run does NOT prove enforcement: the CNI is kindnet, which fails open, so $((UNCOUNTED - RESIDUALS)) BLOCKED check(s) were not counted. Prove the lockdown with 'make verify-lockdown' in the controlplane repo."
+fi
+if [ "$RESIDUALS" -gt 0 ]; then
+  echo "==> $RESIDUALS pod(s) that run user code resolved an external name: the cluster resolver forwards their lookups upstream, which NetworkPolicy cannot filter. Reported, not counted; see docs/TRUST-BOUNDARY.md."
 fi
 if [ "$FAILURES" -eq 0 ]; then
   if [ "$KINDNET" = 1 ]; then

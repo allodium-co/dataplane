@@ -61,6 +61,26 @@ networkPolicy:
     cidrs: []
     port: 443
     namespace: ingress-nginx
+  # The cluster DNS pods, the query-log reader's only DNS destination, with
+  # the compute chart's networkPolicy.dns semantics; set both the same. Each
+  # podLabels entry is a peer of namespace AND that label set, so no other
+  # pod in the namespace is reachable; an empty podLabels, entry or ports
+  # list fails the render, since it would open the whole namespace or every
+  # port. ports are the DNS pods' own (target) ports: NetworkPolicy matches
+  # after the DNS Service's DNAT. podLabels is a list so that setting it
+  # replaces the default instead of merging into it. OpenShift: namespace
+  # openshift-dns, podLabels [{dns.operator.openshift.io/daemonset-dns:
+  # default}], ports [5353]. NodeLocal DNSCache in host-network mode: its
+  # address in cidrs.
+  dns:
+    namespace: kube-system
+    # One label set per kind of DNS pod in namespace; a peer per entry.
+    podLabels:
+      - k8s-app: kube-dns
+    # e.g. ["169.254.20.10/32"], NodeLocal DNSCache's default link-local address.
+    cidrs: []
+    ports:
+      - 53
 
 # --- Database Specifics ---
 database:

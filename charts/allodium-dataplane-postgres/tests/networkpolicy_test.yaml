@@ -325,6 +325,9 @@ tests:
                 - namespaceSelector:
                     matchLabels:
                       kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
               ports:
                 - protocol: UDP
                   port: 53
@@ -344,6 +347,70 @@ tests:
               ports:
                 - protocol: TCP
                   port: 443
+
+  - it: resolves names at the configured DNS pods, with the compute chart's shape
+    set:
+      <<: *readerOn
+      networkPolicy.dns.namespace: openshift-dns
+      networkPolicy.dns.podLabels:
+        - dns.operator.openshift.io/daemonset-dns: default
+        - k8s-app: node-local-dns
+      networkPolicy.dns.cidrs:
+        - 169.254.20.10/32
+      networkPolicy.dns.ports:
+        - 5353
+    documentSelector:
+      path: metadata.name
+      value: query-log-reader-egress
+    asserts:
+      - equal:
+          path: spec.egress[0]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: openshift-dns
+                podSelector:
+                  matchLabels:
+                    dns.operator.openshift.io/daemonset-dns: default
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: openshift-dns
+                podSelector:
+                  matchLabels:
+                    k8s-app: node-local-dns
+              - ipBlock:
+                  cidr: 169.254.20.10/32
+            ports:
+              - protocol: UDP
+                port: 5353
+              - protocol: TCP
+                port: 5353
+
+  - it: refuses empty DNS pod labels, which would name no DNS pod for the reader
+    set:
+      <<: *readerOn
+      networkPolicy.dns.podLabels: []
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.podLabels is empty
+
+  - it: refuses an empty DNS pod label set, which would open the whole DNS namespace to the reader
+    set:
+      <<: *readerOn
+      networkPolicy.dns.podLabels:
+        - {}
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.podLabels has an empty or non-map entry
+
+  - it: refuses empty DNS ports, which would allow the reader every port
+    set:
+      <<: *readerOn
+      networkPolicy.dns.ports: []
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.ports is empty
 
   - it: reaches the control plane at its CIDRs when they are set
     # The compute chart's controlPlane semantics: cidrs set, ipBlocks on the
