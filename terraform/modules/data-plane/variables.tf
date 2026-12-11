@@ -171,7 +171,7 @@ variable "storage_namespace" {
 }
 
 variable "compute_namespace" {
-  description = "Namespace the module creates for the allodium-dataplane-compute chart (Polaris, the agent, the auth gateway, and the Trino warehouses and Spark Connect clusters your users create). Must differ from storage_namespace. A DNS-1123 label, e.g. allodium-dataplane-compute."
+  description = "Namespace the module creates for the allodium-dataplane-compute chart (Polaris, the agent, the auth gateway, and the Trino warehouses and Spark Connect clusters your users create). Must differ from storage_namespace and issuer_namespace. A DNS-1123 label, e.g. allodium-dataplane-compute."
   type        = string
   default     = "allodium-dataplane-compute"
   nullable    = false
@@ -179,6 +179,54 @@ variable "compute_namespace" {
   validation {
     condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.compute_namespace))
     error_message = "compute_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "issuer_namespace" {
+  description = "Namespace the module creates for the allodium-dataplane-issuer chart (the in-cluster token issuer, its ES256 signing key, and its private-CA JWKS endpoint). Must differ from compute_namespace and storage_namespace so the signing key stays outside the agent's namespaced Role and away from user workloads. A DNS-1123 label, e.g. allodium-dataplane-issuer."
+  type        = string
+  default     = "allodium-dataplane-issuer"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.issuer_namespace))
+    error_message = "issuer_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "issuer_tls_secret_name" {
+  description = "Optional kubernetes.io/tls Secret in issuer_namespace holding the certificate for login.<dataplane_domain> when using customer-managed TLS (tls.secret_name). Empty (the default) reuses tls.secret_name in issuer_namespace. Leave empty when using tls.cert_manager, which requests its own certificate in issuer_namespace."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.issuer_tls_secret_name == "" || (length(var.issuer_tls_secret_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.issuer_tls_secret_name)))
+    error_message = "issuer_tls_secret_name must be empty or a valid Kubernetes Secret name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+}
+
+variable "issuer_signing_key_secret_name" {
+  description = "Optional existing Secret in issuer_namespace holding the issuer's ES256 P-256 signing key under active.pem (and optional *.pub.pem overlap keys during rotation). Empty (the default) lets the issuer chart generate and preserve the signing key in-cluster with zero private keys in Terraform state."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.issuer_signing_key_secret_name == "" || (length(var.issuer_signing_key_secret_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.issuer_signing_key_secret_name)))
+    error_message = "issuer_signing_key_secret_name must be empty or a valid Kubernetes Secret name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+}
+
+variable "issuer_image" {
+  description = "Image for the data-plane token issuer, as one full reference, for a mirror or a locally built image, e.g. registry.example.com/allodium/issuer@sha256:<digest> or localhost/allodium-issuer:<tag>. Empty (the default) keeps the image published with this chart version."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = !can(regex("\\s", var.issuer_image))
+    error_message = "issuer_image must be empty or an image reference without whitespace, e.g. registry.example.com/allodium/issuer@sha256:<digest>."
   }
 }
 

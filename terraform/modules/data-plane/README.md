@@ -320,8 +320,12 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `drop_with_purge` | `true` | Whether a `DROP TABLE` may purge, which is the only way SQL engines drop a table: it then deletes the table's files. `false` refuses every `DROP TABLE` sent through a warehouse; views can be dropped either way. See "Dropping tables and views" below. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
 | `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes. |
-| `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace`. |
-| `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace`. |
+| `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace` and `issuer_namespace`. |
+| `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace` and `issuer_namespace`. |
+| `issuer_namespace` | `allodium-dataplane-issuer` | Namespace created for the issuer chart (the in-cluster token issuer, its ES256 signing key and its private-CA JWKS endpoint). A DNS-1123 label; must differ from `compute_namespace` and `storage_namespace`. |
+| `issuer_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `issuer_namespace` holding the certificate for `login.<dataplane_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`; leave empty with `tls.cert_manager`. |
+| `issuer_signing_key_secret_name` | `""` (generated in-cluster) | Optional existing Secret in `issuer_namespace` holding the ES256 signing key under `active.pem` (and optional `*.pub.pem` overlap keys during rotation). Empty generates and preserves the key in-cluster with zero private keys in Terraform state. |
+| `issuer_image` | `""` (published image) | Image for the in-cluster token issuer, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/issuer@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/issuer`). |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
 | `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It is trusted **in addition to** the system root CAs for those connections, never instead of them, so it only needs the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA). Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS. |
 | `spark_enabled` | `false` | Whether your users may run Spark Connect clusters. A data plane runs Spark or has row and column rules, never both: while `true`, the rules API refuses to create a rule. Setting it to `false` stops every running Spark cluster, losing its running jobs. `true` needs `spark_s3_access_key` and `spark_s3_secret_key`. See "Spark or row and column rules" below. |
@@ -358,8 +362,10 @@ default, or an empty one, and is marked sensitive.
 |---|---|
 | `storage_namespace` | Namespace the storage chart is installed into. |
 | `compute_namespace` | Namespace the compute chart (and the agent) is installed into. |
+| `issuer_namespace` | Namespace the issuer chart (in-cluster token issuer) is installed into. |
 | `storage_release_name` | Helm release name for the storage chart. |
 | `compute_release_name` | Helm release name for the compute chart. |
+| `issuer_release_name` | Helm release name for the issuer chart. |
 | `chart_version` | Chart version actually deployed. |
 
 No secret or credential value is exposed as an output.

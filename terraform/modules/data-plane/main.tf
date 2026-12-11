@@ -92,6 +92,8 @@ locals {
   })
   image_pull_secrets         = [for s in kubernetes_secret.image_pull : { name = s.metadata[0].name }]
   storage_image_pull_secrets = [for s in kubernetes_secret.storage_image_pull : { name = s.metadata[0].name }]
+  issuer_image_pull_secrets  = [for s in kubernetes_secret.issuer_image_pull : { name = s.metadata[0].name }]
+  issuer_tls_secret          = var.issuer_tls_secret_name != "" ? var.issuer_tls_secret_name : var.tls.secret_name
 
   # The storage chart's setup block: its image is the query-log image, and its
   # imagePullSecrets cover everything that runs it (the setup Job, the
@@ -202,6 +204,30 @@ locals {
       [for m in local.jwks_secret_members : "key ${i} carries private member \"${m}\"" if contains(keys(k), m)]
     )
   ])
+}
+
+resource "kubernetes_namespace" "pl_issuer" {
+  metadata {
+    name   = var.issuer_namespace
+    labels = local.namespace_labels
+  }
+
+  lifecycle {
+    precondition {
+      condition     = var.issuer_namespace != var.compute_namespace
+      error_message = "issuer_namespace and compute_namespace must differ. The issuer signing key must not share a namespace with the agent or your users' Trino and Spark pods."
+    }
+
+    precondition {
+      condition     = var.issuer_namespace != var.storage_namespace
+      error_message = "issuer_namespace and storage_namespace must differ. The issuer must run in its own isolated namespace."
+    }
+
+    precondition {
+      condition     = var.issuer_tls_secret_name == "" || var.tls.secret_name != ""
+      error_message = "issuer_tls_secret_name is used only with customer-managed TLS (tls.secret_name). With tls.cert_manager, leave issuer_tls_secret_name empty so cert-manager issues the certificate for login.<dataplane_domain>."
+    }
+  }
 }
 
 resource "kubernetes_namespace" "pl_storage" {
@@ -367,6 +393,100 @@ resource "kubernetes_secret" "storage_image_pull" {
 
   data = {
     ".dockerconfigjson" = local.image_pull_dockerconfigjson
+  }
+}
+
+resource "kubernetes_secret" "issuer_image_pull" {
+  count = nonsensitive(length(var.image_registry_credentials) > 0) ? 1 : 0
+
+  metadata {
+    name      = "image-pull"
+    namespace = kubernetes_namespace.pl_issuer.metadata[0].name
+  }
+
+  type = "kubernetes.io/dockerconfigjson"
+
+  data = {
+    ".dockerconfigjson" = local.image_pull_dockerconfigjson
+  }
+}
+
+resource "helm_release" "pl_issuer" {
+  name       = "allodium-dataplane-issuer"
+  repository = "oci://${var.chart_registry}"
+  chart      = "allodium-dataplane-issuer"
+  version    = var.chart_version
+  namespace  = kubernetes_namespace.pl_issuer.metadata[0].name
+  timeout    = 300
+
+  values = [
+    yamlencode(merge({
+      domain          = var.dataplane_domain
+      workspaceOrigin = var.workspace_origin
+      signingKey = {
+        existingSecret = var.issuer_signing_key_secret_name
+      }
+      ingress = {
+        className = var.ingress_class_name
+      }
+      tls = {
+        secretName = local.issuer_tls_secret
+        certManager = var.tls.cert_manager == null ? null : {
+          issuerKind = var.tls.cert_manager.issuer_kind
+          issuerName = var.tls.cert_manager.issuer_name
+        }
+      }
+      networkPolicy = {
+        computeNamespace = kubernetes_namespace.pl_compute.metadata[0].name
+        storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
+        ingressController = {
+          namespace = var.ingress_controller_namespace
+        }
+        dns = local.cluster_dns_values
+      }
+    }, var.issuer_image != "" ? { image = var.issuer_image } : {}, length(local.issuer_image_pull_secrets) > 0 ? { imagePullSecrets = local.issuer_image_pull_secrets } : {}))
+  ]
+
+  depends_on = [
+    kubernetes_namespace.pl_issuer,
+    kubernetes_secret.issuer_image_pull,
+  ]
+}
+
+# Public CA certificate only, read from the ConfigMap the issuer chart publishes
+# after generating its internal JWKS private CA in-cluster. Terraform never
+# reads any Secret in issuer_namespace, so zero private keys enter state.
+data "kubernetes_config_map_v1" "issuer_jwks_ca" {
+  metadata {
+    name      = "issuer-jwks-ca"
+    namespace = kubernetes_namespace.pl_issuer.metadata[0].name
+  }
+
+  depends_on = [helm_release.pl_issuer]
+}
+
+# Mirrored public ca.crt for verifiers in compute_namespace (gateway, Polaris,
+# Trino, OPA sidecar, Spark Connect Envoy).
+resource "kubernetes_secret" "compute_issuer_jwks_ca" {
+  metadata {
+    name      = "issuer-jwks-ca"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  data = {
+    "ca.crt" = data.kubernetes_config_map_v1.issuer_jwks_ca.data["ca.crt"]
+  }
+}
+
+# Mirrored public ca.crt for the query-log reader in storage_namespace.
+resource "kubernetes_secret" "storage_issuer_jwks_ca" {
+  metadata {
+    name      = "issuer-jwks-ca"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    "ca.crt" = data.kubernetes_config_map_v1.issuer_jwks_ca.data["ca.crt"]
   }
 }
 

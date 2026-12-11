@@ -1,0 +1,52 @@
+{{- $domain := .Values.domain | default "" | toString | trim -}}
+{{- if $domain -}}
+{{- $ingress := .Values.ingress | default dict -}}
+{{- $tls := .Values.tls | default dict -}}
+{{- $certManager := $tls.certManager | default dict -}}
+{{- $secretName := $tls.secretName | default "" | toString | trim -}}
+{{- $cmIssuer := $certManager.issuerName | default "" | toString | trim -}}
+{{- if and (not $secretName) (not $cmIssuer) -}}
+{{- fail "allodium-dataplane-issuer: domain is set but neither tls.secretName nor tls.certManager.issuerName is configured. TLS is mandatory on login.<domain>." -}}
+{{- end -}}
+{{- $host := printf "login.%s" $domain -}}
+{{- $annotations := dict -}}
+{{- if and (not $secretName) $cmIssuer -}}
+{{- if eq ($certManager.issuerKind | default "ClusterIssuer") "Issuer" -}}
+{{- $_ := set $annotations "cert-manager.io/issuer" $cmIssuer -}}
+{{- else -}}
+{{- $_ := set $annotations "cert-manager.io/cluster-issuer" $cmIssuer -}}
+{{- end -}}
+{{- end -}}
+{{- $annotations = mustMergeOverwrite $annotations ($ingress.annotations | default dict) -}}
+# Exact-host Ingress for https://login.<domain>, taking strict precedence over
+# the compute namespace's *.<domain> wildcard Ingress. Routes only to the
+# issuer's public HTTP Service (:80 -> :8080), never the internal JWKS Service.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: issuer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ $ingress.className | default "nginx" }}
+  tls:
+    - hosts:
+        - {{ $host | quote }}
+      secretName: {{ include "allodium-dataplane-issuer.tlsSecretName" . }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: issuer
+                port:
+                  name: http
+{{- end }}

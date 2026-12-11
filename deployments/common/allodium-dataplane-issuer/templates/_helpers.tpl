@@ -1,0 +1,97 @@
+{{/*
+Pod selector labels for the issuer Deployment and Services. NetworkPolicies in
+the compute and storage charts select the issuer on app.kubernetes.io/name:
+allodium-issuer, so these labels are part of the cross-chart contract.
+*/}}
+{{- define "allodium-dataplane-issuer.labels" -}}
+app.kubernetes.io/name: allodium-issuer
+app.kubernetes.io/component: issuer
+{{- end -}}
+
+{{/*
+Full image reference of the issuer binary. A release stamps .Values.image with
+the pushed sha256 digest; empty falls back to the chart's appVersion.
+*/}}
+{{- define "allodium-dataplane-issuer.image" -}}
+{{- .Values.image | default (printf "ghcr.io/allodium-co/dataplane/issuer:%s" .Chart.AppVersion) -}}
+{{- end -}}
+
+{{/*
+Name of the Secret holding active.pem (and optional *.pub.pem overlap keys).
+*/}}
+{{- define "allodium-dataplane-issuer.signingKeySecretName" -}}
+{{- ((.Values.signingKey | default dict).existingSecret) | default "issuer-signing-key" -}}
+{{- end -}}
+
+{{/*
+Name of the TLS Secret referenced by the public login.<domain> Ingress.
+*/}}
+{{- define "allodium-dataplane-issuer.tlsSecretName" -}}
+{{- ((.Values.tls | default dict).secretName) | default "allodium-issuer-tls" -}}
+{{- end -}}
+
+{{/*
+Public issuer URL (iss). Derived deterministically from domain when set.
+*/}}
+{{- define "allodium-dataplane-issuer.issuerURL" -}}
+{{- $domain := .Values.domain | default "" | toString | trim -}}
+{{- if $domain -}}
+{{- printf "https://login.%s" $domain -}}
+{{- else -}}
+https://login.localhost
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pull secrets list, rendered only when non-empty.
+*/}}
+{{- define "allodium-dataplane-issuer.imagePullSecrets" -}}
+{{- with .Values.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+
+{{/*
+One egress rule to the cluster DNS pods at networkPolicy.dns, with the compute
+and storage charts' exact validation semantics so an empty label set or port
+list fails the render instead of opening egress to the whole namespace.
+*/}}
+{{- define "allodium-dataplane-issuer.dnsEgress" -}}
+{{- $dns := .Values.networkPolicy.dns | default dict -}}
+{{- $ns := required "allodium-dataplane-issuer: networkPolicy.dns.namespace is required: the namespace the cluster DNS pods run in (kube-system on most clusters)." $dns.namespace -}}
+{{- if not (kindIs "slice" $dns.podLabels) -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.dns.podLabels must be a list of label sets, one per kind of DNS pod, e.g. [{k8s-app: kube-dns}]." -}}
+{{- end -}}
+{{- if not $dns.podLabels -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.dns.podLabels is empty, so DNS egress would name no DNS pod. Set it to the cluster DNS pods' label sets ([{k8s-app: kube-dns}] on most clusters)." -}}
+{{- end -}}
+{{- range $dns.podLabels -}}
+{{- if not (and (kindIs "map" .) .) -}}
+{{- fail (printf "allodium-dataplane-issuer: networkPolicy.dns.podLabels has an empty or non-map entry, and an empty label set would let DNS egress reach every pod in %s. Give each entry the labels of one kind of DNS pod." $ns) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $dns.ports -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.dns.ports is empty, so DNS egress would allow every port. Set it to the DNS pods' own ports ([53] on most clusters)." -}}
+{{- end -}}
+- to:
+    {{- range $dns.podLabels }}
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $ns }}
+      podSelector:
+        matchLabels:
+          {{- toYaml . | nindent 10 }}
+    {{- end }}
+    {{- range $dns.cidrs }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+  ports:
+    {{- range $dns.ports }}
+    - protocol: UDP
+      port: {{ . }}
+    - protocol: TCP
+      port: {{ . }}
+    {{- end }}
+{{- end -}}

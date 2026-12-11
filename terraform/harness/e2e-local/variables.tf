@@ -97,7 +97,12 @@ variable "storage_namespace" {
 }
 
 variable "compute_namespace" {
-  description = "Namespace for the compute chart (Polaris, the agent), e.g. tenant-acme-compute; must differ from storage_namespace"
+  description = "Namespace for the compute chart (Polaris, the agent), e.g. tenant-acme-compute; must differ from storage_namespace and issuer_namespace"
+  type        = string
+}
+
+variable "issuer_namespace" {
+  description = "Namespace for the issuer chart (in-cluster token issuer), e.g. tenant-acme-issuer; must differ from compute_namespace and storage_namespace"
   type        = string
 }
 
@@ -125,6 +130,13 @@ variable "spark_image" {
 
 variable "query_log_image" {
   description = "Query-log image override as one full reference, e.g. \"localhost/allodium-query-log:<tag>\" for a kind-loaded build. Empty keeps the published image."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "issuer_image" {
+  description = "Issuer image override as one full reference, e.g. \"localhost/allodium-issuer:<tag>\" for a kind-loaded build. Empty keeps the published image."
   type        = string
   default     = ""
   nullable    = false

@@ -1,0 +1,170 @@
+{{- $signingKeyDir := "/etc/issuer/signing-key" -}}
+{{- $jwksTLSDir := "/etc/issuer/jwks-tls" -}}
+{{- $sk := .Values.signingKey | default dict -}}
+{{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" -}}
+{{- $replicas := .Values.replicas | default 1 | int -}}
+# The data-plane token issuer: serves OIDC discovery on :8080 (behind the
+# exact-host login.<domain> Ingress), the internal-only HTTPS JWKS endpoint on
+# :8443 (behind the chart's private CA), and health/metrics on :8081.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: issuer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-issuer.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: issuer
+          image: {{ include "allodium-dataplane-issuer.image" . | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy | default "IfNotPresent" }}
+          env:
+            - name: ISSUER_URL
+              value: {{ include "allodium-dataplane-issuer.issuerURL" . | quote }}
+            - name: ISSUER_WORKSPACE_ORIGIN
+              value: {{ .Values.workspaceOrigin | default "https://localhost" | quote }}
+            - name: ISSUER_SIGNING_KEY_DIR
+              value: {{ $signingKeyDir | quote }}
+            - name: ISSUER_SIGNING_KEY_FILE
+              value: {{ $activeKeyFile | quote }}
+            - name: ISSUER_JWKS_TLS_DIR
+              value: {{ $jwksTLSDir | quote }}
+            - name: ISSUER_PUBLIC_ADDR
+              value: ":8080"
+            - name: ISSUER_JWKS_ADDR
+              value: ":8443"
+            - name: ISSUER_HEALTH_ADDR
+              value: ":8081"
+            - name: ISSUER_KEY_RELOAD_INTERVAL
+              value: {{ .Values.keyReloadInterval | default "15s" | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: jwks
+              containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml (.Values.resources | default dict) | nindent 12 }}
+          volumeMounts:
+            - name: signing-key
+              mountPath: {{ $signingKeyDir }}
+              readOnly: true
+            - name: jwks-tls
+              mountPath: {{ $jwksTLSDir }}
+              readOnly: true
+      volumes:
+        # Directory mount without items or subPath so rotated active.pem and
+        # overlap *.pub.pem keys added to the Secret reach running pods.
+        - name: signing-key
+          secret:
+            secretName: {{ include "allodium-dataplane-issuer.signingKeySecretName" . }}
+            defaultMode: 0444
+        # Directory mount with items so rotated tls.crt/tls.key reach running
+        # pods without exposing anything else in the Secret.
+        - name: jwks-tls
+          secret:
+            secretName: issuer-jwks-tls
+            defaultMode: 0444
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+---
+# Public Ingress backend: only the HTTP listener (:8080). Never exposes :8443
+# or :8081.
+apiVersion: v1
+kind: Service
+metadata:
+  name: issuer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+---
+# Internal-only HTTPS JWKS service: issuer-jwks.<namespace>.svc.cluster.local:8443.
+# Never wired to any Ingress.
+apiVersion: v1
+kind: Service
+metadata:
+  name: issuer-jwks
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+  ports:
+    - name: jwks
+      port: 8443
+      targetPort: jwks
+      protocol: TCP
+{{- if gt $replicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: issuer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
+{{- end }}

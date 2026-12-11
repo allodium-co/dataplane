@@ -14,7 +14,6 @@ import (
 	"strings"
 	"time"
 
-	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
@@ -78,7 +77,7 @@ type KeycloakConfig struct {
 // implements app.TokenSource and is safe for concurrent use.
 type KeycloakTokens struct {
 	endpoint string
-	signer   jose.Signer
+	key      *SigningKey
 	client   *http.Client
 	now      func() time.Time
 }
@@ -94,20 +93,13 @@ func NewKeycloakTokens(cfg KeycloakConfig) (*KeycloakTokens, error) {
 	if cfg.Key == nil {
 		return nil, errors.New("machine tokens: a signing key is required")
 	}
-	signer, err := jose.NewSigner(
-		jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: cfg.Key.priv, KeyID: cfg.Key.kid, Algorithm: string(jose.ES256)}},
-		(&jose.SignerOptions{}).WithType("JWT"),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("machine tokens: client assertion signer: %w", err)
-	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
 	}
 	return &KeycloakTokens{
 		endpoint: cfg.TokenEndpoint,
-		signer:   signer,
+		key:      cfg.Key,
 		client:   tokenHTTPClient(cfg.HTTPClient),
 		now:      now,
 	}, nil
@@ -157,7 +149,7 @@ func (k *KeycloakTokens) Mint(ctx context.Context, id app.MachineIdentity) (stri
 	if id.ClientID == "" {
 		return "", errors.New("machine tokens: identity has no client ID")
 	}
-	assertion, err := k.clientAssertion(id.ClientID, k.now())
+	assertion, err := k.clientAssertion(ctx, id.ClientID, k.now())
 	if err != nil {
 		return "", fmt.Errorf("machine tokens: client %q: %w", id.ClientID, err)
 	}
@@ -178,10 +170,8 @@ func (k *KeycloakTokens) Mint(ctx context.Context, id app.MachineIdentity) (stri
 // clientAssertion is the RFC 7523 client authentication JWT: iss and sub are
 // the client ID and aud is the token endpoint URL, as Keycloak requires of a
 // client authenticating with a signed JWT.
-func (k *KeycloakTokens) clientAssertion(clientID string, now time.Time) (string, error) {
+func (k *KeycloakTokens) clientAssertion(ctx context.Context, clientID string, now time.Time) (string, error) {
 	jti := make([]byte, assertionIDBytes)
-	// crypto/rand.Read never returns an error; it crashes the program
-	// rather than return short.
 	_, _ = rand.Read(jti)
 	claims := jwt.Claims{
 		Issuer:   clientID,
@@ -191,7 +181,7 @@ func (k *KeycloakTokens) clientAssertion(clientID string, now time.Time) (string
 		IssuedAt: jwt.NewNumericDate(now),
 		Expiry:   jwt.NewNumericDate(now.Add(assertionLifetime)),
 	}
-	assertion, err := jwt.Signed(k.signer).Claims(claims).Serialize()
+	assertion, err := k.key.SignJWT(ctx, claims)
 	if err != nil {
 		return "", fmt.Errorf("sign client assertion: %w", err)
 	}

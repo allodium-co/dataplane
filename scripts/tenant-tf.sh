@@ -78,6 +78,7 @@ TLS_SECRET_NAME="dataplane-tls"
 
 storage_ns="tenant-$TENANT-storage"
 compute_ns="tenant-$TENANT-compute"
+issuer_ns="tenant-$TENANT-issuer"
 saved_tfvars="$REPO_ROOT/.local-tenants/$TENANT.auto.tfvars"
 
 if [ "$action" = apply ]; then
@@ -202,7 +203,7 @@ if [ "$action" = apply ]; then
   if [ -n "${KIND_NODE:-}" ]; then
     node_images="$(podman exec "$KIND_NODE" crictl images </dev/null 2>/dev/null)" \
       || die "cannot list the images in kind node $KIND_NODE: is the cluster running? (make cluster in the controlplane repo)"
-    for image in "${AGENT_IMAGE:-}" "${SPARK_IMAGE:-}" "${QUERY_LOG_IMAGE:-}"; do
+    for image in "${AGENT_IMAGE:-}" "${SPARK_IMAGE:-}" "${QUERY_LOG_IMAGE:-}" "${ISSUER_IMAGE:-}"; do
       case "$image" in localhost/*) ;; *) continue ;; esac
       repo="$image" tag=""
       if [[ "${image##*/}" == *:* ]]; then
@@ -226,6 +227,7 @@ args=(
   -var "kube_context=$KUBE_CONTEXT"
   -var "storage_namespace=$storage_ns"
   -var "compute_namespace=$compute_ns"
+  -var "issuer_namespace=$issuer_ns"
   -var "control_plane_cidrs=[]"
   -var "api_server_cidrs=$(hcl_list "$api_server_cidrs")"
   -var "object_store_cidrs=$(hcl_list "$object_store_cidrs")"
@@ -242,6 +244,9 @@ fi
 # both charts as given.
 if [ -n "${QUERY_LOG_IMAGE:-}" ]; then
   args+=(-var "query_log_image=$QUERY_LOG_IMAGE")
+fi
+if [ -n "${ISSUER_IMAGE:-}" ]; then
+  args+=(-var "issuer_image=$ISSUER_IMAGE")
 fi
 
 tf() { terraform -chdir="$TF_ROOT" "$@"; }
@@ -297,11 +302,18 @@ case "$action" in
       live_agent_image="$(kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" get deployment/agent \
         --ignore-not-found -o jsonpath='{.spec.template.spec.containers[?(@.name=="agent")].image}')"
     fi
+    live_issuer_image=""
+    if [ -n "${ISSUER_IMAGE:-}" ]; then
+      live_issuer_image="$(kubectl --context "$KUBE_CONTEXT" -n "$issuer_ns" get deployment/issuer \
+        --ignore-not-found -o jsonpath='{.spec.template.spec.containers[?(@.name=="issuer")].image}')"
+    fi
     apply_crds
     # TF_WORKSPACE pins this run to the tenant's state even if another run
     # selects a different workspace meanwhile.
     TF_WORKSPACE="$TENANT" tf apply "${args[@]}"
     KUBE_CONTEXT="$KUBE_CONTEXT" NAMESPACE="$compute_ns" DOMAIN="$domain" \
+      SECRET_NAME="$TLS_SECRET_NAME" bash "$REPO_ROOT/scripts/local-dataplane-cert.sh"
+    KUBE_CONTEXT="$KUBE_CONTEXT" NAMESPACE="$issuer_ns" DOMAIN="$domain" \
       SECRET_NAME="$TLS_SECRET_NAME" bash "$REPO_ROOT/scripts/local-dataplane-cert.sh"
     # An unchanged agent ref means Helm rolled nothing, yet a local build may
     # have been rebuilt under the same tag (a -dirty tag names a tree, not a
@@ -318,7 +330,12 @@ case "$action" in
         kubectl --context "$KUBE_CONTEXT" -n "$compute_ns" rollout status "$workload" --timeout=5m
       done
     fi
-    echo "==> Tenant $TENANT is up. Namespaces: $storage_ns, $compute_ns"
+    if [[ "${ISSUER_IMAGE:-}" == localhost/* && "$live_issuer_image" == "$ISSUER_IMAGE" ]]; then
+      echo "==> $ISSUER_IMAGE already deployed; restarting deployment/issuer to pick up a rebuild under the same tag"
+      kubectl --context "$KUBE_CONTEXT" -n "$issuer_ns" rollout restart deployment/issuer
+      kubectl --context "$KUBE_CONTEXT" -n "$issuer_ns" rollout status deployment/issuer --timeout=5m
+    fi
+    echo "==> Tenant $TENANT is up. Namespaces: $storage_ns, $compute_ns, $issuer_ns"
     ;;
   destroy)
     # Never the CRDs: deleting them deletes every tenant's ClusterSpecs.

@@ -290,6 +290,7 @@ jobs:
             SPARK_IMAGE="ghcr.io/allodium-co/dataplane/spark-connect@sha256:2222222222222222222222222222222222222222222222222222222222222222" \
             MARIMO_IMAGE="ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333" \
             QUERY_LOG_IMAGE="ghcr.io/allodium-co/dataplane/query-log@sha256:4444444444444444444444444444444444444444444444444444444444444444" \
+            ISSUER_IMAGE="ghcr.io/allodium-co/dataplane/issuer@sha256:5555555555555555555555555555555555555555555555555555555555555555" \
             scripts/publish-charts.sh --package-only "$pkg"
           for u in deployments/common/*/; do
             name="$(basename "$u")"
@@ -340,6 +341,20 @@ jobs:
             helm template ci "$storage_chart" -f deployments/common/allodium-dataplane-storage/ci/render-values.yaml --set "$o" >"$rend/refuse.yaml"
             if GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$rend/refuse.yaml"; then
               echo "::error::scripts/check-digest-pins.sh passed a storage render with --set ${o}" >&2
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+          issuer_chart="$pkg/allodium-dataplane-issuer-0.0.0-ci.tgz"
+          issuer_refuse=(
+            "image=ghcr.io/allodium-co/dataplane/issuer:0.1.0"
+          )
+          for o in "${issuer_refuse[@]}"; do
+            echo "::group::check-digest-pins refuses issuer --set ${o}"
+            helm template ci "$issuer_chart" -f deployments/common/allodium-dataplane-issuer/ci/render-values.yaml --set "$o" >"$rend/refuse.yaml"
+            if GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$rend/refuse.yaml"; then
+              echo "::error::scripts/check-digest-pins.sh passed an issuer render with --set ${o}" >&2
               exit 1
             fi
             echo "::endgroup::"
@@ -580,6 +595,30 @@ jobs:
         with:
           scan-type: image
           image-ref: allodium-query-log:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
+
+      - name: Build issuer image (no push)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/issuer/Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-issuer:scan
+          cache-from: type=gha,scope=issuer
+          cache-to: type=gha,mode=max,scope=issuer
+
+      - name: Scan issuer image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-issuer:scan
           scanners: vuln
           severity: HIGH,CRITICAL
           ignore-unfixed: true

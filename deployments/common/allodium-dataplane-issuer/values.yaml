@@ -1,0 +1,72 @@
+# Parent data-plane domain, e.g. lakehouse.acme.internal. When set, the chart
+# renders the exact-host Ingress for login.<domain> and configures ISSUER_URL
+# as https://login.<domain>.
+domain: ""
+
+# Exact browser origin of the workspace UI, e.g. https://acme.app.allodium.io.
+# Admitted by CORS on /oauth/token and /.well-known/openid-configuration only.
+workspaceOrigin: ""
+
+replicas: 1
+
+# Full image reference for the issuer binary (repository@sha256:<digest> or
+# repository:tag). Empty falls back to ghcr.io/allodium-co/dataplane/issuer
+# tagged with this chart's appVersion; the release pipeline stamps the digest
+# built from the tag here.
+image: ""
+imagePullPolicy: IfNotPresent
+
+# Pull secrets for private image mirrors.
+imagePullSecrets: []
+
+# ES256 (P-256) signing key custody. When existingSecret is empty, the chart
+# generates a P-256 key once in-cluster via Helm lookup + genPrivateKey and
+# stores it in Secret/issuer-signing-key under active.pem, keeping all private
+# key material out of Terraform state. Supply existingSecret to manage the
+# Secret externally (e.g. External Secrets Operator or manual key rotation with
+# active.pem plus *.pub.pem overlap keys).
+signingKey:
+  existingSecret: ""
+  activeKeyFile: "active.pem"
+
+# How often the issuer polls the mounted signing-key directory for rotations.
+keyReloadInterval: "15s"
+
+# Public exact-host Ingress for https://login.<domain>. Never exposes the
+# internal HTTPS JWKS endpoint (:8443).
+ingress:
+  className: nginx
+  annotations: {}
+
+# TLS for the public login.<domain> Ingress. Mandatory whenever domain is set:
+# provide either secretName (an existing kubernetes.io/tls Secret in this
+# namespace) or certManager.issuerName.
+tls:
+  secretName: ""
+  certManager:
+    issuerKind: ClusterIssuer
+    issuerName: ""
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+networkPolicy:
+  enabled: true
+  # Namespaces whose data-plane verifiers may fetch /jwks.json on TCP 8443.
+  computeNamespace: allodium-dataplane-compute
+  storageNamespace: allodium-dataplane-storage
+  # Namespace of the ingress controller serving login.<domain>.
+  ingressController:
+    namespace: ingress-nginx
+  # Cluster DNS pods the issuer may send lookups to.
+  dns:
+    namespace: kube-system
+    podLabels:
+      - k8s-app: kube-dns
+    cidrs: []
+    ports:
+      - 53

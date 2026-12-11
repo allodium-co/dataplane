@@ -54,7 +54,7 @@ esac
 CLUSTER_NAME=${CLUSTER_NAME:-allodium}
 NODE="$CLUSTER_NAME-control-plane"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE_REPOS='^localhost/(allodium-agent|spark-connect|allodium-marimo|allodium-query-log)$'
+IMAGE_REPOS='^localhost/(allodium-agent|spark-connect|allodium-marimo|allodium-query-log|allodium-issuer)$'
 WORKLOAD_KINDS=pods,deployments,statefulsets,daemonsets,replicasets,jobs,cronjobs
 
 if ! command -v podman >/dev/null 2>&1; then

@@ -22,7 +22,7 @@ TRIVY_VERSION="${TRIVY_VERSION:-0.77.0}"
 TRIVY_IMAGE="${TRIVY_IMAGE:-ghcr.io/aquasecurity/trivy:${TRIVY_VERSION}}"
 TRIVY_CACHE_VOLUME="${TRIVY_CACHE_VOLUME:-trivy-cache}"
 TRIVY_IGNOREFILE="${TRIVY_IGNOREFILE:-$REPO_ROOT/.trivyignore.yaml}"
-read -r -a IMAGES <<< "${SCAN_IMAGES:-agent spark-connect marimo query-log}"
+read -r -a IMAGES <<< "${SCAN_IMAGES:-agent spark-connect marimo query-log issuer}"
 
 if [ -n "${CONTAINER_CLI:-}" ]; then
   CLI="$CONTAINER_CLI"
@@ -106,8 +106,13 @@ for img in "${IMAGES[@]}"; do
       ctx="."
       ignorefile=""
       ;;
+    issuer)
+      df="${DOCKERFILE:-images/issuer/Dockerfile}"
+      ctx="."
+      ignorefile=""
+      ;;
     *)
-      echo "ERROR: unknown image '$img' (want: agent, spark-connect, marimo, query-log)" >&2
+      echo "ERROR: unknown image '$img' (want: agent, spark-connect, marimo, query-log, issuer)" >&2
       exit 2
       ;;
   esac

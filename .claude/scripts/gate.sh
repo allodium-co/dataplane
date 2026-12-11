@@ -195,6 +195,7 @@ run_helm() {
       SPARK_IMAGE="ghcr.io/allodium-co/dataplane/spark-connect@sha256:2222222222222222222222222222222222222222222222222222222222222222" \
       MARIMO_IMAGE="ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333" \
       QUERY_LOG_IMAGE="ghcr.io/allodium-co/dataplane/query-log@sha256:4444444444444444444444444444444444444444444444444444444444444444" \
+      ISSUER_IMAGE="ghcr.io/allodium-co/dataplane/issuer@sha256:5555555555555555555555555555555555555555555555555555555555555555" \
       scripts/publish-charts.sh --package-only "$pkg" >/dev/null; then
     local chart
     for u in deployments/common/*/; do
@@ -253,6 +254,20 @@ run_helm() {
         fail "helm template packaged storage (--set $o)"
       elif GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$out"; then
         fail "check-digest-pins passed storage --set $o"
+      fi
+    done
+
+    local issuer_refuse=(
+      "image=ghcr.io/allodium-co/dataplane/issuer:0.1.0"
+    )
+    chart="$pkg/allodium-dataplane-issuer-0.0.0-ci.tgz"
+    for o in "${issuer_refuse[@]}"; do
+      step "check-digest-pins refuses issuer --set $o"
+      out="$rend/pin-refuse.yaml"
+      if ! helm template gate "$chart" -f deployments/common/allodium-dataplane-issuer/ci/render-values.yaml --set "$o" >"$out"; then
+        fail "helm template packaged issuer (--set $o)"
+      elif GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$out"; then
+        fail "check-digest-pins passed issuer --set $o"
       fi
     done
   else

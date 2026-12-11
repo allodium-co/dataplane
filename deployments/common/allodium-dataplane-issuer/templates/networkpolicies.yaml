@@ -1,0 +1,126 @@
+{{- if .Values.networkPolicy.enabled -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $ingressNs := ($np.ingressController | default dict).namespace | default "ingress-nginx" -}}
+{{- $computeNs := $np.computeNamespace | default "" | toString | trim -}}
+{{- $storageNs := $np.storageNamespace | default "" | toString | trim -}}
+# 1. Default-deny all egress in issuer_namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+---
+# 2. Default-deny all ingress in issuer_namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+# 3. Allow DNS egress to the cluster DNS servers only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-dns-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- include "allodium-dataplane-issuer.dnsEgress" . | nindent 4 }}
+---
+# 4. Admit the ingress controller to the public HTTP port (:8080) only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-public-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ingressNs }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- if or $computeNs $storageNs }}
+---
+# 5. Admit only the data-plane verifiers (gateway, Polaris, Trino coordinators,
+#    Spark Connect drivers in compute_namespace; query-log reader in
+#    storage_namespace) to the internal HTTPS JWKS port (:8443).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-jwks-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- if $computeNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $computeNs }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: allodium-gateway
+              app.kubernetes.io/component: gateway
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $computeNs }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: polaris
+              app.kubernetes.io/component: server
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $computeNs }}
+          podSelector:
+            matchLabels:
+              app: trino-warehouse
+              role: coordinator
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $computeNs }}
+          podSelector:
+            matchLabels:
+              app: spark-cluster
+            matchExpressions:
+              - key: cluster-id
+                operator: Exists
+        {{- end }}
+        {{- if $storageNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $storageNs }}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: query-log
+              app.kubernetes.io/component: reader
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 8443
+{{- end }}
+{{- end }}
