@@ -93,10 +93,11 @@
 # `make verify-lockdown` in the controlplane repo.
 #
 # Usage: scripts/verify-egress-lockdown.sh <tenant-name>
-#        STORAGE_NS=<ns> COMPUTE_NS=<ns> scripts/verify-egress-lockdown.sh
+#        STORAGE_NS=<ns> COMPUTE_NS=<ns> [ISSUER_NS=<ns>] scripts/verify-egress-lockdown.sh
 #        make verify-egress-lockdown TENANT=acme
 #
-# Namespaces default to tenant-<name>-storage and tenant-<name>-compute.
+# Namespaces default to tenant-<name>-storage, tenant-<name>-compute and
+# tenant-<name>-issuer.
 # The object store's host and port come from S3_ENDPOINT:
 #   set -a; . ~/.config/allodium/s3/<tenant>.env; set +a
 # REQUIRE_APISERVER_POLICIES decides whether a missing apiserver-egress policy
@@ -118,6 +119,7 @@ case "${REQUIRE_APISERVER_POLICIES:-}" in
 esac
 STORAGE_NS="${STORAGE_NS:-tenant-${TENANT}-storage}"
 COMPUTE_NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
+ISSUER_NS="${ISSUER_NS:-${TENANT:+tenant-${TENANT}-issuer}}"
 
 if [ -z "${S3_ENDPOINT:-}" ]; then
   echo "S3_ENDPOINT is not set. Load the object store settings first:" >&2
@@ -513,12 +515,56 @@ OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
   | grep -v "^namespace/${STORAGE_NS}$" \
   | head -1 | cut -d/ -f2 || true)
 
+# In-cluster token issuer JWKS endpoint: only the five verifiers (gateway,
+# Polaris server, warehouse coordinator, Spark driver, query-log reader) may
+# reach issuer-jwks.<ISSUER_NS>.svc.cluster.local:8443.
+ISSUER=0
+ISSUER_HOST=""
+if [ -n "$ISSUER_NS" ] && kubectl get service issuer-jwks -n "$ISSUER_NS" >/dev/null 2>&1; then
+  ISSUER=1
+  ISSUER_HOST="issuer-jwks.${ISSUER_NS}.svc.cluster.local"
+  pass "in-cluster issuer found in $ISSUER_NS (${ISSUER_HOST}:8443)"
+fi
+
+# Control-plane egress target from allow-agent-gateway-egress: only the agent
+# may reach it; no compute pod and not the query-log reader may.
+CP_HOST=""
+CP_PORT=""
+CP_IS_CIDR=0
+if kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  cp_port=$(kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" \
+    -o jsonpath='{.spec.egress[0].ports[0].port}' 2>/dev/null || true)
+  cp_cidr=$(kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" \
+    -o jsonpath='{range .spec.egress[0].to[*]}{.ipBlock.cidr}{"\n"}{end}' 2>/dev/null \
+    | awk '$0 != "" && $0 !~ /:/ { sub("/[0-9]+$", ""); print; exit }' || true)
+  if [ -n "$cp_cidr" ] && [ -n "$cp_port" ]; then
+    CP_HOST="$cp_cidr"
+    CP_PORT="$cp_port"
+    CP_IS_CIDR=1
+    pass "control-plane egress target from allow-agent-gateway-egress: ${CP_HOST}:${CP_PORT} (CIDR)"
+  else
+    cp_ns=$(kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" \
+      -o jsonpath='{.spec.egress[0].to[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name}' 2>/dev/null || true)
+    if [ -n "$cp_ns" ] && [ -n "$cp_port" ] && kubectl get service ingress-nginx-controller -n "$cp_ns" >/dev/null 2>&1; then
+      CP_HOST="ingress-nginx-controller.${cp_ns}.svc.cluster.local"
+      CP_PORT="$cp_port"
+      pass "control-plane egress target from allow-agent-gateway-egress: ${CP_HOST}:${CP_PORT} (in-cluster)"
+    fi
+  fi
+fi
+
 # ── Probes ───────────────────────────────────────────────────────────────────
 section "Running probe pods in $COMPUTE_NS (object store ${S3_HOST}:${S3_PORT})"
 
-# Connection attempts the query log adds to a probe that runs anyway; empty
-# when that part isn't installed.
+# Connection attempts the query log, issuer JWKS and control-plane lockdown add
+# to probes that run anyway; empty when that part isn't installed.
 ql_any="" reader_any="" ql_agent="" reader_agent=""
+issuer_any="" issuer_agent="" issuer_gateway="" issuer_polaris=""
+issuer_coordinator="" issuer_worker="" issuer_driver="" issuer_executor=""
+issuer_tool="" issuer_storage_any="" issuer_reader=""
+cp_any="" cp_agent="" cp_gateway="" cp_polaris=""
+cp_coordinator="" cp_worker="" cp_driver="" cp_executor=""
+cp_tool="" cp_reader=""
 if [ "$QUERY_LOG" = 1 ]; then
   ql_any="
     nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_any=\$?\"
@@ -528,6 +574,33 @@ fi
 if [ "$READER" = 1 ]; then
   reader_any="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_any=\$?\""
   reader_agent="nc -w3 ${READER_HOST} 8080 >/dev/null 2>&1; echo \"reader_agent=\$?\""
+fi
+if [ "$ISSUER" = 1 ]; then
+  issuer_any="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_any=\$?\""
+  issuer_agent="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_agent=\$?\""
+  issuer_gateway="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_gateway=\$?\""
+  issuer_polaris="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_polaris=\$?\""
+  issuer_coordinator="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_coordinator=\$?\""
+  issuer_worker="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_worker=\$?\""
+  issuer_driver="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_driver=\$?\""
+  issuer_executor="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_executor=\$?\""
+  issuer_tool="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_tool=\$?\""
+  issuer_storage_any="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_storage_any=\$?\""
+  issuer_reader="nc -w3 ${ISSUER_HOST} 8443 >/dev/null 2>&1; echo \"issuer_reader=\$?\""
+fi
+if [ -n "$CP_HOST" ]; then
+  cp_any="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_any=\$?\""
+  cp_agent="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_agent=\$?\""
+  cp_gateway="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_gateway=\$?\""
+  cp_polaris="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_polaris_server=\$?\""
+  cp_coordinator="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_coordinator=\$?\""
+  cp_worker="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_worker=\$?\""
+  cp_driver="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_driver=\$?\""
+  cp_executor="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_executor=\$?\""
+  cp_reader="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_reader=\$?\""
+  if [ "$CP_IS_CIDR" = 1 ]; then
+    cp_tool="nc -w3 ${CP_HOST} ${CP_PORT} >/dev/null 2>&1; echo \"cp_tool=\$?\""
+  fi
 fi
 
 probe "$COMPUTE_NS" any "" "
@@ -540,6 +613,8 @@ probe "$COMPUTE_NS" any "" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_any=\$?\"
   ${ql_any}
   ${reader_any}
+  ${issuer_any}
+  ${cp_any}
 "
 
 # From the container's first instant: an attempt every 0.25 s for 10 s, each
@@ -564,6 +639,14 @@ if [ -n "$POLARIS_INSTANCE" ]; then
   "
 fi
 
+if [ -n "$POLARIS_INSTANCE" ] && { [ "$ISSUER" = 1 ] || [ -n "$CP_HOST" ]; }; then
+  probe "$COMPUTE_NS" polaris-server \
+    "app.kubernetes.io/name=polaris,app.kubernetes.io/instance=${POLARIS_INSTANCE},app.kubernetes.io/component=server" "
+    ${issuer_polaris}
+    ${cp_polaris}
+  "
+fi
+
 probe "$COMPUTE_NS" object-store "app=trino-warehouse" "
   nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_selected=\$?\"
 "
@@ -574,6 +657,8 @@ probe "$COMPUTE_NS" agent "app.kubernetes.io/name=allodium-agent,app.kubernetes.
   nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_agent=\$?\"
   ${ql_agent}
   ${reader_agent}
+  ${issuer_agent}
+  ${cp_agent}
 "
 
 if [ "$QUERY_LOG" = 1 ]; then
@@ -615,6 +700,8 @@ if [ -n "$GATEWAY_PG" ]; then
   probe "$COMPUTE_NS" gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
     ${reader_gateway}
     nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_gateway=\$?\"
+    ${issuer_gateway}
+    ${cp_gateway}
   "
 fi
 
@@ -629,6 +716,8 @@ probe "$COMPUTE_NS" driver "app=spark-cluster,cluster-id=egress-probe" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_driver=\$?\"
   nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_driver=\$?\"
   nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_driver=\$?\"
+  ${issuer_driver}
+  ${cp_driver}
 "
 
 probe "$COMPUTE_NS" executor "spark-role=executor" "
@@ -637,6 +726,8 @@ probe "$COMPUTE_NS" executor "spark-role=executor" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_executor=\$?\"
   nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_executor=\$?\"
   nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_executor=\$?\"
+  ${issuer_executor}
+  ${cp_executor}
 "
 
 # Who reaches the Polaris API port. The coordinator and gateway probes carry
@@ -647,14 +738,20 @@ probe "$COMPUTE_NS" executor "spark-role=executor" "
 # never takes it for a session of its own.
 probe "$COMPUTE_NS" polaris-coordinator "app=trino-warehouse,role=coordinator,warehouse-id=egress-probe" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_coordinator=\$?\"
+  ${issuer_coordinator}
+  ${cp_coordinator}
 "
 probe "$COMPUTE_NS" worker "app=trino-warehouse,role=worker,warehouse-id=egress-probe" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_worker=\$?\"
+  ${issuer_worker}
+  ${cp_worker}
 "
 probe "$COMPUTE_NS" tool "app=tool-session" "
   nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_tool=\$?\"
   nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_tool=\$?\"
   nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_tool=\$?\"
+  ${issuer_tool}
+  ${cp_tool}
 "
 if [ "$GATEWAY" = 1 ]; then
   probe "$COMPUTE_NS" polaris-gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
@@ -682,6 +779,7 @@ probe "$STORAGE_NS" storage-any "" "
   nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_storage_any=\$?\"
   ${ql_storage_any}
   ${reader_storage_any}
+  ${issuer_storage_any}
 "
 
 if [ "$PG_SETUP" = 1 ]; then
@@ -710,6 +808,8 @@ if [ -n "$READER_INSTANCE" ]; then
     "app.kubernetes.io/name=query-log,app.kubernetes.io/instance=${READER_INSTANCE},app.kubernetes.io/component=reader" "
     nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_reader=\$?\"
     nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_reader=\$?\"
+    ${issuer_reader}
+    ${cp_reader}
   "
 fi
 
@@ -831,6 +931,49 @@ if [ "$READER" = 1 ]; then
     || check_allowed pg_reader "Postgres (${PG_HOST}:5432) from query-log reader pod in $STORAGE_NS"
 else
   echo "  (skip — no query-log-reader Service in $STORAGE_NS; queryHistory.reader.enabled is false)"
+fi
+
+# ── In-cluster issuer JWKS ───────────────────────────────────────────────────
+if [ "$ISSUER" = 1 ]; then
+  section "In-cluster issuer JWKS ALLOWED (expect: zero exit)"
+  if [ "$GATEWAY" = 1 ]; then
+    check_allowed issuer_gateway "Issuer JWKS (${ISSUER_HOST}:8443) from gateway pod"
+  fi
+  [ -z "$POLARIS_INSTANCE" ] \
+    || check_allowed issuer_polaris "Issuer JWKS (${ISSUER_HOST}:8443) from Polaris server pod"
+  check_allowed issuer_coordinator "Issuer JWKS (${ISSUER_HOST}:8443) from warehouse coordinator pod"
+  check_allowed issuer_driver "Issuer JWKS (${ISSUER_HOST}:8443) from Spark driver pod"
+  [ -z "$READER_INSTANCE" ] \
+    || check_allowed issuer_reader "Issuer JWKS (${ISSUER_HOST}:8443) from query-log reader pod in $STORAGE_NS"
+
+  section "In-cluster issuer JWKS BLOCKED (expect: non-zero exit)"
+  check_blocked issuer_any "Issuer JWKS (${ISSUER_HOST}:8443) from unlabelled compute pod"
+  check_blocked issuer_agent "Issuer JWKS (${ISSUER_HOST}:8443) from agent pod"
+  check_blocked issuer_worker "Issuer JWKS (${ISSUER_HOST}:8443) from warehouse worker pod"
+  check_blocked issuer_executor "Issuer JWKS (${ISSUER_HOST}:8443) from Spark executor pod"
+  check_blocked issuer_tool "Issuer JWKS (${ISSUER_HOST}:8443) from tool session pod"
+  check_blocked issuer_storage_any "Issuer JWKS (${ISSUER_HOST}:8443) from unlabelled pod in $STORAGE_NS"
+fi
+
+# ── Control-plane egress lockdown ────────────────────────────────────────────
+if [ -n "$CP_HOST" ]; then
+  section "Control-plane egress lockdown (${CP_HOST}:${CP_PORT})"
+  check_allowed cp_agent "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from agent pod (control)"
+  check_blocked cp_any "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from unlabelled compute pod"
+  check_blocked cp_coordinator "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from warehouse coordinator pod"
+  check_blocked cp_worker "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from warehouse worker pod"
+  check_blocked cp_driver "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from Spark driver pod"
+  check_blocked cp_executor "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from Spark executor pod"
+  if [ "$GATEWAY" = 1 ]; then
+    check_blocked cp_gateway "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from gateway pod"
+  fi
+  [ -z "$POLARIS_INSTANCE" ] \
+    || check_blocked cp_polaris_server "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from Polaris server pod"
+  [ -z "$READER_INSTANCE" ] \
+    || check_blocked cp_reader "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from query-log reader pod in $STORAGE_NS"
+  if [ "$CP_IS_CIDR" = 1 ]; then
+    check_blocked cp_tool "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from tool session pod"
+  fi
 fi
 
 # ── Cross-tenant isolation ────────────────────────────────────────────────────

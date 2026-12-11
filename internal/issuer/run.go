@@ -345,7 +345,7 @@ func buildOAuthService(
 func loadRing(cfg Config, metrics *Metrics, logger *slog.Logger) (*signing.FileKeyRing, error) {
 	ring, err := signing.LoadFileKeyRing(cfg.SigningKeyDir, cfg.SigningKeyFile, func(c signing.KeySetChange) {
 		metrics.RecordKeySetChange(len(c.PublishedKIDs), time.Now())
-		logger.Info("issuer: signing key set changed",
+		logger.Warn("issuer: signing key set changed",
 			"active_kid", c.ActiveKID,
 			"published_kids", c.PublishedKIDs,
 			"added_kids", c.AddedKIDs,

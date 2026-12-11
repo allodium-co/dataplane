@@ -122,26 +122,9 @@ variable "agent_id" {
 
 # Tenant identity --------------------------------------------------------------------
 
-variable "jwt_issuer" {
-  description = "[tier-specific] Issuer of this tier's workspace access tokens; the data-plane auth gateway accepts only tokens from it. From the downloaded allodium-<workspace>.auto.tfvars file."
-  type        = string
-}
-
 variable "jwt_audience" {
   description = "[tier-specific] Audience this tier's workspace access tokens carry for the data plane. From the downloaded allodium-<workspace>.auto.tfvars file."
   type        = string
-}
-
-variable "jwks_json" {
-  description = "[tier-specific] Optional static JWKS (PUBLIC keys) of this tier's workspace realm, alongside jwks_uri, which it cannot replace. From the downloaded allodium-<workspace>.auto.tfvars file."
-  type        = string
-  default     = ""
-}
-
-variable "jwks_uri" {
-  description = "[tier-specific] Live JWKS endpoint of this tier's workspace realm; required. From the downloaded allodium-<workspace>.auto.tfvars file."
-  type        = string
-  default     = ""
 }
 
 variable "catalog_admin_group" {

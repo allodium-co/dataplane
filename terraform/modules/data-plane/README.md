@@ -7,9 +7,10 @@ control-plane credential.
 
 ## What it installs
 
-- Two namespaces: `storage_namespace` (default
-  `allodium-dataplane-storage`) and `compute_namespace` (default
-  `allodium-dataplane-compute`). They must differ. Both are labelled
+- Three namespaces: `storage_namespace` (default
+  `allodium-dataplane-storage`), `compute_namespace` (default
+  `allodium-dataplane-compute`) and `issuer_namespace` (default
+  `allodium-dataplane-issuer`). They must all differ. All three are labelled
   `allodium.io/data-plane: "true"`.
 - The `allodium-dataplane-storage` chart (Postgres) into the storage
   namespace, with a setup Job that runs on every install and upgrade to
@@ -26,12 +27,12 @@ control-plane credential.
   token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
   wildcard Ingress for `*.<dataplane_domain>` and `*.<tools_domain>`. It is
   the single entry point for browser traffic: it checks each request's
-  access token and DPoP proof against your tenant identity (`jwt_issuer`,
-  `jwt_audience`, `jwks_uri`) and routes it by hostname:
+  access token and DPoP proof against the in-cluster data-plane issuer
+  (`https://login.<dataplane_domain>`, `jwt_audience`, and its internal JWKS
+  endpoint) and routes it by hostname:
   `wh-<id>.<dataplane_domain>` to that warehouse,
   `catalog.<dataplane_domain>` to Polaris, and `t-<id>.<tools_domain>` to a
-  user's notebook. It is always installed, so the identity inputs are
-  required.
+  user's notebook. It is always installed.
 - NetworkPolicies that keep the engines behind the gateway: Trino warehouse
   coordinators admit traffic only from the gateway and from warehouse pods,
   Polaris only from the gateway, the warehouse coordinators and, while Spark
@@ -89,13 +90,15 @@ control-plane credential.
   Spark's retired key, and only the auth gateway reads it, to check that
   the object store refuses it. See "Spark or row and column rules" below.
 - Only when `control_plane_ca_bundle` is set: a Secret `control-plane-ca`
-  (key `ca.crt`) holding that CA bundle in each namespace: the compute
-  namespace's for the agent, the gateway, Polaris and the warehouses, the
-  storage namespace's for the query-log reader. Every consumer reads it once
-  at start, so after you change the bundle, restart
-  `deployment/query-log-reader` in the storage namespace and, in the compute
-  namespace, the agent, the gateway, Polaris, and any running warehouse or
-  Spark cluster (stop and start it from the workspace).
+  (key `ca.crt`) holding that CA bundle in the compute namespace for the
+  agent's gRPC connection to the control plane. The agent reads it once at
+  start, so after you change the bundle, restart the agent in the compute
+  namespace.
+- A Secret `issuer-jwks-ca` (key `ca.crt`, public CA certificate only) in both
+  the compute and storage namespaces, mirrored from the issuer namespace's
+  private CA ConfigMap. Every token verifier (the gateway, Polaris, the Trino
+  warehouses, the Spark Connect drivers, and the query-log reader) trusts only
+  this private CA when fetching the issuer's key set.
 - Only when `tool_gateway_ca_bundle` is set: a ConfigMap `tool-gateway-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
   read-only into the tool containers only. A ConfigMap, not a Secret: it
@@ -200,9 +203,7 @@ module "data_plane" {
   workspace_id           = var.workspace_id
   enrollment_token       = var.enrollment_token
 
-  jwt_issuer   = var.jwt_issuer
   jwt_audience = var.jwt_audience
-  jwks_uri     = var.jwks_uri
 
   dataplane_domain = "lakehouse.acme.internal"
   tools_domain     = "lakehouse.acme-tools.internal"
@@ -301,13 +302,11 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `object_store_cidrs` | CIDR(s) the `s3_endpoint` host resolves to, each address as `/32` (IPv4) or `/128` (IPv6), or your provider's published ranges. At least one entry. See "Egress" below. |
 | `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and every storage upgrade logs in with it, so changing it later fails the upgrade: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
-| `control_plane_cidrs` | CIDR(s) of the control plane's public endpoints: what `control_plane_endpoint`'s DNS name and the `jwks_uri` (Keycloak) host resolve to. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
+| `control_plane_cidrs` | CIDR(s) of the control plane's gRPC endpoint (`control_plane_endpoint`). Only the reconciler agent may reach these CIDRs; no compute workload or token verifier does. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
 | `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job, Spark Connect drivers and the auth gateway (to check warehouse identity tokens) may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
-| `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
-| `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
-| `jwks_uri` | The HTTPS JWKS endpoint the access tokens are signed with, fetched live so key rotation needs no redeploy (see "Egress"). Required: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. `jwks_json`, a static JWKS document (RFC 7517, PUBLIC keys only), may be set alongside it but cannot replace it. |
+| `jwt_audience` | Audience (`aud`) the access tokens minted by the in-cluster issuer must carry for this data plane. Must not be empty. |
 | `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `https://<name>.<dataplane_domain>`, on port 443 only, sign-in at `login.<dataplane_domain>` included. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
 | `tools_domain` | Parent domain your users' notebooks and other tools are served under (e.g. `lakehouse.acme-tools.internal`), under a different registrable domain from `dataplane_domain`, so the JavaScript notebook output runs is on another site from sign-in. Same format as `dataplane_domain`. A subdomain or parent of `dataplane_domain` fails the plan; equal to it is the opt-out. See "Tools domain" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
@@ -336,7 +335,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `idp_mapping` | `{}` (fail closed) | Customer-held mapping from upstream IdP groups and subjects to Allodium Polaris groups (`groups`), data-plane roles (`role_bindings.by_group`, `role_bindings.by_subject`), catalog admin subjects (`catalog_admin_subjects`), and service-account bindings (`service_accounts`). Stored in ConfigMap `issuer-idp-mapping` in `issuer_namespace`, outside the agent's Role. Validated at plan time and on issuer load/reload: Allodium group names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and cannot be `service_admin`, `ALL`, `trino-catalog-reader`, or `spark-catalog-writer`; roles must come from the data-plane role enum; and `service_accounts` keys must match `svc-<name>` and cannot grant `workspace:admin` or `catalog:admin`. |
 | `idp` | `null` | Upstream OIDC identity provider for the in-cluster issuer: `{ issuer, client_id, client_secret_ref = { name, key }, ca_bundle, preset, hosted_domain, subject_claim, username_claim, groups_claim, scopes, egress_cidrs, egress_ports, egress_proxy }`. `client_secret_ref` names an existing Secret in `issuer_namespace` (never defaulted). `preset` is `generic`, `entra`, `okta`, or `google`; `hosted_domain` is required when `preset = "google"`. Requires `egress_cidrs` or `egress_proxy` under default-deny egress. Null leaves interactive sign-in off (endpoints fail closed). |
 | `agent_id` | `""` (defaults to `workspace_id`) | Stable identifier for this agent instance; override only when running multiple agent instances against one workspace. |
-| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (`jwks_uri`) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection. It is trusted **in addition to** the system root CAs for those connections, never instead of them, so it only needs the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA). Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS. |
+| `control_plane_ca_bundle` | `""` | PEM CA certificate(s) the reconciler agent trusts for its gRPC connection to `control_plane_endpoint`. It is trusted **in addition to** the system root CAs for that connection, never instead of them, so it only needs the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA). Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS. |
 | `spark_enabled` | `false` | Whether your users may run Spark Connect clusters. A data plane runs Spark or has row and column rules, never both: while `true`, the rules API refuses to create a rule. Setting it to `false` stops every running Spark cluster, losing its running jobs. `true` needs `spark_s3_access_key` and `spark_s3_secret_key`. See "Spark or row and column rules" below. |
 | `spark_s3_access_key` | `""` | Spark's own access key ID, with read and write access to the bucket. Required when `spark_enabled` is `true`, and must differ from `s3_access_key`. With `spark_enabled = false`, a key set here is Spark's retired key: rules are refused until the object store refuses it. Sensitive. |
 | `spark_s3_secret_key` | `""` | Secret access key for `spark_s3_access_key`. Set both or neither. Sensitive. |
@@ -381,21 +380,20 @@ No secret or credential value is exposed as an output.
 
 ## Egress
 
-The data plane runs default-deny egress. The agent is allowed to dial out
-only to the CIDR(s) in `control_plane_cidrs` — the IP block your
+The data plane runs default-deny egress. Only the agent is allowed to dial out
+to the CIDR(s) in `control_plane_cidrs` — the IP block your
 `control_plane_endpoint` DNS name resolves to (its ingress / load-balancer).
-The coordinators of the Trino warehouses the agent runs, the Spark Connect
-drivers, Polaris and the auth gateway, and in the storage namespace the
-query-log reader, may also reach those
-same CIDR(s), on the same port, to fetch the JWKS from the control plane's
-Keycloak; workers stay blocked. If the `jwks_uri`
-host resolves to a different address than `control_plane_endpoint`, add its
-CIDR to `control_plane_cidrs` too. Because the NetworkPolicy this module
-configures is CIDR-only, not FQDN-based, an incorrect or stale CIDR here
-silently blocks the agent from ever registering, or fails every
-authenticated query. Leaving `control_plane_cidrs` empty falls back to an
-in-cluster namespace selector, which only works when the control plane runs
-in the same cluster — never in a real cross-cluster install.
+No compute pod and not the query-log reader may reach the control plane.
+Instead, the five token verifiers — the auth gateway, Polaris, Trino warehouse
+coordinators, Spark Connect drivers and the query-log reader — fetch the
+signing key set solely from the in-cluster issuer (`issuer-jwks` in
+`issuer_namespace` on TCP 8443), authenticated with the issuer's private CA
+(`issuer-jwks-ca`); workers, executors, tool pods and the agent stay blocked
+from it. Because the NetworkPolicy this module configures for the agent is
+CIDR-only, not FQDN-based, an incorrect or stale CIDR in `control_plane_cidrs`
+silently blocks the agent from ever registering. Leaving `control_plane_cidrs`
+empty falls back to an in-cluster namespace selector, which only works when the
+control plane runs in the same cluster — never in a real cross-cluster install.
 
 The Polaris server, the Trino warehouse pods and, while Spark is on, the
 Spark Connect drivers and executors may reach the object store, and only at
@@ -753,10 +751,9 @@ it. You can, with either of:
   `spark-role: executor` (Spark executors) in `compute_namespace`, and
   allows them DNS to your DNS pods only for names under your cluster domain
   (`*.cluster.local` by default) and the exact host names those pods need:
-  your object store's (`s3_endpoint`'s host); for Spark drivers, the
-  `jwks_uri` host; and for notebooks, the gateway's names, when
-  `tool_gateway_address` is empty or names a host outside the cluster
-  domain. List exact names, never a wildcard under a domain someone else
+  your object store's (`s3_endpoint`'s host); and for notebooks, the gateway's
+  names, when `tool_gateway_address` is empty or names a host outside the
+  cluster domain. List exact names, never a wildcard under a domain someone else
   answers for. Watch the lookups these pods make before you narrow them: a
   name you leave out fails every connection that needs it. As we read
   Cilium's documentation, a DNS rule filters names only when no other rule
@@ -889,9 +886,10 @@ Postgres.
 Browsers read the history back through the auth gateway from the query-log
 reader, `deployment/query-log-reader` in the storage namespace, beside
 Postgres. It connects as a role that may only read, and checks every
-request's access token against the same issuer, audience and `jwks_uri` as
-the gateway. Only the gateway may reach it, and it may reach only Postgres,
-DNS and the `jwks_uri` host (at `control_plane_cidrs`). It runs in the
+request's access token against the same in-cluster issuer, audience and
+internal JWKS endpoint as the gateway. Only the gateway may reach it, and it
+may reach only Postgres, DNS and the in-cluster issuer (`issuer-jwks` in
+`issuer_namespace`, TCP 8443). It runs in the
 storage namespace so the compute namespace, where the agent and your users'
 code run, holds only the insert-only role's credential, never one that can
 read the history.

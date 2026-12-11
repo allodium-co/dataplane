@@ -557,11 +557,14 @@ jwks := json.unmarshal(response.raw_body) if {
 	response.status_code == 200
 }
 
-# The CA bundle that signs the JWKS endpoint's certificate, when one is
-# configured; otherwise OPA trusts the system roots.
+# The private CA that signs the in-cluster issuer's JWKS endpoint certificate.
+# Setting tls_use_system_certs to false prevents falling back to system roots.
 default jwks_ca := {}
 
-jwks_ca := {"tls_ca_cert_file": data.identity.caFile} if {
+jwks_ca := {
+	"tls_ca_cert_file": data.identity.caFile,
+	"tls_use_system_certs": false,
+} if {
 	is_string(data.identity.caFile)
 	data.identity.caFile != ""
 }

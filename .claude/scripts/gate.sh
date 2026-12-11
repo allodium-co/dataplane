@@ -304,17 +304,10 @@ run_tf() {
   export TF_PLUGIN_CACHE_DIR="${TF_PLUGIN_CACHE_DIR:-$HOME/.terraform.d/plugin-cache}"
   mkdir -p "$TF_PLUGIN_CACHE_DIR"
 
-  # The module must refuse a jwks_json holding secret key material at plan
-  # time, without printing it. Plans a throwaway root in its own temp dir.
-  # Same as ci.yml.
-  step "check-jwks-refusal"
-  scripts/check-jwks-refusal.sh || fail "check-jwks-refusal"
-
   # The module must enforce every idp_mapping validation rule at plan time.
   # Same as ci.yml.
   step "check-idp-mapping-validation"
   scripts/check-idp-mapping-validation.sh || fail "check-idp-mapping-validation"
-
   while IFS= read -r dir; do
     rel="${dir#"$tmp"/terraform/}"
     skip=""

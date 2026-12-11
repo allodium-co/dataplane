@@ -29,6 +29,14 @@ var systemCertPool = x509.SystemCertPool
 // The agent's control-plane dial has its own copy of this logic rather than
 // sharing a package: the query-log service builds from this package, and it
 // shares no package with the agent.
+func privateOnly(pemBundle []byte) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemBundle) {
+		return nil, errNoCertificates
+	}
+	return pool, nil
+}
+
 func systemPlus(pemBundle []byte) (*x509.CertPool, error) {
 	pool, err := systemCertPool()
 	if err != nil {

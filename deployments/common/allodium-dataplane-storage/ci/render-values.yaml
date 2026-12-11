@@ -13,17 +13,18 @@ allodium-dataplane-postgres:
     passwordSecret: polaris-db-password
   networkPolicy:
     clientNamespace: render-check-compute
+    issuerNamespace: render-check-issuer
   queryHistory:
     writerPasswordSecret: query-log-writer-password
     readerPasswordSecret: query-log-reader-password
     maintainerPasswordSecret: query-log-maintainer-password
     reader:
       enabled: true
-      issuer: https://keycloak.example.com/realms/render-check
+      issuer: https://login.lakehouse.example.com
       audience: dataplane-render-check
-      jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+      jwksUri: https://issuer-jwks.render-check-issuer.svc.cluster.local:8443/jwks.json
       caSecretRef:
-        name: control-plane-ca
+        name: issuer-jwks-ca
         key: ca.crt
   accessRules:
     verifierPasswordSecret: access-rules-verifier-password

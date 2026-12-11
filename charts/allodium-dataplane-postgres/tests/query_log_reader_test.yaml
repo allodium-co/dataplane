@@ -264,12 +264,12 @@ tests:
       - failedTemplate:
           errorPattern: queryHistory.readerPasswordChecksum must be the lowercase hex SHA-256 of the role's password
 
-  # --- Control-plane CA ----------------------------------------------------------
+  # --- Issuer private CA ---------------------------------------------------------
 
   - it: trusts the configured CA for the JWKS fetch, projecting only its key
     set:
       <<: *base
-      queryHistory.reader.caSecretRef.name: control-plane-ca
+      queryHistory.reader.caSecretRef.name: issuer-jwks-ca
       queryHistory.reader.caSecretRef.key: bundle.pem
     documentSelector:
       path: kind
@@ -279,19 +279,19 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: QUERY_LOG_JWKS_CA_FILE
-            value: /etc/query-log/control-plane-ca/bundle.pem
+            value: /etc/query-log/issuer-jwks-ca/bundle.pem
       - equal:
           path: spec.template.spec.containers[0].volumeMounts
           value:
-            - name: control-plane-ca
-              mountPath: /etc/query-log/control-plane-ca
+            - name: issuer-jwks-ca
+              mountPath: /etc/query-log/issuer-jwks-ca
               readOnly: true
       - equal:
           path: spec.template.spec.volumes
           value:
-            - name: control-plane-ca
+            - name: issuer-jwks-ca
               secret:
-                secretName: control-plane-ca
+                secretName: issuer-jwks-ca
                 items:
                   - key: bundle.pem
                     path: bundle.pem
@@ -299,7 +299,7 @@ tests:
   - it: defaults the CA key to ca.crt
     set:
       <<: *base
-      queryHistory.reader.caSecretRef.name: control-plane-ca
+      queryHistory.reader.caSecretRef.name: issuer-jwks-ca
     documentSelector:
       path: kind
       value: Deployment
@@ -308,7 +308,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: QUERY_LOG_JWKS_CA_FILE
-            value: /etc/query-log/control-plane-ca/ca.crt
+            value: /etc/query-log/issuer-jwks-ca/ca.crt
 
   - it: mounts no CA and sets no CA file without a CA Secret
     set: *base

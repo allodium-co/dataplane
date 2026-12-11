@@ -301,7 +301,7 @@ tests:
       - failedTemplate:
           errorPattern: networkPolicy.gatewayPodLabels is empty
 
-  - it: lets the reader reach exactly DNS, Postgres here and the control plane
+  - it: lets the reader reach exactly DNS, Postgres here and the in-cluster issuer on 8443
     set: *readerOn
     documentSelector:
       path: metadata.name
@@ -343,10 +343,13 @@ tests:
             - to:
                 - namespaceSelector:
                     matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
+                      kubernetes.io/metadata.name: allodium-dataplane-issuer
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-issuer
               ports:
                 - protocol: TCP
-                  port: 443
+                  port: 8443
 
   - it: resolves names at the configured DNS pods, with the compute chart's shape
     set:
@@ -412,15 +415,10 @@ tests:
       - failedTemplate:
           errorPattern: networkPolicy.dns.ports is empty
 
-  - it: reaches the control plane at its CIDRs when they are set
-    # The compute chart's controlPlane semantics: cidrs set, ipBlocks on the
-    # port, and no namespace.
+  - it: reaches the in-cluster issuer in a custom issuerNamespace on TCP 8443 only
     set:
       <<: *readerOn
-      networkPolicy.controlPlane.cidrs:
-        - 203.0.113.0/24
-        - 198.51.100.7/32
-      networkPolicy.controlPlane.port: 8443
+      networkPolicy.issuerNamespace: tenant-a-issuer
     documentSelector:
       path: metadata.name
       value: query-log-reader-egress
@@ -429,10 +427,12 @@ tests:
           path: spec.egress[2]
           value:
             to:
-              - ipBlock:
-                  cidr: 203.0.113.0/24
-              - ipBlock:
-                  cidr: 198.51.100.7/32
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: tenant-a-issuer
+                podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: allodium-issuer
             ports:
               - protocol: TCP
                 port: 8443
@@ -440,20 +440,13 @@ tests:
           path: spec.egress
           count: 3
 
-  - it: reaches a co-located control plane in the namespace given
+  - it: fails to render when issuerNamespace is empty
     set:
       <<: *readerOn
-      networkPolicy.controlPlane.namespace: edge-ingress
-    documentSelector:
-      path: metadata.name
-      value: query-log-reader-egress
+      networkPolicy.issuerNamespace: ""
     asserts:
-      - equal:
-          path: spec.egress[2].to
-          value:
-            - namespaceSelector:
-                matchLabels:
-                  kubernetes.io/metadata.name: edge-ingress
+      - failedTemplate:
+          errorPattern: networkPolicy.issuerNamespace is required
 
   - it: renders exactly the Postgres policy and the reader's three when enabled
     set: *readerOn

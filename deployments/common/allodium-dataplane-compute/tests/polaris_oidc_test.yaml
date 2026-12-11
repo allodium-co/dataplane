@@ -11,9 +11,9 @@ set: &live
   allodium-agent.enabled: true
   allodium-agent.compute.jwt.issuer: https://idp.acme.internal/realms/acme
   allodium-agent.compute.jwt.audience: dataplane-acme
-  allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
-  allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
-  allodium-agent.controlPlaneTlsCaBundleSecretRef.key: bundle.pem
+  allodium-agent.compute.jwt.jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+  allodium-agent.compute.jwt.jwksCaSecretRef.name: issuer-jwks-ca
+  allodium-agent.compute.jwt.jwksCaSecretRef.key: bundle.pem
   allodium-agent.gatewayDomain: lakehouse.acme.internal
   allodium-agent.gatewayWorkspaceOrigin: https://acme.app.allodium.io
   gateway.domain: lakehouse.acme.internal
@@ -22,8 +22,8 @@ set: &live
   polaris.oidc.enabled: true
   polaris.oidc.issuer: https://idp.acme.internal/realms/acme
   polaris.oidc.audience: dataplane-acme
-  polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
-  polaris.oidc.caSecretRef.name: controlplane-ca
+  polaris.oidc.jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+  polaris.oidc.caSecretRef.name: issuer-jwks-ca
   polaris.oidc.caSecretRef.key: bundle.pem
   polaris.identitySync.principal.enabled: true
 tests:
@@ -54,12 +54,12 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: QUARKUS_OIDC_JWKS_PATH
-            value: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+            value: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
-            value: /etc/pki/tls/certs/ca-bundle.crt,/etc/polaris/oidc-ca/bundle.pem
+            value: /etc/polaris/oidc-ca/bundle.pem
       - contains:
           path: spec.template.spec.volumes
           content:
@@ -78,7 +78,7 @@ tests:
   - it: accepts no CA on either side, for publicly trusted certificates
     set:
       <<: *live
-      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: ""
+      allodium-agent.compute.jwt.jwksCaSecretRef.name: ""
       polaris.oidc.caSecretRef.name: ""
     template: templates/gateway-valkey.yaml
     asserts:
@@ -128,7 +128,7 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts:
       - failedTemplate:
-          errorPattern: "polaris.oidc.caSecretRef.name .* must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.name"
+          errorPattern: "polaris.oidc.caSecretRef.name .* must equal allodium-agent.compute.jwt.jwksCaSecretRef.name"
 
   - it: fails when only the agent has a CA Secret
     set:
@@ -146,7 +146,7 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts:
       - failedTemplate:
-          errorPattern: "polaris.oidc.caSecretRef.key \"ca.crt\" must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.key \"bundle.pem\""
+          errorPattern: "polaris.oidc.caSecretRef.key \"ca.crt\" must equal allodium-agent.compute.jwt.jwksCaSecretRef.key \"bundle.pem\""
 
   # --- Static JWKS -------------------------------------------------------------
   # Warehouses read the catalog as each querying user, and Polaris can verify

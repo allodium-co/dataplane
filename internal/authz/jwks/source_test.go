@@ -1,6 +1,7 @@
 package jwks
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -9,6 +10,7 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"encoding/pem"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -567,5 +569,76 @@ func TestNewHTTPClient(t *testing.T) {
 
 	if _, err := NewHTTPClient([]byte("not a certificate")); err == nil {
 		t.Fatal("a bundle without PEM certificates must be rejected")
+	}
+}
+
+func TestKeySetChangeLogsWarnAndIncrementsMetrics(t *testing.T) {
+	k := newTestKeys(t)
+	p := newIDP(t, `{"keys":[`+k.ec+`]}`)
+	clk := newClock()
+	s, err := NewLive(p.srv.URL, p.srv.Client(), clk.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.KeySetChanges() != 0 {
+		t.Fatalf("initial fetch counted as change: %d", s.KeySetChanges())
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("initial fetch logged warn: %s", logs.String())
+	}
+
+	clk.Advance(cacheTTL + time.Second)
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.KeySetChanges() != 0 || logs.Len() != 0 {
+		t.Fatalf("unchanged refetch logged or counted: count=%d logs=%s", s.KeySetChanges(), logs.String())
+	}
+
+	p.set(http.StatusOK, `{"keys":[`+k.ec+`,`+k.rsa+`]}`)
+	clk.Advance(cacheTTL + time.Second)
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.KeySetChanges() != 1 {
+		t.Fatalf("KeySetChanges = %d, want 1", s.KeySetChanges())
+	}
+	if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "added_kids=[rsa]") {
+		t.Fatalf("expected WARN log naming added kid rsa, got: %s", logs.String())
+	}
+
+	logs.Reset()
+	p.set(http.StatusOK, `{"keys":[`+k.rsa+`]}`)
+	clk.Advance(cacheTTL + time.Second)
+	if _, err := s.KeySet(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.KeySetChanges() != 2 {
+		t.Fatalf("KeySetChanges = %d, want 2", s.KeySetChanges())
+	}
+	if !strings.Contains(logs.String(), "removed_kids=[ec]") {
+		t.Fatalf("expected WARN log naming removed kid ec, got: %s", logs.String())
+	}
+
+	var prom bytes.Buffer
+	s.WriteMetrics(&prom, "allodium_authz_jwks")
+	got := prom.String()
+	for _, want := range []string{
+		"allodium_authz_jwks_keyset_changes_total 2\n",
+		"allodium_authz_jwks_keys 1\n",
+		"allodium_authz_jwks_last_change_timestamp_seconds ",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("metrics missing %q:\n%s", want, got)
+		}
 	}
 }

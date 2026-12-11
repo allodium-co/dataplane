@@ -65,7 +65,8 @@ func TestHealthHandlers(t *testing.T) {
 		{name: "ready", path: "/readyz", ready: true, wantStatus: http.StatusOK},
 		{name: "keys not ready", path: "/readyz", ready: false, wantStatus: http.StatusServiceUnavailable},
 		{name: "valkey down", path: "/readyz", ready: true, pingErr: errors.New("down"), wantStatus: http.StatusServiceUnavailable},
-		{name: "unknown path", path: "/metrics", ready: true, wantStatus: http.StatusNotFound},
+		{name: "metrics", path: "/metrics", ready: true, wantStatus: http.StatusOK},
+		{name: "unknown path", path: "/unknown", ready: true, wantStatus: http.StatusNotFound},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

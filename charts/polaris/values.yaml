@@ -207,11 +207,11 @@ oidc:
   # and again when a token arrives signed with an unknown key.
   jwksUri: ""
   # Optional: a Secret holding a PEM CA bundle for the jwksUri fetch, for an
-  # issuer whose TLS certificate is not publicly trusted. When name is set,
-  # Polaris trusts this bundle in addition to the image's system CAs for that
-  # fetch. Only `key` is mounted from the Secret. Polaris reads it at start-up,
-  # so a rotated CA takes effect on the next pod restart. Leave name empty to
-  # use the JVM's default trust store.
+  # issuer whose TLS certificate is signed by a private CA. When name is set,
+  # Polaris trusts ONLY this bundle (no system CAs) for that fetch. Only `key`
+  # is mounted from the Secret. Polaris reads it at start-up, so a rotated CA
+  # takes effect on the next pod restart. Leave name empty to use the JVM's
+  # default trust store.
   caSecretRef:
     name: ""
     key: ca.crt

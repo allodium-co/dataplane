@@ -396,15 +396,16 @@ tests:
           path: metadata.name
           value: allow-polaris-jwks-egress
 
-  - it: lets the Polaris server fetch a live JWKS from the control plane's endpoints
+  - it: lets the Polaris server fetch a live JWKS only from the in-cluster issuer on TCP 8443
     release:
       name: dp
     set:
-      allodium-agent.compute.jwt.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      allodium-agent.compute.jwt.jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
       polaris.oidc.enabled: true
-      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.issuer: https://login.acme.internal
       polaris.oidc.audience: dataplane-acme
-      polaris.oidc.jwksUri: https://idp.acme.internal/realms/acme/protocol/openid-connect/certs
+      polaris.oidc.jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+      networkPolicy.issuerNamespace: tenant-acme-issuer
       networkPolicy.controlPlane.cidrs:
         - 203.0.113.10/32
     documentSelector:
@@ -426,19 +427,23 @@ tests:
           path: spec.egress
           value:
             - to:
-                - ipBlock:
-                    cidr: 203.0.113.10/32
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: tenant-acme-issuer
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-issuer
               ports:
                 - protocol: TCP
-                  port: 443
+                  port: 8443
 
-  - it: falls back to the control-plane namespace for the Polaris JWKS fetch when no CIDRs are set
+  - it: uses the default issuerNamespace for Polaris JWKS egress when not overridden
     set:
-      allodium-agent.compute.jwt.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+      allodium-agent.compute.jwt.jwksUri: https://issuer-jwks.allodium-dataplane-issuer.svc.cluster.local:8443/jwks.json
       polaris.oidc.enabled: true
-      polaris.oidc.issuer: https://idp.acme.internal/realms/acme
+      polaris.oidc.issuer: https://login.acme.internal
       polaris.oidc.audience: dataplane-acme
-      polaris.oidc.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+      polaris.oidc.jwksUri: https://issuer-jwks.allodium-dataplane-issuer.svc.cluster.local:8443/jwks.json
     documentSelector:
       path: metadata.name
       value: allow-polaris-jwks-egress
@@ -449,7 +454,10 @@ tests:
             - to:
                 - namespaceSelector:
                     matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
+                      kubernetes.io/metadata.name: allodium-dataplane-issuer
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-issuer
               ports:
                 - protocol: TCP
-                  port: 443
+                  port: 8443

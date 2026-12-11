@@ -341,15 +341,18 @@ func read(ctx context.Context, listen string, cfg readConfig) error {
 // liveKeys is the issuer's key set, fetched from the jwks_uri and cached
 // the way the gateway's own verifier does.
 func liveKeys(cfg readConfig) (*jwks.Source, error) {
-	var caPEM []byte
-	if cfg.caFile != "" {
-		b, err := os.ReadFile(cfg.caFile)
+	if cfg.caFile == "" {
+		client, err := jwks.NewHTTPClient(nil)
 		if err != nil {
-			return nil, fmt.Errorf("jwks CA bundle: %w", err)
+			return nil, err
 		}
-		caPEM = b
+		return jwks.NewLive(cfg.jwksURI, client, nil)
 	}
-	client, err := jwks.NewHTTPClient(caPEM)
+	caPEM, err := os.ReadFile(cfg.caFile)
+	if err != nil {
+		return nil, fmt.Errorf("jwks CA bundle: %w", err)
+	}
+	client, err := jwks.NewPrivateCAHTTPClient(caPEM)
 	if err != nil {
 		return nil, err
 	}

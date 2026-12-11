@@ -98,26 +98,9 @@ variable "agent_id" {
   default     = ""
 }
 
-variable "jwt_issuer" {
-  description = "Issuer of your users' access tokens; the data-plane auth gateway accepts only tokens from it (from your downloaded allodium-<workspace>.auto.tfvars)"
-  type        = string
-}
-
 variable "jwt_audience" {
   description = "Audience your users' access tokens carry for this data plane (from your downloaded allodium-<workspace>.auto.tfvars)"
   type        = string
-}
-
-variable "jwks_json" {
-  description = "Optional static JWKS (PUBLIC keys) alongside jwks_uri, which it cannot replace (from your downloaded allodium-<workspace>.auto.tfvars)"
-  type        = string
-  default     = ""
-}
-
-variable "jwks_uri" {
-  description = "Live JWKS endpoint the tokens' signing keys are fetched from; required (from your downloaded allodium-<workspace>.auto.tfvars)"
-  type        = string
-  default     = ""
 }
 
 variable "catalog_admin_group" {

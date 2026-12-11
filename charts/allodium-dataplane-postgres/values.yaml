@@ -33,8 +33,8 @@ service:
 # query-log service, the auth gateway (for the access-rule store), this
 # chart's own setup and retention Jobs, and the query-log reader while it is
 # enabled (templates/networkpolicy.yaml). The reader admits only the compute
-# namespace's gateway and reaches only DNS, Postgres and the control plane's
-# JWKS endpoint.
+# namespace's gateway and reaches only DNS, Postgres and the in-cluster
+# data-plane issuer's HTTPS JWKS endpoint on TCP 8443.
 networkPolicy:
   # Namespace Polaris, the query-log service and the gateway run in: the
   # allodium-dataplane-compute install.
@@ -56,16 +56,11 @@ networkPolicy:
   gatewayPodLabels:
     app.kubernetes.io/name: allodium-gateway
     app.kubernetes.io/component: gateway
-  # Where the query-log reader fetches the token signing keys: the control
-  # plane's public endpoint, as in the compute chart's
-  # networkPolicy.controlPlane, and set the same way. cidrs set allows those
-  # CIDRs on port (cross-cluster); NetworkPolicy is CIDR-only, so they must
-  # cover what the JWKS host resolves to. Empty allows the namespace
-  # namespace on port instead, for a control plane in the same cluster.
-  controlPlane:
-    cidrs: []
-    port: 443
-    namespace: ingress-nginx
+  # Namespace of the in-cluster data-plane issuer (allodium-dataplane-issuer).
+  # The query-log reader's egress opens TCP 8443 to pods carrying
+  # app.kubernetes.io/name: allodium-issuer in this namespace and nowhere else
+  # outside Postgres and cluster DNS.
+  issuerNamespace: allodium-dataplane-issuer
   # The cluster DNS pods, the query-log reader's only DNS destination, with
   # the compute chart's networkPolicy.dns semantics; set both the same. Each
   # podLabels entry is a peer of namespace AND that label set, so no other
@@ -200,9 +195,9 @@ queryHistory:
     issuer: ""
     audience: ""
     jwksUri: ""
-    # Optional Secret in this namespace holding the CA that signed the JWKS
-    # endpoint's certificate, under key, trusted in addition to the system
-    # roots. Empty name: the system roots only.
+    # Secret in this namespace holding the in-cluster issuer's private CA
+    # certificate (issuer-jwks-ca, key ca.crt), trusted exclusively for the
+    # JWKS fetch with no system-CA fallback.
     caSecretRef:
       name: ""
       key: ca.crt

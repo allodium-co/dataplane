@@ -213,7 +213,7 @@ tests:
             name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
             value: "PRINCIPAL_ROLE:$0"
 
-  - it: trusts the system CAs plus the CA Secret for the jwksUri fetch, projecting only its key
+  - it: trusts only the private CA Secret for the jwksUri fetch (no system-CA fallback), projecting only its key
     set:
       oidc.enabled: true
       oidc.issuer: https://idp.example.com/realms/acme
@@ -253,7 +253,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
-            value: "/etc/pki/tls/certs/ca-bundle.crt,/etc/polaris/oidc-ca/bundle.pem"
+            value: "/etc/polaris/oidc-ca/bundle.pem"
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -277,7 +277,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
-            value: "/etc/pki/tls/certs/ca-bundle.crt,/etc/polaris/oidc-ca/ca.crt"
+            value: "/etc/polaris/oidc-ca/ca.crt"
 
   - it: fails the render when enabled without an issuer
     set:

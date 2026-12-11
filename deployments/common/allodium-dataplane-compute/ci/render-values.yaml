@@ -37,9 +37,12 @@ allodium-agent:
     key: ca.crt
   compute:
     jwt:
-      issuer: https://keycloak.example.com/realms/render-check
+      issuer: https://login.lakehouse.example.com
       audience: dataplane-render-check
-      jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+      jwksUri: https://issuer-jwks.render-check-issuer.svc.cluster.local:8443/jwks.json
+      jwksCaSecretRef:
+        name: issuer-jwks-ca
+        key: ca.crt
     vendedCredentials: true
     spark:
       enabled: false
@@ -64,11 +67,11 @@ polaris:
       enabled: true
   oidc:
     enabled: true
-    issuer: https://keycloak.example.com/realms/render-check
+    issuer: https://login.lakehouse.example.com
     audience: dataplane-render-check
-    jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+    jwksUri: https://issuer-jwks.render-check-issuer.svc.cluster.local:8443/jwks.json
     caSecretRef:
-      name: control-plane-ca
+      name: issuer-jwks-ca
       key: ca.crt
   persistence:
     type: relational-jdbc
@@ -79,6 +82,9 @@ polaris:
     enabled: true
     host: postgres.render-check-storage.svc.cluster.local
     port: 5432
+
+networkPolicy:
+  issuerNamespace: render-check-issuer
 
 queryLog:
   service:

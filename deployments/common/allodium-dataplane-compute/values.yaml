@@ -10,7 +10,7 @@ polaris:
   # render fails unless polaris.oidc matches it:
   #   allodium-agent.compute.jwt.jwksUri must be set, and oidc.enabled true
   #   with oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's
-  #   and oidc.caSecretRef equal to allodium-agent.controlPlaneTlsCaBundleSecretRef.
+  #   and oidc.caSecretRef equal to allodium-agent.compute.jwt.jwksCaSecretRef.
   #   Warehouses read the catalog as each querying user, so Polaris must verify
   #   every user's token, and it can only fetch keys from a URL: a static
   #   jwksJson may accompany jwksUri but cannot replace it.
@@ -133,7 +133,8 @@ networkPolicy:
     ports:
       - 6443
       - 443
-  # Egress allowance for the Agent to dial the control-plane Agent Gateway (gRPC).
+  # Egress allowance for the Agent (and ONLY the Agent) to dial the
+  # control-plane Agent Gateway (gRPC).
   # Two shapes, selected by whether cidrs is set:
   #   cidrs EMPTY  -> LOCAL co-located harness: the agent dials
   #                   controlPlaneUrl through the control plane's gRPC
@@ -151,16 +152,20 @@ networkPolicy:
   #                   the CP ingress/LB CIDR(s) here (mirrors apiServer.cidrs above);
   #                   the in-cluster namespace selector no longer applies. Without
   #                   this, default-deny-egress silently blocks the agent from ever
-  #                   registering — a failure co-location cannot surface (af9z.33).
-  # The same destination also covers the control plane's Keycloak: when
-  # allodium-agent.compute.jwt.jwksUri is set, warehouse coordinators, Spark
-  # Connect drivers, the auth gateway and the Polaris server may reach it here
-  # to fetch the JWKS (templates/networkpolicies.yaml #9, #9b, #9c, #9d), so
-  # in production cidrs must include the CIDR the JWKS host resolves to as well.
+  #                   registering — a failure co-location cannot surface.
+  # Verifiers (gateway, Polaris, Trino coordinators, Spark drivers) do NOT use
+  # controlPlane egress: they fetch JWKS from the in-cluster issuer in
+  # issuerNamespace on TCP 8443 instead.
   controlPlane:
     cidrs: []
     port: 443
     namespace: ingress-nginx
+  # Namespace of the in-cluster data-plane issuer (allodium-dataplane-issuer).
+  # With the lockdown on and a live JWKS URI configured, only the four compute
+  # verifiers (Trino coordinators, Spark Connect drivers, the auth gateway and
+  # the Polaris server) may reach pods carrying app.kubernetes.io/name:
+  # allodium-issuer in this namespace on TCP 8443.
+  issuerNamespace: allodium-dataplane-issuer
   # Namespace of the ingress controller that serves the gateway's wildcard
   # Ingress, the only Ingress in this release. With the lockdown on, the
   # gateway admits ingress from this namespace only

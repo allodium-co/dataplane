@@ -134,14 +134,11 @@ spec:
           port: 8080
 ---
 # Let the reader reach only what it needs: the cluster DNS pods
-# (networkPolicy.dns), to resolve Postgres and the JWKS host, and no other
-# pod in their namespace; Postgres in this namespace, on 5432; and the control
-# plane's public endpoint (networkPolicy.controlPlane), where it fetches the
-# token signing keys. The fetch is a GET of public keys; nothing the query
-# history holds is sent. NetworkPolicy is CIDR-only, not FQDN-based: in
-# production networkPolicy.controlPlane.cidrs must list the CIDR the
-# jwksUri host resolves to, or the fetch is blocked and the reader refuses
-# every request.
+# (networkPolicy.dns), to resolve Postgres and the issuer JWKS Service, and no
+# other pod in their namespace; Postgres in this namespace, on 5432; and the
+# in-cluster data-plane issuer in networkPolicy.issuerNamespace on TCP 8443,
+# where it fetches the token signing keys over HTTPS with the private CA.
+# The reader has no egress to the control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -162,5 +159,5 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
-    {{- include "allodium-dataplane-postgres.controlPlaneEgress" . | nindent 4 }}
+    {{- include "allodium-dataplane-postgres.issuerJwksEgress" . | nindent 4 }}
 {{- end }}

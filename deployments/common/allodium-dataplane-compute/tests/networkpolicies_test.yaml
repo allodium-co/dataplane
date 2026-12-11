@@ -61,9 +61,9 @@ tests:
           value:
             - Egress
 
-  - it: falls back to the control-plane namespace on 443 when no CIDRs are set
+  - it: allows coordinators to reach only the in-cluster issuer on TCP 8443 by default
     set:
-      allodium-agent.compute.jwt.jwksUri: https://keycloak.localhost/realms/acme/protocol/openid-connect/certs
+      allodium-agent.compute.jwt.jwksUri: https://issuer-jwks.allodium-dataplane-issuer.svc.cluster.local:8443/jwks.json
     documentSelector:
       path: metadata.name
       value: allow-warehouse-jwks-egress
@@ -74,18 +74,22 @@ tests:
             - to:
                 - namespaceSelector:
                     matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
+                      kubernetes.io/metadata.name: allodium-dataplane-issuer
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-issuer
               ports:
                 - protocol: TCP
-                  port: 443
+                  port: 8443
 
-  - it: allows only the control-plane CIDRs and port when CIDRs are set
+  - it: follows a custom issuerNamespace and never grants control-plane CIDRs to coordinators
     set:
-      allodium-agent.compute.jwt.jwksUri: https://keycloak.acme.internal/realms/acme/protocol/openid-connect/certs
+      allodium-agent.compute.jwt.jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+      networkPolicy.issuerNamespace: tenant-acme-issuer
       networkPolicy.controlPlane.cidrs:
         - 203.0.113.10/32
         - 198.51.100.0/24
-      networkPolicy.controlPlane.port: 8443
+      networkPolicy.controlPlane.port: 443
     documentSelector:
       path: metadata.name
       value: allow-warehouse-jwks-egress
@@ -94,10 +98,12 @@ tests:
           path: spec.egress
           value:
             - to:
-                - ipBlock:
-                    cidr: 203.0.113.10/32
-                - ipBlock:
-                    cidr: 198.51.100.0/24
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: tenant-acme-issuer
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-issuer
               ports:
                 - protocol: TCP
                   port: 8443

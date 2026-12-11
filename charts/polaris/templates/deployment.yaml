@@ -2,11 +2,6 @@
 {{- $oidcCA := $oidc.caSecretRef | default dict }}
 {{- /* Where the jwksUri CA bundle is mounted; a directory, see the volume. */}}
 {{- $oidcCADir := "/etc/polaris/oidc-ca" }}
-{{- /*
-  The image's own system trust bundle (apache/polaris is built on UBI), listed
-  before the mounted bundle so the jwksUri fetch trusts both.
-*/}}
-{{- $systemCABundle := "/etc/pki/tls/certs/ca-bundle.crt" }}
 {{- if $oidc.enabled }}
 {{- /*
   Fail the render, not the pod: with any of these missing Polaris either
@@ -259,15 +254,13 @@ spec:
               value: "PRINCIPAL_ROLE:$0"
             {{- if $oidcCA.name }}
             # A named Quarkus TLS configuration used only by the OIDC client,
-            # so the private CA is trusted for the jwksUri fetch and nothing
-            # else. A trust store replaces the JVM defaults rather than adding
-            # to them, so it lists the system roots too: a bundle that misses
-            # a public CA, or a later rotation to one, must not cut Polaris
-            # off from the keys. Hostname verification is pinned on.
+            # trusting exclusively the mounted private CA for the in-cluster
+            # issuer's jwksUri fetch with no system-CA fallback. Hostname
+            # verification is pinned on.
             - name: QUARKUS_OIDC_TLS_TLS_CONFIGURATION_NAME
               value: "oidc"
             - name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
-              value: {{ printf "%s,%s/%s" $systemCABundle $oidcCADir ($oidcCA.key | default "ca.crt") | quote }}
+              value: {{ printf "%s/%s" $oidcCADir ($oidcCA.key | default "ca.crt") | quote }}
             - name: QUARKUS_TLS_OIDC_HOSTNAME_VERIFICATION_ALGORITHM
               value: "HTTPS"
             {{- end }}

@@ -39,8 +39,8 @@ terraform apply -var-file=dev.tfvars
 ```
 
 As with the customer example, `allodium-<workspace>.auto.tfvars` (workspace identity —
-`control_plane_endpoint`, `workspace_id`, `enrollment_token`, and the tenant identity
-`jwt_issuer`, `jwt_audience`, `jwks_uri` (and optionally `jwks_json`)) is auto-loaded by Terraform
+`control_plane_endpoint`, `workspace_id`, `enrollment_token`, and
+`jwt_audience`) is auto-loaded by Terraform
 alongside the tier's own tfvars file; it is downloaded per-tier from the accounts portal,
 not hand-edited.
 
@@ -89,7 +89,7 @@ short version:
 | `postgres_password` | yes | per-tier credential |
 | `postgres_storage_size` | yes | dev runs smaller; uat sizes closer to prd |
 | `control_plane_endpoint`, `workspace_id`, `enrollment_token` | yes | one workspace per tier, issued via that tier's `*.auto.tfvars` |
-| `jwt_issuer`, `jwt_audience`, `jwks_uri` (and optionally `jwks_json`) | yes | each tier's workspace has its own tenant identity, issued in the same `*.auto.tfvars`; required, because the auth gateway verifies every browser request against it |
+| `jwt_audience` | yes | each tier's workspace has its own audience, issued in the same `*.auto.tfvars`; the in-cluster issuer mints tokens for it and every verifier checks it |
 | `catalog_admin_group` | yes | deprecated and optional, removed in a later release: catalog administrators are the holders of the `catalog:admin` role, granted in the accounts app. Until then a tier may still name an IdP group in its own tfvars |
 | `control_plane_cidrs` | yes | each tier's control plane resolves to a different address |
 | `api_server_cidrs` | yes | each tier's cluster has its own API server endpoints |

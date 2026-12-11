@@ -213,7 +213,7 @@ func TestWarehouse_OPAData(t *testing.T) {
 		}}},
 		{name: "uri with CA", cfg: withCA(authURICfg()), wantCA: true, want: map[string]any{"identity": map[string]any{
 			"issuer": issuer, "audience": audience, "jwksUri": authTestJWKSURI,
-			"caFile": "/etc/trino/control-plane-ca/ca-bundle.pem",
+			"caFile": "/etc/trino/issuer-jwks-ca/ca.crt",
 		}}},
 	}
 	for _, tt := range tests {
@@ -243,8 +243,8 @@ func TestWarehouse_OPAData(t *testing.T) {
 			}
 
 			coord := podContainers(t, e.buildWhCoordDeployment(w, pre, pre+"-config", auth))
-			trinoCA := findNamed(coord[0]["volumeMounts"].([]map[string]any), jwksCAMergedVolumeName)
-			opaCA := findNamed(coord[1]["volumeMounts"].([]map[string]any), jwksCAMergedVolumeName)
+			trinoCA := findNamed(coord[0]["volumeMounts"].([]map[string]any), jwksCAVolumeName)
+			opaCA := findNamed(coord[1]["volumeMounts"].([]map[string]any), jwksCAVolumeName)
 			if (opaCA != nil) != tt.wantCA || !reflect.DeepEqual(opaCA, trinoCA) {
 				t.Errorf("opa CA mount = %v, trino CA mount = %v; want both %v", opaCA, trinoCA, map[bool]string{true: "present and equal", false: "absent"}[tt.wantCA])
 			}

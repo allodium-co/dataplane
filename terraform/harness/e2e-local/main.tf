@@ -83,10 +83,7 @@ module "data_plane" {
   enrollment_token        = var.enrollment_token
   agent_id                = var.agent_id
 
-  jwt_issuer   = var.jwt_issuer
   jwt_audience = var.jwt_audience
-  jwks_json    = var.jwks_json
-  jwks_uri     = var.jwks_uri
   require_auth = var.require_auth
 
   catalog_admin_group = var.catalog_admin_group
