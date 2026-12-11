@@ -133,6 +133,24 @@ setup:
     limits:
       memory: 128Mi
 
+# --- Role password Secrets ---
+# A pre-install/pre-upgrade hook Job (templates/role-secrets-job.yaml) creates
+# the five role password Secrets inside the cluster when they do not yet exist
+# and leaves existing ones untouched, so generated passwords stay out of
+# Terraform state. Secrets created by the Job are not owned by the Helm
+# release, so they survive `helm uninstall` (just as the Postgres PVC does)
+# and are reused on reinstall.
+#
+# The Job runs as its own narrowly-scoped ServiceAccount in this namespace
+# (templates/role-secrets-rbac.yaml), never as the agent. With
+# mirrorToClientNamespace=true, it also mirrors only the three Secrets the
+# compute namespace connects with (polaris, query_log_writer,
+# access_rules_verifier) into networkPolicy.clientNamespace; the reader and
+# maintainer Secrets never leave this namespace.
+roleSecrets:
+  create: true
+  mirrorToClientNamespace: false
+
 # --- Polaris database role ---
 # Polaris connects as this role rather than as database.adminUser, so its
 # server cannot reach any database but its own. The setup Job creates the
@@ -142,7 +160,8 @@ setup:
 polaris:
   role: polaris
   database: polaris_db
-  # Secret (key: password) in this namespace, created outside the chart. The
+  # Secret (key: password) in this namespace; created in-cluster when missing
+  # if roleSecrets.create is true, otherwise created outside the chart. The
   # compute install needs a copy with the same password for Polaris.
   passwordSecret: polaris-db-secret
 
@@ -157,7 +176,8 @@ queryHistory:
   # When the retention CronJob runs (the controller's time zone). Daily, so a
   # missed run is caught up the next day long before a month boundary matters.
   retentionSchedule: "17 3 * * *"
-  # Secrets (key: password) in this namespace, created outside the chart; the
+  # Secrets (key: password) in this namespace; created in-cluster when missing
+  # if roleSecrets.create is true, otherwise created outside the chart. The
   # setup Job sets each role's password from them. The writer is the
   # INSERT-only role the query-log service connects as (its Secret is copied
   # to the compute namespace), the reader may only SELECT, and the maintainer
@@ -203,10 +223,10 @@ queryHistory:
 # history, but never write, change or delete a history row. Postgres admits
 # the gateway's pods (networkPolicy.gatewayPodLabels) for it.
 accessRules:
-  # Secret (key: password) in this namespace, created outside the chart; the
-  # setup Job sets access_rules_verifier's password from it, on every
-  # install and upgrade, so the Secret must exist before either. The compute
-  # install needs a copy with the same password for the gateway
-  # (gateway.rules.passwordSecret there). Never empty: the setup Job fails
-  # to render without it.
+  # Secret (key: password) in this namespace; created in-cluster when missing
+  # if roleSecrets.create is true, otherwise created outside the chart. The
+  # setup Job sets access_rules_verifier's password from it, on every install
+  # and upgrade. The compute install needs a copy with the same password for
+  # the gateway (gateway.rules.passwordSecret there). Never empty: the setup
+  # Job fails to render without it.
   verifierPasswordSecret: access-rules-verifier

@@ -64,11 +64,17 @@ control-plane credential.
 - A Kubernetes Secret holding the one-time enrollment token the agent uses to
   register with your control-plane workspace.
 - Generated passwords for the Postgres roles Polaris, the query log and the
-  gateway's access-rule store connect as, each in a Secret (key
-  `password`): `polaris-db-secret`, `query-log-writer` and
-  `access-rules-verifier` in both namespaces, `query-log-reader` and
-  `query-log-maintainer` in the storage namespace only. The admin password
-  (`postgres_password`) is only in the storage namespace.
+  gateway's access-rule store connect as, each created once inside the cluster
+  by the storage chart's pre-install/pre-upgrade hook (using its own
+  narrowly-scoped ServiceAccount `postgres-role-secrets` in the storage
+  namespace, never in Terraform state), each in a Secret (key `password`):
+  `polaris-db-password`, `query-log-writer-password` and
+  `access-rules-verifier-password` in both namespaces,
+  `query-log-reader-password` and `query-log-maintainer-password` in the
+  storage namespace only. Those Secrets are kept across upgrades and Helm
+  uninstalls (like the Postgres PVC) and deleted when the namespaces are
+  destroyed. The admin password (`postgres_password`) is only in the storage
+  namespace.
 - A Secret `object-store-credentials` in the compute namespace holding
   `s3_access_key` and `s3_secret_key`. Polaris reads them from it, and so
   does Trino in `catalog_only` mode; Spark never does. See "Storage
@@ -922,31 +928,28 @@ check, running as `query_log_maintainer`, so `query_log_writer` stays
 insert-only. Once retention has dropped a query's partition, a late copy of
 it would be stored again.
 
-**Rotating a password.** Each role's password is a `random_password` in the
-module, kept in Terraform state. Replace it and apply:
+**Rotating a password.** Each role's password is generated inside the cluster
+and never enters Terraform state. To rotate one, delete its Secret in the
+storage namespace (`polaris-db-password`, `query-log-writer-password`,
+`query-log-reader-password`, `query-log-maintainer-password` or
+`access-rules-verifier-password`), upgrade the storage release (for example
+with `helm upgrade --reuse-values` or `terraform apply -replace='module.data_plane.helm_release.pl_storage'` — or on the next chart upgrade), and restart the workload that reads it at start:
 
 ```bash
-terraform apply -replace='module.data_plane.random_password.query_log_writer'
+kubectl -n <storage-namespace> delete secret query-log-writer-password
+helm upgrade allodium-dataplane-storage ... --reuse-values
+kubectl -n <compute-namespace> rollout restart deployment/query-log
 ```
 
-with `data_plane` your module block's name and the last part one of
-`polaris`, `query_log_writer`, `query_log_reader`, `query_log_maintainer` or
-`access_rules_verifier`.
-The apply updates the Secrets, upgrades the storage release, whose setup
-Job sets the new password on the role, and rolls the pods that connect as
-that role, and only those. Polaris (for `polaris`) and the query-log
-service (for the writer) roll after the setup Job has run, so they come up
-on a password the role already has. The query-log reader (for the reader)
-is part of the storage release and rolls during its upgrade, before the
-setup Job: history reads fail for the few seconds until the setup Job
-finishes. The retention CronJob picks up the maintainer's on its next run. The
-gateway doesn't roll for `access_rules_verifier`: it reads that password on
-every new connection to the rule store, and picks up the new one once the
-kubelet updates its mounted Secret, a minute or so after the setup Job;
-until then only its new connections to the store fail, and with them some
-rules requests.
-Each of those pods carries a SHA-256 of its role's password as an
-annotation, which is what rolls it; never the password itself.
+The storage release's pre-upgrade hook creates a fresh password in the storage
+Secret and syncs the matching Secret in the compute namespace (for `polaris`,
+`query_log_writer` and `access_rules_verifier`), and its post-upgrade setup
+Job sets the new password on the Postgres role. Restart `deployment/polaris`
+for `polaris-db-password`, `deployment/query-log` for
+`query-log-writer-password`, or `deployment/query-log-reader` in the storage
+namespace for `query-log-reader-password`. The retention CronJob picks up
+`query-log-maintainer-password` on its next run, and the gateway reads
+`access-rules-verifier-password` on every new connection without a restart.
 
 ### Alerting on dropped events
 

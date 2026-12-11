@@ -183,3 +183,44 @@ every port, so either fails the render instead.
       port: {{ . }}
     {{- end }}
 {{- end -}}
+
+{{/*
+Validated role Secret configuration as YAML: all (all 5 role Secrets in this
+namespace), shared (only the 3 mirrored into clientNamespace: polaris, writer
+and access-rule verifier), mirror (bool) and clientNamespace. Refuses empty or
+duplicate Secret names, or mirroring into the release namespace itself.
+*/}}
+{{- define "allodium-dataplane-postgres.roleSecretsConfig" -}}
+{{- $rs := .Values.roleSecrets | default dict -}}
+{{- $polaris := required "polaris.passwordSecret is required" (.Values.polaris | default dict).passwordSecret | toString | trim -}}
+{{- $writer := required "queryHistory.writerPasswordSecret is required" (.Values.queryHistory | default dict).writerPasswordSecret | toString | trim -}}
+{{- $reader := required "queryHistory.readerPasswordSecret is required" (.Values.queryHistory | default dict).readerPasswordSecret | toString | trim -}}
+{{- $maintainer := required "queryHistory.maintainerPasswordSecret is required" (.Values.queryHistory | default dict).maintainerPasswordSecret | toString | trim -}}
+{{- $verifier := required "accessRules.verifierPasswordSecret is required" (.Values.accessRules | default dict).verifierPasswordSecret | toString | trim -}}
+{{- $all := list $polaris $writer $reader $maintainer $verifier -}}
+{{- if ne (len ($all | uniq)) (len $all) -}}
+{{- fail "allodium-dataplane-postgres: every Postgres role passwordSecret must have a distinct Secret name so roles do not share passwords." -}}
+{{- end -}}
+{{- $admin := (.Values.database | default dict).adminPasswordSecret | default "" | toString | trim -}}
+{{- if and $admin (has $admin $all) -}}
+{{- fail (printf "allodium-dataplane-postgres: role passwordSecret must not reuse database.adminPasswordSecret (%q)." $admin) -}}
+{{- end -}}
+{{- $mirror := and (kindIs "bool" $rs.mirrorToClientNamespace) $rs.mirrorToClientNamespace -}}
+{{- $clientNs := "" -}}
+{{- if $mirror -}}
+{{- $clientNs = required "networkPolicy.clientNamespace is required when roleSecrets.mirrorToClientNamespace is true" (.Values.networkPolicy | default dict).clientNamespace | toString | trim -}}
+{{- if eq $clientNs .Release.Namespace -}}
+{{- fail "allodium-dataplane-postgres: networkPolicy.clientNamespace must differ from the storage release namespace when roleSecrets.mirrorToClientNamespace is true." -}}
+{{- end -}}
+{{- end -}}
+all:
+{{- range $all }}
+  - {{ . | quote }}
+{{- end }}
+shared:
+  - {{ $polaris | quote }}
+  - {{ $writer | quote }}
+  - {{ $verifier | quote }}
+mirror: {{ $mirror }}
+clientNamespace: {{ $clientNs | quote }}
+{{- end -}}

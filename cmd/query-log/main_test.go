@@ -44,6 +44,7 @@ func TestRunUsage(t *testing.T) {
 		{"unknown command", []string{"migrate"}, exitUsage, "usage: query-log <command>"},
 		{"help", []string{"--help"}, exitOK, "usage: query-log <command>"},
 		{"serve help", []string{"serve", "--help"}, exitOK, "-listen"},
+		{"init-secrets help", []string{"init-secrets", "-h"}, exitOK, "-mirror-namespace"},
 		{"setup help", []string{"setup", "-h"}, exitOK, "-polaris-database"},
 		{"maintain help", []string{"maintain", "-h"}, exitOK, "-retention-months"},
 		{"read help", []string{"read", "-h"}, exitOK, "QUERY_LOG_JWKS_URI"},
@@ -428,5 +429,67 @@ func TestReadAsTheChartRunsIt(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("read did not exit after SIGTERM")
+	}
+}
+
+func TestInitSecretsCommand(t *testing.T) {
+	dir := t.TempDir()
+	var created []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPost:
+			created = append(created, r.URL.Path)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	caFile := filepath.Join(dir, "ca.crt")
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caFile, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("sa-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envOf(map[string]string{
+		"KUBERNETES_SERVICE_HOST": host,
+		"KUBERNETES_SERVICE_PORT": port,
+	})
+
+	args := []string{
+		"init-secrets",
+		"--namespace", "tenant-a-storage",
+		"--secrets", "polaris-db-password,query-log-reader-password",
+		"--mirror-namespace", "tenant-a-compute",
+		"--mirror-secrets", "polaris-db-password",
+		"--ca-file", caFile,
+		"--token-file", tokenFile,
+	}
+	if code := run(t.Context(), args, env, &bytes.Buffer{}); code != exitOK {
+		t.Fatalf("init-secrets: exit %d, want %d", code, exitOK)
+	}
+	if len(created) != 3 {
+		t.Errorf("created %d secrets (%v), want 3", len(created), created)
+	}
+
+	if code := run(t.Context(), args, noEnv, &bytes.Buffer{}); code != exitFailed {
+		t.Errorf("init-secrets without KUBERNETES_SERVICE_HOST: exit %d, want %d", code, exitFailed)
+	}
+	if code := run(t.Context(), []string{"init-secrets", "--namespace", "ns", "--secrets", "a", "--ca-file", filepath.Join(dir, "missing"), "--token-file", tokenFile}, env, &bytes.Buffer{}); code != exitFailed {
+		t.Errorf("init-secrets with missing CA: exit %d, want %d", code, exitFailed)
+	}
+	if code := run(t.Context(), []string{"init-secrets", "--namespace", "ns", "--ca-file", caFile, "--token-file", tokenFile}, env, &bytes.Buffer{}); code != exitFailed {
+		t.Errorf("init-secrets without --secrets: exit %d, want %d", code, exitFailed)
 	}
 }

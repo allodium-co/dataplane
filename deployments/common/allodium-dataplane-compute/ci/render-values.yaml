@@ -10,19 +10,17 @@
 # module always passes (a non-default one here), and the gateway CA ConfigMap
 # by the name the module gives it when tool_gateway_ca_bundle is set;
 # ci/agent-only-values.yaml renders the agent with both at the chart's
-# defaults (the in-cluster ingress address, no CA). It sets the checksums
-# of the polaris and query-log writer roles' passwords, which the module
-# always passes, so the render covers their pod-template annotations. It
-# sets Polaris's relational-jdbc persistence, which the module always uses,
-# so the render covers the schema Job that creates and migrates its schema.
-# It turns on the gateway-identity-sync principal, which the module always
-# does alongside the gateway, since the gateway's identity sync uses it. It
-# names the access-rule verifier's password Secret, as the module always
-# does, so the render covers the gateway's rules API and its Postgres
-# egress. It sets the Spark switch off, with no retired Spark key, as the
-# module does by default: Spark off on both the agent and Polaris's Spark
-# principal, and Spark's own key Secret by the name the module gives it. It
-# sets the checksum of Polaris's object-store key, which the module always
+# defaults (the in-cluster ingress address, no CA). It sets Polaris's
+# relational-jdbc persistence, which the module always uses, so the render
+# covers the schema Job that creates and migrates its schema. It turns on the
+# gateway-identity-sync principal, which the module always does alongside the
+# gateway, since the gateway's identity sync uses it. It names the Postgres
+# role password Secrets, as the module always does (generated inside the
+# cluster by the storage release's hook), so the render covers Polaris, the
+# query-log service and the gateway's rules API with its Postgres egress. It
+# sets the Spark switch off, with no retired Spark key, as the module does by
+# default: Spark off on both the agent and Polaris's Spark principal, and Spark's
+# own key Secret by the name the module gives it. It sets the checksum of Polaris's object-store key, which the module always
 # passes, so the render covers its pod-template annotation. It sets the
 # gateway's trusted proxy count, which the module always passes. Placeholder
 # values.
@@ -73,8 +71,7 @@ polaris:
     type: relational-jdbc
     postgres:
       host: postgres.render-check-storage.svc.cluster.local
-      passwordSecret: polaris-db-secret
-      passwordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      passwordSecret: polaris-db-password
   waitForPostgres:
     enabled: true
     host: postgres.render-check-storage.svc.cluster.local
@@ -83,7 +80,7 @@ polaris:
 queryLog:
   service:
     postgres:
-      passwordChecksum: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+      passwordSecret: query-log-writer-password
 
 gateway:
   domain: lakehouse.example.com
@@ -93,6 +90,6 @@ gateway:
   ingress:
     trustedProxyHops: 1
   rules:
-    passwordSecret: access-rules-verifier
+    passwordSecret: access-rules-verifier-password
   retiredSparkKey:
     secretName: ""

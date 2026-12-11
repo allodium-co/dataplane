@@ -111,33 +111,18 @@ locals {
     "",
   )
 
-  # Changes whenever a role password does. The storage chart's setup hook,
-  # which sets each role's password from its Secret, runs only when Helm
-  # upgrades the release, and Helm upgrades it only when its values change:
-  # without this, replacing a random_password would update the Secrets but
-  # leave the role on its old password until some unrelated upgrade. A hash,
-  # never the passwords themselves.
-  role_passwords_checksum = sha256(join("\n", [
-    random_password.polaris.result,
-    random_password.query_log_writer.result,
-    random_password.query_log_reader.result,
-    random_password.query_log_maintainer.result,
-    random_password.access_rules_verifier.result,
-  ]))
-
-  # One hash per role whose password a long-running pod holds, passed to
-  # the charts as a pod-template annotation on the Deployment that connects
-  # as that role. Those pods read the password from their Secret only at
-  # start, so replacing one random_password rolls exactly the pods that use
-  # it and no others. Hashes, never the passwords themselves. The maintainer
-  # has none: only the retention CronJob connects as it, and each run reads
-  # the Secret afresh. Nor does the access-rule verifier: the gateway reads
-  # its password file on every new connection, so the kubelet's update of
-  # the mounted Secret reaches it without a roll.
-  role_password_checksums = {
-    polaris          = sha256(random_password.polaris.result)
-    query_log_writer = sha256(random_password.query_log_writer.result)
-    query_log_reader = sha256(random_password.query_log_reader.result)
+  # Secret names for the five Postgres roles other than the admin. The storage
+  # release's pre-install/pre-upgrade hook creates each Secret once inside the
+  # cluster (leaving existing ones untouched) and mirrors only the three
+  # compute-facing Secrets (polaris, query_log_writer, access_rules_verifier)
+  # into the compute namespace. The module passes only these references, so no
+  # generated role password ever enters Terraform state.
+  role_secret_names = {
+    polaris               = "polaris-db-password"
+    query_log_writer      = "query-log-writer-password"
+    query_log_reader      = "query-log-reader-password"
+    query_log_maintainer  = "query-log-maintainer-password"
+    access_rules_verifier = "access-rules-verifier-password"
   }
 
   # The port the object-store egress rule opens: s3_endpoint's explicit port,
@@ -266,149 +251,6 @@ resource "kubernetes_secret" "agent_token" {
 
   data = {
     token = var.enrollment_token
-  }
-}
-
-# The data plane's Postgres roles other than the admin. Generated once and
-# kept in Terraform state, so every apply passes the same ones. The storage
-# chart's setup hook sets each role's password from its Secret on every
-# install and upgrade, so replacing one here rotates it. No special
-# characters: they reach JDBC and libpq settings, where some need escaping.
-resource "random_password" "polaris" {
-  length  = 32
-  special = false
-}
-
-resource "random_password" "query_log_writer" {
-  length  = 32
-  special = false
-}
-
-resource "random_password" "query_log_reader" {
-  length  = 32
-  special = false
-}
-
-resource "random_password" "query_log_maintainer" {
-  length  = 32
-  special = false
-}
-
-resource "random_password" "access_rules_verifier" {
-  length  = 32
-  special = false
-}
-
-# Polaris connects as its own role, owner of polaris_db, never as the
-# superuser. The storage release's setup hook creates that role with this
-# password and moves polaris_db to it, so this Secret changes only after the
-# storage release, whose install and upgrade wait for the hook: Polaris must
-# not restart onto a password its role does not have yet.
-resource "kubernetes_secret" "polaris_db" {
-  metadata {
-    name      = "polaris-db-secret"
-    namespace = kubernetes_namespace.pl_compute.metadata[0].name
-  }
-
-  data = {
-    password = random_password.polaris.result
-  }
-
-  depends_on = [helm_release.pl_storage]
-}
-
-# The query-log service's INSERT-only role. After the storage release for
-# the same reason as polaris_db: the service must not restart onto a
-# password the hook has not set yet.
-resource "kubernetes_secret" "query_log_writer" {
-  metadata {
-    name      = "query-log-writer"
-    namespace = kubernetes_namespace.pl_compute.metadata[0].name
-  }
-
-  data = {
-    password = random_password.query_log_writer.result
-  }
-
-  depends_on = [helm_release.pl_storage]
-}
-
-# The role the gateway's verifier connects to access_rules as, to serve the
-# rules API. After the storage release for the same reason as polaris_db:
-# the gateway reads the password on every new connection, so a Secret
-# updated before the hook has set it would fail rules requests until it
-# had.
-resource "kubernetes_secret" "access_rules_verifier" {
-  metadata {
-    name      = "access-rules-verifier"
-    namespace = kubernetes_namespace.pl_compute.metadata[0].name
-  }
-
-  data = {
-    password = random_password.access_rules_verifier.result
-  }
-
-  depends_on = [helm_release.pl_storage]
-}
-
-# The storage chart's copies of the role passwords: its setup hook sets each
-# role's password from them, its retention CronJob connects with the
-# maintainer's, and its query-log reader with the reader's. The chart references these names and never creates them.
-# They live in the storage namespace so the Jobs read no Secret across
-# namespaces. The reader and maintainer passwords have no copy in the
-# compute namespace: nothing there connects as either.
-resource "kubernetes_secret" "storage_polaris_db" {
-  metadata {
-    name      = "polaris-db-secret"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
-  }
-
-  data = {
-    password = random_password.polaris.result
-  }
-}
-
-resource "kubernetes_secret" "storage_query_log_writer" {
-  metadata {
-    name      = "query-log-writer"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
-  }
-
-  data = {
-    password = random_password.query_log_writer.result
-  }
-}
-
-resource "kubernetes_secret" "storage_query_log_reader" {
-  metadata {
-    name      = "query-log-reader"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
-  }
-
-  data = {
-    password = random_password.query_log_reader.result
-  }
-}
-
-resource "kubernetes_secret" "storage_query_log_maintainer" {
-  metadata {
-    name      = "query-log-maintainer"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
-  }
-
-  data = {
-    password = random_password.query_log_maintainer.result
-  }
-}
-
-resource "kubernetes_secret" "storage_access_rules_verifier" {
-  metadata {
-    name      = "access-rules-verifier"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
-  }
-
-  data = {
-    password = random_password.access_rules_verifier.result
   }
 }
 
@@ -559,8 +401,6 @@ resource "helm_release" "pl_storage" {
 
   values = [
     yamlencode({
-      # Read by no template; see local.role_passwords_checksum.
-      rolePasswordsChecksum = local.role_passwords_checksum
       "allodium-dataplane-postgres" = merge({
         persistence = {
           storageClassName = var.storage_class
@@ -571,6 +411,17 @@ resource "helm_release" "pl_storage" {
           adminUser     = "pgadmin"
           adminPassword = var.postgres_password
           createSecret  = true
+        }
+        # Generates missing role password Secrets inside the cluster and
+        # mirrors only the three compute-facing ones (polaris, query_log_writer,
+        # access_rules_verifier) into networkPolicy.clientNamespace, leaving
+        # existing Secrets untouched across upgrades and reinstalls.
+        roleSecrets = {
+          create                  = true
+          mirrorToClientNamespace = true
+        }
+        polaris = {
+          passwordSecret = local.role_secret_names.polaris
         }
         # The query-log reader's JWKS fetch goes to the control plane's
         # public endpoint, like the compute namespace's (see the compute
@@ -592,18 +443,11 @@ resource "helm_release" "pl_storage" {
         # runs here, beside Postgres, so the compute namespace never holds
         # its SELECT credential. It verifies tokens against the gateway's
         # identity and CA, trimmed as the compute chart trims them.
-        #
-        # The reader's password checksum rolls its pod when the reader's
-        # random_password is replaced. The reader is in this release, so it
-        # rolls during this upgrade, before the post-upgrade setup hook sets
-        # the new password on the role: until the hook has run, its new pod's
-        # connections fail and history reads error, for a few seconds. That
-        # cannot hold the upgrade up: the reader's readiness probe never
-        # touches Postgres and it connects only when a request needs it, so
-        # the rollout completes and the hook runs.
         queryHistory = {
-          retentionMonths        = var.query_history_retention_months
-          readerPasswordChecksum = local.role_password_checksums.query_log_reader
+          retentionMonths          = var.query_history_retention_months
+          writerPasswordSecret     = local.role_secret_names.query_log_writer
+          readerPasswordSecret     = local.role_secret_names.query_log_reader
+          maintainerPasswordSecret = local.role_secret_names.query_log_maintainer
           reader = {
             enabled     = true
             issuer      = trimspace(var.jwt_issuer)
@@ -614,26 +458,23 @@ resource "helm_release" "pl_storage" {
         }
         # The access-rule store's verifier role, whose password the setup
         # hook sets from this Secret on every install and upgrade; the
-        # compute release's gateway connects as it (see access_rules_verifier).
+        # compute release's gateway connects as it.
         accessRules = {
-          verifierPasswordSecret = kubernetes_secret.storage_access_rules_verifier.metadata[0].name
+          verifierPasswordSecret = local.role_secret_names.access_rules_verifier
         }
       }, local.postgres_setup_values)
     })
   ]
 
-  # The setup hook reads every role's password from these Secrets, and a
-  # missing one fails the hook and with it the install. The query-log
-  # reader mounts storage_control_plane_ca when it is set; installing before
-  # it exists would leave the pod stuck on a failed mount. Its pods pull with
-  # storage_image_pull when that is set, and can't pull before it exists.
+  # Both namespaces must exist before the storage release's pre-install hook
+  # creates the role Secrets and mirrors the three compute-facing ones into
+  # pl_compute. The query-log reader mounts storage_control_plane_ca when it
+  # is set; installing before it exists would leave the pod stuck on a failed
+  # mount. Its pods pull with storage_image_pull when that is set, and can't
+  # pull before it exists.
   depends_on = [
     kubernetes_namespace.pl_storage,
-    kubernetes_secret.storage_polaris_db,
-    kubernetes_secret.storage_query_log_writer,
-    kubernetes_secret.storage_query_log_reader,
-    kubernetes_secret.storage_query_log_maintainer,
-    kubernetes_secret.storage_access_rules_verifier,
+    kubernetes_namespace.pl_compute,
     kubernetes_secret.storage_control_plane_ca,
     kubernetes_secret.storage_image_pull,
   ]
@@ -741,14 +582,10 @@ resource "helm_release" "pl_compute" {
             port     = 5432
             database = "polaris_db"
             # Polaris's own role, which the storage chart's setup hook creates
-            # as owner of polaris_db; never the superuser.
+            # as owner of polaris_db; never the superuser. The Secret itself is
+            # generated inside the cluster by the storage release's hook.
             username       = "polaris"
-            passwordSecret = kubernetes_secret.polaris_db.metadata[0].name
-            # Rolls Polaris when its random_password is replaced. Only after
-            # the role has the new password: this release waits for
-            # pl_storage, whose upgrade completes only once its post-upgrade
-            # setup hook has set it, and so does polaris_db.
-            passwordChecksum = local.role_password_checksums.polaris
+            passwordSecret = local.role_secret_names.polaris
           }
         }
         waitForPostgres = {
@@ -933,7 +770,7 @@ resource "helm_release" "pl_compute" {
         # allow_rules_without_network_policy_enforcement is set, which is
         # for test clusters only.
         rules = {
-          passwordSecret               = kubernetes_secret.access_rules_verifier.metadata[0].name
+          passwordSecret               = local.role_secret_names.access_rules_verifier
           allowUnenforcedNetworkPolicy = var.allow_rules_without_network_policy_enforcement
         }
         # With Spark off and a Spark key still given, that key is retired:
@@ -956,15 +793,11 @@ resource "helm_release" "pl_compute" {
       #
       # The chart's query-log service stores every record in the
       # query_history database of this module's Postgres, connecting as the
-      # INSERT-only role whose password is in the query-log-writer Secret
-      # (the chart's default name). Its image is passed only when
-      # query_log_image is set. The writer's password checksum rolls the
-      # service when its random_password is replaced, and only after the
-      # role has the new password: this release waits for pl_storage, whose
-      # upgrade completes only once its post-upgrade setup hook has set it,
-      # and so does the query_log_writer Secret. Reading the history back is
-      # the storage release's query-log reader (see pl_storage), so this
-      # namespace holds no credential that can read it.
+      # INSERT-only role whose password Secret is generated inside the cluster
+      # by the storage release's hook. Its image is passed only when
+      # query_log_image is set. Reading the history back is the storage
+      # release's query-log reader (see pl_storage), so this namespace holds no
+      # credential that can read it.
       #
       # The queue's PVC takes the module's storage_class unless overridden:
       # on a cluster with no default class an unset one would leave the
@@ -975,7 +808,7 @@ resource "helm_release" "pl_compute" {
       queryLog = {
         service = merge({
           postgres = {
-            passwordChecksum = local.role_password_checksums.query_log_writer
+            passwordSecret = local.role_secret_names.query_log_writer
           }
         }, local.query_log_service_image_values)
         collector = {
@@ -1042,17 +875,14 @@ resource "helm_release" "pl_compute" {
 
   # The agent pod mounts control_plane_ca, and every tool pod the agent starts
   # mounts tool_gateway_ca, when each is set; installing before they exist
-  # would leave those pods stuck on a failed mount. The query-log service's
-  # pod likewise can't start without query_log_writer, and no pod pulling
-  # from a mirror can pull before image_pull exists. The gateway mounts
-  # access_rules_verifier optionally, but without it every rules request
-  # fails. Spark pods, and the gateway with a retired Spark key, mount
-  # spark_object_store_credentials and can't start before it exists.
+  # would leave those pods stuck on a failed mount. No pod pulling from a
+  # mirror can pull before image_pull exists. Spark pods, and the gateway with
+  # a retired Spark key, mount spark_object_store_credentials and can't start
+  # before it exists. pl_storage's hooks create and mirror the three compute
+  # Postgres role Secrets before pl_compute starts.
   depends_on = [
     helm_release.pl_storage,
     kubernetes_secret.agent_token,
-    kubernetes_secret.query_log_writer,
-    kubernetes_secret.access_rules_verifier,
     kubernetes_secret.spark_object_store_credentials,
     kubernetes_secret.control_plane_ca,
     kubernetes_config_map.tool_gateway_ca,
