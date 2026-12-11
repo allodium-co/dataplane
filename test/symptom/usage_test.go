@@ -77,7 +77,10 @@ func TestSparkClusterIsBilled(t *testing.T) {
 			usageClusterID, err, lastUsage(stream.Received()))
 	}
 
-	cpu, mem := templateRequests(t, template.Spec)
+	cpu, mem := templateBillableResources(t, template.Spec)
+	if cpu != 2 {
+		t.Fatalf("spark driver template billable CPU = %v, want 2 (DriverVCPUs limit)", cpu)
+	}
 	driver := usageLine(t, frame.Usage, "driver")
 	wantResource(t, driver, "CPU", cpu, 1)
 	wantResource(t, driver, "MEMORY", mem, 1)
@@ -318,28 +321,195 @@ func wantResource(t *testing.T, w *agentpb.WorkloadUsage, rt string, total float
 	t.Errorf("spark %s has no %s line: %+v", w.Component, rt, w.Resources)
 }
 
-// templateRequests sums the CPU (vCPU) and memory (GiB) requests of every
-// container in a pod spec.
-func templateRequests(t *testing.T, spec map[string]any) (cpu, mem float64) {
+func templateBillableResources(t *testing.T, spec map[string]any) (cpu, mem float64) {
 	t.Helper()
 	var s struct {
 		Containers []struct {
 			Resources struct {
 				Requests map[string]resource.Quantity `json:"requests"`
+				Limits   map[string]resource.Quantity `json:"limits"`
 			} `json:"resources"`
 		} `json:"containers"`
 	}
 	raw, _ := json.Marshal(spec)
 	decodeInto(t, raw, &s)
-	for _, c := range s.Containers {
-		if q, ok := c.Resources.Requests["cpu"]; ok {
-			cpu += q.AsApproximateFloat64()
-		}
-		if q, ok := c.Resources.Requests["memory"]; ok {
-			mem += q.AsApproximateFloat64() / bytesPerGiB
-		}
+	if len(s.Containers) == 0 {
+		return 0, 0
+	}
+	primary := s.Containers[0]
+	if q, ok := primary.Resources.Limits["cpu"]; ok && q.AsApproximateFloat64() > 0 {
+		cpu = q.AsApproximateFloat64()
+	} else if q, ok := primary.Resources.Requests["cpu"]; ok {
+		cpu = q.AsApproximateFloat64()
+	}
+	if q, ok := primary.Resources.Requests["memory"]; ok {
+		mem = q.AsApproximateFloat64() / bytesPerGiB
 	}
 	return cpu, mem
+}
+
+const (
+	sizedWarehouseID  = "wh-sized-1"
+	legacyWarehouseID = "wh-legacy-1"
+)
+
+func TestTrinoWarehouseReportsSizeVCPUAndEveryContainerHasCPULimit(t *testing.T) {
+	ns, sizedCoord, sizedWorker, legacyCoord := startTrinoWarehouses(t)
+	assertTrinoTemplateCPULimits(t, "sized coordinator", sizedCoord.Spec, "4")
+	assertTrinoTemplateCPULimits(t, "sized worker", sizedWorker.Spec, "8")
+	assertTrinoTemplateCPULimits(t, "legacy coordinator", legacyCoord.Spec, "2")
+
+	k8s := k8stest.Client(t)
+	ctx := timeout(t, 60*time.Second)
+	runPod(ctx, t, k8s, ns, "sized-coord", sizedCoord.Metadata.Labels, sizedCoord.Spec)
+	runPod(ctx, t, k8s, ns, "sized-worker-1", sizedWorker.Metadata.Labels, sizedWorker.Spec)
+	runPod(ctx, t, k8s, ns, "sized-worker-2", sizedWorker.Metadata.Labels, sizedWorker.Spec)
+	runPod(ctx, t, k8s, ns, "legacy-coord", legacyCoord.Metadata.Labels, legacyCoord.Spec)
+
+	cp := agentpbtest.NewFakeControlPlane(t)
+	runUsagePath(t, ns, cp)
+	stream, err := cp.Accept(ctx)
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	soon, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	frame, err := stream.WaitFor(soon, hasTrinoUsage(sizedWarehouseID, legacyWarehouseID))
+	if err != nil {
+		t.Fatalf("no usage report billed Trino warehouses within 15s: %v; last usage report: %s",
+			err, lastUsage(stream.Received()))
+	}
+
+	wantTrinoResource(t, frame.Usage, sizedWarehouseID, "coordinator", "CPU", 4, 1)
+	wantTrinoResource(t, frame.Usage, sizedWarehouseID, "coordinator", "MEMORY", 4.5, 1)
+	wantTrinoResource(t, frame.Usage, sizedWarehouseID, "worker", "CPU", 16, 2)
+	wantTrinoResource(t, frame.Usage, sizedWarehouseID, "worker", "MEMORY", 17, 2)
+	wantTrinoResource(t, frame.Usage, legacyWarehouseID, "coordinator", "CPU", 2, 1)
+	wantTrinoResource(t, frame.Usage, legacyWarehouseID, "coordinator", "MEMORY", 4.5, 1)
+	if got := frame.Usage.UnattributedPods; got != 0 {
+		t.Errorf("usage report counts %d unattributed pods, want 0", got)
+	}
+}
+
+func startTrinoWarehouses(t *testing.T) (string, podTemplate, podTemplate, podTemplate) {
+	t.Helper()
+	store, ns := newSpecStore(t)
+	ctx := timeout(t, 60*time.Second)
+	spec := &clusterspec.ClusterSpec{Warehouses: []clusterspec.WarehouseSpec{
+		{
+			ID:                sizedWarehouseID,
+			Name:              "analytics",
+			Profile:           "md",
+			HeapSizeGb:        4,
+			VCPUs:             4,
+			WorkerMode:        clusterspec.WorkerModeStatic,
+			WorkerProfile:     "lg",
+			WorkerHeapSizeGb:  8,
+			WorkerVCPUs:       8,
+			WorkerMaxReplicas: 2,
+		},
+		{
+			ID:         legacyWarehouseID,
+			Name:       "legacy",
+			Profile:    "md",
+			HeapSizeGb: 4,
+			WorkerMode: clusterspec.WorkerModeNone,
+		},
+	}}
+	if err := store.ApplySpec(ctx, spec); err != nil {
+		t.Fatalf("ApplySpec: %v", err)
+	}
+	cfg := executor.Config{
+		Namespace:                ns,
+		TrinoImage:               "trino:test",
+		CatalogName:              "lakehouse",
+		S3CredentialsSecret:      executor.S3CredentialsSecret{Name: "object-store-credentials"},
+		CatalogCredentialsSecret: executor.CatalogCredentialsSecret{Name: "polaris-catalog-credentials"},
+	}
+	exec := executor.NewWithClient(cfg, k8stest.Client(t), nil)
+	runReconciler(t, app.NewReconciler(app.ReconcilerConfig{AgentVersion: "test"}, store, exec, nil))
+
+	base := "/apis/apps/v1/namespaces/" + ns + "/deployments/"
+	sizedCoord := waitDeploymentTemplate(ctx, t, base+"trino-"+sizedWarehouseID[:8])
+	sizedWorker := waitDeploymentTemplate(ctx, t, base+"trino-"+sizedWarehouseID[:8]+"-worker")
+	legacyCoord := waitDeploymentTemplate(ctx, t, base+"trino-"+legacyWarehouseID[:8])
+	return ns, sizedCoord, sizedWorker, legacyCoord
+}
+
+func waitDeploymentTemplate(ctx context.Context, t *testing.T, path string) podTemplate {
+	t.Helper()
+	var dep struct {
+		Spec struct {
+			Template podTemplate `json:"template"`
+		} `json:"spec"`
+	}
+	decodeInto(t, waitForObject(ctx, t, k8stest.Client(t), path), &dep)
+	return dep.Spec.Template
+}
+
+func assertTrinoTemplateCPULimits(t *testing.T, what string, spec map[string]any, wantTrinoCPU string) {
+	t.Helper()
+	var s struct {
+		Containers []struct {
+			Name      string `json:"name"`
+			Resources struct {
+				Requests map[string]string `json:"requests"`
+				Limits   map[string]string `json:"limits"`
+			} `json:"resources"`
+		} `json:"containers"`
+	}
+	raw, _ := json.Marshal(spec)
+	decodeInto(t, raw, &s)
+	if len(s.Containers) == 0 {
+		t.Fatalf("%s has no containers", what)
+	}
+	for _, c := range s.Containers {
+		if c.Resources.Limits["cpu"] == "" {
+			t.Errorf("%s container %q rendered without a CPU limit", what, c.Name)
+		}
+	}
+	trino := s.Containers[0]
+	if trino.Resources.Requests["cpu"] != wantTrinoCPU || trino.Resources.Limits["cpu"] != wantTrinoCPU {
+		t.Errorf("%s trino CPU request=%q limit=%q, want %q for both",
+			what, trino.Resources.Requests["cpu"], trino.Resources.Limits["cpu"], wantTrinoCPU)
+	}
+}
+
+func hasTrinoUsage(sizedID, legacyID string) func(*agentpb.AgentMessage) bool {
+	return func(m *agentpb.AgentMessage) bool {
+		return m.Usage != nil &&
+			findTrinoUsage(m.Usage, sizedID, "coordinator") != nil &&
+			findTrinoUsage(m.Usage, sizedID, "worker") != nil &&
+			findTrinoUsage(m.Usage, legacyID, "coordinator") != nil
+	}
+}
+
+func findTrinoUsage(rep *agentpb.UsageReport, id, component string) *agentpb.WorkloadUsage {
+	for i, w := range rep.Workloads {
+		if w.WorkloadKind == "trino" && w.WorkloadID == id && w.Component == component {
+			return &rep.Workloads[i]
+		}
+	}
+	return nil
+}
+
+func wantTrinoResource(t *testing.T, rep *agentpb.UsageReport, id, component, rt string, total float64, replicas int) {
+	t.Helper()
+	w := findTrinoUsage(rep, id, component)
+	if w == nil {
+		t.Fatalf("usage report has no trino %s line for %s: %+v", component, id, rep.Workloads)
+	}
+	for _, r := range w.Resources {
+		if r.ResourceType != rt {
+			continue
+		}
+		if r.ReplicaCount != replicas || math.Abs(r.Quantity*float64(r.ReplicaCount)-total) > 1e-9 {
+			t.Errorf("trino %s/%s %s = %v x %d replicas, want %v in total over %d",
+				id, component, rt, r.Quantity, r.ReplicaCount, total, replicas)
+		}
+		return
+	}
+	t.Errorf("trino %s/%s has no %s line: %+v", id, component, rt, w.Resources)
 }
 
 // lastUsage renders the workloads of the newest usage report among frames,

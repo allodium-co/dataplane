@@ -182,6 +182,10 @@ func TestBuildScDeployment_AuthProxySidecar(t *testing.T) {
 	if mounts[0]["mountPath"] != sparkEnvoyConfigPath || mounts[0]["subPath"] != sparkEnvoyConfigKey {
 		t.Errorf("auth-proxy must mount the Envoy config at %s: %v", sparkEnvoyConfigPath, mounts[0])
 	}
+	proxyLimits := proxy["resources"].(map[string]any)["limits"].(map[string]any)
+	if proxyLimits["cpu"] != "200m" {
+		t.Errorf("auth-proxy CPU limit = %v, want 200m", proxyLimits["cpu"])
+	}
 }
 
 // TestBuildScDeployment_NoSidecarWhenUnconfigured verifies the legacy path keeps a

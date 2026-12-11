@@ -248,7 +248,7 @@ func (t *tally) addToGroup(key groupKey, p pod) {
 		t.groups[key] = g
 		t.order = append(t.order, key)
 	}
-	cpu, mem := podRequests(p)
+	cpu, mem := primaryContainerResources(p)
 	g.cpu.add(cpu, g.replicas)
 	g.mem.add(mem, g.replicas)
 	g.replicas++
@@ -433,19 +433,19 @@ func podRunningReady(p pod) bool {
 	return false
 }
 
-// podRequests sums the CPU (vCPU) and memory (GiB) resource requests across all
-// containers in the pod — sidecars included, since their requests are capacity
-// reserved for the workload just the same.
-func podRequests(p pod) (cpuVCPU, memGiB float64) {
-	for _, c := range p.Spec.Containers {
-		if v := c.Resources.Requests.CPU; v != "" {
-			cpuVCPU += parseCPU(v)
-		}
-		if v := c.Resources.Requests.Memory; v != "" {
-			memGiB += parseMemGiB(v)
-		}
+func primaryContainerResources(p pod) (cpuVCPU, memGiB float64) {
+	if len(p.Spec.Containers) == 0 {
+		return 0, 0
 	}
-	return cpuVCPU, memGiB
+	c := p.Spec.Containers[0]
+	return containerCPU(c), parseMemGiB(c.Resources.Requests.Memory)
+}
+
+func containerCPU(c podContainer) float64 {
+	if v := parseCPU(c.Resources.Limits.CPU); v > 0 {
+		return v
+	}
+	return parseCPU(c.Resources.Requests.CPU)
 }
 
 // parseCPU converts a k8s CPU quantity to vCPU: "500m" -> 0.5, "2" -> 2.
@@ -509,14 +509,7 @@ type pod struct {
 		OwnerReferences []ownerReference  `json:"ownerReferences"`
 	} `json:"metadata"`
 	Spec struct {
-		Containers []struct {
-			Resources struct {
-				Requests struct {
-					CPU    string `json:"cpu"`
-					Memory string `json:"memory"`
-				} `json:"requests"`
-			} `json:"resources"`
-		} `json:"containers"`
+		Containers []podContainer `json:"containers"`
 	} `json:"spec"`
 	Status struct {
 		Phase      string `json:"phase"`
@@ -533,4 +526,16 @@ type ownerReference struct {
 	APIVersion string `json:"apiVersion"`
 	Kind       string `json:"kind"`
 	UID        string `json:"uid"`
+}
+
+type podContainer struct {
+	Resources struct {
+		Requests resourceList `json:"requests"`
+		Limits   resourceList `json:"limits"`
+	} `json:"resources"`
+}
+
+type resourceList struct {
+	CPU    string `json:"cpu"`
+	Memory string `json:"memory"`
 }

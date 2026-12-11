@@ -212,8 +212,6 @@ func TestSample_IgnoresUnrecognisedPods(t *testing.T) {
 	}
 }
 
-// A tool session pod is billed as one workload: the session, under the tool's
-// name, with the tool container's and the sidecar's requests summed.
 func TestSample_ToolSessionBilled(t *testing.T) {
 	pods := []map[string]any{
 		mkMultiPod(toolLabels("ts-1", "marimo"), "Running", "True",
@@ -232,11 +230,11 @@ func TestSample_ToolSessionBilled(t *testing.T) {
 	if wl == nil || wl.WorkloadKind != "tool" {
 		t.Fatalf("tool workload missing/wrong: %+v", rep.Workloads)
 	}
-	if q, n, ok := resQty(wl, "CPU"); !ok || q != 1.25 || n != 1 {
-		t.Errorf("tool CPU = %v x %d, want 1.25 x 1", q, n)
+	if q, n, ok := resQty(wl, "CPU"); !ok || q != 1 || n != 1 {
+		t.Errorf("tool CPU = %v x %d, want 1 x 1", q, n)
 	}
-	if q, n, ok := resQty(wl, "MEMORY"); !ok || q != 2.5 || n != 1 {
-		t.Errorf("tool MEMORY = %v x %d, want 2.5 x 1", q, n)
+	if q, n, ok := resQty(wl, "MEMORY"); !ok || q != 2 || n != 1 {
+		t.Errorf("tool MEMORY = %v x %d, want 2 x 1", q, n)
 	}
 }
 
@@ -497,8 +495,8 @@ func TestSample_FullReportPinnedForMixedPodList(t *testing.T) {
 			{
 				WorkloadID: "ts-1", WorkloadKind: "tool", Component: "marimo",
 				Resources: []agentpb.ResourceUsage{
-					{ResourceType: "CPU", Quantity: 1.25, Unit: "vcpu", ReplicaCount: 1},
-					{ResourceType: "MEMORY", Quantity: 2.5, Unit: "gib", ReplicaCount: 1},
+					{ResourceType: "CPU", Quantity: 1, Unit: "vcpu", ReplicaCount: 1},
+					{ResourceType: "MEMORY", Quantity: 2, Unit: "gib", ReplicaCount: 1},
 				},
 			},
 			{
@@ -872,4 +870,112 @@ func TestSampleOnce_Failures(t *testing.T) {
 			t.Errorf("logs do not show only the failed append:\n%s", logs)
 		}
 	})
+}
+
+func TestSample_CPUUsesLimitWithRequestFallbackAndIgnoresSidecars(t *testing.T) {
+	trinoCoord := map[string]any{
+		"metadata": map[string]any{"labels": map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-1", "managed-by": "platform-agent"}},
+		"spec": map[string]any{
+			"containers": []map[string]any{
+				{
+					"name": "trino",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "2", "memory": "2560Mi"},
+						"limits":   map[string]any{"cpu": "2", "memory": "3072Mi"},
+					},
+				},
+				{
+					"name": "opa",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "50m", "memory": "128Mi"},
+						"limits":   map[string]any{"cpu": "200m", "memory": "256Mi"},
+					},
+				},
+			},
+		},
+		"status": map[string]any{"phase": "Running", "conditions": []map[string]any{{"type": "Ready", "status": "True"}}},
+	}
+	sparkDriver := map[string]any{
+		"metadata": map[string]any{"uid": "drv-1", "labels": sparkDriverLabels("sc-1")},
+		"spec": map[string]any{
+			"containers": []map[string]any{
+				{
+					"name": "spark-sc-1",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "500m", "memory": "3Gi"},
+						"limits":   map[string]any{"cpu": "2", "memory": "3Gi"},
+					},
+				},
+				{
+					"name": "auth-proxy",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "50m", "memory": "64Mi"},
+						"limits":   map[string]any{"cpu": "200m", "memory": "128Mi"},
+					},
+				},
+			},
+		},
+		"status": map[string]any{"phase": "Running", "conditions": []map[string]any{{"type": "Ready", "status": "True"}}},
+	}
+	toolNoCPULimit := map[string]any{
+		"metadata": map[string]any{"labels": toolLabels("ts-1", "marimo")},
+		"spec": map[string]any{
+			"containers": []map[string]any{
+				{
+					"name": "tool",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "250m", "memory": "512Mi"},
+						"limits":   map[string]any{"memory": "2Gi"},
+					},
+				},
+				{
+					"name": "identity",
+					"resources": map[string]any{
+						"requests": map[string]any{"cpu": "10m", "memory": "48Mi"},
+						"limits":   map[string]any{"memory": "96Mi"},
+					},
+				},
+			},
+		},
+		"status": map[string]any{"phase": "Running", "conditions": []map[string]any{{"type": "Ready", "status": "True"}}},
+	}
+	emptyContainers := map[string]any{
+		"metadata": map[string]any{"labels": map[string]string{"app": "trino-warehouse", "warehouse-id": "wh-empty", "managed-by": "platform-agent"}},
+		"spec":     map[string]any{"containers": []map[string]any{}},
+		"status":   map[string]any{"phase": "Running", "conditions": []map[string]any{{"type": "Ready", "status": "True"}}},
+	}
+
+	r := newReporter(&fakeK8s{
+		body:   podListJSON(t, []map[string]any{trinoCoord, sparkDriver, toolNoCPULimit, emptyContainers}),
+		status: http.StatusOK,
+	})
+	rep, err := r.Sample(context.Background())
+	if err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+
+	coord := findWorkload(rep, "wh-1", "coordinator")
+	if coord == nil {
+		t.Fatalf("missing wh-1 coordinator: %+v", rep.Workloads)
+	}
+	wantLine(t, coord, "CPU", 2, 1)
+	wantLine(t, coord, "MEMORY", 2.5, 1)
+
+	drv := findWorkload(rep, "sc-1", "driver")
+	if drv == nil {
+		t.Fatalf("missing sc-1 driver: %+v", rep.Workloads)
+	}
+	wantLine(t, drv, "CPU", 2, 1)
+	wantLine(t, drv, "MEMORY", 3, 1)
+
+	tool := findWorkload(rep, "ts-1", "marimo")
+	if tool == nil {
+		t.Fatalf("missing ts-1 tool: %+v", rep.Workloads)
+	}
+	wantLine(t, tool, "CPU", 0.25, 1)
+	wantLine(t, tool, "MEMORY", 0.5, 1)
+
+	if findWorkload(rep, "wh-empty", "coordinator") != nil {
+		t.Errorf("pod with empty containers should be skipped: %+v", rep.Workloads)
+	}
 }

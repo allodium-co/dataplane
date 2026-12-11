@@ -375,7 +375,7 @@ func (e *Executor) whOPAContainer(mounts []map[string]any) map[string]any {
 			// OPA holds the tenant's rules in memory: about 4,000 rules
 			// measured 56 MB.
 			"requests": map[string]any{"memory": "128Mi", "cpu": "50m"},
-			"limits":   map[string]any{"memory": "256Mi"},
+			"limits":   map[string]any{"memory": "256Mi", "cpu": "200m"},
 		},
 		"securityContext": map[string]any{
 			"runAsNonRoot":             true,
