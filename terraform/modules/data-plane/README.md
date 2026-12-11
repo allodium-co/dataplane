@@ -1167,7 +1167,11 @@ second domain still works, but by taking it you accept that:
   them.
 
 To leave the opt-out, add the DNS record and certificate for the new
-domain first, then set `tools_domain` to it and apply.
+domain first, then set `tools_domain` to it and apply. Notebook sessions
+already running keep their old origin and stop working until they are
+stopped and started again, so ask users to restart open notebooks, or
+switch when none are running. The same holds for any later change to
+`tools_domain`.
 
 ## Ingress controller
 

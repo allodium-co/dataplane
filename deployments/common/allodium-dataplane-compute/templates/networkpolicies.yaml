@@ -1266,10 +1266,10 @@ spec:
 #     through the ingress controller to the gateway, which checks the
 #     user's token and proof like any other request.
 #       - Ingress: only from the gateway pods, on the container port named
-#         http, where the gateway proxies t-<id>.<gateway.domain> to the
+#         http, where the gateway proxies t-<id>.<gateway.toolsDomain> to the
 #         session, and, with the kernel IdP route served, on the port named
 #         identity, where it proxies the session's identity host,
-#         k-<id>.<gateway.domain>, to the pod's identity sidecar for the
+#         k-<id>.<gateway.toolsDomain>, to the pod's identity sidecar for the
 #         kernel's sign-in. #16b adds the agent, on the port named activity
 #         alone.
 #       - Egress: only to the ingress controller's namespace

@@ -386,7 +386,8 @@ gatewayActivityPort: 9195
 # Browser tools a user can start a personal session of, passed to the agent as
 # one JSON env var (TOOL_CATALOG). Each session is a pod and a Service named
 # t-<session id> in k8sNamespace, reached only through the gateway at
-# https://t-<session id>.<gatewayDomain>, plus a per-user volume. Tool pods run
+# https://t-<session id>.<toolsDomain> (gatewayDomain when toolsDomain is
+# empty), plus a per-user volume. Tool pods run
 # user code under the user's identity, so the compute umbrella isolates them
 # with a static NetworkPolicy: only the gateway may reach them, and they may
 # reach only the ingress controller and DNS.
@@ -434,7 +435,7 @@ tools:
       port: 2718
       # Readiness probe path (httpGet on port "http").
       healthPath: /health
-      # The agent passes <originFlag> https://t-<session id>.<gatewayDomain>,
+      # The agent passes <originFlag> https://t-<session id>.<toolsDomain>,
       # so the tool accepts browser requests from its own gateway host only.
       originFlag: --allow-origins
       # "*" trusts X-Forwarded-* from any peer. That is safe only because the

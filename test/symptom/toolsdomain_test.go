@@ -42,7 +42,7 @@ func TestNotebookHostsAreServedOnTheToolsDomainNotTheSignInDomain(t *testing.T) 
 		toolHosts   string
 	}{
 		{name: "with a tools domain", toolsDomain: acmeToolsDomain, toolHosts: acmeToolsDomain},
-		{name: "control: without a tools domain, as before", toolsDomain: "", toolHosts: acmeDataplaneDomain},
+		{name: "control: without a tools domain, tools beside sign-in", toolsDomain: "", toolHosts: acmeDataplaneDomain},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := startToolsDomainAgent(t, tc.toolsDomain)
