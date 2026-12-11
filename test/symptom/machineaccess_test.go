@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	jose "github.com/go-jose/go-jose/v4"
 	"google.golang.org/grpc/codes"
@@ -91,7 +92,7 @@ func (g *machineGateway) serviceAccountToken(t *testing.T, roles []string) strin
 	now := time.Now()
 	claims := map[string]any{
 		"iss": catalogIssuer, "sub": dbtServiceAccount, "aud": catalogAudience, "typ": "Bearer",
-		"azp": dbtClientID, "preferred_username": dbtServiceAccount, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
+		"azp": dbtClientID, "preferred_username": dbtServiceAccount, tokenclaims.ClaimMachine: true, "groups": []string{"analysts"},
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
 	}
 	if roles != nil {

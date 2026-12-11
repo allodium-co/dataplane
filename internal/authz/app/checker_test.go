@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
@@ -201,7 +202,7 @@ func (s scenario) build(t *testing.T) domain.Request {
 		"iss": issuer, "sub": "user-42", "aud": audience,
 		"exp": now.Add(5 * time.Minute).Unix(), "iat": now.Unix(), "typ": "DPoP",
 		"cnf":            map[string]any{"jkt": jkt(t, k.browser)},
-		"allodium_roles": []string{domain.ComputeUserRole},
+		"allodium_roles": []string{string(tokenclaims.RoleComputeUser)},
 	}
 	if s.token != nil {
 		s.token(tc)
@@ -1010,12 +1011,12 @@ func TestCheckComputeRole(t *testing.T) {
 		s       scenario
 		refused bool
 	}{
-		{name: "compute:user", s: scenario{token: withRoles([]string{domain.ComputeUserRole})}},
-		{name: "compute:manager", s: scenario{token: withRoles([]string{domain.ComputeManagerRole})}},
-		{name: "workspace:admin", s: scenario{token: withRoles([]string{domain.WorkspaceAdminRole})}},
+		{name: "compute:user", s: scenario{token: withRoles([]string{string(tokenclaims.RoleComputeUser)})}},
+		{name: "compute:manager", s: scenario{token: withRoles([]string{string(tokenclaims.RoleComputeManager)})}},
+		{name: "workspace:admin", s: scenario{token: withRoles([]string{string(tokenclaims.RoleWorkspaceAdmin)})}},
 		{name: "no role claim", s: scenario{token: withRoles(nil)}, refused: true},
 		{name: "workspace:viewer", s: scenario{token: withRoles([]string{"workspace:viewer"})}, refused: true},
-		{name: "compute:monitor", s: scenario{token: withRoles([]string{domain.ComputeMonitorRole})}, refused: true},
+		{name: "compute:monitor", s: scenario{token: withRoles([]string{string(tokenclaims.RoleComputeMonitor)})}, refused: true},
 		{name: "the legacy admin name", s: scenario{token: withRoles([]string{"workspace_admin"})}, refused: true},
 		{name: "a result page without a role", s: onMethod(scenario{token: withRoles(nil)}, "GET"), refused: true},
 		{name: "a marked catalog write to a warehouse host without a role",

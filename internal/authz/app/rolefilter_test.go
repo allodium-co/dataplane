@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/allodium-co/contract/tokenclaims"
 )
 
 // polarisDeployment is the Polaris chart's Deployment template, which sets
@@ -72,7 +74,7 @@ func TestPolarisRoleFilterPassesExactlyTheGroupsTheSyncGrants(t *testing.T) {
 		reserved[i] = regexp.QuoteMeta(name)
 	}
 	groups := "(?!(?:" + strings.Join(reserved, "|") + ")$)" + strings.TrimSuffix(shape, "$")
-	want := "^(?:" + regexp.QuoteMeta(CatalogAdminPrincipalRole) + "|" + groups + ")$"
+	want := "^(?:" + regexp.QuoteMeta(string(tokenclaims.RoleCatalogAdmin)) + "|" + groups + ")$"
 
 	if got := chartRoleFilter(t); got != want {
 		t.Errorf("the Polaris chart's %s is\n  %s\nbut ValidGroupName's rule written for Java is\n  %s\nChange both together.", roleFilterEnv, got, want)

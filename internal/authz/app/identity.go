@@ -11,6 +11,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/allodium-co/contract/tokenclaims"
 )
 
 // IdentityStore is the catalog's record of principals and their principal
@@ -80,19 +82,6 @@ var reservedGroupNames = []string{"service_admin", "ALL", "trino-catalog-reader"
 func ValidGroupName(name string) bool {
 	return groupNamePattern.MatchString(name) && !slices.Contains(reservedGroupNames, name)
 }
-
-// CatalogAdminPrincipalRole is the principal role that holds the catalog's
-// catalog_admin catalog role. The sync assigns it to exactly the principals
-// whose token holds the platform's catalog admin role.
-//
-// The Polaris chart's bootstrap job creates the role under this name, and the
-// chart's OIDC principal-roles mapper passes exactly this name from the
-// token's allodium_roles claim; both must stay equal to it. The colon keeps
-// it out of reach of groups: ValidGroupName rejects it, so no group, and no
-// role the groups endpoint creates, can be or claim it. The bootstrap job
-// marks it as a platform role, never as managed by the IdP, so ManagedRoles
-// and the groups list never show it.
-const CatalogAdminPrincipalRole = "catalog:admin"
 
 // Identity is what a verified token says about its principal's principal
 // roles.
@@ -491,7 +480,7 @@ func (s *IdentitySync) apply(ctx context.Context, subject string, assign, revoke
 // managed: only catalogAdminChange decides it, so no group can.
 func roleChanges(groups, managed, assigned []string) (assign, revoke []string) {
 	isManaged := setOf(managed)
-	delete(isManaged, CatalogAdminPrincipalRole)
+	delete(isManaged, string(tokenclaims.RoleCatalogAdmin))
 	desired := setOf(filter(groups, isManaged))
 	current := setOf(filter(assigned, isManaged))
 	return difference(desired, current), difference(current, desired)
@@ -505,12 +494,12 @@ func catalogAdminChange(id Identity, assigned []string) (assign, revoke []string
 	if !decided {
 		return nil, nil
 	}
-	current := slices.Contains(assigned, CatalogAdminPrincipalRole)
+	current := slices.Contains(assigned, string(tokenclaims.RoleCatalogAdmin))
 	switch {
 	case desired && !current:
-		return []string{CatalogAdminPrincipalRole}, nil
+		return []string{string(tokenclaims.RoleCatalogAdmin)}, nil
 	case !desired && current:
-		return nil, []string{CatalogAdminPrincipalRole}
+		return nil, []string{string(tokenclaims.RoleCatalogAdmin)}
 	}
 	return nil, nil
 }
@@ -558,7 +547,7 @@ func catalogAdminWanted(id Identity) (want, decided bool) {
 		return true, true
 	case id.WorkspaceSession:
 		return false, true
-	case slices.Contains(id.Groups, CatalogAdminPrincipalRole):
+	case slices.Contains(id.Groups, string(tokenclaims.RoleCatalogAdmin)):
 		return false, true
 	}
 	return false, false

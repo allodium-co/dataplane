@@ -9,6 +9,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/allodium-co/contract/tokenclaims"
 )
 
 // fakeStore is an in-memory catalog that records every call as
@@ -414,7 +416,7 @@ func TestIdentitySyncCatalogAdmin(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFakeStore("analysts", "engineers")
-			store.unmanaged = []string{CatalogAdminPrincipalRole, "service_admin"}
+			store.unmanaged = []string{string(tokenclaims.RoleCatalogAdmin), "service_admin"}
 			store.assigned["user-42"] = tc.assigned
 			s := newTestSync(t, store, &fakeClock{t: now})
 
@@ -459,9 +461,9 @@ func TestIdentitySyncGroupNeverDecidesCatalogAdmin(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFakeStore("analysts")
 			if tc.marked {
-				store.managed = append(store.managed, CatalogAdminPrincipalRole)
+				store.managed = append(store.managed, string(tokenclaims.RoleCatalogAdmin))
 			} else {
-				store.unmanaged = []string{CatalogAdminPrincipalRole}
+				store.unmanaged = []string{string(tokenclaims.RoleCatalogAdmin)}
 			}
 			store.assigned["user-42"] = tc.assigned
 			s := newTestSync(t, store, &fakeClock{t: now})
@@ -873,8 +875,8 @@ func TestIdentitySyncConcurrentCatalogAdminSerialize(t *testing.T) {
 func TestIdentitySyncRoleBearingTokenDoesNotShareKernelSync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := newFakeStore("analysts")
-		store.unmanaged = []string{CatalogAdminPrincipalRole}
-		store.assigned["user-42"] = []string{"analysts", CatalogAdminPrincipalRole}
+		store.unmanaged = []string{string(tokenclaims.RoleCatalogAdmin)}
+		store.assigned["user-42"] = []string{"analysts", string(tokenclaims.RoleCatalogAdmin)}
 		store.block = make(chan struct{})
 		s := newTestSync(t, store, &fakeClock{t: now})
 		errs := make(chan error, 2)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 )
@@ -139,31 +140,12 @@ func (r *rolesClaim) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// WorkspaceAdminRole is the allodium_roles value that makes the caller an
-// admin of the workspace, in the platform's area:level role names.
-const WorkspaceAdminRole = "workspace:admin"
-
 // WorkspaceAdmin reports whether the token's allodium_roles claim names
 // WorkspaceAdminRole, exactly. It is the only thing that does: realm_access,
 // groups and anything else a request carries never make the caller an admin.
 func (t AccessToken) WorkspaceAdmin() bool {
-	return t.HasAnyRole(WorkspaceAdminRole)
+	return t.HasAnyRole(string(tokenclaims.RoleWorkspaceAdmin))
 }
-
-// The compute roles of allodium_roles, in the platform's area:level role
-// names. Manager includes Use and Monitor; Monitor alone does not include
-// Use.
-const (
-	// ComputeUserRole lets the caller run queries on the workspace's
-	// warehouses.
-	ComputeUserRole = "compute:user"
-	// ComputeManagerRole lets the caller manage the workspace's compute, and
-	// so also use it and monitor it.
-	ComputeManagerRole = "compute:manager"
-	// ComputeMonitorRole lets the caller watch every user's queries without
-	// running any.
-	ComputeMonitorRole = "compute:monitor"
-)
 
 // HasAnyRole reports whether the token's allodium_roles claim names at
 // least one of roles, compared exactly: no case folding, no prefix match.
@@ -178,7 +160,7 @@ func (t AccessToken) HasAnyRole(roles ...string) bool {
 // WorkspaceAdminRole. It is the only thing that does: realm_access, groups
 // and anything else a request carries never do.
 func (t AccessToken) UsesCompute() bool {
-	return t.HasAnyRole(ComputeUserRole, ComputeManagerRole, WorkspaceAdminRole)
+	return t.HasAnyRole(string(tokenclaims.RoleComputeUser), string(tokenclaims.RoleComputeManager), string(tokenclaims.RoleWorkspaceAdmin))
 }
 
 // MonitorsQueries reports whether the token's allodium_roles claim lets the
@@ -186,7 +168,7 @@ func (t AccessToken) UsesCompute() bool {
 // or WorkspaceAdminRole. It is the only thing that does: realm_access,
 // groups and anything else a request carries never do.
 func (t AccessToken) MonitorsQueries() bool {
-	return t.HasAnyRole(ComputeMonitorRole, ComputeManagerRole, WorkspaceAdminRole)
+	return t.HasAnyRole(string(tokenclaims.RoleComputeMonitor), string(tokenclaims.RoleComputeManager), string(tokenclaims.RoleWorkspaceAdmin))
 }
 
 // KernelClientIDPrefix begins the ID of every workspace's notebook kernel
@@ -195,24 +177,12 @@ func (t AccessToken) MonitorsQueries() bool {
 // from this package and shares no package with the agent.
 const KernelClientIDPrefix = "dataplane-kernel-"
 
-// WorkspaceViewerRole is the allodium_roles value every signed-in user's
-// workspace token carries: the control plane issues a data-plane token only
-// to a session holding it, and every workspace role includes it. A notebook
-// kernel's token can carry it too, through the composite of a compute role
-// its scope lets through, so on its own it does not mark a token whose roles
-// are the user's whole set.
-const WorkspaceViewerRole = "workspace:viewer"
-
-// CatalogAdminRole is the allodium_roles value that makes the caller the
-// catalog's administrator, in the platform's area:level role names.
-const CatalogAdminRole = "catalog:admin"
-
 // CatalogAdmin reports whether the token's allodium_roles claim names
 // CatalogAdminRole, exactly. It is the only thing that does: a group of
 // that name, realm_access and anything else a request carries never make
 // the caller the catalog's administrator.
 func (t AccessToken) CatalogAdmin() bool {
-	return t.HasAnyRole(CatalogAdminRole)
+	return t.HasAnyRole(string(tokenclaims.RoleCatalogAdmin))
 }
 
 // noSubject stands in for the sub of a token that has none. Every such
@@ -233,10 +203,6 @@ func (t AccessToken) SubjectHash() string {
 	sum := sha256.Sum256([]byte(sub))
 	return hex.EncodeToString(sum[:])
 }
-
-// accessTokenType is the typ claim Keycloak gives an access token issued with
-// DPoP. Its ID tokens carry "ID" and its unbound access tokens "Bearer".
-const accessTokenType = "DPoP"
 
 // ErrUnknownKeyID marks a token whose kid matches no key in the set. It is
 // still denied as ReasonTokenSignature, so clients cannot tell it from a bad
@@ -328,7 +294,7 @@ func (c tokenClaims) validate(cfg Config, now time.Time) error {
 	// Only a DPoP access token: an ID token, or a plain Bearer access token,
 	// issued for the same audience must be refused for what it is, not
 	// passed or failed on whether it happens to carry a cnf.jkt.
-	if c.Type != accessTokenType {
+	if c.Type != tokenclaims.TokenTypeDPoP {
 		return NewError(ReasonTokenType, "access token is not a DPoP access token")
 	}
 	if err := checkLifetime(c.Expiry, c.NotBefore, cfg.Leeway, now); err != nil {
@@ -356,20 +322,9 @@ func checkLifetime(exp, nbf *jwt.NumericDate, leeway time.Duration, now time.Tim
 }
 
 func (c tokenClaims) jkt() string {
-	jkt, _ := c.Confirmation["jkt"].(string)
+	jkt, _ := c.Confirmation[tokenclaims.ClaimConfirmationJKT].(string)
 	return jkt
 }
-
-// MachineMarkerClaim is the claim the issuer sets to JSON true on every
-// token it mints for a machine client, and on no other. A machine token is
-// refused without it, so a token minted for some other client of the same
-// issuer and audience cannot pass as one.
-const MachineMarkerClaim = "allodium_machine"
-
-// machineTokenType is the typ claim of the unbound access token the issuer
-// mints for a machine client: it holds no browser key, so it is no DPoP
-// token.
-const machineTokenType = "Bearer"
 
 // MachinePolicy is the verification policy for a token minted for a machine
 // client. Issuer is configuration, not a constant, so the tokens can come
@@ -443,7 +398,7 @@ func (c tokenClaims) validateIssued(p MachinePolicy, now time.Time) error {
 	if len(c.Audience) != 1 || c.Audience[0] != p.Audience {
 		return MachineDenied(ReasonTokenAudience, "machine token audience is not exactly the data-plane audience")
 	}
-	if c.Type != machineTokenType {
+	if c.Type != tokenclaims.TokenTypeBearer {
 		return MachineDenied(ReasonTokenType, "machine token is not a Bearer access token")
 	}
 	if err := checkLifetime(c.Expiry, c.NotBefore, p.Leeway, now); err != nil {

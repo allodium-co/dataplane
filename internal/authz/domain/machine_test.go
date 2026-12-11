@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/allodium-co/contract/tokenclaims"
 )
 
 const (
@@ -321,7 +323,7 @@ func machineClaims(mutate func(map[string]any)) map[string]any {
 	c := map[string]any{
 		"iss": testIssuer, "sub": "service-account-etl", "aud": testAudience, "typ": "Bearer",
 		"iat": testNow.Unix(), "exp": testNow.Add(time.Hour).Unix(),
-		"azp": testClientID, MachineMarkerClaim: true,
+		"azp": testClientID, tokenclaims.ClaimMachine: true,
 		"groups": []string{"analysts"}, "allodium_roles": []string{"compute:user"},
 		"preferred_username": "service-account-etl-client",
 	}
@@ -349,17 +351,17 @@ func TestVerifyMachineToken(t *testing.T) {
 		{name: "no exp", mutate: del("exp"), cause: ReasonTokenMalformed},
 		{name: "not yet valid", mutate: set("nbf", testNow.Add(time.Minute).Unix()), cause: ReasonTokenNotYetValid},
 		{name: "key binding", mutate: set("cnf", map[string]any{"jkt": jktOf(t, loadKeys().browser)}), cause: ReasonTokenBound},
-		{name: "no marker", mutate: del(MachineMarkerClaim), cause: ReasonMachineMarker},
-		{name: "marker false", mutate: set(MachineMarkerClaim, false), cause: ReasonMachineMarker},
-		{name: "marker as a string", mutate: set(MachineMarkerClaim, "true"), cause: ReasonMachineMarker},
-		{name: "marker as a number", mutate: set(MachineMarkerClaim, 1), cause: ReasonMachineMarker},
+		{name: "no marker", mutate: del(tokenclaims.ClaimMachine), cause: ReasonMachineMarker},
+		{name: "marker false", mutate: set(tokenclaims.ClaimMachine, false), cause: ReasonMachineMarker},
+		{name: "marker as a string", mutate: set(tokenclaims.ClaimMachine, "true"), cause: ReasonMachineMarker},
+		{name: "marker as a number", mutate: set(tokenclaims.ClaimMachine, 1), cause: ReasonMachineMarker},
 		{name: "azp of another client", mutate: set("azp", "other-client"), cause: ReasonMachineAZP},
 		{name: "no azp", mutate: del("azp"), cause: ReasonMachineAZP},
 		{name: "no preferred_username", mutate: del("preferred_username"), cause: ReasonMachineUsername},
 		{name: "empty preferred_username", mutate: set("preferred_username", ""), cause: ReasonMachineUsername},
 		{name: "no sub", mutate: del("sub"), cause: ReasonTokenMalformed},
-		{name: "workspace admin", mutate: set("allodium_roles", []string{"compute:user", WorkspaceAdminRole}), cause: ReasonMachineRole},
-		{name: "catalog admin", mutate: set("allodium_roles", []string{"compute:user", CatalogAdminRole}), cause: ReasonMachineRole},
+		{name: "workspace admin", mutate: set("allodium_roles", []string{"compute:user", string(tokenclaims.RoleWorkspaceAdmin)}), cause: ReasonMachineRole},
+		{name: "catalog admin", mutate: set("allodium_roles", []string{"compute:user", string(tokenclaims.RoleCatalogAdmin)}), cause: ReasonMachineRole},
 		{name: "roles not an array", mutate: set("allodium_roles", "compute:user"), cause: ReasonTokenMalformed},
 		{name: "unknown kid", kid: "rotated-away", cause: ReasonTokenSignature},
 	}
@@ -430,7 +432,7 @@ func TestVerifyMachineTokenAllows(t *testing.T) {
 // does not make a browser token malformed.
 func TestVerifyAccessTokenIgnoresMachineClaims(t *testing.T) {
 	raw := newToken(t, func(c map[string]any) {
-		c[MachineMarkerClaim] = "yes"
+		c[tokenclaims.ClaimMachine] = "yes"
 		c["azp"] = 42
 	})
 	if _, err := VerifyAccessToken(raw, testKeySet(), testConfig(), testNow); err != nil {
