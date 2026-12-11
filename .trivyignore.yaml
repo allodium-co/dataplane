@@ -1,0 +1,449 @@
+# Trivy ignore list for pre-existing Java JAR vulnerabilities in the
+# spark-connect image (images/spark-connect/Dockerfile). Only passed to
+# Trivy when scanning spark-connect; every entry is additionally scoped to
+# the exact JAR paths inside spark-connect and expires on 2027-02-09 (60 days).
+# Any new CVE, or any listed CVE after expiry, fails the image scan gate.
+vulnerabilities:
+  - id: CVE-2022-46337
+    paths:
+      - opt/spark/jars/derby-10.16.1.1.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/derby-10.16.1.1.jar
+    expired_at: 2027-02-09
+    statement: "CRITICAL in org.apache.derby:derby via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2024-21634
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in software.amazon.ion:ion-java via our bundles (aws-java-sdk-bundle)"
+  - id: CVE-2025-12183
+    paths:
+      - opt/spark/jars/lz4-java-1.8.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/lz4-java-1.8.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.lz4:lz4-java via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2025-24970
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-handler via our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2)"
+  - id: CVE-2025-52999
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-core via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle)"
+  - id: CVE-2025-55163
+    paths:
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http2 via our bundles (aws-sdk-bundle-v2)"
+  - id: CVE-2026-10050
+    paths:
+      - opt/spark/jars/spark-core_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/spark-core_2.13-4.1.4.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.eclipse.jetty:jetty-security via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-102554
+    paths:
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/guava-33.4.8-jre.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/spark-network-common_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/guava-33.4.8-jre.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/spark-network-common_2.13-4.1.4.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.google.guava:guava via upstream apache/spark; pyspark[connect]; our bundles (iceberg-spark-runtime)"
+  - id: CVE-2026-108106
+    paths:
+      - opt/spark/jars/snappy-java-1.1.10.8.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/snappy-java-1.1.10.8.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.xerial.snappy:snappy-java via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-2332
+    paths:
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/spark-core_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/spark-core_2.13-4.1.4.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.eclipse.jetty:jetty-http via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-24281
+    paths:
+      - opt/spark/jars/zookeeper-3.9.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/zookeeper-3.9.4.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.zookeeper:zookeeper via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-24308
+    paths:
+      - opt/spark/jars/zookeeper-3.9.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/zookeeper-3.9.4.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.zookeeper:zookeeper via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-33870
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/netty-codec-http-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2)"
+  - id: CVE-2026-33871
+    paths:
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/netty-codec-http2-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http2-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http2 via upstream apache/spark; pyspark[connect]; our bundles (aws-sdk-bundle-v2)"
+  - id: CVE-2026-42577
+    paths:
+      - opt/spark/jars/netty-transport-classes-epoll-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-transport-classes-epoll-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-transport-classes-epoll via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-42579
+    paths:
+      - opt/spark/jars/netty-codec-dns-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-dns-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-dns via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-42582
+    paths:
+      - opt/spark/jars/netty-codec-http3-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http3-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http3 via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-42583
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/netty-codec-compression-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-compression-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec, io.netty:netty-codec-compression via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2)"
+  - id: CVE-2026-42584
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/netty-codec-http-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2)"
+  - id: CVE-2026-42587
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/netty-codec-http-4.2.7.Final.jar
+      - opt/spark/jars/netty-codec-http2-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http2-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http, io.netty:netty-codec-http2 via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2)"
+  - id: CVE-2026-43869
+    paths:
+      - opt/spark/jars/libthrift-0.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/libthrift-0.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.thrift:libthrift via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-43871
+    paths:
+      - opt/spark/jars/libthrift-0.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/libthrift-0.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.thrift:libthrift via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-44249
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-handler-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-handler-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-handler via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-44892
+    paths:
+      - opt/spark/jars/netty-codec-http3-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http3-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http3 via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-44894
+    paths:
+      - opt/spark/jars/netty-codec-classes-quic-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-classes-quic-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-classes-quic via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-45416
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-handler-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-handler-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-handler via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-45674
+    paths:
+      - opt/spark/jars/netty-resolver-dns-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-resolver-dns-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-resolver-dns via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-47691
+    paths:
+      - opt/spark/jars/netty-resolver-dns-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-resolver-dns-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-resolver-dns via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-48586
+    paths:
+      - opt/spark/jars/libthrift-0.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/libthrift-0.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.thrift:libthrift via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-48748
+    paths:
+      - opt/spark/jars/netty-codec-http3-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http3-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http3 via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-50010
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-handler-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-handler-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-handler via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-54399
+    paths:
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.httpcomponents.core5:httpcore5 via our bundles (iceberg-spark-runtime)"
+  - id: CVE-2026-54428
+    paths:
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.apache.httpcomponents.core5:httpcore5-h2 via our bundles (iceberg-spark-runtime)"
+  - id: CVE-2026-54512
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-databind-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-databind-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-databind via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, iceberg-spark-runtime)"
+  - id: CVE-2026-54513
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-databind-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-databind-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-databind via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, iceberg-spark-runtime)"
+  - id: CVE-2026-55831
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-codec-http-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-55833
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-codec-http-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-56740
+    paths:
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/jline-3.29.0-jdk8.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jline-3.29.0-jdk8.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.jline:jline-remote-telnet via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-56741
+    paths:
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/jline-3.29.0-jdk8.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jline-3.29.0-jdk8.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.jline:jline-remote-telnet via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-56745
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-codec-http-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-56816
+    paths:
+      - opt/spark/jars/netty-codec-http3-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http3-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http3 via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-56819
+    paths:
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-codec-http2-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-http2-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec-http2 via upstream apache/spark; pyspark[connect]; our bundles (aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-59901
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-codec-compression-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-codec-compression-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in io.netty:netty-codec, io.netty:netty-codec-compression via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-68494
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-core-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-core-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-core via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, iceberg-spark-runtime)"
+  - id: CVE-2026-68497
+    paths:
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-databind-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-databind-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-databind via upstream apache/spark; pyspark[connect]; our bundles (iceberg-spark-runtime)"
+  - id: CVE-2026-75595
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+      - opt/spark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - opt/spark/jars/iceberg-aws-bundle-1.11.0.jar
+      - opt/spark/jars/netty-handler-4.2.7.Final.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/connect-repl/spark-connect-client-jvm_2.13-4.1.4.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/netty-handler-4.2.7.Final.jar
+    expired_at: 2027-02-09
+    statement: "CRITICAL in io.netty:netty-handler via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, aws-sdk-bundle-v2, iceberg-aws-bundle)"
+  - id: CVE-2026-77422
+    paths:
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/jline-3.29.0-jdk8.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jline-3.29.0-jdk8.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.jline:jline-builtins via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-77423
+    paths:
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/jline-3.29.0-jdk8.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jline-3.29.0-jdk8.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.jline:jline-builtins via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-89407
+    paths:
+      - opt/spark/jars/jackson-core-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-core-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-core via upstream apache/spark; pyspark[connect]"
+  - id: CVE-2026-89425
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-core-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-core-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-core via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, iceberg-spark-runtime)"
+  - id: CVE-2026-91776
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-databind-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-databind-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-databind via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, iceberg-spark-runtime)"
+  - id: CVE-2026-91777
+    paths:
+      - opt/spark/jars/aws-java-sdk-bundle-1.12.565.jar
+      - opt/spark/jars/hadoop-client-runtime-3.4.2.jar
+      - opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar
+      - opt/spark/jars/jackson-databind-2.21.2.jar
+      - opt/spark/jars/parquet-jackson-1.16.0.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/hadoop-client-runtime-3.4.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/jackson-databind-2.21.2.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/parquet-jackson-1.16.0.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in com.fasterxml.jackson.core:jackson-databind via upstream apache/spark; pyspark[connect]; our bundles (aws-java-sdk-bundle, iceberg-spark-runtime)"
+  - id: CVE-2026-93451
+    paths:
+      - opt/spark/jars/snappy-java-1.1.10.8.jar
+      - usr/local/lib/python3.10/dist-packages/pyspark/jars/snappy-java-1.1.10.8.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in org.xerial.snappy:snappy-java via upstream apache/spark; pyspark[connect]"
+  - id: GHSA-443w-3rq3-5m5h
+    paths:
+      - opt/spark/jars/aws-sdk-bundle-v2-2.29.52.jar
+    expired_at: 2027-02-09
+    statement: "HIGH in software.amazon.awssdk:cloudfront via our bundles (aws-sdk-bundle-v2)"

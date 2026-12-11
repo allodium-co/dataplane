@@ -12,7 +12,7 @@
 # wants the matching change to the other.
 #
 # Usage:
-#   .claude/scripts/gate.sh                 # everything: go (incl. lint, nocomments, crap), helm, tf, py, rego, lint
+#   .claude/scripts/gate.sh                 # everything: go (incl. lint, nocomments, crap, govulncheck), helm, tf, py, rego, lint, secrets
 #   .claude/scripts/gate.sh go helm         # just the named sections
 #
 # Exit 0 only if every section that ran is green. Leaves the working tree
@@ -30,7 +30,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$REPO_ROOT" || exit 2
 
 SECTIONS=("$@")
-[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py rego lint)
+[ ${#SECTIONS[@]} -eq 0 ] && SECTIONS=(go helm tf py rego lint secrets)
 
 FAILED=()
 step() { printf '\n==> %s\n' "$*"; }
@@ -74,6 +74,8 @@ run_go() {
     fail "go test"
   fi
   rm -f "$cover"
+  step "govulncheck"
+  go tool govulncheck ./... || fail "govulncheck"
 }
 
 # Renders scripts/check-pullable-render.sh must refuse: the compute umbrella
@@ -372,15 +374,21 @@ run_lint() {
   fi
 }
 
+run_secrets() {
+  step "scan-secrets (gitleaks)"
+  scripts/scan-secrets.sh || fail "scan-secrets"
+}
+
 for s in "${SECTIONS[@]}"; do
   case "$s" in
-    go)   run_go ;;
-    helm) run_helm ;;
-    tf)   run_tf ;;
-    py)   run_py ;;
-    rego) run_rego ;;
-    lint) run_lint ;;
-    *)    echo "unknown section: $s (want go, helm, tf, py, rego, lint)" >&2; exit 2 ;;
+    go)      run_go ;;
+    helm)    run_helm ;;
+    tf)      run_tf ;;
+    py)      run_py ;;
+    rego)    run_rego ;;
+    lint)    run_lint ;;
+    secrets) run_secrets ;;
+    *)       echo "unknown section: $s (want go, helm, tf, py, rego, lint, secrets)" >&2; exit 2 ;;
   esac
 done
 

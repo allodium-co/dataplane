@@ -1,4 +1,4 @@
-FROM golang:1.26-alpine AS build
+FROM golang:1.26.12-alpine AS build
 WORKDIR /app
 # Manifests first for layer caching; contract is fetched from the module proxy.
 COPY go.mod go.sum ./
@@ -12,8 +12,8 @@ RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /authz ./cmd/authz
 # rules; its chart runs it with command ["/app/netpol-canary"].
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /netpol-canary ./cmd/netpol-canary
 
-FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata
+FROM alpine:3.24
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 COPY --from=build /agent /authz /netpol-canary ./
 USER nobody

@@ -34,16 +34,18 @@ the same things.** A check added to one goes into the other, except the docker
 builds, which run only in CI.
 
 ```bash
-.claude/scripts/gate.sh             # all: go, helm, tf, py, rego, lint (~30s)
+.claude/scripts/gate.sh             # all: go, helm, tf, py, rego, lint, secrets (~35s)
 .claude/scripts/gate.sh helm tf     # just the sections you touched
+make scan                           # all scanners: gitleaks, govulncheck, trivy (4 images)
 ```
 
-- **go** — build, `make lint`, `go test`. `make lint` is vet,
+- **go** — build, `make lint`, `go test`, `crap`, `govulncheck`. `make lint` is vet,
   `golangci-lint --new-from-rev=main` and `nocomments`. Lint is diffed
   against `main` because the tree carries ~20 older findings; new code must
   be clean, the backlog is not your task. `go test` includes the
   `test/symptom` suite against a real API server (envtest); gate and CI fetch
-  its binaries with `make envtest`.
+  its binaries with `make envtest`. `govulncheck` (`make scan-vuln`, pinned as
+  a `go.mod` tool) fails on any vulnerability reachable from our code.
 - **helm** — `helm lint` every chart and umbrella, `helm unittest` where a
   chart has `tests/`, and a render of both umbrellas with their defaults, then
   with each `ci/*-values.yaml` an umbrella has (`render-values` is what the
@@ -65,8 +67,17 @@ builds, which run only in CI.
   on `internal/executor/opa`, the policy every Trino warehouse coordinator
   consults through its OPA sidecar. The gate uses the `opa` on `PATH`; CI pins
   the version of the sidecar image, and the two pins move together.
-- **lint** — `actionlint` on the workflows, `shellcheck --severity=warning` on
-  `scripts/*.sh`.
+- **lint** — `actionlint` on the workflows, `scripts/check-action-pins.sh`
+  (every Action pinned by full commit SHA), `shellcheck --severity=warning` on
+  `scripts/*.sh` and `images/*/*.sh`.
+- **secrets** — `scripts/scan-secrets.sh` (`make scan-secrets`): `gitleaks`
+  over full git history, staged/unstaged changes, and untracked non-ignored
+  files using `.gitleaks.toml`.
+- **images** (in `make scan`, `make scan-images`, `make prepush`, PR CI, and
+  `publish-charts.yml`) — `scripts/scan-images.sh`: builds all four published
+  images (`agent`, `spark-connect`, `marimo`, `query-log`) and scans each with
+  Trivy, failing on any fixable HIGH or CRITICAL OS or language-package
+  vulnerability (`.trivyignore.yaml` is passed only to `spark-connect`).
 - **nocomments** (inside **go**, via `make lint`) — the `crap` repo's
   second tool, pinned the same way: `go tool nocomments -since origin/main`
   fails any comment on a Go line added since the merge base with
@@ -88,9 +99,9 @@ builds, which run only in CI.
 **The Makefile's test targets are stale — do not use them as a gate.**
 `dp-unit-test` still `cd`s into `platform/agent`, which no longer exists, and
 `make arch-test` fails on those paths, not on the code. This is known and
-parked. What does work: `make lint`, `make precommit` (build + lint) and
-`make prepush` (`gate.sh`), which `make install-hooks` wires into the
-pre-commit and pre-push hooks. The cluster targets (`up-tenant`, `verify-*`,
+parked. What does work: `make lint`, `make precommit` (build + lint), `make scan` (`scan-secrets`,
+`scan-vuln`, `scan-images`) and `make prepush` (`gate.sh` + `scan-images`),
+which `make install-hooks` wires into the pre-commit and pre-push hooks. The cluster targets (`up-tenant`, `verify-*`,
 `arch-test-integration`) need the shared kind cluster from the
 controlplane repo — **never run them from a subagent**.
 
