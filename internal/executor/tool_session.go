@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -131,11 +132,16 @@ func (c Config) checkToolIdentity(tool domain.ResolvedTool) error {
 	return nil
 }
 
+func (c Config) gatewayDomains() domain.GatewayDomains {
+	return domain.GatewayDomains{Dataplane: c.GatewayDomain, Tools: cmp.Or(c.ToolsDomain, c.GatewayDomain)}
+}
+
 // toolPodContext is what a tool pod takes from the agent's configuration.
 func (c Config) toolPodContext() domain.ToolPodContext {
 	return domain.ToolPodContext{
 		Namespace:     c.Namespace,
 		GatewayDomain: c.GatewayDomain,
+		ToolsDomain:   c.gatewayDomains().Tools,
 		WorkspaceID:   c.WorkspaceID,
 		Issuer:        c.TrinoJWTIssuer,
 		Audience:      c.TrinoJWTAudience,

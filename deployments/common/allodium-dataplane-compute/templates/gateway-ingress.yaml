@@ -5,6 +5,17 @@
 {{- $certManager := $tls.certManager | default dict }}
 {{- $host := printf "*.%s" $gw.domain }}
 {{- /*
+  Tool hosts (t-<sid>, k-<sid>, tools-callback) are served under the tools
+  domain, a different registrable domain from gateway.domain, so the
+  JavaScript tool pages run from user content is on a different site from
+  sign-in. Empty, or equal to gateway.domain, serves them under *.<domain>
+  like everything else, and the Ingress renders exactly as with one domain.
+*/}}
+{{- $toolsDomain := $gw.toolsDomain | default $gw.domain }}
+{{- $separateTools := ne $toolsDomain $gw.domain }}
+{{- $toolsHost := printf "*.%s" $toolsDomain }}
+{{- $toolsSecretName := $tls.toolsSecretName | default "" }}
+{{- /*
   The nginx settings the gateway relies on. Trino's client protocol polls
   short requests, but a statement POST can carry a large query text and a
   coordinator can take a while to answer the first poll under load. CORS is
@@ -19,7 +30,9 @@
   With a cert-manager issuer, cert-manager's ingress-shim issues the
   certificate for the TLS hosts below into the generated Secret. *.<domain>
   is a wildcard, which ACME issuers can only validate with a DNS-01 solver;
-  an HTTP-01 issuer never issues it.
+  an HTTP-01 issuer never issues it. With a separate tools domain the one
+  certificate also covers *.<toolsDomain>, so the issuer needs a DNS-01
+  solver for both zones.
 */}}
 {{- if and (not $tls.secretName) $certManager.issuerName }}
 {{- if eq ($certManager.issuerKind | default "ClusterIssuer") "Issuer" }}
@@ -29,9 +42,16 @@
 {{- end }}
 {{- end }}
 {{- $annotations = mustMergeOverwrite $annotations ($ingress.annotations | default dict) }}
+{{- if $separateTools }}
+# Every name under the domain and under the tools domain goes to the gateway,
+# which routes by Host to the warehouse or tool it names and answers 404 for
+# any other. TLS terminates here with a wildcard certificate for each domain,
+# or one covering both; there is no plaintext host.
+{{- else }}
 # Every name under the domain goes to the gateway, which routes by Host to the
 # warehouse it names and answers 404 for any other. TLS terminates here with
 # one wildcard certificate; there is no plaintext host.
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -46,7 +66,15 @@ spec:
   tls:
     - hosts:
         - {{ $host | quote }}
+        {{- if and $separateTools (not $toolsSecretName) }}
+        - {{ $toolsHost | quote }}
+        {{- end }}
       secretName: {{ include "allodium-dataplane-compute.gateway.tlsSecretName" . }}
+    {{- if and $separateTools $toolsSecretName }}
+    - hosts:
+        - {{ $toolsHost | quote }}
+      secretName: {{ $toolsSecretName }}
+    {{- end }}
   rules:
     - host: {{ $host | quote }}
       http:
@@ -58,4 +86,16 @@ spec:
                 name: gateway
                 port:
                   name: http
+    {{- if $separateTools }}
+    - host: {{ $toolsHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  name: http
+    {{- end }}
 {{- end }}

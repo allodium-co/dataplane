@@ -25,7 +25,7 @@ func tool(sid string) ToolUpstream {
 
 func renderTools(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream, tools []ToolUpstream) (decoded, GatewayRoutes) {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, tools)
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, tools)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -39,7 +39,7 @@ func wantToolVirtualHost(u ToolUpstream) map[string]any {
 	name := "t-" + u.SessionID
 	return map[string]any{
 		"name":    name,
-		"domains": []any{name + "." + testGatewayDomain},
+		"domains": []any{name + "." + testGatewayTools},
 		"routes": []any{map[string]any{
 			"match":                     map[string]any{"prefix": "/"},
 			"route":                     wantToolRouteAction(name),
@@ -419,13 +419,13 @@ func TestRenderGatewayRoutes_UnknownHostsReachNothing(t *testing.T) {
 		d    decoded
 		host string
 	}{
-		{name: "a host that names nothing", d: before, host: "unknown." + testGatewayDomain},
-		{name: "a session that does not exist", d: before, host: "t-nosuch." + testGatewayDomain},
-		{name: "a session's host under another domain", d: before, host: "t-" + live.SessionID + "." + testGatewayDomain + ".evil.example"},
-		{name: "a session's host with a subdomain in front", d: before, host: "x.t-" + live.SessionID + "." + testGatewayDomain},
-		{name: "a session that has ended", d: after, host: "t-" + ended.SessionID + "." + testGatewayDomain},
-		{name: "the identity host of a session that does not exist", d: before, host: "k-nosuch." + testGatewayDomain},
-		{name: "the identity host of a session without an identity", d: before, host: "k-" + live.SessionID + "." + testGatewayDomain},
+		{name: "a host that names nothing", d: before, host: "unknown." + testGatewayTools},
+		{name: "a session that does not exist", d: before, host: "t-nosuch." + testGatewayTools},
+		{name: "a session's host under another domain", d: before, host: "t-" + live.SessionID + "." + testGatewayTools + ".evil.example"},
+		{name: "a session's host with a subdomain in front", d: before, host: "x.t-" + live.SessionID + "." + testGatewayTools},
+		{name: "a session that has ended", d: after, host: "t-" + ended.SessionID + "." + testGatewayTools},
+		{name: "the identity host of a session that does not exist", d: before, host: "k-nosuch." + testGatewayTools},
+		{name: "the identity host of a session without an identity", d: before, host: "k-" + live.SessionID + "." + testGatewayTools},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -441,12 +441,12 @@ func TestRenderGatewayRoutes_UnknownHostsReachNothing(t *testing.T) {
 	}
 
 	for name, d := range map[string]decoded{"before": before, "after": after} {
-		vh := resolveHost(t, d, "t-"+live.SessionID+"."+testGatewayDomain)
+		vh := resolveHost(t, d, "t-"+live.SessionID+"."+testGatewayTools)
 		if got := clusterFor(t, d, vh, "/ws/kernel"); !reflect.DeepEqual(got, wantToolCluster(live)) {
 			t.Errorf("%s: the live session's host reaches\n%#v\nwant its own cluster\n%#v", name, got, wantToolCluster(live))
 		}
 	}
-	if vh := resolveHost(t, before, "t-"+ended.SessionID+"."+testGatewayDomain); !reflect.DeepEqual(clusterFor(t, before, vh, "/"), wantToolCluster(ended)) {
+	if vh := resolveHost(t, before, "t-"+ended.SessionID+"."+testGatewayTools); !reflect.DeepEqual(clusterFor(t, before, vh, "/"), wantToolCluster(ended)) {
 		t.Errorf("before it ended, the session's host did not reach its own cluster")
 	}
 }
@@ -459,7 +459,7 @@ func TestRenderGatewayRoutes_CallbackHostReachesNothingElse(t *testing.T) {
 	live, ended, plain := identityTool(testToolA), identityTool(testToolB), tool(testToolC)
 	before, _ := renderTools(t, nil, nil, []ToolUpstream{live, ended, plain})
 	after, _ := renderTools(t, nil, nil, []ToolUpstream{live, plain})
-	host := "tools-callback." + testGatewayDomain
+	host := "tools-callback." + testGatewayTools
 
 	cases := []struct {
 		name string
@@ -540,13 +540,13 @@ func wantIdentityToolVirtualHost(u ToolUpstream) map[string]any {
 	name := "t-" + u.SessionID
 	return map[string]any{
 		"name":    name,
-		"domains": []any{name + "." + testGatewayDomain},
+		"domains": []any{name + "." + testGatewayTools},
 		"routes": []any{map[string]any{
 			"match":                     map[string]any{"prefix": "/"},
 			"route":                     wantToolRouteAction(name),
 			"request_headers_to_remove": []any{"grpc-timeout"},
 			"typed_per_filter_config": toolFilters(u, map[string]any{
-				"tool_landing_url": "https://k-" + u.SessionID + "." + testGatewayDomain + "/_allodium/kernel/login",
+				"tool_landing_url": "https://k-" + u.SessionID + "." + testGatewayTools + "/_allodium/kernel/login",
 			}),
 		}},
 		"response_headers_to_add": wantToolFrameHeaders(),
@@ -565,7 +565,7 @@ func wantIdentityVirtualHost(u ToolUpstream) map[string]any {
 	action := map[string]any{"cluster": name, "timeout": "30s"}
 	return map[string]any{
 		"name":    name,
-		"domains": []any{name + "." + testGatewayDomain},
+		"domains": []any{name + "." + testGatewayTools},
 		"routes": []any{
 			wantKernelStatusRoute(u),
 			map[string]any{
@@ -642,7 +642,7 @@ func wantCallbackRoute(sid string) map[string]any {
 		"match": map[string]any{"path": "/" + sid},
 		"redirect": map[string]any{
 			"https_redirect": true,
-			"host_redirect":  "k-" + sid + "." + testGatewayDomain,
+			"host_redirect":  "k-" + sid + "." + testGatewayTools,
 			"path_redirect":  "/_allodium/kernel/callback",
 			"response_code":  "FOUND",
 		},
@@ -660,7 +660,7 @@ func wantCallbackVirtualHost(sids ...string) map[string]any {
 	}
 	return map[string]any{
 		"name":    "tools-callback",
-		"domains": []any{"tools-callback." + testGatewayDomain},
+		"domains": []any{"tools-callback." + testGatewayTools},
 		"routes":  routes,
 	}
 }
@@ -696,7 +696,7 @@ func TestRenderGatewayRoutes_LandingOnlyWithIdentity(t *testing.T) {
 		t.Fatalf("virtual hosts = %v, want %v", got, want)
 	}
 	toolExt := routeContextExtensions(t, vhs[0].(map[string]any)["routes"].([]any)[0])
-	if got, want := toolExt[GatewayToolLandingURLKey], "https://k-"+testToolA+"."+testGatewayDomain+ToolKernelLoginPath; got != want {
+	if got, want := toolExt[GatewayToolLandingURLKey], "https://k-"+testToolA+"."+testGatewayTools+ToolKernelLoginPath; got != want {
 		t.Errorf("identity session's tool route landing URL = %v, want %s", got, want)
 	}
 	if got, ok := toolExt[GatewayToolLandingPathKey]; ok {
@@ -863,7 +863,7 @@ func TestRenderGatewayRoutes_IdentityHostOnlyForIdentitySessions(t *testing.T) {
 	}
 
 	mixed, _ := renderTools(t, nil, nil, []ToolUpstream{identityTool(testToolA), tool(testToolB)})
-	vh := resolveHost(t, mixed, "k-"+testToolB+"."+testGatewayDomain)
+	vh := resolveHost(t, mixed, "k-"+testToolB+"."+testGatewayTools)
 	if vh["name"] != "default" {
 		t.Fatalf("a plain session's identity host resolves to %v, want the default", vh["name"])
 	}
@@ -991,7 +991,7 @@ func TestRenderGatewayRoutes_IdentitySessionIDOfSixtyOneCharactersFits(t *testin
 func TestRenderGatewayRoutes_NoKernelRouteOnTheToolHost(t *testing.T) {
 	u := identityTool(testToolA)
 	d, _ := renderTools(t, nil, nil, []ToolUpstream{u})
-	vh := resolveHost(t, d, "t-"+u.SessionID+"."+testGatewayDomain)
+	vh := resolveHost(t, d, "t-"+u.SessionID+"."+testGatewayTools)
 	routes := vh["routes"].([]any)
 	if len(routes) != 1 {
 		t.Fatalf("identity session's tool host has %d routes, want 1", len(routes))
@@ -1015,7 +1015,7 @@ func TestRenderGatewayRoutes_NoKernelRouteOnTheToolHost(t *testing.T) {
 func TestRenderGatewayRoutes_IdentityHostRoutes(t *testing.T) {
 	u := identityTool(testToolA)
 	d, _ := renderTools(t, nil, nil, []ToolUpstream{u})
-	vh := resolveHost(t, d, "k-"+u.SessionID+"."+testGatewayDomain)
+	vh := resolveHost(t, d, "k-"+u.SessionID+"."+testGatewayTools)
 	if vh["name"] != "k-"+u.SessionID {
 		t.Fatalf("identity host resolves to %v", vh["name"])
 	}
@@ -1094,7 +1094,7 @@ func TestRenderGatewayRoutes_ToolHostsRefuseFraming(t *testing.T) {
 // identity host still refuses framing altogether.
 func TestRenderGatewayRoutes_ToolHostFramedByTheConfiguredWorkspaceOrigin(t *testing.T) {
 	const origin = "http://ws-7.localhost"
-	out, err := RenderGatewayRoutes(testGatewayDomain, origin,
+	out, err := RenderGatewayRoutes(testGatewayDomains, origin,
 		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, []ToolUpstream{identityTool(testToolA)})
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)

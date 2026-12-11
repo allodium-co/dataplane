@@ -229,6 +229,7 @@ type Config struct {
 	// touches nothing for it.
 	// Corresponds to the GATEWAY_DOMAIN environment variable.
 	GatewayDomain string
+	ToolsDomain   string
 	// GatewayWorkspaceOrigin is the exact origin of the workspace UI, the only
 	// origin the gateway accepts cross-origin requests from. Required once
 	// GatewayDomain is set: without a valid origin the routes are not

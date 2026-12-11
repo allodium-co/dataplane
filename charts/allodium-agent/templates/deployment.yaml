@@ -307,6 +307,10 @@ spec:
             # CLUSTER_SPEC_NAME.
             - name: GATEWAY_DOMAIN
               value: {{ .Values.gatewayDomain | quote }}
+            # Domain the tool hosts (t-<sid>, k-<sid>, tools-callback) are
+            # served under; empty serves them under GATEWAY_DOMAIN.
+            - name: TOOLS_DOMAIN
+              value: {{ .Values.toolsDomain | quote }}
             {{- if .Values.gatewayDomain }}
             - name: XDS_PORT
               value: {{ .Values.xdsPort | quote }}

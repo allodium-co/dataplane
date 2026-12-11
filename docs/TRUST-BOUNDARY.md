@@ -861,7 +861,9 @@ whether a catalog has rules.
 ### Tool hosts
 
 A tool, such as a user's notebook UI, runs as one pod per tool session and is
-reached at its own host, `t-<sid>.<domain>`. The pod runs that user's code
+reached at its own host, `t-<sid>.<tools domain>`, under a domain kept apart
+from the data plane's (see [Tool hosts are on another site from
+sign-in](#tool-hosts-are-on-another-site-from-sign-in)). The pod runs that user's code
 with its own login turned off and holds the user's token, so **reaching its
 host is the same as holding the user's identity**. The gateway is the whole
 boundary in front of it, and it works differently from the warehouse and
@@ -989,7 +991,7 @@ tool pod.
   volume. The key never leaves the pod.
 - **Its owner's refresh token, bound to that key.** Opening the tool from
   the workspace also signs the kernel in. The identity container is served
-  only at its own host, `k-<sid>.<domain>`, which carries no user content.
+  only at its own host, `k-<sid>.<tools domain>`, which carries no user content.
   - **Two cookies.** When the gateway redeems the workspace's sign-in code on
     the tool host, it sets that host's cookie and mints a second single-use
     code for the same session and owner. It redirects the browser to
@@ -1007,7 +1009,7 @@ tool pod.
     `dataplane-kernel-<workspace id>`, a client in that realm. The browser's
     sign-in session cookie stays on the sign-in service's origin.
   - **The callback.** The sign-in service redirects to the one callback host,
-    `tools-callback.<domain>/<sid>`. While the session is live, the gateway
+    `tools-callback.<tools domain>/<sid>`. While the session is live, the gateway
     bounces that to `k-<sid>/_allodium/kernel/callback`. On that path the
     gateway admits by cookie alone and never redeems a sign-in code, so the
     sign-in service's `code` parameter reaches the container.
@@ -1145,16 +1147,42 @@ fake it. Faking it keeps only that user's own session running, still metered
 and still counted against the workspace's caps. The agent caps the size of
 both answers, follows no redirect, and treats a time in the future as now.
 
-**`<domain>` must be a domain dedicated to the data plane.** Every host under
-it shares one site, so `SameSite` can't separate a tool host from a sibling
-host, and a sibling host under someone else's control could set cookies for
-the whole domain. The `__Host-` prefix stops such a cookie from overwriting
-the session cookie, but nothing else may be served under that domain. Even
-within it, the sibling hosts are attacker-controllable: other users' tool
-hosts serve those users' code. That is why the tool hosts refuse framing by
-any origin but their own and the workspace's.
+#### Tool hosts are on another site from sign-in
 
-**`<domain>` is served over HTTPS on port 443 only.** Cookies aren't isolated
+**`<domain>` and `<tools domain>` must be domains dedicated to the data
+plane.** Every host under one of them shares one site, so `SameSite` can't
+separate a tool host from a sibling host, and a sibling host under someone
+else's control could set cookies for the whole domain. The `__Host-` prefix
+stops such a cookie from overwriting the session cookie, but nothing else
+may be served under either domain. Even within the tools domain, the
+sibling hosts are attacker-controllable: other users' tool hosts serve those
+users' code. That is why the tool hosts refuse framing by any origin but
+their own and the workspace's.
+
+A tool host runs script from user content, and the data plane's sign-in is
+served at `login.<domain>`. The tool hosts (`t-<sid>`, `k-<sid>` and
+`tools-callback`) are served under `<tools domain>`, a separate registrable
+domain, so that script is cross-site to sign-in: it can't set a cookie
+sign-in receives or crowd sign-in's cookies out of their site's cookie
+limit, and a browser that isolates processes by site keeps it out of
+sign-in's process. Everything else, the warehouses,
+the catalog, the query log and sign-in, stays under `<domain>`. The install
+refuses a tools domain that is a subdomain or parent of `<domain>`. A
+sibling under the same registrable domain is the same site too, and can't
+be told apart without the Public Suffix List, so avoiding it is left to the
+customer. `__Host-` cookies and the exact `Origin` checks hold whatever the
+domain; the separate site is a layer on top of them.
+
+A customer may opt out by serving the tool hosts under `<domain>` itself.
+The tool hosts' own checks are unchanged, but notebook script is then
+same-site with sign-in: it can break sign-in for that browser by filling
+the shared cookie jar, it can share a browser process with sign-in, a cookie
+under `<domain>` without the `__Host-` prefix has no second line of defence
+against it, and it is same-site with anything served under `<domain>` later,
+a management console included. The module's README sets this out as what
+the customer accepts by taking the opt-out.
+
+**Both domains are served over HTTPS on port 443 only.** Cookies aren't isolated
 by port, and neither is `SameSite`. A page served from another port on a tool
 host would carry that host's `__Host-` session cookie, and only the exact
 Origin check keeps it from sending a state-changing request or opening a

@@ -86,6 +86,7 @@ module "data_plane" {
   jwt_audience           = "aud"
   jwks_uri               = "https://kc.example.com/realms/t/protocol/openid-connect/certs"
   dataplane_domain       = "dp.example.com"
+  tools_domain           = "tools.example.net"
   workspace_origin       = "https://app.example.com"
   tls                    = { secret_name = "tls" }
   idp_mapping            = var.idp_mapping

@@ -70,6 +70,7 @@ module "data_plane" {
   catalog_admin_group = var.catalog_admin_group
 
   dataplane_domain = var.dataplane_domain
+  tools_domain     = var.tools_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls
 

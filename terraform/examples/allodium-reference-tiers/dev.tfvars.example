@@ -20,6 +20,7 @@ postgres_storage_size = "20Gi"     # smaller than uat/prd — dev doesn't need p
 storage_class          = ""        # empty = cluster default; set only if the dev cluster needs a specific StorageClass
 
 dataplane_domain = "CHANGE_ME"     # parent domain for dev's services; DNS *.<domain> -> the dev cluster's ingress
+tools_domain     = "CHANGE_ME"     # parent domain for dev's notebooks, on another registrable domain; DNS *.<domain> -> the same ingress
 workspace_origin = "CHANGE_ME"     # https origin of dev's workspace UI
 tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_name = "CHANGE_ME" } }
 

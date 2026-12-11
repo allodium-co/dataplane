@@ -340,6 +340,18 @@ reconciler:
 # gateway: no xDS port, no Service.
 gatewayDomain: ""
 
+# Domain the browser gateway serves the tool hosts under: tool session <sid>
+# at https://t-<sid>.<toolsDomain>, its kernel at k-<sid>.<toolsDomain>, and
+# the tools' sign-in callback at tools-callback.<toolsDomain>. Warehouses,
+# the catalog and the query log stay under gatewayDomain. Tool pages run
+# JavaScript from user content, so this must be a different registrable
+# domain from gatewayDomain, keeping that JavaScript on a different site from
+# sign-in under gatewayDomain; set it equal to gatewayDomain to opt out. Set
+# by the compute umbrella / Terraform together with gatewayDomain; a bare
+# lowercase DNS name with no scheme, port or wildcard. Empty means
+# gatewayDomain.
+toolsDomain: ""
+
 # Exact origin of the workspace UI (e.g. https://acme.app.allodium.io), the
 # only origin the gateway accepts cross-origin requests from: it becomes the
 # CORS allowed origin on every warehouse route. Set together with

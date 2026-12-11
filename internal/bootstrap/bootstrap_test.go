@@ -770,6 +770,43 @@ func TestLoadConfig_GatewayDomainUnsetMeansOff(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_ToolsDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want string
+		wantErr           bool
+	}{
+		{name: "unset leaves tool hosts on the gateway domain", value: "", want: ""},
+		{name: "a separate registrable domain", value: "acme-tools.com", want: "acme-tools.com"},
+		{name: "the gateway domain itself", value: "dp.example.com", want: "dp.example.com"},
+		{name: "uppercase", value: "Acme-Tools.com", wantErr: true},
+		{name: "a single label", value: "tools", wantErr: true},
+		{name: "a wildcard", value: "*.acme-tools.com", wantErr: true},
+		{name: "a port", value: "acme-tools.com:443", wantErr: true},
+		{name: "a trailing dot", value: "acme-tools.com.", wantErr: true},
+		{name: "a URL", value: "https://acme-tools.com", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := gatewayEnv()
+			if tc.value != "" {
+				env["TOOLS_DOMAIN"] = tc.value
+			}
+			cfg, err := LoadConfig(getenvFrom(env), noFiles)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "TOOLS_DOMAIN") {
+					t.Errorf("LoadConfig() err = %v, want one naming TOOLS_DOMAIN", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadConfig() unexpected error: %v", err)
+			}
+			if cfg.Executor.ToolsDomain != tc.want {
+				t.Errorf("Executor.ToolsDomain = %q, want %q", cfg.Executor.ToolsDomain, tc.want)
+			}
+		})
+	}
+}
+
 // The Spark executor quota's three hard limits are set together or not at
 // all. All unset is no quota; a value that does not parse, or only some of
 // them set, must stop the agent naming the variable, since sizing executors

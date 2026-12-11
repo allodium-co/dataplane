@@ -522,6 +522,15 @@ func ValidGatewayWorkspaceOrigin(origin string) bool {
 	return gatewayHTTPSOriginPattern.MatchString(origin) || gatewayLocalOriginPattern.MatchString(origin)
 }
 
+type GatewayDomains struct {
+	Dataplane string
+	Tools     string
+}
+
+func ValidGatewayDomain(name string) bool {
+	return len(name) <= maxGatewayDomainLen && gatewayDomainPattern.MatchString(name)
+}
+
 // ValidGatewayWarehouseID reports whether id can name a warehouse's gateway
 // hostname: an RFC 1123 label short enough that "wh-"+id is still one label.
 func ValidGatewayWarehouseID(id string) bool {
@@ -559,10 +568,11 @@ func ValidGatewayWarehouseID(id string) bool {
 // always renders byte-identical output and an unchanged one never makes Envoy
 // reload. Without a query-log upstream the render is exactly what it is for a
 // gateway that has no query-log reader.
-func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream, services GatewayServices, tools []ToolUpstream) (GatewayRoutes, error) {
-	if err := validateGatewayInputs(domain, workspaceOrigin, services); err != nil {
+func RenderGatewayRoutes(domains GatewayDomains, workspaceOrigin string, ups []WarehouseUpstream, services GatewayServices, tools []ToolUpstream) (GatewayRoutes, error) {
+	if err := validateGatewayInputs(domains, workspaceOrigin, services); err != nil {
 		return GatewayRoutes{}, err
 	}
+	domain := domains.Dataplane
 	valid, skipped := selectGatewayUpstreams(ups)
 	liveTools, skippedTools := selectGatewayTools(tools)
 	cors := gatewayCORSPolicy(workspaceOrigin)
@@ -578,7 +588,7 @@ func RenderGatewayRoutes(domain, workspaceOrigin string, ups []WarehouseUpstream
 		clusters = append(clusters, gatewayCluster(gatewayHostPrefix+u.ID, u.Host, u.Port))
 	}
 	routes.VirtualHosts, clusters = appendGatewayServices(routes.VirtualHosts, clusters, domain, workspaceOrigin, services)
-	routes.VirtualHosts, clusters = appendGatewayTools(routes.VirtualHosts, clusters, domain, workspaceOrigin, liveTools)
+	routes.VirtualHosts, clusters = appendGatewayTools(routes.VirtualHosts, clusters, domains.Tools, workspaceOrigin, liveTools)
 	routes.VirtualHosts = append(routes.VirtualHosts, gatewayDefaultVirtualHost(cors))
 	clusters = append(clusters, gatewayUnroutedCluster())
 
@@ -610,9 +620,12 @@ func appendGatewayServices(vhs []virtualHost, clusters []cluster, domain, worksp
 // validateGatewayInputs rejects a domain, origin or service upstream that
 // would put an unservable hostname, an unintended CORS origin or an endpoint
 // Envoy refuses into Envoy's config.
-func validateGatewayInputs(domain, workspaceOrigin string, services GatewayServices) error {
-	if len(domain) > maxGatewayDomainLen || !gatewayDomainPattern.MatchString(domain) {
-		return fmt.Errorf("gateway domain %q is not a lowercase DNS name of at most %d characters", domain, maxGatewayDomainLen)
+func validateGatewayInputs(domains GatewayDomains, workspaceOrigin string, services GatewayServices) error {
+	if !ValidGatewayDomain(domains.Dataplane) {
+		return fmt.Errorf("gateway domain %q is not a lowercase DNS name of at most %d characters", domains.Dataplane, maxGatewayDomainLen)
+	}
+	if !ValidGatewayDomain(domains.Tools) {
+		return fmt.Errorf("tools domain %q is not a lowercase DNS name of at most %d characters", domains.Tools, maxGatewayDomainLen)
 	}
 	if !ValidGatewayWorkspaceOrigin(workspaceOrigin) {
 		return fmt.Errorf("gateway workspace origin %q is not https://host[:port] (http:// only for localhost)", workspaceOrigin)

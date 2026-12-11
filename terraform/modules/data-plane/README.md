@@ -24,11 +24,14 @@ control-plane credential.
   and column rules" below.
 - The browser auth gateway, part of the compute chart: an Envoy proxy with a
   token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
-  wildcard Ingress for `*.<dataplane_domain>`. It is the single entry point
-  for browser traffic: it checks each request's access token and DPoP proof
-  against your tenant identity (`jwt_issuer`, `jwt_audience`, `jwks_uri`) and routes it by hostname: `wh-<id>.<dataplane_domain>` to
-  that warehouse, `catalog.<dataplane_domain>` to Polaris. It is always
-  installed, so the identity inputs are required.
+  wildcard Ingress for `*.<dataplane_domain>` and `*.<tools_domain>`. It is
+  the single entry point for browser traffic: it checks each request's
+  access token and DPoP proof against your tenant identity (`jwt_issuer`,
+  `jwt_audience`, `jwks_uri`) and routes it by hostname:
+  `wh-<id>.<dataplane_domain>` to that warehouse,
+  `catalog.<dataplane_domain>` to Polaris, and `t-<id>.<tools_domain>` to a
+  user's notebook. It is always installed, so the identity inputs are
+  required.
 - NetworkPolicies that keep the engines behind the gateway: Trino warehouse
   coordinators admit traffic only from the gateway and from warehouse pods,
   Polaris only from the gateway, the warehouse coordinators and, while Spark
@@ -153,8 +156,9 @@ filesystem dependency on anything outside itself.
   key that can read and write that bucket. Clients use path-style addressing.
   By default (`storage_credential_mode = "vended"`) the store must also
   support STS AssumeRole for that key; see "Storage credentials" below.
-- An ingress controller that serves `*.<dataplane_domain>` over HTTPS on
-  port 443, terminating TLS with the certificate from `tls`, and sets
+- An ingress controller that serves `*.<dataplane_domain>` and
+  `*.<tools_domain>` over HTTPS on port 443, terminating TLS with the
+  certificate from `tls` (and `tools_tls_secret_name`, when set), and sets
   `X-Forwarded-Proto: https` on what it forwards to the gateway. No other
   port is supported. The client's source address must survive any load
   balancer in front of it, or the gateway sees every client as that load
@@ -201,6 +205,7 @@ module "data_plane" {
   jwks_uri     = var.jwks_uri
 
   dataplane_domain = "lakehouse.acme.internal"
+  tools_domain     = "lakehouse.acme-tools.internal"
   workspace_origin = "https://acme.app.allodium.io"
   tls              = { secret_name = "lakehouse-tls" }
 }
@@ -303,9 +308,10 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `jwt_issuer` | Issuer (`iss`) of your users' access tokens (e.g. `https://keycloak.example.com/realms/TENANT`). The auth gateway and the Trino warehouses accept only tokens from it. Must not be empty. |
 | `jwt_audience` | Audience (`aud`) the access tokens must carry for this data plane. Must not be empty. |
 | `jwks_uri` | The HTTPS JWKS endpoint the access tokens are signed with, fetched live so key rotation needs no redeploy (see "Egress"). Required: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. `jwks_json`, a static JWKS document (RFC 7517, PUBLIC keys only), may be set alongside it but cannot replace it. |
-| `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `https://<name>.<dataplane_domain>`, on port 443 only. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
+| `dataplane_domain` | Parent domain the services are served under (e.g. `lakehouse.acme.internal`); each is reached at `https://<name>.<dataplane_domain>`, on port 443 only, sign-in at `login.<dataplane_domain>` included. Lowercase DNS name of at least two labels, no wildcard, scheme, port, path or trailing dot. See "Domain and TLS" below. |
+| `tools_domain` | Parent domain your users' notebooks and other tools are served under (e.g. `lakehouse.acme-tools.internal`), under a different registrable domain from `dataplane_domain`, so the JavaScript notebook output runs is on another site from sign-in. Same format as `dataplane_domain`. A subdomain or parent of `dataplane_domain` fails the plan; equal to it is the opt-out. See "Tools domain" below. |
 | `workspace_origin` | Exact origin of your workspace UI in the hosted control plane (e.g. `https://acme.app.allodium.io`), the only origin the gateway accepts cross-origin requests from. `https://host[:port]`, no path or trailing slash. `http` is accepted only for `localhost` and `*.localhost`, which browsers treat as loopback, so it cannot serve a real deployment. |
-| `tls` | Source of the certificate for `*.<dataplane_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. See "Domain and TLS" below. |
+| `tls` | Source of the certificate for `*.<dataplane_domain>` and `*.<tools_domain>`: exactly one of `secret_name` or `cert_manager = { issuer_kind, issuer_name }`. With `secret_name`, its certificate covers both unless `tools_tls_secret_name` is set. See "Domain and TLS" below. |
 
 ### Optional
 
@@ -324,6 +330,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace` and `issuer_namespace`. |
 | `issuer_namespace` | `allodium-dataplane-issuer` | Namespace created for the issuer chart (the in-cluster token issuer, its ES256 signing key and its private-CA JWKS endpoint). A DNS-1123 label; must differ from `compute_namespace` and `storage_namespace`. |
 | `issuer_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `issuer_namespace` holding the certificate for `login.<dataplane_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`; leave empty with `tls.cert_manager`. |
+| `tools_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `compute_namespace` holding the certificate for `*.<tools_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`, whose certificate must then cover `*.<tools_domain>` too. Refused with `tls.cert_manager`, which issues one certificate for both, and when `tools_domain` equals `dataplane_domain`. See "Tools domain" below. |
 | `issuer_signing_key_secret_name` | `""` (generated in-cluster) | Optional existing Secret in `issuer_namespace` holding the ES256 signing key under `active.pem` (and optional `*.pub.pem` overlap keys during rotation). Empty generates and preserves the key in-cluster with zero private keys in Terraform state. |
 | `issuer_image` | `""` (published image) | Image for the in-cluster token issuer, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/issuer@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/issuer`). |
 | `idp_mapping` | `{}` (fail closed) | Customer-held mapping from upstream IdP groups and subjects to Allodium Polaris groups (`groups`), data-plane roles (`role_bindings.by_group`, `role_bindings.by_subject`), catalog admin subjects (`catalog_admin_subjects`), and service-account bindings (`service_accounts`). Stored in ConfigMap `issuer-idp-mapping` in `issuer_namespace`, outside the agent's Role. Validated at plan time and on issuer load/reload: Allodium group names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and cannot be `service_admin`, `ALL`, `trino-catalog-reader`, or `spark-catalog-writer`; roles must come from the data-plane role enum; and `service_accounts` keys must match `svc-<name>` and cannot grant `workspace:admin` or `catalog:admin`. |
@@ -1055,16 +1062,23 @@ its pod is Pending on its volume.
 ## Domain and TLS
 
 Your browser reaches each data-plane service directly at
-`https://<name>.<dataplane_domain>`, so the data plane needs one wildcard
-certificate for `*.<dataplane_domain>`. TLS is mandatory: there is no
-plaintext option. Provide the certificate in one of two ways through `tls`:
+`https://<name>.<dataplane_domain>`, and each notebook at
+`https://t-<id>.<tools_domain>` (see "Tools domain" below), so the data plane
+needs wildcard certificates for `*.<dataplane_domain>` and
+`*.<tools_domain>`. TLS is mandatory: there is no plaintext option. Provide
+the certificate in one of two ways through `tls`:
 
 - `secret_name`: an existing `kubernetes.io/tls` Secret in the compute
   namespace (`compute_namespace`) that holds a certificate (and key)
-  for `*.<dataplane_domain>`. You create and rotate it.
+  for `*.<dataplane_domain>` and `*.<tools_domain>`. You create and rotate
+  it. To keep the two in separate certificates, put the one for
+  `*.<tools_domain>` in a second Secret in the same namespace and name it in
+  `tools_tls_secret_name`.
 - `cert_manager`: the name and kind (`ClusterIssuer`, the default, or
-  `Issuer`) of a cert-manager issuer in your cluster that issues the
-  certificate.
+  `Issuer`) of a cert-manager issuer in your cluster that issues one
+  certificate for both. An ACME issuer such as Let's Encrypt issues
+  wildcards only through a DNS-01 solver, which must be able to answer for
+  both domains.
 
 ```hcl
 tls = { secret_name = "lakehouse-tls" }
@@ -1072,10 +1086,10 @@ tls = { secret_name = "lakehouse-tls" }
 tls = { cert_manager = { issuer_kind = "ClusterIssuer", issuer_name = "letsencrypt" } }
 ```
 
-Point DNS for `*.<dataplane_domain>` at your cluster's ingress. The
-gateway's wildcard Ingress serves every name under the domain with this
-certificate. `workspace_origin` is the only origin it accepts cross-origin
-browser requests from.
+Point DNS for `*.<dataplane_domain>` and `*.<tools_domain>` at your
+cluster's ingress. The gateway's wildcard Ingress serves every name under
+both domains with these certificates. `workspace_origin` is the only origin
+it accepts cross-origin browser requests from.
 
 **The domain is served on port 443 only.** Point it at an ingress that
 listens on 443, not on 8443 or a NodePort. The workspace and the data
@@ -1092,13 +1106,77 @@ a notebook's host would carry its session cookie. `tool_gateway_address`, the
 in-cluster address notebook kernels dial for the gateway, must use 443 as
 well, and the module rejects any other port.
 
+## Tools domain
+
+Notebooks, and every other tool your users open from the workspace, are
+served under their own domain, `tools_domain`: each session at
+`t-<id>.<tools_domain>`, its kernel's sign-in at `k-<id>.<tools_domain>`
+and `tools-callback.<tools_domain>`. Everything else stays under
+`dataplane_domain`: the warehouses (`wh-<id>`), the catalog, the query log
+and sign-in (`login`).
+
+**Why.** A notebook page runs JavaScript from your users' content: cell
+outputs, widgets and the libraries they load. Browsers group hosts into
+sites by registrable domain, the part of a name bought from a registrar or
+defined by your internal DNS (`acme.com`, `acme.internal`), and share
+cookies and `SameSite` decisions, and sometimes a process, across a site.
+A separate registrable domain keeps that script on a different site from
+sign-in, so nothing it does in the browser can reach sign-in's cookies or
+pages through being same-site.
+
+**What you need.** A second wildcard DNS record, `*.<tools_domain>`,
+pointing at the same ingress, and a certificate for it (see "Domain and
+TLS" above): one certificate covering both wildcards, or a second Secret in
+`tools_tls_secret_name`. With an ACME issuer, wildcards need DNS-01 for the
+second domain too. On internal DNS a second domain costs nothing:
+`acme-tools.internal` is a different site from `acme.internal`, so
+`lakehouse.acme-tools.internal` beside `lakehouse.acme.internal` works.
+
+**What is the same site, and refused or not.** The site is the registrable
+domain, not the whole name:
+
+- A subdomain or parent of `dataplane_domain`, such as
+  `tools.lakehouse.acme.com` beside `lakehouse.acme.com`, is the **same**
+  site. The plan refuses it.
+- A sibling under the same registrable domain, such as `tools.acme.com`
+  beside `lakehouse.acme.com`, is the same site too. Telling it apart needs
+  the Public Suffix List, so the plan **cannot** refuse it: choose a
+  different registrable domain yourself, such as `acme-tools.com`.
+
+Two protections hold whatever the domain: every session cookie the gateway
+sets is a `__Host-` cookie, bound to its exact host, and a notebook host
+accepts a state-changing request or a websocket only when its `Origin` is
+exactly `https://<that host>`. The tools domain is what keeps notebook
+script off sign-in's site on top of those.
+
+**Opting out.** Setting `tools_domain = dataplane_domain` serves notebooks
+beside sign-in, under the one wildcard certificate for
+`*.<dataplane_domain>`. It is accepted, so an install that can't get a
+second domain still works, but by taking it you accept that:
+
+- notebook JavaScript can break sign-in for that browser, by filling the
+  cookie jar the two hosts then share, until the browser evicts sign-in's
+  cookies or sends more cookie data than sign-in accepts;
+- a notebook page can share a browser process with sign-in: browsers
+  isolate processes by site, so only that boundary would keep a browser bug
+  or a side channel in notebook script from reading sign-in's pages;
+- a cookie that isn't `__Host-`, on any host under the domain, has no second
+  line of defence against notebook script that sets or overwrites it;
+- notebooks become same-site with any management console served under the
+  data-plane domain in future, and that console then has to defend against
+  them.
+
+To leave the opt-out, add the DNS record and certificate for the new
+domain first, then set `tools_domain` to it and apply.
+
 ## Ingress controller
 
 The gateway's wildcard Ingress is served by an ingress controller you run;
 the module doesn't install one. It needs:
 
-- **TLS for `*.<dataplane_domain>`.** The controller terminates TLS on port
-  443 with the certificate from `tls`, which the Ingress names.
+- **TLS for `*.<dataplane_domain>` and `*.<tools_domain>`.** The controller
+  terminates TLS on port 443 with the certificate from `tls` (and
+  `tools_tls_secret_name`, when set), which the Ingress names.
 - **`X-Forwarded-Proto: https`** on every request it forwards to the
   gateway. Trino builds the `nextUri` it hands the browser, the URL the
   browser fetches each query's next page of results from, from that header;

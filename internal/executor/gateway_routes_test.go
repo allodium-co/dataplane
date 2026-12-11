@@ -70,7 +70,7 @@ func rendered(t *testing.T, services domain.GatewayServices, ids ...string) gate
 	for _, id := range ids {
 		ups = append(ups, domain.WarehouseUpstream{ID: id, Host: whShortName(id) + "." + gwNamespace + ".svc.cluster.local", Port: trinoPort})
 	}
-	out, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, services, nil)
+	out, err := domain.RenderGatewayRoutes(domain.GatewayDomains{Dataplane: gwDomain, Tools: gwDomain}, gwOrigin, ups, services, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -489,6 +489,7 @@ const (
 	gwToolServicesPath = "/api/v1/namespaces/compute/services?labelSelector=app=tool-session,managed-by=platform-agent"
 	gwToolA            = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
 	gwToolB            = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+	gwToolsDomain      = "dp-tools.example.net"
 )
 
 // toolServicesJSON is a tool session Service list: one Service per session,
@@ -510,38 +511,53 @@ func toolServicesJSON(ids ...string) []byte {
 }
 
 func TestSyncWarehouseRoutes_RoutesToolSessions(t *testing.T) {
-	f := &fakeK8s{getByPath: map[string]fakeGetResp{
-		gwServicesPath:     {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
-		gwToolServicesPath: {body: toolServicesJSON(gwToolB, gwToolA), status: http.StatusOK},
-	}}
-	g := &fakeGateway{}
-	if err := newGatewayExecutor(f, g).SyncWarehouseRoutes(context.Background()); err != nil {
-		t.Fatalf("SyncWarehouseRoutes: %v", err)
-	}
-	if len(g.publishes) != 1 {
-		t.Fatalf("publishes = %d, want 1", len(g.publishes))
-	}
+	for _, tc := range []struct {
+		name, toolsDomain, wantToolsDomain string
+	}{
+		{name: "on the gateway domain when no tools domain is set", toolsDomain: "", wantToolsDomain: gwDomain},
+		{name: "on the tools domain when one is set", toolsDomain: gwToolsDomain, wantToolsDomain: gwToolsDomain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeK8s{getByPath: map[string]fakeGetResp{
+				gwServicesPath:     {body: servicesJSON(gwWarehouseA), status: http.StatusOK},
+				gwToolServicesPath: {body: toolServicesJSON(gwToolB, gwToolA), status: http.StatusOK},
+			}}
+			g := &fakeGateway{}
+			e := newGatewayExecutor(f, g)
+			e.cfg.ToolsDomain = tc.toolsDomain
+			if err := e.SyncWarehouseRoutes(context.Background()); err != nil {
+				t.Fatalf("SyncWarehouseRoutes: %v", err)
+			}
+			if len(g.publishes) != 1 {
+				t.Fatalf("publishes = %d, want 1", len(g.publishes))
+			}
 
-	tools := []domain.ToolUpstream{
-		{SessionID: gwToolB, OwnerSub: "owner-b", Host: "t-" + gwToolB + ".compute.svc.cluster.local", Port: 2718},
-		{SessionID: gwToolA, OwnerSub: "owner-a", Host: "t-" + gwToolA + ".compute.svc.cluster.local", Port: 2718},
-	}
-	ups := []domain.WarehouseUpstream{{ID: gwWarehouseA, Host: whShortName(gwWarehouseA) + ".compute.svc.cluster.local", Port: trinoPort}}
-	want, err := domain.RenderGatewayRoutes(gwDomain, gwOrigin, ups, domain.GatewayServices{}, tools)
-	if err != nil {
-		t.Fatalf("RenderGatewayRoutes: %v", err)
-	}
-	got := g.publishes[0]
-	if got.rds != string(want.RDS) || got.cds != string(want.CDS) {
-		t.Errorf("published routes do not match the render with tools:\n%s\n%s", got.rds, got.cds)
-	}
-	for _, host := range []string{`"t-` + gwToolA + `.` + gwDomain + `"`, `"t-` + gwToolB + `.` + gwDomain + `"`} {
-		if !strings.Contains(got.rds, host) {
-			t.Errorf("rds has no virtual host %s", host)
-		}
-	}
-	if !reflect.DeepEqual(got.warehouseIDs, []string{gwWarehouseA}) {
-		t.Errorf("warehouse IDs = %v, want only the warehouse", got.warehouseIDs)
+			tools := []domain.ToolUpstream{
+				{SessionID: gwToolB, OwnerSub: "owner-b", Host: "t-" + gwToolB + ".compute.svc.cluster.local", Port: 2718},
+				{SessionID: gwToolA, OwnerSub: "owner-a", Host: "t-" + gwToolA + ".compute.svc.cluster.local", Port: 2718},
+			}
+			ups := []domain.WarehouseUpstream{{ID: gwWarehouseA, Host: whShortName(gwWarehouseA) + ".compute.svc.cluster.local", Port: trinoPort}}
+			want, err := domain.RenderGatewayRoutes(domain.GatewayDomains{Dataplane: gwDomain, Tools: tc.wantToolsDomain}, gwOrigin, ups, domain.GatewayServices{}, tools)
+			if err != nil {
+				t.Fatalf("RenderGatewayRoutes: %v", err)
+			}
+			got := g.publishes[0]
+			if got.rds != string(want.RDS) || got.cds != string(want.CDS) {
+				t.Errorf("published routes do not match the render with tools:\n%s\n%s", got.rds, got.cds)
+			}
+			for _, host := range []string{
+				`"t-` + gwToolA + `.` + tc.wantToolsDomain + `"`,
+				`"t-` + gwToolB + `.` + tc.wantToolsDomain + `"`,
+				`"wh-` + gwWarehouseA + `.` + gwDomain + `"`,
+			} {
+				if !strings.Contains(got.rds, host) {
+					t.Errorf("rds has no virtual host %s", host)
+				}
+			}
+			if !reflect.DeepEqual(got.warehouseIDs, []string{gwWarehouseA}) {
+				t.Errorf("warehouse IDs = %v, want only the warehouse", got.warehouseIDs)
+			}
+		})
 	}
 }
 

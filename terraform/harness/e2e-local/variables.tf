@@ -263,13 +263,19 @@ variable "dataplane_domain" {
   type        = string
 }
 
+variable "tools_domain" {
+  description = "Parent domain the tool sessions are served under; from the downloaded tfvars when the control plane issues one. Empty (the default) passes dataplane_domain, the module's opt-out, so the local stack serves tools beside sign-in until the issued tfvars carry a tools domain. scripts/tenant-tf.sh adds *.<tools_domain> to the local certificate when it differs."
+  type        = string
+  default     = ""
+}
+
 variable "workspace_origin" {
   description = "Origin of the workspace UI; from the downloaded tfvars"
   type        = string
 }
 
 variable "tls" {
-  description = "Certificate source for *.<dataplane_domain>. scripts/tenant-tf.sh names a Secret and fills it with scripts/local-dataplane-cert.sh after apply."
+  description = "Certificate source for *.<dataplane_domain> and *.<tools_domain>. scripts/tenant-tf.sh names a Secret and fills it with scripts/local-dataplane-cert.sh after apply, with one certificate for both."
   type = object({
     secret_name = optional(string, "")
     cert_manager = optional(object({

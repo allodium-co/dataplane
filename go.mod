@@ -97,7 +97,7 @@ require (
 
 require (
 	github.com/allodium-co/contract v0.11.0
-	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260720211330-0afa2a65878a

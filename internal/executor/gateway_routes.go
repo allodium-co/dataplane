@@ -47,7 +47,7 @@ func (e *Executor) SyncWarehouseRoutes(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	routes, err := domain.RenderGatewayRoutes(e.cfg.GatewayDomain, e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayServices(), e.gatewayToolUpstreams(ctx))
+	routes, err := domain.RenderGatewayRoutes(e.cfg.gatewayDomains(), e.cfg.GatewayWorkspaceOrigin, ups, e.gatewayServices(), e.gatewayToolUpstreams(ctx))
 	if err != nil {
 		return fmt.Errorf("render gateway routes: %w", err)
 	}
