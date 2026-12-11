@@ -238,6 +238,24 @@ variable "catalog_admin_group" {
   type        = string
 }
 
+variable "idp_mapping" {
+  description = "Optional data-plane IdP group/subject mapping and service-account bindings passed through to the data-plane module."
+  type = object({
+    groups = optional(map(string), {})
+    role_bindings = optional(object({
+      by_group   = optional(map(list(string)), {})
+      by_subject = optional(map(list(string)), {})
+    }), {})
+    catalog_admin_subjects = optional(list(string), [])
+    service_accounts = optional(map(object({
+      groups         = optional(list(string), [])
+      allodium_roles = optional(list(string), [])
+    })), {})
+  })
+  default  = {}
+  nullable = false
+}
+
 # Browser access ---------------------------------------------------------------
 
 variable "dataplane_domain" {

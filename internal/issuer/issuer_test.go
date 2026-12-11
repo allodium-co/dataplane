@@ -381,7 +381,7 @@ func TestConfigFromEnvValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConfigFromEnv valid: %v", err)
 	}
-	if cfg.ReloadInterval != 5*time.Second || cfg.PublicAddr != ":8080" || cfg.JWKSAddr != ":8443" {
+	if cfg.ReloadInterval != 5*time.Second || cfg.PublicAddr != ":8080" || cfg.JWKSAddr != ":8443" || cfg.MappingFile != "/etc/issuer/mapping/mapping.json" {
 		t.Fatalf("unexpected cfg: %+v", cfg)
 	}
 
@@ -407,6 +407,8 @@ func TestConfigFromEnvValidation(t *testing.T) {
 func TestRuntimeServeAndShutdown(t *testing.T) {
 	keyDir := t.TempDir()
 	tlsDir := t.TempDir()
+	mappingFile := filepath.Join(t.TempDir(), "mapping.json")
+	writeBytes(t, mappingFile, []byte(`{"groups":{"idp-analysts":"analysts"}}`))
 	_, privPEM := generateP256PEM(t)
 	writeBytes(t, filepath.Join(keyDir, signing.DefaultActiveKeyFile), privPEM)
 	caPEM, leafCert, leafKey := generateTestCAAndLeaf(t, "localhost")
@@ -419,6 +421,7 @@ func TestRuntimeServeAndShutdown(t *testing.T) {
 		SigningKeyDir:   keyDir,
 		SigningKeyFile:  signing.DefaultActiveKeyFile,
 		JWKSTLSDir:      tlsDir,
+		MappingFile:     mappingFile,
 		PublicAddr:      "127.0.0.1:0",
 		JWKSAddr:        "127.0.0.1:0",
 		HealthAddr:      "127.0.0.1:0",
@@ -493,6 +496,7 @@ func TestRuntimeServeAndShutdown(t *testing.T) {
 		"ISSUER_WORKSPACE_ORIGIN": "https://acme.app.allodium.io",
 		"ISSUER_SIGNING_KEY_DIR":  filepath.Join(t.TempDir(), "missing"),
 		"ISSUER_JWKS_TLS_DIR":     tlsDir,
+		"ISSUER_MAPPING_FILE":     mappingFile,
 	}
 	if code := issuer.Main(t.Context(), func(k string) string { return badStartEnv[k] }); code != 1 {
 		t.Fatalf("Main with missing key dir = %d, want 1", code)
@@ -505,6 +509,7 @@ func TestRuntimeServeAndShutdown(t *testing.T) {
 		"ISSUER_WORKSPACE_ORIGIN": "https://acme.app.allodium.io",
 		"ISSUER_SIGNING_KEY_DIR":  keyDir,
 		"ISSUER_JWKS_TLS_DIR":     tlsDir,
+		"ISSUER_MAPPING_FILE":     mappingFile,
 		"ISSUER_PUBLIC_ADDR":      "127.0.0.1:0",
 		"ISSUER_JWKS_ADDR":        "127.0.0.1:0",
 		"ISSUER_HEALTH_ADDR":      "127.0.0.1:0",

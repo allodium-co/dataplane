@@ -29,8 +29,23 @@ signingKey:
   existingSecret: ""
   activeKeyFile: "active.pem"
 
-# How often the issuer polls the mounted signing-key directory for rotations.
+# How often the issuer polls the mounted signing-key directory and IdP mapping
+# ConfigMap for updates.
 keyReloadInterval: "15s"
+
+# Customer-held mapping from upstream IdP groups and subjects to Allodium
+# Polaris principal roles (groups), data-plane roles (allodium_roles), catalog
+# admin subjects, and explicit service-account bindings (svc-*). Rendered into
+# ConfigMap issuer-idp-mapping in this namespace and mounted read-only into the
+# issuer. Empty by default (fail closed: unmapped groups grant nothing and
+# unmapped service accounts are refused).
+idpMapping:
+  groups: {}
+  role_bindings:
+    by_group: {}
+    by_subject: {}
+  catalog_admin_subjects: []
+  service_accounts: {}
 
 # Public exact-host Ingress for https://login.<domain>. Never exposes the
 # internal HTTPS JWKS endpoint (:8443).

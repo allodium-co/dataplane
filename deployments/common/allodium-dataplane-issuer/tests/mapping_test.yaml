@@ -1,0 +1,196 @@
+suite: allodium-dataplane-issuer idpMapping
+templates:
+  - templates/mapping-configmap.yaml
+  - templates/deployment.yaml
+tests:
+  - it: renders an empty fail-closed mapping ConfigMap by default and mounts it into the Deployment
+    asserts:
+      - template: templates/mapping-configmap.yaml
+        hasDocuments:
+          count: 1
+      - template: templates/mapping-configmap.yaml
+        isKind:
+          of: ConfigMap
+      - template: templates/mapping-configmap.yaml
+        equal:
+          path: metadata.name
+          value: issuer-idp-mapping
+      - template: templates/mapping-configmap.yaml
+        exists:
+          path: data["mapping.json"]
+      - template: templates/deployment.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_MAPPING_FILE
+            value: /etc/issuer/mapping/mapping.json
+      - template: templates/deployment.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: idp-mapping
+            mountPath: /etc/issuer/mapping
+            readOnly: true
+      - template: templates/deployment.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: idp-mapping
+            configMap:
+              name: issuer-idp-mapping
+              defaultMode: 292
+
+  - it: renders populated groups, role_bindings, catalog_admin_subjects and service_accounts
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping:
+        groups:
+          entra-gid-analysts: analysts
+        role_bindings:
+          by_group:
+            entra-gid-analysts:
+              - workspace:viewer
+              - compute:user
+          by_subject:
+            google-sub-alice:
+              - workspace:viewer
+        catalog_admin_subjects:
+          - entra-oid-catadmin
+        service_accounts:
+          svc-dbt:
+            groups:
+              - analysts
+            allodium_roles:
+              - compute:user
+              - spark:user
+    asserts:
+      - matchRegex:
+          path: data["mapping.json"]
+          pattern: '"entra-gid-analysts": "analysts"'
+      - matchRegex:
+          path: data["mapping.json"]
+          pattern: '"entra-oid-catadmin"'
+      - matchRegex:
+          path: data["mapping.json"]
+          pattern: '"svc-dbt"'
+
+  - it: rejects invalid Allodium group names
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.groups.idp-bad: -leading-dash
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be 1-64 characters"
+
+  - it: rejects reserved group name service_admin
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.groups.idp-admin: service_admin
+    asserts:
+      - failedTemplate:
+          errorPattern: 'reserved group name "service_admin"'
+
+  - it: rejects reserved group name ALL
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.groups.idp-all: ALL
+    asserts:
+      - failedTemplate:
+          errorPattern: 'reserved group name "ALL"'
+
+  - it: rejects reserved group name trino-catalog-reader
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.groups.idp-trino: trino-catalog-reader
+    asserts:
+      - failedTemplate:
+          errorPattern: 'reserved group name "trino-catalog-reader"'
+
+  - it: rejects reserved group name spark-catalog-writer
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.groups.idp-spark: spark-catalog-writer
+    asserts:
+      - failedTemplate:
+          errorPattern: 'reserved group name "spark-catalog-writer"'
+
+  - it: rejects unknown data-plane role in role_bindings.by_group
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.role_bindings.by_group.idp-a:
+        - super:admin
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown data-plane role "super:admin"'
+
+  - it: rejects unknown data-plane role in role_bindings.by_subject
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.role_bindings.by_subject.sub-a:
+        - bogus:role
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown data-plane role "bogus:role"'
+
+  - it: rejects empty catalog_admin_subjects entry
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.catalog_admin_subjects:
+        - ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "catalog_admin_subjects entries must be non-empty"
+
+  - it: rejects invalid service account client ID
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.service_accounts.not-a-sa:
+        groups:
+          - analysts
+    asserts:
+      - failedTemplate:
+          errorPattern: 'must be a valid svc-<name> client ID'
+
+  - it: rejects reserved group name in service_accounts
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.service_accounts.svc-dbt:
+        groups:
+          - trino-catalog-reader
+    asserts:
+      - failedTemplate:
+          errorPattern: 'reserved group name "trino-catalog-reader"'
+
+  - it: rejects workspace:admin for a service account
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.service_accounts.svc-dbt:
+        allodium_roles:
+          - compute:user
+          - workspace:admin
+    asserts:
+      - failedTemplate:
+          errorPattern: 'forbidden admin role "workspace:admin"'
+
+  - it: rejects catalog:admin for a service account
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.service_accounts.svc-dbt:
+        allodium_roles:
+          - catalog:admin
+    asserts:
+      - failedTemplate:
+          errorPattern: 'forbidden admin role "catalog:admin"'
+
+  - it: rejects unknown role in service_accounts
+    template: templates/mapping-configmap.yaml
+    set:
+      idpMapping.service_accounts.svc-dbt:
+        allodium_roles:
+          - unknown:role
+    asserts:
+      - failedTemplate:
+          errorPattern: 'unknown data-plane role "unknown:role"'

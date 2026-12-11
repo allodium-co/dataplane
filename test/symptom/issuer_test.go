@@ -107,6 +107,10 @@ func TestIssuerSignedTokenVerifiesThroughGatewayJWKSOverPrivateCAAndSurvivesKeyR
 
 	keyDir := t.TempDir()
 	tlsDir := t.TempDir()
+	mappingFile := filepath.Join(t.TempDir(), "mapping.json")
+	if err := os.WriteFile(mappingFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	_, k1PrivPEM, k1PubPEM := issuerTestKeyPEMs(t)
 	_, k2PrivPEM, k2PubPEM := issuerTestKeyPEMs(t)
@@ -136,6 +140,7 @@ func TestIssuerSignedTokenVerifiesThroughGatewayJWKSOverPrivateCAAndSurvivesKeyR
 		SigningKeyDir:   keyDir,
 		SigningKeyFile:  signing.DefaultActiveKeyFile,
 		JWKSTLSDir:      tlsDir,
+		MappingFile:     mappingFile,
 		PublicAddr:      "127.0.0.1:0",
 		JWKSAddr:        "127.0.0.1:0",
 		HealthAddr:      "127.0.0.1:0",

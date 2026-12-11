@@ -90,6 +90,7 @@ module "data_plane" {
   require_auth = var.require_auth
 
   catalog_admin_group = var.catalog_admin_group
+  idp_mapping         = var.idp_mapping
 
   # Test stacks only; see the variable.
   allow_rules_without_network_policy_enforcement = var.allow_rules_without_network_policy_enforcement
