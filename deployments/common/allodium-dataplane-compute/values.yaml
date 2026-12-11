@@ -173,6 +173,33 @@ networkPolicy:
   # widening it lets another pod set them.
   ingressController:
     namespace: ingress-nginx
+  # The cluster DNS pods: the only DNS destination of every pod here
+  # (templates/networkpolicies.yaml #4) and of tool session pods (#16). Each
+  # podLabels entry is a peer of namespace AND that label set, so no other
+  # pod in the namespace is reachable on these ports; an empty podLabels,
+  # entry or ports list fails the render, since it would open the whole
+  # namespace or every port. NetworkPolicy matches after the DNS Service's
+  # DNAT, so ports are the DNS pods' own (target) ports, not the Service's.
+  # podLabels is a list so that setting it replaces the default instead of
+  # merging into it. The defaults fit CoreDNS or kube-dns in kube-system.
+  # OpenShift runs its DNS pods in openshift-dns on 5353: namespace
+  # openshift-dns, podLabels [{dns.operator.openshift.io/daemonset-dns:
+  # default}], ports [5353].
+  # NodeLocal DNSCache answers lookups at a per-node address; in its usual
+  # host-network mode no pod selector matches it, so list that address in
+  # cidrs. Where the cache runs as ordinary pods, as with Cilium's local
+  # redirect, list their labels too: [{k8s-app: kube-dns}, {k8s-app:
+  # node-local-dns}]. Set this the same as the storage chart's
+  # networkPolicy.dns.
+  dns:
+    namespace: kube-system
+    # One label set per kind of DNS pod in namespace; a peer per entry.
+    podLabels:
+      - k8s-app: kube-dns
+    # e.g. ["169.254.20.10/32"], NodeLocal DNSCache's default link-local address.
+    cidrs: []
+    ports:
+      - 53
   # Namespace allodium-dataplane-storage (Postgres) is installed in. With the
   # lockdown on, only the Polaris server and schema bootstrap Job
   # (templates/networkpolicies.yaml #2b), the query-log service (#2c) and,

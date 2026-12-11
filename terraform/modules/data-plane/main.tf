@@ -65,6 +65,16 @@ locals {
   # published with instead of overriding it with "".
   query_log_service_image_values = var.query_log_image != "" ? { image = var.query_log_image } : {}
 
+  # The DNS servers every compute pod and the query-log reader may reach, as both charts'
+  # networkPolicy.dns. One value for both releases, so the storage namespace
+  # resolves names through the same servers as the compute namespace.
+  cluster_dns_values = {
+    namespace = var.cluster_dns.namespace
+    podLabels = var.cluster_dns.pod_labels
+    cidrs     = var.cluster_dns.cidrs
+    ports     = var.cluster_dns.ports
+  }
+
   # The pull Secrets' content for image_registry_credentials, and the Secrets
   # as the charts' imagePullSecrets lists: empty when the input is, and each
   # list is then left out of the values, so the charts keep their default of
@@ -562,12 +572,14 @@ resource "helm_release" "pl_storage" {
         }
         # The query-log reader's JWKS fetch goes to the control plane's
         # public endpoint, like the compute namespace's (see the compute
-        # release's networkPolicy.controlPlane).
+        # release's networkPolicy.controlPlane), and its lookups to the same
+        # cluster DNS servers (local.cluster_dns_values).
         networkPolicy = {
           clientNamespace = kubernetes_namespace.pl_compute.metadata[0].name
           controlPlane = {
             cidrs = var.control_plane_cidrs
           }
+          dns = local.cluster_dns_values
         }
         # The query history's partitions are monthly, and the chart's
         # retention CronJob drops a month only once all of it is older than
@@ -864,6 +876,12 @@ resource "helm_release" "pl_compute" {
       # ingressController is the one namespace the gateway admits traffic from
       # and tool pods may reach on 443, so it must be where the controller
       # serving the gateway's Ingress runs (kube-system on RKE2, for one).
+      #
+      # dns is the one place every pod in the namespace may send to: the
+      # cluster DNS servers in cluster_dns, on their own ports. It bounds
+      # where lookups go, not which names are looked up, and the cluster
+      # resolver forwards names it does not serve (see README.md, "Cluster
+      # DNS").
       networkPolicy = {
         controlPlane = {
           cidrs = var.control_plane_cidrs
@@ -879,6 +897,7 @@ resource "helm_release" "pl_compute" {
         ingressController = {
           namespace = var.ingress_controller_namespace
         }
+        dns = local.cluster_dns_values
       }
       # Browser access through the auth gateway at <name>.<dataplane_domain>:
       # the gateway (Envoy and the token verifier), its Valkey replay cache

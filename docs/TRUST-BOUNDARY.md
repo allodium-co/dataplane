@@ -1082,7 +1082,8 @@ tool pod.
     owner's queries but never read other users' query history or manage
     compute;
   - the gateway's sign-in route (`gateway-idp`, port 9194);
-  - DNS.
+  - the cluster's DNS pods, which forward names they don't serve (see
+    [What the egress lockdown does not stop](#what-the-egress-lockdown-does-not-stop)).
 
   It can't reach Polaris, the Trino coordinators, the gateway's Valkey, the
   agent, other tool pods, the sign-in service or the rest of the control
@@ -1335,6 +1336,30 @@ only its confidentiality.
 Whether the data plane should trust your IdP directly instead, or a key the
 data plane holds, is an open design question. It is not a plan, and nothing
 here promises that it will change.
+
+## What the egress lockdown does not stop
+
+This is about data leaving your cluster, not about what reaches us: the
+agent's connection to the control plane carries none of it. In the compute
+namespace, where the agent and everything your users start run, the data
+plane denies all egress by default and allows each component only the
+destinations it needs. Two paths stay open to code your users run in
+notebooks and on Spark:
+
+- **DNS.** Every pod there may send lookups, to your cluster's DNS pods only
+  (`cluster_dns` in the Terraform module). Your cluster's resolver forwards
+  every name it doesn't serve upstream, so that code can carry data out
+  encoded in the names it looks up, under a domain whose name servers
+  someone else runs. NetworkPolicy can't filter names. Closing it takes a
+  DNS-aware policy in your CNI or a resolver that doesn't forward; see
+  "Cluster DNS" in the
+  [module README](../terraform/modules/data-plane/README.md#cluster-dns).
+- **The object store's addresses.** While Spark is on, Spark drivers and
+  executors may reach `object_store_cidrs` on the object store's ports. Where those addresses
+  serve other buckets too, as a public S3 endpoint does, code holding any
+  key, its own included, can write to a bucket that isn't yours. Closing it
+  is the object store's control, such as a VPC endpoint policy or a
+  restriction on which buckets or networks it serves, not a NetworkPolicy.
 
 ## Honest framing (we will not overstate this)
 

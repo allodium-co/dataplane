@@ -569,6 +569,43 @@ variable "ingress_trusted_proxy_hops" {
   }
 }
 
+# The one destination every compute-namespace pod, and the storage
+# namespace's query-log reader, may send to under default-deny egress. NetworkPolicy reads an empty pod selector
+# as every pod in the namespace, so no label set may be empty. pod_labels is
+# a list so that the charts replace their default with it rather than merge
+# into it.
+variable "cluster_dns" {
+  description = "Where the data plane's pods may send DNS lookups. Every pod in the compute namespace, and the query-log reader in the storage namespace, runs default-deny egress and may reach only these DNS servers on these ports: the pods in namespace that carry any one of the label sets in pod_labels, and the addresses in cidrs. Setting pod_labels replaces the default list, so keep { \"k8s-app\" = \"kube-dns\" } in it when you add a set. The default is the kube-dns/CoreDNS pods in kube-system on port 53; find yours with `kubectl -n kube-system get pods --show-labels`. ports is the DNS pods' own port, not the Service's: NetworkPolicy sees the pod after the Service is translated to it, so on OpenShift, whose DNS pods (namespace openshift-dns, label dns.operator.openshift.io/daemonset-dns = default) listen on 5353, set ports = [5353]. With NodeLocal DNSCache, add its pods' labels to pod_labels, e.g. [{ \"k8s-app\" = \"kube-dns\" }, { \"k8s-app\" = \"node-local-dns\" }] where your CNI sees them as pods (Cilium), or its link-local address to cidrs, e.g. [\"169.254.20.10/32\"], where it runs on the host network (Calico and the like), plus the kube-dns Service's ClusterIP when kube-proxy runs in iptables mode, where the cache answers on that address too. Your cluster resolver forwards names it does not serve upstream, so user code can still send data out encoded in lookup names; see README.md, \"Cluster DNS\"."
+  type = object({
+    namespace  = optional(string, "kube-system")
+    pod_labels = optional(list(map(string)), [{ "k8s-app" = "kube-dns" }])
+    cidrs      = optional(list(string), [])
+    ports      = optional(list(number), [53])
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.cluster_dns.namespace))
+    error_message = "cluster_dns.namespace must be a namespace name: a DNS-1123 label of 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit, e.g. kube-system or openshift-dns."
+  }
+
+  validation {
+    condition     = length(var.cluster_dns.pod_labels) > 0 && alltrue([for l in var.cluster_dns.pod_labels : length(l) > 0])
+    error_message = "cluster_dns.pod_labels must list at least one label set, and each set must name at least one label, e.g. [{ \"k8s-app\" = \"kube-dns\" }]: an empty set would let every pod in the data plane reach every pod in cluster_dns.namespace."
+  }
+
+  validation {
+    condition     = alltrue([for c in var.cluster_dns.cidrs : can(cidrhost(c, 0))])
+    error_message = "Each cluster_dns.cidrs entry must be an IPv4 or IPv6 CIDR, e.g. 169.254.20.10/32 or fd00::a/128."
+  }
+
+  validation {
+    condition     = length(var.cluster_dns.ports) > 0 && alltrue([for p in var.cluster_dns.ports : p >= 1 && p <= 65535 && floor(p) == p])
+    error_message = "cluster_dns.ports must list at least one port, each a whole number between 1 and 65535, e.g. [53], or [5353] on OpenShift."
+  }
+}
+
 # Set by the customer, never issued by the control plane: catalog access is
 # the customer's to decide (docs/TRUST-BOUNDARY.md).
 variable "catalog_admin_group" {

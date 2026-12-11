@@ -116,3 +116,50 @@ controlPlane.namespace (co-located harness).
     - protocol: TCP
       port: {{ $cp.port | default 443 }}
 {{- end -}}
+
+{{/*
+One egress rule to the cluster DNS pods at networkPolicy.dns, with the
+compute chart's semantics so both namespaces resolve names at the same
+pods: a peer per podLabels entry, pairing the namespace with that label set
+in a single element so both are ANDed, plus an ipBlock per cidr, on UDP and
+TCP of each port. An empty label set or port list would select the whole namespace or
+every port, so either fails the render instead.
+*/}}
+{{- define "allodium-dataplane-postgres.dnsEgress" -}}
+{{- $dns := .Values.networkPolicy.dns | default dict -}}
+{{- $ns := required "allodium-dataplane-postgres: networkPolicy.dns.namespace is required: the namespace the cluster DNS pods run in (kube-system on most clusters)." $dns.namespace -}}
+{{- if not (kindIs "slice" $dns.podLabels) -}}
+{{- fail "allodium-dataplane-postgres: networkPolicy.dns.podLabels must be a list of label sets, one per kind of DNS pod, e.g. [{k8s-app: kube-dns}]." -}}
+{{- end -}}
+{{- if not $dns.podLabels -}}
+{{- fail "allodium-dataplane-postgres: networkPolicy.dns.podLabels is empty, so the query-log reader's DNS egress would name no DNS pod. Set it to the cluster DNS pods' label sets ([{k8s-app: kube-dns}] on most clusters)." -}}
+{{- end -}}
+{{- range $dns.podLabels -}}
+{{- if not (and (kindIs "map" .) .) -}}
+{{- fail (printf "allodium-dataplane-postgres: networkPolicy.dns.podLabels has an empty or non-map entry, and an empty label set would let the query-log reader's DNS egress reach every pod in %s. Give each entry the labels of one kind of DNS pod." $ns) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $dns.ports -}}
+{{- fail "allodium-dataplane-postgres: networkPolicy.dns.ports is empty, so the query-log reader's DNS egress would allow every port. Set it to the DNS pods' own ports ([53] on most clusters)." -}}
+{{- end -}}
+- to:
+    {{- range $dns.podLabels }}
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $ns }}
+      podSelector:
+        matchLabels:
+          {{- toYaml . | nindent 10 }}
+    {{- end }}
+    {{- range $dns.cidrs }}
+    - ipBlock:
+        cidr: {{ . }}
+    {{- end }}
+  ports:
+    {{- range $dns.ports }}
+    - protocol: UDP
+      port: {{ . }}
+    - protocol: TCP
+      port: {{ . }}
+    {{- end }}
+{{- end -}}

@@ -60,7 +60,7 @@ tests:
                 - protocol: TCP
                   port: http
 
-  - it: lets a tool pod reach only the ingress controller on 443 and kube-dns
+  - it: lets a tool pod reach only the ingress controller on 443 and the cluster DNS pods
     set: *base
     documentSelector:
       path: metadata.name
@@ -80,6 +80,9 @@ tests:
                 - namespaceSelector:
                     matchLabels:
                       kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
               ports:
                 - protocol: UDP
                   port: 53
@@ -100,6 +103,60 @@ tests:
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: kube-ingress
+
+  - it: resolves at the DNS pods #4 allows, for every DNS shape
+    # #4 and #16 share one template, so a tool pod can never resolve names
+    # somewhere the rest of the namespace cannot, nor the other way round.
+    set:
+      <<: *base
+      networkPolicy.dns.namespace: openshift-dns
+      networkPolicy.dns.podLabels:
+        - dns.operator.openshift.io/daemonset-dns: default
+        - k8s-app: node-local-dns
+      networkPolicy.dns.cidrs:
+        - 169.254.20.10/32
+      networkPolicy.dns.ports:
+        - 5353
+    documentSelector:
+      path: metadata.name
+      value: tool-session-isolation
+    asserts:
+      - equal:
+          path: spec.egress[1]
+          value:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: openshift-dns
+                podSelector:
+                  matchLabels:
+                    dns.operator.openshift.io/daemonset-dns: default
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: openshift-dns
+                podSelector:
+                  matchLabels:
+                    k8s-app: node-local-dns
+              - ipBlock:
+                  cidr: 169.254.20.10/32
+            ports:
+              - protocol: UDP
+                port: 5353
+              - protocol: TCP
+                port: 5353
+
+  - it: refuses an empty DNS pod label set with the lockdown off
+    # #16 renders without the lockdown, so the check must hold there too:
+    # an empty selector would open every pod in the DNS namespace to user
+    # code.
+    set:
+      <<: *base
+      networkPolicy.enabled: false
+      networkPolicy.dns.podLabels:
+        - {}
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.podLabels has an empty or non-map entry
 
   - it: keeps tool pods isolated with the lockdown off
     # The isolation is part of the gateway, not of the optional lockdown: a
@@ -152,7 +209,7 @@ tests:
                 - protocol: TCP
                   port: identity
 
-  - it: lets a tool pod reach only the ingress controller, the gateway's IdP route and kube-dns
+  - it: lets a tool pod reach only the ingress controller, the gateway's IdP route and the cluster DNS pods
     # The IdP route is the identity sidecar's one way to the tenant IdP;
     # nothing else on the gateway pods, and nothing else in the namespace.
     set:
@@ -184,6 +241,9 @@ tests:
                 - namespaceSelector:
                     matchLabels:
                       kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
               ports:
                 - protocol: UDP
                   port: 53

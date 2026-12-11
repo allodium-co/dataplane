@@ -333,6 +333,179 @@ tests:
           path: metadata.name
           value: allow-spark-executor-intra-tenant-ingress
 
+  # --- DNS (#4) ----------------------------------------------------------------
+  # Every pod resolves names at the cluster DNS pods alone: the namespace and
+  # the pods' labels in one peer element, so no other pod in kube-system is
+  # reachable on the DNS port.
+
+  - it: lets every pod reach only the kube-dns pods in kube-system on 53
+    documentSelector:
+      path: metadata.name
+      value: allow-dns-egress
+    asserts:
+      - equal:
+          path: spec.podSelector
+          value: {}
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Egress
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
+              ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+
+  - it: follows OpenShift's DNS namespace, pod labels and target port
+    set:
+      networkPolicy.dns.namespace: openshift-dns
+      networkPolicy.dns.podLabels:
+        - dns.operator.openshift.io/daemonset-dns: default
+      networkPolicy.dns.ports:
+        - 5353
+    documentSelector:
+      path: metadata.name
+      value: allow-dns-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: openshift-dns
+                  podSelector:
+                    matchLabels:
+                      dns.operator.openshift.io/daemonset-dns: default
+              ports:
+                - protocol: UDP
+                  port: 5353
+                - protocol: TCP
+                  port: 5353
+
+  - it: renders a peer per DNS pod label set and an ipBlock per CIDR, for NodeLocal DNSCache
+    set:
+      networkPolicy.dns.podLabels:
+        - k8s-app: kube-dns
+        - k8s-app: node-local-dns
+        - app: dns-cache
+          tier: node
+      networkPolicy.dns.cidrs:
+        - 169.254.20.10/32
+        - fd00::a/128
+      networkPolicy.dns.ports:
+        - 53
+        - 5353
+    documentSelector:
+      path: metadata.name
+      value: allow-dns-egress
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - to:
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: kube-dns
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      k8s-app: node-local-dns
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: kube-system
+                  podSelector:
+                    matchLabels:
+                      app: dns-cache
+                      tier: node
+                - ipBlock:
+                    cidr: 169.254.20.10/32
+                - ipBlock:
+                    cidr: fd00::a/128
+              ports:
+                - protocol: UDP
+                  port: 53
+                - protocol: TCP
+                  port: 53
+                - protocol: UDP
+                  port: 5353
+                - protocol: TCP
+                  port: 5353
+
+  - it: replaces the default DNS pod labels instead of merging into them
+    # A podLabels override is a list, so Helm replaces the default with it:
+    # a single label set that is not kube-dns's leaves no k8s-app: kube-dns
+    # behind, which would otherwise be ANDed in and match no DNS pod.
+    set:
+      networkPolicy.dns.podLabels:
+        - app.kubernetes.io/name: coredns
+    documentSelector:
+      path: metadata.name
+      value: allow-dns-egress
+    asserts:
+      - equal:
+          path: spec.egress[0].to
+          value:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: kube-system
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: coredns
+
+  - it: refuses empty DNS pod labels, which would name no DNS pod
+    set:
+      networkPolicy.dns.podLabels: []
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.podLabels is empty
+
+  - it: refuses DNS pod labels given as one map instead of a list of label sets
+    set:
+      networkPolicy.dns.podLabels:
+        k8s-app: kube-dns
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.podLabels must be a list of label sets
+
+  - it: refuses an empty DNS pod label set, which would open the whole DNS namespace
+    set:
+      networkPolicy.dns.podLabels:
+        - k8s-app: kube-dns
+        - {}
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.podLabels has an empty or non-map entry, and an empty label set would let DNS egress reach every pod in kube-system
+
+  - it: refuses empty DNS ports, which would allow every port
+    set:
+      networkPolicy.dns.ports: []
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.ports is empty
+
+  - it: refuses an empty DNS namespace
+    set:
+      networkPolicy.dns.namespace: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: networkPolicy.dns.namespace is required
+
   - it: renders no Kubernetes API egress when no API server CIDRs are set
     asserts:
       - notEqual:
