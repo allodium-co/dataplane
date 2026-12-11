@@ -1,6 +1,7 @@
 name: CI
 
-# Pull-request and push-to-main checks for this repo: go build/vet/test/lint
+# Pull-request and push-to-main checks for this repo: secret scanning
+# (gitleaks over full git history), go build/vet/test/lint/govulncheck
 # (the tests include symptom tests against a real API server, via envtest),
 # the CRAP gate and nocomments on the Go lines a change adds, helm
 # lint/unittest/template plus an evaluation of the Spark admission policy's
@@ -9,64 +10,25 @@ name: CI
 # renders that do not), terraform fmt/validate plus a check that the
 # CRD copies in the chart and the module match, pytest on the marimo image's
 # kernel identity package, opa fmt/check/test on the Trino warehouses' access
-# policy, a push-less docker build of every image (agent,
-# spark-connect, marimo, query-log), actionlint on this directory, and
-# shellcheck on scripts/ and the images' entrypoint scripts. One job per area,
-# so a failure points at the right place.
+# policy, a push-less docker build and Trivy vulnerability scan of every
+# published image (agent, spark-connect, marimo, query-log), actionlint on
+# this directory, and shellcheck on scripts/ and the images' entrypoint
+# scripts. One job per area, so a failure points at the right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
-# publish-charts.yml (which builds, signs, and attests all four images and
-# publishes the digest-pinned charts), triggered by a v*.*.* tag.
+# publish-charts.yml (which builds, scans, signs, and attests all four images
+# and publishes the digest-pinned charts), triggered by a v*.*.* tag.
 #
 # `.claude/scripts/gate.sh` is the fast local mirror of this file (minus the
-# docker builds, which are too slow for the local loop). CI is the source of
-# truth; keep the two checking the same things.
+# docker builds and image scans, which `make scan-images` and `make prepush`
+# run locally). CI is the source of truth; keep the two checking the same
+# things.
 on:
   pull_request:
     branches: [main]
-    paths:
-      - "**.go"
-      - "**.rego"
-      - "**.md"
-      - "go.mod"
-      - "go.sum"
-      - "cmd/query-log/**"
-      - "internal/querylog/**"
-      - "test/**"
-      - "Makefile"
-      - ".dockerignore"
-      - "scripts/**"
-      - "images/**"
-      - "charts/**"
-      - "deployments/**"
-      - "terraform/**"
-      - ".github/workflows/**"
-      - ".claude/scripts/**"
-      - ".claude/hooks/**"
-      - ".golangci.yml"
   push:
     branches: [main]
-    paths:
-      - "**.go"
-      - "**.rego"
-      - "**.md"
-      - "go.mod"
-      - "go.sum"
-      - "cmd/query-log/**"
-      - "internal/querylog/**"
-      - "test/**"
-      - "Makefile"
-      - ".dockerignore"
-      - "scripts/**"
-      - "images/**"
-      - "charts/**"
-      - "deployments/**"
-      - "terraform/**"
-      - ".github/workflows/**"
-      - ".claude/scripts/**"
-      - ".claude/hooks/**"
-      - ".golangci.yml"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -76,6 +38,32 @@ permissions:
   contents: read
 
 jobs:
+  # Runs on every PR and push over the full git history. Installs the
+  # open-source gitleaks release verified by SHA-256 so no paid org license
+  # token is needed.
+  secrets:
+    name: secrets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          tarball="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o "$tarball"
+          echo "${GITLEAKS_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/bin" gitleaks
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: gitleaks
+        run: scripts/scan-secrets.sh
+
   go:
     name: go
     runs-on: ubuntu-latest
@@ -154,6 +142,9 @@ jobs:
         env:
           LINT_REV: ${{ steps.lint_base.outputs.rev }}
         run: go tool nocomments -since "$LINT_REV"
+
+      - name: govulncheck
+        run: go tool govulncheck ./...
 
   helm:
     name: helm
@@ -502,8 +493,23 @@ jobs:
           context: .
           file: ./Dockerfile
           push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-agent:scan
           cache-from: type=gha,scope=agent
           cache-to: type=gha,mode=max,scope=agent
+
+      - name: Scan agent image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-agent:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
 
       - name: Build spark-connect image (no push)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -511,9 +517,24 @@ jobs:
           context: images/spark-connect
           file: images/spark-connect/Dockerfile
           push: false
+          load: true
           platforms: linux/amd64
+          tags: allodium-spark-connect:scan
           cache-from: type=gha,scope=spark-connect
           cache-to: type=gha,mode=max,scope=spark-connect
+
+      - name: Scan spark-connect image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-spark-connect:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
 
       - name: Build marimo image (no push)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -521,9 +542,23 @@ jobs:
           context: images/marimo
           file: images/marimo/Dockerfile
           push: false
+          load: true
           platforms: linux/amd64
+          tags: allodium-marimo:scan
           cache-from: type=gha,scope=marimo
           cache-to: type=gha,mode=max,scope=marimo
+
+      - name: Scan marimo image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-marimo:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
 
       - name: Build query-log image (no push)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -534,9 +569,23 @@ jobs:
           context: .
           file: images/query-log/Dockerfile
           push: false
+          load: true
           platforms: linux/amd64
+          tags: allodium-query-log:scan
           cache-from: type=gha,scope=query-log
           cache-to: type=gha,mode=max,scope=query-log
+
+      - name: Scan query-log image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-query-log:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
 
   actionlint:
     name: actionlint

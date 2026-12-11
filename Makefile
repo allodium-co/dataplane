@@ -88,7 +88,8 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
         verify-controlplane-egress \
         dp-deps dp-unit-test chart-registry push-local-charts \
         arch-test arch-test-integration \
-        crap envtest lint precommit prepush install-hooks
+        crap envtest lint precommit prepush install-hooks \
+        scan scan-secrets scan-vuln scan-images
 
 # ===========================================================================
 # Data-plane inner loop
@@ -459,6 +460,27 @@ precommit:
 
 prepush:
 	@.claude/scripts/gate.sh
+	@$(MAKE) --no-print-directory scan-images
+
+# ---------------------------------------------------------------------------
+# scan / scan-secrets / scan-vuln / scan-images — security scanners:
+#   scan-secrets: gitleaks over git history and working tree (.gitleaks.toml)
+#   scan-vuln:    go tool govulncheck ./... (reachable Go vulnerabilities)
+#   scan-images:  Trivy over all four published images (fixable HIGH/CRITICAL)
+#   scan:         runs all three scanners in order
+# scan-secrets and scan-vuln also run in .claude/scripts/gate.sh; prepush adds
+# scan-images so pushing catches everything CI and the release workflow check.
+# ---------------------------------------------------------------------------
+scan-secrets:
+	@bash scripts/scan-secrets.sh
+
+scan-vuln:
+	@go tool govulncheck ./...
+
+scan-images:
+	@bash scripts/scan-images.sh
+
+scan: scan-secrets scan-vuln scan-images
 
 install-hooks:
 	@bash scripts/install-hooks.sh

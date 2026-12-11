@@ -1,30 +1,78 @@
-# gitleaks configuration — secret scanning for the published dataplane
-# surface and the rest of the repo. Run with:  gitleaks dir . --no-banner
-#
-# Extends the upstream default ruleset; the allowlist below suppresses
-# vetted false positives ONLY. Every entry documents why it is not a leak.
-# Do NOT add real secrets here — externalize them into k8s Secrets / TF vars.
+# gitleaks configuration — secret scanning over the repository history and
+# working tree. Extends the upstream default ruleset; every allowlist entry
+# below is narrowed to a vetted false positive or synthetic test fixture with
+# its rationale. Do NOT add real secrets here — externalize them into k8s
+# Secrets / Terraform variables.
 
 [extend]
 useDefault = true
 
-[allowlist]
-description = "Vetted false positives — see per-entry rationale"
-# Match regexes below against the whole line, not just the extracted secret,
-# so "<key> = <value>" reference patterns can be recognized.
+[[allowlists]]
+description = "Kubernetes Secret name references (not secret values) in Helm values, templates and Terraform"
 regexTarget = "line"
-
 regexes = [
-  # Kubernetes Secret NAME references (not values). The password lives in the
-  # named Secret; HCL/YAML only carries the reference. e.g. terraform
-  # data-plane module: passwordSecret = "polaris-db-secret".
   '''passwordSecret\s*[=:]\s*["'][^"']+["']''',
-  # secretName / *Secret name references in Helm values and templates.
   '''(secretName|tokenSecret|credentialSecret|adminClientSecret)\s*[=:]''',
 ]
 
+[[allowlists]]
+description = "Gitignored local runtime state (safe if gitleaks dir . is invoked directly)"
 paths = [
-  # Test fixtures use obviously-fake credentials (e.g. clientSecret
-  # "secret-789ghi"). Not real secrets; kept out of the scan.
-  '''.*_test\.go$''',
+  '''^\.env$''',
+  '''^\.local-tenants/''',
+  '''^terraform/harness/e2e-local/terraform\.tfstate''',
+]
+
+[[allowlists]]
+description = "Documentation examples of insecure hardcoded secrets in the Go security skill reference"
+paths = [
+  '''^\.claude/skills/golang-security/references/secrets\.md$''',
+]
+
+[[allowlists]]
+description = "Integration compose curl command using shell environment variable placeholders (not hardcoded credentials)"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^test/integration/compose\.yaml$''',
+]
+regexes = [
+  '''\$\$\{S3_ACCESS_KEY_ID\}:\$\$\{S3_SECRET_ACCESS_KEY\}''',
+]
+
+[[allowlists]]
+description = "Placeholder 64-hex checksum values in Helm umbrella CI render fixtures"
+condition = "AND"
+regexTarget = "line"
+paths = [
+  '''^deployments/common/allodium-dataplane-compute/ci/render-values\.yaml$''',
+  '''^deployments/common/allodium-dataplane-storage/ci/render-values\.yaml$''',
+]
+regexes = [
+  '''(passwordChecksum|credentialsChecksum|readerPasswordChecksum):\s*[0-9a-fA-F]{64}''',
+]
+
+[[allowlists]]
+description = "Helm unittest fixtures containing synthetic credentials, checksums and example PEM header comments"
+paths = [
+  '''^charts/allodium-dataplane-postgres/tests/query_log_reader_test\.yaml$''',
+  '''^charts/allodium-dataplane-postgres/tests/setup_test\.yaml$''',
+  '''^charts/polaris/tests/bootstrap_test\.yaml$''',
+  '''^charts/polaris/tests/object_store_test\.yaml$''',
+  '''^charts/polaris/tests/postgres_password_test\.yaml$''',
+  '''^deployments/common/allodium-dataplane-compute/tests/gateway_machine_key_secret_test\.yaml$''',
+  '''^deployments/common/allodium-dataplane-compute/tests/postgres_password_test\.yaml$''',
+]
+
+[[allowlists]]
+description = "Go and Rego unit and symptom test fixtures containing synthetic secrets, fake JWTs, fake AWS access key IDs and test salt keys"
+paths = [
+  '''^internal/authz/catalogapi/tokens_test\.go$''',
+  '''^internal/authz/machine/keycloak_test\.go$''',
+  '''^internal/authz/rulebundle/bundle_test\.go$''',
+  '''^internal/authz/sparkgate/gate_test\.go$''',
+  '''^internal/authz/trinodryrun/runner_test\.go$''',
+  '''^internal/executor/opa/allodium_test\.rego$''',
+  '''^internal/querylog/readapi_test\.go$''',
+  '''^test/symptom/machineaccess_test\.go$''',
 ]

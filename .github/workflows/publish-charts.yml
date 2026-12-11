@@ -6,11 +6,12 @@ name: Publish data-plane release
 # every semver tag. Control-plane charts are never published — see
 # scripts/publish-charts.sh for the exact chart list.
 #
-# Every image is built and pushed first, then signed keyless with cosign via
-# GitHub Actions OIDC and attested with an SPDX JSON SBOM (syft) and SLSA v1.0
-# build provenance (scripts/sign-image.sh). Keeping all four image jobs in this
-# single workflow gives every image of a release the exact same OIDC signing
-# identity:
+# Every image is built locally and scanned with Trivy (failing on any fixable
+# HIGH or CRITICAL OS or language-package vulnerability) BEFORE it is pushed,
+# then signed keyless with cosign via GitHub Actions OIDC and attested with an
+# SPDX JSON SBOM (syft) and SLSA v1.0 build provenance (scripts/sign-image.sh).
+# Keeping all four image jobs in this single workflow gives every image of a
+# release the exact same OIDC signing identity:
 #   https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/v<VERSION>
 #
 # The publish job waits for all four image jobs and stamps their pushed digests
@@ -66,6 +67,30 @@ jobs:
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build for vulnerability scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-agent:scan
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+
+      - name: Scan agent image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-agent:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
 
       - name: Build and push
         id: build
@@ -139,6 +164,31 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
+      - name: Build for vulnerability scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: images/spark-connect
+          file: images/spark-connect/Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-spark-connect:scan
+          cache-from: type=gha,scope=spark-connect
+          cache-to: type=gha,mode=max,scope=spark-connect
+
+      - name: Scan spark-connect image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-spark-connect:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
+
       - name: Build and push
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -200,6 +250,30 @@ jobs:
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
+      - name: Build for vulnerability scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: images/marimo
+          file: images/marimo/Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-marimo:scan
+          cache-from: type=gha,scope=marimo
+          cache-to: type=gha,mode=max,scope=marimo
+
+      - name: Scan marimo image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-marimo:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
+
       - name: Build and push
         id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -259,6 +333,30 @@ jobs:
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build for vulnerability scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/query-log/Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-query-log:scan
+          cache-from: type=gha,scope=query-log
+          cache-to: type=gha,mode=max,scope=query-log
+
+      - name: Scan query-log image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-query-log:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
 
       - name: Build and push
         id: build

@@ -33,6 +33,7 @@ ARG ICEBERG_VERSION=1.11.0
 ARG ICEBERG_SPARK_RUNTIME=iceberg-spark-runtime-4.1_2.13
 
 RUN apt-get update -qq && \
+    apt-get upgrade -y -qq && \
     apt-get install -y -qq --no-install-recommends curl && \
     # S3A support (hadoop-aws + v1 SDK for Hadoop internals)
     curl -fsSL "https://repo1.maven.org/maven2/org/apache/hadoop/hadoop-aws/${HADOOP_AWS_VERSION}/hadoop-aws-${HADOOP_AWS_VERSION}.jar" \
