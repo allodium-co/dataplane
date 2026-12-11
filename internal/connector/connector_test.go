@@ -203,7 +203,10 @@ func TestRunOnceRoutesDesiredToApplier(t *testing.T) {
 	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, nil, fa, nil)
 
 	// runOnce returns once the stream errors, after the Desired frame is processed.
-	_ = c.runOnce(context.Background())
+	opened, _ := c.runOnce(context.Background())
+	if opened.IsZero() {
+		t.Fatal("runOnce opened a stream but reported no time it opened")
+	}
 
 	got := fa.got()
 	if got == nil {
@@ -263,7 +266,7 @@ func TestRunOnceStreamsObservedStatusUp(t *testing.T) {
 	}}
 	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, nil, nil, fr)
 
-	go c.runOnce(context.Background())
+	go func() { _, _ = c.runOnce(context.Background()) }()
 
 	select {
 	case obs := <-got:
@@ -386,7 +389,7 @@ func TestRunOnceRoutesUsageAckToDrainer(t *testing.T) {
 	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, drainer, nil, nil)
 
 	// runOnce returns once the stream errors, after the ack frame is processed.
-	_ = c.runOnce(context.Background())
+	_, _ = c.runOnce(context.Background())
 
 	if got := drainer.gotAcks(); len(got) != 1 || got[0] != "s-1" {
 		t.Fatalf("Ack calls = %v, want [s-1]", got)
@@ -434,7 +437,7 @@ func TestRunOnceDrainsUsageToStream(t *testing.T) {
 	drainer := &fakeUsageDrainer{rep: &agentpb.UsageReport{WorkspaceID: "ws-1"}}
 	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, drainer, nil, nil)
 
-	go func() { _ = c.runOnce(context.Background()) }()
+	go func() { _, _ = c.runOnce(context.Background()) }()
 
 	select {
 	case msg := <-got:
@@ -496,11 +499,11 @@ func TestRunRetriesAndBacksOff(t *testing.T) {
 
 	var mu sync.Mutex
 	var calls []time.Time
-	c.runOnceFn = func(context.Context) error {
+	c.runOnceFn = func(context.Context) (time.Time, error) {
 		mu.Lock()
 		calls = append(calls, time.Now())
 		mu.Unlock()
-		return errors.New("boom")
+		return time.Time{}, errors.New("boom")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -565,11 +568,11 @@ func TestRunReturnsWhenCtxCancelledDuringRunOnce(t *testing.T) {
 
 	var calls int32
 	started := make(chan struct{})
-	c.runOnceFn = func(ctx context.Context) error {
+	c.runOnceFn = func(ctx context.Context) (time.Time, error) {
 		atomic.AddInt32(&calls, 1)
 		close(started)
 		<-ctx.Done()
-		return ctx.Err()
+		return time.Time{}, ctx.Err()
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -607,13 +610,13 @@ func TestRunReturnsWhenCtxCancelledDuringBackoffWait(t *testing.T) {
 
 	var calls int32
 	called := make(chan struct{}, 1)
-	c.runOnceFn = func(context.Context) error {
+	c.runOnceFn = func(context.Context) (time.Time, error) {
 		atomic.AddInt32(&calls, 1)
 		select {
 		case called <- struct{}{}:
 		default:
 		}
-		return errors.New("boom") // returns immediately, so Run moves into the wait
+		return time.Time{}, errors.New("boom")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -686,31 +689,43 @@ func TestJitterOfZeroIsZero(t *testing.T) {
 	}
 }
 
-func TestRunResetsBackoffAfterAHealthySession(t *testing.T) {
+type scriptedSession struct {
+	length       time.Duration
+	openedStream bool
+}
+
+func newScriptedConnector() *Connector {
 	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
 	c.initialBackoff = 20 * time.Millisecond
 	c.maxBackoff = 160 * time.Millisecond
 	c.healthySession = 200 * time.Millisecond
-	sessionLengths := []time.Duration{0, 0, 0, 0, 250 * time.Millisecond}
+	return c
+}
 
+func runScriptedSessions(t *testing.T, c *Connector, script []scriptedSession) []time.Duration {
+	t.Helper()
 	var mu sync.Mutex
 	var starts, ends []time.Time
 	finished := make(chan struct{})
-	c.runOnceFn = func(ctx context.Context) error {
+	c.runOnceFn = func(ctx context.Context) (time.Time, error) {
 		mu.Lock()
 		n := len(starts)
 		starts = append(starts, time.Now())
 		mu.Unlock()
-		if n == len(sessionLengths) {
+		if n == len(script) {
 			close(finished)
 			<-ctx.Done()
-			return ctx.Err()
+			return time.Time{}, ctx.Err()
 		}
-		time.Sleep(sessionLengths[n])
+		var opened time.Time
+		if script[n].openedStream {
+			opened = time.Now()
+		}
+		time.Sleep(script[n].length)
 		mu.Lock()
 		ends = append(ends, time.Now())
 		mu.Unlock()
-		return errors.New("boom")
+		return opened, errors.New("boom")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -722,18 +737,66 @@ func TestRunResetsBackoffAfterAHealthySession(t *testing.T) {
 	select {
 	case <-finished:
 	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not reach the session after the healthy one")
+		t.Fatal("Run did not reach the session after the scripted ones")
 	}
 	cancel()
 	<-done
 
 	mu.Lock()
 	defer mu.Unlock()
-	gapAfter := func(session int) time.Duration { return starts[session+1].Sub(ends[session]) }
-	if gap := gapAfter(3); gap < c.maxBackoff/2 {
-		t.Fatalf("gap after four short sessions = %v, want at least %v: short sessions must keep growing the backoff", gap, c.maxBackoff/2)
+	gaps := make([]time.Duration, len(script))
+	for i := range script {
+		gaps[i] = starts[i+1].Sub(ends[i])
 	}
-	if gap := gapAfter(4); gap > 3*c.initialBackoff {
-		t.Fatalf("gap after a healthy session = %v, want at most about initialBackoff %v: the backoff was not reset", gap, c.initialBackoff)
+	return gaps
+}
+
+func TestRunResetsBackoffAfterAHealthySession(t *testing.T) {
+	c := newScriptedConnector()
+	gaps := runScriptedSessions(t, c, []scriptedSession{
+		{openedStream: true}, {openedStream: true}, {openedStream: true}, {openedStream: true},
+		{length: 250 * time.Millisecond, openedStream: true},
+	})
+
+	if gaps[3] < c.maxBackoff/2 {
+		t.Fatalf("gap after four short sessions = %v, want at least %v: short sessions must keep growing the backoff", gaps[3], c.maxBackoff/2)
+	}
+	if gaps[4] >= c.maxBackoff/2 {
+		t.Fatalf("gap after a healthy session = %v, want under %v: the backoff was not reset", gaps[4], c.maxBackoff/2)
+	}
+}
+
+func TestRunKeepsBackingOffAfterALongAttemptThatNeverOpenedAStream(t *testing.T) {
+	c := newScriptedConnector()
+	gaps := runScriptedSessions(t, c, []scriptedSession{
+		{}, {}, {}, {},
+		{length: 250 * time.Millisecond},
+	})
+
+	if gaps[4] < c.maxBackoff/2 {
+		t.Fatalf("gap after a %v connect attempt that never opened a stream = %v, want at least %v: a hung connect must not reset the backoff", 250*time.Millisecond, gaps[4], c.maxBackoff/2)
+	}
+}
+
+func TestRunOnceReportsNoOpenedStreamWhenTheControlPlaneRefuses(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := lis.Addr().String()
+	if err := lis.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+	c := New(addr, "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	opened, err := c.runOnce(ctx)
+	if err == nil {
+		t.Fatal("runOnce against a refusing control plane returned no error")
+	}
+	if !opened.IsZero() {
+		t.Fatalf("runOnce never opened a stream but reported it opened at %v", opened)
 	}
 }

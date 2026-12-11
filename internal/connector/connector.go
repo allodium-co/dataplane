@@ -61,7 +61,7 @@ type Connector struct {
 	// Defaulted in New to c.runOnce; an unexported test seam (ALL-164) so
 	// connector_test.go can inject a stub that fails or blocks without a real
 	// gRPC dial. Never settable by a caller of New.
-	runOnceFn func(context.Context) error
+	runOnceFn func(context.Context) (opened time.Time, err error)
 
 	extraDialOpts []grpc.DialOption
 }
@@ -129,12 +129,11 @@ func (c *Connector) IsConnected() bool { return c.connected.Load() }
 func (c *Connector) Run(ctx context.Context) {
 	var backoff time.Duration
 	for {
-		started := time.Now()
-		err := c.runOnceFn(ctx)
+		opened, err := c.runOnceFn(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		backoff = c.nextBackoff(backoff, time.Since(started))
+		backoff = c.nextBackoff(backoff, sessionSince(opened))
 		wait := jitter(backoff)
 		logRunOnceExit(err, wait)
 		select {
@@ -150,6 +149,13 @@ func (c *Connector) nextBackoff(previous, session time.Duration) time.Duration {
 		return c.initialBackoff
 	}
 	return max(c.initialBackoff, min(previous*2, c.maxBackoff))
+}
+
+func sessionSince(opened time.Time) time.Duration {
+	if opened.IsZero() {
+		return 0
+	}
+	return time.Since(opened)
 }
 
 func jitter(backoff time.Duration) time.Duration {
@@ -274,19 +280,20 @@ func (c *Connector) openStream(ctx context.Context, conn *grpc.ClientConn) (agen
 // read Desired frames until the stream errors. ctx outlives the connection
 // (Run reconnects on return); the session's own goroutines are bound to a
 // child context cancelled when recvLoop returns.
-func (c *Connector) runOnce(ctx context.Context) error {
+func (c *Connector) runOnce(ctx context.Context) (time.Time, error) {
 	conn, err := c.dial()
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer conn.Close()
 
 	stream, err := c.openStream(ctx, conn)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 
 	slog.Info("connector: stream opened", "agent_id", c.agentID, "control_plane", c.controlPlaneURL, "tls", c.useTLS)
+	opened := time.Now()
 	c.connected.Store(true)
 	defer c.connected.Store(false)
 
@@ -297,5 +304,5 @@ func (c *Connector) runOnce(ctx context.Context) error {
 	sess.startStatusReporter()
 	go sess.sendLoop()
 
-	return sess.recvLoop()
+	return opened, sess.recvLoop()
 }
