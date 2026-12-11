@@ -92,7 +92,7 @@ require (
 )
 
 require (
-	github.com/allodium-co/contract v0.10.1-0.20261211162118-dd817ab815d3
+	github.com/allodium-co/contract v0.11.0
 	golang.org/x/net v0.58.0 // indirect
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.41.0 // indirect

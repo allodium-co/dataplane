@@ -17,7 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/contract/tokenclaims"
+
 	"github.com/allodium-co/dataplane/internal/authz/machine"
 )
 
@@ -327,7 +328,7 @@ func kcaMachineMarkerMapper() map[string]any {
 	return map[string]any{
 		"name": "allodium-machine", "protocol": "openid-connect", "protocolMapper": "oidc-hardcoded-claim-mapper",
 		"config": map[string]string{
-			"claim.name":                domain.MachineMarkerClaim,
+			"claim.name":                tokenclaims.ClaimMachine,
 			"claim.value":               "true",
 			"jsonType.label":            "boolean",
 			"access.token.claim":        "true",

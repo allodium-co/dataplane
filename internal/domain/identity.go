@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/allodium-co/contract/tokenclaims"
 )
 
 // TenantIdentity is the token-validation contract for a tenant's query path.
@@ -299,11 +301,6 @@ const jwtAuthnFilterName = "envoy.filters.http.jwt_authn"
 // log format in envoyBootstrap.
 const payloadInMetadataKey = "jwt_payload"
 
-// allodiumRolesClaim is the token claim carrying the caller's platform roles,
-// a JSON array of strings. The control plane sets it on the data-plane tokens
-// it exchanges for a workspace's users; a token without it holds no role.
-const allodiumRolesClaim = "allodium_roles"
-
 // sparkUserRoles are the allodium_roles values that let a caller use a Spark
 // cluster; a verified token naming none of them is refused. Using Spark is a
 // permission of its own, spark:user, and a workspace admin holds every
@@ -312,7 +309,7 @@ const allodiumRolesClaim = "allodium_roles"
 // catalog grants, so managing compute must not imply reading it. Each value
 // is matched exactly, so a near miss or another spelling of either name
 // admits nobody.
-var sparkUserRoles = []string{"spark:user", "workspace:admin"}
+var sparkUserRoles = []string{string(tokenclaims.RoleSparkUser), string(tokenclaims.RoleWorkspaceAdmin)}
 
 // rbacFilterName is the Envoy http_filters entry name for the RBAC filter that
 // enforces sparkUserRoles.
@@ -623,14 +620,14 @@ func envoyBootstrap(issuer, audience string, keys envoyJWKSSource, listenPort, u
 					"@type": "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog",
 					"log_format": map[string]any{
 						"json_format": map[string]any{
-							"start_time":         "%START_TIME%",
-							"response_code":      "%RESPONSE_CODE%",
-							"response_flags":     "%RESPONSE_FLAGS%",
-							"duration_ms":        "%DURATION%",
-							"preferred_username": jwtClaimFormat("preferred_username"),
-							"sub":                jwtClaimFormat("sub"),
-							"idp_alias":          jwtClaimFormat("idp_alias"),
-							"amr":                jwtClaimFormat("amr"),
+							"start_time":                       "%START_TIME%",
+							"response_code":                    "%RESPONSE_CODE%",
+							"response_flags":                   "%RESPONSE_FLAGS%",
+							"duration_ms":                      "%DURATION%",
+							tokenclaims.ClaimPreferredUsername: jwtClaimFormat(tokenclaims.ClaimPreferredUsername),
+							tokenclaims.ClaimSubject:           jwtClaimFormat(tokenclaims.ClaimSubject),
+							"idp_alias":                        jwtClaimFormat("idp_alias"),
+							"amr":                              jwtClaimFormat("amr"),
 						},
 					},
 				},
@@ -684,7 +681,7 @@ func sparkRoleRBACFilter() map[string]any {
 			// later Envoys accept metadata with only a deprecation warning.
 			"metadata": map[string]any{
 				"filter": jwtAuthnFilterName,
-				"path":   []map[string]any{{"key": payloadInMetadataKey}, {"key": allodiumRolesClaim}},
+				"path":   []map[string]any{{"key": payloadInMetadataKey}, {"key": tokenclaims.ClaimRoles}},
 				"value": map[string]any{
 					"list_match": map[string]any{
 						"one_of": map[string]any{"string_match": map[string]any{"exact": role}},
@@ -811,7 +808,7 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 				"http-server.authentication.jwt.key-file":          jwksURI,
 				"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 				"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
-				"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
+				"http-server.authentication.jwt.principal-field":   tokenclaims.ClaimPreferredUsername,
 			},
 		}
 		if path := strings.TrimSpace(jwksTrustStorePath); path != "" {
@@ -834,16 +831,12 @@ func DeriveTrinoJWTAuth(ti TenantIdentity, keyDir, jwksTrustStorePath string) (T
 			"http-server.authentication.jwt.key-file":          strings.TrimSuffix(keyDir, "/") + "/" + trinoKeyIDPlaceholder + pemKeyFileSuffix,
 			"http-server.authentication.jwt.required-issuer":   strings.TrimSpace(ti.Issuer),
 			"http-server.authentication.jwt.required-audience": strings.TrimSpace(ti.Audience),
-			"http-server.authentication.jwt.principal-field":   trinoPrincipalClaim,
+			"http-server.authentication.jwt.principal-field":   tokenclaims.ClaimPreferredUsername,
 		},
 		KeyFiles: files,
 		KeyDir:   keyDir,
 	}, nil
 }
-
-// trinoPrincipalClaim is the token claim Trino takes as the user's name; see
-// DeriveTrinoJWTAuth for why it is the username.
-const trinoPrincipalClaim = "preferred_username"
 
 // trinoKeyIDPlaceholder is the token Trino replaces with the JWT header's `kid`
 // in http-server.authentication.jwt.key-file before loading the file. Trino's

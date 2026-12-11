@@ -1,6 +1,10 @@
 package domain
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/allodium-co/contract/tokenclaims"
+)
 
 func TestIsWarehouseHost(t *testing.T) {
 	for host, want := range map[string]bool{
@@ -37,15 +41,15 @@ func TestCheckComputeRole(t *testing.T) {
 		roles []string
 		want  Reason
 	}{
-		{name: "compute:user", host: testHost, roles: []string{ComputeUserRole}},
-		{name: "compute:manager", host: testHost, roles: []string{ComputeManagerRole}},
-		{name: "workspace:admin", host: testHost, roles: []string{WorkspaceAdminRole}},
-		{name: "compute:user among others", host: testHost, roles: []string{"workspace:viewer", ComputeUserRole}},
-		{name: "upper-case host", host: "WH-ABC123.DP.EXAMPLE.COM:443", roles: []string{ComputeUserRole}},
+		{name: "compute:user", host: testHost, roles: []string{string(tokenclaims.RoleComputeUser)}},
+		{name: "compute:manager", host: testHost, roles: []string{string(tokenclaims.RoleComputeManager)}},
+		{name: "workspace:admin", host: testHost, roles: []string{string(tokenclaims.RoleWorkspaceAdmin)}},
+		{name: "compute:user among others", host: testHost, roles: []string{"workspace:viewer", string(tokenclaims.RoleComputeUser)}},
+		{name: "upper-case host", host: "WH-ABC123.DP.EXAMPLE.COM:443", roles: []string{string(tokenclaims.RoleComputeUser)}},
 		{name: "no roles", host: testHost, want: ReasonComputeRoleRequired},
 		{name: "empty roles", host: testHost, roles: []string{}, want: ReasonComputeRoleRequired},
 		{name: "workspace:viewer", host: testHost, roles: []string{"workspace:viewer"}, want: ReasonComputeRoleRequired},
-		{name: "compute:monitor", host: testHost, roles: []string{ComputeMonitorRole}, want: ReasonComputeRoleRequired},
+		{name: "compute:monitor", host: testHost, roles: []string{string(tokenclaims.RoleComputeMonitor)}, want: ReasonComputeRoleRequired},
 		{name: "legacy admin name", host: testHost, roles: []string{"workspace_admin"}, want: ReasonComputeRoleRequired},
 		{name: "near miss", host: testHost, roles: []string{"Compute:User", "compute:", "compute:users", "compute"}, want: ReasonComputeRoleRequired},
 		{name: "upper-case host, no roles", host: "WH-ABC123.DP.EXAMPLE.COM.", want: ReasonComputeRoleRequired},

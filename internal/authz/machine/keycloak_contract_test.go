@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/allodium-co/dataplane/internal/authz/app"
@@ -178,8 +179,8 @@ func kccCheckClaims(t *testing.T, raw, audience string) {
 	slices.Sort(names)
 	t.Logf("token claims: %v", names)
 
-	if got := string(claims[domain.MachineMarkerClaim]); got != "true" {
-		t.Errorf("%s = %s, want the JSON literal true", domain.MachineMarkerClaim, got)
+	if got := string(claims[tokenclaims.ClaimMachine]); got != "true" {
+		t.Errorf("%s = %s, want the JSON literal true", tokenclaims.ClaimMachine, got)
 	}
 	if got, want := string(claims["aud"]), `"`+audience+`"`; got != want {
 		t.Errorf("aud = %s, want %s alone", got, want)

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
+
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
@@ -159,7 +161,7 @@ func TestMachineCachePolicyFailureEvictsTheOlderToken(t *testing.T) {
 	f := newMachineFixture(t)
 	f.submit(t)
 	f.clock.advance(domain.MachineTokenMaxAge)
-	f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{domain.WorkspaceAdminRole} })
+	f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{string(tokenclaims.RoleWorkspaceAdmin)} })
 	wantMachineDenied(t, f.submit(t), 401, domain.ReasonMachineRole)
 	f.tokens.setErr(errIssuerDown)
 	wantMachineDenied(t, f.submit(t), 503, domain.ReasonMachineBackendUnavailable)

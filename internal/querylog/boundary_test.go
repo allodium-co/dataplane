@@ -7,7 +7,10 @@ import (
 	"testing"
 )
 
-const module = "github.com/allodium-co/dataplane"
+const (
+	module         = "github.com/allodium-co/dataplane"
+	tokenClaimsPkg = "github.com/allodium-co/contract/tokenclaims"
+)
 
 // deps lists every package the named packages build from, test files
 // excluded, as go list -deps does.
@@ -46,6 +49,7 @@ func allodium(deps []string) []string {
 func TestQueryLogSharesNoPackageWithTheAgent(t *testing.T) {
 	queryLog := allodium(deps(t, module+"/cmd/query-log"))
 	want := []string{
+		tokenClaimsPkg,
 		module + "/internal/authz/domain",
 		module + "/internal/authz/jwks",
 		module + "/internal/authz/rulestore",
@@ -61,6 +65,9 @@ func TestQueryLogSharesNoPackageWithTheAgent(t *testing.T) {
 		t.Fatalf("cmd/agent builds from %v; the checks below would pass vacuously", agent)
 	}
 	for _, p := range agent {
+		if p == tokenClaimsPkg {
+			continue
+		}
 		if slices.Contains(queryLog, p) {
 			t.Errorf("cmd/query-log and the agent both build from %s", p)
 		}

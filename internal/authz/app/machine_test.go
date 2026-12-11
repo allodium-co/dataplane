@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
@@ -138,8 +139,8 @@ func (f *fakeTokenSource) sign(id MachineIdentity) (string, error) {
 	c := map[string]any{
 		"iss": f.issuer, "sub": machineSub, "aud": audience, "typ": "Bearer",
 		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(),
-		"azp": id.ClientID, "preferred_username": "service-account-" + id.ClientID, domain.MachineMarkerClaim: true, "groups": []string{"analysts"},
-		"allodium_roles": []string{domain.ComputeUserRole},
+		"azp": id.ClientID, "preferred_username": "service-account-" + id.ClientID, tokenclaims.ClaimMachine: true, "groups": []string{"analysts"},
+		"allodium_roles": []string{string(tokenclaims.RoleComputeUser)},
 	}
 	f.mu.Lock()
 	edit := f.claims
@@ -346,16 +347,16 @@ func TestMachineRefusalsAreUniform(t *testing.T) {
 		{name: "issuer refuses the client", setup: func(f *machineFixture) { f.tokens.setErr(fmt.Errorf("HTTP 401: %w", ErrTokenRefused)) },
 			cause: domain.ReasonTokenRefused, verifyCall: true, mintCall: true},
 		{name: "minted token without the marker", setup: func(f *machineFixture) {
-			f.tokens.setClaims(func(c map[string]any) { delete(c, domain.MachineMarkerClaim) })
+			f.tokens.setClaims(func(c map[string]any) { delete(c, tokenclaims.ClaimMachine) })
 		}, cause: domain.ReasonMachineMarker, verifyCall: true, mintCall: true},
 		{name: "minted token for the workspace admin", setup: func(f *machineFixture) {
-			f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{domain.WorkspaceAdminRole} })
+			f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{string(tokenclaims.RoleWorkspaceAdmin)} })
 		}, cause: domain.ReasonMachineRole, verifyCall: true, mintCall: true},
 		{name: "minted token without a compute role", setup: func(f *machineFixture) {
 			f.tokens.setClaims(func(c map[string]any) { delete(c, "allodium_roles") })
 		}, cause: domain.ReasonComputeRoleRequired, verifyCall: true, mintCall: true},
 		{name: "minted token for a catalog admin", setup: func(f *machineFixture) {
-			f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{domain.CatalogAdminRole} })
+			f.tokens.setClaims(func(c map[string]any) { c["allodium_roles"] = []string{string(tokenclaims.RoleCatalogAdmin)} })
 		}, cause: domain.ReasonMachineRole, verifyCall: true, mintCall: true},
 		{name: "minted token from another issuer", setup: func(f *machineFixture) {
 			f.tokens.setClaims(func(c map[string]any) { c["iss"] = "https://idp.example.com/realms/other" })
@@ -402,10 +403,10 @@ func TestMachineNeedsAComputeRole(t *testing.T) {
 		roles   []string
 		allowed bool
 	}{
-		{name: "compute:user", roles: []string{domain.ComputeUserRole}, allowed: true},
-		{name: "compute:manager", roles: []string{domain.ComputeManagerRole}, allowed: true},
+		{name: "compute:user", roles: []string{string(tokenclaims.RoleComputeUser)}, allowed: true},
+		{name: "compute:manager", roles: []string{string(tokenclaims.RoleComputeManager)}, allowed: true},
 		{name: "no role claim"},
-		{name: "compute:monitor", roles: []string{domain.ComputeMonitorRole}},
+		{name: "compute:monitor", roles: []string{string(tokenclaims.RoleComputeMonitor)}},
 		{name: "another role", roles: []string{"workspace:viewer"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

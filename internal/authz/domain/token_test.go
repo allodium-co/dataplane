@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	jose "github.com/go-jose/go-jose/v4"
 
 	gateway "github.com/allodium-co/dataplane/internal/domain"
@@ -321,12 +322,12 @@ func TestAccessTokenComputeRoles(t *testing.T) {
 	}{
 		{name: "absent"},
 		{name: "empty", roles: []string{}},
-		{name: "compute:user", roles: []string{ComputeUserRole}, uses: true},
-		{name: "compute:manager", roles: []string{ComputeManagerRole}, uses: true, monitors: true},
-		{name: "compute:monitor", roles: []string{ComputeMonitorRole}, monitors: true},
-		{name: "workspace:admin", roles: []string{WorkspaceAdminRole}, uses: true, monitors: true},
-		{name: "user and monitor", roles: []string{ComputeUserRole, ComputeMonitorRole}, uses: true, monitors: true},
-		{name: "among others", roles: []string{"workspace:viewer", ComputeUserRole}, uses: true},
+		{name: "compute:user", roles: []string{string(tokenclaims.RoleComputeUser)}, uses: true},
+		{name: "compute:manager", roles: []string{string(tokenclaims.RoleComputeManager)}, uses: true, monitors: true},
+		{name: "compute:monitor", roles: []string{string(tokenclaims.RoleComputeMonitor)}, monitors: true},
+		{name: "workspace:admin", roles: []string{string(tokenclaims.RoleWorkspaceAdmin)}, uses: true, monitors: true},
+		{name: "user and monitor", roles: []string{string(tokenclaims.RoleComputeUser), string(tokenclaims.RoleComputeMonitor)}, uses: true, monitors: true},
+		{name: "among others", roles: []string{"workspace:viewer", string(tokenclaims.RoleComputeUser)}, uses: true},
 		{name: "workspace:viewer", roles: []string{"workspace:viewer"}},
 		{name: "legacy admin name", roles: []string{"workspace_admin"}},
 		{name: "near misses", roles: []string{"Compute:User", "compute:Monitor", "compute:", "compute:managers", "compute"}},
@@ -367,7 +368,7 @@ func TestAccessTokenHasAnyRole(t *testing.T) {
 
 // A compute role anywhere but allodium_roles grants nothing.
 func TestVerifyAccessTokenComputeRolesOnlyFromAllodiumRoles(t *testing.T) {
-	all := []string{ComputeUserRole, ComputeManagerRole, ComputeMonitorRole, WorkspaceAdminRole}
+	all := []string{string(tokenclaims.RoleComputeUser), string(tokenclaims.RoleComputeManager), string(tokenclaims.RoleComputeMonitor), string(tokenclaims.RoleWorkspaceAdmin)}
 	for name, edit := range map[string]func(map[string]any){
 		"realm_access": func(c map[string]any) { c["realm_access"] = map[string]any{"roles": all} },
 		"groups":       func(c map[string]any) { c["groups"] = all },

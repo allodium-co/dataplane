@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/allodium-co/contract/tokenclaims"
 	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
@@ -244,7 +245,7 @@ func (c *Checker) syncIdentity(ctx context.Context, req domain.Request, token do
 		return domain.NewError(domain.ReasonTokenMalformed, "access token has no sub to name the catalog principal")
 	}
 	if err := c.identity.Sync(ctx, token.Subject, Identity{
-		Groups: token.Groups, CatalogAdmin: token.CatalogAdmin(), WorkspaceSession: token.HasAnyRole(domain.WorkspaceViewerRole) && !token.Kernel,
+		Groups: token.Groups, CatalogAdmin: token.CatalogAdmin(), WorkspaceSession: token.HasAnyRole(string(tokenclaims.RoleWorkspaceViewer)) && !token.Kernel,
 	}); err != nil {
 		return c.portFailed(ctx, domain.ReasonIdentitySyncUnavailable, "catalog identity sync is unavailable", err)
 	}
