@@ -441,6 +441,13 @@ jobs:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-jwks-refusal.sh
 
+      # The module must enforce every idp_mapping validation rule at plan time.
+      # Same check as the tf section of gate.sh.
+      - name: Check idp_mapping plan-time validation
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: bash scripts/check-idp-mapping-validation.sh
+
   python:
     name: python
     runs-on: ubuntu-latest

@@ -10,3 +10,22 @@ tls:
 networkPolicy:
   computeNamespace: render-check-compute
   storageNamespace: render-check-storage
+idpMapping:
+  groups:
+    idp-analysts: analysts
+  role_bindings:
+    by_group:
+      idp-analysts:
+        - workspace:viewer
+        - compute:user
+    by_subject:
+      google-sub-1:
+        - workspace:viewer
+  catalog_admin_subjects:
+    - entra-oid-admin
+  service_accounts:
+    svc-dbt:
+      groups:
+        - analysts
+      allodium_roles:
+        - compute:user

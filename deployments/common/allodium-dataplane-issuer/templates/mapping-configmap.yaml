@@ -1,0 +1,158 @@
+{{- $m := .Values.idpMapping | default dict -}}
+{{- if not (kindIs "map" $m) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping must be a map" -}}
+{{- end -}}
+{{- $allowedTop := list "groups" "role_bindings" "catalog_admin_subjects" "service_accounts" -}}
+{{- range $k, $_ := $m -}}
+{{- if not (has $k $allowedTop) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping has unknown key %q" $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $groupPattern := "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" -}}
+{{- $reservedGroups := list "service_admin" "ALL" "trino-catalog-reader" "spark-catalog-writer" -}}
+{{- $validRoles := list "workspace:viewer" "compute:user" "compute:monitor" "compute:manager" "spark:user" "workspace:admin" "catalog:admin" -}}
+{{- $forbiddenSARoles := list "workspace:admin" "catalog:admin" -}}
+{{- $saIDPattern := "^svc-[a-z0-9]([a-z0-9-]*[a-z0-9])?$" -}}
+
+{{- $groups := $m.groups | default dict -}}
+{{- if not (kindIs "map" $groups) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.groups must be a map of idp_group -> allodium_group" -}}
+{{- end -}}
+{{- range $idpGroup, $allodiumGroup := $groups -}}
+{{- if eq (trim (toString $idpGroup)) "" -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.groups key must not be empty" -}}
+{{- end -}}
+{{- if not (kindIs "string" $allodiumGroup) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.groups[%q] must be a string" $idpGroup) -}}
+{{- end -}}
+{{- if not (regexMatch $groupPattern $allodiumGroup) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.groups[%q] = %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit" $idpGroup $allodiumGroup) -}}
+{{- end -}}
+{{- if has $allodiumGroup $reservedGroups -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.groups[%q] must not be reserved group name %q" $idpGroup $allodiumGroup) -}}
+{{- end -}}
+{{- end -}}
+
+{{- $rb := $m.role_bindings | default dict -}}
+{{- if not (kindIs "map" $rb) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.role_bindings must be a map" -}}
+{{- end -}}
+{{- $allowedRB := list "by_group" "by_subject" -}}
+{{- range $k, $_ := $rb -}}
+{{- if not (has $k $allowedRB) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.role_bindings has unknown key %q" $k) -}}
+{{- end -}}
+{{- end -}}
+
+{{- $byGroup := $rb.by_group | default dict -}}
+{{- if not (kindIs "map" $byGroup) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.role_bindings.by_group must be a map" -}}
+{{- end -}}
+{{- range $idpGroup, $roles := $byGroup -}}
+{{- if eq (trim (toString $idpGroup)) "" -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.role_bindings.by_group key must not be empty" -}}
+{{- end -}}
+{{- if not (kindIs "slice" $roles) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.role_bindings.by_group[%q] must be a list of roles" $idpGroup) -}}
+{{- end -}}
+{{- range $roles -}}
+{{- if or (not (kindIs "string" .)) (not (has . $validRoles)) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.role_bindings.by_group[%q] contains unknown data-plane role %q" $idpGroup (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- $bySubject := $rb.by_subject | default dict -}}
+{{- if not (kindIs "map" $bySubject) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.role_bindings.by_subject must be a map" -}}
+{{- end -}}
+{{- range $sub, $roles := $bySubject -}}
+{{- if eq (trim (toString $sub)) "" -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.role_bindings.by_subject key must not be empty" -}}
+{{- end -}}
+{{- if not (kindIs "slice" $roles) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.role_bindings.by_subject[%q] must be a list of roles" $sub) -}}
+{{- end -}}
+{{- range $roles -}}
+{{- if or (not (kindIs "string" .)) (not (has . $validRoles)) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.role_bindings.by_subject[%q] contains unknown data-plane role %q" $sub (toString .)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- $catAdmins := $m.catalog_admin_subjects | default list -}}
+{{- if not (kindIs "slice" $catAdmins) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.catalog_admin_subjects must be a list of subject strings" -}}
+{{- end -}}
+{{- range $catAdmins -}}
+{{- if or (not (kindIs "string" .)) (eq (trim .) "") -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.catalog_admin_subjects entries must be non-empty strings" -}}
+{{- end -}}
+{{- end -}}
+
+{{- $serviceAccounts := $m.service_accounts | default dict -}}
+{{- if not (kindIs "map" $serviceAccounts) -}}
+{{- fail "allodium-dataplane-issuer: idpMapping.service_accounts must be a map" -}}
+{{- end -}}
+{{- $allowedSA := list "groups" "allodium_roles" -}}
+{{- $normSAs := dict -}}
+{{- range $clientID, $sa := $serviceAccounts -}}
+{{- $idStr := toString $clientID -}}
+{{- if or (gt (len $idStr) 63) (not (regexMatch $saIDPattern $idStr)) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts key %q must be a valid svc-<name> client ID (lowercase letters, digits and '-', at most 63 characters)" $idStr) -}}
+{{- end -}}
+{{- $saMap := $sa | default dict -}}
+{{- if not (kindIs "map" $saMap) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q] must be a map" $idStr) -}}
+{{- end -}}
+{{- range $k, $_ := $saMap -}}
+{{- if not (has $k $allowedSA) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q] has unknown key %q" $idStr $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $saGroups := $saMap.groups | default list -}}
+{{- if not (kindIs "slice" $saGroups) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].groups must be a list of strings" $idStr) -}}
+{{- end -}}
+{{- range $saGroups -}}
+{{- if or (not (kindIs "string" .)) (not (regexMatch $groupPattern .)) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].groups entry %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit" $idStr (toString .)) -}}
+{{- end -}}
+{{- if has . $reservedGroups -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].groups must not contain reserved group name %q" $idStr .) -}}
+{{- end -}}
+{{- end -}}
+{{- $saRoles := $saMap.allodium_roles | default list -}}
+{{- if not (kindIs "slice" $saRoles) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].allodium_roles must be a list of roles" $idStr) -}}
+{{- end -}}
+{{- range $saRoles -}}
+{{- if or (not (kindIs "string" .)) (not (has . $validRoles)) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].allodium_roles contains unknown data-plane role %q" $idStr (toString .)) -}}
+{{- end -}}
+{{- if has . $forbiddenSARoles -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].allodium_roles must not grant forbidden admin role %q to a service account" $idStr .) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $normSAs $idStr (dict "groups" $saGroups "allodium_roles" $saRoles) -}}
+{{- end -}}
+
+{{- $doc := dict
+  "groups" $groups
+  "role_bindings" (dict "by_group" $byGroup "by_subject" $bySubject)
+  "catalog_admin_subjects" $catAdmins
+  "service_accounts" $normSAs
+-}}
+# Data-plane-held IdP group/subject mapping and service-account bindings.
+# Lives in issuer_namespace outside the agent's namespaced Role so neither the
+# agent nor the control plane can modify it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: issuer-idp-mapping
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+data:
+  mapping.json: |
+    {{- toPrettyJson $doc | nindent 4 }}

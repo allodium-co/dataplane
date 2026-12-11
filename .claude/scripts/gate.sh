@@ -309,6 +309,11 @@ run_tf() {
   step "check-jwks-refusal"
   scripts/check-jwks-refusal.sh || fail "check-jwks-refusal"
 
+  # The module must enforce every idp_mapping validation rule at plan time.
+  # Same as ci.yml.
+  step "check-idp-mapping-validation"
+  scripts/check-idp-mapping-validation.sh || fail "check-idp-mapping-validation"
+
   while IFS= read -r dir; do
     rel="${dir#"$tmp"/terraform/}"
     skip=""

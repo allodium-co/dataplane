@@ -230,6 +230,106 @@ variable "issuer_image" {
   }
 }
 
+# Customer-held mapping from upstream IdP groups and subjects to Allodium
+# Polaris groups, data-plane roles, catalog admin, and service-account
+# bindings. Stored in a ConfigMap in issuer_namespace (outside the agent's
+# Role) so neither the control plane nor the agent can modify it.
+variable "idp_mapping" {
+  description = <<-EOT
+    Data-plane-held mapping from upstream IdP groups and subjects to Allodium Polaris principal roles (groups), data-plane roles (allodium_roles), catalog administrators (catalog_admin_subjects), and service-account bindings (service_accounts). Rendered into ConfigMap issuer-idp-mapping in issuer_namespace, outside the agent's Role so neither the control plane nor the agent can write it. Empty by default (fail closed: unmapped IdP groups grant no Polaris group and no role, upstream privilege claims are ignored, and unmapped svc-* service accounts are refused).
+  EOT
+  type = object({
+    groups = optional(map(string), {})
+    role_bindings = optional(object({
+      by_group   = optional(map(list(string)), {})
+      by_subject = optional(map(list(string)), {})
+    }), {})
+    catalog_admin_subjects = optional(list(string), [])
+    service_accounts = optional(map(object({
+      groups         = optional(list(string), [])
+      allodium_roles = optional(list(string), [])
+    })), {})
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = alltrue([for k in keys(var.idp_mapping.groups) : trimspace(k) != ""])
+    error_message = "Each key in idp_mapping.groups must be a non-empty upstream IdP group name or ID."
+  }
+
+  validation {
+    condition     = alltrue([for g in values(var.idp_mapping.groups) : can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", g))])
+    error_message = "Each Allodium group name in idp_mapping.groups must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit."
+  }
+
+  validation {
+    condition     = alltrue([for g in values(var.idp_mapping.groups) : !contains(["service_admin", "ALL", "trino-catalog-reader", "spark-catalog-writer"], g)])
+    error_message = "idp_mapping.groups must not map to reserved Polaris or data-plane principal role names: service_admin, ALL, trino-catalog-reader, spark-catalog-writer."
+  }
+
+  validation {
+    condition = alltrue(concat(
+      [for k in keys(var.idp_mapping.role_bindings.by_group) : trimspace(k) != ""],
+      flatten([
+        for roles in values(var.idp_mapping.role_bindings.by_group) : [
+          for r in roles : contains(["workspace:viewer", "compute:user", "compute:monitor", "compute:manager", "spark:user", "workspace:admin", "catalog:admin"], r)
+        ]
+      ]),
+    ))
+    error_message = "idp_mapping.role_bindings.by_group keys must be non-empty and every role must be a known data-plane role (workspace:viewer, compute:user, compute:monitor, compute:manager, spark:user, workspace:admin, catalog:admin)."
+  }
+
+  validation {
+    condition = alltrue(concat(
+      [for k in keys(var.idp_mapping.role_bindings.by_subject) : trimspace(k) != ""],
+      flatten([
+        for roles in values(var.idp_mapping.role_bindings.by_subject) : [
+          for r in roles : contains(["workspace:viewer", "compute:user", "compute:monitor", "compute:manager", "spark:user", "workspace:admin", "catalog:admin"], r)
+        ]
+      ]),
+    ))
+    error_message = "idp_mapping.role_bindings.by_subject keys must be non-empty and every role must be a known data-plane role (workspace:viewer, compute:user, compute:monitor, compute:manager, spark:user, workspace:admin, catalog:admin)."
+  }
+
+  validation {
+    condition     = alltrue([for s in var.idp_mapping.catalog_admin_subjects : trimspace(s) != ""])
+    error_message = "Each entry in idp_mapping.catalog_admin_subjects must be a non-empty upstream IdP subject (sub/oid)."
+  }
+
+  validation {
+    condition     = alltrue([for id in keys(var.idp_mapping.service_accounts) : length(id) <= 63 && can(regex("^svc-[a-z0-9]([a-z0-9-]*[a-z0-9])?$", id))])
+    error_message = "Each key in idp_mapping.service_accounts must be a valid service account client ID: svc-<name> with lowercase letters, digits and '-', at most 63 characters, ending with a letter or digit."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for sa in values(var.idp_mapping.service_accounts) : [
+        for g in sa.groups : can(regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$", g)) && !contains(["service_admin", "ALL", "trino-catalog-reader", "spark-catalog-writer"], g)
+      ]
+    ]))
+    error_message = "Each group in idp_mapping.service_accounts must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit, and must not be a reserved name (service_admin, ALL, trino-catalog-reader, spark-catalog-writer)."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for sa in values(var.idp_mapping.service_accounts) : [
+        for r in sa.allodium_roles : contains(["workspace:viewer", "compute:user", "compute:monitor", "compute:manager", "spark:user", "workspace:admin", "catalog:admin"], r)
+      ]
+    ]))
+    error_message = "Each role in idp_mapping.service_accounts must be a known data-plane role."
+  }
+
+  validation {
+    condition = alltrue(flatten([
+      for sa in values(var.idp_mapping.service_accounts) : [
+        for r in sa.allodium_roles : !contains(["workspace:admin", "catalog:admin"], r)
+      ]
+    ]))
+    error_message = "idp_mapping.service_accounts must not grant workspace:admin or catalog:admin to a service account."
+  }
+}
+
 variable "control_plane_endpoint" {
   description = "host:port of the control plane's agent gateway, as issued in the tfvars file. The agent always dials it over TLS, trusting the system roots or control_plane_ca_bundle."
   type        = string
@@ -669,7 +769,7 @@ variable "cluster_dns" {
 # Set by the customer, never issued by the control plane: catalog access is
 # the customer's to decide (docs/TRUST-BOUNDARY.md).
 variable "catalog_admin_group" {
-  description = "Deprecated, and removed in a later release: leave empty. Holders of the catalog:admin role, granted in the accounts app, administer the data plane's catalog. This input is still honoured beside that role until then. When set, it names an IdP group whose members, matched exactly against the groups claim of their access tokens, also get the catalog's catalog_admin role: they can create and drop namespaces and tables, read and write them, and grant other principal roles access to the catalog. It manages the catalog, not Polaris itself: members cannot create principals. 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit, e.g. lakehouse-admins. Changing or clearing it does not take the role from the old group (see README.md). Empty (the default): no admin group."
+  description = "Deprecated, and removed in a later release: leave empty. Grant catalog:admin in idp_mapping.catalog_admin_subjects or idp_mapping.role_bindings instead so catalog administration is controlled solely by the data-plane-held mapping. This input is still honoured beside that role until then. When set, it names an IdP group whose members, matched exactly against the groups claim of their access tokens, also get the catalog's catalog_admin role: they can create and drop namespaces and tables, read and write them, and grant other principal roles access to the catalog. It manages the catalog, not Polaris itself: members cannot create principals. 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit, e.g. lakehouse-admins. Changing or clearing it does not take the role from the old group (see README.md). Empty (the default): no admin group."
   type        = string
   default     = ""
   nullable    = false

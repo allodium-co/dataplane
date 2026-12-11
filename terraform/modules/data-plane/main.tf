@@ -426,6 +426,7 @@ resource "helm_release" "pl_issuer" {
       signingKey = {
         existingSecret = var.issuer_signing_key_secret_name
       }
+      idpMapping = var.idp_mapping
       ingress = {
         className = var.ingress_class_name
       }

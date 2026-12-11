@@ -1,5 +1,6 @@
 {{- $signingKeyDir := "/etc/issuer/signing-key" -}}
 {{- $jwksTLSDir := "/etc/issuer/jwks-tls" -}}
+{{- $mappingDir := "/etc/issuer/mapping" -}}
 {{- $sk := .Values.signingKey | default dict -}}
 {{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" -}}
 {{- $replicas := .Values.replicas | default 1 | int -}}
@@ -52,6 +53,8 @@ spec:
               value: {{ $activeKeyFile | quote }}
             - name: ISSUER_JWKS_TLS_DIR
               value: {{ $jwksTLSDir | quote }}
+            - name: ISSUER_MAPPING_FILE
+              value: {{ printf "%s/mapping.json" $mappingDir | quote }}
             - name: ISSUER_PUBLIC_ADDR
               value: ":8080"
             - name: ISSUER_JWKS_ADDR
@@ -97,6 +100,9 @@ spec:
             - name: jwks-tls
               mountPath: {{ $jwksTLSDir }}
               readOnly: true
+            - name: idp-mapping
+              mountPath: {{ $mappingDir }}
+              readOnly: true
       volumes:
         # Directory mount without items or subPath so rotated active.pem and
         # overlap *.pub.pem keys added to the Secret reach running pods.
@@ -115,6 +121,12 @@ spec:
                 path: tls.crt
               - key: tls.key
                 path: tls.key
+        # Directory mount without subPath so ConfigMap updates propagate to
+        # running pods for live reload by the issuer's FileMappingStore.
+        - name: idp-mapping
+          configMap:
+            name: issuer-idp-mapping
+            defaultMode: 0444
 ---
 # Public Ingress backend: only the HTTP listener (:8080). Never exposes :8443
 # or :8081.
