@@ -12,10 +12,10 @@ including its Go source and history. Customers get:
 
 | Artifact | Where | Produced by |
 |---|---|---|
-| Agent image | `ghcr.io/allodium-co/dataplane/allodium-agent:<ver>` | `.github/workflows/publish-agent-image.yml` |
-| Spark Connect image | `ghcr.io/allodium-co/dataplane/spark-connect:<ver>` (also `:latest` and the moving `:spark-<upstream spark ver>`) | `.github/workflows/publish-spark-connect-image.yml` (ALL-160) |
+| Agent image | `ghcr.io/allodium-co/dataplane/allodium-agent:<ver>` (also `:latest`); the agent chart and gateway verifier pin it as `allodium-agent@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `agent-image`, before `publish` |
+| Spark Connect image | `ghcr.io/allodium-co/dataplane/spark-connect:<ver>` (also `:latest` and the moving `:spark-<upstream spark ver>`); the agent chart pins `SPARK_IMAGE` as `spark-connect@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `spark-connect-image`, before `publish` |
 | marimo tool image | `ghcr.io/allodium-co/dataplane/marimo:<ver>` (also `:latest`); the agent chart pins it as `marimo@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `marimo-image`, before `publish` |
-| query-log image | `ghcr.io/allodium-co/dataplane/query-log:<ver>` (also `:latest`); `allodium-dataplane-postgres` (`setup.image`: setup Job, retention CronJob) and the compute umbrella (`queryLog.service.image`: the query-log service) pin it as `query-log@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `query-log-image`, before `publish` |
+| query-log image | `ghcr.io/allodium-co/dataplane/query-log:<ver>` (also `:latest`); `allodium-dataplane-postgres` (`setup.image`: setup Job, retention CronJob, reader) and the compute umbrella (`queryLog.service.image`: the query-log service) pin it as `query-log@sha256:<digest>` | `.github/workflows/publish-charts.yml`, job `query-log-image`, before `publish` |
 | Charts (3 standalone + 2 umbrellas) | `oci://ghcr.io/allodium-co/dataplane/charts/<chart>` | `.github/workflows/publish-charts.yml` → `scripts/publish-charts.sh` |
 | Terraform module | public mirror `allodium-co/terraform-kubernetes-allodium-dataplane`, then the Registry as `allodium-co/allodium-dataplane/kubernetes` | Release workflow to be added (ALL-158) |
 
@@ -109,9 +109,15 @@ overwritten at release. Don't hand-bump them in a feature PR.
 - `publish-charts.sh` can be exercised end to end against a throwaway local
   registry (`PLAIN_HTTP=1`). That needs Docker and a running `registry:2`
   container, so ask before doing it.
-- Every `uses:` keeps a major-version pin, matching the existing workflows.
-  Grant permissions per job and only what's needed (`packages: write` only
-  where you push).
+- Every `uses:` is pinned to a full 40-char commit SHA with the version in a
+  trailing comment (`scripts/check-action-pins.sh` enforces this in CI and
+  `gate.sh`). Grant permissions per job and only what's needed (`packages:
+  write` only where you push, `id-token: write` only where you sign with
+  keyless cosign).
+- Every published image is signed keyless with cosign (`scripts/sign-image.sh`)
+  and attested with an SPDX JSON SBOM (`syft`, `--type spdxjson`) and SLSA v1.0
+  provenance (`--type slsaprovenance1`) under the single workflow identity
+  `https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/v<VERSION>`.
 
 ## Human-only steps (always hand back as a checklist)
 

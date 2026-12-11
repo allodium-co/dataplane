@@ -1,0 +1,25 @@
+suite: postgres statefulset
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: pins the default postgres image by digest
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: "^postgres@sha256:[a-f0-9]{64}$"
+
+  - it: uses image.tag over image.digest when set
+    set:
+      image.repository: registry.example.com/mirror/postgres
+      image.tag: "14.25"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: registry.example.com/mirror/postgres:14.25
+
+  - it: refuses a malformed image.digest
+    set:
+      image.digest: "sha256:bad"
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.digest.*must be sha256:"

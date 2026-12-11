@@ -407,7 +407,7 @@ push-local-charts: chart-registry
 	     marimo="$$(bash scripts/kind-image-digest.sh '$(KIND_NODE)' "$$marimo")" ;; \
 	esac && \
 	version="0.0.0-local.$$(date +%s)" && \
-	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" MARIMO_IMAGE="$$marimo" QUERY_LOG_IMAGE= bash scripts/publish-charts.sh && \
+	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" AGENT_IMAGE= SPARK_IMAGE= MARIMO_IMAGE="$$marimo" QUERY_LOG_IMAGE= bash scripts/publish-charts.sh && \
 	mkdir -p "$(dir $(LOCAL_CHARTS_VERSION_FILE))" && \
 	echo "$$version" > "$(LOCAL_CHARTS_VERSION_FILE)" && \
 	echo "==> Registry: oci://$(LOCAL_CHART_REGISTRY)" && \

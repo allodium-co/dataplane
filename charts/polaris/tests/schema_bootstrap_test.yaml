@@ -52,7 +52,7 @@ tests:
           value: migrate-schema
       - equal:
           path: spec.template.spec.initContainers[0].image
-          value: postgres:14
+          value: postgres@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
       - equal:
           path: spec.template.spec.initContainers[0].imagePullPolicy
           value: IfNotPresent
@@ -74,7 +74,7 @@ tests:
           value: polaris-admin-tool
       - equal:
           path: spec.template.spec.containers[0].image
-          value: apache/polaris-admin-tool:1.9.1
+          value: apache/polaris-admin-tool@sha256:813fddcd6e335e31e754d50fd47c3a3fb3e7fbbd20f015556a45990152c57e56
 
   - it: waits for Postgres before migrating when asked to
     set:

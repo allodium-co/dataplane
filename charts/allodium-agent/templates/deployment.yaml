@@ -111,7 +111,7 @@ spec:
       {{- end }}
       containers:
         - name: agent
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "agent.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: health
@@ -164,7 +164,7 @@ spec:
             - name: SPARK_ENABLED
               value: {{ $sparkEnabled | quote }}
             - name: SPARK_IMAGE
-              value: {{ .Values.compute.sparkImage | default (printf "%s:%s" .Values.compute.sparkImageRepository (.Values.compute.sparkImageTag | default .Chart.AppVersion)) | quote }}
+              value: {{ include "agent.sparkImage" . | quote }}
             - name: SPARK_IMAGE_PULL_POLICY
               value: {{ .Values.compute.sparkImagePullPolicy | quote }}
             {{- with .Values.imagePullSecrets }}

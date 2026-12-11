@@ -1,17 +1,20 @@
 replicaCount: 1
 
 image:
-  # Published agent image. .github/workflows/publish-agent-image.yml pushes to
+  # Published agent image. .github/workflows/publish-charts.yml pushes to
   # ghcr.io/${{ github.repository }}/allodium-agent, i.e. this path; the
-  # customer/standalone path pulls this pinned tag from there. make up-tenant
-  # overrides repository+tag (the module's agent_image) to use a
+  # customer/standalone path pulls this digest-pinned build from there.
+  # make up-tenant overrides repository+tag (the module's agent_image) to use a
   # build+kind-load'd localhost image.
   repository: ghcr.io/allodium-co/dataplane/allodium-agent
-  # Empty tag pins the image to this chart's appVersion — the publish pipeline
-  # (scripts/publish-charts.sh) stamps both to the release semver on tag, so a
-  # published chart always references a matching pinned image. Set explicitly to
-  # override.
+  # Explicit tag override (takes precedence over digest when set). Empty uses
+  # digest when set, otherwise this chart's appVersion.
   tag: ""
+  # Image digest (sha256:<64 hex>). The publish pipeline
+  # (scripts/publish-charts.sh) stamps this to the digest pushed for the
+  # release tag, so a published chart always runs that exact build. Empty in
+  # the source tree falls back to appVersion.
+  digest: ""
   pullPolicy: IfNotPresent
 
 # imagePullSecrets: only needed if images are served from a PRIVATE
@@ -82,10 +85,12 @@ controlPlaneTokenSecret:
 
 # Optional Spark / Iceberg / S3 config passed to the executor.
 compute:
+  # trinodb/trino:484, pinned by its multi-arch index digest so a repointed
+  # tag cannot change what warehouses run; move tag comment and digest together.
   # With controlPlaneTlsCaBundleSecretRef set, this image also runs the init
   # container that joins its system roots to that bundle for the coordinator's
   # JWKS fetch, so it needs sh, cat and /etc/ssl/certs/ca-certificates.crt.
-  trinoImage: "trinodb/trino:484"
+  trinoImage: "trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
   # trinoOpaImage: the OPA image every warehouse coordinator runs as a sidecar,
   # which Trino asks for each access decision, passed to the agent as
   # TRINO_OPA_IMAGE. Empty means the agent's pinned default (OPA by digest
@@ -104,19 +109,23 @@ compute:
   queryLogCollectorUrl: ""
   # sparkImageRepository: the published Spark Connect image the agent uses to
   # spawn named Spark Connect clusters, built from images/spark-connect.
-  # .github/workflows/publish-spark-connect-image.yml pushes to
+  # .github/workflows/publish-charts.yml pushes to
   # ghcr.io/${{ github.repository }}/spark-connect, i.e. this path.
   sparkImageRepository: ghcr.io/allodium-co/dataplane/spark-connect
-  # sparkImageTag: the tag used with sparkImageRepository. Empty pins it to
-  # this chart's appVersion, the same way image.tag does for the agent.
+  # sparkImageTag: explicit tag override used with sparkImageRepository (takes
+  # precedence over sparkImageDigest when set). Empty uses sparkImageDigest
+  # when set, otherwise this chart's appVersion.
   sparkImageTag: ""
-  # sparkImage: a full repository:tag override that wins over
-  # sparkImageRepository and sparkImageTag. Empty (the default) uses
-  # sparkImageRepository + sparkImageTag, which is this chart's appVersion
-  # unless set — the publish pipeline (scripts/publish-charts.sh) stamps
-  # appVersion to the release semver on tag, so a published chart always
-  # spawns the matching pinned Spark Connect image. Set to a full ref to
-  # override (e.g. the local-kind overlay's localhost/*-built image).
+  # sparkImageDigest: image digest (sha256:<64 hex>) used with
+  # sparkImageRepository when sparkImage and sparkImageTag are empty. The
+  # publish pipeline (scripts/publish-charts.sh) stamps this to the digest
+  # pushed for the release tag, so a published chart always spawns that exact
+  # Spark Connect build.
+  sparkImageDigest: ""
+  # sparkImage: a full image reference override (repository@sha256:<digest> or
+  # repository:tag) that wins over sparkImageRepository, sparkImageTag and
+  # sparkImageDigest. Empty (the default) uses sparkImageRepository with
+  # sparkImageTag, sparkImageDigest or this chart's appVersion.
   sparkImage: ""
   # sparkImagePullPolicy: imagePullPolicy of the Spark Connect driver and, via
   # spark-defaults, of its executors. One of Always, IfNotPresent, Never; the
@@ -190,8 +199,9 @@ compute:
     name: polaris-catalog-credentials
     trinoKey: trino-credential
     sparkKey: spark-credential
-    # image used by the wait-for-credentials initContainer
-    waitImage: "alpine/curl:8.20.0"
+    # image used by the wait-for-credentials initContainer (alpine/curl:8.20.0,
+    # pinned by its multi-arch index digest; move tag comment and digest together)
+    waitImage: "alpine/curl@sha256:94e16c727ef767dab178bef606f2616c26a5bc16f94c01307b6c8aa74a8eac84"
     retries: 60
     intervalSeconds: 5
   catalogName: "lakehouse"

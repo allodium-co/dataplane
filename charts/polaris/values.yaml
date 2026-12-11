@@ -12,7 +12,19 @@
 # -----------------------------------------------------------------------
 image:
   repository: apache/polaris
-  tag: ""                 # defaults to .Chart.AppVersion
+  tag: ""                 # set to override the pinned digest below
+  # apache/polaris:1.9.1, pinned by its multi-arch index digest; move
+  # Chart.yaml appVersion, tag comment and digest together.
+  digest: "sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c"
+  pullPolicy: IfNotPresent
+
+# apache/polaris-admin-tool:1.9.1, pinned by its multi-arch index digest, used
+# by the pre-install/pre-upgrade schema-bootstrap Job. Move Chart.yaml
+# appVersion, tag comment and digest together.
+adminToolImage:
+  repository: apache/polaris-admin-tool
+  tag: ""
+  digest: "sha256:813fddcd6e335e31e754d50fd47c3a3fb3e7fbbd20f015556a45990152c57e56"
   pullPolicy: IfNotPresent
 
 replicaCount: 1
@@ -135,7 +147,10 @@ persistence:
     # image with psql 14 or newer works.
     clientImage:
       repository: postgres
-      tag: "14"
+      tag: ""
+      # postgres:14.25 (postgres:14), pinned by its multi-arch index digest;
+      # move tag comment and digest together.
+      digest: "sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059"
       pullPolicy: IfNotPresent
 
 # -----------------------------------------------------------------------
@@ -292,6 +307,9 @@ waitForPostgres:
   enabled: false
   host: ""
   port: 5432
+  # busybox:1.36.1 (busybox:1.36), pinned by its multi-arch index digest;
+  # move tag comment and digest together.
+  image: "busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 
 resources: {}
 nodeSelector: {}
@@ -355,7 +373,10 @@ catalog:
   adminGroup: ""
   image:
     repository: alpine/curl
-    tag: "8.20.0"
+    tag: ""
+    # alpine/curl:8.20.0, pinned by its multi-arch index digest; move tag
+    # comment and digest together.
+    digest: "sha256:94e16c727ef767dab178bef606f2616c26a5bc16f94c01307b6c8aa74a8eac84"
     pullPolicy: IfNotPresent
 
 nameOverride: ""

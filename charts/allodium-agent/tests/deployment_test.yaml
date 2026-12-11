@@ -66,6 +66,69 @@ tests:
             name: SPARK_IMAGE
             value: "ghcr.io/example/custom-spark:1.2.3"
 
+  - it: renders the agent image by digest when image.digest is set and tag is empty
+    set:
+      image.digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+  - it: image.tag overrides image.digest
+    set:
+      image.digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      image.tag: "0.9.0"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/allodium-agent:0.9.0"
+
+  - it: refuses a malformed image.digest
+    set:
+      image.digest: "sha256:not-a-digest"
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.digest.*must be sha256:"
+
+  - it: renders SPARK_IMAGE by digest when compute.sparkImageDigest is set
+    set:
+      compute.sparkImageDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/allodium-co/dataplane/spark-connect@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+  - it: compute.sparkImageTag overrides compute.sparkImageDigest
+    set:
+      compute.sparkImageDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      compute.sparkImageTag: "4.1.4"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/allodium-co/dataplane/spark-connect:4.1.4"
+
+  - it: refuses a malformed compute.sparkImageDigest
+    set:
+      compute.sparkImageDigest: "sha256:short"
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkImageDigest.*must be sha256:"
+
+  - it: pins default TRINO_IMAGE and catalog waitImage by digest
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].image
+          pattern: "^alpine/curl@sha256:[a-f0-9]{64}$"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_IMAGE
+            value: "trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
+
   - it: TRINO_OPA_IMAGE is empty by default
     # Empty makes the agent run its own digest-pinned OPA image as every
     # warehouse coordinator's access-control sidecar.

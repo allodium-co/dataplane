@@ -440,13 +440,23 @@ umbrella runs the verifier built from the same tag.
 {{- $img := ((.Values.gateway | default dict).authz | default dict).image | default dict -}}
 {{- $agent := ((index .Values "allodium-agent") | default dict).image | default dict -}}
 repository: {{ $img.repository | default $agent.repository | default "ghcr.io/allodium-co/dataplane/allodium-agent" | quote }}
-tag: {{ $img.tag | default $agent.tag | default .Chart.AppVersion | quote }}
+tag: {{ $img.tag | default $agent.tag | default "" | quote }}
+digest: {{ $img.digest | default $agent.digest | default "" | quote }}
 pullPolicy: {{ $img.pullPolicy | default $agent.pullPolicy | default "IfNotPresent" | quote }}
 {{- end -}}
 
 {{- define "allodium-dataplane-compute.gateway.authzImage" -}}
 {{- $s := include "allodium-dataplane-compute.gateway.authzImageSettings" . | fromYaml -}}
-{{- printf "%s:%s" $s.repository $s.tag -}}
+{{- if $s.tag -}}
+{{- printf "%s:%s" $s.repository (toString $s.tag) -}}
+{{- else if $s.digest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` $s.digest) -}}
+{{- fail (printf "allodium-dataplane-compute: gateway verifier image digest %q must be sha256:<64 lowercase hex>" $s.digest) -}}
+{{- end -}}
+{{- printf "%s@%s" $s.repository $s.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $s.repository .Chart.AppVersion -}}
+{{- end -}}
 {{- end -}}
 
 {{- /*

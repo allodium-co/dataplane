@@ -99,12 +99,12 @@ spec:
       {{- if .Values.waitForPostgres.enabled }}
       initContainers:
         - name: wait-for-postgres
-          image: busybox:1.36
+          image: {{ .Values.waitForPostgres.image | quote }}
           command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
       {{- end }}
       containers:
         - name: polaris
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "polaris.serverImage" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - name: api

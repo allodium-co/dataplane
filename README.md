@@ -54,10 +54,52 @@ charts and images, so nothing is built from source.
 
 ## Versions
 
-Each release is a `vX.Y.Z` tag. It publishes the agent and Spark Connect images
-to `ghcr.io/allodium-co/dataplane` and the charts to
-`oci://ghcr.io/allodium-co/dataplane/charts`, all under the same version. The
-releases so far are release candidates for the pilot.
+Each release is a `vX.Y.Z` tag. It publishes the `allodium-agent`,
+`spark-connect`, `marimo`, and `query-log` images to
+`ghcr.io/allodium-co/dataplane` and the charts to
+`oci://ghcr.io/allodium-co/dataplane/charts`, all under the same version. Every
+image a published chart renders — both Allodium's images and upstream images
+(Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry Collector,
+alpine/curl, busybox) — is pinned by `sha256` digest. The releases so far are
+release candidates for the pilot.
+
+### Verifying releases
+
+Every Allodium-published image (`allodium-agent`, `spark-connect`, `marimo`,
+`query-log`) is signed keyless with [Cosign](https://docs.sigstore.dev/)
+through GitHub Actions OIDC, and carries signed SPDX JSON SBOM (`spdxjson`) and
+SLSA v1.0 build provenance (`slsaprovenance1`) attestations in GHCR.
+
+All four images of a release `vX.Y.Z` share the same Sigstore certificate
+issuer and identity:
+
+- **OIDC issuer:** `https://token.actions.githubusercontent.com`
+- **Certificate identity:** `https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/vX.Y.Z`
+
+Verify an image's signature, SBOM, and build provenance by digest:
+
+```bash
+IMAGE="ghcr.io/allodium-co/dataplane/allodium-agent@sha256:<digest>"
+IDENTITY="https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/vX.Y.Z"
+ISSUER="https://token.actions.githubusercontent.com"
+
+cosign verify \
+  --certificate-oidc-issuer="$ISSUER" \
+  --certificate-identity="$IDENTITY" \
+  "$IMAGE"
+
+cosign verify-attestation \
+  --type spdxjson \
+  --certificate-oidc-issuer="$ISSUER" \
+  --certificate-identity="$IDENTITY" \
+  "$IMAGE"
+
+cosign verify-attestation \
+  --type slsaprovenance1 \
+  --certificate-oidc-issuer="$ISSUER" \
+  --certificate-identity="$IDENTITY" \
+  "$IMAGE"
+```
 
 The agent speaks a released version of the [wire contract](https://github.com/allodium-co/contract).
 The control plane supports the current agent release and the two before it; the

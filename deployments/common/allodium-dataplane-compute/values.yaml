@@ -282,13 +282,13 @@ gateway:
     # The verifier ships in the agent image as /app/authz. Each empty field
     # follows allodium-agent.image, so a mirrored or locally built agent image
     # is used for the verifier too. When that is empty as well: repository
-    # ghcr.io/allodium-co/dataplane/allodium-agent, tag this chart's
-    # appVersion (a release sets it to its own version, so the published
-    # chart runs the verifier built from the same tag), pullPolicy
-    # IfNotPresent.
+    # ghcr.io/allodium-co/dataplane/allodium-agent, digest from the release's
+    # agent image (or tag this chart's appVersion when digest is empty),
+    # pullPolicy IfNotPresent.
     image:
       repository: ""
       tag: ""
+      digest: ""
       pullPolicy: ""
     # How old, and how far in the future, a DPoP proof's iat may be, as a Go
     # duration such as 60s. Empty uses the verifier's default (60s each).

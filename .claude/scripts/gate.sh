@@ -181,7 +181,82 @@ run_helm() {
       fail "check-pullable-render passed --set $o"
     fi
   done
-  rm -rf "$rend"
+
+  # Package the charts the way a release does (stamping digests for the four
+  # first-party images) and verify every rendered image carries a sha256
+  # digest pin, with zero exemptions. Same checks as the helm job in ci.yml.
+  local pkg
+  pkg="$(mktemp -d)"
+  step "publish-charts.sh --package-only (digest-pinned release render)"
+  if VERSION="0.0.0-ci" \
+      AGENT_IMAGE="ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111" \
+      SPARK_IMAGE="ghcr.io/allodium-co/dataplane/spark-connect@sha256:2222222222222222222222222222222222222222222222222222222222222222" \
+      MARIMO_IMAGE="ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333" \
+      QUERY_LOG_IMAGE="ghcr.io/allodium-co/dataplane/query-log@sha256:4444444444444444444444444444444444444444444444444444444444444444" \
+      scripts/publish-charts.sh --package-only "$pkg" >/dev/null; then
+    local chart
+    for u in deployments/common/*/; do
+      name="$(basename "$u")"
+      chart="$pkg/${name}-0.0.0-ci.tgz"
+      step "check-digest-pins $name"
+      out="$rend/pin-$name.yaml"
+      if helm template gate "$chart" >"$out"; then
+        scripts/check-digest-pins.sh "$out" || fail "digest-pins $name (defaults)"
+      else
+        fail "helm template $name packaged (defaults)"
+      fi
+      for f in "$u"ci/*-values.yaml; do
+        [ -f "$f" ] || continue
+        out="$rend/pin-$name-$(basename "$f")"
+        if helm template gate "$chart" -f "$f" >"$out"; then
+          scripts/check-digest-pins.sh "$out" || fail "digest-pins $name (ci/$(basename "$f"))"
+        else
+          fail "helm template $name packaged (ci/$(basename "$f"))"
+        fi
+      done
+    done
+
+    local compute_refuse=(
+      "allodium-agent.image.tag=0.1.0"
+      "allodium-agent.compute.trinoImage=trinodb/trino:484"
+      "allodium-agent.compute.sparkImageTag=0.1.0"
+      "allodium-agent.compute.trinoOpaImage=openpolicyagent/opa:1.22.4-static"
+      "allodium-agent.compute.spark.authProxyImage=envoyproxy/envoy:v1.31.10"
+      "allodium-agent.compute.catalogCredentialSecret.waitImage=alpine/curl:8.20.0"
+      "polaris.image.tag=1.9.1"
+      "polaris.waitForPostgres.image=busybox:1.36"
+      "gateway.envoy.image=envoyproxy/envoy:v1.31.10"
+      "queryLog.service.image=ghcr.io/allodium-co/dataplane/query-log:0.1.0"
+    )
+    chart="$pkg/allodium-dataplane-compute-0.0.0-ci.tgz"
+    for o in "${compute_refuse[@]}"; do
+      step "check-digest-pins refuses compute --set $o"
+      out="$rend/pin-refuse.yaml"
+      if ! helm template gate "$chart" -f "$compute/ci/render-values.yaml" --set "$o" >"$out"; then
+        fail "helm template packaged compute (--set $o)"
+      elif GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$out"; then
+        fail "check-digest-pins passed compute --set $o"
+      fi
+    done
+
+    local storage_refuse=(
+      "allodium-dataplane-postgres.image.tag=14"
+      "allodium-dataplane-postgres.setup.image=ghcr.io/allodium-co/dataplane/query-log:0.1.0"
+    )
+    chart="$pkg/allodium-dataplane-storage-0.0.0-ci.tgz"
+    for o in "${storage_refuse[@]}"; do
+      step "check-digest-pins refuses storage --set $o"
+      out="$rend/pin-refuse.yaml"
+      if ! helm template gate "$chart" -f deployments/common/allodium-dataplane-storage/ci/render-values.yaml --set "$o" >"$out"; then
+        fail "helm template packaged storage (--set $o)"
+      elif GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$out"; then
+        fail "check-digest-pins passed storage --set $o"
+      fi
+    done
+  else
+    fail "publish-charts.sh --package-only"
+  fi
+  rm -rf "$pkg" "$rend"
 }
 
 # Root modules that cannot validate yet, with the issue that unblocks them.
@@ -281,6 +356,9 @@ run_lint() {
   else
     actionlint || fail "actionlint"
   fi
+
+  step "check-action-pins"
+  scripts/check-action-pins.sh || fail "check-action-pins"
 
   # Warning severity only: scripts/*.sh carries ~15 pre-existing info/style
   # findings. Tightening to those is its own follow-up, not part of this gate.

@@ -4,13 +4,26 @@
 #
 # Usage:
 #   VERSION=0.3.0 REGISTRY=ghcr.io/allodium-co/dataplane/charts \
+#     AGENT_IMAGE=ghcr.io/allodium-co/dataplane/allodium-agent@sha256:<digest> \
+#     SPARK_IMAGE=ghcr.io/allodium-co/dataplane/spark-connect@sha256:<digest> \
 #     MARIMO_IMAGE=ghcr.io/allodium-co/dataplane/marimo@sha256:<digest> \
 #     QUERY_LOG_IMAGE=ghcr.io/allodium-co/dataplane/query-log@sha256:<digest> scripts/publish-charts.sh
-#   scripts/publish-charts.sh --list   # print the published chart names, one per line
+#   scripts/publish-charts.sh --package-only <dir>   # package into <dir> without pushing (no REGISTRY needed)
+#   scripts/publish-charts.sh --list                 # print the published chart names, one per line
 #
 # Env vars:
 #   VERSION       semver, no leading 'v' (required)
-#   REGISTRY      OCI registry + path, no oci:// prefix (required)
+#   REGISTRY      OCI registry + path, no oci:// prefix (required unless --package-only)
+#   AGENT_IMAGE   the agent image as repository@sha256:<64 hex>, written into
+#                 allodium-agent's image.repository and image.digest (required).
+#                 The gateway's verifier and NetworkPolicy canary inherit it.
+#                 Set but empty keeps the chart's appVersion fallback: for local
+#                 charts, whose installs pass the image through agent_image.
+#   SPARK_IMAGE   the Spark Connect image as repository@sha256:<64 hex>, written
+#                 into allodium-agent's compute.sparkImageRepository and
+#                 compute.sparkImageDigest (required). Set but empty keeps the
+#                 chart's appVersion fallback: for local charts, whose installs
+#                 pass the image through spark_image.
 #   MARIMO_IMAGE  the marimo tool image as repository@sha256:<64 hex>, written
 #                 into allodium-agent's tools.catalog.marimo.image (required).
 #                 The release passes the digest it just pushed for this tag.
@@ -64,6 +77,7 @@ UMBRELLAS=(
   deployments/common/allodium-dataplane-storage
 )
 
+PACKAGE_ONLY_DIR=""
 case "${1:-}" in
   "") ;;
   --list)
@@ -72,35 +86,52 @@ case "${1:-}" in
     done
     exit 0
     ;;
+  --package-only)
+    if [ $# -ne 2 ] || [ -z "$2" ]; then
+      echo "error: --package-only requires an output directory" >&2
+      exit 2
+    fi
+    PACKAGE_ONLY_DIR="$2"
+    ;;
   *)
-    echo "error: unknown argument: $1 (the only flag is --list)" >&2
+    echo "error: unknown argument: $1 (supported flags: --list, --package-only <dir>)" >&2
     exit 2
     ;;
 esac
 
 VERSION="${VERSION:?VERSION env var required, e.g. VERSION=0.3.0}"
-REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
+if [ -z "$PACKAGE_ONLY_DIR" ]; then
+  REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
+fi
+
+require_digest_pin() {
+  local name="$1" val="$2"
+  if [ -n "$val" ] && ! [[ "$val" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]]; then
+    echo "error: $name must be pinned by digest (repository@sha256:<64 hex>), got: $val" >&2
+    exit 1
+  fi
+}
+
 # Checked before any work, so a release with a missing or tag-pinned image
 # fails before anything is pushed. Only a digest names exactly the image built
-# from this tag, and the chart refuses to render anything else.
+# from this tag, and a moved tag cannot change what customers run.
+AGENT_IMAGE="${AGENT_IMAGE?AGENT_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
+require_digest_pin AGENT_IMAGE "$AGENT_IMAGE"
+SPARK_IMAGE="${SPARK_IMAGE?SPARK_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
+require_digest_pin SPARK_IMAGE "$SPARK_IMAGE"
 MARIMO_IMAGE="${MARIMO_IMAGE?MARIMO_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
-if [ -n "$MARIMO_IMAGE" ] && ! [[ "$MARIMO_IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]]; then
-  echo "error: MARIMO_IMAGE must be pinned by digest (repository@sha256:<64 hex>), got: $MARIMO_IMAGE" >&2
-  exit 1
-fi
-# Same rule for the query-log image: the setup Job runs as the Postgres
-# superuser, so the release pins the exact build from this tag rather than a
-# tag anyone with push access could move.
+require_digest_pin MARIMO_IMAGE "$MARIMO_IMAGE"
 QUERY_LOG_IMAGE="${QUERY_LOG_IMAGE?QUERY_LOG_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
-if [ -n "$QUERY_LOG_IMAGE" ] && ! [[ "$QUERY_LOG_IMAGE" =~ ^[^@[:space:]]+@sha256:[a-f0-9]{64}$ ]]; then
-  echo "error: QUERY_LOG_IMAGE must be pinned by digest (repository@sha256:<64 hex>), got: $QUERY_LOG_IMAGE" >&2
-  exit 1
-fi
+require_digest_pin QUERY_LOG_IMAGE "$QUERY_LOG_IMAGE"
 PUSH_FLAGS=()
 [ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
-OUT_DIR="$WORK_DIR/out"
+if [ -n "$PACKAGE_ONLY_DIR" ]; then
+  OUT_DIR="$PACKAGE_ONLY_DIR"
+else
+  OUT_DIR="$WORK_DIR/out"
+fi
 COPY_ROOT="$WORK_DIR/src"
 mkdir -p "$OUT_DIR" "$COPY_ROOT/deployments"
 
@@ -116,15 +147,39 @@ for c in "${STANDALONE_CHARTS[@]}"; do
   yq -i ".version = \"$VERSION\"" "$COPY_ROOT/$c/Chart.yaml"
 done
 
-# Pin the agent chart's appVersion to the release semver. The chart templates
-# the image tag as `.Values.image.tag | default .Chart.AppVersion`, so this
-# makes the published chart reference the matching pinned agent image
-# (published by .github/workflows/publish-agent-image.yml on the same tag).
-# The agent's compute.sparkImage default derives its tag from the same
-# AppVersion, so spawned Spark Connect clusters use the image
-# .github/workflows/publish-spark-connect-image.yml publishes on this tag.
+# Pin the agent chart's appVersion to the release semver (used for
+# AGENT_VERSION and labels). When AGENT_IMAGE / SPARK_IMAGE are given, stamp
+# their digests so published charts run the exact builds pushed on this tag
+# rather than mutable tags. The compute umbrella's gateway verifier and
+# NetworkPolicy canary inherit allodium-agent.image.digest automatically.
 echo "==> Pinning allodium-agent appVersion to $VERSION"
 yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/charts/allodium-agent/Chart.yaml"
+
+if [ -n "$AGENT_IMAGE" ]; then
+  AGENT_REPO="${AGENT_IMAGE%@*}"
+  AGENT_DIGEST="${AGENT_IMAGE#*@}"
+  echo "==> Pinning allodium-agent image to $AGENT_IMAGE"
+  AGENT_REPO="$AGENT_REPO" AGENT_DIGEST="$AGENT_DIGEST" yq -i '
+    .image.repository = strenv(AGENT_REPO) |
+    .image.tag = "" |
+    .image.digest = strenv(AGENT_DIGEST)
+  ' "$COPY_ROOT/charts/allodium-agent/values.yaml"
+else
+  echo "==> AGENT_IMAGE empty: allodium-agent keeps its appVersion fallback ($VERSION)"
+fi
+
+if [ -n "$SPARK_IMAGE" ]; then
+  SPARK_REPO="${SPARK_IMAGE%@*}"
+  SPARK_DIGEST="${SPARK_IMAGE#*@}"
+  echo "==> Pinning allodium-agent compute.sparkImage to $SPARK_IMAGE"
+  SPARK_REPO="$SPARK_REPO" SPARK_DIGEST="$SPARK_DIGEST" yq -i '
+    .compute.sparkImageRepository = strenv(SPARK_REPO) |
+    .compute.sparkImageTag = "" |
+    .compute.sparkImageDigest = strenv(SPARK_DIGEST)
+  ' "$COPY_ROOT/charts/allodium-agent/values.yaml"
+else
+  echo "==> SPARK_IMAGE empty: allodium-agent keeps its appVersion fallback for Spark ($VERSION)"
+fi
 
 # The agent starts marimo sessions from the image in its tool catalog. The
 # catalog takes only digests, so there is no tag for appVersion to default;
@@ -183,6 +238,12 @@ for u in "${UMBRELLAS[@]}"; do
   helm lint "$COPY_ROOT/$u"
   helm package "$COPY_ROOT/$u" -d "$OUT_DIR"
 done
+
+if [ -n "$PACKAGE_ONLY_DIR" ]; then
+  echo "==> Packaged (not pushed):"
+  ls "$OUT_DIR"
+  exit 0
+fi
 
 echo "==> Pushing to oci://$REGISTRY"
 for pkg in "$OUT_DIR"/*.tgz; do
