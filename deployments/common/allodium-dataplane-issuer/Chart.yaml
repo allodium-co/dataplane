@@ -1,0 +1,9 @@
+apiVersion: v2
+name: allodium-dataplane-issuer
+description: Data plane — issuer namespace (in-cluster token issuer, signing key, and private-CA JWKS)
+type: application
+version: 0.1.0
+# The issuer image tag defaults to this when image is empty.
+# scripts/publish-charts.sh pins it to the release version and stamps the
+# pushed image digest into values.yaml.
+appVersion: "latest"

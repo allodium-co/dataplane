@@ -1,0 +1,78 @@
+{{- /*
+  The internal JWKS endpoint (:8443) serves HTTPS only, signed by a private CA
+  this chart generates in-cluster. The CA private key is discarded immediately
+  after signing the leaf certificate; only the public ca.crt is published in
+  ConfigMap/issuer-jwks-ca so Terraform can mirror the public certificate into
+  compute_namespace and storage_namespace with zero private keys in Terraform
+  state.
+
+  Both Secret/issuer-jwks-tls and ConfigMap/issuer-jwks-ca render from this
+  single template so a first install or `helm template` always emits the exact
+  same ca.crt in both objects. Generated once and preserved across upgrades
+  until less than a year remains on the leaf (10-year lifetime).
+*/ -}}
+{{- $tlsSecret := "issuer-jwks-tls" -}}
+{{- $notAfterKey := "allodium.co/not-after" -}}
+{{- $tlsDays := 3650 -}}
+{{- $renewBeforeSeconds := mul 365 24 3600 -}}
+{{- $rfc3339 := "2006-01-02T15:04:05Z07:00" -}}
+{{- $live := lookup "v1" "Secret" .Release.Namespace $tlsSecret -}}
+{{- $liveData := dig "data" dict $live -}}
+{{- $liveNotAfter := dig "metadata" "annotations" $notAfterKey "" $live -}}
+{{- $reuse := and (index $liveData "ca.crt") (index $liveData "tls.crt") (index $liveData "tls.key") $liveNotAfter -}}
+{{- if $reuse -}}
+{{- $secondsLeft := sub (toDate $rfc3339 $liveNotAfter | unixEpoch | atoi) (now | unixEpoch | atoi) -}}
+{{- if lt $secondsLeft $renewBeforeSeconds -}}
+{{- $reuse = false -}}
+{{- end -}}
+{{- end -}}
+{{- $caCrtB64 := "" -}}
+{{- $tlsCrtB64 := "" -}}
+{{- $tlsKeyB64 := "" -}}
+{{- $notAfter := "" -}}
+{{- if $reuse -}}
+{{- $caCrtB64 = index $liveData "ca.crt" -}}
+{{- $tlsCrtB64 = index $liveData "tls.crt" -}}
+{{- $tlsKeyB64 = index $liveData "tls.key" -}}
+{{- $notAfter = $liveNotAfter -}}
+{{- else -}}
+{{- $start := now -}}
+{{- $ns := .Release.Namespace -}}
+{{- $names := list "issuer-jwks" (printf "issuer-jwks.%s" $ns) (printf "issuer-jwks.%s.svc" $ns) (printf "issuer-jwks.%s.svc.cluster.local" $ns) -}}
+{{- $ca := genCA "issuer-jwks-ca" $tlsDays -}}
+{{- $leaf := genSignedCert "issuer-jwks" nil $names $tlsDays $ca -}}
+{{- $caCrtB64 = $ca.Cert | b64enc -}}
+{{- $tlsCrtB64 = $leaf.Cert | b64enc -}}
+{{- $tlsKeyB64 = $leaf.Key | b64enc -}}
+{{- $notAfter = dateInZone $rfc3339 (dateModify (printf "+%dh" (mul $tlsDays 24)) $start) "UTC" -}}
+{{- end -}}
+# Leaf TLS certificate and private key for the internal HTTPS JWKS endpoint
+# (:8443). Mounted only into the issuer pod; the CA private key is never stored.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $tlsSecret }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+  annotations:
+    {{ $notAfterKey }}: {{ $notAfter | quote }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caCrtB64 }}
+  tls.crt: {{ $tlsCrtB64 }}
+  tls.key: {{ $tlsKeyB64 }}
+---
+# Public CA certificate only, matching issuer-jwks-tls above. Read by Terraform
+# at apply time to mirror ca.crt into compute_namespace and storage_namespace
+# without ever reading a Secret or storing private key material in state.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: issuer-jwks-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+data:
+  ca.crt: |
+{{ $caCrtB64 | b64dec | indent 4 }}

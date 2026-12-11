@@ -133,9 +133,12 @@ else
   echo "  (skip cross-tenant check — no other tenant-*-compute namespace found)"
 fi
 
-# Its own tenant's storage namespace (Postgres) is out of reach too.
+# Its own tenant's storage and issuer namespaces are out of reach too.
 check_denied get secrets "tenant-${TENANT}-storage"
 check_denied get pods    "tenant-${TENANT}-storage"
+check_denied get secrets    "tenant-${TENANT}-issuer"
+check_denied get configmaps "tenant-${TENANT}-issuer"
+check_denied get pods       "tenant-${TENANT}-issuer"
 
 # NetworkPolicies are the tenant's trust boundary: the agent may not create
 # (widen egress past default-deny), delete (remove default-deny), or edit them.

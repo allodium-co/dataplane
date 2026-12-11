@@ -75,6 +75,7 @@ STANDALONE_CHARTS=(
 UMBRELLAS=(
   deployments/common/allodium-dataplane-compute
   deployments/common/allodium-dataplane-storage
+  deployments/common/allodium-dataplane-issuer
 )
 
 PACKAGE_ONLY_DIR=""
@@ -123,6 +124,8 @@ MARIMO_IMAGE="${MARIMO_IMAGE?MARIMO_IMAGE env var required: repository@sha256:<d
 require_digest_pin MARIMO_IMAGE "$MARIMO_IMAGE"
 QUERY_LOG_IMAGE="${QUERY_LOG_IMAGE?QUERY_LOG_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
 require_digest_pin QUERY_LOG_IMAGE "$QUERY_LOG_IMAGE"
+ISSUER_IMAGE="${ISSUER_IMAGE?ISSUER_IMAGE env var required: repository@sha256:<digest>, or set but empty for local charts}"
+require_digest_pin ISSUER_IMAGE "$ISSUER_IMAGE"
 PUSH_FLAGS=()
 [ "${PLAIN_HTTP:-}" = "1" ] && PUSH_FLAGS+=(--plain-http)
 WORK_DIR="$(mktemp -d)"
@@ -220,10 +223,20 @@ fi
 echo "==> Pinning allodium-dataplane-compute appVersion to $VERSION"
 yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/deployments/common/allodium-dataplane-compute/Chart.yaml"
 
+echo "==> Pinning allodium-dataplane-issuer appVersion to $VERSION"
+yq -i ".appVersion = \"$VERSION\"" "$COPY_ROOT/deployments/common/allodium-dataplane-issuer/Chart.yaml"
+if [ -n "$ISSUER_IMAGE" ]; then
+  echo "==> Pinning allodium-dataplane-issuer image to $ISSUER_IMAGE"
+  ISSUER_IMAGE="$ISSUER_IMAGE" yq -i '.image = strenv(ISSUER_IMAGE)' \
+    "$COPY_ROOT/deployments/common/allodium-dataplane-issuer/values.yaml"
+else
+  echo "==> ISSUER_IMAGE empty: allodium-dataplane-issuer keeps its empty image, which falls back to ghcr.io/allodium-co/dataplane/issuer:$VERSION"
+fi
+
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
 for u in "${UMBRELLAS[@]}"; do
   yq -i ".version = \"$VERSION\"" "$COPY_ROOT/$u/Chart.yaml"
-  yq -i '(.dependencies[]).version = "'"$VERSION"'"' "$COPY_ROOT/$u/Chart.yaml"
+  yq -i '(.dependencies[]? | .version) = "'"$VERSION"'"' "$COPY_ROOT/$u/Chart.yaml"
 done
 
 echo "==> Linting + packaging standalone charts"

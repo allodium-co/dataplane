@@ -49,6 +49,7 @@ module "data_plane" {
   agent_image     = var.agent_image
   spark_image     = var.spark_image
   query_log_image = var.query_log_image
+  issuer_image    = var.issuer_image
 
   s3_endpoint   = var.s3_endpoint
   s3_region     = var.s3_region
@@ -70,6 +71,7 @@ module "data_plane" {
 
   storage_namespace = var.storage_namespace
   compute_namespace = var.compute_namespace
+  issuer_namespace  = var.issuer_namespace
 
   control_plane_endpoint = var.control_plane_endpoint
   # The control plane runs in the same kind cluster: an empty list makes the

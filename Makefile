@@ -29,6 +29,7 @@ COMMON := deployments/common
 TENANT     ?=
 NS_STORAGE  = tenant-$(TENANT)-storage
 NS_COMPUTE  = tenant-$(TENANT)-compute
+NS_ISSUER   = tenant-$(TENANT)-issuer
 
 # The workspace's allodium-<ws>.auto.tfvars, downloaded from the accounts UI.
 TFVARS ?=
@@ -56,6 +57,7 @@ AGENT_IMAGE = localhost/allodium-agent:$(IMAGE_TAG)
 SPARK_IMAGE = localhost/spark-connect:$(IMAGE_TAG)
 MARIMO_IMAGE = localhost/allodium-marimo:$(IMAGE_TAG)
 QUERY_LOG_IMAGE = localhost/allodium-query-log:$(IMAGE_TAG)
+ISSUER_IMAGE = localhost/allodium-issuer:$(IMAGE_TAG)
 
 # The kind node behind KUBE_CONTEXT, whose image store up-tenant checks before
 # deploying: taken from the context it deploys to, not CLUSTER_NAME, since a
@@ -145,6 +147,7 @@ up-tenant:
 	KUBE_CONTEXT='$(KUBE_CONTEXT)' CONTROLPLANE_DIR='$(abspath $(CONTROLPLANE_DIR))' \
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' \
 	QUERY_LOG_IMAGE='$(QUERY_LOG_IMAGE)' \
+	ISSUER_IMAGE='$(ISSUER_IMAGE)' \
 	KIND_NODE='$(KIND_NODE)' \
 	CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh apply
@@ -202,6 +205,10 @@ build-dataplane-images:
 	podman build -f images/query-log/Dockerfile -t $(QUERY_LOG_IMAGE) .
 	podman save $(QUERY_LOG_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
 	@echo "==> Loaded $(QUERY_LOG_IMAGE) into kind-$(CLUSTER_NAME)"
+	@echo "==> Building $(ISSUER_IMAGE)"
+	podman build -f images/issuer/Dockerfile -t $(ISSUER_IMAGE) .
+	podman save $(ISSUER_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
+	@echo "==> Loaded $(ISSUER_IMAGE) into kind-$(CLUSTER_NAME)"
 	@echo "==> Deploy it with: make up-tenant TENANT=<name> TFVARS=<path> IMAGE_TAG=$(IMAGE_TAG)"
 
 # ---------------------------------------------------------------------------
@@ -408,7 +415,7 @@ push-local-charts: chart-registry
 	     marimo="$$(bash scripts/kind-image-digest.sh '$(KIND_NODE)' "$$marimo")" ;; \
 	esac && \
 	version="0.0.0-local.$$(date +%s)" && \
-	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" AGENT_IMAGE= SPARK_IMAGE= MARIMO_IMAGE="$$marimo" QUERY_LOG_IMAGE= bash scripts/publish-charts.sh && \
+	VERSION="$$version" REGISTRY="$(LOCAL_CHART_REGISTRY)" AGENT_IMAGE= SPARK_IMAGE= MARIMO_IMAGE="$$marimo" QUERY_LOG_IMAGE= ISSUER_IMAGE= bash scripts/publish-charts.sh && \
 	mkdir -p "$(dir $(LOCAL_CHARTS_VERSION_FILE))" && \
 	echo "$$version" > "$(LOCAL_CHARTS_VERSION_FILE)" && \
 	echo "==> Registry: oci://$(LOCAL_CHART_REGISTRY)" && \
