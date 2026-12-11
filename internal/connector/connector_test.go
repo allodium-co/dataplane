@@ -640,3 +640,100 @@ func TestRunReturnsWhenCtxCancelledDuringBackoffWait(t *testing.T) {
 		t.Fatalf("want exactly one runOnceFn call before cancellation, got %d", got)
 	}
 }
+
+func TestNextBackoff(t *testing.T) {
+	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	tests := []struct {
+		name     string
+		previous time.Duration
+		session  time.Duration
+		want     time.Duration
+	}{
+		{name: "first failure waits the initial backoff", previous: 0, session: 0, want: time.Second},
+		{name: "short session doubles", previous: 2 * time.Second, session: 9 * time.Second, want: 4 * time.Second},
+		{name: "doubling caps at max", previous: 4 * time.Minute, session: 0, want: 5 * time.Minute},
+		{name: "at the cap stays at the cap", previous: 5 * time.Minute, session: time.Second, want: 5 * time.Minute},
+		{name: "healthy session resets to initial", previous: 8 * time.Second, session: 10 * time.Second, want: time.Second},
+		{name: "healthy session resets from the cap", previous: 5 * time.Minute, session: time.Hour, want: time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := c.nextBackoff(tt.previous, tt.session); got != tt.want {
+				t.Fatalf("nextBackoff(%v, %v) = %v, want %v", tt.previous, tt.session, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestJitterWaitsForTheSameFailureCountDifferBetweenRunsWithinTheBound(t *testing.T) {
+	base := 4 * time.Second
+	seen := map[time.Duration]bool{}
+	for range 200 {
+		wait := jitter(base)
+		if wait < base/2 || wait > base {
+			t.Fatalf("jitter(%v) = %v, want within [%v, %v]", base, wait, base/2, base)
+		}
+		seen[wait] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("200 jittered waits for %v were all %v: the fleet would reconnect in lockstep", base, seen)
+	}
+}
+
+func TestJitterOfZeroIsZero(t *testing.T) {
+	if got := jitter(0); got != 0 {
+		t.Fatalf("jitter(0) = %v, want 0", got)
+	}
+}
+
+func TestRunResetsBackoffAfterAHealthySession(t *testing.T) {
+	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	c.initialBackoff = 20 * time.Millisecond
+	c.maxBackoff = 160 * time.Millisecond
+	c.healthySession = 200 * time.Millisecond
+	sessionLengths := []time.Duration{0, 0, 0, 0, 250 * time.Millisecond}
+
+	var mu sync.Mutex
+	var starts, ends []time.Time
+	finished := make(chan struct{})
+	c.runOnceFn = func(ctx context.Context) error {
+		mu.Lock()
+		n := len(starts)
+		starts = append(starts, time.Now())
+		mu.Unlock()
+		if n == len(sessionLengths) {
+			close(finished)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		time.Sleep(sessionLengths[n])
+		mu.Lock()
+		ends = append(ends, time.Now())
+		mu.Unlock()
+		return errors.New("boom")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		c.Run(ctx)
+		close(done)
+	}()
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not reach the session after the healthy one")
+	}
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+	gapAfter := func(session int) time.Duration { return starts[session+1].Sub(ends[session]) }
+	if gap := gapAfter(3); gap < c.maxBackoff/2 {
+		t.Fatalf("gap after four short sessions = %v, want at least %v: short sessions must keep growing the backoff", gap, c.maxBackoff/2)
+	}
+	if gap := gapAfter(4); gap > 3*c.initialBackoff {
+		t.Fatalf("gap after a healthy session = %v, want at most about initialBackoff %v: the backoff was not reset", gap, c.initialBackoff)
+	}
+}

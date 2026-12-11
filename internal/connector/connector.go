@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,7 @@ const (
 	statusReportInterval = 15 * time.Second
 	initialBackoff       = 1 * time.Second
 	maxBackoff           = 5 * time.Minute
+	healthySession       = 10 * time.Second
 )
 
 type Connector struct {
@@ -51,14 +53,9 @@ type Connector struct {
 	reporter    StatusReporter
 	connected   atomic.Bool
 
-	// initialBackoff and maxBackoff bound Run's reconnect backoff. Defaulted in
-	// New to the package consts of the same name; an unexported test seam
-	// (ALL-164) so connector_test.go can shrink them and observe retry/backoff
-	// behaviour without waiting on the real 1s-to-5m schedule. Never settable
-	// by a caller of New — the exported signature and the production values
-	// are unchanged.
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
+	healthySession time.Duration
 
 	// runOnceFn is the per-connection session Run drives in its retry loop.
 	// Defaulted in New to c.runOnce; an unexported test seam (ALL-164) so
@@ -117,6 +114,7 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 		reporter:        reporter,
 		initialBackoff:  initialBackoff,
 		maxBackoff:      maxBackoff,
+		healthySession:  healthySession,
 	}
 	// Guard against a typed-nil interface (e.g. a nil *Buffer) reading as non-nil.
 	if usage != nil {
@@ -128,26 +126,35 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 
 func (c *Connector) IsConnected() bool { return c.connected.Load() }
 
-// Run drives the reconnect loop: open one session via runOnceFn, and on any
-// exit (clean close or error) wait out an exponential backoff — starting at
-// initialBackoff, doubling, capped at maxBackoff — before trying again. It
-// returns as soon as ctx is done, whether that happens during the session or
-// during the backoff wait.
 func (c *Connector) Run(ctx context.Context) {
-	backoff := c.initialBackoff
+	var backoff time.Duration
 	for {
+		started := time.Now()
 		err := c.runOnceFn(ctx)
 		if ctx.Err() != nil {
 			return
 		}
-		logRunOnceExit(err, backoff)
+		backoff = c.nextBackoff(backoff, time.Since(started))
+		wait := jitter(backoff)
+		logRunOnceExit(err, wait)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
-		backoff = min(backoff*2, c.maxBackoff)
 	}
+}
+
+func (c *Connector) nextBackoff(previous, session time.Duration) time.Duration {
+	if session >= c.healthySession {
+		return c.initialBackoff
+	}
+	return max(c.initialBackoff, min(previous*2, c.maxBackoff))
+}
+
+func jitter(backoff time.Duration) time.Duration {
+	half := backoff / 2
+	return half + rand.N(backoff-half+1) //nolint:gosec // G404: reconnect jitter needs no cryptographic randomness
 }
 
 // logRunOnceExit logs why one session ended, split out of Run so the
