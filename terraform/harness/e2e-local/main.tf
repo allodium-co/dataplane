@@ -98,6 +98,7 @@ module "data_plane" {
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls
+  idp              = var.idp
 
   # kind runs ingress-nginx-controller in ingress-nginx, the module's default
   # tool_gateway_address, so only the CA is passed.

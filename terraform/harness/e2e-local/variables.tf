@@ -278,3 +278,31 @@ variable "tls" {
     }), null)
   })
 }
+
+variable "idp" {
+  description = "Optional upstream OIDC identity provider passed through to the data-plane module's issuer chart."
+  type = object({
+    issuer    = string
+    client_id = string
+    client_secret_ref = object({
+      name = string
+      key  = optional(string, "client-secret")
+    })
+    ca_bundle      = optional(string, "")
+    preset         = optional(string, "generic")
+    hosted_domain  = optional(string, "")
+    subject_claim  = optional(string, "")
+    username_claim = optional(string, "")
+    groups_claim   = optional(string, "")
+    scopes         = optional(string, "openid profile email")
+    egress_cidrs   = optional(list(string), [])
+    egress_ports   = optional(list(number), [443])
+    egress_proxy = optional(object({
+      url   = string
+      cidrs = list(string)
+      ports = list(number)
+    }), null)
+  })
+  default  = null
+  nullable = true
+}

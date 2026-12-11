@@ -34,6 +34,10 @@ func TestIssuerSharesNoPackageWithTheAgent(t *testing.T) {
 	want := []string{
 		"github.com/allodium-co/contract/tokenclaims",
 		modulePath + "/cmd/issuer",
+		modulePath + "/internal/authz/domain",
+		modulePath + "/internal/authz/jwks",
+		modulePath + "/internal/authz/replay",
+		modulePath + "/internal/authz/valkeytls",
 		modulePath + "/internal/issuer",
 		modulePath + "/internal/signing",
 	}

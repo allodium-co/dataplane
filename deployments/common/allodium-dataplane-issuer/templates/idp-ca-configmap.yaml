@@ -1,0 +1,21 @@
+{{- $idp := .Values.idp | default dict -}}
+{{- $caBundle := $idp.caBundle | default "" | toString | trim -}}
+{{- if $caBundle -}}
+{{- if contains "PRIVATE KEY" $caBundle -}}
+{{- fail "allodium-dataplane-issuer: idp.caBundle must hold public CA certificates only, never a private key." -}}
+{{- end -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" $caBundle) -}}
+{{- fail "allodium-dataplane-issuer: idp.caBundle must contain at least one PEM certificate (-----BEGIN CERTIFICATE-----)." -}}
+{{- end -}}
+# Optional public CA bundle trusted by the issuer when dialling the upstream
+# OIDC IdP or its TLS-intercepting egress proxy.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: issuer-idp-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+data:
+  ca.crt: {{ printf "%s\n" $caBundle | quote }}
+{{- end }}

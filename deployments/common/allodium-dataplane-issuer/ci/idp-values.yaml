@@ -1,0 +1,21 @@
+# Render fixture exercising upstream OIDC IdP wiring (clientSecretRef, claim
+# preset, egress CIDRs and proxy) for .claude/scripts/gate.sh and ci.yml.
+domain: lakehouse.example.com
+workspaceOrigin: https://acme.app.example.com
+workspaceId: ws-render-check
+tls:
+  secretName: dataplane-tls
+idp:
+  issuer: https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000/v2.0
+  clientId: allodium-render-client
+  clientSecretRef:
+    name: upstream-idp-client
+    key: client-secret
+  preset: entra
+  egressCidrs:
+    - 198.51.100.10/32
+  egressPorts:
+    - 443
+networkPolicy:
+  computeNamespace: render-check-compute
+  storageNamespace: render-check-storage

@@ -259,6 +259,7 @@ run_helm() {
 
     local issuer_refuse=(
       "image=ghcr.io/allodium-co/dataplane/issuer:0.1.0"
+      "valkey.image=valkey/valkey:8.1.11-alpine"
     )
     chart="$pkg/allodium-dataplane-issuer-0.0.0-ci.tgz"
     for o in "${issuer_refuse[@]}"; do

@@ -7,6 +7,10 @@ domain: ""
 # Admitted by CORS on /oauth/token and /.well-known/openid-configuration only.
 workspaceOrigin: ""
 
+# Workspace ID whose data-plane audience (dataplane-ws-<workspaceId>) the
+# issuer mints tokens for. Required whenever idp.issuer is set.
+workspaceId: ""
+
 replicas: 1
 
 # Full image reference for the issuer binary (repository@sha256:<digest> or
@@ -46,6 +50,60 @@ idpMapping:
     by_subject: {}
   catalog_admin_subjects: []
   service_accounts: {}
+
+# Dedicated single-replica TLS Valkey in issuer_namespace. Holds OIDC login
+# transactions, hashed single-use auth codes, hashed DPoP-bound rotating
+# refresh families and token-endpoint DPoP replay keys. Ephemeral by design
+# (persistence disabled) so a restart fails closed on DPoP replay.
+valkey:
+  # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
+  image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
+  # Name of an existing Secret in this namespace holding the Valkey password
+  # under key "password". Empty makes the chart generate a random one and keep
+  # it across upgrades.
+  existingSecret: ""
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+# Upstream OIDC identity provider. When issuer is empty, /oauth/authorize,
+# /oidc/callback and /oauth/token fail closed while discovery and internal JWKS
+# remain available.
+idp:
+  issuer: ""
+  clientId: ""
+  # Reference to a pre-existing Secret in this namespace holding the OIDC
+  # client secret. Never defaulted here.
+  clientSecretRef:
+    name: ""
+    key: "client-secret"
+  # Optional PEM CA bundle (public certificates only) trusted for the upstream
+  # IdP or TLS-intercepting proxy, appended to system roots.
+  caBundle: ""
+  # Claim extraction preset: generic, entra, okta, or google.
+  preset: "generic"
+  # Required when preset is "google": exact Google Workspace hosted domain (hd
+  # claim in the ID token). Personal Gmail accounts (no hd) and other domains
+  # are refused.
+  hostedDomain: ""
+  # Optional claim overrides; empty uses the preset's defaults.
+  subjectClaim: ""
+  usernameClaim: ""
+  groupsClaim: ""
+  # Space-separated OIDC scopes requested from the upstream IdP.
+  scopes: "openid profile email"
+  # Destination CIDRs and TCP ports for direct egress to the upstream IdP.
+  egressCidrs: []
+  egressPorts:
+    - 443
+  # Optional HTTP/HTTPS egress proxy for reaching the upstream IdP.
+  egressProxy:
+    url: ""
+    cidrs: []
+    ports: []
 
 # Public exact-host Ingress for https://login.<domain>. Never exposes the
 # internal HTTPS JWKS endpoint (:8443).

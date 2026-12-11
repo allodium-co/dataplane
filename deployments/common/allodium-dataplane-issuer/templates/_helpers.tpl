@@ -9,6 +9,23 @@ app.kubernetes.io/component: issuer
 {{- end -}}
 
 {{/*
+Pod selector labels for the issuer's dedicated Valkey Deployment and Service.
+Distinct component label so verifier and public-ingress policies never select
+Valkey pods.
+*/}}
+{{- define "allodium-dataplane-issuer.valkeyLabels" -}}
+app.kubernetes.io/name: allodium-issuer
+app.kubernetes.io/component: valkey
+{{- end -}}
+
+{{/*
+Name of the Secret holding the issuer Valkey password under key "password".
+*/}}
+{{- define "allodium-dataplane-issuer.valkeySecretName" -}}
+{{- ((.Values.valkey | default dict).existingSecret) | default "issuer-valkey" -}}
+{{- end -}}
+
+{{/*
 Full image reference of the issuer binary. A release stamps .Values.image with
 the pushed sha256 digest; empty falls back to the chart's appVersion.
 */}}

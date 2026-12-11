@@ -1,0 +1,270 @@
+{{- $valkey := .Values.valkey | default dict }}
+{{- if not $valkey.existingSecret }}
+{{- /*
+  A random password, generated once and then read back from the live Secret on
+  every upgrade: regenerating it would leave the running Valkey and the issuer
+  pods disagreeing until both restarted. Under `helm template` (no cluster)
+  lookup finds nothing, so each render shows a fresh value.
+*/}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "issuer-valkey" }}
+{{- $password := "" }}
+{{- if and $existing $existing.data (index $existing.data "password") }}
+{{- $password = index $existing.data "password" }}
+{{- else }}
+{{- $password = randAlphaNum 48 | b64enc }}
+{{- end }}
+# Password of the issuer's session and DPoP replay Valkey. Only the issuer pods
+# and Valkey read it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: issuer-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 4 }}
+type: Opaque
+data:
+  password: {{ $password }}
+---
+{{- end }}
+{{- /*
+  Valkey serves TLS 1.3 only, with a certificate from a chart-generated private
+  CA whose private key is discarded immediately. Generated once and reused on
+  upgrade until less than a year remains on its 10-year lifetime.
+*/}}
+{{- $tlsSecret := "issuer-valkey-tls" }}
+{{- $notAfterKey := "allodium.co/not-after" }}
+{{- $tlsDays := 3650 }}
+{{- $renewBeforeSeconds := mul 365 24 3600 }}
+{{- $rfc3339 := "2006-01-02T15:04:05Z07:00" }}
+{{- $live := lookup "v1" "Secret" .Release.Namespace $tlsSecret }}
+{{- $liveData := dig "data" dict $live }}
+{{- $liveNotAfter := dig "metadata" "annotations" $notAfterKey "" $live }}
+{{- $reuse := and (index $liveData "ca.crt") (index $liveData "tls.crt") (index $liveData "tls.key") $liveNotAfter }}
+{{- if $reuse }}
+{{- $secondsLeft := sub (toDate $rfc3339 $liveNotAfter | unixEpoch | atoi) (now | unixEpoch | atoi) }}
+{{- if lt $secondsLeft $renewBeforeSeconds }}
+{{- $reuse = false }}
+{{- end }}
+{{- end }}
+{{- $caCrt := "" }}
+{{- $tlsCrt := "" }}
+{{- $tlsKey := "" }}
+{{- $notAfter := "" }}
+{{- if $reuse }}
+{{- $caCrt = index $liveData "ca.crt" }}
+{{- $tlsCrt = index $liveData "tls.crt" }}
+{{- $tlsKey = index $liveData "tls.key" }}
+{{- $notAfter = $liveNotAfter }}
+{{- else }}
+{{- $start := now }}
+{{- $ns := .Release.Namespace }}
+{{- $names := list "issuer-valkey" (printf "issuer-valkey.%s" $ns) (printf "issuer-valkey.%s.svc" $ns) (printf "issuer-valkey.%s.svc.cluster.local" $ns) }}
+{{- $ca := genCA "issuer-valkey-ca" $tlsDays }}
+{{- $leaf := genSignedCert "issuer-valkey" nil $names $tlsDays $ca }}
+{{- $caCrt = $ca.Cert | b64enc }}
+{{- $tlsCrt = $leaf.Cert | b64enc }}
+{{- $tlsKey = $leaf.Key | b64enc }}
+{{- $notAfter = dateInZone $rfc3339 (dateModify (printf "+%dh" (mul $tlsDays 24)) $start) "UTC" }}
+{{- end }}
+# Valkey's TLS certificate and the CA that signed it. Valkey reads all three
+# keys; the issuer pods mount ca.crt alone.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $tlsSecret }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 4 }}
+  annotations:
+    {{ $notAfterKey }}: {{ $notAfter | quote }}
+type: kubernetes.io/tls
+data:
+  ca.crt: {{ $caCrt }}
+  tls.crt: {{ $tlsCrt }}
+  tls.key: {{ $tlsKey }}
+---
+{{- $passwordDir := "/etc/valkey-password" }}
+{{- $confDir := "/run/valkey" }}
+{{- $tlsDir := "/etc/valkey-tls" }}
+# Dedicated single-replica TLS Valkey for the issuer's auth codes, rotating
+# refresh families and token-endpoint DPoP replay cache. Persistence is off so
+# a restart triggers the replay store's warming window instead of silently
+# reopening replay.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: issuer-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 4 }}
+spec:
+  replicas: 1
+  # Never two at once: a second empty cache would accept proofs and auth codes
+  # the first has already seen.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 8 }}
+      annotations:
+        checksum/tls: {{ $tlsCrt | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: valkey-config
+          image: {{ $valkey.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -eu
+              umask 077
+              src={{ printf "%s/password" $passwordDir }}
+              conf={{ printf "%s/valkey.conf" $confDir }}
+              secret={{ include "allodium-dataplane-issuer.valkeySecretName" . | squote }}
+              if [ ! -s "$src" ]; then
+                echo "refusing to configure Valkey: key password of Secret $secret is empty" >&2
+                exit 1
+              fi
+              if ! tr -d '\000-\037\177' < "$src" | cmp -s - "$src"; then
+                echo "refusing to configure Valkey: key password of Secret $secret contains a newline, carriage return or other control character" >&2
+                exit 1
+              fi
+              escaped=$(sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' "$src")
+              rm -f "$conf"
+              printf 'requirepass "%s"\n' "$escaped" > "$conf"
+              chmod 0400 "$conf"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: password
+              mountPath: {{ $passwordDir }}
+              readOnly: true
+            - name: config
+              mountPath: {{ $confDir }}
+      containers:
+        - name: valkey
+          image: {{ $valkey.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["valkey-server", {{ printf "%s/valkey.conf" $confDir | quote }}]
+          args:
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            - --maxmemory
+            - 64mb
+            - --maxmemory-policy
+            - noeviction
+            - --protected-mode
+            - "yes"
+            - --port
+            - "0"
+            - --tls-port
+            - "6379"
+            - --tls-cert-file
+            - {{ printf "%s/tls.crt" $tlsDir }}
+            - --tls-key-file
+            - {{ printf "%s/tls.key" $tlsDir }}
+            - --tls-ca-cert-file
+            - {{ printf "%s/ca.crt" $tlsDir }}
+            - --tls-auth-clients
+            - "no"
+            - --tls-protocols
+            - TLSv1.3
+          ports:
+            - name: valkey
+              containerPort: 6379
+              protocol: TCP
+          readinessProbe:
+            tcpSocket:
+              port: valkey
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: valkey
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml ($valkey.resources | default dict) | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: {{ $confDir }}
+              readOnly: true
+            - name: tls
+              mountPath: {{ $tlsDir }}
+              readOnly: true
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: password
+          secret:
+            secretName: {{ include "allodium-dataplane-issuer.valkeySecretName" . }}
+            defaultMode: 0440
+            items:
+              - key: password
+                path: password
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret }}
+            defaultMode: 0440
+            items:
+              - key: ca.crt
+                path: ca.crt
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: config
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: issuer-valkey
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 4 }}
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey
+      protocol: TCP

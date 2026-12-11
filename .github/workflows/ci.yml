@@ -349,6 +349,7 @@ jobs:
           issuer_chart="$pkg/allodium-dataplane-issuer-0.0.0-ci.tgz"
           issuer_refuse=(
             "image=ghcr.io/allodium-co/dataplane/issuer:0.1.0"
+            "valkey.image=valkey/valkey:8.1.11-alpine"
           )
           for o in "${issuer_refuse[@]}"; do
             echo "::group::check-digest-pins refuses issuer --set ${o}"
