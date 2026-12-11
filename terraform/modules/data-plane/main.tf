@@ -65,7 +65,7 @@ locals {
   # published with instead of overriding it with "".
   query_log_service_image_values = var.query_log_image != "" ? { image = var.query_log_image } : {}
 
-  # The DNS servers every pod in both namespaces may reach, as both charts'
+  # The DNS servers every compute pod and the query-log reader may reach, as both charts'
   # networkPolicy.dns. One value for both releases, so the storage namespace
   # resolves names through the same servers as the compute namespace.
   cluster_dns_values = {

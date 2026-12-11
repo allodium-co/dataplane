@@ -330,7 +330,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `ingress_controller_namespace` | `ingress-nginx` | Namespace your ingress controller's pods run in, e.g. `kube-system` on RKE2. The gateway admits traffic only from it, and tool pods may reach it on 443, so a wrong value drops every browser request. Both rules cover every pod in the namespace, so prefer one that holds only the controller. A DNS-1123 label. See "Ingress controller" below. |
 | `ingress_class_name` | `nginx` | IngressClass of the controller that serves the gateway's wildcard Ingress. The Ingress carries ingress-nginx annotations (timeouts, body size), which another controller ignores and needs equivalents for. A DNS subdomain of at most 253 characters. |
 | `ingress_trusted_proxy_hops` | `1` | Number of proxies in front of the gateway that each append to `X-Forwarded-For`, the ingress controller included: `1` for ingress-nginx alone, `2` for an L7 load balancer that appends in front of a controller that also appends. The gateway takes the client address that many entries back. A whole number from 1 to 10. See "Ingress controller" below. |
-| `cluster_dns` | `{ namespace = "kube-system", pod_labels = [{ "k8s-app" = "kube-dns" }], cidrs = [], ports = [53] }` | The DNS servers every data-plane pod may send lookups to, the one destination the default-deny lockdown opens to all of them: the pods in `namespace` carrying any one of the label sets in `pod_labels`, and the addresses in `cidrs`, on `ports`, the DNS pods' own port (5353 on OpenShift). Setting `pod_labels` replaces the default list. Add NodeLocal DNSCache here when you run it. The list and each label set in it must not be empty; each CIDR must parse; each port is 1-65535. See "Cluster DNS" below. |
+| `cluster_dns` | `{ namespace = "kube-system", pod_labels = [{ "k8s-app" = "kube-dns" }], cidrs = [], ports = [53] }` | The DNS servers that every pod in the compute namespace, and the query-log reader in the storage namespace, may send lookups to, the one destination their default-deny egress opens to all of them: the pods in `namespace` carrying any one of the label sets in `pod_labels`, and the addresses in `cidrs`, on `ports`, the DNS pods' own port (5353 on OpenShift). Setting `pod_labels` replaces the default list. Add NodeLocal DNSCache here when you run it. The list and each label set in it must not be empty; each CIDR must parse; each port is 1-65535. See "Cluster DNS" below. |
 | `require_auth` | `false` | Fail closed: when `true`, agent-spawned Trino warehouse and Spark Connect cluster creation both fail unless a JWT identity is configured. This module always passes one, so the switch is a guard on the agent's side. |
 | `query_log_exporters` | `{}` | Extra destinations for the query log, as `{ <exporter ID> = <config> }`: each key an OpenTelemetry Collector exporter ID (`type[/name]`, e.g. `splunk_hec/audit`, `otlp_http/siem`) from the contrib distribution, each config passed as given. Add `sending_queue = { enabled = true, storage = "file_storage/queue" }` to queue on disk. No credentials here: reference `query_log_exporter_env` as `$${env:NAME}`. `debug` and `otlp_http/query-log` are refused. Every destination receives your users' query text. See "Query log" below. |
 | `query_log_exporter_env` | `[]` | Environment variables for the Collector, each `{ name, secret_name, secret_key }` read from a Secret you create in the compute namespace, so an exporter's credential never lands in a ConfigMap. |
@@ -674,8 +674,11 @@ outage above lasts that much longer.
 ## Cluster DNS
 
 DNS is the one destination the default-deny lockdown opens to every pod in
-both namespaces, and only to your cluster's DNS servers, as `cluster_dns`
-names them. By default that is the pods labelled `k8s-app=kube-dns` in
+the compute namespace, and only to your cluster's DNS servers, as
+`cluster_dns` names them. The query-log reader, the one pod whose egress is
+locked down in the storage namespace, gets the same DNS servers; the storage
+namespace has no namespace-wide lockdown, so its other pods (Postgres and its
+setup and retention Jobs) keep whatever egress your cluster allows. By default that is the pods labelled `k8s-app=kube-dns` in
 `kube-system`, the label CoreDNS and kube-dns carry on most distributions, on
 port 53. Check yours with:
 
@@ -695,7 +698,10 @@ value leaves no pod in the data plane able to resolve a name. Set
   `pod_labels = [{ "k8s-app" = "kube-dns" }, { "k8s-app" = "node-local-dns" }]`.
   Where the cache
   runs on the host network at a link-local address (Calico and the like),
-  add that address: `cidrs = ["169.254.20.10/32"]`.
+  add that address: `cidrs = ["169.254.20.10/32"]`. With kube-proxy in
+  iptables mode the cache usually also answers on the `kube-dns` Service's
+  ClusterIP, which it skips translation for, so add that address as well
+  (`kubectl -n kube-system get svc kube-dns -o jsonpath='{.spec.clusterIP}'`).
 - **OpenShift.** Its DNS pods run in `openshift-dns` and listen on 5353:
 
   ```hcl
