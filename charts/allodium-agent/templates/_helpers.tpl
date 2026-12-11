@@ -201,3 +201,42 @@ every pod a driver creates, and the agent puts it on the executor pod template
 {{- define "agent.sparkExecutorPriorityClass" -}}
 {{- printf "allodium-spark-executor.%s" .Release.Namespace }}
 {{- end }}
+
+{{- /*
+Full image reference for the agent container: an explicit image.tag wins,
+otherwise image.digest (stamped at release by scripts/publish-charts.sh),
+otherwise this chart's appVersion. A non-empty digest must be sha256:<64 hex>.
+*/ -}}
+{{- define "agent.image" -}}
+{{- if .Values.image.tag -}}
+{{- printf "%s:%s" .Values.image.repository (toString .Values.image.tag) -}}
+{{- else if .Values.image.digest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` .Values.image.digest) -}}
+{{- fail (printf "image.digest %q must be sha256:<64 lowercase hex>" .Values.image.digest) -}}
+{{- end -}}
+{{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.image.repository .Chart.AppVersion -}}
+{{- end -}}
+{{- end }}
+
+{{- /*
+Full image reference for agent-spawned Spark Connect clusters: an explicit
+compute.sparkImage wins, then compute.sparkImageTag, then
+compute.sparkImageDigest (stamped at release by scripts/publish-charts.sh),
+then this chart's appVersion.
+*/ -}}
+{{- define "agent.sparkImage" -}}
+{{- if .Values.compute.sparkImage -}}
+{{- .Values.compute.sparkImage -}}
+{{- else if .Values.compute.sparkImageTag -}}
+{{- printf "%s:%s" .Values.compute.sparkImageRepository (toString .Values.compute.sparkImageTag) -}}
+{{- else if .Values.compute.sparkImageDigest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` .Values.compute.sparkImageDigest) -}}
+{{- fail (printf "compute.sparkImageDigest %q must be sha256:<64 lowercase hex>" .Values.compute.sparkImageDigest) -}}
+{{- end -}}
+{{- printf "%s@%s" .Values.compute.sparkImageRepository .Values.compute.sparkImageDigest -}}
+{{- else -}}
+{{- printf "%s:%s" .Values.compute.sparkImageRepository .Chart.AppVersion -}}
+{{- end -}}
+{{- end }}

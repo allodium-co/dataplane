@@ -896,6 +896,33 @@ tests:
           path: spec.template.spec.containers[1].imagePullPolicy
           value: Always
 
+  - it: runs the verifier by digest from allodium-agent.image.digest
+    set:
+      <<: *base
+      allodium-agent.image.digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: ghcr.io/allodium-co/dataplane/allodium-agent@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+  - it: lets gateway.authz.image.digest override allodium-agent.image.digest
+    set:
+      <<: *base
+      allodium-agent.image.digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      gateway.authz.image.digest: "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: ghcr.io/allodium-co/dataplane/allodium-agent@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+
   - it: renders no pull secrets on the gateway pods by default
     set: *base
     templates:

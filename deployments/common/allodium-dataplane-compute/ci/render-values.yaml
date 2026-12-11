@@ -75,6 +75,10 @@ polaris:
       host: postgres.render-check-storage.svc.cluster.local
       passwordSecret: polaris-db-secret
       passwordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  waitForPostgres:
+    enabled: true
+    host: postgres.render-check-storage.svc.cluster.local
+    port: 5432
 
 queryLog:
   service:

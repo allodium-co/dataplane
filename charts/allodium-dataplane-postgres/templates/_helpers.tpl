@@ -8,6 +8,26 @@ image published with the same version as the chart.
 {{- end -}}
 
 {{/*
+Full image reference of the Postgres StatefulSet: an explicit image.tag wins,
+otherwise image.digest (which must be sha256:<64 hex>), otherwise
+database.postgresVersion.
+*/}}
+{{- define "allodium-dataplane-postgres.postgresImage" -}}
+{{- $img := .Values.image | default dict -}}
+{{- $repo := $img.repository | default "postgres" -}}
+{{- if $img.tag -}}
+{{- printf "%s:%s" $repo (toString $img.tag) -}}
+{{- else if $img.digest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` $img.digest) -}}
+{{- fail (printf "allodium-dataplane-postgres: image.digest %q must be sha256:<64 lowercase hex>" $img.digest) -}}
+{{- end -}}
+{{- printf "%s@%s" $repo $img.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $repo .Values.database.postgresVersion -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 queryHistory.retentionMonths, checked and printed as an integer. Retention
 drops whole monthly partitions, so a fraction has no meaning; the upper bound
 keeps a typo from silently keeping data for centuries.

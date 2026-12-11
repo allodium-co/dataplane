@@ -1,6 +1,11 @@
 replicaCount: 1
 
 image:
+  repository: postgres
+  tag: ""
+  # postgres:14.25 (postgres:14), pinned by its multi-arch index digest;
+  # move tag comment and digest together.
+  digest: "sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059"
   pullPolicy: IfNotPresent
 
 # --- General Settings ---

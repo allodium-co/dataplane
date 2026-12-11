@@ -32,7 +32,7 @@ spec:
       initContainers:
         {{- if .Values.waitForPostgres.enabled }}
         - name: wait-for-postgres
-          image: busybox:1.36
+          image: {{ .Values.waitForPostgres.image | quote }}
           command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
         {{- end }}
         # Runs before the admin tool, whose bootstrap creates tables only
@@ -40,7 +40,7 @@ spec:
         # as the admin tool; psql reads them from the PG* environment, so the
         # password never appears on a command line.
         - name: migrate-schema
-          image: "{{ .Values.persistence.postgres.clientImage.repository }}:{{ .Values.persistence.postgres.clientImage.tag }}"
+          image: {{ include "polaris.postgresClientImage" . | quote }}
           imagePullPolicy: {{ .Values.persistence.postgres.clientImage.pullPolicy }}
           command:
             - psql
@@ -71,8 +71,8 @@ spec:
             {{- end }}
       containers:
         - name: polaris-admin-tool
-          image: "apache/polaris-admin-tool:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "polaris.adminToolImage" . | quote }}
+          imagePullPolicy: {{ (.Values.adminToolImage | default dict).pullPolicy | default .Values.image.pullPolicy }}
           # The admin-tool bootstrap reads --credential/-c (a "realm,clientId,
           # clientSecret" string), not an env var. We source that string from the
           # bootstrap-credentials Secret key at runtime and pass it on argv via a

@@ -21,7 +21,7 @@ spec:
     spec:
       containers:
       - name: postgres
-        image: postgres:{{ .Values.database.postgresVersion }}
+        image: {{ include "allodium-dataplane-postgres.postgresImage" . | quote }}
         imagePullPolicy: {{ .Values.image.pullPolicy }}
         env:
         - name: POSTGRES_DB

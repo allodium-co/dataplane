@@ -114,3 +114,42 @@ the render fails if it does.
 {{- end }}
 {{- $sql }}
 {{- end }}
+
+{{/*
+Full image reference from a {repository, tag, digest} map with a fallback tag.
+An explicit tag wins, otherwise digest (which must be sha256:<64 hex>),
+otherwise the fallback tag.
+*/}}
+{{- define "polaris.imageRef" -}}
+{{- $img := index . 0 -}}
+{{- $fallbackTag := index . 1 -}}
+{{- if $img.tag -}}
+{{- printf "%s:%s" $img.repository (toString $img.tag) -}}
+{{- else if $img.digest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` $img.digest) -}}
+{{- fail (printf "polaris: image digest %q for %s must be sha256:<64 lowercase hex>" $img.digest $img.repository) -}}
+{{- end -}}
+{{- printf "%s@%s" $img.repository $img.digest -}}
+{{- else -}}
+{{- printf "%s:%s" $img.repository $fallbackTag -}}
+{{- end -}}
+{{- end }}
+
+{{- define "polaris.serverImage" -}}
+{{- include "polaris.imageRef" (list .Values.image .Chart.AppVersion) -}}
+{{- end }}
+
+{{- define "polaris.adminToolImage" -}}
+{{- $img := .Values.adminToolImage | default dict -}}
+{{- $repo := $img.repository | default "apache/polaris-admin-tool" -}}
+{{- $tag := $img.tag | default .Values.image.tag -}}
+{{- include "polaris.imageRef" (list (dict "repository" $repo "tag" $tag "digest" ($img.digest | default "")) .Chart.AppVersion) -}}
+{{- end }}
+
+{{- define "polaris.postgresClientImage" -}}
+{{- include "polaris.imageRef" (list .Values.persistence.postgres.clientImage "14") -}}
+{{- end }}
+
+{{- define "polaris.catalogImage" -}}
+{{- include "polaris.imageRef" (list .Values.catalog.image "8.20.0") -}}
+{{- end }}

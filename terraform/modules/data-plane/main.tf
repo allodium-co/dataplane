@@ -26,10 +26,12 @@ locals {
   agent_image_values = merge(
     var.agent_image.repository != "" ? { repository = var.agent_image.repository } : {},
     var.agent_image.tag != "" ? { tag = var.agent_image.tag } : {},
+    var.agent_image.digest != "" ? { digest = var.agent_image.digest } : {},
   )
   spark_image_values = merge(
     var.spark_image.repository != "" ? { sparkImageRepository = var.spark_image.repository } : {},
     var.spark_image.tag != "" ? { sparkImageTag = var.spark_image.tag } : {},
+    var.spark_image.digest != "" ? { sparkImageDigest = var.spark_image.digest } : {},
   )
   # Only the image of each listed tool: Helm merges it into the chart's catalog
   # entry, which keeps the rest of the entry (port, sizes, ...). An empty map

@@ -346,10 +346,11 @@ variable "spark_executor_quota" {
 }
 
 variable "agent_image" {
-  description = "Image for the Allodium agent. Leave both fields empty to use the image published with this chart version (ghcr.io/allodium-co/dataplane/allodium-agent at the chart's version). Set repository to pull from a mirror, without a tag or digest, and tag to pin a different version; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/allodium-agent\", tag = \"0.1.1\" }."
+  description = "Image for the Allodium agent. Leave all fields empty to use the digest-pinned image published with this chart version. Set repository to pull from a mirror (without a tag or digest), digest to pin a specific sha256:<64 hex> digest, or tag to override with a tag; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/allodium-agent\", digest = \"sha256:<64 hex>\" }."
   type = object({
     repository = optional(string, "")
     tag        = optional(string, "")
+    digest     = optional(string, "")
   })
   default  = {}
   nullable = false
@@ -363,13 +364,19 @@ variable "agent_image" {
     condition     = var.agent_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.agent_image.tag))
     error_message = "agent_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
   }
+
+  validation {
+    condition     = var.agent_image.digest == "" || can(regex("^sha256:[a-f0-9]{64}$", var.agent_image.digest))
+    error_message = "agent_image.digest must be empty or a digest of the form sha256:<64 lowercase hex>."
+  }
 }
 
 variable "spark_image" {
-  description = "Image for the Spark Connect clusters the agent spawns. Leave both fields empty to use the image published with this chart version (ghcr.io/allodium-co/dataplane/spark-connect at the chart's version). Set repository to pull from a mirror, without a tag or digest, and tag to pin a different version; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/spark-connect\", tag = \"0.1.1\" }."
+  description = "Image for the Spark Connect clusters the agent spawns. Leave all fields empty to use the digest-pinned image published with this chart version. Set repository to pull from a mirror (without a tag or digest), digest to pin a specific sha256:<64 hex> digest, or tag to override with a tag; an empty field keeps its default. Example: { repository = \"registry.example.com/allodium/spark-connect\", digest = \"sha256:<64 hex>\" }."
   type = object({
     repository = optional(string, "")
     tag        = optional(string, "")
+    digest     = optional(string, "")
   })
   default  = {}
   nullable = false
@@ -382,6 +389,11 @@ variable "spark_image" {
   validation {
     condition     = var.spark_image.tag == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.spark_image.tag))
     error_message = "spark_image.tag must be empty or a valid image tag: up to 128 characters of letters, digits, '_', '.' and '-', not starting with '.' or '-'."
+  }
+
+  validation {
+    condition     = var.spark_image.digest == "" || can(regex("^sha256:[a-f0-9]{64}$", var.spark_image.digest))
+    error_message = "spark_image.digest must be empty or a digest of the form sha256:<64 lowercase hex>."
   }
 }
 

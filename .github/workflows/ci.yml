@@ -16,9 +16,8 @@ name: CI
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
-# publish-agent-image.yml / publish-charts.yml (which also builds the marimo
-# and query-log images the charts pin by digest) /
-# publish-spark-connect-image.yml, triggered by a v*.*.* tag.
+# publish-charts.yml (which builds, signs, and attests all four images and
+# publishes the digest-pinned charts), triggered by a v*.*.* tag.
 #
 # `.claude/scripts/gate.sh` is the fast local mirror of this file (minus the
 # docker builds, which are too slow for the local loop). CI is the source of
@@ -81,13 +80,13 @@ jobs:
     name: go
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history: golangci-lint's --new-from-rev and nocomments'
           # -since below need the base commit present locally to diff against.
           fetch-depth: 0
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -142,7 +141,7 @@ jobs:
           fi
 
       - name: golangci-lint (new issues only)
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
         with:
           version: v2.12.2
           args: --new-from-rev=${{ steps.lint_base.outputs.rev }}
@@ -160,9 +159,9 @@ jobs:
     name: helm
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
           version: "v3.19.0"
 
@@ -170,7 +169,7 @@ jobs:
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.1.1
 
       # For scripts/vapcheck, which evaluates the Spark admission policy's CEL.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
           cache: true
@@ -286,11 +285,80 @@ jobs:
             echo "::endgroup::"
           done
 
+      # Package the charts the way a release does (stamping digests for the
+      # four first-party images) and verify every rendered image carries a
+      # sha256 digest pin, with zero exemptions. Then prove the check still
+      # refuses tag-only overrides. Same checks as the helm section of gate.sh.
+      - name: Check packaged release charts pin every image by digest
+        run: |
+          set -euo pipefail
+          pkg="$(mktemp -d)"
+          rend="$(mktemp -d)"
+          VERSION="0.0.0-ci" \
+            AGENT_IMAGE="ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111" \
+            SPARK_IMAGE="ghcr.io/allodium-co/dataplane/spark-connect@sha256:2222222222222222222222222222222222222222222222222222222222222222" \
+            MARIMO_IMAGE="ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333" \
+            QUERY_LOG_IMAGE="ghcr.io/allodium-co/dataplane/query-log@sha256:4444444444444444444444444444444444444444444444444444444444444444" \
+            scripts/publish-charts.sh --package-only "$pkg"
+          for u in deployments/common/*/; do
+            name="$(basename "$u")"
+            chart="$pkg/${name}-0.0.0-ci.tgz"
+            echo "::group::check-digest-pins ${name} (defaults)"
+            helm template ci "$chart" >"$rend/${name}.yaml"
+            scripts/check-digest-pins.sh "$rend/${name}.yaml"
+            echo "::endgroup::"
+            for f in "${u}"ci/*-values.yaml; do
+              [ -f "$f" ] || continue
+              echo "::group::check-digest-pins ${name} (ci/$(basename "$f"))"
+              helm template ci "$chart" -f "$f" >"$rend/${name}-$(basename "$f")"
+              scripts/check-digest-pins.sh "$rend/${name}-$(basename "$f")"
+              echo "::endgroup::"
+            done
+          done
+
+          compute_chart="$pkg/allodium-dataplane-compute-0.0.0-ci.tgz"
+          compute_refuse=(
+            "allodium-agent.image.tag=0.1.0"
+            "allodium-agent.compute.trinoImage=trinodb/trino:484"
+            "allodium-agent.compute.sparkImageTag=0.1.0"
+            "allodium-agent.compute.trinoOpaImage=openpolicyagent/opa:1.22.4-static"
+            "allodium-agent.compute.spark.authProxyImage=envoyproxy/envoy:v1.31.10"
+            "allodium-agent.compute.catalogCredentialSecret.waitImage=alpine/curl:8.20.0"
+            "polaris.image.tag=1.9.1"
+            "polaris.waitForPostgres.image=busybox:1.36"
+            "gateway.envoy.image=envoyproxy/envoy:v1.31.10"
+            "queryLog.service.image=ghcr.io/allodium-co/dataplane/query-log:0.1.0"
+          )
+          for o in "${compute_refuse[@]}"; do
+            echo "::group::check-digest-pins refuses compute --set ${o}"
+            helm template ci "$compute_chart" -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml --set "$o" >"$rend/refuse.yaml"
+            if GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$rend/refuse.yaml"; then
+              echo "::error::scripts/check-digest-pins.sh passed a compute render with --set ${o}" >&2
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
+          storage_chart="$pkg/allodium-dataplane-storage-0.0.0-ci.tgz"
+          storage_refuse=(
+            "allodium-dataplane-postgres.image.tag=14"
+            "allodium-dataplane-postgres.setup.image=ghcr.io/allodium-co/dataplane/query-log:0.1.0"
+          )
+          for o in "${storage_refuse[@]}"; do
+            echo "::group::check-digest-pins refuses storage --set ${o}"
+            helm template ci "$storage_chart" -f deployments/common/allodium-dataplane-storage/ci/render-values.yaml --set "$o" >"$rend/refuse.yaml"
+            if GITHUB_ACTIONS=false scripts/check-digest-pins.sh "$rend/refuse.yaml"; then
+              echo "::error::scripts/check-digest-pins.sh passed a storage render with --set ${o}" >&2
+              exit 1
+            fi
+            echo "::endgroup::"
+          done
+
   terraform:
     name: terraform
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           # Full history: check-crds compares each CRD with its version at
           # the merge-base, which must be present locally.
@@ -314,7 +382,7 @@ jobs:
           fi
           bash scripts/check-crds.sh "$BASE"
 
-      - uses: hashicorp/setup-terraform@v4
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4
         with:
           # Module's required_version is >= 1.5; pin to the 1.5.x line used
           # locally rather than always-latest, so CI validates what a
@@ -325,7 +393,7 @@ jobs:
       - run: terraform fmt -check -recursive terraform
 
       - name: Cache provider plugins
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ runner.temp }}/tf-plugin-cache
           # No lock files are committed (each root resolves providers fresh),
@@ -371,11 +439,11 @@ jobs:
     name: python
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # setup-uv publishes no moving major tag past v7, so this pins a full
       # release.
-      - uses: astral-sh/setup-uv@v10.3.3
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
 
       # The marimo image's kernel identity package: the identity sidecar and
       # the `allodium` helper notebooks import. uv builds a throwaway
@@ -393,14 +461,14 @@ jobs:
     name: rego
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # setup-opa publishes no moving major tag, so this pins a full release.
       # The OPA version is the one the agent renders for the warehouse
       # coordinator's OPA sidecar (openpolicyagent/opa:<version>-static): the
       # two move together, so the policy is tested on the evaluator that
       # serves it.
-      - uses: open-policy-agent/setup-opa@v2.4.0
+      - uses: open-policy-agent/setup-opa@b2b258e089860efaadaaf71bf6e3aecb4a3eeff1 # v2.4.0
         with:
           version: 1.22.4
 
@@ -421,16 +489,16 @@ jobs:
     name: docker
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build agent image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           # Context is the repo root (the agent module is the repo); contract
           # is fetched from the published module, no sibling checkout needed
-          # — same as publish-agent-image.yml.
+          # — same as the agent-image job in publish-charts.yml.
           context: .
           file: ./Dockerfile
           push: false
@@ -438,7 +506,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=agent
 
       - name: Build spark-connect image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: images/spark-connect
           file: images/spark-connect/Dockerfile
@@ -448,7 +516,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=spark-connect
 
       - name: Build marimo image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: images/marimo
           file: images/marimo/Dockerfile
@@ -458,7 +526,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=marimo
 
       - name: Build query-log image (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           # Context is the repo root, like the agent: the service is a binary
           # of this Go module (cmd/query-log) — same as the query-log-image
@@ -474,7 +542,7 @@ jobs:
     name: actionlint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install actionlint
         run: bash <(curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash") 1.7.12
@@ -482,11 +550,14 @@ jobs:
       - name: Run actionlint
         run: ./actionlint -color
 
+      - name: Check every GitHub Action is pinned by commit SHA
+        run: scripts/check-action-pins.sh
+
   shellcheck:
     name: shellcheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Warning severity only: scripts/*.sh carries ~15 pre-existing
       # info/style findings. Tightening to those is its own follow-up, not

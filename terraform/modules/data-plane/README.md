@@ -1353,6 +1353,44 @@ Set `chart_version` to the same value as the module's `version`, and bump
 both together when you upgrade. Upgrade the cluster's `modules/crds` to the
 same version first (see "Cluster CRDs and upgrades").
 
+Every container image a published release renders — Allodium's images
+(`allodium-agent`, `spark-connect`, `marimo`, `query-log`) and third-party
+images (Trino, Polaris, Postgres, Envoy, Valkey, OPA, OpenTelemetry Collector,
+alpine/curl, busybox) — is pinned by `sha256` digest.
+
+### Verifying published images
+
+Every Allodium-published image in a release `vX.Y.Z` is signed keyless with
+Cosign via GitHub Actions OIDC and carries signed SPDX JSON SBOM (`spdxjson`)
+and SLSA v1.0 build provenance (`slsaprovenance1`) attestations in GHCR under
+one signing identity:
+
+- **OIDC issuer:** `https://token.actions.githubusercontent.com`
+- **Certificate identity:** `https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/vX.Y.Z`
+
+```bash
+IMAGE="ghcr.io/allodium-co/dataplane/allodium-agent@sha256:<digest>"
+IDENTITY="https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/vX.Y.Z"
+ISSUER="https://token.actions.githubusercontent.com"
+
+cosign verify \
+  --certificate-oidc-issuer="$ISSUER" \
+  --certificate-identity="$IDENTITY" \
+  "$IMAGE"
+
+cosign verify-attestation \
+  --type spdxjson \
+  --certificate-oidc-issuer="$ISSUER" \
+  --certificate-identity="$IDENTITY" \
+  "$IMAGE"
+
+cosign verify-attestation \
+  --type slsaprovenance1 \
+  --certificate-oidc-issuer="$ISSUER" \
+  --certificate-identity="$IDENTITY" \
+  "$IMAGE"
+```
+
 ### Polaris upgrades
 
 The compute chart runs Polaris 1.9.1, whose catalog tables in Postgres are

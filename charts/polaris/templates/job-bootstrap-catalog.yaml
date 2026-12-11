@@ -99,7 +99,7 @@ spec:
       {{- end }}
       containers:
         - name: bootstrap
-          image: "{{ .Values.catalog.image.repository }}:{{ .Values.catalog.image.tag }}"
+          image: {{ include "polaris.catalogImage" . | quote }}
           imagePullPolicy: {{ .Values.catalog.image.pullPolicy }}
           # The EXIT trap writes the failing stage to /dev/termination-log, so
           # kubectl get/describe pod shows why an attempt failed; the log tail

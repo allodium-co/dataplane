@@ -1,29 +1,29 @@
-name: Publish data-plane charts
+name: Publish data-plane release
 
-# Publishes the public data-plane Helm charts (compute + storage umbrellas and
-# their subcharts) to GHCR on every semver tag. Control-plane charts are never
-# published — see scripts/publish-charts.sh for the exact chart list.
+# Builds, signs, attests, and publishes every data-plane container image
+# (allodium-agent, spark-connect, marimo, query-log) and the public data-plane
+# Helm charts (compute + storage umbrellas and their subcharts) to GHCR on
+# every semver tag. Control-plane charts are never published — see
+# scripts/publish-charts.sh for the exact chart list.
 #
-# It first builds and pushes the two images the charts pin by digest: the
-# marimo tool image (images/marimo), which the agent chart's tool catalog takes
-# only by digest, and the query-log image (images/query-log, built from the
-# repo root), which runs the storage chart's Postgres setup Job and retention
-# CronJob and the compute umbrella's query-log service. The charts can name an
-# image's digest only after it is pushed, so the publish job writes the digests
-# this run pushed into the charts, and the published charts run exactly those
-# builds. Two tags each, as for the other images: <release version>, the
-# customer-facing one, and latest. Neither is what the charts use; they are
-# for people.
+# Every image is built and pushed first, then signed keyless with cosign via
+# GitHub Actions OIDC and attested with an SPDX JSON SBOM (syft) and SLSA v1.0
+# build provenance (scripts/sign-image.sh). Keeping all four image jobs in this
+# single workflow gives every image of a release the exact same OIDC signing
+# identity:
+#   https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/v<VERSION>
 #
-# The public-pull jobs pull what was just published with no credentials, on a
-# fresh runner after an explicit logout, so a chart or image that is still
-# private fails the release. A package pushed from a private repo starts
-# private, so on the first release (and after any new package) they fail until
-# a human makes the package public in its GHCR settings. The query-log image is
-# such a package: the first release that pushes it fails query-log-public-pull
-# until a human flips dataplane/query-log public once. Then "Re-run failed
-# jobs" on this run re-runs only the pull jobs: what was pushed is not pushed
-# again.
+# The publish job waits for all four image jobs and stamps their pushed digests
+# into the charts via scripts/publish-charts.sh, so every published chart
+# references every first-party and third-party image by sha256 digest (enforced
+# by scripts/check-digest-pins.sh in the smoke tests and on every PR).
+#
+# The public-pull jobs verify anonymous pulls and cosign signatures +
+# attestations on a fresh runner with no credentials, so a package that is
+# still private or missing a valid signature/attestation fails the release.
+# A package pushed from a private repo starts private; once a human flips it
+# public in GHCR settings, "Re-run failed jobs" re-runs only the pull jobs
+# without rebuilding or re-pushing.
 on:
   push:
     tags:
@@ -34,75 +34,235 @@ permissions:
 
 env:
   REGISTRY: ghcr.io/${{ github.repository }}/charts
+  AGENT_REPOSITORY: ghcr.io/${{ github.repository }}/allodium-agent
+  SPARK_REPOSITORY: ghcr.io/${{ github.repository }}/spark-connect
   MARIMO_REPOSITORY: ghcr.io/${{ github.repository }}/marimo
   QUERY_LOG_REPOSITORY: ghcr.io/${{ github.repository }}/query-log
+  COSIGN_VERSION: v3.1.6
+  SYFT_VERSION: v1.57.2
 
 jobs:
-  marimo-image:
+  agent-image:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Derive version from tag
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          # Context is the repo root (the agent module is the repo); contract is
+          # fetched from the published module, no sibling checkout needed.
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.AGENT_REPOSITORY }}:${{ steps.version.outputs.version }}
+            ${{ env.AGENT_REPOSITORY }}:latest
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,mode=max,scope=agent
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Sign and attest image
+        env:
+          IMAGE_REF: ${{ env.AGENT_REPOSITORY }}@${{ steps.build.outputs.digest }}
+          DOCKERFILE: Dockerfile
+          CONTEXT: .
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: scripts/sign-image.sh
+
+  spark-connect-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Derive Spark version from Dockerfile
+        id: sparkver
+        run: |
+          ver=$(grep -oP '^FROM apache/spark:\K[0-9][0-9.]*' images/spark-connect/Dockerfile | head -n1)
+          if [ -z "$ver" ]; then
+            echo "::error::could not parse a Spark version from the FROM line in images/spark-connect/Dockerfile" >&2
+            exit 1
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: images/spark-connect
+          file: images/spark-connect/Dockerfile
+          push: true
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.SPARK_REPOSITORY }}:${{ steps.version.outputs.version }}
+            ${{ env.SPARK_REPOSITORY }}:latest
+            ${{ env.SPARK_REPOSITORY }}:spark-${{ steps.sparkver.outputs.version }}
+          cache-from: type=gha,scope=spark-connect
+          cache-to: type=gha,mode=max,scope=spark-connect
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Sign and attest image
+        env:
+          IMAGE_REF: ${{ env.SPARK_REPOSITORY }}@${{ steps.build.outputs.digest }}
+          DOCKERFILE: images/spark-connect/Dockerfile
+          CONTEXT: images/spark-connect
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: scripts/sign-image.sh
+
+  marimo-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: images/marimo
           file: images/marimo/Dockerfile
           push: true
           platforms: linux/amd64
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.MARIMO_REPOSITORY }}:${{ steps.version.outputs.version }}
             ${{ env.MARIMO_REPOSITORY }}:latest
           cache-from: type=gha,scope=marimo
           cache-to: type=gha,mode=max,scope=marimo
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Sign and attest image
+        env:
+          IMAGE_REF: ${{ env.MARIMO_REPOSITORY }}@${{ steps.build.outputs.digest }}
+          DOCKERFILE: images/marimo/Dockerfile
+          CONTEXT: images/marimo
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: scripts/sign-image.sh
+
   query-log-image:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+      id-token: write
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Derive version from tag
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           # Context is the repo root: the service is a binary of this Go
           # module (cmd/query-log), like the agent.
@@ -110,22 +270,43 @@ jobs:
           file: images/query-log/Dockerfile
           push: true
           platforms: linux/amd64
+          provenance: false
+          sbom: false
           tags: |
             ${{ env.QUERY_LOG_REPOSITORY }}:${{ steps.version.outputs.version }}
             ${{ env.QUERY_LOG_REPOSITORY }}:latest
           cache-from: type=gha,scope=query-log
           cache-to: type=gha,mode=max,scope=query-log
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Sign and attest image
+        env:
+          IMAGE_REF: ${{ env.QUERY_LOG_REPOSITORY }}@${{ steps.build.outputs.digest }}
+          DOCKERFILE: images/query-log/Dockerfile
+          CONTEXT: .
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: scripts/sign-image.sh
+
   publish:
-    needs: [marimo-image, query-log-image]
+    needs: [agent-image, spark-connect-image, marimo-image, query-log-image]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
           version: "v3.19.0"
 
@@ -142,6 +323,8 @@ jobs:
       - name: Publish charts
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          AGENT_IMAGE: ${{ env.AGENT_REPOSITORY }}@${{ needs.agent-image.outputs.digest }}
+          SPARK_IMAGE: ${{ env.SPARK_REPOSITORY }}@${{ needs.spark-connect-image.outputs.digest }}
           MARIMO_IMAGE: ${{ env.MARIMO_REPOSITORY }}@${{ needs.marimo-image.outputs.digest }}
           QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
         run: scripts/publish-charts.sh
@@ -149,37 +332,50 @@ jobs:
       - name: Smoke test — pull the compute umbrella in a clean dir and render it
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          AGENT_IMAGE: ${{ env.AGENT_REPOSITORY }}@${{ needs.agent-image.outputs.digest }}
+          SPARK_IMAGE: ${{ env.SPARK_REPOSITORY }}@${{ needs.spark-connect-image.outputs.digest }}
           MARIMO_IMAGE: ${{ env.MARIMO_REPOSITORY }}@${{ needs.marimo-image.outputs.digest }}
           QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
         run: |
+          set -euo pipefail
           mkdir /tmp/pull-smoke-test && cd /tmp/pull-smoke-test
           helm pull "oci://${REGISTRY}/allodium-dataplane-compute" --version "$VERSION" --untar
-          # The same values file CI renders on every PR (ci/ is helmignored,
-          # so it comes from the checkout, not the pulled chart).
-          helm template smoke-test allodium-dataplane-compute \
-            -f "${GITHUB_WORKSPACE}/deployments/common/allodium-dataplane-compute/ci/agent-only-values.yaml" \
-            > rendered.yaml
+          for fixture in agent-only-values.yaml render-values.yaml; do
+            out="rendered-${fixture%.yaml}.yaml"
+            helm template smoke-test allodium-dataplane-compute \
+              -f "${GITHUB_WORKSPACE}/deployments/common/allodium-dataplane-compute/ci/${fixture}" \
+              >"$out"
+            "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" "$out"
+            "${GITHUB_WORKSPACE}/scripts/check-digest-pins.sh" "$out"
+          done
 
-          # The agent's SPARK_IMAGE env var is what spawned Spark Connect
-          # clusters run, so it has to name the image
-          # .github/workflows/publish-spark-connect-image.yml published on
-          # this same tag.
-          if ! grep -q "ghcr.io/${{ github.repository }}/spark-connect:${VERSION}" rendered.yaml; then
-            echo "::error::rendered compute umbrella does not reference the published spark-connect:${VERSION} image" >&2
+          # The agent Deployment, gateway verifier and NetworkPolicy canary
+          # must all run the agent image digest this tag pushed.
+          agent_img="$(yq 'select(.kind == "Deployment" and .metadata.name == "agent") | .spec.template.spec.containers[] | select(.name == "agent") | .image' rendered-render-values.yaml)"
+          if [ "$agent_img" != "$AGENT_IMAGE" ]; then
+            echo "::error::agent Deployment runs $agent_img, not $AGENT_IMAGE" >&2
             exit 1
           fi
-          # A published chart must never default to a localhost/* image or a
-          # Never pull policy, whether in a pod's own fields or in the ones
-          # the agent passes on to the pods it creates (SPARK_IMAGE_PULL_POLICY,
-          # the TOOL_CATALOG JSON): no customer cluster can pull those. The
-          # script comes from the checkout; CI runs it on every PR's renders.
-          "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" rendered.yaml
+          authz_img="$(yq 'select(.kind == "Deployment" and .metadata.name == "gateway") | .spec.template.spec.containers[] | select(.name == "authz") | .image' rendered-render-values.yaml)"
+          if [ "$authz_img" != "$AGENT_IMAGE" ]; then
+            echo "::error::gateway authz container runs $authz_img, not $AGENT_IMAGE" >&2
+            exit 1
+          fi
+          canary_img="$(yq 'select(.kind == "Deployment" and .metadata.name == "netpol-canary") | .spec.template.spec.containers[] | select(.name == "canary") | .image' rendered-render-values.yaml)"
+          if [ "$canary_img" != "$AGENT_IMAGE" ]; then
+            echo "::error::netpol-canary runs $canary_img, not $AGENT_IMAGE" >&2
+            exit 1
+          fi
 
-          # The agent reads its tool catalog from TOOL_CATALOG, a JSON env var.
-          # The published chart's marimo entry must name the digest the
-          # marimo-image job pushed on this tag, or sessions would start
-          # another build, or none.
-          catalog="$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[].env[] | select(.name == "TOOL_CATALOG") | .value' rendered.yaml)"
+          # SPARK_IMAGE must name the exact Spark Connect digest this tag pushed.
+          spark_img="$(yq 'select(.kind == "Deployment" and .metadata.name == "agent") | .spec.template.spec.containers[].env[] | select(.name == "SPARK_IMAGE") | .value' rendered-agent-only-values.yaml)"
+          if [ "$spark_img" != "$SPARK_IMAGE" ]; then
+            echo "::error::SPARK_IMAGE is $spark_img, not $SPARK_IMAGE" >&2
+            exit 1
+          fi
+
+          # TOOL_CATALOG's marimo entry must name the marimo digest this tag pushed.
+          catalog="$(yq 'select(.kind == "Deployment" and .metadata.name == "agent") | .spec.template.spec.containers[].env[] | select(.name == "TOOL_CATALOG") | .value' rendered-agent-only-values.yaml)"
           if [ -z "$catalog" ]; then
             echo "::error::rendered compute umbrella has no TOOL_CATALOG env var" >&2
             exit 1
@@ -189,10 +385,8 @@ jobs:
             exit 1
           fi
 
-          # The query-log service stores every finished query, so it must run
-          # the build the query-log-image job pushed on this tag, by digest.
-          # It renders with the Collector, which agent-only leaves on.
-          images="$(yq 'select(.kind == "Deployment" and .metadata.name == "query-log") | (.spec.template.spec.initContainers // [], .spec.template.spec.containers // []) | .[].image' rendered.yaml)"
+          # The query-log service must run the query-log digest this tag pushed.
+          images="$(yq 'select(.kind == "Deployment" and .metadata.name == "query-log") | (.spec.template.spec.initContainers // [], .spec.template.spec.containers // []) | .[].image' rendered-agent-only-values.yaml)"
           if [ -z "$images" ]; then
             echo "::error::rendered compute umbrella has no query-log Deployment" >&2
             exit 1
@@ -209,22 +403,24 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
         run: |
+          set -euo pipefail
           mkdir /tmp/pull-smoke-test-storage && cd /tmp/pull-smoke-test-storage
           helm pull "oci://${REGISTRY}/allodium-dataplane-storage" --version "$VERSION" --untar
-          # Defaults, as the gate and CI render it. helm template includes
-          # hooks, so the post-install setup Job is in the output.
-          helm template smoke-test allodium-dataplane-storage > rendered.yaml
-          # Nothing a customer cluster cannot pull: no localhost/* image, no
-          # Never pull policy. Same check as the compute umbrella's above.
-          "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" rendered.yaml
+          helm template smoke-test allodium-dataplane-storage > rendered-defaults.yaml
+          "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" rendered-defaults.yaml
+          "${GITHUB_WORKSPACE}/scripts/check-digest-pins.sh" rendered-defaults.yaml
 
-          # The setup Job runs as the Postgres superuser and the retention
-          # CronJob drops partitions, so both must run the build the
-          # query-log-image job pushed on this tag, by digest, and never
-          # the appVersion-tagged fallback.
-          for workload in Job/postgres-setup CronJob/query-history-retention; do
+          helm template smoke-test allodium-dataplane-storage \
+            -f "${GITHUB_WORKSPACE}/deployments/common/allodium-dataplane-storage/ci/render-values.yaml" \
+            > rendered-render-values.yaml
+          "${GITHUB_WORKSPACE}/scripts/check-pullable-render.sh" rendered-render-values.yaml
+          "${GITHUB_WORKSPACE}/scripts/check-digest-pins.sh" rendered-render-values.yaml
+
+          # The setup Job, retention CronJob and query-log reader must all run
+          # the query-log digest this tag pushed.
+          for workload in Job/postgres-setup CronJob/query-history-retention Deployment/query-log-reader; do
             kind="${workload%%/*}" name="${workload#*/}"
-            images="$(KIND="$kind" NAME="$name" yq 'select(.kind == strenv(KIND) and .metadata.name == strenv(NAME)) | (.spec.template.spec, .spec.jobTemplate.spec.template.spec) | select(. != null) | (.initContainers // [], .containers // []) | .[].image' rendered.yaml)"
+            images="$(KIND="$kind" NAME="$name" yq 'select(.kind == strenv(KIND) and .metadata.name == strenv(NAME)) | (.spec.template.spec, .spec.jobTemplate.spec.template.spec) | select(. != null) | (.initContainers // [], .containers // []) | .[].image' rendered-render-values.yaml)"
             if [ -z "$images" ]; then
               echo "::error::rendered storage umbrella has no $workload" >&2
               exit 1
@@ -237,50 +433,176 @@ jobs:
             done <<<"$images"
           done
 
+  agent-public-pull:
+    name: anonymous pull + verify (agent image)
+    needs: agent-image
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Pull and verify with no credentials
+        env:
+          DIGEST: ${{ needs.agent-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          ref="${AGENT_REPOSITORY}:${GITHUB_REF_NAME#v}"
+          digest_ref="${AGENT_REPOSITORY}@${DIGEST}"
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}"
+          if ! docker pull "$ref"; then
+            pkg="${GITHUB_REPOSITORY#*/}%2Fallodium-agent"
+            echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
+            exit 1
+          fi
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type spdxjson \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+
+  spark-connect-public-pull:
+    name: anonymous pull + verify (spark-connect image)
+    needs: spark-connect-image
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Pull and verify with no credentials
+        env:
+          DIGEST: ${{ needs.spark-connect-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          ref="${SPARK_REPOSITORY}:${GITHUB_REF_NAME#v}"
+          digest_ref="${SPARK_REPOSITORY}@${DIGEST}"
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}"
+          if ! docker pull "$ref"; then
+            pkg="${GITHUB_REPOSITORY#*/}%2Fspark-connect"
+            echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
+            exit 1
+          fi
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type spdxjson \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+
   marimo-public-pull:
-    name: anonymous pull (marimo image)
+    name: anonymous pull + verify (marimo image)
     needs: marimo-image
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Pull the image with no credentials
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Pull and verify with no credentials
+        env:
+          DIGEST: ${{ needs.marimo-image.outputs.digest }}
         run: |
           set -euo pipefail
           docker logout ghcr.io
           ref="${MARIMO_REPOSITORY}:${GITHUB_REF_NAME#v}"
+          digest_ref="${MARIMO_REPOSITORY}@${DIGEST}"
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}"
           if ! docker pull "$ref"; then
             pkg="${GITHUB_REPOSITORY#*/}%2Fmarimo"
             echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
             exit 1
           fi
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type spdxjson \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
 
   query-log-public-pull:
-    name: anonymous pull (query-log image)
+    name: anonymous pull + verify (query-log image)
     needs: query-log-image
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Pull the image with no credentials
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Pull and verify with no credentials
+        env:
+          DIGEST: ${{ needs.query-log-image.outputs.digest }}
         run: |
           set -euo pipefail
           docker logout ghcr.io
           ref="${QUERY_LOG_REPOSITORY}:${GITHUB_REF_NAME#v}"
+          digest_ref="${QUERY_LOG_REPOSITORY}@${DIGEST}"
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}"
           if ! docker pull "$ref"; then
             pkg="${GITHUB_REPOSITORY#*/}%2Fquery-log"
             echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
             exit 1
           fi
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type spdxjson \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
 
   public-pull:
-    name: anonymous pull
+    name: anonymous pull (charts)
     needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
           version: "v3.19.0"
 

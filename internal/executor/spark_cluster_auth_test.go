@@ -392,4 +392,7 @@ func TestSparkAuthProxyImage_DefaultAndOverride(t *testing.T) {
 	if img := newTestExecutor(Config{SparkAuthProxyImage: custom}).sparkAuthProxyImage(); img != custom {
 		t.Errorf("expected override image %q, got %q", custom, img)
 	}
+	if !strings.Contains(defaultSparkAuthProxyImage, "@sha256:") {
+		t.Errorf("default Spark auth proxy image %q must be pinned by digest", defaultSparkAuthProxyImage)
+	}
 }
