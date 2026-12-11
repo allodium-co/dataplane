@@ -1,14 +1,29 @@
 # Render fixture for .claude/scripts/gate.sh, .github/workflows/ci.yml and
 # .github/workflows/publish-charts.yml, never for an install. It sets what the
-# Terraform module always turns on in the storage release: the query-log reader
-# with the tenant identity it requires, so every render check covers the reader
-# Deployment alongside Postgres, the setup Job and the retention CronJob.
-# Placeholder values.
+# Terraform module always sets on the storage release: in-cluster role Secret
+# creation with compute-namespace mirroring, the module's five role Secret
+# names, and the query-log reader with the tenant identity it requires, so
+# every render check covers the role-secrets hook, the reader Deployment,
+# Postgres, the setup Job and the retention CronJob. Placeholder values.
 allodium-dataplane-postgres:
+  roleSecrets:
+    create: true
+    mirrorToClientNamespace: true
+  polaris:
+    passwordSecret: polaris-db-password
+  networkPolicy:
+    clientNamespace: render-check-compute
   queryHistory:
-    readerPasswordChecksum: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    writerPasswordSecret: query-log-writer-password
+    readerPasswordSecret: query-log-reader-password
+    maintainerPasswordSecret: query-log-maintainer-password
     reader:
       enabled: true
       issuer: https://keycloak.example.com/realms/render-check
       audience: dataplane-render-check
       jwksUri: https://keycloak.example.com/realms/render-check/protocol/openid-connect/certs
+      caSecretRef:
+        name: control-plane-ca
+        key: ca.crt
+  accessRules:
+    verifierPasswordSecret: access-rules-verifier-password

@@ -58,11 +58,12 @@ const shutdownGrace = 25 * time.Second
 const usageText = `usage: query-log <command> [flags]
 
 commands:
-  setup     create or converge the query_history and access_rules stores and their roles,
-            as the Postgres admin
-  maintain  create the coming months' partitions and drop expired ones, as query_log_maintainer
-  serve     receive OTLP/HTTP logs from the Collector and store them, as query_log_writer
-  read      serve the query history to the browser, through the gateway, as query_log_reader
+  init-secrets  create missing Postgres role password Secrets in Kubernetes, leaving existing ones untouched
+  setup         create or converge the query_history and access_rules stores and their roles,
+                as the Postgres admin
+  maintain      create the coming months' partitions and drop expired ones, as query_log_maintainer
+  serve         receive OTLP/HTTP logs from the Collector and store them, as query_log_writer
+  read          serve the query history to the browser, through the gateway, as query_log_reader
 
 Connection settings come from libpq's environment: PGHOST, PGPORT, PGUSER,
 PGPASSWORD, PGDATABASE, PGSSLMODE. Run 'query-log <command> -h' for a
@@ -74,10 +75,11 @@ command's flags.
 type commandFunc func(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int
 
 var commands = map[string]commandFunc{
-	"setup":    setupCommand,
-	"maintain": maintainCommand,
-	"serve":    serveCommand,
-	"read":     readCommand,
+	"init-secrets": initSecretsCommand,
+	"setup":        setupCommand,
+	"maintain":     maintainCommand,
+	"serve":        serveCommand,
+	"read":         readCommand,
 }
 
 func main() {
@@ -106,6 +108,71 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 
 func isHelp(arg string) bool {
 	return arg == "-h" || arg == "-help" || arg == "--help" || arg == "help"
+}
+
+const (
+	defaultServiceAccountCAFile    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	defaultServiceAccountTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // G101: Kubernetes projected service account token path
+)
+
+func initSecretsCommand(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
+	fs := newFlagSet("init-secrets", "Creates missing Postgres role password Secrets in Kubernetes, leaving existing\n"+
+		"ones untouched, and optionally mirrors a subset to a second namespace.", stderr)
+	namespace := fs.String("namespace", "", "namespace to create Secrets in")
+	secrets := fs.String("secrets", "", "comma-separated Secret names to ensure in namespace")
+	mirrorNamespace := fs.String("mirror-namespace", "", "optional namespace to mirror mirror-secrets into")
+	mirrorSecrets := fs.String("mirror-secrets", "", "comma-separated subset of secrets to mirror")
+	caFile := fs.String("ca-file", defaultServiceAccountCAFile, "path to the Kubernetes API CA bundle")
+	tokenFile := fs.String("token-file", defaultServiceAccountTokenFile, "path to the Kubernetes service account token")
+	if code, done := parse(fs, args); done {
+		return code
+	}
+	cfg := querylog.RoleSecretsConfig{
+		Namespace:       strings.TrimSpace(*namespace),
+		SecretNames:     splitCommaList(*secrets),
+		MirrorNamespace: strings.TrimSpace(*mirrorNamespace),
+		MirrorNames:     splitCommaList(*mirrorSecrets),
+	}
+	return finish("init-secrets", initSecrets(ctx, getenv, *caFile, *tokenFile, cfg))
+}
+
+func initSecrets(ctx context.Context, getenv func(string) string, caFile, tokenFile string, cfg querylog.RoleSecretsConfig) error {
+	apiServer, err := querylog.InClusterAPIServer(getenv)
+	if err != nil {
+		return err
+	}
+	client, err := querylog.NewSecretsClient(querylog.KubeClientConfig{
+		APIServer: apiServer,
+		CAFile:    caFile,
+		TokenFile: tokenFile,
+	})
+	if err != nil {
+		return err
+	}
+	res, err := querylog.EnsureRoleSecrets(ctx, client, cfg)
+	if err != nil {
+		return err
+	}
+	slog.Info("query-log: init-secrets done",
+		"created", res.Created,
+		"kept", res.Kept,
+		"mirrored", res.Mirrored,
+		"mirror_kept", res.MirrorKept,
+		"mirror_synced", res.MirrorSynced,
+	)
+	return nil
+}
+
+func splitCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, strings.TrimSpace(p))
+	}
+	return out
 }
 
 func setupCommand(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer) int {
