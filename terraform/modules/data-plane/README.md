@@ -23,6 +23,18 @@ control-plane credential.
   warehouses your users create, and their Spark Connect clusters when
   `spark_enabled` is true; none are installed by default. See "Spark or row
   and column rules" below.
+- The `allodium-dataplane-issuer` chart into `issuer_namespace`: two issuer
+  replicas with a `PodDisruptionBudget` (`maxUnavailable: 1`), soft node
+  spread, and a 10-second graceful drain window; its dedicated single-replica
+  TLS Valkey backed by a `1Gi` `ReadWriteOnce` PersistentVolumeClaim
+  (`issuer-valkey-data`, on `storage_class`) with AOF persistence
+  (`appendfsync always`) so refresh families, single-use codes, break-glass
+  links and DPoP replay keys survive restarts without reopening replay; its
+  ES256 signing key and private-CA internal endpoint (`:8443`). Issuer pod
+  readiness checks signing, internal TLS and the service-account snapshot
+  independently of Valkey, so `/jwks.json` and `/internal/machine-token` stay
+  available during a Valkey restart while Valkey-backed OAuth endpoints return
+  `503` with `Retry-After` and expose `issuer_valkey_up`.
 - The browser auth gateway, part of the compute chart: an Envoy proxy with a
   token verifier beside it, a Valkey replay cache for its DPoP proofs, and a
   wildcard Ingress for `*.<dataplane_domain>` and `*.<tools_domain>`. It is
@@ -331,7 +343,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `catalog_admin_group` | `""` | **Deprecated**, removed in a later release: leave it empty. Grant `catalog:admin` through `idp_mapping.catalog_admin_subjects` or `idp_mapping.role_bindings` instead. Until then this input is still honoured beside that role: when set, the members of this IdP group also administer the catalog (e.g. `lakehouse-admins`). 1-64 characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit; `service_admin`, `ALL`, `trino-catalog-reader` and `spark-catalog-writer` are refused. See "Catalog administrator" below. |
 | `drop_with_purge` | `true` | Whether a `DROP TABLE` may purge, which is the only way SQL engines drop a table: it then deletes the table's files. `false` refuses every `DROP TABLE` sent through a warehouse; views can be dropped either way. See "Dropping tables and views" below. |
 | `postgres_storage_size` | `50Gi` | Postgres PVC size. |
-| `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes. |
+| `storage_class` | `""` (cluster default) | Kubernetes StorageClass for PVCs: Postgres, the issuer's Valkey AOF volume, the query-log Collector queue and the per-user tool volumes. |
 | `storage_namespace` | `allodium-dataplane-storage` | Namespace created for the storage chart (Postgres). A DNS-1123 label; must differ from `compute_namespace` and `issuer_namespace`. |
 | `compute_namespace` | `allodium-dataplane-compute` | Namespace created for the compute chart (Polaris, the agent, the auth gateway and your users' Trino warehouses and Spark Connect clusters). A DNS-1123 label; must differ from `storage_namespace` and `issuer_namespace`. |
 | `issuer_namespace` | `allodium-dataplane-issuer` | Namespace created for the issuer chart (the in-cluster token issuer, its ES256 signing key and its private-CA JWKS endpoint). A DNS-1123 label; must differ from `compute_namespace` and `storage_namespace`. |

@@ -156,7 +156,8 @@ func New(addr, password, prefix string, dial valkeytls.Dial) *Store {
 	client := redis.NewClient(&redis.Options{
 		Addr:     addr,
 		Password: password,
-		Dialer:   valkeytls.OrRefuse(dial),
+		Dialer:   valkeytls.Checkable(dial),
+		Protocol: 2,
 		// Without this go-redis ignores the per-call deadline and waits out
 		// its own socket timeouts.
 		ContextTimeoutEnabled: true,

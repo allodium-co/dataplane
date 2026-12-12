@@ -417,6 +417,11 @@ resource "helm_release" "pl_issuer" {
           retireWait  = var.issuer_signing_key_rotation.retire_wait
         }
       }
+      valkey = {
+        persistence = {
+          storageClassName = var.storage_class
+        }
+      }
       idpMapping = var.idp_mapping
       ingress = {
         className = var.ingress_class_name

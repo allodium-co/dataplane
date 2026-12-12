@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
 	"github.com/allodium-co/dataplane/internal/authz/app"
@@ -130,5 +132,129 @@ func TestNewIssuerTokensValidation(t *testing.T) {
 	}
 	if _, err := NewIssuerTokens(IssuerConfig{TokenEndpoint: "https://issuer:8443/internal/machine-token"}); err == nil {
 		t.Fatal("expected error for empty token file")
+	}
+}
+
+func TestIssuerTokensVerifyRetriesOnceOnTransportErrorWithFreshConnection(t *testing.T) {
+	secret, err := clusterspec.NewServiceAccountSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("gw-projected-sa-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	var secondRemoteAddr atomic.Value
+	var firstRemoteAddr atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			firstRemoteAddr.Store(r.RemoteAddr)
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, _, hErr := hj.Hijack()
+			if hErr == nil {
+				_ = conn.Close()
+			}
+			return
+		}
+		secondRemoteAddr.Store(r.RemoteAddr)
+		_ = json.NewEncoder(w).Encode(map[string]any{"verified": true})
+	}))
+	t.Cleanup(srv.Close)
+
+	src, err := NewIssuerTokens(IssuerConfig{
+		TokenEndpoint: srv.URL + "/internal/machine-token",
+		TokenFile:     tokenFile,
+		HTTPClient:    srv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := src.Verify(t.Context(), domain.NewClientCredentials("svc-dbt", secret))
+	if err != nil {
+		t.Fatalf("Verify after single transport drop failed: %v", err)
+	}
+	if id.ClientID != "svc-dbt" {
+		t.Fatalf("client_id = %q, want svc-dbt", id.ClientID)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("attempts = %d, want 2", got)
+	}
+	if firstRemoteAddr.Load() == secondRemoteAddr.Load() {
+		t.Fatalf("retry reused remote addr %v, want fresh connection", firstRemoteAddr.Load())
+	}
+}
+
+func TestIssuerTokensVerifyDoesNotRetryHTTPStatusAndBoundsDoubleFailure(t *testing.T) {
+	secret, err := clusterspec.NewServiceAccountSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("gw-projected-sa-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var statusCalls atomic.Int32
+	statusSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		statusCalls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(statusSrv.Close)
+
+	src503, err := NewIssuerTokens(IssuerConfig{
+		TokenEndpoint: statusSrv.URL + "/internal/machine-token",
+		TokenFile:     tokenFile,
+		HTTPClient:    statusSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src503.Verify(t.Context(), domain.NewClientCredentials("svc-dbt", secret)); err == nil {
+		t.Fatal("503 verify succeeded, want error")
+	}
+	if got := statusCalls.Load(); got != 1 {
+		t.Fatalf("HTTP 503 attempts = %d, want 1 (no retry on HTTP response)", got)
+	}
+
+	var dropCalls atomic.Int32
+	dropSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dropCalls.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, hErr := hj.Hijack(); hErr == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	t.Cleanup(dropSrv.Close)
+
+	srcDrop, err := NewIssuerTokens(IssuerConfig{
+		TokenEndpoint: dropSrv.URL + "/internal/machine-token",
+		TokenFile:     tokenFile,
+		HTTPClient:    dropSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err = srcDrop.Verify(t.Context(), domain.NewClientCredentials("svc-dbt", secret))
+	elapsed := time.Since(start)
+	if err == nil || errors.Is(err, app.ErrCredentialRefused) {
+		t.Fatalf("double drop err = %v, want transient error", err)
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatal("verify error leaked secret")
+	}
+	if got := dropCalls.Load(); got != 2 {
+		t.Fatalf("double drop attempts = %d, want 2", got)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("double drop took %v, exceeded budget", elapsed)
 	}
 }

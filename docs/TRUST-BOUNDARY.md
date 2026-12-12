@@ -1069,7 +1069,22 @@ tool pod.
   for https URLs under `<domain>`. User code can therefore act as its owner,
   which is the point, but it can't copy out a credential that outlives the
   access token. The refresh tokens are rotating, DPoP-bound tokens issued by
-  the data-plane issuer and stored in the issuer's Valkey. A kernel refresh
+  the data-plane issuer and stored in the issuer's Valkey (a single-replica
+  TLS Valkey backed by a `ReadWriteOnce` PVC with `--appendonly yes` and
+  `--appendfsync always`, so committed refresh families, single-use auth codes,
+  break-glass link consumptions and DPoP proof keys survive restarts without
+  reopening replay, while an empty or replaced volume still enters the
+  fail-closed warming window). The issuer runs two replicas with a
+  `PodDisruptionBudget` (`maxUnavailable: 1`), soft node spread and graceful
+  drain; pod readiness checks signing, internal TLS and the loaded
+  service-account snapshot independently of Valkey so `/jwks.json` and
+  `/internal/machine-token` stay available across a Valkey restart while
+  Valkey-backed endpoints answer 503 with `Retry-After`. Gateway
+  service-account verification fails closed with no grace window: each Basic
+  request verifies against the issuer before consulting the minted-token cache
+  (retrying once on a fresh connection within ~2 seconds on a transport error,
+  then returning 503 with `Retry-After: 1`), and any 401/403 evicts the cached
+  token immediately. A kernel refresh
   family expires after 4 hours idle or 12 hours absolute, and reuse of a
   rotated refresh token revokes the entire family.
 - **What it can reach.** A tool pod admits only the gateway, on the tool's
