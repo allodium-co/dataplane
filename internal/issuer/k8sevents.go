@@ -193,7 +193,7 @@ func (r *K8sEventRecorder) formatEvent(ev BreakGlassAuditEvent) k8sEventObject {
 			Component: k8sEventComponent,
 			Host:      r.cfg.PodName,
 		},
-		Count: 1,
+		Count: max(ev.EventCount, 1),
 	}
 }
 
@@ -219,6 +219,9 @@ func formatBreakGlassEventMessage(ev BreakGlassAuditEvent) string {
 	parts = appendNonEmptyField(parts, "expires", ev.ExpiresAt)
 	if len(ev.Roles) > 0 {
 		parts = append(parts, "roles="+strings.Join(ev.Roles, ","))
+	}
+	if ev.EventCount > 1 {
+		parts = append(parts, fmt.Sprintf("count=%d", ev.EventCount))
 	}
 	return strings.Join(parts, " ")
 }

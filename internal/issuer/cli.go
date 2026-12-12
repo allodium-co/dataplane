@@ -28,6 +28,7 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 	}
 	switch args[0] {
 	case "init-service-accounts":
+		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
 		return InitServiceAccountsMain(ctx, args[1:], getenv)
 	case "break-glass":
 		return runBreakGlassSubcommand(ctx, args[1:], getenv, stdout, stderr)

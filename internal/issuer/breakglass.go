@@ -10,19 +10,21 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/allodium-co/contract/tokenclaims"
 )
 
 const (
-	PathBreakGlass          = "/break-glass"
-	PathInternalBreakGlass  = "/internal/break-glass"
-	BreakGlassSubjectPrefix = "break-glass:"
-	BreakGlassLinkTTL       = 15 * time.Minute
-	BreakGlassSessionCap    = time.Hour
-	maxBreakGlassFieldLen   = 256
-	maxAdminRequestBytes    = 8 << 10
+	PathBreakGlass              = "/break-glass"
+	PathInternalBreakGlass      = "/internal/break-glass"
+	BreakGlassSubjectPrefix     = "break-glass:"
+	BreakGlassLinkTTL           = 15 * time.Minute
+	BreakGlassSessionCap        = time.Hour
+	DefaultRefusalEventInterval = time.Minute
+	maxBreakGlassFieldLen       = 256
+	maxAdminRequestBytes        = 8 << 10
 )
 
 type BreakGlassAction string
@@ -43,12 +45,18 @@ type BreakGlassAuditEvent struct {
 	ExpiresAt     string
 	RedeemingAddr string
 	RefusalReason string
+	EventCount    int32
 }
 
 type BreakGlassAuditor struct {
-	logger  *slog.Logger
-	metrics *Metrics
-	events  EventRecorder
+	logger             *slog.Logger
+	metrics            *Metrics
+	events             EventRecorder
+	refusalInterval    time.Duration
+	now                func() time.Time
+	mu                 sync.Mutex
+	lastRefusalEvent   time.Time
+	suppressedRefusals int32
 }
 
 func NewBreakGlassAuditor(logger *slog.Logger, metrics *Metrics, events EventRecorder) *BreakGlassAuditor {
@@ -56,10 +64,25 @@ func NewBreakGlassAuditor(logger *slog.Logger, metrics *Metrics, events EventRec
 		logger = slog.Default()
 	}
 	return &BreakGlassAuditor{
-		logger:  logger,
-		metrics: metrics,
-		events:  events,
+		logger:          logger,
+		metrics:         metrics,
+		events:          events,
+		refusalInterval: DefaultRefusalEventInterval,
+		now:             time.Now,
 	}
+}
+
+func (a *BreakGlassAuditor) WithRefusalEventWindow(interval time.Duration, now func() time.Time) *BreakGlassAuditor {
+	if a == nil {
+		return nil
+	}
+	if interval > 0 {
+		a.refusalInterval = interval
+	}
+	if now != nil {
+		a.now = now
+	}
+	return a
 }
 
 func (a *BreakGlassAuditor) Record(ctx context.Context, ev BreakGlassAuditEvent) {
@@ -81,11 +104,39 @@ func (a *BreakGlassAuditor) Record(ctx context.Context, ev BreakGlassAuditEvent)
 	if a.metrics != nil {
 		a.metrics.RecordBreakGlass(ev.Action)
 	}
-	if a.events != nil {
-		if err := a.events.RecordBreakGlassEvent(ctx, ev); err != nil {
-			a.logger.Error("issuer: record break-glass kubernetes event failed", "action", string(ev.Action), "err", err)
-		}
+	a.recordK8sEvent(ctx, ev)
+}
+
+func (a *BreakGlassAuditor) recordK8sEvent(ctx context.Context, ev BreakGlassAuditEvent) {
+	if a.events == nil {
+		return
 	}
+	if ev.Action == BreakGlassActionRefused {
+		count, emit := a.claimRefusalEventSlot()
+		if !emit {
+			return
+		}
+		ev.EventCount = count
+	} else {
+		ev.EventCount = 1
+	}
+	if err := a.events.RecordBreakGlassEvent(ctx, ev); err != nil {
+		a.logger.Error("issuer: record break-glass kubernetes event failed", "action", string(ev.Action), "err", err)
+	}
+}
+
+func (a *BreakGlassAuditor) claimRefusalEventSlot() (int32, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	if !a.lastRefusalEvent.IsZero() && now.Sub(a.lastRefusalEvent) < a.refusalInterval {
+		a.suppressedRefusals++
+		return 0, false
+	}
+	count := 1 + a.suppressedRefusals
+	a.suppressedRefusals = 0
+	a.lastRefusalEvent = now
+	return count, true
 }
 
 func BreakGlassRoles() []tokenclaims.Role {

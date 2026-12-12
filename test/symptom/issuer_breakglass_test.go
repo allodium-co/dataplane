@@ -36,6 +36,7 @@ type k8sEventList struct {
 		Type    string `json:"type"`
 		Reason  string `json:"reason"`
 		Message string `json:"message"`
+		Count   int32  `json:"count"`
 	} `json:"items"`
 }
 
@@ -393,6 +394,15 @@ func TestIssuerBreakGlassSingleUseExpirySessionCapReservedPrefixAndAuditRecords(
 		t.Fatalf("link redeemed after 15m = %d, want 403", expResp.StatusCode)
 	}
 
+	const bogusBurst = 10
+	for range bogusBurst {
+		bogusResp := redeem(issuerURL+issuer.PathBreakGlass+"?token=unauthenticated-flood-probe", env.clientID)
+		_ = bogusResp.Body.Close()
+		if bogusResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("bogus break-glass attempt = %d, want 403", bogusResp.StatusCode)
+		}
+	}
+
 	advance(43 * time.Minute)
 	refStatus, refBody := callToken(url.Values{
 		"grant_type":    {"refresh_token"},
@@ -447,12 +457,13 @@ func TestIssuerBreakGlassSingleUseExpirySessionCapReservedPrefixAndAuditRecords(
 			refusedCount++
 		}
 	}
-	if mintedCount != 2 || redeemedCount != 1 || refusedCount < 4 {
-		t.Fatalf("audit stdout counts = (minted=%d redeemed=%d refused=%d), want (2, 1, >=4)\nlogs:\n%s", mintedCount, redeemedCount, refusedCount, rawLogs)
+	if mintedCount != 2 || redeemedCount != 1 || refusedCount != 4+bogusBurst {
+		t.Fatalf("audit stdout counts = (minted=%d redeemed=%d refused=%d), want (2, 1, %d)\nlogs:\n%s", mintedCount, redeemedCount, refusedCount, 4+bogusBurst, rawLogs)
 	}
 
 	k8sEvents := listNamespaceEvents(t, ns)
 	var k8sMinted, k8sRedeemed, k8sRefused int
+	var maxRefusedCount int32
 	for _, item := range k8sEvents.Items {
 		if item.Type != "Warning" {
 			continue
@@ -469,10 +480,13 @@ func TestIssuerBreakGlassSingleUseExpirySessionCapReservedPrefixAndAuditRecords(
 			k8sRedeemed++
 		case "BreakGlassRefused":
 			k8sRefused++
+			if item.Count > maxRefusedCount {
+				maxRefusedCount = item.Count
+			}
 		}
 	}
-	if k8sMinted != 2 || k8sRedeemed != 1 || k8sRefused < 4 {
-		t.Fatalf("k8s Warning Event counts = (minted=%d redeemed=%d refused=%d), want (2, 1, >=4)", k8sMinted, k8sRedeemed, k8sRefused)
+	if k8sMinted != 2 || k8sRedeemed != 1 || k8sRefused != 2 || maxRefusedCount != 3 {
+		t.Fatalf("k8s Warning Event counts = (minted=%d redeemed=%d refused=%d maxRefusedCount=%d), want (2, 1, 2, 3)", k8sMinted, k8sRedeemed, k8sRefused, maxRefusedCount)
 	}
 
 	metricsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+rt.HealthAddr+issuer.PathMetrics, http.NoBody)
@@ -485,7 +499,7 @@ func TestIssuerBreakGlassSingleUseExpirySessionCapReservedPrefixAndAuditRecords(
 	for _, want := range []string{
 		`allodium_issuer_break_glass_events_total{action="minted"} 2`,
 		`allodium_issuer_break_glass_events_total{action="redeemed"} 1`,
-		`allodium_issuer_break_glass_events_total{action="refused"} `,
+		`allodium_issuer_break_glass_events_total{action="refused"} 14`,
 	} {
 		if !strings.Contains(string(metricsBody), want) {
 			t.Errorf("metrics missing %q in:\n%s", want, string(metricsBody))

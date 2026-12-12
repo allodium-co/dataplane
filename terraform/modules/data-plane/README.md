@@ -1237,9 +1237,13 @@ never written to any log, Event or error response:
 2. **Kubernetes Warning Event** in `issuer_namespace` attached to
    `Deployment/issuer` (`kubectl get events -n <issuer_namespace> --field-selector type=Warning`),
    with reason `BreakGlassMinted`, `BreakGlassRedeemed` or `BreakGlassRefused`.
-   The issuer's `ServiceAccount` (`issuer`) holds a namespaced Role
-   (`issuer-event-writer`) permitting only `create` on `events` in
-   `issuer_namespace`.
+   Minting and redemption emit one Event per occurrence; refusal Events are
+   rate-limited to at most one per minute (carrying the aggregated count) so
+   unauthenticated traffic to `login.<dataplane_domain>` cannot flood the
+   Kubernetes API, while every refusal still writes its JSON stdout record and
+   increments the metric. The issuer's `ServiceAccount` (`issuer`) holds a
+   namespaced Role (`issuer-event-writer`) permitting only `create` on `events`
+   in `issuer_namespace`.
 3. **Prometheus counter** on the issuer's `:8081/metrics` endpoint:
    `allodium_issuer_break_glass_events_total{action="minted"|"redeemed"|"refused"}`.
    Alert on any increase of this counter (and on Kubernetes API server audit

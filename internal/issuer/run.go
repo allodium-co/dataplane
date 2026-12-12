@@ -486,7 +486,7 @@ func buildOAuthService(
 	if err != nil {
 		return nil, err
 	}
-	auditor := NewBreakGlassAuditor(logger, metrics, resolveEventRecorder(cfg))
+	auditor := NewBreakGlassAuditor(logger, metrics, resolveEventRecorder(cfg)).WithRefusalEventWindow(DefaultRefusalEventInterval, cfg.Now)
 	return NewOAuthService(OAuthConfig{
 		IssuerURL:        cfg.IssuerURL,
 		WorkspaceOrigin:  cfg.WorkspaceOrigin,

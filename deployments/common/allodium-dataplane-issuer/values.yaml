@@ -80,8 +80,9 @@ valkey:
     limits:
       memory: 128Mi
 
-# Upstream OIDC identity provider. When issuer is empty, /oauth/authorize,
-# /oidc/callback and /oauth/token fail closed while discovery and internal JWKS
+# Upstream OIDC identity provider. When issuer is empty, /oauth/authorize and
+# /oidc/callback fail closed while discovery, internal JWKS and break-glass
+# sign-in (with /oauth/token gated on valid break-glass codes/refresh tokens)
 # remain available.
 idp:
   issuer: ""

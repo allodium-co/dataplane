@@ -131,7 +131,7 @@ func newBreakGlassHarness(t *testing.T, mapping issuer.MappingStore, upstream is
 		redirectURI:     "https://acme.app.allodium.io/auth/dataplane/callback",
 	}
 	logger := slog.New(slog.NewJSONHandler(h.logBuf, nil))
-	auditor := issuer.NewBreakGlassAuditor(logger, h.metrics, h.events)
+	auditor := issuer.NewBreakGlassAuditor(logger, h.metrics, h.events).WithRefusalEventWindow(issuer.DefaultRefusalEventInterval, h.clock)
 	svc, err := issuer.NewOAuthService(issuer.OAuthConfig{
 		IssuerURL:       h.issuerURL,
 		WorkspaceOrigin: h.workspaceOrigin,
@@ -593,6 +593,7 @@ func TestK8sEventRecorderPostsWarningEventsAndHandlesErrors(t *testing.T) {
 		Roles:         []string{"workspace:admin", "catalog:admin"},
 		ExpiresAt:     "2025-06-15T18:33:20Z",
 		RedeemingAddr: "203.0.113.5",
+		EventCount:    5,
 	}
 	if err := rec.RecordBreakGlassEvent(t.Context(), ev); err != nil {
 		t.Fatalf("RecordBreakGlassEvent: %v", err)
@@ -600,8 +601,11 @@ func TestK8sEventRecorderPostsWarningEventsAndHandlesErrors(t *testing.T) {
 	if gotPath != "/api/v1/namespaces/tenant-acme-issuer/events" || gotAuth != "Bearer sa-jwt-token" {
 		t.Fatalf("unexpected request: path=%q auth=%q", gotPath, gotAuth)
 	}
-	if gotBody["type"] != "Warning" || gotBody["reason"] != "BreakGlassRedeemed" {
+	if gotBody["type"] != "Warning" || gotBody["reason"] != "BreakGlassRedeemed" || gotBody["count"] != float64(5) {
 		t.Fatalf("unexpected event body: %+v", gotBody)
+	}
+	if msg, _ := gotBody["message"].(string); !strings.Contains(msg, "count=5") {
+		t.Fatalf("expected count=5 in message, got %q", msg)
 	}
 
 	status = http.StatusForbidden
@@ -635,5 +639,90 @@ func TestConfigRejectsNonLoopbackAdminAddr(t *testing.T) {
 	}
 	if _, err := issuer.ConfigFromEnv(func(k string) string { return env[k] }); err == nil {
 		t.Fatal("expected non-loopback ISSUER_ADMIN_ADDR to be rejected")
+	}
+}
+
+func TestBreakGlassRefusalEventsAreRateLimitedWhileLogsMetricsMintsAndRedemptionsAreNot(t *testing.T) {
+	h := newBreakGlassHarness(t, issuer.DenyAllMappingStore{}, nil)
+	_, jkt := newDPoPBrowserKey(t)
+	verifier := "bg-burst-pkce-verifier-0123456789-abcdefghijk"
+
+	const burst = 15
+	for i := range burst {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+			h.buildRedeemURL(h.issuerURL+issuer.PathBreakGlass+"?token=bogus-secret", h.clientID, verifier, jkt), http.NoBody)
+		req.Header.Set("X-Forwarded-For", "198.51.100.55")
+		rec := httptest.NewRecorder()
+		h.pubHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("bogus attempt %d status = %d, want 403", i, rec.Code)
+		}
+		h.advance(2 * time.Second)
+	}
+
+	for i := range 2 {
+		minted, err := h.svc.MintBreakGlass(t.Context(), "ops-alice", "recovery")
+		if err != nil {
+			t.Fatalf("mint %d: %v", i, err)
+		}
+		rec := httptest.NewRecorder()
+		h.pubHandler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+			h.buildRedeemURL(minted.URL, h.clientID, verifier, jkt), http.NoBody))
+		if rec.Code != http.StatusFound {
+			t.Fatalf("redeem %d status = %d, want 302", i, rec.Code)
+		}
+	}
+
+	var mintedEvs, redeemedEvs, refusedEvs []issuer.BreakGlassAuditEvent
+	for _, ev := range h.events.snapshot() {
+		switch ev.Action {
+		case issuer.BreakGlassActionMinted:
+			mintedEvs = append(mintedEvs, ev)
+		case issuer.BreakGlassActionRedeemed:
+			redeemedEvs = append(redeemedEvs, ev)
+		case issuer.BreakGlassActionRefused:
+			refusedEvs = append(refusedEvs, ev)
+		}
+	}
+	if len(mintedEvs) != 2 || len(redeemedEvs) != 2 {
+		t.Fatalf("mint/redeem K8s events = (%d, %d), want (2, 2) unthrottled", len(mintedEvs), len(redeemedEvs))
+	}
+	if len(refusedEvs) != 1 || refusedEvs[0].EventCount != 1 {
+		t.Fatalf("refused K8s events during burst = %+v, want exactly 1 event with count 1", refusedEvs)
+	}
+
+	h.advance(issuer.DefaultRefusalEventInterval)
+	afterRec := httptest.NewRecorder()
+	h.pubHandler.ServeHTTP(afterRec, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		h.buildRedeemURL(h.issuerURL+issuer.PathBreakGlass+"?token=bogus-after", h.clientID, verifier, jkt), http.NoBody))
+	if afterRec.Code != http.StatusForbidden {
+		t.Fatalf("post-window refusal status = %d, want 403", afterRec.Code)
+	}
+
+	refusedEvs = nil
+	for _, ev := range h.events.snapshot() {
+		if ev.Action == issuer.BreakGlassActionRefused {
+			refusedEvs = append(refusedEvs, ev)
+		}
+	}
+	if len(refusedEvs) != 2 || refusedEvs[1].EventCount != burst {
+		t.Fatalf("post-window refused K8s events = %+v, want 2 events with second count=%d", refusedEvs, burst)
+	}
+
+	var stdoutRefused int
+	for line := range strings.SplitSeq(strings.TrimSpace(h.logBuf.String()), "\n") {
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) == nil && rec["audit"] == "break_glass" && rec["action"] == "refused" {
+			stdoutRefused++
+		}
+	}
+	if stdoutRefused != burst+1 {
+		t.Fatalf("stdout refused records = %d, want %d", stdoutRefused, burst+1)
+	}
+
+	var prom bytes.Buffer
+	h.metrics.WritePrometheus(&prom)
+	if want := `allodium_issuer_break_glass_events_total{action="refused"} 16`; !strings.Contains(prom.String(), want) {
+		t.Fatalf("metrics missing %q in:\n%s", want, prom.String())
 	}
 }
