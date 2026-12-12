@@ -87,10 +87,39 @@ data:
 {{- $passwordDir := "/etc/valkey-password" }}
 {{- $confDir := "/run/valkey" }}
 {{- $tlsDir := "/etc/valkey-tls" }}
+{{- $persistence := $valkey.persistence | default dict }}
+{{- $persistEnabled := true }}
+{{- if hasKey $persistence "enabled" }}
+{{- $persistEnabled = $persistence.enabled }}
+{{- end }}
+{{- if $persistEnabled }}
+# Durable ReadWriteOnce volume for Valkey's append-only file. Survives pod
+# restarts and node drains so active refresh families, single-use auth codes,
+# break-glass links and DPoP replay keys are preserved.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: issuer-valkey-data
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.valkeyLabels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  {{- with ($persistence.storageClassName | default "" | toString | trim) }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $persistence.size | default "1Gi" | quote }}
+---
+{{- end }}
 # Dedicated single-replica TLS Valkey for the issuer's auth codes, rotating
-# refresh families and token-endpoint DPoP replay cache. Persistence is off so
-# a restart triggers the replay store's warming window instead of silently
-# reopening replay.
+# refresh families, break-glass links, shared refusal limiter and token-endpoint
+# DPoP replay cache. Single replica with strategy Recreate and no PDB: async
+# replication risks replaying consumed codes or proofs on failover, Recreate
+# detaches the RWO volume cleanly before reattaching on another node, and a PDB
+# on one replica would block node drains.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -172,10 +201,27 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["valkey-server", {{ printf "%s/valkey.conf" $confDir | quote }}]
           args:
+            - --dir
+            - /data
             - --save
             - ""
+            {{- if $persistEnabled }}
+            # fsync every committed write before replying so a restart or crash
+            # keeps refresh families, consumed codes/break-glass links and DPoP
+            # proof keys in sync with the warm marker; a wiped volume still
+            # loses the warm marker and enters the fail-closed warming window.
+            - --appendonly
+            - "yes"
+            - --appendfsync
+            - always
+            - --auto-aof-rewrite-percentage
+            - "100"
+            - --auto-aof-rewrite-min-size
+            - 16mb
+            {{- else }}
             - --appendonly
             - "no"
+            {{- end }}
             - --maxmemory
             - 64mb
             - --maxmemory-policy
@@ -226,9 +272,15 @@ spec:
               mountPath: {{ $tlsDir }}
               readOnly: true
       volumes:
+        {{- if $persistEnabled }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: issuer-valkey-data
+        {{- else }}
         - name: data
           emptyDir:
             sizeLimit: 64Mi
+        {{- end }}
         - name: password
           secret:
             secretName: {{ include "allodium-dataplane-issuer.valkeySecretName" . }}

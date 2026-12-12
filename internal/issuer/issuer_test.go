@@ -290,7 +290,7 @@ func TestJWKSAndHealthHandlers(t *testing.T) {
 	metrics.RecordReloadError()
 
 	ready := false
-	healthH := issuer.NewHealthHandler(func() bool { return ready }, metrics)
+	healthH := issuer.NewHealthHandler(func(context.Context) bool { return ready }, metrics)
 
 	r1 := httptest.NewRecorder()
 	healthH.ServeHTTP(r1, httptest.NewRequestWithContext(t.Context(), http.MethodGet, issuer.PathHealthz, http.NoBody))

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -30,11 +31,13 @@ const (
 	defaultJWKSAddr       = ":8443"
 	defaultHealthAddr     = ":8081"
 	defaultAdminAddr      = "127.0.0.1:8082"
-	defaultReloadInterval = 15 * time.Second
-	defaultArmInterval    = 5 * time.Second
-	replayKeyPrefix       = "issuer:dpop:"
-	shutdownGrace         = 15 * time.Second
-	readHeaderTimeout     = 10 * time.Second
+	defaultReloadInterval      = 15 * time.Second
+	defaultArmInterval         = 5 * time.Second
+	defaultValkeyProbeInterval = 5 * time.Second
+	readySignTimeout           = time.Second
+	replayKeyPrefix            = "issuer:dpop:"
+	shutdownGrace              = 15 * time.Second
+	readHeaderTimeout          = 10 * time.Second
 )
 
 type MachineTokenConfig struct {
@@ -72,6 +75,7 @@ type Config struct {
 	K8sTokenFile        string
 	EventRecorder       EventRecorder
 	ReloadInterval      time.Duration
+	ShutdownDelay       time.Duration
 	ValkeyAddr          string
 	ValkeyPassword      string
 	ValkeyCAFile        string
@@ -158,6 +162,9 @@ func parseOptionalEnvDurations(cfg *Config, getenv func(string) string) error {
 	if err := parsePositiveDuration(getenv, "ISSUER_KEY_RELOAD_INTERVAL", &cfg.ReloadInterval); err != nil {
 		return err
 	}
+	if err := parseNonNegativeDuration(getenv, "ISSUER_SHUTDOWN_DELAY", &cfg.ShutdownDelay); err != nil {
+		return err
+	}
 	if err := parsePositiveDuration(getenv, "ISSUER_PROOF_MAX_AGE", &cfg.ProofMaxAge); err != nil {
 		return err
 	}
@@ -181,6 +188,19 @@ func parsePositiveDuration(getenv func(string) string, key string, dst *time.Dur
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil || d <= 0 {
+		return fmt.Errorf("issuer: invalid %s %q", key, raw)
+	}
+	*dst = d
+	return nil
+}
+
+func parseNonNegativeDuration(getenv func(string) string, key string, dst *time.Duration) error {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
 		return fmt.Errorf("issuer: invalid %s %q", key, raw)
 	}
 	*dst = d
@@ -325,7 +345,9 @@ type Runtime struct {
 	mappingReloader        mappingReloader
 	serviceAccountReloader serviceAccountReloader
 	reloadEvery            time.Duration
+	shutdownDelay          time.Duration
 	replayTTL              time.Duration
+	draining               atomic.Bool
 	logger                 *slog.Logger
 }
 
@@ -487,6 +509,9 @@ func buildOAuthService(
 		return nil, err
 	}
 	auditor := NewBreakGlassAuditor(logger, metrics, resolveEventRecorder(cfg)).WithRefusalEventWindow(DefaultRefusalEventInterval, cfg.Now)
+	if sessionStore != nil {
+		auditor.WithRefusalEventLimiter(sessionStore)
+	}
 	return NewOAuthService(OAuthConfig{
 		IssuerURL:        cfg.IssuerURL,
 		WorkspaceOrigin:  cfg.WorkspaceOrigin,
@@ -497,6 +522,7 @@ func buildOAuthService(
 		ProofMaxFuture:   cfg.ProofMaxFuture,
 		ProofsPerSubject: cfg.ProofsPerSubject,
 		Auditor:          auditor,
+		Metrics:          metrics,
 	}, ring, mapping, sessionStore, replayStore, upstream, cfg.Now, logger)
 }
 
@@ -571,7 +597,6 @@ func bindRuntime(
 	if err != nil {
 		return nil, err
 	}
-	ready := buildReadyFunc(ring, reloader, sessionStore)
 	oauthCfg := applyOAuthDefaults(OAuthConfig{
 		ProofMaxAge:    cfg.ProofMaxAge,
 		ProofMaxFuture: cfg.ProofMaxFuture,
@@ -580,7 +605,7 @@ func bindRuntime(
 	if machineSvc != nil {
 		machineHandler = machineSvc
 	}
-	return &Runtime{
+	rt := &Runtime{
 		KeyRing:                ring,
 		Mapping:                mapping,
 		ServiceAccounts:        saStore,
@@ -599,48 +624,77 @@ func bindRuntime(
 		adminLn:                adminLn,
 		mappingReloader:        mapReloader,
 		serviceAccountReloader: saReloader,
-		publicServer: &http.Server{
-			Handler: NewPublicHandler(PublicConfig{
-				IssuerURL:       cfg.IssuerURL,
-				WorkspaceOrigin: cfg.WorkspaceOrigin,
-				OAuth:           oauthSvc,
-			}),
-			ReadHeaderTimeout: readHeaderTimeout,
+		reloadEvery:            cfg.ReloadInterval,
+		shutdownDelay:          cfg.ShutdownDelay,
+		replayTTL:              oauthCfg.ProofMaxAge + oauthCfg.ProofMaxFuture,
+		logger:                 logger,
+	}
+	ready := NewReadinessCheck(ring, reloader, saStore, &rt.draining)
+	rt.publicServer = &http.Server{
+		Handler: withDrainCloseHeader(&rt.draining, NewPublicHandler(PublicConfig{
+			IssuerURL:       cfg.IssuerURL,
+			WorkspaceOrigin: cfg.WorkspaceOrigin,
+			OAuth:           oauthSvc,
+		})),
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+	rt.jwksServer = &http.Server{
+		Handler:           withDrainCloseHeader(&rt.draining, NewInternalHandler(ring, oauthSvc, machineHandler)),
+		ReadHeaderTimeout: readHeaderTimeout,
+		TLSConfig: &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: reloader.GetCertificate,
 		},
-		jwksServer: &http.Server{
-			Handler:           NewInternalHandler(ring, oauthSvc, machineHandler),
-			ReadHeaderTimeout: readHeaderTimeout,
-			TLSConfig: &tls.Config{
-				MinVersion:     tls.VersionTLS12,
-				GetCertificate: reloader.GetCertificate,
-			},
-		},
-		healthServer: &http.Server{
-			Handler:           NewHealthHandler(ready, metrics),
-			ReadHeaderTimeout: readHeaderTimeout,
-		},
-		adminServer: &http.Server{
-			Handler:           NewAdminHandler(oauthSvc),
-			ReadHeaderTimeout: readHeaderTimeout,
-		},
-		reloadEvery: cfg.ReloadInterval,
-		replayTTL:   oauthCfg.ProofMaxAge + oauthCfg.ProofMaxFuture,
-		logger:      logger,
-	}, nil
+	}
+	rt.healthServer = &http.Server{
+		Handler:           NewHealthHandler(ready, metrics),
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+	rt.adminServer = &http.Server{
+		Handler:           NewAdminHandler(oauthSvc),
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+	rt.probeValkeyOnce(ctx)
+	return rt, nil
 }
 
-func buildReadyFunc(ring *signing.FileKeyRing, reloader *CertReloader, sessionStore *SessionStore) func() bool {
-	return func() bool {
-		if ring.KeyID() == "" || !reloader.Loaded() {
+type loadedChecker interface {
+	Loaded() bool
+}
+
+func NewReadinessCheck(ring signing.Signer, reloader *CertReloader, saStore ServiceAccountStore, draining *atomic.Bool) func(context.Context) bool {
+	return func(ctx context.Context) bool {
+		if draining != nil && draining.Load() {
 			return false
 		}
-		if sessionStore != nil {
-			if err := sessionStore.Ping(context.Background()); err != nil {
-				return false
-			}
+		if !canSignReady(ctx, ring) {
+			return false
 		}
-		return true
+		if reloader == nil || !reloader.Loaded() {
+			return false
+		}
+		return serviceAccountsReady(saStore)
 	}
+}
+
+func canSignReady(ctx context.Context, signer signing.Signer) bool {
+	if signer == nil || signer.KeyID() == "" {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, readySignTimeout)
+	defer cancel()
+	tok, err := signer.SignJWT(probeCtx, map[string]any{"probe": "readyz"})
+	return err == nil && tok != ""
+}
+
+func serviceAccountsReady(store ServiceAccountStore) bool {
+	if store == nil {
+		return false
+	}
+	if loader, ok := store.(loadedChecker); ok {
+		return loader.Loaded()
+	}
+	return true
 }
 
 func listenAll(ctx context.Context, pubAddr, jwksAddr, healthAddr, adminAddr string) (pub, jwks, health, admin net.Listener, err error) {
@@ -677,7 +731,10 @@ func (rt *Runtime) Serve(ctx context.Context) error {
 		"admin_addr", rt.AdminAddr,
 		"active_kid", rt.KeyRing.KeyID(),
 	)
-	g, gctx := errgroup.WithContext(ctx)
+	srvCtx, cancelSrv := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelSrv()
+	go rt.coordinateDrain(ctx, srvCtx, cancelSrv)
+	g, gctx := errgroup.WithContext(srvCtx)
 	g.Go(func() error { return serveHTTP(gctx, rt.publicServer, rt.publicLn, false) })
 	g.Go(func() error { return serveHTTP(gctx, rt.jwksServer, rt.jwksLn, true) })
 	g.Go(func() error { return serveHTTP(gctx, rt.healthServer, rt.healthLn, false) })
@@ -686,6 +743,12 @@ func (rt *Runtime) Serve(ctx context.Context) error {
 		rt.reloadLoop(gctx)
 		return nil
 	})
+	if rt.SessionStore != nil {
+		g.Go(func() error {
+			rt.valkeyProbeLoop(gctx)
+			return nil
+		})
+	}
 	if rt.ReplayStore != nil {
 		g.Go(func() error {
 			rt.armLoop(gctx)
@@ -693,6 +756,45 @@ func (rt *Runtime) Serve(ctx context.Context) error {
 		})
 	}
 	return g.Wait()
+}
+
+func (rt *Runtime) coordinateDrain(parentCtx, srvCtx context.Context, cancelSrv context.CancelFunc) {
+	select {
+	case <-parentCtx.Done():
+	case <-srvCtx.Done():
+		return
+	}
+	rt.draining.Store(true)
+	if rt.shutdownDelay > 0 {
+		timer := time.NewTimer(rt.shutdownDelay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-srvCtx.Done():
+		}
+	}
+	cancelSrv()
+}
+
+func (rt *Runtime) valkeyProbeLoop(ctx context.Context) {
+	rt.probeValkeyOnce(ctx)
+	ticker := time.NewTicker(defaultValkeyProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rt.probeValkeyOnce(ctx)
+		}
+	}
+}
+
+func (rt *Runtime) probeValkeyOnce(ctx context.Context) {
+	if rt.SessionStore == nil || rt.Metrics == nil {
+		return
+	}
+	rt.Metrics.SetValkeyUp(rt.SessionStore.CheckReady(ctx) == nil)
 }
 
 func (rt *Runtime) armLoop(ctx context.Context) {

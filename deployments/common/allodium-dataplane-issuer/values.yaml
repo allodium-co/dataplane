@@ -17,7 +17,15 @@ workspaceOrigin: ""
 # issuer mints tokens for. Required whenever idp.issuer is set.
 workspaceId: ""
 
-replicas: 1
+# Default two replicas so rolling updates, pod crashes and node drains keep
+# sign-in, token refresh, JWKS and service-account minting available. A
+# PodDisruptionBudget (maxUnavailable: 1) is rendered whenever replicas > 1.
+replicas: 2
+
+# Grace window after SIGTERM during which /readyz returns 503 and HTTP/1.1
+# responses carry Connection: close while the servers keep answering requests
+# so ingress-nginx and kube-proxy remove the terminating pod cleanly.
+shutdownDelay: "10s"
 
 # Full image reference for the issuer binary (repository@sha256:<digest> or
 # repository:tag). Empty falls back to ghcr.io/allodium-co/dataplane/issuer
@@ -64,8 +72,11 @@ idpMapping:
 
 # Dedicated single-replica TLS Valkey in issuer_namespace. Holds OIDC login
 # transactions, hashed single-use auth codes, hashed DPoP-bound rotating
-# refresh families and token-endpoint DPoP replay keys. Ephemeral by design
-# (persistence disabled) so a restart fails closed on DPoP replay.
+# refresh families, token-endpoint DPoP replay keys and the shared break-glass
+# refusal-Event rate limiter. Runs with AOF persistence (appendfsync always) on
+# a ReadWriteOnce PVC so refresh families, single-use codes, break-glass links
+# and DPoP replay keys all survive restarts without reopening replay; a wiped
+# PVC still fails closed via the replay store's warming window.
 valkey:
   # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
   image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
@@ -73,6 +84,13 @@ valkey:
   # under key "password". Empty makes the chart generate a random one and keep
   # it across upgrades.
   existingSecret: ""
+  persistence:
+    enabled: true
+    # 1Gi satisfies cloud block-storage minimums (e.g. OpenStack Cinder) and
+    # leaves generous headroom for AOF rewrites over the 64mb maxmemory dataset.
+    size: "1Gi"
+    # Empty uses the cluster's default StorageClass.
+    storageClassName: ""
   resources:
     requests:
       cpu: 25m

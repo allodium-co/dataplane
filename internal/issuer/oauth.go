@@ -40,6 +40,7 @@ const (
 	oauthErrTemporarilyUnavail   = "temporarily_unavailable"
 	msgNoWorkspaceAccess         = "you have no access to this workspace"
 	kernelCallbackHostPrefix     = "tools-callback."
+	valkeyUnavailableRetryAfter  = time.Second
 )
 
 type ReplayClaimer interface {
@@ -65,6 +66,7 @@ type OAuthConfig struct {
 	RefreshAbsTTL    time.Duration
 	AccessTokenTTL   time.Duration
 	Auditor          *BreakGlassAuditor
+	Metrics          *Metrics
 }
 
 type OAuthService struct {
@@ -82,6 +84,7 @@ type OAuthService struct {
 	replay                ReplayClaimer
 	upstream              UpstreamAuthenticator
 	auditor               *BreakGlassAuditor
+	metrics               *Metrics
 	now                   func() time.Time
 	logger                *slog.Logger
 }
@@ -128,6 +131,7 @@ func NewOAuthService(
 		replay:                replayStore,
 		upstream:              upstream,
 		auditor:               cfg.Auditor,
+		metrics:               cfg.Metrics,
 		now:                   now,
 		logger:                logger,
 	}, nil
@@ -345,7 +349,8 @@ func (s *OAuthService) startUpstreamSignIn(w http.ResponseWriter, r *http.Reques
 	}
 	if err := s.store.SaveTransaction(r.Context(), upstreamState, tx, defaultTxTTL); err != nil {
 		s.logger.Error("issuer: save auth transaction failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return
 	}
 	http.SetCookie(w, buildTxCookie(txID, int(defaultTxTTL/time.Second)))
@@ -443,7 +448,8 @@ func (s *OAuthService) consumeCallbackTx(w http.ResponseWriter, ctx context.Cont
 	}
 	if err != nil {
 		s.logger.Error("issuer: consume auth transaction failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return AuthTransaction{}, false
 	}
 	return tx, true
@@ -491,7 +497,8 @@ func (s *OAuthService) finishCallbackRedirect(w http.ResponseWriter, r *http.Req
 	}
 	if err := s.store.SaveAuthCode(r.Context(), issuerCode, rec, defaultAuthCodeTTL); err != nil {
 		s.logger.Error("issuer: save auth code failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return
 	}
 	target, err := url.Parse(tx.RedirectURI)
@@ -657,7 +664,8 @@ func (s *OAuthService) verifyAndClaimDPoP(w http.ResponseWriter, r *http.Request
 	claim, err := s.replay.Claim(r.Context(), proof.ReplayKey(), proof.OwnerHash(), replayTTL, s.cfg.ProofsPerSubject)
 	if err != nil {
 		s.logger.Error("issuer: DPoP replay store error", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "replay store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "replay store unavailable")
 		return TokenDPoPProof{}, false
 	}
 	if !acceptReplayClaim(w, claim) {
@@ -723,7 +731,8 @@ func (s *OAuthService) consumeAuthCode(w http.ResponseWriter, ctx context.Contex
 	}
 	if err != nil {
 		s.logger.Error("issuer: consume auth code failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return AuthCodeRecord{}, false
 	}
 	return rec, true
@@ -770,7 +779,8 @@ func (s *OAuthService) issueInitialTokenPair(w http.ResponseWriter, r *http.Requ
 	})
 	if err != nil {
 		s.logger.Error("issuer: create refresh family failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return
 	}
 	writeTokenResponse(w, accessToken, refreshToken, s.cfg.AccessTokenTTL)
@@ -804,7 +814,8 @@ func (s *OAuthService) issueBreakGlassInitialTokenPair(w http.ResponseWriter, r 
 	})
 	if err != nil {
 		s.logger.Error("issuer: create break-glass refresh family failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return
 	}
 	writeTokenResponse(w, accessToken, refreshToken, lifetime)
@@ -908,7 +919,8 @@ func (s *OAuthService) writeRefreshError(w http.ResponseWriter, err error) {
 		writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidGrant, "refresh token is invalid or expired")
 	default:
 		s.logger.Error("issuer: rotate refresh failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 	}
 }
 
@@ -1079,6 +1091,17 @@ func writeTokenResponse(w http.ResponseWriter, accessToken, refreshToken string,
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+func (s *OAuthService) recordValkeyDown() {
+	if s.metrics != nil {
+		s.metrics.SetValkeyUp(false)
+	}
+}
+
+func writeValkeyUnavailable(w http.ResponseWriter, description string) {
+	setRetryAfter(w, valkeyUnavailableRetryAfter)
+	writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, description)
 }
 
 func writeOAuthError(w http.ResponseWriter, status int, code, description string) {

@@ -205,11 +205,69 @@ tests:
       - failedTemplate:
           errorPattern: "never a private key"
 
-  - it: renders dedicated single-replica TLS 1.3 Valkey without persistence
-    template: templates/valkey.yaml
+  - it: renders two issuer replicas, PodDisruptionBudget, soft node spread and graceful shutdown drain by default
+    template: templates/deployment.yaml
     asserts:
       - hasDocuments:
           count: 4
+      - isKind:
+          of: Deployment
+        documentIndex: 0
+      - equal:
+          path: spec.replicas
+          value: 2
+        documentIndex: 0
+      - equal:
+          path: spec.strategy.rollingUpdate.maxUnavailable
+          value: 0
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 30
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].topologyKey
+          value: kubernetes.io/hostname
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable
+          value: ScheduleAnyway
+        documentIndex: 0
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_SHUTDOWN_DELAY
+            value: "10s"
+        documentIndex: 0
+      - isKind:
+          of: PodDisruptionBudget
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: issuer
+        documentIndex: 3
+      - equal:
+          path: spec.maxUnavailable
+          value: 1
+        documentIndex: 3
+
+  - it: omits the PodDisruptionBudget when replicas is set to 1
+    template: templates/deployment.yaml
+    set:
+      replicas: 1
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: spec.replicas
+          value: 1
+        documentIndex: 0
+
+  - it: renders dedicated single-replica TLS 1.3 Valkey with AOF persistence on a ReadWriteOnce PVC
+    template: templates/valkey.yaml
+    asserts:
+      - hasDocuments:
+          count: 5
       - isKind:
           of: Secret
         documentIndex: 0
@@ -225,31 +283,96 @@ tests:
           value: issuer-valkey-tls
         documentIndex: 1
       - isKind:
-          of: Deployment
+          of: PersistentVolumeClaim
         documentIndex: 2
+      - equal:
+          path: metadata.name
+          value: issuer-valkey-data
+        documentIndex: 2
+      - equal:
+          path: spec.accessModes[0]
+          value: ReadWriteOnce
+        documentIndex: 2
+      - equal:
+          path: spec.resources.requests.storage
+          value: 1Gi
+        documentIndex: 2
+      - isNull:
+          path: spec.storageClassName
+        documentIndex: 2
+      - isKind:
+          of: Deployment
+        documentIndex: 3
       - equal:
           path: spec.replicas
           value: 1
-        documentIndex: 2
+        documentIndex: 3
       - equal:
           path: spec.strategy.type
           value: Recreate
-        documentIndex: 2
+        documentIndex: 3
       - contains:
           path: spec.template.spec.containers[0].args
           content: "TLSv1.3"
-        documentIndex: 2
+        documentIndex: 3
       - contains:
           path: spec.template.spec.containers[0].args
           content: "noeviction"
-        documentIndex: 2
+        documentIndex: 3
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "yes"
+        documentIndex: 3
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "always"
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.volumes[0].persistentVolumeClaim.claimName
+          value: issuer-valkey-data
+        documentIndex: 3
       - isKind:
           of: Service
-        documentIndex: 3
+        documentIndex: 4
       - equal:
           path: metadata.name
           value: issuer-valkey
-        documentIndex: 3
+        documentIndex: 4
+
+  - it: sets custom storageClassName and size on the Valkey PVC when configured
+    template: templates/valkey.yaml
+    set:
+      valkey.persistence.storageClassName: cinder-csi
+      valkey.persistence.size: 2Gi
+    documentIndex: 2
+    asserts:
+      - isKind:
+          of: PersistentVolumeClaim
+      - equal:
+          path: spec.storageClassName
+          value: cinder-csi
+      - equal:
+          path: spec.resources.requests.storage
+          value: 2Gi
+
+  - it: disables Valkey PVC and AOF persistence when valkey.persistence.enabled is false
+    template: templates/valkey.yaml
+    set:
+      valkey.persistence.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: Deployment
+        documentIndex: 2
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "no"
+        documentIndex: 2
+      - equal:
+          path: spec.template.spec.volumes[0].emptyDir.sizeLimit
+          value: 64Mi
+        documentIndex: 2
 
   - it: omits generated Valkey password Secret when valkey.existingSecret is set
     template: templates/valkey.yaml
@@ -257,7 +380,7 @@ tests:
       valkey.existingSecret: external-valkey-pass
     asserts:
       - hasDocuments:
-          count: 3
+          count: 4
       - equal:
           path: metadata.name
           value: issuer-valkey-tls

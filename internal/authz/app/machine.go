@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"time"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
@@ -98,7 +99,10 @@ type machineAccess struct {
 
 // machineHMACKeyBytes is the size of the cache key's HMAC key: the size of
 // SHA-256's output.
-const machineHMACKeyBytes = 32
+const (
+	machineHMACKeyBytes     = 32
+	machineVerifyRetryAfter = time.Second
+)
 
 // EnableMachineAccess makes the checker take Basic credentials from machine
 // clients, such as dbt, JDBC drivers and BI tools, on warehouse hosts.
@@ -196,12 +200,19 @@ func (c *Checker) verifyCredential(ctx context.Context, key string, creds domain
 	switch {
 	case errors.Is(err, ErrCredentialRefused):
 		c.machine.cache.evict(key)
+		c.machineVerify.refused.Add(1)
+		c.logLimited(ctx, slog.LevelWarn, domain.ReasonCredentialRefused, "authz: machine credential refused",
+			"client_id", creds.ClientID)
 		return MachineIdentity{}, domain.MachineDenied(domain.ReasonCredentialRefused, "machine credential refused")
 	case err == nil && id.ClientID == "":
 		err = errors.New("credential verifier accepted a credential without naming its client")
 	}
 	if err != nil {
-		return MachineIdentity{}, c.portFailed(ctx, domain.ReasonMachineBackendUnavailable, "machine credential verifier is unavailable", err)
+		c.machineVerify.unavailable.Add(1)
+		c.logLimited(ctx, slog.LevelError, domain.ReasonMachineBackendUnavailable, "authz: machine credential verifier is unavailable",
+			"client_id", creds.ClientID, "err", err)
+		return MachineIdentity{}, domain.NewRetryError(domain.ReasonMachineBackendUnavailable, "machine credential verifier is unavailable", machineVerifyRetryAfter)
 	}
+	c.machineVerify.ok.Add(1)
 	return id, nil
 }

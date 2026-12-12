@@ -410,6 +410,11 @@ resource "helm_release" "pl_issuer" {
       signingKey = {
         existingSecret = var.issuer_signing_key_secret_name
       }
+      valkey = {
+        persistence = {
+          storageClassName = var.storage_class
+        }
+      }
       idpMapping = var.idp_mapping
       ingress = {
         className = var.ingress_class_name

@@ -6,7 +6,8 @@
 {{- $idpCADir := "/etc/issuer/idp-ca" -}}
 {{- $sk := .Values.signingKey | default dict -}}
 {{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" -}}
-{{- $replicas := .Values.replicas | default 1 | int -}}
+{{- $replicas := .Values.replicas | default 2 | int -}}
+{{- $shutdownDelay := .Values.shutdownDelay | default "10s" | toString | trim -}}
 {{- $workspaceId := .Values.workspaceId | default "" | toString | trim -}}
 {{- $computeNs := (.Values.networkPolicy | default dict).computeNamespace | default "allodium-dataplane-compute" | toString | trim -}}
 {{- $machineAudience := "allodium-issuer-machine" -}}
@@ -83,6 +84,16 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      # Soft spread: prefer one issuer pod per node on multi-node clusters
+      # while still scheduling all replicas on a single-node cluster.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "allodium-dataplane-issuer.labels" . | nindent 14 }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -144,6 +155,8 @@ spec:
                   fieldPath: metadata.name
             - name: ISSUER_KEY_RELOAD_INTERVAL
               value: {{ .Values.keyReloadInterval | default "15s" | quote }}
+            - name: ISSUER_SHUTDOWN_DELAY
+              value: {{ $shutdownDelay | quote }}
             - name: ISSUER_VALKEY_ADDR
               value: {{ printf "issuer-valkey.%s.svc:6379" .Release.Namespace | quote }}
             - name: ISSUER_VALKEY_CA_FILE

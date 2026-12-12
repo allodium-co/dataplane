@@ -48,10 +48,15 @@ type BreakGlassAuditEvent struct {
 	EventCount    int32
 }
 
+type RefusalEventLimiter interface {
+	ClaimBreakGlassRefusalSlot(ctx context.Context, interval time.Duration, now time.Time) (int32, bool, error)
+}
+
 type BreakGlassAuditor struct {
 	logger             *slog.Logger
 	metrics            *Metrics
 	events             EventRecorder
+	limiter            RefusalEventLimiter
 	refusalInterval    time.Duration
 	now                func() time.Time
 	mu                 sync.Mutex
@@ -85,6 +90,14 @@ func (a *BreakGlassAuditor) WithRefusalEventWindow(interval time.Duration, now f
 	return a
 }
 
+func (a *BreakGlassAuditor) WithRefusalEventLimiter(limiter RefusalEventLimiter) *BreakGlassAuditor {
+	if a == nil {
+		return nil
+	}
+	a.limiter = limiter
+	return a
+}
+
 func (a *BreakGlassAuditor) Record(ctx context.Context, ev BreakGlassAuditEvent) {
 	if a == nil {
 		return
@@ -112,7 +125,7 @@ func (a *BreakGlassAuditor) recordK8sEvent(ctx context.Context, ev BreakGlassAud
 		return
 	}
 	if ev.Action == BreakGlassActionRefused {
-		count, emit := a.claimRefusalEventSlot()
+		count, emit := a.claimRefusalEventSlot(ctx)
 		if !emit {
 			return
 		}
@@ -125,7 +138,18 @@ func (a *BreakGlassAuditor) recordK8sEvent(ctx context.Context, ev BreakGlassAud
 	}
 }
 
-func (a *BreakGlassAuditor) claimRefusalEventSlot() (int32, bool) {
+func (a *BreakGlassAuditor) claimRefusalEventSlot(ctx context.Context) (int32, bool) {
+	if a.limiter != nil {
+		count, emit, err := a.limiter.ClaimBreakGlassRefusalSlot(ctx, a.refusalInterval, a.now())
+		if err == nil {
+			return count, emit
+		}
+		a.logger.Warn("issuer: shared break-glass refusal limiter unavailable; falling back to local window", "err", err)
+	}
+	return a.claimLocalRefusalEventSlot()
+}
+
+func (a *BreakGlassAuditor) claimLocalRefusalEventSlot() (int32, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
@@ -325,12 +349,13 @@ func (s *OAuthService) consumeBreakGlassRecord(w http.ResponseWriter, ctx contex
 	}
 	if err != nil {
 		s.logger.Error("issuer: consume break-glass record failed", "err", err)
+		s.recordValkeyDown()
 		s.auditBreakGlass(ctx, BreakGlassAuditEvent{
 			Action:        BreakGlassActionRefused,
 			RedeemingAddr: addr,
 			RefusalReason: "store_unavailable",
 		})
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		writeValkeyUnavailable(w, "session store unavailable")
 		return BreakGlassRecord{}, false
 	}
 	return rec, true
@@ -361,7 +386,8 @@ func (s *OAuthService) completeBreakGlassRedirect(
 	}
 	if err := s.store.SaveAuthCode(r.Context(), issuerCode, codeRec, defaultAuthCodeTTL); err != nil {
 		s.logger.Error("issuer: save break-glass auth code failed", "err", err)
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		s.recordValkeyDown()
+		writeValkeyUnavailable(w, "session store unavailable")
 		return
 	}
 	target, err := url.Parse(params.redirectURI)
@@ -430,7 +456,7 @@ func handleAdminBreakGlassMint(w http.ResponseWriter, r *http.Request, oauth *OA
 
 func writeAdminMintError(w http.ResponseWriter, err error) {
 	if strings.Contains(err.Error(), "valkey") {
-		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		writeValkeyUnavailable(w, "session store unavailable")
 		return
 	}
 	writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidRequest, err.Error())

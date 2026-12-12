@@ -31,6 +31,9 @@ const (
 	txKeyNamespace                 = "tx:"
 	codeKeyNamespace               = "code:"
 	breakGlassKeyNamespace         = "bg:"
+	refusalLimiterKeyName          = "bg:refusal_limiter"
+	refusalLimiterMinTTL           = 24 * time.Hour
+	readyProbeKeyName              = "readyz"
 	refreshFamilyNamespace         = "rf:"
 	refreshTokenNamespace          = "rt:"
 )
@@ -115,9 +118,26 @@ local data = redis.call('HGET', fkey, 'data') or ''
 return {0, data}
 `
 
+const claimRefusalSlotLua = `
+local last = tonumber(redis.call('HGET', KEYS[1], 'last_ms') or '-1')
+local now = tonumber(ARGV[1])
+local interval = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+if last >= 0 and (now - last) < interval then
+  redis.call('HINCRBY', KEYS[1], 'suppressed', 1)
+  redis.call('EXPIRE', KEYS[1], ttl)
+  return {0, 0}
+end
+local sup = tonumber(redis.call('HGET', KEYS[1], 'suppressed') or '0')
+redis.call('HSET', KEYS[1], 'last_ms', tostring(now), 'suppressed', '0')
+redis.call('EXPIRE', KEYS[1], ttl)
+return {1, 1 + sup}
+`
+
 var (
-	peekRefreshScript   = redis.NewScript(peekRefreshLua)
-	rotateRefreshScript = redis.NewScript(rotateRefreshLua)
+	peekRefreshScript      = redis.NewScript(peekRefreshLua)
+	rotateRefreshScript    = redis.NewScript(rotateRefreshLua)
+	claimRefusalSlotScript = redis.NewScript(claimRefusalSlotLua)
 )
 
 type AuthTransaction struct {
@@ -196,6 +216,51 @@ func (s *SessionStore) Ping(ctx context.Context) error {
 		return fmt.Errorf("issuer: valkey ping: %w", err)
 	}
 	return nil
+}
+
+func (s *SessionStore) CheckReady(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, storeOpTimeout)
+	defer cancel()
+	if err := s.client.Exists(ctx, s.prefix+readyProbeKeyName).Err(); err != nil {
+		return fmt.Errorf("issuer: valkey ready check: %w", err)
+	}
+	return nil
+}
+
+func (s *SessionStore) ClaimBreakGlassRefusalSlot(ctx context.Context, interval time.Duration, now time.Time) (int32, bool, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if interval <= 0 {
+		interval = DefaultRefusalEventInterval
+	}
+	ttl := max(refusalLimiterMinTTL, interval*2)
+	ctx, cancel := context.WithTimeout(ctx, storeOpTimeout)
+	defer cancel()
+	res, err := claimRefusalSlotScript.Run(ctx, s.client,
+		[]string{s.prefix + refusalLimiterKeyName},
+		now.UnixMilli(),
+		interval.Milliseconds(),
+		int64(ttl/time.Second),
+	).Int64Slice()
+	if err != nil {
+		return 0, false, fmt.Errorf("issuer: claim refusal slot: %w", err)
+	}
+	if len(res) != 2 {
+		return 0, false, errors.New("issuer: unexpected claim refusal slot reply length")
+	}
+	return clampInt32(res[1]), res[0] == 1, nil
+}
+
+func clampInt32(v int64) int32 {
+	const maxInt32 = 1<<31 - 1
+	if v <= 0 {
+		return 0
+	}
+	if v > maxInt32 {
+		return maxInt32
+	}
+	return int32(v)
 }
 
 func (s *SessionStore) Close() error {

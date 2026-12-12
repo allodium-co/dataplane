@@ -78,7 +78,18 @@ func TestHealthHandlers(t *testing.T) {
 			}
 		})
 	}
+	var extraWriter fakeMetricsWriter = "gateway_machine_verify_total{outcome=\"ok\"} 3\n"
+	mux := newHealthMux(fakeReady(true), fakePinger{}, extraWriter)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `gateway_machine_verify_total{outcome="ok"} 3`) {
+		t.Fatalf("GET /metrics = (%d, %q), want extra metrics", rec.Code, rec.Body.String())
+	}
 }
+
+type fakeMetricsWriter string
+
+func (f fakeMetricsWriter) WriteMetrics(w io.Writer) { _, _ = io.WriteString(w, string(f)) }
 
 type denyAll struct{}
 

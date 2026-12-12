@@ -19,6 +19,7 @@ type Metrics struct {
 	breakGlassMinted            atomic.Uint64
 	breakGlassRedeemed          atomic.Uint64
 	breakGlassRefused           atomic.Uint64
+	valkeyUp                    atomic.Int64
 }
 
 func NewMetrics(initialKeys int) *Metrics {
@@ -64,6 +65,18 @@ func (m *Metrics) RecordBreakGlass(action BreakGlassAction) {
 	}
 }
 
+func (m *Metrics) SetValkeyUp(up bool) {
+	if up {
+		m.valkeyUp.Store(1)
+		return
+	}
+	m.valkeyUp.Store(0)
+}
+
+func (m *Metrics) ValkeyUp() bool {
+	return m.valkeyUp.Load() == 1
+}
+
 func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w,
 		"# HELP allodium_issuer_keyset_changes_total Number of signing key set changes observed.\n"+
@@ -94,7 +107,10 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 			"# TYPE allodium_issuer_break_glass_events_total counter\n"+
 			"allodium_issuer_break_glass_events_total{action=\"minted\"} %d\n"+
 			"allodium_issuer_break_glass_events_total{action=\"redeemed\"} %d\n"+
-			"allodium_issuer_break_glass_events_total{action=\"refused\"} %d\n",
+			"allodium_issuer_break_glass_events_total{action=\"refused\"} %d\n"+
+			"# HELP issuer_valkey_up Whether Valkey is reachable and ready to serve commands (1 = up, 0 = down or loading).\n"+
+			"# TYPE issuer_valkey_up gauge\n"+
+			"issuer_valkey_up %d\n",
 		m.keySetChanges.Load(),
 		m.keySetReloadErrors.Load(),
 		m.publishedKeys.Load(),
@@ -106,5 +122,6 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 		m.breakGlassMinted.Load(),
 		m.breakGlassRedeemed.Load(),
 		m.breakGlassRefused.Load(),
+		m.valkeyUp.Load(),
 	)
 }

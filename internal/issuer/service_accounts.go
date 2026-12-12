@@ -231,6 +231,10 @@ func (s *FileServiceAccountStore) Reload() (bool, error) {
 	return true, nil
 }
 
+func (s *FileServiceAccountStore) Loaded() bool {
+	return s != nil && s.snap.Load() != nil
+}
+
 func (s *FileServiceAccountStore) Verify(ctx context.Context, clientID, secret string, now time.Time) error {
 	if err := checkContext(ctx); err != nil {
 		return err

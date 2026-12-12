@@ -153,7 +153,7 @@ variable "postgres_storage_size" {
 }
 
 variable "storage_class" {
-  description = "Kubernetes StorageClass for PVCs: Postgres and the per-user tool volumes (empty = cluster default)"
+  description = "Kubernetes StorageClass for PVCs: Postgres, the issuer's Valkey AOF volume, the query-log Collector queue and the per-user tool volumes (empty = cluster default)"
   type        = string
   default     = ""
 }

@@ -28,12 +28,15 @@ const (
 	maxClientIDLen             = 63
 	maxResponseBytes           = 64 << 10
 	defaultHTTPTimeout         = 10 * time.Second
+	verifyTotalBudget          = 2 * time.Second
+	verifyFirstAttemptBudget   = time.Second
 )
 
 var (
 	clientIDPattern  = regexp.MustCompile(`^svc-[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 	errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	errMalformedCred = fmt.Errorf("machine credentials malformed: %w", app.ErrCredentialRefused)
+	errTokenFileRead = errors.New("read gateway service account token")
 )
 
 type IssuerConfig struct {
@@ -43,9 +46,10 @@ type IssuerConfig struct {
 }
 
 type IssuerTokens struct {
-	endpoint  string
-	tokenFile string
-	client    *http.Client
+	endpoint    string
+	tokenFile   string
+	client      *http.Client
+	freshClient *http.Client
 }
 
 var (
@@ -60,10 +64,12 @@ func NewIssuerTokens(cfg IssuerConfig) (*IssuerTokens, error) {
 	if strings.TrimSpace(cfg.TokenFile) == "" {
 		return nil, errors.New("machine tokens: service account token file is required")
 	}
+	client := tokenHTTPClient(cfg.HTTPClient)
 	return &IssuerTokens{
-		endpoint:  cfg.TokenEndpoint,
-		tokenFile: cfg.TokenFile,
-		client:    tokenHTTPClient(cfg.HTTPClient),
+		endpoint:    cfg.TokenEndpoint,
+		tokenFile:   cfg.TokenFile,
+		client:      client,
+		freshClient: freshConnHTTPClient(client),
 	}, nil
 }
 
@@ -91,6 +97,16 @@ func tokenHTTPClient(c *http.Client) *http.Client {
 	cp := *c
 	cp.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	cp.Jar = nil
+	return &cp
+}
+
+func freshConnHTTPClient(base *http.Client) *http.Client {
+	cp := *base
+	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
+		fresh := tr.Clone()
+		fresh.DisableKeepAlives = true
+		cp.Transport = fresh
+	}
 	return &cp
 }
 
@@ -142,7 +158,9 @@ func (t *IssuerTokens) Verify(ctx context.Context, c domain.ClientCredentials) (
 	if !ValidServiceAccountClientID(c.ClientID) || !ValidServiceAccountSecret(secret) {
 		return app.MachineIdentity{}, errMalformedCred
 	}
-	resp, err := t.post(ctx, issuerTokenRequest{
+	vctx, cancel := context.WithTimeout(ctx, verifyTotalBudget)
+	defer cancel()
+	status, body, readErr, err := t.postVerifyWithRetry(vctx, issuerTokenRequest{
 		ClientID:     c.ClientID,
 		ClientSecret: secret,
 		VerifyOnly:   true,
@@ -150,11 +168,38 @@ func (t *IssuerTokens) Verify(ctx context.Context, c domain.ClientCredentials) (
 	if err != nil {
 		return app.MachineIdentity{}, fmt.Errorf("machine verify: client %q: %w", c.ClientID, err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if err := verifyFromResponse(resp); err != nil {
+	if err := verifyFromStatusBody(status, body, readErr); err != nil {
 		return app.MachineIdentity{}, fmt.Errorf("machine verify: client %q: %w", c.ClientID, err)
 	}
 	return app.NewMachineIdentity(c.ClientID, secret), nil
+}
+
+func (t *IssuerTokens) postVerifyWithRetry(ctx context.Context, payload issuerTokenRequest) (int, []byte, error, error) {
+	status, body, readErr, err := t.verifyAttempt(ctx, t.client, verifyFirstAttemptBudget, payload, false)
+	if err == nil {
+		return status, body, readErr, nil
+	}
+	if ctx.Err() != nil || errors.Is(err, errTokenFileRead) {
+		return 0, nil, nil, err
+	}
+	t.client.CloseIdleConnections()
+	return t.verifyAttempt(ctx, t.freshClient, 0, payload, true)
+}
+
+func (t *IssuerTokens) verifyAttempt(ctx context.Context, client *http.Client, limit time.Duration, payload issuerTokenRequest, closeConn bool) (int, []byte, error, error) {
+	attemptCtx := ctx
+	if limit > 0 {
+		var cancel context.CancelFunc
+		attemptCtx, cancel = context.WithTimeout(ctx, limit)
+		defer cancel()
+	}
+	resp, err := t.postWithClient(attemptCtx, client, payload, closeConn)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, readErr := readBounded(resp.Body)
+	return resp.StatusCode, body, readErr, nil
 }
 
 func (t *IssuerTokens) Mint(ctx context.Context, id app.MachineIdentity) (string, error) {
@@ -178,6 +223,10 @@ func (t *IssuerTokens) Mint(ctx context.Context, id app.MachineIdentity) (string
 }
 
 func (t *IssuerTokens) post(ctx context.Context, payload issuerTokenRequest) (*http.Response, error) {
+	return t.postWithClient(ctx, t.client, payload, false)
+}
+
+func (t *IssuerTokens) postWithClient(ctx context.Context, client *http.Client, payload issuerTokenRequest, closeConn bool) (*http.Response, error) {
 	saToken, err := readSAToken(t.tokenFile)
 	if err != nil {
 		return nil, err
@@ -190,27 +239,27 @@ func (t *IssuerTokens) post(ctx context.Context, payload issuerTokenRequest) (*h
 	if err != nil {
 		return nil, fmt.Errorf("build token request: %w", err)
 	}
+	req.Close = closeConn
 	req.Header.Set("Authorization", "Bearer "+saToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	return t.client.Do(req)
+	return client.Do(req)
 }
 
 func readSAToken(path string) (string, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return "", fmt.Errorf("read gateway service account token: %w", err)
+		return "", fmt.Errorf("%w: %w", errTokenFileRead, err)
 	}
 	tok := strings.TrimSpace(string(b))
 	if tok == "" {
-		return "", errors.New("gateway service account token file is empty")
+		return "", fmt.Errorf("%w: file is empty", errTokenFileRead)
 	}
 	return tok, nil
 }
 
-func verifyFromResponse(resp *http.Response) error {
-	body, readErr := readBounded(resp.Body)
-	switch status := resp.StatusCode; {
+func verifyFromStatusBody(status int, body []byte, readErr error) error {
+	switch {
 	case status == http.StatusOK:
 		return verifiedOK(body, readErr)
 	case isRefusal(status):
