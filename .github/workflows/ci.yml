@@ -11,9 +11,11 @@ name: CI
 # CRD copies in the chart and the module match, pytest on the marimo image's
 # kernel identity package, opa fmt/check/test on the Trino warehouses' access
 # policy, a push-less docker build and Trivy vulnerability scan of every
-# published image (agent, spark-connect, marimo, query-log), actionlint on
-# this directory, and shellcheck on scripts/ and the images' entrypoint
-# scripts. One job per area, so a failure points at the right place.
+# published image (agent, spark-connect, marimo, query-log, issuer) in a
+# parallel matrix (filtered to affected images on PRs, all five on pushes to
+# main), actionlint on this directory, and shellcheck on scripts/ and the
+# images' entrypoint scripts. One job per area, so a failure points at the
+# right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
@@ -74,29 +76,45 @@ jobs:
           # -since below need the base commit present locally to diff against.
           fetch-depth: 0
 
+      # Disable setup-go's built-in cache: helm also uses setup-go for
+      # scripts/vapcheck and finishes minutes earlier, which would otherwise
+      # write a partial cache under the shared go.sum key and starve this job.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
 
       - run: go build ./...
       - run: go vet ./...
-      # The symptom tests boot a real kube-apiserver and etcd
-      # (internal/k8stest) fetched by setup-envtest. KUBEBUILDER_ASSETS pins
-      # them to the Makefile's ENVTEST_K8S_VERSION, and ENVTEST_REQUIRED=1
-      # makes them fail rather than skip if the binaries are missing, so CI
-      # can never pass with the suite silently skipped. Same as the go
-      # section of gate.sh.
-      - name: Fetch envtest binaries
-        run: |
-          assets="$(make -s envtest | tail -n 1)"
-          test -d "$assets"
-          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
-      - name: go test
+      # Runs every package except test/symptom (which runs in parallel in
+      # go-symptom against envtest; test/symptom has no statements of its own,
+      # so cover.out for CRAP is identical). ENVTEST_REQUIRED=1 fails loudly
+      # if any test outside test/symptom ever starts using internal/k8stest.
+      - name: go test (unit)
         env:
           ENVTEST_REQUIRED: "1"
-        run: go test -count=1 -coverprofile=cover.out ./...
+        run: |
+          all_pkgs="$(go list ./...)"
+          mapfile -t pkgs < <(grep -Ev '^github\.com/allodium-co/dataplane/test/symptom(/|$)' <<<"$all_pkgs")
+          test "${#pkgs[@]}" -gt 0
+          go test -count=1 -coverprofile=cover.out "${pkgs[@]}"
 
       # Scores the profile above (no second test run) with the settings in
       # scripts/crap.json, and writes its report to the job summary.
@@ -146,6 +164,53 @@ jobs:
       - name: govulncheck
         run: go tool govulncheck ./...
 
+  # Runs the envtest-backed symptom suite in parallel with the unit/lint job.
+  # Restores go's module and build caches read-only so it never races go to
+  # write a partial cache under the shared go.mod/go.sum key.
+  go-symptom:
+    name: go-symptom
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go modules cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+
+      - name: Restore Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
+
+      # The symptom tests boot a real kube-apiserver and etcd
+      # (internal/k8stest) fetched by setup-envtest. KUBEBUILDER_ASSETS pins
+      # them to the Makefile's ENVTEST_K8S_VERSION, and ENVTEST_REQUIRED=1
+      # makes them fail rather than skip if the binaries are missing, so CI
+      # can never pass with the suite silently skipped. Same as the go
+      # section of gate.sh.
+      - name: Fetch envtest binaries
+        run: |
+          assets="$(make -s envtest | tail -n 1)"
+          test -d "$assets"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+
+      - name: go test ./test/symptom/...
+        env:
+          ENVTEST_REQUIRED: "1"
+        run: go test -count=1 ./test/symptom/...
+
   helm:
     name: helm
     runs-on: ubuntu-latest
@@ -160,10 +225,22 @@ jobs:
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.1.1
 
       # For scripts/vapcheck, which evaluates the Spark admission policy's CEL.
+      # Uses a dedicated cache key so helm never races go for a shared go.sum
+      # cache.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Cache Go for vapcheck
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: helm-go-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            helm-go-${{ runner.os }}-
 
       - name: Lint + unittest standalone charts
         run: |
@@ -489,137 +566,72 @@ jobs:
       - name: opa test coverage 100%
         run: opa test --coverage --threshold 100 internal/executor/opa >/dev/null
 
-  docker:
-    name: docker
+  # Resolves which published images to build and scan in parallel: only images
+  # affected by the PR diff on pull_request, and all five on pushes to main so
+  # main always verifies every image and keeps its GHA caches warm.
+  docker-plan:
+    name: docker-plan
     runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      has-images: ${{ steps.plan.outputs.has-images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Full history so git diff against origin/<base_ref>...HEAD works.
+          fetch-depth: 0
+
+      - name: Select images to build
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            images="$(scripts/docker-matrix.sh "origin/$BASE_REF")"
+          else
+            images="$(scripts/docker-matrix.sh --all)"
+          fi
+          has_images="$(jq -r 'length > 0' <<<"$images")"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "has-images=$has_images" >> "$GITHUB_OUTPUT"
+          echo "Selected images: $(jq -r 'map(.name) | join(", ") | if . == "" then "(none)" else . end' <<<"$images")"
+
+  docker:
+    name: docker (${{ matrix.image.name }})
+    needs: docker-plan
+    if: needs.docker-plan.outputs.has-images == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJson(needs.docker-plan.outputs.images) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - name: Build agent image (no push)
+      - name: Build ${{ matrix.image.name }} image (no push)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
-          # Context is the repo root (the agent module is the repo); contract
-          # is fetched from the published module, no sibling checkout needed
-          # — same as the agent-image job in publish-charts.yml.
-          context: .
-          file: ./Dockerfile
+          context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.file }}
           push: false
           load: true
           platforms: linux/amd64
-          tags: allodium-agent:scan
-          cache-from: type=gha,scope=agent
-          cache-to: type=gha,mode=max,scope=agent
+          tags: allodium-${{ matrix.image.name }}:scan
+          cache-from: type=gha,scope=${{ matrix.image.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}
 
-      - name: Scan agent image
+      - name: Scan ${{ matrix.image.name }} image
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: allodium-agent:scan
+          image-ref: allodium-${{ matrix.image.name }}:scan
           scanners: vuln
           severity: HIGH,CRITICAL
           ignore-unfixed: true
-          exit-code: "1"
-          hide-progress: true
-          version: v0.77.0
-
-      - name: Build spark-connect image (no push)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: images/spark-connect
-          file: images/spark-connect/Dockerfile
-          push: false
-          load: true
-          platforms: linux/amd64
-          tags: allodium-spark-connect:scan
-          cache-from: type=gha,scope=spark-connect
-          cache-to: type=gha,mode=max,scope=spark-connect
-
-      - name: Scan spark-connect image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: allodium-spark-connect:scan
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          trivyignores: .trivyignore.yaml
-          exit-code: "1"
-          hide-progress: true
-          version: v0.77.0
-
-      - name: Build marimo image (no push)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: images/marimo
-          file: images/marimo/Dockerfile
-          push: false
-          load: true
-          platforms: linux/amd64
-          tags: allodium-marimo:scan
-          cache-from: type=gha,scope=marimo
-          cache-to: type=gha,mode=max,scope=marimo
-
-      - name: Scan marimo image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: allodium-marimo:scan
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-          hide-progress: true
-          version: v0.77.0
-
-      - name: Build query-log image (no push)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          # Context is the repo root, like the agent: the service is a binary
-          # of this Go module (cmd/query-log) — same as the query-log-image
-          # job in publish-charts.yml.
-          context: .
-          file: images/query-log/Dockerfile
-          push: false
-          load: true
-          platforms: linux/amd64
-          tags: allodium-query-log:scan
-          cache-from: type=gha,scope=query-log
-          cache-to: type=gha,mode=max,scope=query-log
-
-      - name: Scan query-log image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: allodium-query-log:scan
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-          hide-progress: true
-          version: v0.77.0
-
-      - name: Build issuer image (no push)
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: images/issuer/Dockerfile
-          push: false
-          load: true
-          platforms: linux/amd64
-          tags: allodium-issuer:scan
-          cache-from: type=gha,scope=issuer
-          cache-to: type=gha,mode=max,scope=issuer
-
-      - name: Scan issuer image
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: image
-          image-ref: allodium-issuer:scan
-          scanners: vuln
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
+          trivyignores: ${{ matrix.image.trivyignores }}
           exit-code: "1"
           hide-progress: true
           version: v0.77.0
