@@ -187,7 +187,7 @@ func idleExecutorConfig(ns string, sidecarPort, verifierPort int) executor.Confi
 		GatewayPodSelector:  "app=" + idleGatewayLabel,
 		GatewayActivityPort: verifierPort,
 		ToolCatalog: domain.ToolCatalog{
-			Kernel: domain.ToolKernel{TokenURL: "http://gateway-idp:9194/token"},
+			Kernel: domain.ToolKernel{TokenURL: "https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token"},
 			Catalog: map[string]domain.ToolEntry{"marimo": {
 				Image: idleToolImage, Port: 2718, HealthPath: "/health", OriginFlag: "--allow-origins",
 				WorkDir: "/home/tool/work", RunAsUser: 1000, Storage: "1Gi",

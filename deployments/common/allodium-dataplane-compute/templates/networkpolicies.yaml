@@ -122,13 +122,12 @@ either fails the render instead.
 {{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
 {{- $gatewayPort := 8080 }}
 {{- /*
-  The verifier's kernel IdP route, served only when the agent has a
-  workspaceId, read defensively as in _gateway.tpl. The port must equal
-  $kernelIdPPort in gateway-deployment.yaml. #6b and #16 open it to tool
-  pods, and the identity port to the gateway, only while the route is served.
+  Kernel identity on tool pods: served when the gateway renders and the agent
+  has a workspaceId, read defensively as in _gateway.tpl. #16 opens the tool
+  pod's identity port to the gateway and allows narrow egress from tool pods
+  to the in-cluster data-plane issuer on TCP 8443 for /oauth/token.
 */}}
-{{- $kernelIdP := and $gateway ((index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim) }}
-{{- $kernelIdPPort := 9194 }}
+{{- $kernelIdentity := and $gateway ((index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim) }}
 {{- /*
   The verifier's tool session activity, always served with the gateway. The
   port must equal $activityPort in gateway-deployment.yaml. #6b opens it to
@@ -184,8 +183,7 @@ spec:
 # 1b. Default-deny all ingress: every pod in the namespace is isolated and
 #     admits only what an allow policy names. The full ingress allowlist is
 #     the gateway's allow (#6b: the ingress controller, the agent on the
-#     tool session activity, tool session pods on the kernel IdP route, and
-#     warehouse coordinators on the rule bundle),
+#     tool session activity, and warehouse coordinators on the rule bundle),
 #     spark-connect-internal-port
 #     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
 #     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
@@ -544,14 +542,6 @@ spec:
 #     port (8081) is for the kubelet and the verifier's ports are on
 #     loopback, for the kubelet or for the one client each below, so none
 #     of them is opened to the ingress controller.
-#     With the kernel IdP route served (the agent has a workspaceId), tool
-#     session pods (app: tool-session) may also reach the gateway, on that
-#     route's port only: it is a kernel's one way to the tenant IdP, for its
-#     sign-in and token refresh. The verifier relays only those token grants
-#     of the workspace's kernel client, so it opens no other path out. The
-#     ingress controller is not admitted to that port, and tool pods are not
-#     admitted to Envoy's: a kernel reaches the engines only through the
-#     ingress controller, like a browser.
 #     The agent (app.kubernetes.io/name: allodium-agent) may reach the
 #     gateway on the verifier's tool session activity port only, always
 #     served: per tool session ID, the last time a request to the session's
@@ -584,8 +574,7 @@ spec:
 #     Rendered inside networkPolicy.enabled because it only compensates for
 #     default-deny-ingress (#1b). With the lockdown off nothing in this chart
 #     selects the gateway, and it needs no allow: every request Envoy takes
-#     is authenticated by the verifier anyway, the IdP route relays only
-#     what any pod could then send the IdP directly, the activity port
+#     is authenticated by the verifier anyway, the activity port
 #     tells any pod only which tool sessions exist and when each was last
 #     used, never whose they are or what was done in them, and the rule
 #     bundle answers only a caller holding a warehouse's token. The client
@@ -625,15 +614,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $ruleBundlePort }}
-    {{- if $kernelIdP }}
-    - from:
-        - podSelector:
-            matchLabels:
-              app: tool-session
-      ports:
-        - protocol: TCP
-          port: {{ $kernelIdPPort }}
-    {{- end }}
 {{- end }}
 {{- with .Values.networkPolicy.apiServer.cidrs }}
 ---
@@ -1258,21 +1238,20 @@ spec:
 #     user's token and proof like any other request.
 #       - Ingress: only from the gateway pods, on the container port named
 #         http, where the gateway proxies t-<id>.<gateway.toolsDomain> to the
-#         session, and, with the kernel IdP route served, on the port named
-#         identity, where it proxies the session's identity host,
-#         k-<id>.<gateway.toolsDomain>, to the pod's identity sidecar for the
-#         kernel's sign-in. #16b adds the agent, on the port named activity
-#         alone.
+#         session, and, when kernel identity is configured (workspaceId set),
+#         on the port named identity, where it proxies the session's identity
+#         host, k-<id>.<gateway.toolsDomain>, to the pod's identity sidecar
+#         for the kernel's sign-in. #16b adds the agent, on the port named
+#         activity alone.
 #       - Egress: only to the ingress controller's namespace
 #         (networkPolicy.ingressController.namespace) on 443, the gateway's
 #         public address, and to the cluster DNS pods to resolve it, the
-#         same peer as #4 (networkPolicy.dns). With the kernel IdP
-#         route served, also to the gateway pods on that route's port: the
-#         identity sidecar's one way to the tenant IdP, which the pod
-#         otherwise cannot reach, for the kernel's sign-in and token
-#         refresh. #6b admits tool pods to the gateway on that port alone,
-#         so this opens no direct path to Envoy, and the pod still reaches
-#         no Polaris, coordinator, Valkey, xDS port or other tool pod.
+#         same peer as #4 (networkPolicy.dns). When kernel identity is
+#         configured, also narrowly to the in-cluster data-plane issuer in
+#         networkPolicy.issuerNamespace (app.kubernetes.io/name:
+#         allodium-issuer, TCP 8443) for /oauth/token only, with no route to
+#         the control plane's realm and no direct path to the gateway,
+#         Polaris, coordinators, Valkey, xDS or other tool pods.
 #     Intra-tenant egress (#2) excludes tool pods, and the only other egress
 #     policy that selects them is DNS (#4), which this policy allows anyway.
 #     Rendered whenever the gateway renders, regardless of
@@ -1303,7 +1282,7 @@ spec:
       ports:
         - protocol: TCP
           port: http
-        {{- if $kernelIdP }}
+        {{- if $kernelIdentity }}
         - protocol: TCP
           port: identity
         {{- end }}
@@ -1315,14 +1294,8 @@ spec:
       ports:
         - protocol: TCP
           port: 443
-    {{- if $kernelIdP }}
-    - to:
-        - podSelector:
-            matchLabels:
-              {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
-      ports:
-        - protocol: TCP
-          port: {{ $kernelIdPPort }}
+    {{- if $kernelIdentity }}
+    {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
     {{- end }}
     {{- include "allodium-dataplane-compute.dnsEgress" . | nindent 4 }}
 ---

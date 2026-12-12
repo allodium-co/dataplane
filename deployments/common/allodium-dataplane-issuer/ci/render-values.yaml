@@ -4,6 +4,7 @@
 # signing key Secret, internal JWKS TLS Secret + public CA ConfigMap, dedicated
 # TLS Valkey, Services, Deployment, and NetworkPolicies. Placeholder values.
 domain: lakehouse.example.com
+toolsDomain: tools.example.net
 workspaceOrigin: https://acme.app.example.com
 workspaceId: ws-render-check
 tls:

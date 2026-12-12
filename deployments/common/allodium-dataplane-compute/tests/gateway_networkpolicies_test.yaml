@@ -197,8 +197,8 @@ tests:
 
   - it: admits tool pods to the gateway on the kernel IdP route's port only
     # A kernel signs in and refreshes its token through the verifier's IdP
-    # route. Tool pods must not reach Envoy's request port directly, and the
-    # ingress controller must not reach the IdP route.
+    # Tool pods no longer connect to the gateway; they reach the in-cluster
+    # data-plane issuer on TCP 8443 directly.
     set:
       <<: *base
       allodium-agent.workspaceId: ws-acme
@@ -231,13 +231,6 @@ tests:
               ports:
                 - protocol: TCP
                   port: 9196
-            - from:
-                - podSelector:
-                    matchLabels:
-                      app: tool-session
-              ports:
-                - protocol: TCP
-                  port: 9194
 
   - it: admits warehouse coordinators, not workers, to the rule bundle port alone
     # Workers enforce no rules. The ingress controller, the agent and tool

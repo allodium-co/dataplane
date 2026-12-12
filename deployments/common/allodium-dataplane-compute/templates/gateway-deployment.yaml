@@ -42,16 +42,6 @@
 {{- $retiredSparkKeyDir := "/var/run/allodium/retired-spark-key" }}
 {{- $valkeyCADir := "/etc/valkey-ca" }}
 {{- /*
-  The kernel IdP route: the verifier relays tool pods' kernel sign-in and
-  refresh token requests to the tenant IdP, for the one public client named
-  after the workspace. It needs the agent's workspaceId to name that client,
-  so without one it is not served. The agent's values are read defensively,
-  as in _gateway.tpl. The port must equal $kernelIdPPort in
-  networkpolicies.yaml; gateway-idp-service.yaml targets it by name.
-*/}}
-{{- $workspaceId := (index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim }}
-{{- $kernelIdPPort := 9194 }}
-{{- /*
   The tool session activity: per tool session ID, the last time the verifier
   admitted a request to the session's hosts, which the agent reads to stop a
   session left idle. Always served, since tool sessions always are. The agent
@@ -96,8 +86,7 @@
 # verifier as a sidecar. Envoy asks the verifier about every request over
 # loopback. Besides the kubelet's health port, the verifier's ports on the
 # pod network are the tool session activity, which only the agent may
-# reach, the kernel IdP route, which only tool session pods may reach, and
-# the rule bundle, which only warehouse coordinators may reach
+# reach, and the rule bundle, which only warehouse coordinators may reach
 # (networkpolicies.yaml). The verifier is the one container that talks to
 # the Kubernetes API, only to review warehouses' tokens
 # (gateway-rbac.yaml); Envoy holds no token. While a retired Spark key is
@@ -371,18 +360,6 @@ spec:
               value: {{ $rules.warehouseCatalog | quote }}
             {{- end }}
             {{- end }}
-            {{- if $workspaceId }}
-            # The kernel IdP route. The verifier forwards only the
-            # authorization-code and refresh grants of this public client,
-            # each with its DPoP proof, to the issuer's token endpoint, and
-            # trusts AUTHZ_JWKS_CA_FILE for it, the same IdP.
-            - name: AUTHZ_KERNEL_CLIENT_ID
-              value: {{ printf "dataplane-kernel-%s" $workspaceId | quote }}
-            - name: AUTHZ_KERNEL_TOKEN_ENDPOINT
-              value: {{ printf "%s/protocol/openid-connect/token" ($jwt.issuer | trimSuffix "/") | quote }}
-            - name: AUTHZ_KERNEL_IDP_ADDR
-              value: {{ printf ":%d" $kernelIdPPort | quote }}
-            {{- end }}
             # Machine access, always on with the gateway: a Basic credential
             # on wh-<id>.<domain> is verified and exchanged for a Bearer token
             # at the in-cluster data-plane issuer's internal-only HTTPS
@@ -405,11 +382,6 @@ spec:
             - name: rule-bundle
               containerPort: {{ $ruleBundlePort }}
               protocol: TCP
-            {{- if $workspaceId }}
-            - name: idp
-              containerPort: {{ $kernelIdPPort }}
-              protocol: TCP
-            {{- end }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -626,9 +598,8 @@ spec:
       {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 6 }}
 ---
 # The ingress's backend. Only Envoy's request port: the health port is for
-# the kubelet, the verifier's kernel IdP route and rule bundle have their own
-# Services, gateway-idp and gateway-rules, which the Ingress never routes to,
-# and the agent reads the
+# the kubelet, the verifier's rule bundle has its own Service, gateway-rules,
+# which the Ingress never routes to, and the agent reads the
 # tool session activity from each pod, since each replica sees only the
 # requests sent to it.
 apiVersion: v1

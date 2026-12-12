@@ -10,6 +10,17 @@
 {{- $workspaceId := .Values.workspaceId | default "" | toString | trim -}}
 {{- $computeNs := (.Values.networkPolicy | default dict).computeNamespace | default "allodium-dataplane-compute" | toString | trim -}}
 {{- $machineAudience := "allodium-issuer-machine" -}}
+{{- $domain := .Values.domain | default "" | toString | trim -}}
+{{- $rawToolsDomain := .Values.toolsDomain | default "" | toString | trim -}}
+{{- if $rawToolsDomain -}}
+{{- if or (gt (len $rawToolsDomain) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $rawToolsDomain)) -}}
+{{- fail (printf "allodium-dataplane-issuer: toolsDomain %q is not a valid lowercase DNS domain." $rawToolsDomain) -}}
+{{- end -}}
+{{- if and $domain (ne $rawToolsDomain $domain) (or (hasSuffix (printf ".%s" $domain) $rawToolsDomain) (hasSuffix (printf ".%s" $rawToolsDomain) $domain)) -}}
+{{- fail (printf "allodium-dataplane-issuer: toolsDomain %q must not be a subdomain or parent of domain %q." $rawToolsDomain $domain) -}}
+{{- end -}}
+{{- end -}}
+{{- $toolsDomain := $rawToolsDomain | default $domain -}}
 {{- $idp := .Values.idp | default dict -}}
 {{- $idpIssuer := $idp.issuer | default "" | toString | trim -}}
 {{- $idpClientId := $idp.clientId | default "" | toString | trim -}}
@@ -91,6 +102,12 @@ spec:
             - name: ISSUER_WORKSPACE_ID
               value: {{ $workspaceId | quote }}
             {{- end }}
+            {{- if $toolsDomain }}
+            - name: ISSUER_TOOLS_DOMAIN
+              value: {{ $toolsDomain | quote }}
+            {{- end }}
+            - name: ISSUER_INTERNAL_TOKEN_URL
+              value: {{ printf "https://issuer-jwks.%s.svc.cluster.local:8443/oauth/token" .Release.Namespace | quote }}
             - name: ISSUER_SIGNING_KEY_DIR
               value: {{ $signingKeyDir | quote }}
             - name: ISSUER_SIGNING_KEY_FILE

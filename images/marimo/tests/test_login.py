@@ -25,7 +25,7 @@ from conftest import (
     verify_proof,
 )
 
-AUTH = "https://idp.test.example/realms/r/protocol/openid-connect/auth"
+AUTH = "https://login.dp.test.example/oauth/authorize"
 REDIRECT = "https://tools-callback.dp.test.example/s1"
 ORIGIN = "https://t-s1.dp.test.example"
 

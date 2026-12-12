@@ -165,7 +165,8 @@ spec:
 ---
 # 8. Admit only the data-plane verifiers (gateway, Polaris, Trino coordinators,
 #    Spark Connect drivers in compute_namespace; query-log reader in
-#    storage_namespace) to the internal HTTPS JWKS port (:8443).
+#    storage_namespace) and tool session pods (for kernel /oauth/token) to the
+#    internal HTTPS port (:8443).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -210,6 +211,12 @@ spec:
             matchExpressions:
               - key: cluster-id
                 operator: Exists
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $computeNs }}
+          podSelector:
+            matchLabels:
+              app: tool-session
         {{- end }}
         {{- if $storageNs }}
         - namespaceSelector:

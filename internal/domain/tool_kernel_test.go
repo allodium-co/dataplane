@@ -3,7 +3,6 @@ package domain
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"testing"
 )
@@ -41,11 +40,12 @@ func TestKernelRedirectURIIsUnderTheCallbackHostTheControlPlaneRegisters(t *test
 	}
 }
 
-func TestComputeChartGatewayNamesTheKernelClientLikeTheAgent(t *testing.T) {
+func TestComputeChartGatewayRemovesKernelIdPProxy(t *testing.T) {
 	tmpl := readRepoFile(t, "deployments", "common", "allodium-dataplane-compute", "templates", "gateway-deployment.yaml")
-	want := regexp.MustCompile(`- name: AUTHZ_KERNEL_CLIENT_ID\s+value: \{\{ printf "` + regexp.QuoteMeta(ToolKernelClientIDPrefix) + `%s" \$workspaceId `)
-	if !want.MatchString(tmpl) {
-		t.Errorf("gateway-deployment.yaml must set AUTHZ_KERNEL_CLIENT_ID to %q followed by the workspace ID, matching ToolKernelClientID", ToolKernelClientIDPrefix)
+	for _, forbidden := range []string{"AUTHZ_KERNEL_CLIENT_ID", "AUTHZ_KERNEL_TOKEN_ENDPOINT", "AUTHZ_KERNEL_IDP_ADDR", "9194"} {
+		if strings.Contains(tmpl, forbidden) {
+			t.Errorf("gateway-deployment.yaml must not contain %q once kernels talk directly to the data-plane issuer", forbidden)
+		}
 	}
 }
 

@@ -45,7 +45,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from allodium_kernel.activity import Activity, MarimoProbe, Poller, route
 from allodium_kernel.login import LoginConfig, LoginFlow
-from allodium_kernel.oauth import TokenClient
+from allodium_kernel.oauth import TokenClient, make_urllib_poster
 from allodium_kernel.responses import BROWSER_HEADERS, NO_STORE, Response, json_response, text
 from allodium_kernel.session import KernelSession, Refresher
 from allodium_kernel.signer import MAX_BODY_BYTES, Signer
@@ -72,6 +72,7 @@ class Config:
     auth_endpoint: str
     token_endpoint: str
     token_url: str
+    idp_ca_file: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Config:
@@ -96,6 +97,7 @@ class Config:
             auth_endpoint=need("ALLODIUM_IDP_AUTH_ENDPOINT"),
             token_endpoint=need("ALLODIUM_IDP_TOKEN_ENDPOINT"),
             token_url=need("ALLODIUM_IDP_TOKEN_URL"),
+            idp_ca_file=env.get("ALLODIUM_IDP_CA_FILE") or None,
         )
 
 
@@ -245,6 +247,7 @@ def build(config: Config, clock: Callable[[], float] = time.time) -> Sidecar:
         token_endpoint=config.token_endpoint,
         client_id=config.client_id,
         clock=clock,
+        poster=make_urllib_poster(config.idp_ca_file),
     )
     session = KernelSession(client=client, owner_sub=config.owner_sub, state_dir=config.state_dir, clock=clock)
     login = LoginFlow(

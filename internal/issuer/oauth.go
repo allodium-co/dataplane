@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -31,11 +32,14 @@ const (
 	randomTokenBytes             = 32
 	oauthErrInvalidRequest       = "invalid_request"
 	oauthErrInvalidGrant         = "invalid_grant"
+	oauthErrInvalidScope         = "invalid_scope"
+	oauthErrUnauthorizedClient   = "unauthorized_client"
 	oauthErrInvalidDPoPProof     = "invalid_dpop_proof"
 	oauthErrUnsupportedGrantType = "unsupported_grant_type"
 	oauthErrAccessDenied         = "access_denied"
 	oauthErrTemporarilyUnavail   = "temporarily_unavailable"
 	msgNoWorkspaceAccess         = "you have no access to this workspace"
+	kernelCallbackHostPrefix     = "tools-callback."
 )
 
 type ReplayClaimer interface {
@@ -51,6 +55,8 @@ type OAuthConfig struct {
 	IssuerURL        string
 	WorkspaceOrigin  string
 	WorkspaceID      string
+	ToolsDomain      string
+	InternalTokenURL string
 	ProofMaxAge      time.Duration
 	ProofMaxFuture   time.Duration
 	ProofsPerSubject int
@@ -61,19 +67,21 @@ type OAuthConfig struct {
 }
 
 type OAuthService struct {
-	cfg           OAuthConfig
-	workspaceCID  string
-	kernelCID     string
-	redirectURI   string
-	callbackURI   string
-	tokenEndpoint string
-	signer        signing.Signer
-	mapping       MappingStore
-	store         *SessionStore
-	replay        ReplayClaimer
-	upstream      UpstreamAuthenticator
-	now           func() time.Time
-	logger        *slog.Logger
+	cfg                   OAuthConfig
+	workspaceCID          string
+	kernelCID             string
+	toolsDomain           string
+	redirectURI           string
+	callbackURI           string
+	tokenEndpoint         string
+	internalTokenEndpoint string
+	signer                signing.Signer
+	mapping               MappingStore
+	store                 *SessionStore
+	replay                ReplayClaimer
+	upstream              UpstreamAuthenticator
+	now                   func() time.Time
+	logger                *slog.Logger
 }
 
 func NewOAuthService(
@@ -101,20 +109,24 @@ func NewOAuthService(
 	}
 	baseIssuer := strings.TrimRight(cfg.IssuerURL, "/")
 	baseOrigin := strings.TrimRight(cfg.WorkspaceOrigin, "/")
+	toolsDomain := strings.ToLower(strings.TrimSpace(cfg.ToolsDomain))
+	internalTokenURL := strings.TrimRight(strings.TrimSpace(cfg.InternalTokenURL), "/")
 	return &OAuthService{
-		cfg:           cfg,
-		workspaceCID:  tokenclaims.Audience(cfg.WorkspaceID),
-		kernelCID:     domain.KernelClientIDPrefix + cfg.WorkspaceID,
-		redirectURI:   baseOrigin + workspaceCallbackPath,
-		callbackURI:   baseIssuer + PathOIDCCallback,
-		tokenEndpoint: baseIssuer + PathToken,
-		signer:        signer,
-		mapping:       mapping,
-		store:         store,
-		replay:        replayStore,
-		upstream:      upstream,
-		now:           now,
-		logger:        logger,
+		cfg:                   cfg,
+		workspaceCID:          tokenclaims.Audience(cfg.WorkspaceID),
+		kernelCID:             domain.KernelClientIDPrefix + cfg.WorkspaceID,
+		toolsDomain:           toolsDomain,
+		redirectURI:           baseOrigin + workspaceCallbackPath,
+		callbackURI:           baseIssuer + PathOIDCCallback,
+		tokenEndpoint:         baseIssuer + PathToken,
+		internalTokenEndpoint: internalTokenURL,
+		signer:                signer,
+		mapping:               mapping,
+		store:                 store,
+		replay:                replayStore,
+		upstream:              upstream,
+		now:                   now,
+		logger:                logger,
 	}, nil
 }
 
@@ -131,7 +143,36 @@ func validateOAuthServiceDeps(
 	if !tokenclaims.ValidAudience(tokenclaims.Audience(cfg.WorkspaceID)) {
 		return errors.New("issuer: valid workspace_id is required for oauth service")
 	}
+	return validateKernelOAuthConfig(cfg.ToolsDomain, cfg.InternalTokenURL)
+}
+
+func validateKernelOAuthConfig(rawToolsDomain, rawInternalTokenURL string) error {
+	if td := strings.TrimSpace(rawToolsDomain); td != "" && !isValidHostedDomain(td) {
+		return errors.New("issuer: tools_domain must be a valid lowercase DNS domain")
+	}
+	if u := strings.TrimSpace(rawInternalTokenURL); u != "" {
+		return validateInternalTokenURL(u)
+	}
 	return nil
+}
+
+func validateInternalTokenURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || !isHTTPSOrigin(u) {
+		return errors.New("issuer: internal token URL must be an https:// URL")
+	}
+	if !hasNoURLQueryOrFragment(u) || u.Path != PathToken {
+		return errors.New("issuer: internal token URL must end with /oauth/token with no query or fragment")
+	}
+	return nil
+}
+
+func isHTTPSOrigin(u *url.URL) bool {
+	return u.Scheme == "https" && u.Host != "" && u.User == nil
+}
+
+func hasNoURLQueryOrFragment(u *url.URL) bool {
+	return u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
 
 func hasRequiredOAuthDeps(
@@ -175,9 +216,9 @@ func (s *OAuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusMethodNotAllowed, oauthErrInvalidRequest, "method not allowed")
 		return
 	}
-	params, err := s.parseAuthorizeParams(r.URL.Query())
-	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidRequest, err.Error())
+	params, errCode, errMsg := s.parseAuthorizeParams(r.URL.Query())
+	if errCode != "" {
+		writeOAuthError(w, http.StatusBadRequest, errCode, errMsg)
 		return
 	}
 	s.startUpstreamSignIn(w, r, params)
@@ -191,7 +232,7 @@ type authorizeParams struct {
 	dpopJKT       string
 }
 
-func (s *OAuthService) parseAuthorizeParams(q url.Values) (authorizeParams, error) {
+func (s *OAuthService) parseAuthorizeParams(q url.Values) (authorizeParams, string, string) {
 	p := authorizeParams{
 		clientID:      q.Get("client_id"),
 		redirectURI:   q.Get("redirect_uri"),
@@ -199,19 +240,75 @@ func (s *OAuthService) parseAuthorizeParams(q url.Values) (authorizeParams, erro
 		codeChallenge: q.Get("code_challenge"),
 		dpopJKT:       q.Get("dpop_jkt"),
 	}
-	if p.clientID != s.workspaceCID {
-		return authorizeParams{}, errors.New("unknown client_id")
+	if !s.isKnownClient(p.clientID) {
+		return authorizeParams{}, oauthErrInvalidRequest, "unknown client_id"
 	}
-	if p.redirectURI != s.redirectURI {
-		return authorizeParams{}, errors.New("redirect_uri is not allowed")
+	if !s.isAllowedRedirectURI(p.clientID, p.redirectURI) {
+		return authorizeParams{}, oauthErrInvalidRequest, "redirect_uri is not allowed"
+	}
+	if code, msg := s.validateRequestedScope(p.clientID, q); code != "" {
+		return authorizeParams{}, code, msg
 	}
 	if q.Get("response_type") != "code" {
-		return authorizeParams{}, errors.New("response_type must be code")
+		return authorizeParams{}, oauthErrInvalidRequest, "response_type must be code"
 	}
 	if err := validateAuthorizeSecurityParams(p, q.Get("code_challenge_method")); err != nil {
-		return authorizeParams{}, err
+		return authorizeParams{}, oauthErrInvalidRequest, err.Error()
 	}
-	return p, nil
+	return p, "", ""
+}
+
+func (s *OAuthService) isKnownClient(clientID string) bool {
+	return clientID == s.workspaceCID || clientID == s.kernelCID
+}
+
+func (s *OAuthService) isAllowedRedirectURI(clientID, redirectURI string) bool {
+	if clientID == s.workspaceCID {
+		return redirectURI == s.redirectURI
+	}
+	return isAllowedKernelRedirectURI(redirectURI, s.toolsDomain)
+}
+
+func isAllowedKernelRedirectURI(raw, toolsDomain string) bool {
+	if toolsDomain == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	if u.Host != kernelCallbackHostPrefix+toolsDomain {
+		return false
+	}
+	return isCleanCallbackPath(u)
+}
+
+func isCleanCallbackPath(u *url.URL) bool {
+	if !hasNoURLQueryOrFragment(u) || u.RawPath != "" {
+		return false
+	}
+	if !strings.HasPrefix(u.Path, "/") || len(u.Path) <= 1 {
+		return false
+	}
+	return !hasUnsafePathChars(u.Path) && path.Clean(u.Path) == u.Path
+}
+
+func hasUnsafePathChars(p string) bool {
+	return strings.Contains(p, "..") || strings.Contains(p, "\\")
+}
+
+func (s *OAuthService) validateRequestedScope(clientID string, v url.Values) (string, string) {
+	if strings.TrimSpace(v.Get("resource")) != "" || strings.TrimSpace(v.Get("audience")) != "" {
+		return oauthErrInvalidScope, "resource and audience parameters are not allowed"
+	}
+	scope := strings.TrimSpace(v.Get("scope"))
+	if scope == "" || scope == s.workspaceCID {
+		return "", ""
+	}
+	if clientID == s.kernelCID {
+		return oauthErrInvalidScope, "requested scope is not allowed for kernel client"
+	}
+	return oauthErrInvalidScope, "requested scope is not allowed"
 }
 
 func validateAuthorizeSecurityParams(p authorizeParams, method string) error {
@@ -279,7 +376,7 @@ func (s *OAuthService) HandleOIDCCallback(w http.ResponseWriter, r *http.Request
 		s.writeUpstreamCallbackError(w, err)
 		return
 	}
-	if !s.authorizeMappedUser(w, r.Context(), identity.Subject, identity.Groups) {
+	if !s.authorizeMappedUser(w, r.Context(), tx.ClientID, identity.Subject, identity.Groups) {
 		return
 	}
 	s.finishCallbackRedirect(w, r, tx, identity)
@@ -296,8 +393,8 @@ func (s *OAuthService) handleUpstreamCallbackErrorParam(w http.ResponseWriter, c
 	return true
 }
 
-func (s *OAuthService) authorizeMappedUser(w http.ResponseWriter, ctx context.Context, subject string, groups []string) bool {
-	_, ok := s.evaluateMappingOrWriteError(w, ctx, subject, groups, nil)
+func (s *OAuthService) authorizeMappedUser(w http.ResponseWriter, ctx context.Context, clientID, subject string, groups []string) bool {
+	_, ok := s.evaluateMappingOrWriteError(w, ctx, clientID, subject, groups, nil)
 	return ok
 }
 
@@ -397,11 +494,23 @@ func (s *OAuthService) HandleToken(w http.ResponseWriter, r *http.Request) {
 	if !s.checkTokenRequest(w, r) {
 		return
 	}
-	grant, ok := parseTokenGrantRequest(w, r)
+	s.serveTokenGrant(w, r, s.workspaceCID, s.tokenEndpoint)
+}
+
+func (s *OAuthService) HandleInternalToken(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
+	if !s.checkInternalTokenRequest(w, r) {
+		return
+	}
+	s.serveTokenGrant(w, r, s.kernelCID, s.internalTokenEndpoint)
+}
+
+func (s *OAuthService) serveTokenGrant(w http.ResponseWriter, r *http.Request, allowedClientID, expectedHTU string) {
+	grant, ok := s.parseTokenGrantRequest(w, r, allowedClientID)
 	if !ok {
 		return
 	}
-	proof, ok := s.verifyAndClaimDPoP(w, r)
+	proof, ok := s.verifyAndClaimDPoP(w, r, expectedHTU)
 	if !ok {
 		return
 	}
@@ -415,22 +524,48 @@ type tokenGrantRequest struct {
 	clientID     string
 }
 
-func parseTokenGrantRequest(w http.ResponseWriter, r *http.Request) (tokenGrantRequest, bool) {
+func (s *OAuthService) parseTokenGrantRequest(w http.ResponseWriter, r *http.Request, allowedClientID string) (tokenGrantRequest, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxTokenFormBytes)
 	if err := r.ParseForm(); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidRequest, "invalid form body")
 		return tokenGrantRequest{}, false
 	}
-	grantType := r.PostForm.Get("grant_type")
-	switch grantType {
+	grant, ok := parseTokenGrantForm(w, r.PostForm)
+	if !ok {
+		return tokenGrantRequest{}, false
+	}
+	if !s.validateTokenGrantClientAndScope(w, grant, allowedClientID, r.PostForm) {
+		return tokenGrantRequest{}, false
+	}
+	return grant, true
+}
+
+func parseTokenGrantForm(w http.ResponseWriter, v url.Values) (tokenGrantRequest, bool) {
+	switch v.Get("grant_type") {
 	case "authorization_code":
-		return parseAuthCodeTokenGrant(w, r.PostForm)
+		return parseAuthCodeTokenGrant(w, v)
 	case "refresh_token":
-		return parseRefreshTokenGrant(w, r.PostForm)
+		return parseRefreshTokenGrant(w, v)
 	default:
 		writeOAuthError(w, http.StatusBadRequest, oauthErrUnsupportedGrantType, "grant_type must be authorization_code or refresh_token")
 		return tokenGrantRequest{}, false
 	}
+}
+
+func (s *OAuthService) validateTokenGrantClientAndScope(w http.ResponseWriter, grant tokenGrantRequest, allowedClientID string, v url.Values) bool {
+	cid := grant.clientID
+	if grant.grantType == "authorization_code" {
+		cid = grant.authCode.clientID
+	}
+	if cid != allowedClientID {
+		writeOAuthError(w, http.StatusBadRequest, oauthErrUnauthorizedClient, "client_id is not allowed on this token endpoint")
+		return false
+	}
+	if code, msg := s.validateRequestedScope(cid, v); code != "" {
+		writeOAuthError(w, http.StatusBadRequest, code, msg)
+		return false
+	}
+	return true
 }
 
 func parseAuthCodeTokenGrant(w http.ResponseWriter, v url.Values) (tokenGrantRequest, bool) {
@@ -473,13 +608,30 @@ func (s *OAuthService) checkTokenRequest(w http.ResponseWriter, r *http.Request)
 	return true
 }
 
-func (s *OAuthService) verifyAndClaimDPoP(w http.ResponseWriter, r *http.Request) (TokenDPoPProof, bool) {
+func (s *OAuthService) checkInternalTokenRequest(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeOAuthError(w, http.StatusMethodNotAllowed, oauthErrInvalidRequest, "method not allowed")
+		return false
+	}
+	if s.internalTokenEndpoint == "" {
+		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "internal token endpoint is not configured")
+		return false
+	}
+	if r.Header.Get("Origin") != "" {
+		writeOAuthError(w, http.StatusForbidden, oauthErrAccessDenied, "origin is not allowed")
+		return false
+	}
+	return true
+}
+
+func (s *OAuthService) verifyAndClaimDPoP(w http.ResponseWriter, r *http.Request, expectedHTU string) (TokenDPoPProof, bool) {
 	raw, err := ExtractSingleDPoPHeader(r.Header)
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidDPoPProof, err.Error())
 		return TokenDPoPProof{}, false
 	}
-	proof, err := VerifyTokenDPoPProof(raw, http.MethodPost, s.tokenEndpoint, s.cfg.ProofMaxAge, s.cfg.ProofMaxFuture, s.now())
+	proof, err := VerifyTokenDPoPProof(raw, http.MethodPost, expectedHTU, s.cfg.ProofMaxAge, s.cfg.ProofMaxFuture, s.now())
 	if err != nil {
 		writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidDPoPProof, err.Error())
 		return TokenDPoPProof{}, false
@@ -610,7 +762,7 @@ func (s *OAuthService) handleRefreshGrant(w http.ResponseWriter, r *http.Request
 		s.writeRefreshError(w, err)
 		return
 	}
-	mapped, ok := s.evaluateMappingOrWriteError(w, r.Context(), id.Subject, id.UpstreamGroups, func() {
+	mapped, ok := s.evaluateMappingOrWriteError(w, r.Context(), clientID, id.Subject, id.UpstreamGroups, func() {
 		_ = s.store.RevokeRefreshFamily(r.Context(), presented)
 	})
 	if !ok {
@@ -643,7 +795,7 @@ func (s *OAuthService) writeRefreshError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *OAuthService) evaluateMappingOrWriteError(w http.ResponseWriter, ctx context.Context, subject string, groups []string, onUnmapped func()) (MappedClaims, bool) {
+func (s *OAuthService) evaluateMappingOrWriteError(w http.ResponseWriter, ctx context.Context, clientID, subject string, groups []string, onUnmapped func()) (MappedClaims, bool) {
 	mapped, err := s.mapping.MapUser(ctx, IdentityInput{
 		Subject: subject,
 		Groups:  groups,
@@ -653,6 +805,7 @@ func (s *OAuthService) evaluateMappingOrWriteError(w http.ResponseWriter, ctx co
 		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "mapping evaluation failed")
 		return MappedClaims{}, false
 	}
+	mapped = s.filterClaimsForClient(clientID, mapped)
 	if !hasWorkspaceAccess(mapped) {
 		if onUnmapped != nil {
 			onUnmapped()
@@ -663,12 +816,32 @@ func (s *OAuthService) evaluateMappingOrWriteError(w http.ResponseWriter, ctx co
 	return mapped, true
 }
 
+func (s *OAuthService) filterClaimsForClient(clientID string, mapped MappedClaims) MappedClaims {
+	if clientID != s.kernelCID {
+		return mapped
+	}
+	return MappedClaims{
+		Groups: mapped.Groups,
+		Roles:  intersectKernelRoles(mapped.Roles),
+	}
+}
+
+func intersectKernelRoles(roles []tokenclaims.Role) []tokenclaims.Role {
+	var out []tokenclaims.Role
+	for _, r := range roles {
+		if r == tokenclaims.RoleComputeUser || r == tokenclaims.RoleWorkspaceViewer {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func hasWorkspaceAccess(mapped MappedClaims) bool {
 	return len(mapped.Groups) > 0 || len(mapped.Roles) > 0
 }
 
 func (s *OAuthService) mintMappedAccessToken(w http.ResponseWriter, ctx context.Context, clientID, jkt string, id RefreshIdentity, onUnmapped func()) (string, bool) {
-	mapped, ok := s.evaluateMappingOrWriteError(w, ctx, id.Subject, id.UpstreamGroups, onUnmapped)
+	mapped, ok := s.evaluateMappingOrWriteError(w, ctx, clientID, id.Subject, id.UpstreamGroups, onUnmapped)
 	if !ok {
 		return "", false
 	}
@@ -676,6 +849,7 @@ func (s *OAuthService) mintMappedAccessToken(w http.ResponseWriter, ctx context.
 }
 
 func (s *OAuthService) signMappedAccessToken(w http.ResponseWriter, ctx context.Context, clientID, jkt string, id RefreshIdentity, mapped MappedClaims) (string, bool) {
+	effective := s.filterClaimsForClient(clientID, mapped)
 	tok, err := SignDPoPAccessToken(ctx, s.signer, AccessTokenRequest{
 		Issuer:            strings.TrimRight(s.cfg.IssuerURL, "/"),
 		Subject:           id.Subject,
@@ -683,8 +857,8 @@ func (s *OAuthService) signMappedAccessToken(w http.ResponseWriter, ctx context.
 		PreferredUsername: id.PreferredUsername,
 		DPoPJKT:           jkt,
 		AuthorizedParty:   clientID,
-		Groups:            mapped.Groups,
-		Roles:             mapped.Roles,
+		Groups:            effective.Groups,
+		Roles:             effective.Roles,
 		Lifetime:          s.cfg.AccessTokenTTL,
 		Now:               s.now(),
 	})

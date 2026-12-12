@@ -16,8 +16,9 @@ locals {
   # Every verifier (gateway, Polaris, Trino + OPA, Spark Envoy, query-log
   # reader) points exclusively at the issuer's internal HTTPS JWKS endpoint and
   # trusts only the mirrored public issuer-jwks-ca Secret.
-  issuer_url      = "https://login.${var.dataplane_domain}"
-  issuer_jwks_uri = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/jwks.json"
+  issuer_url       = "https://login.${var.dataplane_domain}"
+  issuer_jwks_uri  = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/jwks.json"
+  issuer_token_url = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/oauth/token"
   compute_issuer_jwks_ca_ref = {
     name = kubernetes_secret.compute_issuer_jwks_ca.metadata[0].name
     key  = "ca.crt"
@@ -46,13 +47,17 @@ locals {
   # PVCs: on a cluster with no default class, an unset one would leave every
   # tool session Pending.
   #
-  # The kernel's gateway address is always passed, so an empty one reaches the
-  # chart and means the kernel resolves *.<dataplane_domain> itself. The CA
-  # ConfigMap is passed only when tool_gateway_ca_bundle is set; otherwise the
-  # chart's default (system roots) stays. Helm deep-merges these maps into
-  # the chart's defaults, so tokenURL keeps the chart's value.
+  # The kernel's token URL points at the in-cluster data-plane issuer's
+  # internal HTTPS endpoint in issuer_namespace, and gateway address is always
+  # passed so an empty one reaches the chart and means the kernel resolves
+  # *.<dataplane_domain> itself. The CA ConfigMap is passed only when
+  # tool_gateway_ca_bundle is set; otherwise the chart's default (system roots)
+  # stays.
   tool_kernel_values = merge(
-    { gatewayAddress = var.tool_gateway_address },
+    {
+      tokenURL       = local.issuer_token_url
+      gatewayAddress = var.tool_gateway_address
+    },
     local.tool_gateway_ca_name != "" ? { gatewayCAConfigMap = local.tool_gateway_ca_name } : {},
   )
   tool_gateway_ca_name = try(kubernetes_config_map.tool_gateway_ca[0].metadata[0].name, "")
@@ -399,6 +404,7 @@ resource "helm_release" "pl_issuer" {
   values = [
     yamlencode(merge({
       domain          = var.dataplane_domain
+      toolsDomain     = var.tools_domain
       workspaceOrigin = var.workspace_origin
       workspaceId     = var.workspace_id
       signingKey = {

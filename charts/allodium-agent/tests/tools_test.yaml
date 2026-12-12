@@ -12,7 +12,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: TOOL_CATALOG
-            value: '{"catalog":{"marimo":{"env":{},"healthPath":"/health","identity":{"activityPort":8093,"command":["python","-m","allodium_kernel.identity"],"port":8091,"resources":{"limits":{"memory":"96Mi"},"requests":{"cpu":"10m","memory":"48Mi"}},"runAsUser":1001,"signerPort":8092},"image":"","imagePullPolicy":"IfNotPresent","originFlag":"--allow-origins","port":2718,"readOnlyRootFilesystem":true,"runAsUser":1000,"sizes":{"medium":{"limits":{"memory":"4Gi"},"requests":{"cpu":"1","memory":"2Gi"}},"small":{"limits":{"memory":"2Gi"},"requests":{"cpu":"250m","memory":"512Mi"}}},"storage":"5Gi","trustedProxies":{"env":"FORWARDED_ALLOW_IPS","value":"*"},"workDir":"/home/user/work"}},"kernel":{"gatewayAddress":"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443","gatewayCAConfigMap":"","tokenURL":"http://gateway-idp:9194/token"},"storageClassName":""}'
+            value: '{"catalog":{"marimo":{"env":{},"healthPath":"/health","identity":{"activityPort":8093,"command":["python","-m","allodium_kernel.identity"],"port":8091,"resources":{"limits":{"memory":"96Mi"},"requests":{"cpu":"10m","memory":"48Mi"}},"runAsUser":1001,"signerPort":8092},"image":"","imagePullPolicy":"IfNotPresent","originFlag":"--allow-origins","port":2718,"readOnlyRootFilesystem":true,"runAsUser":1000,"sizes":{"medium":{"limits":{"memory":"4Gi"},"requests":{"cpu":"1","memory":"2Gi"}},"small":{"limits":{"memory":"2Gi"},"requests":{"cpu":"250m","memory":"512Mi"}}},"storage":"5Gi","trustedProxies":{"env":"FORWARDED_ALLOW_IPS","value":"*"},"workDir":"/home/user/work"}},"kernel":{"gatewayAddress":"ingress-nginx-controller.ingress-nginx.svc.cluster.local:443","gatewayCAConfigMap":"","tokenURL":"https://issuer-jwks.allodium-dataplane-issuer.svc.cluster.local:8443/oauth/token"},"storageClassName":""}'
 
   - it: renders a digest-pinned image into the catalog
     set:
@@ -94,7 +94,7 @@ tests:
           pattern: '"identity":\{"activityPort":8093,"command":\["python","-m","allodium_kernel\.identity"\],"port":8091,"resources":\{"limits":\{"memory":"96Mi"\},"requests":\{"cpu":"10m","memory":"48Mi"\}\},"runAsUser":1001,"signerPort":8092\}'
       - matchRegex:
           path: spec.template.spec.containers[0].env[?(@.name == "TOOL_CATALOG")].value
-          pattern: '"kernel":\{"gatewayAddress":"ingress-nginx-controller\.ingress-nginx\.svc\.cluster\.local:443","gatewayCAConfigMap":"","tokenURL":"http://gateway-idp:9194/token"\}'
+          pattern: '"kernel":\{"gatewayAddress":"ingress-nginx-controller\.ingress-nginx\.svc\.cluster\.local:443","gatewayCAConfigMap":"","tokenURL":"https://issuer-jwks\.allodium-dataplane-issuer\.svc\.cluster\.local:8443/oauth/token"\}'
 
   - it: TOOL_CATALOG's activityPort follows the value, as a JSON number
     # The agent decodes it as a number and reads the sidecar's activity there.

@@ -138,16 +138,24 @@ func (c Config) gatewayDomains() domain.GatewayDomains {
 
 // toolPodContext is what a tool pod takes from the agent's configuration.
 func (c Config) toolPodContext() domain.ToolPodContext {
+	caName := strings.TrimSpace(c.TrinoJWTJWKSCASecretName)
+	caKey := ""
+	if caName != "" {
+		caKey = strings.TrimSpace(c.TrinoJWTJWKSCASecretKey)
+		if caKey == "" {
+			caKey = defaultJWKSCASecretKey
+		}
+	}
 	return domain.ToolPodContext{
-		Namespace:     c.Namespace,
-		GatewayDomain: c.GatewayDomain,
-		ToolsDomain:   c.gatewayDomains().Tools,
-		WorkspaceID:   c.WorkspaceID,
-		Issuer:        c.TrinoJWTIssuer,
-		Audience:      c.TrinoJWTAudience,
-		// A tool's image may come from the same authenticated mirror as
-		// the engines'.
-		ImagePullSecrets: c.ImagePullSecrets,
+		Namespace:          c.Namespace,
+		GatewayDomain:      c.GatewayDomain,
+		ToolsDomain:        c.gatewayDomains().Tools,
+		WorkspaceID:        c.WorkspaceID,
+		Issuer:             c.TrinoJWTIssuer,
+		Audience:           c.TrinoJWTAudience,
+		IssuerCASecretName: caName,
+		IssuerCASecretKey:  caKey,
+		ImagePullSecrets:   c.ImagePullSecrets,
 	}
 }
 
