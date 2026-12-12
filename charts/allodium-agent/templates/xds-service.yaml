@@ -10,6 +10,11 @@ metadata:
     {{- include "agent.labels" . | nindent 4 }}
 spec:
   type: ClusterIP
+  # Readiness tracks control-plane connectivity, while xDS serves routes from
+  # the local ClusterSpec CR and Kubernetes API alone. Keep publishing the
+  # agent endpoint so gateway Envoys keep receiving routes during a
+  # control-plane outage.
+  publishNotReadyAddresses: true
   selector:
     {{- include "agent.selectorLabels" . | nindent 4 }}
   ports:

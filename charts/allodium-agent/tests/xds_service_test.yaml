@@ -28,6 +28,9 @@ tests:
             app.kubernetes.io/name: allodium-agent
             app.kubernetes.io/instance: compute
       - equal:
+          path: spec.publishNotReadyAddresses
+          value: true
+      - equal:
           path: spec.ports
           value:
             - name: grpc-xds

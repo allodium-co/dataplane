@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,22 +56,23 @@ func Main() int {
 // stream until ctx is cancelled. Only building the executor and the gateway's
 // xDS listener is fatal; every other wiring failure is logged and degrades.
 func Run(ctx context.Context, cfg Config) error {
-	exec, xds, err := newExecutor(ctx, cfg)
+	exec, xds, xdsCheck, err := newExecutor(ctx, cfg)
 	if err != nil {
 		slog.Error("failed to init executor", "err", err)
 		return err
 	}
 
-	usageDrainer, closer := wireUsage(ctx, cfg, exec)
+	usageDrainer, closer, usageCheck := wireUsage(ctx, cfg, exec)
 	defer closer.Close()
 
 	specStore := wireSpecStore(cfg, exec)
-	applier, reporter := wireDesiredState(ctx, cfg, specStore, exec, xds)
+	applier, reporter, recCheck := wireDesiredState(ctx, cfg, specStore, exec, xds)
 
 	conn := connector.New(cfg.ControlPlaneURL, cfg.AgentID, cfg.WorkspaceID, cfg.ControlPlaneToken,
 		cfg.AgentVersion, cfg.ControlPlaneTLS, cfg.CABundlePEM, usageDrainer, applier, reporter)
 
-	go serveHealth(cfg.HealthPort, newHealthMux(conn))
+	checks := compactLivenessChecks(xdsCheck, usageCheck, recCheck)
+	go serveHealth(cfg.HealthPort, NewHealthMux(conn, checks...))
 
 	slog.Info("agent starting", "agent_id", cfg.AgentID, "workspace_id", cfg.WorkspaceID,
 		"control_plane", cfg.ControlPlaneURL, "health_port", cfg.HealthPort)
@@ -78,26 +80,29 @@ func Run(ctx context.Context, cfg Config) error {
 	return nil
 }
 
-// newExecutor builds the executor and, when the gateway is on, starts the
-// xDS server it publishes the gateway's routes to, serving until ctx is done.
-func newExecutor(ctx context.Context, cfg Config) (*executor.Executor, *gatewayxds.Server, error) {
+func newExecutor(ctx context.Context, cfg Config) (*executor.Executor, *gatewayxds.Server, *LivenessCheck, error) {
 	if cfg.Executor.GatewayDomain == "" {
 		exec, err := executor.New(cfg.Executor, nil)
-		return exec, nil, err
+		return exec, nil, nil, err
 	}
 	var lc net.ListenConfig
 	lis, err := lc.Listen(ctx, "tcp", ":"+cfg.XDSPort)
 	if err != nil {
-		return nil, nil, fmt.Errorf("listen for the gateway's xDS on :%s: %w", cfg.XDSPort, err)
+		return nil, nil, nil, fmt.Errorf("listen for the gateway's xDS on :%s: %w", cfg.XDSPort, err)
 	}
 	xds := gatewayxds.New(slog.Default())
-	go serveGatewayXDS(ctx, xds, lis)
+	alive := &atomic.Bool{}
+	alive.Store(true)
+	go serveGatewayXDS(ctx, xds, lis, alive)
 	exec, err := executor.New(cfg.Executor, xds)
-	return exec, xds, err
+	return exec, xds, &LivenessCheck{Name: "gateway-xds", Alive: alive.Load}, err
 }
 
-func serveGatewayXDS(ctx context.Context, xds *gatewayxds.Server, lis net.Listener) {
+func serveGatewayXDS(ctx context.Context, xds *gatewayxds.Server, lis net.Listener, alive *atomic.Bool) {
 	if err := xds.Serve(ctx, lis); err != nil {
+		if ctx.Err() == nil && alive != nil {
+			alive.Store(false)
+		}
 		slog.Error("gateway xds server error", "err", err)
 	}
 }
@@ -113,11 +118,11 @@ func serveGatewayXDS(ctx context.Context, xds *gatewayxds.Server, lis net.Listen
 // connector streams from (nil when disabled) and a Closer Run can
 // unconditionally defer — a no-op when disabled, so Run itself never needs
 // a nil check.
-func wireUsage(ctx context.Context, cfg Config, exec *executor.Executor) (connector.UsageDrainer, io.Closer) {
+func wireUsage(ctx context.Context, cfg Config, exec *executor.Executor) (connector.UsageDrainer, io.Closer, *LivenessCheck) {
 	buf, err := usagebuffer.Open(cfg.UsageBufferPath)
 	if err != nil {
 		slog.Error("usage buffer: open failed — usage reporting disabled", "err", err, "path", cfg.UsageBufferPath)
-		return nil, nopCloser{}
+		return nil, nopCloser{}, nil
 	}
 
 	reporter := usagereporter.New(usagereporter.Config{
@@ -128,7 +133,7 @@ func wireUsage(ctx context.Context, cfg Config, exec *executor.Executor) (connec
 	}, exec.K8s())
 	go reporter.RunSampler(ctx, buf.Append)
 
-	return buf, buf
+	return buf, buf, &LivenessCheck{Name: "usage-sampler", Alive: reporter.Alive}
 }
 
 // nopCloser lets wireUsage give Run a Closer to unconditionally defer even
@@ -159,16 +164,16 @@ func wireSpecStore(cfg Config, exec *executor.Executor) *reconciler.SpecStore {
 // reading the CR that ApplySpec keeps in sync with desired state. The
 // executor is also its RouteTable, so the gateway's routes are only kept in
 // step while the reconciler loop runs.
-func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor, xds *gatewayxds.Server) (connector.DesiredApplier, connector.StatusReporter) {
+func wireDesiredState(ctx context.Context, cfg Config, specStore *reconciler.SpecStore, exec *executor.Executor, xds *gatewayxds.Server) (connector.DesiredApplier, connector.StatusReporter, *LivenessCheck) {
 	if specStore == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	rec := app.NewReconciler(app.ReconcilerConfig{
 		AgentVersion: cfg.AgentVersion,
 	}, specStore, exec, exec)
 	reconcileOnRoutingChange(xds, rec.Trigger)
 	go rec.Run(ctx)
-	return specStore, specStore
+	return specStore, specStore, &LivenessCheck{Name: "reconciler", Alive: rec.Alive}
 }
 
 func reconcileOnRoutingChange(xds *gatewayxds.Server, trigger func()) {
@@ -177,29 +182,60 @@ func reconcileOnRoutingChange(xds *gatewayxds.Server, trigger func()) {
 	}
 }
 
-// healthChecker is the connectivity probe healthzHandler needs. Satisfied by
-// *connector.Connector; decoupled here so the handler can be tested against
-// a fake instead of a real Connector.
-type healthChecker interface {
+type HealthSource interface {
 	IsConnected() bool
+	WriteMetrics(w io.Writer)
 }
 
-// newHealthMux builds the /healthz mux serveHealth listens with.
-func newHealthMux(checker healthChecker) *http.ServeMux {
+type LivenessCheck struct {
+	Name  string
+	Alive func() bool
+}
+
+func compactLivenessChecks(checks ...*LivenessCheck) []LivenessCheck {
+	out := make([]LivenessCheck, 0, len(checks))
+	for _, c := range checks {
+		if c != nil {
+			out = append(out, *c)
+		}
+	}
+	return out
+}
+
+func NewHealthMux(source HealthSource, checks ...LivenessCheck) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", healthzHandler(checker))
+	mux.HandleFunc("GET /healthz", healthzHandler(checks))
+	mux.HandleFunc("GET /readyz", readyzHandler(source))
+	mux.HandleFunc("GET /metrics", metricsHandler(source))
 	return mux
 }
 
-// healthzHandler reports 200 while checker is connected to the control
-// plane, 503 otherwise — the liveness/readiness probe Kubernetes polls.
-func healthzHandler(checker healthChecker) http.HandlerFunc {
+func healthzHandler(checks []LivenessCheck) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
-		if checker.IsConnected() {
+		for _, c := range checks {
+			if !c.Alive() {
+				http.Error(w, c.Name+" stalled", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func readyzHandler(source HealthSource) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		if source.IsConnected() {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.WriteHeader(http.StatusServiceUnavailable)
+		http.Error(w, "control plane disconnected", http.StatusServiceUnavailable)
+	}
+}
+
+func metricsHandler(source HealthSource) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		source.WriteMetrics(w)
 	}
 }
 

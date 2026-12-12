@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
@@ -12,8 +13,9 @@ import (
 )
 
 const (
-	resyncInterval  = 30 * time.Second
-	watchRetryDelay = 5 * time.Second
+	resyncInterval     = 30 * time.Second
+	watchRetryDelay    = 5 * time.Second
+	reconcilerMaxStale = 5 * time.Minute
 
 	waitingForGatewayMessage = "waiting for the gateway to route the warehouse"
 	restartingStaleMessage   = "restarting to apply the agent's current configuration"
@@ -40,6 +42,7 @@ type Reconciler struct {
 	// timeout of this agent's own watching.
 	startedAt time.Time
 	idle      toolIdleState
+	lastBeat  atomic.Int64
 }
 
 // NewReconciler builds a Reconciler. routes may be nil, which skips the
@@ -49,10 +52,20 @@ func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManag
 	if now == nil {
 		now = time.Now
 	}
-	return &Reconciler{
+	r := &Reconciler{
 		cfg: cfg, store: store, workload: workload, routes: routes,
 		trigger: make(chan struct{}, 1), now: now, startedAt: now(), idle: newToolIdleState(),
 	}
+	r.beat()
+	return r
+}
+
+func (r *Reconciler) beat() {
+	r.lastBeat.Store(r.now().UnixNano())
+}
+
+func (r *Reconciler) Alive() bool {
+	return r.now().Sub(time.Unix(0, r.lastBeat.Load())) <= reconcilerMaxStale
 }
 
 func (r *Reconciler) Trigger() {
@@ -76,6 +89,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		r.beat()
 		slog.Warn("reconciler: watch ended, retrying", "err", err, "delay", watchRetryDelay)
 		select {
 		case <-ctx.Done():
@@ -140,6 +154,7 @@ func (r *Reconciler) watchTick(ctx context.Context, watchErr <-chan error, recon
 }
 
 func (r *Reconciler) reconcile(ctx context.Context) {
+	defer r.beat()
 	slog.Info("reconciler: reconcile start")
 
 	// Routes come first and do not depend on the spec: a ClusterSpec read
