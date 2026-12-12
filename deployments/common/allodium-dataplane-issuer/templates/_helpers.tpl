@@ -22,7 +22,51 @@ app.kubernetes.io/component: valkey
 Name of the Secret holding the issuer Valkey password under key "password".
 */}}
 {{- define "allodium-dataplane-issuer.valkeySecretName" -}}
-{{- ((.Values.valkey | default dict).existingSecret) | default "issuer-valkey" -}}
+{{- ((.Values.valkey | default dict).existingSecret | default "" | toString | trim) | default "issuer-valkey-password" -}}
+{{- end -}}
+
+{{/*
+Validated JWKS CA mirror configuration as YAML: mirror (bool), caSecretName,
+and namespaces (non-empty verifier namespaces to mirror ca.crt into). Refuses
+empty caSecretName, empty namespace list, mirroring into the release namespace
+itself, or duplicate target namespaces when mirrorCaToVerifiers is true.
+*/}}
+{{- define "allodium-dataplane-issuer.jwksCAMirrorConfig" -}}
+{{- $jt := .Values.jwksTls | default dict -}}
+{{- $mirror := and (kindIs "bool" $jt.mirrorCaToVerifiers) $jt.mirrorCaToVerifiers -}}
+{{- $caSecretName := ($jt.caSecretName | default "issuer-jwks-ca-cert" | toString | trim) -}}
+{{- $namespaces := list -}}
+{{- if $mirror -}}
+{{- if not $caSecretName -}}
+{{- fail "allodium-dataplane-issuer: jwksTls.caSecretName must not be empty when jwksTls.mirrorCaToVerifiers is true." -}}
+{{- end -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $computeNs := ($np.computeNamespace | default "" | toString | trim) -}}
+{{- $storageNs := ($np.storageNamespace | default "" | toString | trim) -}}
+{{- if $computeNs -}}
+{{- $namespaces = append $namespaces $computeNs -}}
+{{- end -}}
+{{- if $storageNs -}}
+{{- $namespaces = append $namespaces $storageNs -}}
+{{- end -}}
+{{- if not $namespaces -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.computeNamespace or networkPolicy.storageNamespace must be set when jwksTls.mirrorCaToVerifiers is true." -}}
+{{- end -}}
+{{- range $namespaces -}}
+{{- if eq . $.Release.Namespace -}}
+{{- fail (printf "allodium-dataplane-issuer: verifier mirror namespace %q must differ from the issuer release namespace." .) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (len ($namespaces | uniq)) (len $namespaces) -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.computeNamespace and networkPolicy.storageNamespace must differ when jwksTls.mirrorCaToVerifiers is true." -}}
+{{- end -}}
+{{- end -}}
+mirror: {{ $mirror }}
+caSecretName: {{ $caSecretName | quote }}
+namespaces:
+{{- range $namespaces }}
+  - {{ . | quote }}
+{{- end }}
 {{- end -}}
 
 {{/*

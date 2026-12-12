@@ -1,14 +1,16 @@
 suite: allodium-dataplane-issuer
 templates:
-  - templates/jwks-tls.yaml
   - templates/valkey.yaml
   - templates/idp-ca-configmap.yaml
   - templates/deployment.yaml
   - templates/rbac.yaml
   - templates/ingress.yaml
   - templates/networkpolicies.yaml
+release:
+  name: allodium-dataplane-issuer
+  namespace: tenant-a-issuer
 tests:
-  - it: mounts existingSecret and Valkey TLS CA into the issuer Deployment
+  - it: mounts existingSecret, JWKS TLS and Valkey TLS CA into the issuer Deployment
     template: templates/deployment.yaml
     documentIndex: 0
     set:
@@ -19,11 +21,22 @@ tests:
           path: spec.template.spec.volumes[0].secret.secretName
           value: customer-kms-signing-key
       - equal:
+          path: spec.template.spec.volumes[1].secret.secretName
+          value: issuer-jwks-tls-cert
+      - equal:
           path: spec.template.spec.volumes[5].secret.secretName
-          value: issuer-valkey-tls
+          value: issuer-valkey-tls-cert
       - equal:
           path: spec.template.spec.volumes[5].secret.items[0].key
           value: ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_VALKEY_PASSWORD
+            valueFrom:
+              secretKeyRef:
+                name: issuer-valkey-password
+                key: password
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -241,88 +254,85 @@ tests:
           value: 1
         documentIndex: 0
 
-  - it: renders dedicated single-replica TLS 1.3 Valkey with AOF persistence on a ReadWriteOnce PVC
+  - it: renders dedicated single-replica TLS 1.3 Valkey with AOF persistence on a ReadWriteOnce PVC and no render-time Secrets
     template: templates/valkey.yaml
     asserts:
       - hasDocuments:
-          count: 5
-      - isKind:
-          of: Secret
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer-valkey
-        documentIndex: 0
-      - isKind:
-          of: Secret
-        documentIndex: 1
-      - equal:
-          path: metadata.name
-          value: issuer-valkey-tls
-        documentIndex: 1
+          count: 3
       - isKind:
           of: PersistentVolumeClaim
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: issuer-valkey-data
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: spec.accessModes[0]
           value: ReadWriteOnce
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: spec.resources.requests.storage
           value: 1Gi
-        documentIndex: 2
+        documentIndex: 0
       - isNull:
           path: spec.storageClassName
-        documentIndex: 2
+        documentIndex: 0
       - isKind:
           of: Deployment
-        documentIndex: 3
+        documentIndex: 1
       - equal:
           path: spec.replicas
           value: 1
-        documentIndex: 3
+        documentIndex: 1
       - equal:
           path: spec.strategy.type
           value: Recreate
-        documentIndex: 3
+        documentIndex: 1
+      - isNull:
+          path: spec.template.metadata.annotations
+        documentIndex: 1
       - contains:
           path: spec.template.spec.containers[0].args
           content: "TLSv1.3"
-        documentIndex: 3
+        documentIndex: 1
       - contains:
           path: spec.template.spec.containers[0].args
           content: "noeviction"
-        documentIndex: 3
+        documentIndex: 1
       - contains:
           path: spec.template.spec.containers[0].args
           content: "yes"
-        documentIndex: 3
+        documentIndex: 1
       - contains:
           path: spec.template.spec.containers[0].args
           content: "always"
-        documentIndex: 3
+        documentIndex: 1
       - equal:
           path: spec.template.spec.volumes[0].persistentVolumeClaim.claimName
           value: issuer-valkey-data
-        documentIndex: 3
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.volumes[1].secret.secretName
+          value: issuer-valkey-password
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.volumes[2].secret.secretName
+          value: issuer-valkey-tls-cert
+        documentIndex: 1
       - isKind:
           of: Service
-        documentIndex: 4
+        documentIndex: 2
       - equal:
           path: metadata.name
           value: issuer-valkey
-        documentIndex: 4
+        documentIndex: 2
 
   - it: sets custom storageClassName and size on the Valkey PVC when configured
     template: templates/valkey.yaml
     set:
       valkey.persistence.storageClassName: cinder-csi
       valkey.persistence.size: 2Gi
-    documentIndex: 2
+    documentIndex: 0
     asserts:
       - isKind:
           of: PersistentVolumeClaim
@@ -339,68 +349,33 @@ tests:
       valkey.persistence.enabled: false
     asserts:
       - hasDocuments:
-          count: 4
+          count: 2
       - isKind:
           of: Deployment
-        documentIndex: 2
+        documentIndex: 0
       - contains:
           path: spec.template.spec.containers[0].args
           content: "no"
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: spec.template.spec.volumes[0].emptyDir.sizeLimit
           value: 64Mi
-        documentIndex: 2
+        documentIndex: 0
 
-  - it: omits generated Valkey password Secret when valkey.existingSecret is set
+  - it: mounts external Valkey password Secret when valkey.existingSecret is set
     template: templates/valkey.yaml
     set:
       valkey.existingSecret: external-valkey-pass
     asserts:
       - hasDocuments:
-          count: 4
+          count: 3
       - equal:
-          path: metadata.name
-          value: issuer-valkey-tls
-        documentIndex: 0
-
-  - it: publishes private-CA TLS Secret and public-only ca.crt ConfigMap together
-    template: templates/jwks-tls.yaml
-    asserts:
-      - hasDocuments:
-          count: 2
-      - isKind:
-          of: Secret
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer-jwks-tls
-        documentIndex: 0
-      - exists:
-          path: metadata.annotations["allodium.co/not-after"]
-        documentIndex: 0
-      - exists:
-          path: data["ca.crt"]
-        documentIndex: 0
-      - exists:
-          path: data["tls.crt"]
-        documentIndex: 0
-      - exists:
-          path: data["tls.key"]
-        documentIndex: 0
-      - isKind:
-          of: ConfigMap
+          path: spec.template.spec.volumes[1].secret.secretName
+          value: external-valkey-pass
         documentIndex: 1
       - equal:
-          path: metadata.name
-          value: issuer-jwks-ca
-        documentIndex: 1
-      - matchRegex:
-          path: data["ca.crt"]
-          pattern: "^-----BEGIN CERTIFICATE-----"
-        documentIndex: 1
-      - isNull:
-          path: data["tls.key"]
+          path: spec.template.spec.volumes[2].secret.secretName
+          value: issuer-valkey-tls-cert
         documentIndex: 1
 
   - it: renders exact-host login.<domain> Ingress routed only to public Service

@@ -276,7 +276,7 @@ spec:
         # pods without exposing anything else in the Secret.
         - name: jwks-tls
           secret:
-            secretName: issuer-jwks-tls
+            secretName: issuer-jwks-tls-cert
             defaultMode: 0444
             items:
               - key: tls.crt
@@ -320,7 +320,7 @@ spec:
         # Public Valkey CA certificate only, never tls.key.
         - name: valkey-ca
           secret:
-            secretName: issuer-valkey-tls
+            secretName: issuer-valkey-tls-cert
             defaultMode: 0444
             items:
               - key: ca.crt

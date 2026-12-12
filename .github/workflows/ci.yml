@@ -327,6 +327,25 @@ jobs:
             done
           done
 
+      - name: Check issuer chart renders deterministically without cluster access
+        run: |
+          set -euo pipefail
+          rend="$(mktemp -d)"
+          issuer_dir=deployments/common/allodium-dataplane-issuer
+          echo "::group::deterministic helm template allodium-dataplane-issuer (defaults)"
+          helm template allodium-dataplane-issuer "$issuer_dir" >"$rend/a.yaml"
+          helm template allodium-dataplane-issuer "$issuer_dir" >"$rend/b.yaml"
+          cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::allodium-dataplane-issuer defaults render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
+          echo "::endgroup::"
+          for f in "$issuer_dir"/ci/*-values.yaml; do
+            [ -f "$f" ] || continue
+            echo "::group::deterministic helm template allodium-dataplane-issuer (ci/$(basename "$f"))"
+            helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$rend/a.yaml"
+            helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$rend/b.yaml"
+            cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::allodium-dataplane-issuer ci/$(basename "$f") render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
+            echo "::endgroup::"
+          done
+
       # The release smoke test's pullability check runs only on a tag; this
       # proves on every PR that it still refuses what it exists to refuse.
       # Each override must render, and the check must then fail on it. Its

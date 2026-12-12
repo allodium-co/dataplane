@@ -171,6 +171,27 @@ run_helm() {
     done
   done
 
+  # The issuer chart must render byte-identically without cluster access (no
+  # lookup, random, or clock calls). Same check as the helm job in ci.yml.
+  local issuer_dir=deployments/common/allodium-dataplane-issuer
+  local det_a="$rend/issuer-det-a.yaml" det_b="$rend/issuer-det-b.yaml"
+  step "deterministic helm template allodium-dataplane-issuer"
+  if helm template allodium-dataplane-issuer "$issuer_dir" >"$det_a" \
+      && helm template allodium-dataplane-issuer "$issuer_dir" >"$det_b"; then
+    cmp -s "$det_a" "$det_b" || fail "deterministic allodium-dataplane-issuer (defaults)"
+  else
+    fail "deterministic helm template allodium-dataplane-issuer (defaults)"
+  fi
+  for f in "$issuer_dir"/ci/*-values.yaml; do
+    [ -f "$f" ] || continue
+    if helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$det_a" \
+        && helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$det_b"; then
+      cmp -s "$det_a" "$det_b" || fail "deterministic allodium-dataplane-issuer (ci/$(basename "$f"))"
+    else
+      fail "deterministic helm template allodium-dataplane-issuer (ci/$(basename "$f"))"
+    fi
+  done
+
   # Each override must render; a render error is not the check refusing it.
   # The expected findings print as plain text, as in ci.yml.
   local compute=deployments/common/allodium-dataplane-compute o

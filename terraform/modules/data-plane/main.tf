@@ -15,16 +15,18 @@ locals {
   # In-cluster data-plane issuer identity and private-CA trust references.
   # Every verifier (gateway, Polaris, Trino + OPA, Spark Envoy, query-log
   # reader) points exclusively at the issuer's internal HTTPS JWKS endpoint and
-  # trusts only the mirrored public issuer-jwks-ca Secret.
-  issuer_url       = "https://login.${var.dataplane_domain}"
-  issuer_jwks_uri  = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/jwks.json"
-  issuer_token_url = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/oauth/token"
+  # trusts only the public issuer-jwks-ca-cert Secret mirrored in-cluster by
+  # the issuer release's pre-install/pre-upgrade hook.
+  issuer_url                 = "https://login.${var.dataplane_domain}"
+  issuer_jwks_uri            = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/jwks.json"
+  issuer_token_url           = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/oauth/token"
+  issuer_jwks_ca_secret_name = "issuer-jwks-ca-cert"
   compute_issuer_jwks_ca_ref = {
-    name = kubernetes_secret.compute_issuer_jwks_ca.metadata[0].name
+    name = local.issuer_jwks_ca_secret_name
     key  = "ca.crt"
   }
   storage_issuer_jwks_ca_ref = {
-    name = kubernetes_secret.storage_issuer_jwks_ca.metadata[0].name
+    name = local.issuer_jwks_ca_secret_name
     key  = "ca.crt"
   }
 
@@ -417,6 +419,10 @@ resource "helm_release" "pl_issuer" {
           retireWait  = var.issuer_signing_key_rotation.retire_wait
         }
       }
+      jwksTls = {
+        caSecretName        = local.issuer_jwks_ca_secret_name
+        mirrorCaToVerifiers = true
+      }
       valkey = {
         persistence = {
           storageClassName = var.storage_class
@@ -471,47 +477,15 @@ resource "helm_release" "pl_issuer" {
     } : {}, var.issuer_image != "" ? { image = var.issuer_image } : {}, length(local.issuer_image_pull_secrets) > 0 ? { imagePullSecrets = local.issuer_image_pull_secrets } : {}))
   ]
 
+  # The issuer's JWKS TLS init hook mirrors the public CA Secret into
+  # pl_compute and pl_storage, so all three namespaces must exist before it
+  # runs.
   depends_on = [
     kubernetes_namespace.pl_issuer,
+    kubernetes_namespace.pl_compute,
+    kubernetes_namespace.pl_storage,
     kubernetes_secret.issuer_image_pull,
   ]
-}
-
-# Public CA certificate only, read from the ConfigMap the issuer chart publishes
-# after generating its internal JWKS private CA in-cluster. Terraform never
-# reads any Secret in issuer_namespace, so zero private keys enter state.
-data "kubernetes_config_map_v1" "issuer_jwks_ca" {
-  metadata {
-    name      = "issuer-jwks-ca"
-    namespace = kubernetes_namespace.pl_issuer.metadata[0].name
-  }
-
-  depends_on = [helm_release.pl_issuer]
-}
-
-# Mirrored public ca.crt for verifiers in compute_namespace (gateway, Polaris,
-# Trino, OPA sidecar, Spark Connect Envoy).
-resource "kubernetes_secret" "compute_issuer_jwks_ca" {
-  metadata {
-    name      = "issuer-jwks-ca"
-    namespace = kubernetes_namespace.pl_compute.metadata[0].name
-  }
-
-  data = {
-    "ca.crt" = data.kubernetes_config_map_v1.issuer_jwks_ca.data["ca.crt"]
-  }
-}
-
-# Mirrored public ca.crt for the query-log reader in storage_namespace.
-resource "kubernetes_secret" "storage_issuer_jwks_ca" {
-  metadata {
-    name      = "issuer-jwks-ca"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
-  }
-
-  data = {
-    "ca.crt" = data.kubernetes_config_map_v1.issuer_jwks_ca.data["ca.crt"]
-  }
 }
 
 # The CA that signed the gateway's *.<dataplane_domain> certificate, when that
@@ -609,13 +583,14 @@ resource "helm_release" "pl_storage" {
 
   # Both namespaces must exist before the storage release's pre-install hook
   # creates the role Secrets and mirrors the three compute-facing ones into
-  # pl_compute. The query-log reader mounts storage_issuer_jwks_ca; installing
-  # before it exists would leave the pod stuck on a failed mount. Its pods pull
-  # with storage_image_pull when that is set, and can't pull before it exists.
+  # pl_compute. The query-log reader mounts the public issuer JWKS CA Secret
+  # mirrored by pl_issuer's hook; installing before pl_issuer completes would
+  # leave the pod stuck on a failed mount. Its pods pull with
+  # storage_image_pull when that is set, and can't pull before it exists.
   depends_on = [
+    helm_release.pl_issuer,
     kubernetes_namespace.pl_storage,
     kubernetes_namespace.pl_compute,
-    kubernetes_secret.storage_issuer_jwks_ca,
     kubernetes_secret.storage_image_pull,
   ]
 }
@@ -1027,14 +1002,15 @@ resource "helm_release" "pl_compute" {
   # would leave those pods stuck on a failed mount. No pod pulling from a
   # mirror can pull before image_pull exists. Spark pods, and the gateway with
   # a retired Spark key, mount spark_object_store_credentials and can't start
-  # before it exists. pl_storage's hooks create and mirror the three compute
-  # Postgres role Secrets before pl_compute starts.
+  # before it exists. pl_issuer's hook creates and mirrors the public JWKS CA
+  # Secret into pl_compute, and pl_storage's hooks create and mirror the three
+  # compute Postgres role Secrets before pl_compute starts.
   depends_on = [
+    helm_release.pl_issuer,
     helm_release.pl_storage,
     kubernetes_secret.agent_token,
     kubernetes_secret.spark_object_store_credentials,
     kubernetes_secret.control_plane_ca,
-    kubernetes_secret.compute_issuer_jwks_ca,
     kubernetes_config_map.tool_gateway_ca,
     kubernetes_secret.image_pull,
   ]

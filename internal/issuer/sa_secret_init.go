@@ -89,6 +89,7 @@ type SecretRecord struct {
 	Name            string
 	Namespace       string
 	ResourceVersion string
+	Type            string
 	Labels          map[string]string
 	Annotations     map[string]string
 	Data            map[string][]byte
@@ -520,6 +521,7 @@ func decodeSecretRecord(r io.Reader, namespace, name string) (SecretRecord, erro
 		Name:            sec.Metadata.Name,
 		Namespace:       sec.Metadata.Namespace,
 		ResourceVersion: sec.Metadata.ResourceVersion,
+		Type:            sec.Type,
 		Labels:          sec.Metadata.Labels,
 		Annotations:     sec.Metadata.Annotations,
 		Data:            data,
@@ -531,6 +533,10 @@ func encodeSecretObject(rec SecretRecord) ([]byte, error) {
 	for k, v := range rec.Data {
 		encoded[k] = base64.StdEncoding.EncodeToString(v)
 	}
+	secretType := rec.Type
+	if secretType == "" {
+		secretType = "Opaque"
+	}
 	return json.Marshal(k8sSecretObject{
 		APIVersion: "v1",
 		Kind:       "Secret",
@@ -541,7 +547,7 @@ func encodeSecretObject(rec SecretRecord) ([]byte, error) {
 			Labels:          rec.Labels,
 			Annotations:     rec.Annotations,
 		},
-		Type: "Opaque",
+		Type: secretType,
 		Data: encoded,
 	})
 }
@@ -586,6 +592,26 @@ func (c *KubeSecretsClient) UpdateSecret(ctx context.Context, rec SecretRecord) 
 	default:
 		return SecretRecord{}, fmt.Errorf("issuer: update secret %s/%s: HTTP %d", rec.Namespace, rec.Name, resp.StatusCode)
 	}
+}
+
+func (c *KubeSecretsClient) PatchSecretData(ctx context.Context, namespace, name string, data map[string][]byte) error {
+	encoded := make(map[string]string, len(data))
+	for k, v := range data {
+		encoded[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	body, err := json.Marshal(map[string]any{"data": encoded})
+	if err != nil {
+		return fmt.Errorf("issuer: encode secret patch %s/%s: %w", namespace, name, err)
+	}
+	resp, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/strategic-merge-patch+json", body)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("issuer: patch secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	}
+	return nil
 }
 
 func (c *KubeSecretsClient) secretsCollectionURL(namespace string) string {
