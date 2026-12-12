@@ -531,6 +531,14 @@ tests:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'identity-sync-credential'
         documentIndex: 3
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: '\$SEC_URL\?pretty=false'
+        documentIndex: 3
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'refusing to overwrite'
+        documentIndex: 3
 
   - it: renders no catalog-credentials hook Job when catalogCredentials.create is false
     template: templates/catalog-credentials-secret.yaml
