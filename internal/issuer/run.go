@@ -29,6 +29,7 @@ const (
 	defaultPublicAddr     = ":8080"
 	defaultJWKSAddr       = ":8443"
 	defaultHealthAddr     = ":8081"
+	defaultAdminAddr      = "127.0.0.1:8082"
 	defaultReloadInterval = 15 * time.Second
 	defaultArmInterval    = 5 * time.Second
 	replayKeyPrefix       = "issuer:dpop:"
@@ -63,6 +64,13 @@ type Config struct {
 	PublicAddr          string
 	JWKSAddr            string
 	HealthAddr          string
+	AdminAddr           string
+	Namespace           string
+	PodName             string
+	K8sAPIServer        string
+	K8sCAFile           string
+	K8sTokenFile        string
+	EventRecorder       EventRecorder
 	ReloadInterval      time.Duration
 	ValkeyAddr          string
 	ValkeyPassword      string
@@ -77,6 +85,7 @@ type Config struct {
 }
 
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
+	apiServer, _ := inClusterAPIServer(getenv)
 	cfg := Config{
 		IssuerURL:           strings.TrimSpace(getenv("ISSUER_URL")),
 		WorkspaceOrigin:     strings.TrimSpace(getenv("ISSUER_WORKSPACE_ORIGIN")),
@@ -91,6 +100,12 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		PublicAddr:          envOrDefault(getenv, "ISSUER_PUBLIC_ADDR", defaultPublicAddr),
 		JWKSAddr:            envOrDefault(getenv, "ISSUER_JWKS_ADDR", defaultJWKSAddr),
 		HealthAddr:          envOrDefault(getenv, "ISSUER_HEALTH_ADDR", defaultHealthAddr),
+		AdminAddr:           envOrDefault(getenv, "ISSUER_ADMIN_ADDR", defaultAdminAddr),
+		Namespace:           strings.TrimSpace(getenv("ISSUER_NAMESPACE")),
+		PodName:             strings.TrimSpace(getenv("ISSUER_POD_NAME")),
+		K8sAPIServer:        apiServer,
+		K8sCAFile:           strings.TrimSpace(getenv("ISSUER_K8S_CA_FILE")),
+		K8sTokenFile:        strings.TrimSpace(getenv("ISSUER_K8S_TOKEN_FILE")),
 		ReloadInterval:      defaultReloadInterval,
 		ValkeyAddr:          strings.TrimSpace(getenv("ISSUER_VALKEY_ADDR")),
 		ValkeyPassword:      getenv("ISSUER_VALKEY_PASSWORD"),
@@ -188,6 +203,9 @@ func validateConfig(cfg Config) error {
 	}
 	if err := validateKernelOAuthConfig(cfg.ToolsDomain, cfg.InternalTokenURL); err != nil {
 		return err
+	}
+	if cfg.AdminAddr != "" && !isLoopbackListenAddr(cfg.AdminAddr) {
+		return fmt.Errorf("issuer: ISSUER_ADMIN_ADDR %q must bind a loopback address", cfg.AdminAddr)
 	}
 	if err := cfg.IdP.Validate(); err != nil {
 		return err
@@ -295,12 +313,15 @@ type Runtime struct {
 	PublicAddr             string
 	JWKSAddr               string
 	HealthAddr             string
+	AdminAddr              string
 	publicLn               net.Listener
 	jwksLn                 net.Listener
 	healthLn               net.Listener
+	adminLn                net.Listener
 	publicServer           *http.Server
 	jwksServer             *http.Server
 	healthServer           *http.Server
+	adminServer            *http.Server
 	mappingReloader        mappingReloader
 	serviceAccountReloader serviceAccountReloader
 	reloadEvery            time.Duration
@@ -383,7 +404,7 @@ func initRuntimeServices(
 	logger *slog.Logger,
 ) (*Runtime, error) {
 	sessionStore, replayStore := buildValkeyStores(cfg)
-	oauthSvc, err := buildOAuthService(cfg, ring, mapping, sessionStore, replayStore, logger)
+	oauthSvc, err := buildOAuthService(cfg, ring, mapping, metrics, sessionStore, replayStore, logger)
 	if err != nil {
 		closeStores(sessionStore, replayStore)
 		return nil, err
@@ -453,17 +474,19 @@ func buildOAuthService(
 	cfg Config,
 	ring *signing.FileKeyRing,
 	mapping MappingStore,
+	metrics *Metrics,
 	sessionStore *SessionStore,
 	replayStore *replay.Store,
 	logger *slog.Logger,
 ) (*OAuthService, error) {
-	if !cfg.IdP.Enabled() {
+	if !oauthServiceEnabled(cfg, sessionStore, replayStore) {
 		return nil, nil
 	}
-	upstream, err := NewUpstreamOIDCClient(cfg.IdP, cfg.Now)
+	upstream, err := buildUpstreamClient(cfg)
 	if err != nil {
 		return nil, err
 	}
+	auditor := NewBreakGlassAuditor(logger, metrics, resolveEventRecorder(cfg))
 	return NewOAuthService(OAuthConfig{
 		IssuerURL:        cfg.IssuerURL,
 		WorkspaceOrigin:  cfg.WorkspaceOrigin,
@@ -473,7 +496,38 @@ func buildOAuthService(
 		ProofMaxAge:      cfg.ProofMaxAge,
 		ProofMaxFuture:   cfg.ProofMaxFuture,
 		ProofsPerSubject: cfg.ProofsPerSubject,
+		Auditor:          auditor,
 	}, ring, mapping, sessionStore, replayStore, upstream, cfg.Now, logger)
+}
+
+func oauthServiceEnabled(cfg Config, sessionStore *SessionStore, replayStore *replay.Store) bool {
+	if cfg.IdP.Enabled() {
+		return true
+	}
+	return sessionStore != nil && replayStore != nil && tokenclaims.ValidAudience(tokenclaims.Audience(cfg.WorkspaceID))
+}
+
+func buildUpstreamClient(cfg Config) (UpstreamAuthenticator, error) {
+	if !cfg.IdP.Enabled() {
+		return nil, nil
+	}
+	return NewUpstreamOIDCClient(cfg.IdP, cfg.Now)
+}
+
+func resolveEventRecorder(cfg Config) EventRecorder {
+	if cfg.EventRecorder != nil {
+		return cfg.EventRecorder
+	}
+	if cfg.K8sAPIServer == "" || cfg.Namespace == "" {
+		return nil
+	}
+	return NewK8sEventRecorder(K8sEventConfig{
+		APIServer: cfg.K8sAPIServer,
+		CAFile:    cfg.K8sCAFile,
+		TokenFile: cfg.K8sTokenFile,
+		Namespace: cfg.Namespace,
+		PodName:   cfg.PodName,
+	}, cfg.Now)
 }
 
 func loadRing(cfg Config, metrics *Metrics, logger *slog.Logger) (*signing.FileKeyRing, error) {
@@ -509,7 +563,11 @@ func bindRuntime(
 	machineSvc *MachineTokenService,
 	logger *slog.Logger,
 ) (*Runtime, error) {
-	pubLn, jwksLn, healthLn, err := listenAll(ctx, cfg.PublicAddr, cfg.JWKSAddr, cfg.HealthAddr)
+	adminAddr := cfg.AdminAddr
+	if adminAddr == "" {
+		adminAddr = "127.0.0.1:0"
+	}
+	pubLn, jwksLn, healthLn, adminLn, err := listenAll(ctx, cfg.PublicAddr, cfg.JWKSAddr, cfg.HealthAddr, adminAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -534,9 +592,11 @@ func bindRuntime(
 		PublicAddr:             pubLn.Addr().String(),
 		JWKSAddr:               jwksLn.Addr().String(),
 		HealthAddr:             healthLn.Addr().String(),
+		AdminAddr:              adminLn.Addr().String(),
 		publicLn:               pubLn,
 		jwksLn:                 jwksLn,
 		healthLn:               healthLn,
+		adminLn:                adminLn,
 		mappingReloader:        mapReloader,
 		serviceAccountReloader: saReloader,
 		publicServer: &http.Server{
@@ -559,6 +619,10 @@ func bindRuntime(
 			Handler:           NewHealthHandler(ready, metrics),
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
+		adminServer: &http.Server{
+			Handler:           NewAdminHandler(oauthSvc),
+			ReadHeaderTimeout: readHeaderTimeout,
+		},
 		reloadEvery: cfg.ReloadInterval,
 		replayTTL:   oauthCfg.ProofMaxAge + oauthCfg.ProofMaxFuture,
 		logger:      logger,
@@ -579,24 +643,29 @@ func buildReadyFunc(ring *signing.FileKeyRing, reloader *CertReloader, sessionSt
 	}
 }
 
-func listenAll(ctx context.Context, pubAddr, jwksAddr, healthAddr string) (pub, jwks, health net.Listener, err error) {
+func listenAll(ctx context.Context, pubAddr, jwksAddr, healthAddr, adminAddr string) (pub, jwks, health, admin net.Listener, err error) {
+	specs := []struct {
+		name string
+		addr string
+	}{
+		{"public", pubAddr},
+		{"jwks", jwksAddr},
+		{"health", healthAddr},
+		{"admin", adminAddr},
+	}
 	var lc net.ListenConfig
-	pub, err = lc.Listen(ctx, "tcp", pubAddr)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("issuer: listen public: %w", err)
+	lns := make([]net.Listener, 0, len(specs))
+	for _, s := range specs {
+		ln, lErr := lc.Listen(ctx, "tcp", s.addr)
+		if lErr != nil {
+			for _, open := range lns {
+				_ = open.Close()
+			}
+			return nil, nil, nil, nil, fmt.Errorf("issuer: listen %s: %w", s.name, lErr)
+		}
+		lns = append(lns, ln)
 	}
-	jwks, err = lc.Listen(ctx, "tcp", jwksAddr)
-	if err != nil {
-		_ = pub.Close()
-		return nil, nil, nil, fmt.Errorf("issuer: listen jwks: %w", err)
-	}
-	health, err = lc.Listen(ctx, "tcp", healthAddr)
-	if err != nil {
-		_ = pub.Close()
-		_ = jwks.Close()
-		return nil, nil, nil, fmt.Errorf("issuer: listen health: %w", err)
-	}
-	return pub, jwks, health, nil
+	return lns[0], lns[1], lns[2], lns[3], nil
 }
 
 func (rt *Runtime) Serve(ctx context.Context) error {
@@ -605,12 +674,14 @@ func (rt *Runtime) Serve(ctx context.Context) error {
 		"public_addr", rt.PublicAddr,
 		"jwks_addr", rt.JWKSAddr,
 		"health_addr", rt.HealthAddr,
+		"admin_addr", rt.AdminAddr,
 		"active_kid", rt.KeyRing.KeyID(),
 	)
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error { return serveHTTP(gctx, rt.publicServer, rt.publicLn, false) })
 	g.Go(func() error { return serveHTTP(gctx, rt.jwksServer, rt.jwksLn, true) })
 	g.Go(func() error { return serveHTTP(gctx, rt.healthServer, rt.healthLn, false) })
+	g.Go(func() error { return serveHTTP(gctx, rt.adminServer, rt.adminLn, false) })
 	g.Go(func() error {
 		rt.reloadLoop(gctx)
 		return nil
@@ -705,13 +776,6 @@ func (rt *Runtime) reloadOnce() {
 			rt.logger.Error("issuer: service accounts reload failed", "err", err)
 		}
 	}
-}
-
-func RunCLI(ctx context.Context, args []string, getenv func(string) string) int {
-	if len(args) > 0 && args[0] == "init-service-accounts" {
-		return InitServiceAccountsMain(ctx, args[1:], getenv)
-	}
-	return Main(ctx, getenv)
 }
 
 func Main(ctx context.Context, getenv func(string) string) int {

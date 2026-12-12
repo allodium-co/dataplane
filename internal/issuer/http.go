@@ -84,6 +84,7 @@ func registerOAuthRoutes(mux *http.ServeMux, oauth *OAuthService) {
 		mux.HandleFunc(PathAuthorize, oauth.HandleAuthorize)
 		mux.HandleFunc(PathOIDCCallback, oauth.HandleOIDCCallback)
 		mux.HandleFunc(PathToken, oauth.HandleToken)
+		mux.HandleFunc(PathBreakGlass, oauth.HandleBreakGlass)
 		return
 	}
 	unconfigured := func(w http.ResponseWriter, _ *http.Request) {
@@ -93,6 +94,7 @@ func registerOAuthRoutes(mux *http.ServeMux, oauth *OAuthService) {
 	mux.HandleFunc(PathAuthorize, unconfigured)
 	mux.HandleFunc(PathOIDCCallback, unconfigured)
 	mux.HandleFunc(PathToken, unconfigured)
+	mux.HandleFunc(PathBreakGlass, unconfigured)
 }
 
 func securityHeaders(next http.Handler) http.Handler {

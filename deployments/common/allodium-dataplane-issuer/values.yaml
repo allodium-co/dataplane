@@ -155,8 +155,9 @@ networkPolicy:
     ports:
       - 53
   # Kubernetes API server endpoints the issuer (for TokenReview on
-  # /internal/machine-token) and the pre-install/pre-upgrade service-accounts
-  # initializer Job may reach. Empty renders no API-server egress rule.
+  # /internal/machine-token and break-glass Warning Events in this namespace)
+  # and the pre-install/pre-upgrade service-accounts initializer Job may reach.
+  # Empty renders no API-server egress rule.
   apiServer:
     cidrs: []
     ports:

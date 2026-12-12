@@ -130,6 +130,18 @@ spec:
               value: ":8443"
             - name: ISSUER_HEALTH_ADDR
               value: ":8081"
+            - name: ISSUER_ADMIN_ADDR
+              value: "127.0.0.1:8082"
+            - name: ISSUER_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.namespace
+            - name: ISSUER_POD_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.name
             - name: ISSUER_KEY_RELOAD_INTERVAL
               value: {{ .Values.keyReloadInterval | default "15s" | quote }}
             - name: ISSUER_VALKEY_ADDR
@@ -267,7 +279,9 @@ spec:
           secret:
             secretName: issuer-service-accounts
             defaultMode: 0444
-        # Projected API credential for TokenReview on /internal/machine-token.
+        # Projected API credential (1-hour expiry, rotated in place by kubelet)
+        # for TokenReview on /internal/machine-token and break-glass Warning
+        # Events in this namespace.
         - name: kube-api-access
           projected:
             defaultMode: 0444

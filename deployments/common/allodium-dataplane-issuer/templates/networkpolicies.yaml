@@ -234,7 +234,8 @@ spec:
 {{- if $apiCidrs }}
 ---
 # 9. Allow issuer pods (never Valkey) to reach the Kubernetes API server for
-#    TokenReview on /internal/machine-token.
+#    TokenReview on /internal/machine-token and break-glass Warning Events in
+#    this namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
