@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/allodium-co/contract/agentpb"
@@ -53,7 +55,10 @@ type session struct {
 
 	// sendDone closes when sendLoop returns, so recvLoop can wait for it
 	// before returning — nothing calls stream.Send after that.
-	sendDone chan struct{}
+	sendDone    chan struct{}
+	confirmOnce sync.Once
+	confirmed   atomic.Bool
+	onConfirmed func()
 }
 
 // newSession builds the per-connection state for one open stream. ctx is
@@ -218,17 +223,40 @@ func (s *session) sendHeartbeat() error {
 	return nil
 }
 
-// recvLoop reads frames off the stream until Recv errors (disconnect),
-// handing each to dispatch. On exit it cancels streamCtx and waits for
-// sendLoop to finish, so nothing calls stream.Send after this returns.
+func (s *session) startConfirm(delay time.Duration, onConfirmed func()) func() {
+	s.onConfirmed = onConfirmed
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-s.streamCtx.Done():
+		case <-timer.C:
+			s.confirm()
+		}
+	}()
+	return func() { <-done }
+}
+
+func (s *session) confirm() {
+	s.confirmOnce.Do(func() {
+		s.confirmed.Store(true)
+		if s.onConfirmed != nil {
+			s.onConfirmed()
+		}
+	})
+}
+
 func (s *session) recvLoop() error {
 	for {
 		msg, err := s.stream.Recv()
 		if err != nil {
-			s.cancel() // stop the sender + reporters
+			s.cancel()
 			<-s.sendDone
 			return err
 		}
+		s.confirm()
 		s.dispatch(msg)
 	}
 }

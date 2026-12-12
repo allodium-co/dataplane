@@ -27,9 +27,10 @@ const (
 	// statusReportInterval is how often the agent forwards the observed ClusterSpec
 	// status up to the control plane (in addition to an immediate report on connect).
 	statusReportInterval = 15 * time.Second
-	initialBackoff       = 1 * time.Second
-	maxBackoff           = 5 * time.Minute
-	healthySession       = 10 * time.Second
+	initialBackoff        = 1 * time.Second
+	maxBackoff            = 5 * time.Minute
+	healthySession        = 10 * time.Second
+	connectedConfirmDelay = 100 * time.Millisecond
 )
 
 type Connector struct {
@@ -59,6 +60,7 @@ type Connector struct {
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
 	healthySession time.Duration
+	confirmDelay   time.Duration
 
 	// runOnceFn is the per-connection session Run drives in its retry loop.
 	// Defaulted in New to c.runOnce; an unexported test seam (ALL-164) so
@@ -118,6 +120,7 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 		initialBackoff:  initialBackoff,
 		maxBackoff:      maxBackoff,
 		healthySession:  healthySession,
+		confirmDelay:    connectedConfirmDelay,
 		now:             time.Now,
 	}
 	// Guard against a typed-nil interface (e.g. a nil *Buffer) reading as non-nil.
@@ -340,15 +343,19 @@ func (c *Connector) runOnce(ctx context.Context) (time.Time, error) {
 
 	slog.Info("connector: stream opened", "agent_id", c.agentID, "control_plane", c.controlPlaneURL, "tls", c.useTLS)
 	opened := c.now()
-	c.markConnected(opened)
-	defer c.markDisconnected()
 
 	sess := c.newSession(ctx, stream)
 	defer sess.cancel()
 
+	waitConfirm := sess.startConfirm(c.confirmDelay, func() { c.markConnected(c.now()) })
 	sess.startUsageDrain()
 	sess.startStatusReporter()
 	go sess.sendLoop()
 
-	return opened, sess.recvLoop()
+	err = sess.recvLoop()
+	waitConfirm()
+	if sess.confirmed.Load() {
+		c.markDisconnected()
+	}
+	return opened, err
 }

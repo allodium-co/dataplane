@@ -872,3 +872,43 @@ func TestConnectorMetricsTrackConnectivityAndReconnects(t *testing.T) {
 		}
 	}
 }
+
+func TestRunOnceImmediateRejectionDoesNotOverwriteLastConnected(t *testing.T) {
+	var lc net.ListenConfig
+	lis, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	desc := grpc.ServiceDesc{
+		ServiceName: "agent.v1.AgentService",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName: "StreamCommands",
+			Handler: func(_ any, _ grpc.ServerStream) error {
+				return status.Error(codes.Unavailable, "503 Service Temporarily Unavailable")
+			},
+			ServerStreams: true,
+			ClientStreams: true,
+		}},
+	}
+	srv := grpc.NewServer()
+	srv.RegisterService(&desc, nil)
+	go func() { _ = srv.Serve(lis) }()
+	defer srv.Stop()
+
+	c := New(lis.Addr().String(), "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	prior := time.Unix(1_750_000_000, 0).UTC()
+	c.lastConnectedUnix.Store(prior.Unix())
+	c.now = func() time.Time { return prior.Add(10 * time.Minute) }
+
+	_, err = c.runOnce(context.Background())
+	if err == nil {
+		t.Fatal("runOnce against rejecting server returned nil error")
+	}
+	if c.IsConnected() {
+		t.Fatal("IsConnected = true after rejected stream")
+	}
+	if got := c.LastConnected(); !got.Equal(prior) {
+		t.Fatalf("LastConnected = %v, want preserved %v", got, prior)
+	}
+}
