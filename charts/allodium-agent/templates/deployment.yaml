@@ -349,12 +349,25 @@ spec:
               value: {{ .Values.usage.region | quote }}
             - name: USAGE_BUFFER_PATH
               value: {{ printf "%s/usage.db" .Values.usage.persistence.mountPath | quote }}
+          # /healthz checks the agent process and its own loops, never
+          # control-plane connectivity, so a control-plane outage does not
+          # restart the pod.
           livenessProbe:
             httpGet:
               path: /healthz
               port: health
             initialDelaySeconds: 15
             periodSeconds: 20
+            failureThreshold: 3
+          # /readyz reports whether the control-plane stream is connected.
+          # allodium-agent-xds publishes not-ready addresses so gateway Envoys
+          # keep receiving local routes while the control plane is unreachable.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
             failureThreshold: 3
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

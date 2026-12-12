@@ -51,7 +51,10 @@ type Connector struct {
 	usage       UsageDrainer
 	applier     DesiredApplier
 	reporter    StatusReporter
-	connected   atomic.Bool
+	connected         atomic.Bool
+	lastConnectedUnix atomic.Int64
+	reconnectAttempts atomic.Uint64
+	now               func() time.Time
 
 	initialBackoff time.Duration
 	maxBackoff     time.Duration
@@ -115,6 +118,7 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 		initialBackoff:  initialBackoff,
 		maxBackoff:      maxBackoff,
 		healthySession:  healthySession,
+		now:             time.Now,
 	}
 	// Guard against a typed-nil interface (e.g. a nil *Buffer) reading as non-nil.
 	if usage != nil {
@@ -126,6 +130,47 @@ func New(controlPlaneURL, agentID, workspaceID, enrollmentToken, agentVersion st
 
 func (c *Connector) IsConnected() bool { return c.connected.Load() }
 
+func (c *Connector) LastConnected() time.Time {
+	sec := c.lastConnectedUnix.Load()
+	if sec == 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0)
+}
+
+func (c *Connector) ReconnectAttempts() uint64 { return c.reconnectAttempts.Load() }
+
+func (c *Connector) WriteMetrics(w io.Writer) {
+	connected := 0
+	if c.connected.Load() {
+		connected = 1
+	}
+	_, _ = fmt.Fprintf(w,
+		"# HELP allodium_agent_control_plane_connected Whether the agent is currently connected to the control plane (1 connected, 0 disconnected).\n"+
+			"# TYPE allodium_agent_control_plane_connected gauge\n"+
+			"allodium_agent_control_plane_connected %d\n"+
+			"# HELP allodium_agent_control_plane_last_connected_timestamp_seconds Unix timestamp when the agent was last connected to the control plane, or 0 if never connected.\n"+
+			"# TYPE allodium_agent_control_plane_last_connected_timestamp_seconds gauge\n"+
+			"allodium_agent_control_plane_last_connected_timestamp_seconds %d\n"+
+			"# HELP allodium_agent_control_plane_reconnect_attempts_total Number of control-plane reconnect attempts after the initial attempt.\n"+
+			"# TYPE allodium_agent_control_plane_reconnect_attempts_total counter\n"+
+			"allodium_agent_control_plane_reconnect_attempts_total %d\n",
+		connected,
+		c.lastConnectedUnix.Load(),
+		c.reconnectAttempts.Load(),
+	)
+}
+
+func (c *Connector) markConnected(at time.Time) {
+	c.lastConnectedUnix.Store(at.Unix())
+	c.connected.Store(true)
+}
+
+func (c *Connector) markDisconnected() {
+	c.lastConnectedUnix.Store(c.now().Unix())
+	c.connected.Store(false)
+}
+
 func (c *Connector) Run(ctx context.Context) {
 	var backoff time.Duration
 	for {
@@ -133,7 +178,7 @@ func (c *Connector) Run(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		backoff = c.nextBackoff(backoff, sessionSince(opened))
+		backoff = c.nextBackoff(backoff, c.sessionSince(opened))
 		wait := jitter(backoff)
 		logRunOnceExit(err, wait)
 		select {
@@ -141,6 +186,7 @@ func (c *Connector) Run(ctx context.Context) {
 			return
 		case <-time.After(wait):
 		}
+		c.reconnectAttempts.Add(1)
 	}
 }
 
@@ -151,11 +197,11 @@ func (c *Connector) nextBackoff(previous, session time.Duration) time.Duration {
 	return max(c.initialBackoff, min(previous*2, c.maxBackoff))
 }
 
-func sessionSince(opened time.Time) time.Duration {
+func (c *Connector) sessionSince(opened time.Time) time.Duration {
 	if opened.IsZero() {
 		return 0
 	}
-	return time.Since(opened)
+	return c.now().Sub(opened)
 }
 
 func jitter(backoff time.Duration) time.Duration {
@@ -293,9 +339,9 @@ func (c *Connector) runOnce(ctx context.Context) (time.Time, error) {
 	}
 
 	slog.Info("connector: stream opened", "agent_id", c.agentID, "control_plane", c.controlPlaneURL, "tls", c.useTLS)
-	opened := time.Now()
-	c.connected.Store(true)
-	defer c.connected.Store(false)
+	opened := c.now()
+	c.markConnected(opened)
+	defer c.markDisconnected()
 
 	sess := c.newSession(ctx, stream)
 	defer sess.cancel()
