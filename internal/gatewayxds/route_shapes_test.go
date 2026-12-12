@@ -33,7 +33,7 @@ const (
 // default.
 func renderEveryShape(t *testing.T) domain.GatewayRoutes {
 	t.Helper()
-	out, err := domain.RenderGatewayRoutes(testDomain, testOrigin,
+	out, err := domain.RenderGatewayRoutes(domain.GatewayDomains{Dataplane: testDomain, Tools: testDomain}, testOrigin,
 		[]domain.WarehouseUpstream{{ID: whA, Host: "trino-0a1b2c3d.compute.svc.cluster.local", Port: 8080}},
 		domain.GatewayServices{
 			Catalog:  &domain.CatalogUpstream{Host: "polaris.compute.svc.cluster.local", Port: 8181},

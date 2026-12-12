@@ -53,6 +53,23 @@
 {{- if and $secretName (or (gt (len $secretName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $secretName))) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.tls.secretName %q is not a valid Kubernetes Secret name: use lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters." $secretName) }}
 {{- end }}
+{{- /*
+  A separate certificate for *.<toolsDomain>. It accompanies an existing
+  Secret for *.<domain>; with cert-manager the one Certificate covers both
+  domains, so there is no second Secret to name.
+*/}}
+{{- $toolsSecretName := $tls.toolsSecretName | default "" }}
+{{- if $toolsSecretName }}
+{{- if $issuerName }}
+{{- fail "allodium-dataplane-compute: gateway.tls.toolsSecretName and gateway.tls.certManager.issuerName are both set. With cert-manager, the one certificate it issues covers both *.<gateway.domain> and *.<gateway.toolsDomain>; unset gateway.tls.toolsSecretName, or replace the issuer with existing Secrets in gateway.tls.secretName and gateway.tls.toolsSecretName." }}
+{{- end }}
+{{- if not $secretName }}
+{{- fail "allodium-dataplane-compute: gateway.tls.toolsSecretName is set but gateway.tls.secretName is empty. A separate tools certificate accompanies an existing Secret for *.<gateway.domain>: set gateway.tls.secretName too." }}
+{{- end }}
+{{- if or (gt (len $toolsSecretName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $toolsSecretName)) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.tls.toolsSecretName %q is not a valid Kubernetes Secret name: use lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters." $toolsSecretName) }}
+{{- end }}
+{{- end }}
 {{- if not (or $secretName $issuerName) }}
 {{- fail "allodium-dataplane-compute: gateway.domain is set but no TLS certificate source is configured. TLS is mandatory: set gateway.tls.secretName to an existing kubernetes.io/tls Secret holding a certificate for *.<gateway.domain>, or gateway.tls.certManager.issuerName to a cert-manager issuer." }}
 {{- end }}
@@ -60,6 +77,42 @@
 {{- $issuerKind := $certManager.issuerKind | default "ClusterIssuer" }}
 {{- if not (has $issuerKind (list "Issuer" "ClusterIssuer")) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.tls.certManager.issuerKind %q must be Issuer or ClusterIssuer." $issuerKind) }}
+{{- end }}
+{{- end }}
+
+{{- /*
+  The tools domain serves the tool hosts (t-<sid>, k-<sid>, tools-callback),
+  whose pages run JavaScript from user content. Sign-in is served under
+  gateway.domain, so the tools domain must be a different registrable domain,
+  or equal to gateway.domain to opt out. A strict subdomain or parent of
+  gateway.domain is always the same site; siblings under one registrable
+  domain are too, but telling them apart needs the public suffix list, so
+  the message names the rule.
+*/}}
+{{- $toolsDomain := $gw.toolsDomain | default "" }}
+{{- if $toolsDomain }}
+{{- if or (gt (len $toolsDomain) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $toolsDomain)) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.toolsDomain %q is not a valid parent domain. Use a lowercase DNS name of at least two labels (e.g. acme-tools.example), with no wildcard, scheme, port, path or trailing dot — tools are served at t-<session>.<gateway.toolsDomain>." $toolsDomain) }}
+{{- end }}
+{{- if and (ne $toolsDomain $domain) (or (hasSuffix (printf ".%s" $domain) $toolsDomain) (hasSuffix (printf ".%s" $toolsDomain) $domain)) }}
+{{- fail (printf "allodium-dataplane-compute: gateway.toolsDomain %q is a subdomain or parent of gateway.domain %q. Tool pages run JavaScript from user content, and under the same registrable domain that JavaScript is on the same site as sign-in at login.<gateway.domain>. Set gateway.toolsDomain to a different registrable domain (e.g. acme-tools.example for lakehouse.acme.example), or to gateway.domain itself to opt out." $toolsDomain $domain) }}
+{{- end }}
+{{- end }}
+{{- $effectiveTools := $toolsDomain | default $domain }}
+{{- /*
+  The agent serves the tool routes under its own toolsDomain, falling back to
+  its gatewayDomain. Helm can't hand gateway.toolsDomain to the subchart, so
+  every caller sets both, and a mismatch leaves every tool request unrouted:
+  the Ingress serves one domain while the agent routes the other. A
+  mismatched allodium-agent.gatewayDomain fails the gateway's own templates
+  with its own message, so it is not reported again here.
+*/}}
+{{- $agent := index .Values "allodium-agent" | default dict }}
+{{- $agentGatewayDomain := $agent.gatewayDomain | default "" }}
+{{- if and $agent.enabled (eq $agentGatewayDomain $domain) }}
+{{- $agentTools := $agent.toolsDomain | default $agentGatewayDomain }}
+{{- if ne $agentTools $effectiveTools }}
+{{- fail (printf "allodium-dataplane-compute: the agent serves tools under %q (allodium-agent.toolsDomain %q, or allodium-agent.gatewayDomain when empty) but the Ingress serves them under %q (gateway.toolsDomain %q, or gateway.domain when empty). A mismatch leaves every tool request unrouted. Set allodium-agent.toolsDomain to the same value as gateway.toolsDomain." $agentTools ($agent.toolsDomain | default "") $effectiveTools $toolsDomain) }}
 {{- end }}
 {{- end }}
 

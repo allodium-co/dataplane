@@ -178,6 +178,10 @@ fi
 if [ "$action" = apply ]; then
   domain="$(tfvar dataplane_domain)"
   [ -n "$domain" ] || die "dataplane_domain not found in $tfvars"
+  # Absent until the control plane issues a tools domain; the harness then
+  # serves tool sessions under dataplane_domain, which the certificate
+  # already covers.
+  tools_domain="$(tfvar tools_domain)"
 
   # Public certificates only: never tls.key, never mkcert's rootCA-key.pem.
   gateway_cert="$CONTROLPLANE_DIR/.tls/agent-gateway/tls.crt"
@@ -311,7 +315,9 @@ case "$action" in
     # TF_WORKSPACE pins this run to the tenant's state even if another run
     # selects a different workspace meanwhile.
     TF_WORKSPACE="$TENANT" tf apply "${args[@]}"
-    KUBE_CONTEXT="$KUBE_CONTEXT" NAMESPACE="$compute_ns" DOMAIN="$domain" \
+    # Only the gateway, in the compute namespace, serves the tool hosts; the
+    # issuer serves login.<dataplane_domain> alone.
+    KUBE_CONTEXT="$KUBE_CONTEXT" NAMESPACE="$compute_ns" DOMAIN="$domain" TOOLS_DOMAIN="$tools_domain" \
       SECRET_NAME="$TLS_SECRET_NAME" bash "$REPO_ROOT/scripts/local-dataplane-cert.sh"
     KUBE_CONTEXT="$KUBE_CONTEXT" NAMESPACE="$issuer_ns" DOMAIN="$domain" \
       SECRET_NAME="$TLS_SECRET_NAME" bash "$REPO_ROOT/scripts/local-dataplane-cert.sh"

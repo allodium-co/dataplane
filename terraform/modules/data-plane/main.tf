@@ -251,6 +251,32 @@ resource "kubernetes_namespace" "pl_compute" {
       error_message = "storage_namespace and compute_namespace must differ. Postgres must not share a namespace with the agent and your users' Trino and Spark pods."
     }
 
+    # Browsers decide what is same-site from the registrable domain, so a
+    # tools_domain inside or above dataplane_domain puts notebook JavaScript
+    # on sign-in's site. Equal is the opt-out and passes. A sibling under the
+    # same registrable domain is same-site too, but telling it apart needs the
+    # Public Suffix List, which Terraform doesn't have.
+    precondition {
+      condition = var.tools_domain == var.dataplane_domain || !(
+        endswith(var.tools_domain, ".${var.dataplane_domain}") ||
+        endswith(var.dataplane_domain, ".${var.tools_domain}")
+      )
+      error_message = "tools_domain \"${var.tools_domain}\" is ${endswith(var.tools_domain, ".${var.dataplane_domain}") ? "a subdomain" : "a parent"} of dataplane_domain \"${var.dataplane_domain}\", so it is the same site as sign-in at login.${var.dataplane_domain}. Notebook pages run JavaScript from your users' content, and tools_domain keeps it on another site: use a domain under a different registrable domain, e.g. lakehouse.acme-tools.internal beside lakehouse.acme.internal, or set tools_domain = dataplane_domain to opt out knowingly (see the module's README.md, \"Tools domain\")."
+    }
+
+    precondition {
+      condition     = var.tools_tls_secret_name == "" || var.tls.secret_name != ""
+      error_message = "tools_tls_secret_name is used only with customer-managed TLS (tls.secret_name). With tls.cert_manager, leave tools_tls_secret_name empty: cert-manager issues one certificate for *.<dataplane_domain> and *.<tools_domain>."
+    }
+
+    # With the opt-out both wildcards are the same name, which one Secret
+    # serves; a second Secret for it would leave the ingress controller to
+    # pick between them.
+    precondition {
+      condition     = var.tools_tls_secret_name == "" || var.tools_domain != var.dataplane_domain
+      error_message = "tools_tls_secret_name must be empty when tools_domain equals dataplane_domain: tool sessions are then served under *.<dataplane_domain>, with the certificate in tls.secret_name."
+    }
+
     # A precondition, not a validation on var.jwks_json: a failing variable
     # validation prints the variable's whole value in its diagnostic, which
     # here would be the private key it refuses. A precondition whose
@@ -754,6 +780,12 @@ resource "helm_release" "pl_compute" {
         # to render when the two differ.
         gatewayDomain          = var.dataplane_domain
         gatewayWorkspaceOrigin = var.workspace_origin
+        # The domain the agent builds each tool session's hosts under
+        # (t-<sid>, k-<sid>, and the kernel sign-in's tools-callback), as it
+        # routes them through the gateway. It repeats the gateway block's
+        # value for the same reason as gatewayDomain; the chart refuses to
+        # render when the two differ.
+        toolsDomain = var.tools_domain
         # The storage release's query-log reader, where the gateway routes
         # query-history reads. The chart refuses to render unless it names
         # the reader in networkPolicy.storageNamespace below.
@@ -859,24 +891,29 @@ resource "helm_release" "pl_compute" {
         }
         dns = local.cluster_dns_values
       }
-      # Browser access through the auth gateway at <name>.<dataplane_domain>:
-      # the gateway (Envoy and the token verifier), its Valkey replay cache
-      # and the wildcard Ingress. dataplane_domain is required, so module
+      # Browser access through the auth gateway at <name>.<dataplane_domain>,
+      # and at t-<sid>.<tools_domain> for tool sessions: the gateway (Envoy
+      # and the token verifier), its Valkey replay cache and the wildcard
+      # Ingress for both domains. dataplane_domain is required, so module
       # installs always run the gateway, and warehouse coordinators then
       # admit traffic only from it and from warehouse pods. certManager is
       # null when the certificate comes from an existing Secret; the chart
-      # treats an absent issuer as "not set". The Ingress's annotations are
+      # treats an absent issuer as "not set". toolsSecretName empty serves
+      # *.<tools_domain> from secretName, or from cert-manager's one
+      # certificate for both names. The Ingress's annotations are
       # ingress-nginx's whatever the class, so another controller needs
       # equivalents of its own.
       gateway = {
         domain          = var.dataplane_domain
+        toolsDomain     = var.tools_domain
         workspaceOrigin = var.workspace_origin
         ingress = {
           className        = var.ingress_class_name
           trustedProxyHops = var.ingress_trusted_proxy_hops
         }
         tls = {
-          secretName = var.tls.secret_name
+          secretName      = var.tls.secret_name
+          toolsSecretName = var.tools_tls_secret_name
           certManager = var.tls.cert_manager == null ? null : {
             issuerKind = var.tls.cert_manager.issuer_kind
             issuerName = var.tls.cert_manager.issuer_name

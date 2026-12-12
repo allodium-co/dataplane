@@ -122,10 +122,13 @@ func LoadConfig(getenv func(string) string, readFile func(string) ([]byte, error
 // loadGateway reads the gateway's xDS settings, required only when the
 // gateway is on.
 func loadGateway(cfg *Config, getenv func(string) string) error {
+	var err error
+	if cfg.Executor.ToolsDomain, err = loadToolsDomain(getenv); err != nil {
+		return err
+	}
 	if cfg.Executor.GatewayDomain == "" {
 		return nil
 	}
-	var err error
 	if cfg.XDSPort, err = requireEnv(getenv, "XDS_PORT"); err != nil {
 		return err
 	}
@@ -136,6 +139,14 @@ func loadGateway(cfg *Config, getenv func(string) string) error {
 		return err
 	}
 	return nil
+}
+
+func loadToolsDomain(getenv func(string) string) (string, error) {
+	toolsDomain := getenv("TOOLS_DOMAIN")
+	if toolsDomain != "" && !domain.ValidGatewayDomain(toolsDomain) {
+		return "", fmt.Errorf("invalid env var TOOLS_DOMAIN=%q: want a lowercase DNS name of two or more labels, as GATEWAY_DOMAIN", toolsDomain)
+	}
+	return toolsDomain, nil
 }
 
 // requirePort reads a required env var holding a TCP port, 1-65535. A value

@@ -434,8 +434,8 @@ func ToolVolumeName(tool, ownerSub string) string {
 	return "tool-" + tool + "-" + hex.EncodeToString(sum[:])[:toolVolumeHashLen]
 }
 
-func ToolSessionOrigin(id, gatewayDomain string) string {
-	return "https://" + ToolSessionName(id) + "." + gatewayDomain
+func ToolSessionOrigin(id, toolsDomain string) string {
+	return "https://" + ToolSessionName(id) + "." + toolsDomain
 }
 
 // toolSessionLabels are the pod's and the Service's labels.
@@ -468,6 +468,7 @@ func toolSessionMetadata(s ToolSessionSpec, namespace string) map[string]any {
 type ToolPodContext struct {
 	Namespace     string
 	GatewayDomain string
+	ToolsDomain   string
 	// WorkspaceID, Issuer and Audience are needed only by a tool with an
 	// identity: they name the IdP client its kernel signs in as, the IdP,
 	// and the scope of the tokens it asks for.
@@ -525,21 +526,21 @@ func WithImagePullSecrets(podSpec map[string]any, names []string) map[string]any
 
 // toolContainers is the tool, then its identity container when it has one.
 func toolContainers(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[string]any {
-	containers := []map[string]any{toolContainer(s, t, c.GatewayDomain)}
+	containers := []map[string]any{toolContainer(s, t, c)}
 	if t.Entry.Identity != nil {
 		containers = append(containers, toolIdentityContainer(s, t, c))
 	}
 	return containers
 }
 
-func toolContainer(s ToolSessionSpec, t ResolvedTool, gatewayDomain string) map[string]any {
+func toolContainer(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) map[string]any {
 	e := t.Entry
 	return map[string]any{
 		"name":            toolContainerName,
 		"image":           e.Image,
 		"imagePullPolicy": orDefault(e.ImagePullPolicy, "IfNotPresent"),
-		"args":            []string{e.OriginFlag, ToolSessionOrigin(s.ID, gatewayDomain)},
-		"env":             toolEnv(t, gatewayDomain),
+		"args":            []string{e.OriginFlag, ToolSessionOrigin(s.ID, c.ToolsDomain)},
+		"env":             toolEnv(t, c.GatewayDomain),
 		"ports": []map[string]any{
 			{"name": ToolSessionPortName, "containerPort": e.Port, "protocol": "TCP"},
 		},
@@ -727,11 +728,11 @@ func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[
 		toolEnvVar("ALLODIUM_SIGNER_PORT", strconv.Itoa(id.SignerPort)),
 		toolEnvVar("ALLODIUM_IDENTITY_STATE_DIR", toolIdentityStateDir),
 		toolEnvVar("ALLODIUM_OWNER_SUB", s.OwnerSub),
-		toolEnvVar("ALLODIUM_TOOL_ORIGIN", ToolSessionOrigin(s.ID, c.GatewayDomain)),
+		toolEnvVar("ALLODIUM_TOOL_ORIGIN", ToolSessionOrigin(s.ID, c.ToolsDomain)),
 		toolEnvVar("ALLODIUM_GATEWAY_DOMAIN", c.GatewayDomain),
 		toolEnvVar("ALLODIUM_KERNEL_CLIENT_ID", ToolKernelClientID(c.WorkspaceID)),
 		toolEnvVar("ALLODIUM_KERNEL_SCOPE", c.Audience),
-		toolEnvVar("ALLODIUM_KERNEL_REDIRECT_URI", toolKernelRedirectURI(s.ID, c.GatewayDomain)),
+		toolEnvVar("ALLODIUM_KERNEL_REDIRECT_URI", toolKernelRedirectURI(s.ID, c.ToolsDomain)),
 		toolEnvVar("ALLODIUM_IDP_AUTH_ENDPOINT", toolOIDCEndpoint(c.Issuer, "auth")),
 		toolEnvVar("ALLODIUM_IDP_TOKEN_ENDPOINT", toolOIDCEndpoint(c.Issuer, "token")),
 		toolEnvVar("ALLODIUM_IDP_TOKEN_URL", t.Kernel.TokenURL),
@@ -743,8 +744,8 @@ func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[
 // toolKernelRedirectURI is where the IdP sends a session's authorization
 // code: the one callback host, which the gateway bounces to the session's
 // own host.
-func toolKernelRedirectURI(id, gatewayDomain string) string {
-	return "https://" + ToolKernelCallbackHostLabel + "." + gatewayDomain + "/" + id
+func toolKernelRedirectURI(id, toolsDomain string) string {
+	return "https://" + ToolKernelCallbackHostLabel + "." + toolsDomain + "/" + id
 }
 
 // toolOIDCEndpoint is one of the IdP's OpenID Connect endpoints, named by its

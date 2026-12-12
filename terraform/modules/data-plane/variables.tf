@@ -610,14 +610,19 @@ variable "tool_gateway_ca_bundle" {
 }
 
 # Browser access. The browser reaches each data-plane service directly at
-# https://<name>.<dataplane_domain>, through an auth gateway that serves every
-# name under one wildcard certificate for *.<dataplane_domain>. These three
-# inputs are passed to the compute chart's gateway block, which validates
-# them and renders the gateway from them; dataplane_domain and
-# workspace_origin also go to the agent, which serves the gateway its routes.
+# https://<name>.<dataplane_domain>, and each tool session at
+# https://t-<sid>.<tools_domain>, through an auth gateway that serves every
+# name under wildcard certificates for both domains. These inputs are passed
+# to the compute chart's gateway block, which validates them and renders the
+# gateway from them; dataplane_domain, tools_domain and workspace_origin also
+# go to the agent, which serves the gateway its routes. The rules that span
+# two of them (tools_domain against dataplane_domain, tools_tls_secret_name
+# against tls) are preconditions on the compute namespace in main.tf, because
+# a variable's own validation can't read another variable before
+# Terraform 1.9.
 
 variable "dataplane_domain" {
-  description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service is reached at https://<name>.<dataplane_domain>, over HTTPS on port 443 only, under one wildcard certificate for *.<dataplane_domain> (see tls). A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."
+  description = "Parent domain the data-plane services are served under, e.g. lakehouse.acme.internal. Each service (the warehouses, the catalog, the query log and sign-in at login.<dataplane_domain>) is reached at https://<name>.<dataplane_domain>, over HTTPS on port 443 only, under one wildcard certificate for *.<dataplane_domain> (see tls). Tool sessions such as notebooks are served under tools_domain instead. A lowercase DNS name of at least two labels, with no wildcard, scheme, port, path or trailing dot."
   type        = string
   nullable    = false
 
@@ -627,6 +632,20 @@ variable "dataplane_domain" {
     # never a bare top-level name.
     condition     = length(var.dataplane_domain) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", var.dataplane_domain))
     error_message = "dataplane_domain must be a lowercase DNS name of at least two labels (e.g. lakehouse.acme.internal): each label 1-63 characters of a-z, 0-9 and '-', not starting or ending with '-', at most 253 characters in total, with no wildcard, scheme, port, path or trailing dot."
+  }
+}
+
+# A separate site for the pages that run JavaScript from user content, so
+# that script never shares a site with sign-in at login.<dataplane_domain>.
+# Equal to dataplane_domain is the documented opt-out.
+variable "tools_domain" {
+  description = "Parent domain the tool sessions (notebooks, and every other tool) are served under, e.g. lakehouse.acme-tools.internal beside a dataplane_domain of lakehouse.acme.internal. Each session is reached at https://t-<sid>.<tools_domain>, its kernel sign-in at https://k-<sid>.<tools_domain> and https://tools-callback.<tools_domain>, over HTTPS on port 443 only, under a wildcard certificate for *.<tools_domain> (see tls and tools_tls_secret_name); point DNS for *.<tools_domain> at the same ingress as *.<dataplane_domain>. Notebook output runs JavaScript from your users' content, so it must be under a different registrable domain from dataplane_domain: a subdomain or parent of dataplane_domain is refused at plan, and a sibling under the same registrable domain (tools.acme.com beside lakehouse.acme.com) is the same site too, which the module cannot detect. Set it equal to dataplane_domain to opt out and serve tools beside sign-in; see README.md, \"Tools domain\", for what that gives up. Same format as dataplane_domain."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = length(var.tools_domain) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", var.tools_domain))
+    error_message = "tools_domain must be a lowercase DNS name of at least two labels (e.g. lakehouse.acme-tools.internal): each label 1-63 characters of a-z, 0-9 and '-', not starting or ending with '-', at most 253 characters in total, with no wildcard, scheme, port, path or trailing dot."
   }
 }
 
@@ -651,9 +670,9 @@ variable "workspace_origin" {
 
 variable "tls" {
   description = <<-EOT
-    Source of the certificate for *.<dataplane_domain>. TLS is mandatory; there is no plaintext option. Set exactly one of:
-      secret_name  - an existing kubernetes.io/tls Secret in the compute namespace (compute_namespace) that holds a certificate for *.<dataplane_domain>.
-      cert_manager - a cert-manager issuer (issuer_kind Issuer or ClusterIssuer, default ClusterIssuer; issuer_name required) that will issue that certificate.
+    Source of the certificate for *.<dataplane_domain> and *.<tools_domain>. TLS is mandatory; there is no plaintext option. Set exactly one of:
+      secret_name  - an existing kubernetes.io/tls Secret in the compute namespace (compute_namespace) that holds a certificate for *.<dataplane_domain>, and for *.<tools_domain> too unless tools_tls_secret_name names a Secret for it.
+      cert_manager - a cert-manager issuer (issuer_kind Issuer or ClusterIssuer, default ClusterIssuer; issuer_name required) that will issue one certificate for both names. For an ACME issuer such as Let's Encrypt, wildcards need a DNS-01 solver for both domains.
     Example: { secret_name = "lakehouse-tls" } or { cert_manager = { issuer_name = "acme-ca" } }.
   EOT
   type = object({
@@ -683,6 +702,18 @@ variable "tls" {
   validation {
     condition     = var.tls.cert_manager == null ? true : var.tls.cert_manager.issuer_name != ""
     error_message = "tls.cert_manager.issuer_name must name the cert-manager issuer that issues the certificate for *.<dataplane_domain>."
+  }
+}
+
+variable "tools_tls_secret_name" {
+  description = "Optional kubernetes.io/tls Secret in compute_namespace holding the certificate for *.<tools_domain> when using customer-managed TLS (tls.secret_name). Empty (the default) reuses tls.secret_name, whose certificate must then cover *.<tools_domain> as well as *.<dataplane_domain>. Leave empty when using tls.cert_manager, whose one certificate covers both, and when tools_domain equals dataplane_domain, which one wildcard certificate serves."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.tools_tls_secret_name == "" || (length(var.tools_tls_secret_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.tools_tls_secret_name)))
+    error_message = "tools_tls_secret_name must be empty or a valid Kubernetes Secret name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
   }
 }
 

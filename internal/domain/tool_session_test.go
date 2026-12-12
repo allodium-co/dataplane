@@ -14,6 +14,7 @@ const (
 	testToolOwner     = "user|0123456789"
 	testToolNamespace = "compute"
 	testToolDomain    = "dp.example.com"
+	testToolsDomain   = "dp-tools.example.net"
 	testToolImage     = "ghcr.io/example/marimo@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
@@ -22,6 +23,7 @@ const (
 var testToolPodContext = ToolPodContext{
 	Namespace:     testToolNamespace,
 	GatewayDomain: testToolDomain,
+	ToolsDomain:   testToolsDomain,
 	WorkspaceID:   "ws-1",
 	Issuer:        "https://idp.example.com/realms/acme/",
 	Audience:      "allodium-dataplane",
@@ -311,7 +313,7 @@ func TestRenderToolPod(t *testing.T) {
 	for key, want := range map[string]any{
 		"image":           testToolImage,
 		"imagePullPolicy": "IfNotPresent",
-		"args":            []any{"--allow-origins", "https://t-" + testToolSessionID + "." + testToolDomain},
+		"args":            []any{"--allow-origins", "https://t-" + testToolSessionID + "." + testToolsDomain},
 		"env": []any{
 			map[string]any{"name": "FORWARDED_ALLOW_IPS", "value": "*"},
 			map[string]any{"name": "HOME", "value": "/home/tool"},
@@ -634,7 +636,7 @@ func TestRenderToolPod_Identity(t *testing.T) {
 	s := testToolSession()
 	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testIdentityCatalog(t), s), testToolPodContext))
 	volume := ToolVolumeName("marimo", testToolOwner)
-	origin := "https://t-" + testToolSessionID + "." + testToolDomain
+	origin := "https://t-" + testToolSessionID + "." + testToolsDomain
 
 	wantVolumes := []any{
 		map[string]any{"name": "work", "persistentVolumeClaim": map[string]any{"claimName": volume}},
@@ -700,7 +702,7 @@ func TestRenderToolPod_Identity(t *testing.T) {
 			map[string]any{"name": "ALLODIUM_GATEWAY_DOMAIN", "value": testToolDomain},
 			map[string]any{"name": "ALLODIUM_KERNEL_CLIENT_ID", "value": "dataplane-kernel-ws-1"},
 			map[string]any{"name": "ALLODIUM_KERNEL_SCOPE", "value": "allodium-dataplane"},
-			map[string]any{"name": "ALLODIUM_KERNEL_REDIRECT_URI", "value": "https://tools-callback." + testToolDomain + "/" + testToolSessionID},
+			map[string]any{"name": "ALLODIUM_KERNEL_REDIRECT_URI", "value": "https://tools-callback." + testToolsDomain + "/" + testToolSessionID},
 			map[string]any{"name": "ALLODIUM_IDP_AUTH_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/auth"},
 			map[string]any{"name": "ALLODIUM_IDP_TOKEN_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/token"},
 			map[string]any{"name": "ALLODIUM_IDP_TOKEN_URL", "value": "http://gateway-idp:9194/token"},

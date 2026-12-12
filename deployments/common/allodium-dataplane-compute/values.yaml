@@ -212,8 +212,10 @@ networkPolicy:
 
 # Browser access to the data plane. The browser reaches each service directly
 # at https://<name>.<domain>, through an auth gateway that serves every name
-# under one wildcard certificate for *.<domain>. The Terraform module sets this
-# whole block from its dataplane_domain, workspace_origin and tls inputs.
+# under one wildcard certificate for *.<domain>, and each browser tool at
+# https://t-<session>.<toolsDomain>. The Terraform module sets this whole
+# block from its dataplane_domain, tools_domain, workspace_origin and tls
+# inputs.
 #
 # The gateway (templates/gateway-*.yaml) renders when domain is set and
 # allodium-agent is enabled: an Envoy with the authz verifier as a sidecar,
@@ -221,9 +223,10 @@ networkPolicy:
 # Envoy the per-warehouse routes over xDS. The gateway checks
 # every request's DPoP-bound access token against allodium-agent.compute.jwt,
 # so the render fails when that identity is incomplete. Helm can't pass these
-# values down to the agent, so allodium-agent.gatewayDomain and
-# allodium-agent.gatewayWorkspaceOrigin must be set to the same domain and
-# workspaceOrigin as below; the render fails when they differ.
+# values down to the agent, so allodium-agent.gatewayDomain,
+# allodium-agent.toolsDomain and allodium-agent.gatewayWorkspaceOrigin must be
+# set to the same domain, toolsDomain and workspaceOrigin as below; the render
+# fails when they differ.
 #
 # Whenever the gateway renders, warehouse coordinators admit traffic only from
 # the gateway and from warehouse pods, and Valkey and the agent's xDS port only
@@ -240,18 +243,38 @@ gateway:
   # A lowercase DNS name of at least two labels; no wildcard, scheme, port,
   # path or trailing dot.
   domain: ""
+  # Parent domain the browser tools are served under: tool session hosts
+  # t-<session> and k-<session>, and the tools' sign-in callback
+  # tools-callback. Warehouses, the catalog and the query log stay under
+  # domain. Tool pages run JavaScript from user content, so this must be a
+  # different registrable domain from domain (e.g. acme-tools.example beside
+  # lakehouse.acme.example), keeping that JavaScript on a different site from
+  # sign-in under domain; a subdomain or parent of domain fails the render.
+  # Set it equal to domain to opt out. Empty means domain. When it differs,
+  # the Ingress also serves *.<toolsDomain>, and its certificate comes from
+  # tls below.
+  toolsDomain: ""
   # Exact origin of the workspace UI in the hosted control plane, e.g.
   # https://acme.app.allodium.io. The gateway accepts cross-origin requests
   # from this origin only. https://host[:port], no path or trailing slash;
   # http is accepted only for localhost and *.localhost.
   workspaceOrigin: ""
-  # Source of the certificate for *.<domain>. Set exactly one of secretName
-  # or certManager.issuerName.
+  # Source of the certificate for *.<domain>, and for *.<toolsDomain> when
+  # that differs. Set exactly one of secretName or certManager.issuerName.
   tls:
     # An existing kubernetes.io/tls Secret in this release's namespace that
     # holds a certificate for *.<domain>.
     secretName: ""
-    # A cert-manager issuer that will issue the certificate for *.<domain>.
+    # An existing kubernetes.io/tls Secret in this release's namespace that
+    # holds a certificate for *.<toolsDomain>. Requires secretName and cannot
+    # be combined with certManager.issuerName, whose one certificate covers
+    # both domains. Empty serves *.<toolsDomain> from secretName, whose
+    # certificate must then also cover *.<toolsDomain>. Unused while
+    # toolsDomain equals domain.
+    toolsSecretName: ""
+    # A cert-manager issuer that will issue the certificate for *.<domain>,
+    # also covering *.<toolsDomain> when that differs. Both are wildcards, so
+    # an ACME issuer needs a DNS-01 solver for each zone.
     certManager:
       issuerKind: ClusterIssuer   # Issuer or ClusterIssuer
       issuerName: ""

@@ -157,13 +157,18 @@ variable "dataplane_domain" {
   type        = string
 }
 
+variable "tools_domain" {
+  description = "[tier-specific] Parent domain this tier's tool sessions (notebooks) are served under, under a different registrable domain from dataplane_domain so notebook JavaScript never shares a site with sign-in. Each tier gets its own; DNS for *.<tools_domain> points at the same ingress, and this tier's certificate covers it too."
+  type        = string
+}
+
 variable "workspace_origin" {
   description = "[tier-specific] Exact https origin of this tier's workspace UI in the control plane; the gateway accepts cross-origin requests from it only."
   type        = string
 }
 
 variable "tls" {
-  description = "[tier-specific] Source of the certificate for *.<dataplane_domain>; TLS is mandatory. Set exactly one of secret_name (an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace) or cert_manager (a cert-manager issuer)."
+  description = "[tier-specific] Source of the certificate for *.<dataplane_domain> and *.<tools_domain>; TLS is mandatory. Set exactly one of secret_name (an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace) or cert_manager (a cert-manager issuer)."
   type = object({
     secret_name = optional(string, "")
     cert_manager = optional(object({

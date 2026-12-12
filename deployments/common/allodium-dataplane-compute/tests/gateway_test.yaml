@@ -1721,6 +1721,101 @@ tests:
           path: metadata.annotations["nginx.ingress.kubernetes.io/proxy-read-timeout"]
           value: "300"
 
+  # Tool pages run JavaScript from user content, so tools may be served under
+  # a separate registrable domain from sign-in. The opt-out, the tools domain
+  # equal to the domain, must leave the Ingress exactly as with one domain.
+  - it: serves one host and one certificate when the tools domain equals the domain
+    set:
+      <<: *base
+      allodium-agent.toolsDomain: lakehouse.acme.internal
+      gateway.toolsDomain: lakehouse.acme.internal
+      gateway.tls.toolsSecretName: tools-tls
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.rules
+          count: 1
+      - equal:
+          path: spec.rules[0].host
+          value: "*.lakehouse.acme.internal"
+      - equal:
+          path: spec.tls
+          value:
+            - hosts: ["*.lakehouse.acme.internal"]
+              secretName: lakehouse-tls
+
+  - it: serves a separate tools domain to the gateway from the one TLS Secret
+    set:
+      <<: *base
+      allodium-agent.toolsDomain: acme-tools.example
+      gateway.toolsDomain: acme-tools.example
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.rules
+          count: 2
+      - equal:
+          path: spec.rules[0].host
+          value: "*.lakehouse.acme.internal"
+      - equal:
+          path: spec.rules[1].host
+          value: "*.acme-tools.example"
+      - equal:
+          path: spec.rules[1].http.paths
+          value:
+            - path: /
+              pathType: Prefix
+              backend:
+                service:
+                  name: gateway
+                  port:
+                    name: http
+      - equal:
+          path: spec.tls
+          value:
+            - hosts: ["*.lakehouse.acme.internal", "*.acme-tools.example"]
+              secretName: lakehouse-tls
+
+  - it: serves a separate tools domain from its own TLS Secret
+    set:
+      <<: *base
+      allodium-agent.toolsDomain: acme-tools.example
+      gateway.toolsDomain: acme-tools.example
+      gateway.tls.toolsSecretName: tools-tls
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: spec.rules[1].host
+          value: "*.acme-tools.example"
+      - equal:
+          path: spec.tls
+          value:
+            - hosts: ["*.lakehouse.acme.internal"]
+              secretName: lakehouse-tls
+            - hosts: ["*.acme-tools.example"]
+              secretName: tools-tls
+
+  - it: asks cert-manager for one certificate covering both domains
+    set:
+      <<: *base
+      allodium-agent.toolsDomain: acme-tools.example
+      gateway.toolsDomain: acme-tools.example
+      gateway.tls.secretName: ""
+      gateway.tls.certManager.issuerName: letsencrypt-dns
+    template: templates/gateway-ingress.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["cert-manager.io/cluster-issuer"]
+          value: letsencrypt-dns
+      - equal:
+          path: spec.tls
+          value:
+            - hosts: ["*.lakehouse.acme.internal", "*.acme-tools.example"]
+              secretName: allodium-gateway-tls
+      - equal:
+          path: spec.rules[1].host
+          value: "*.acme-tools.example"
+
   # --- Valkey -------------------------------------------------------------------
 
   - it: runs Valkey with no persistence and without evicting replay keys

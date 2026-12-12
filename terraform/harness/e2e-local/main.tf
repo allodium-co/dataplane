@@ -99,6 +99,10 @@ module "data_plane" {
   workspace_origin = var.workspace_origin
   tls              = var.tls
 
+  # An empty tools_domain is the module's documented opt-out, tools served
+  # beside sign-in under dataplane_domain, until the issued tfvars carry one.
+  tools_domain = var.tools_domain != "" ? var.tools_domain : var.dataplane_domain
+
   # kind runs ingress-nginx-controller in ingress-nginx, the module's default
   # tool_gateway_address, so only the CA is passed.
   tool_gateway_ca_bundle = var.tool_gateway_ca_bundle

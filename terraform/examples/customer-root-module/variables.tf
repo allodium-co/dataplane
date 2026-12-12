@@ -131,13 +131,18 @@ variable "dataplane_domain" {
   type        = string
 }
 
+variable "tools_domain" {
+  description = "Parent domain your users' notebooks and other tools are served under, under a different registrable domain from dataplane_domain, e.g. lakehouse.acme-tools.internal beside lakehouse.acme.internal. Notebook output runs JavaScript from user content; a separate site keeps it away from sign-in. Point DNS for *.<tools_domain> at the same ingress. A subdomain or parent of dataplane_domain is refused; set it equal to dataplane_domain only to opt out (see the module's README.md, \"Tools domain\")."
+  type        = string
+}
+
 variable "workspace_origin" {
   description = "Exact origin of your workspace UI in the hosted control plane, e.g. https://acme.app.allodium.io. Must be https, with no path or trailing slash."
   type        = string
 }
 
 variable "tls" {
-  description = "Source of the certificate for *.<dataplane_domain>; TLS is mandatory. Set exactly one of secret_name (an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace) or cert_manager (a cert-manager issuer that issues it)."
+  description = "Source of the certificate for *.<dataplane_domain> and *.<tools_domain>; TLS is mandatory. Set exactly one of secret_name (an existing kubernetes.io/tls Secret in the allodium-dataplane-compute namespace whose certificate covers both) or cert_manager (a cert-manager issuer that issues it)."
   type = object({
     secret_name = optional(string, "")
     cert_manager = optional(object({

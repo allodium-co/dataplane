@@ -346,6 +346,31 @@ tests:
             name: GATEWAY_DOMAIN
             value: "dp.example.com"
 
+  - it: TOOLS_DOMAIN is empty by default, serving tools under the gateway domain
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TOOLS_DOMAIN
+            value: ""
+
+  - it: TOOLS_DOMAIN carries toolsDomain
+    # The agent serves t-<sid>, k-<sid> and tools-callback under it.
+    set:
+      gatewayDomain: dp.example.com
+      toolsDomain: tools.example.net
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TOOLS_DOMAIN
+            value: "tools.example.net"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: GATEWAY_DOMAIN
+            value: "dp.example.com"
+
   - it: GATEWAY_WORKSPACE_ORIGIN carries gatewayWorkspaceOrigin
     # The agent renders it as the only allowed CORS origin on warehouse routes.
     set:

@@ -14,11 +14,14 @@ import (
 
 const (
 	testGatewayDomain   = "dp.example.com"
+	testGatewayTools    = "dp-tools.example.net"
 	testWorkspaceOrigin = "https://acme.app.example.com"
 	testWarehouseA      = "0a1b2c3d-0000-4000-8000-000000000001"
 	testWarehouseB      = "7f8e9d0c-0000-4000-8000-000000000002"
 	testWarehouseC      = "f0e1d2c3-0000-4000-8000-000000000003"
 )
+
+var testGatewayDomains = GatewayDomains{Dataplane: testGatewayDomain, Tools: testGatewayTools}
 
 func upstream(id string) WarehouseUpstream {
 	short := id
@@ -42,7 +45,7 @@ func render(t *testing.T, ups []WarehouseUpstream) (decoded, []string) {
 
 func renderWithCatalog(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (decoded, []string) {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, nil)
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -157,7 +160,7 @@ func TestRenderGatewayRoutes_WithoutToolsMatchesGolden(t *testing.T) {
 	for golden, catalog := range catalogs {
 		for toolsName, ts := range tools {
 			t.Run(golden+"/"+toolsName, func(t *testing.T) {
-				out, err := RenderGatewayRoutes("lakehouse.example.com", "https://workspace.example.com", ups, GatewayServices{Catalog: catalog}, ts)
+				out, err := RenderGatewayRoutes(GatewayDomains{Dataplane: "lakehouse.example.com", Tools: "lakehouse.example.com"}, "https://workspace.example.com", ups, GatewayServices{Catalog: catalog}, ts)
 				if err != nil {
 					t.Fatalf("RenderGatewayRoutes: %v", err)
 				}
@@ -423,7 +426,7 @@ func TestRenderGatewayRoutes_CatalogChangesTheVersion(t *testing.T) {
 
 func mustRender(t *testing.T, ups []WarehouseUpstream, catalog *CatalogUpstream) (rds, cds []byte) {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, nil)
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, ups, GatewayServices{Catalog: catalog}, nil)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -453,8 +456,13 @@ func TestRenderGatewayRoutes_RejectsUnusableDomain(t *testing.T) {
 		strings.Repeat("a.", 95) + "com",
 	} {
 		t.Run(dom, func(t *testing.T) {
-			if _, err := RenderGatewayRoutes(dom, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, nil); err == nil {
-				t.Errorf("RenderGatewayRoutes(%q) returned no error", dom)
+			for _, domains := range []GatewayDomains{
+				{Dataplane: dom, Tools: testGatewayDomain},
+				{Dataplane: testGatewayDomain, Tools: dom},
+			} {
+				if _, err := RenderGatewayRoutes(domains, testWorkspaceOrigin, []WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, nil); err == nil {
+					t.Errorf("RenderGatewayRoutes(%+v) returned no error", domains)
+				}
 			}
 		})
 	}
@@ -528,7 +536,7 @@ func TestRenderGatewayRoutes_CORSNeverAdvertisesIdentityHeaders(t *testing.T) {
 func TestRenderGatewayRoutes_RequiresAValidWorkspaceOrigin(t *testing.T) {
 	for _, origin := range []string{"", "http://evil.example.com", "https://Acme.example.com/"} {
 		t.Run(origin, func(t *testing.T) {
-			_, err := RenderGatewayRoutes(testGatewayDomain, origin, []WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, nil)
+			_, err := RenderGatewayRoutes(testGatewayDomains, origin, []WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog()}, nil)
 			if err == nil || !strings.Contains(err.Error(), "workspace origin") {
 				t.Errorf("RenderGatewayRoutes with origin %q: err = %v, want a workspace origin error", origin, err)
 			}
@@ -665,7 +673,7 @@ var polarisStorageAccessHeaders = []string{
 // later without them fails here; and the endpoints that hand out storage
 // access are answered by Envoy, for every method, before any forward.
 func TestRenderGatewayRoutes_NoCatalogResponseCarriesStorageAccess(t *testing.T) {
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin,
 		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
 		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
 	if err != nil {
@@ -953,7 +961,7 @@ func TestRenderGatewayRoutes_OnlyCatalogForwardsBufferBodies(t *testing.T) {
 	if GatewayCatalogGuardKey != "catalog_guard" || GatewayCatalogMaxBodyBytes != 262144 {
 		t.Fatalf("guard key = %q, max body = %d", GatewayCatalogGuardKey, GatewayCatalogMaxBodyBytes)
 	}
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin,
 		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
 		[]ToolUpstream{identityTool(testToolA), tool(testToolB)})
 	if err != nil {
@@ -1244,7 +1252,7 @@ func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, GatewayServices{Catalog: &c}, nil)
+			_, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, nil, GatewayServices{Catalog: &c}, nil)
 			if err == nil || !strings.Contains(err.Error(), "catalog upstream") {
 				t.Errorf("RenderGatewayRoutes with catalog %+v: err = %v, want a catalog upstream error", c, err)
 			}
@@ -1258,7 +1266,7 @@ func TestRenderGatewayRoutes_RejectsInvalidCatalog(t *testing.T) {
 // upstream names a rendered cluster or the verifier's static one.
 func TestRenderGatewayRoutes_EveryRouteHasExactlyOneAction(t *testing.T) {
 	identity := ToolUpstream{SessionID: "kernel", OwnerSub: "user-k", Host: "t-kernel.tools.svc.cluster.local", Port: 2718, IdentityPort: 8091}
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin,
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin,
 		[]WarehouseUpstream{upstream(testWarehouseA)}, GatewayServices{Catalog: testCatalog(), QueryLog: testQueryLog()},
 		[]ToolUpstream{identity, {SessionID: "plain", OwnerSub: "user-p", Host: "t-plain.tools.svc.cluster.local", Port: 2718}})
 	if err != nil {
@@ -1333,7 +1341,7 @@ func testQueryLog() *QueryLogUpstream {
 // does once it knows the catalog and the query-log reader.
 func renderWithServices(t *testing.T, ups []WarehouseUpstream, services GatewayServices, tools []ToolUpstream) decoded {
 	t.Helper()
-	out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, services, tools)
+	out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, ups, services, tools)
 	if err != nil {
 		t.Fatalf("RenderGatewayRoutes: %v", err)
 	}
@@ -1501,7 +1509,7 @@ func withoutNamed(t *testing.T, items []any, name string) []any {
 func TestRenderGatewayRoutes_QueryLogChangesTheVersion(t *testing.T) {
 	ups := []WarehouseUpstream{upstream(testWarehouseA)}
 	render := func(q *QueryLogUpstream) (rds, cds []byte) {
-		out, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, ups, GatewayServices{Catalog: testCatalog(), QueryLog: q}, nil)
+		out, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, ups, GatewayServices{Catalog: testCatalog(), QueryLog: q}, nil)
 		if err != nil {
 			t.Fatalf("RenderGatewayRoutes: %v", err)
 		}
@@ -1534,7 +1542,7 @@ func TestRenderGatewayRoutes_RejectsInvalidQueryLog(t *testing.T) {
 	}
 	for name, q := range cases {
 		t.Run(name, func(t *testing.T) {
-			_, err := RenderGatewayRoutes(testGatewayDomain, testWorkspaceOrigin, nil, GatewayServices{Catalog: testCatalog(), QueryLog: &q}, nil)
+			_, err := RenderGatewayRoutes(testGatewayDomains, testWorkspaceOrigin, nil, GatewayServices{Catalog: testCatalog(), QueryLog: &q}, nil)
 			if err == nil || !strings.Contains(err.Error(), "query-log upstream") {
 				t.Errorf("RenderGatewayRoutes with query-log %+v: err = %v, want a query-log upstream error", q, err)
 			}

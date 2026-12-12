@@ -173,7 +173,7 @@ func TestEnsureToolSessionRunning_CreatesVolumePodAndService(t *testing.T) {
 	s, tool := validToolSpec(), mustResolve(t, validToolSpec())
 	for name, pair := range map[string][2]any{
 		"claim":   {claim, roundTripJSON(t, domain.RenderToolVolumeClaim(s, tool, toolNamespace))},
-		"pod":     {pod, roundTripJSON(t, domain.RenderToolPod(s, tool, domain.ToolPodContext{Namespace: toolNamespace, GatewayDomain: "dp.example.com"}))},
+		"pod":     {pod, roundTripJSON(t, domain.RenderToolPod(s, tool, domain.ToolPodContext{Namespace: toolNamespace, GatewayDomain: "dp.example.com", ToolsDomain: "dp.example.com"}))},
 		"service": {svc, roundTripJSON(t, domain.RenderToolService(s, tool, toolNamespace))},
 	} {
 		if !reflect.DeepEqual(pair[0], pair[1]) {
@@ -211,6 +211,7 @@ func toolIdentityCfg() Config {
 // exposes the identity's port.
 func TestEnsureToolSessionRunning_Identity(t *testing.T) {
 	cfg := toolIdentityCfg()
+	cfg.ToolsDomain = "dp-tools.example.net"
 	f := startFake(http.StatusOK)
 	if err := newWithClient(cfg, f).EnsureToolSessionRunning(context.Background(), validToolSpec()); err != nil {
 		t.Fatalf("EnsureToolSessionRunning: %v", err)
@@ -224,7 +225,7 @@ func TestEnsureToolSessionRunning_Identity(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 	podCtx := domain.ToolPodContext{
-		Namespace: toolNamespace, GatewayDomain: "dp.example.com",
+		Namespace: toolNamespace, GatewayDomain: "dp.example.com", ToolsDomain: "dp-tools.example.net",
 		WorkspaceID: "ws-1", Issuer: "https://idp.example.com/realms/acme", Audience: "allodium-dataplane",
 	}
 	var pod, svc map[string]any

@@ -207,3 +207,151 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "gateway.ingress.trustedProxyHops two must be a whole number from 1 to 10"
+
+  # --- Tools domain -------------------------------------------------------------
+
+  - it: accepts a tools domain on a different registrable domain
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.tls.toolsSecretName: tools-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts the tools domain equal to the domain, the opt-out
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails on a wildcard tools domain
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: "*.acme-tools.example"
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.toolsDomain \"\\*.acme-tools.example\" is not a valid parent domain"
+
+  - it: fails on a tools domain under the domain, the same site as sign-in
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: tools.lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.toolsDomain \"tools.lakehouse.acme.internal\" is a subdomain or parent of gateway.domain .*same site as sign-in.*to gateway.domain itself to opt out"
+
+  - it: fails on a tools domain that is a parent of the domain
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.toolsDomain \"acme.internal\" is a subdomain or parent of gateway.domain"
+
+  - it: fails when the agent serves tools under a different domain than the Ingress
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.toolsDomain: other-tools.example
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "the agent serves tools under \"other-tools.example\" .* but the Ingress serves them under \"acme-tools.example\""
+
+  - it: fails when only the gateway has a tools domain
+    # The agent falls back to its gatewayDomain and would route tools there.
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "the agent serves tools under \"lakehouse.acme.internal\" .* but the Ingress serves them under \"acme-tools.example\""
+
+  - it: fails when only the agent has a tools domain
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.toolsDomain: acme-tools.example
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "the agent serves tools under \"acme-tools.example\" .* but the Ingress serves them under \"lakehouse.acme.internal\""
+
+  - it: accepts an empty tools domain on one side and the domain on the other
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.toolsDomain: lakehouse.acme.internal
+      gateway.domain: lakehouse.acme.internal
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: accepts matching tools domains on the agent and the gateway
+    set:
+      allodium-agent.enabled: true
+      allodium-agent.gatewayDomain: lakehouse.acme.internal
+      allodium-agent.toolsDomain: acme-tools.example
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: fails with a tools TLS Secret alongside a cert-manager issuer
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.certManager.issuerName: letsencrypt-dns
+      gateway.tls.toolsSecretName: tools-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.tls.toolsSecretName and gateway.tls.certManager.issuerName are both set"
+
+  - it: fails with a tools TLS Secret but no TLS Secret for the domain
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.toolsSecretName: tools-tls
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.tls.toolsSecretName is set but gateway.tls.secretName is empty"
+
+  - it: fails when the tools TLS Secret name is not a valid Kubernetes name
+    set:
+      gateway.domain: lakehouse.acme.internal
+      gateway.toolsDomain: acme-tools.example
+      gateway.workspaceOrigin: https://acme.app.allodium.io
+      gateway.tls.secretName: lakehouse-tls
+      gateway.tls.toolsSecretName: Tools_TLS
+    asserts:
+      - failedTemplate:
+          errorPattern: "gateway.tls.toolsSecretName \"Tools_TLS\" is not a valid Kubernetes Secret name"

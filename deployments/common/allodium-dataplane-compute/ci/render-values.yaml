@@ -22,12 +22,15 @@
 # default: Spark off on both the agent and Polaris's Spark principal, and Spark's
 # own key Secret by the name the module gives it. It sets the checksum of Polaris's object-store key, which the module always
 # passes, so the render covers its pod-template annotation. It sets the
-# gateway's trusted proxy count, which the module always passes. Placeholder
-# values.
+# gateway's trusted proxy count, which the module always passes. It sets a
+# tools domain different from the domain, on the gateway and the agent, as
+# the module does, so the render covers the Ingress serving both from the one
+# TLS Secret. Placeholder values.
 allodium-agent:
   enabled: true
   workspaceId: ws-render-check
   gatewayDomain: lakehouse.example.com
+  toolsDomain: tools.example.net
   gatewayWorkspaceOrigin: https://acme.app.example.com
   controlPlaneTlsCaBundleSecretRef:
     name: control-plane-ca
@@ -84,6 +87,7 @@ queryLog:
 
 gateway:
   domain: lakehouse.example.com
+  toolsDomain: tools.example.net
   workspaceOrigin: https://acme.app.example.com
   tls:
     secretName: dataplane-tls

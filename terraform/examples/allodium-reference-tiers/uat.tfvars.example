@@ -22,6 +22,7 @@ postgres_storage_size = "50Gi"     # sized closer to prd so storage behavior und
 storage_class          = ""        # empty = cluster default; set only if the uat cluster needs a specific StorageClass
 
 dataplane_domain = "CHANGE_ME"     # parent domain for uat's services; DNS *.<domain> -> the uat cluster's ingress
+tools_domain     = "CHANGE_ME"     # parent domain for uat's notebooks, on another registrable domain; DNS *.<domain> -> the same ingress
 workspace_origin = "CHANGE_ME"     # https origin of uat's workspace UI
 tls              = { secret_name = "CHANGE_ME" } # or { cert_manager = { issuer_name = "CHANGE_ME" } }
 
