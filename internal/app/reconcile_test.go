@@ -1793,3 +1793,32 @@ func TestReconcile_IgnoresDesiredServiceAccountsAndReportsNoGatewayKeys(t *testi
 		t.Errorf("status.serviceAccounts = %+v, want none", store.patchedStatus.ServiceAccounts)
 	}
 }
+
+func TestReconcilerAliveDetectsStalledLoop(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0).UTC()
+	store := &mockSpecStore{}
+	wl := &mockWorkload{}
+	r := NewReconciler(ReconcilerConfig{
+		AgentVersion: "test",
+		Now:          func() time.Time { return now },
+	}, store, wl, nil)
+
+	if !r.Alive() {
+		t.Fatal("new reconciler reported not alive")
+	}
+
+	now = now.Add(reconcilerMaxStale)
+	if !r.Alive() {
+		t.Fatal("reconciler at exact stale boundary reported not alive")
+	}
+
+	now = now.Add(time.Second)
+	if r.Alive() {
+		t.Fatal("reconciler past stale threshold still reported alive")
+	}
+
+	r.reconcile(context.Background())
+	if !r.Alive() {
+		t.Fatal("reconciler after reconcile pass still reported not alive")
+	}
+}

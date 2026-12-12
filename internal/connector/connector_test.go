@@ -800,3 +800,75 @@ func TestRunOnceReportsNoOpenedStreamWhenTheControlPlaneRefuses(t *testing.T) {
 		t.Fatalf("runOnce never opened a stream but reported it opened at %v", opened)
 	}
 }
+
+func TestConnectorMetricsTrackConnectivityAndReconnects(t *testing.T) {
+	c := New("unused", "agent-1", "ws-1", "", "", false, nil, nil, nil, nil)
+	now := time.Unix(1_750_000_000, 0).UTC()
+	c.now = func() time.Time { return now }
+
+	if !c.LastConnected().IsZero() {
+		t.Fatalf("initial LastConnected = %v, want zero", c.LastConnected())
+	}
+	if c.ReconnectAttempts() != 0 {
+		t.Fatalf("initial ReconnectAttempts = %d, want 0", c.ReconnectAttempts())
+	}
+
+	var before bytes.Buffer
+	c.WriteMetrics(&before)
+	for _, want := range []string{
+		"allodium_agent_control_plane_connected 0\n",
+		"allodium_agent_control_plane_last_connected_timestamp_seconds 0\n",
+		"allodium_agent_control_plane_reconnect_attempts_total 0\n",
+	} {
+		if !strings.Contains(before.String(), want) {
+			t.Errorf("initial metrics missing %q:\n%s", want, before.String())
+		}
+	}
+
+	c.markConnected(now)
+	if !c.IsConnected() {
+		t.Fatal("IsConnected = false after markConnected")
+	}
+	if got := c.LastConnected(); !got.Equal(now) {
+		t.Fatalf("LastConnected = %v, want %v", got, now)
+	}
+
+	var during bytes.Buffer
+	c.WriteMetrics(&during)
+	for _, want := range []string{
+		"allodium_agent_control_plane_connected 1\n",
+		"allodium_agent_control_plane_last_connected_timestamp_seconds 1750000000\n",
+	} {
+		if !strings.Contains(during.String(), want) {
+			t.Errorf("connected metrics missing %q:\n%s", want, during.String())
+		}
+	}
+
+	now = now.Add(45 * time.Second)
+	c.markDisconnected()
+	if c.IsConnected() {
+		t.Fatal("IsConnected = true after markDisconnected")
+	}
+	if got := c.LastConnected(); !got.Equal(now) {
+		t.Fatalf("LastConnected after disconnect = %v, want %v", got, now)
+	}
+
+	c.initialBackoff = 5 * time.Millisecond
+	c.maxBackoff = 10 * time.Millisecond
+	runScriptedSessions(t, c, []scriptedSession{{}, {}, {}})
+	if got := c.ReconnectAttempts(); got != 3 {
+		t.Fatalf("ReconnectAttempts = %d, want 3", got)
+	}
+
+	var after bytes.Buffer
+	c.WriteMetrics(&after)
+	for _, want := range []string{
+		"allodium_agent_control_plane_connected 0\n",
+		"allodium_agent_control_plane_last_connected_timestamp_seconds 1750000045\n",
+		"allodium_agent_control_plane_reconnect_attempts_total 3\n",
+	} {
+		if !strings.Contains(after.String(), want) {
+			t.Errorf("post-reconnect metrics missing %q:\n%s", want, after.String())
+		}
+	}
+}

@@ -901,3 +901,18 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: 'compute.jwt.jwksJson: is not a JSON object with a "keys" array. compute.jwt.jwksJson holds public signing keys only: remove every private member and symmetric (oct) key, or leave it empty and rely on compute.jwt.jwksUri.'
+
+  - it: probes liveness on /healthz and readiness on /readyz over the health port
+    # Liveness reflects only the agent's own health; control-plane connectivity
+    # belongs on readiness so an outage never restarts the pod.
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value:
+            path: /healthz
+            port: health
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value:
+            path: /readyz
+            port: health

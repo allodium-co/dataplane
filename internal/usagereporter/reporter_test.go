@@ -979,3 +979,32 @@ func TestSample_CPUUsesLimitWithRequestFallbackAndIgnoresSidecars(t *testing.T) 
 		t.Errorf("pod with empty containers should be skipped: %+v", rep.Workloads)
 	}
 }
+
+func TestReporterAliveDetectsStalledSampler(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0).UTC()
+	r := New(Config{
+		Namespace: "tenant-a",
+		Interval:  time.Minute,
+	}, &fakeK8s{body: podListJSON(t, nil), status: http.StatusOK})
+	r.now = func() time.Time { return now }
+	r.beat()
+
+	if !r.Alive() {
+		t.Fatal("fresh reporter reported not alive")
+	}
+
+	now = now.Add(5 * time.Minute)
+	if !r.Alive() {
+		t.Fatal("reporter at exact stale boundary reported not alive")
+	}
+
+	now = now.Add(time.Second)
+	if r.Alive() {
+		t.Fatal("reporter past stale threshold still reported alive")
+	}
+
+	r.sampleOnce(context.Background(), func(*agentpb.UsageReport) error { return nil })
+	if !r.Alive() {
+		t.Fatal("reporter after sampleOnce still reported not alive")
+	}
+}

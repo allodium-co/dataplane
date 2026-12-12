@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/allodium-co/contract/agentpb"
@@ -60,6 +61,8 @@ const (
 // DefaultInterval is the sampling cadence (~60s per the target architecture).
 const DefaultInterval = 60 * time.Second
 
+const maxMissedSamples = 5
+
 // k8sGetter is the read-only k8s surface the reporter needs. *k8sclient.Client
 // satisfies it; tests inject a fake.
 type k8sGetter interface {
@@ -75,16 +78,27 @@ type Config struct {
 }
 
 type Reporter struct {
-	cfg Config
-	k8s k8sGetter
-	now func() time.Time // injectable for tests
+	cfg      Config
+	k8s      k8sGetter
+	now      func() time.Time
+	lastBeat atomic.Int64
 }
 
 func New(cfg Config, k8s k8sGetter) *Reporter {
 	if cfg.Interval <= 0 {
 		cfg.Interval = DefaultInterval
 	}
-	return &Reporter{cfg: cfg, k8s: k8s, now: time.Now}
+	r := &Reporter{cfg: cfg, k8s: k8s, now: time.Now}
+	r.beat()
+	return r
+}
+
+func (r *Reporter) beat() {
+	r.lastBeat.Store(r.now().UnixNano())
+}
+
+func (r *Reporter) Alive() bool {
+	return r.now().Sub(time.Unix(0, r.lastBeat.Load())) <= r.cfg.Interval*maxMissedSamples
 }
 
 // RunSampler samples every Interval on the agent's own local clock — independent
@@ -96,6 +110,7 @@ func New(cfg Config, k8s k8sGetter) *Reporter {
 // gaps a delivery delay rather than an estimation: sampling never pauses, only
 // delivery does. Runs until ctx is done. See docs/billing/billing-model.md §4.
 func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageReport) error) {
+	r.beat()
 	ticker := time.NewTicker(r.cfg.Interval)
 	defer ticker.Stop()
 	for {
@@ -111,6 +126,7 @@ func (r *Reporter) RunSampler(ctx context.Context, sink func(*agentpb.UsageRepor
 // sampleOnce takes one sample, logs how many running pods it could not
 // attribute, and hands the report, which carries that count, to sink.
 func (r *Reporter) sampleOnce(ctx context.Context, sink func(*agentpb.UsageReport) error) {
+	defer r.beat()
 	rep, err := r.Sample(ctx)
 	if err != nil {
 		slog.Warn("usagereporter: sample failed", "err", err)
