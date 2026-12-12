@@ -76,29 +76,41 @@ jobs:
           # -since below need the base commit present locally to diff against.
           fetch-depth: 0
 
+      # Disable setup-go's built-in cache: helm also uses setup-go for
+      # scripts/vapcheck and finishes minutes earlier, which would otherwise
+      # write a partial cache under the shared go.sum key and starve this job.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Cache Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-${{ runner.os }}-
 
       - run: go build ./...
       - run: go vet ./...
-      # The symptom tests boot a real kube-apiserver and etcd
-      # (internal/k8stest) fetched by setup-envtest. KUBEBUILDER_ASSETS pins
-      # them to the Makefile's ENVTEST_K8S_VERSION, and ENVTEST_REQUIRED=1
-      # makes them fail rather than skip if the binaries are missing, so CI
-      # can never pass with the suite silently skipped. Same as the go
-      # section of gate.sh.
-      - name: Fetch envtest binaries
-        run: |
-          assets="$(make -s envtest | tail -n 1)"
-          test -d "$assets"
-          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
-      - name: go test
-        env:
-          ENVTEST_REQUIRED: "1"
-        run: go test -count=1 -coverprofile=cover.out ./...
+      # Runs every package except test/symptom (which runs in parallel in
+      # go-symptom against envtest; test/symptom has no statements of its own,
+      # so cover.out for CRAP is identical).
+      - name: go test (unit)
+        run: |
+          mapfile -t pkgs < <(go list ./... | grep -v '^github.com/allodium-co/dataplane/test/symptom$')
+          go test -count=1 -coverprofile=cover.out "${pkgs[@]}"
 
       # Scores the profile above (no second test run) with the settings in
       # scripts/crap.json, and writes its report to the job summary.
@@ -148,6 +160,55 @@ jobs:
       - name: govulncheck
         run: go tool govulncheck ./...
 
+  # Runs the envtest-backed symptom suite in parallel with the unit/lint job.
+  # Restores go's module cache read-only so it never races go to write a
+  # partial module cache under the go.sum key.
+  go-symptom:
+    name: go-symptom
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Restore Go modules cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+
+      - name: Cache Go build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/go-build
+          key: go-symptom-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-symptom-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-build-${{ runner.os }}-
+
+      # The symptom tests boot a real kube-apiserver and etcd
+      # (internal/k8stest) fetched by setup-envtest. KUBEBUILDER_ASSETS pins
+      # them to the Makefile's ENVTEST_K8S_VERSION, and ENVTEST_REQUIRED=1
+      # makes them fail rather than skip if the binaries are missing, so CI
+      # can never pass with the suite silently skipped. Same as the go
+      # section of gate.sh.
+      - name: Fetch envtest binaries
+        run: |
+          assets="$(make -s envtest | tail -n 1)"
+          test -d "$assets"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+
+      - name: go test ./test/symptom
+        env:
+          ENVTEST_REQUIRED: "1"
+        run: go test -count=1 ./test/symptom
+
   helm:
     name: helm
     runs-on: ubuntu-latest
@@ -162,10 +223,22 @@ jobs:
         run: helm plugin install https://github.com/helm-unittest/helm-unittest --version v1.1.1
 
       # For scripts/vapcheck, which evaluates the Spark admission policy's CEL.
+      # Uses a dedicated cache key so helm never races go for a shared go.sum
+      # cache.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      - name: Cache Go for vapcheck
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: helm-go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: |
+            helm-go-${{ runner.os }}-
 
       - name: Lint + unittest standalone charts
         run: |
