@@ -112,6 +112,10 @@ spec:
               value: {{ $signingKeyDir | quote }}
             - name: ISSUER_SIGNING_KEY_FILE
               value: {{ $activeKeyFile | quote }}
+            - name: ISSUER_SIGNING_KEY_SECRET
+              value: {{ include "allodium-dataplane-issuer.signingKeySecretName" . | quote }}
+            - name: ISSUER_SIGNING_KEY_MANAGED
+              value: {{ ternary "false" "true" (ne ($sk.existingSecret | default "" | toString | trim) "") | quote }}
             - name: ISSUER_JWKS_TLS_DIR
               value: {{ $jwksTLSDir | quote }}
             - name: ISSUER_MAPPING_FILE

@@ -37,7 +37,7 @@ the pushed sha256 digest; empty falls back to the chart's appVersion.
 Name of the Secret holding active.pem (and optional *.pub.pem overlap keys).
 */}}
 {{- define "allodium-dataplane-issuer.signingKeySecretName" -}}
-{{- ((.Values.signingKey | default dict).existingSecret) | default "issuer-signing-key" -}}
+{{- ((.Values.signingKey | default dict).existingSecret) | default "issuer-signing-keys" -}}
 {{- end -}}
 
 {{/*

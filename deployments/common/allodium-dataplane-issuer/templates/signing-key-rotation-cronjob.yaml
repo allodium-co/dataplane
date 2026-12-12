@@ -1,0 +1,175 @@
+{{- $sk := .Values.signingKey | default dict -}}
+{{- $rot := $sk.rotation | default dict -}}
+{{- $rotEnabled := true -}}
+{{- if hasKey $rot "enabled" -}}
+{{- $rotEnabled = $rot.enabled -}}
+{{- end -}}
+{{- if and (not ($sk.existingSecret | default "" | toString | trim)) $rotEnabled -}}
+{{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" | toString | trim -}}
+{{- $schedule := $rot.schedule | default "*/10 * * * *" | toString | trim -}}
+{{- $maxKeyAge := $rot.maxKeyAge | default "2160h" | toString | trim -}}
+{{- $publishWait := $rot.publishWait | default "20m" | toString | trim -}}
+{{- $retireWait := $rot.retireWait | default "75m" | toString | trim -}}
+{{- if not $schedule -}}
+{{- fail "allodium-dataplane-issuer: signingKey.rotation.schedule must not be empty when signingKey.rotation.enabled is true." -}}
+{{- end -}}
+{{- $durPattern := "^([0-9]+(h|m|s))+$" -}}
+{{- if not (regexMatch $durPattern $maxKeyAge) -}}
+{{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.maxKeyAge %q must be a positive Go duration (e.g. 2160h)." $maxKeyAge) -}}
+{{- end -}}
+{{- if not (regexMatch $durPattern $publishWait) -}}
+{{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.publishWait %q must be a positive Go duration (e.g. 20m)." $publishWait) -}}
+{{- end -}}
+{{- if not (regexMatch $durPattern $retireWait) -}}
+{{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.retireWait %q must be a positive Go duration (e.g. 75m)." $retireWait) -}}
+{{- end -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $api := $np.apiServer | default dict -}}
+{{- $apiCidrs := $api.cidrs | default list -}}
+{{- $apiPorts := $api.ports | default list -}}
+# Scheduled in-cluster signing key rotation. Runs `issuer rotate-key advance`
+# on a short tick (default every 10 minutes), advancing the state persisted in
+# Secret/issuer-signing-keys through publish -> wait -> switch -> wait -> retire
+# once the active key reaches signingKey.rotation.maxKeyAge. Dedicated
+# ServiceAccount bound solely to Role/issuer-signing-key-rotator (get/update on
+# Secret/issuer-signing-keys only) with API-server-only egress.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: issuer-signing-key-rotator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-rotate
+    app.kubernetes.io/component: signing-key-rotate
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: issuer-signing-key-rotator-cron
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-rotate
+    app.kubernetes.io/component: signing-key-rotate
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: issuer-signing-key-rotator
+subjects:
+  - kind: ServiceAccount
+    name: issuer-signing-key-rotator
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: issuer-signing-key-rotate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-rotate
+    app.kubernetes.io/component: signing-key-rotate
+spec:
+  schedule: {{ $schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: issuer-signing-key-rotate
+            app.kubernetes.io/component: signing-key-rotate
+        spec:
+          restartPolicy: Never
+          serviceAccountName: issuer-signing-key-rotator
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 10 }}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: rotate-signing-key
+              image: {{ include "allodium-dataplane-issuer.image" . | quote }}
+              imagePullPolicy: {{ .Values.imagePullPolicy | default "IfNotPresent" }}
+              args:
+                - rotate-key
+                - advance
+                - --namespace
+                - {{ .Release.Namespace | quote }}
+                - --secret
+                - issuer-signing-keys
+                - --active-key-file
+                - {{ $activeKeyFile | quote }}
+                - --max-age
+                - {{ $maxKeyAge | quote }}
+                - --publish-wait
+                - {{ $publishWait | quote }}
+                - --retire-wait
+                - {{ $retireWait | quote }}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                {{- toYaml (.Values.resources | default dict) | nindent 16 }}
+              volumeMounts:
+                - name: kube-api-access
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
+          volumes:
+            - name: kube-api-access
+              projected:
+                defaultMode: 0444
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 3600
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef:
+                            apiVersion: v1
+                            fieldPath: metadata.namespace
+{{- if and $np.enabled $apiCidrs }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-signing-key-rotate-api-server-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-rotate
+    app.kubernetes.io/component: signing-key-rotate
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: issuer-signing-key-rotate
+      app.kubernetes.io/component: signing-key-rotate
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $apiCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $apiPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
+{{- end }}

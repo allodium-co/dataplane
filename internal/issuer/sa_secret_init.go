@@ -73,10 +73,25 @@ type k8sSecretObject struct {
 }
 
 type k8sSecretMetadata struct {
-	Name        string            `json:"name"`
-	Namespace   string            `json:"namespace,omitempty"`
-	Labels      map[string]string `json:"labels,omitempty"`
-	Annotations map[string]string `json:"annotations,omitempty"`
+	Name            string            `json:"name"`
+	Namespace       string            `json:"namespace,omitempty"`
+	ResourceVersion string            `json:"resourceVersion,omitempty"`
+	Labels          map[string]string `json:"labels,omitempty"`
+	Annotations     map[string]string `json:"annotations,omitempty"`
+}
+
+var (
+	ErrSecretNotFound = errors.New("issuer: secret not found")
+	ErrSecretConflict = errors.New("issuer: secret conflict")
+)
+
+type SecretRecord struct {
+	Name            string
+	Namespace       string
+	ResourceVersion string
+	Labels          map[string]string
+	Annotations     map[string]string
+	Data            map[string][]byte
 }
 
 func BootstrapSecretName(clientID string) string {
@@ -471,6 +486,106 @@ func (c *KubeSecretsClient) do(ctx context.Context, method, endpoint, contentTyp
 		return nil, fmt.Errorf("issuer: Kubernetes API %s: %w", method, err)
 	}
 	return resp, nil
+}
+
+func (c *KubeSecretsClient) GetSecret(ctx context.Context, namespace, name string) (SecretRecord, error) {
+	resp, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
+	if err != nil {
+		return SecretRecord{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusNotFound {
+		return SecretRecord{}, ErrSecretNotFound
+	}
+	if resp.StatusCode != http.StatusOK {
+		return SecretRecord{}, fmt.Errorf("issuer: get secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	}
+	return decodeSecretRecord(resp.Body, namespace, name)
+}
+
+func decodeSecretRecord(r io.Reader, namespace, name string) (SecretRecord, error) {
+	var sec k8sSecretObject
+	if err := json.NewDecoder(io.LimitReader(r, maxKubeResponseBytes)).Decode(&sec); err != nil {
+		return SecretRecord{}, fmt.Errorf("issuer: decode secret %s/%s: %w", namespace, name, err)
+	}
+	data := make(map[string][]byte, len(sec.Data))
+	for k, v := range sec.Data {
+		decoded, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			return SecretRecord{}, fmt.Errorf("issuer: decode secret %s/%s key %q: %w", namespace, name, k, err)
+		}
+		data[k] = decoded
+	}
+	return SecretRecord{
+		Name:            sec.Metadata.Name,
+		Namespace:       sec.Metadata.Namespace,
+		ResourceVersion: sec.Metadata.ResourceVersion,
+		Labels:          sec.Metadata.Labels,
+		Annotations:     sec.Metadata.Annotations,
+		Data:            data,
+	}, nil
+}
+
+func encodeSecretObject(rec SecretRecord) ([]byte, error) {
+	encoded := make(map[string]string, len(rec.Data))
+	for k, v := range rec.Data {
+		encoded[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	return json.Marshal(k8sSecretObject{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Metadata: k8sSecretMetadata{
+			Name:            rec.Name,
+			Namespace:       rec.Namespace,
+			ResourceVersion: rec.ResourceVersion,
+			Labels:          rec.Labels,
+			Annotations:     rec.Annotations,
+		},
+		Type: "Opaque",
+		Data: encoded,
+	})
+}
+
+func (c *KubeSecretsClient) CreateSecret(ctx context.Context, rec SecretRecord) (SecretRecord, error) {
+	body, err := encodeSecretObject(rec)
+	if err != nil {
+		return SecretRecord{}, fmt.Errorf("issuer: encode secret %s/%s: %w", rec.Namespace, rec.Name, err)
+	}
+	resp, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(rec.Namespace), "application/json", body)
+	if err != nil {
+		return SecretRecord{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch resp.StatusCode {
+	case http.StatusCreated, http.StatusOK:
+		return decodeSecretRecord(resp.Body, rec.Namespace, rec.Name)
+	case http.StatusConflict:
+		return SecretRecord{}, ErrSecretConflict
+	default:
+		return SecretRecord{}, fmt.Errorf("issuer: create secret %s/%s: HTTP %d", rec.Namespace, rec.Name, resp.StatusCode)
+	}
+}
+
+func (c *KubeSecretsClient) UpdateSecret(ctx context.Context, rec SecretRecord) (SecretRecord, error) {
+	body, err := encodeSecretObject(rec)
+	if err != nil {
+		return SecretRecord{}, fmt.Errorf("issuer: encode secret %s/%s: %w", rec.Namespace, rec.Name, err)
+	}
+	resp, err := c.do(ctx, http.MethodPut, c.secretURL(rec.Namespace, rec.Name), "application/json", body)
+	if err != nil {
+		return SecretRecord{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return decodeSecretRecord(resp.Body, rec.Namespace, rec.Name)
+	case http.StatusConflict:
+		return SecretRecord{}, ErrSecretConflict
+	case http.StatusNotFound:
+		return SecretRecord{}, ErrSecretNotFound
+	default:
+		return SecretRecord{}, fmt.Errorf("issuer: update secret %s/%s: HTTP %d", rec.Namespace, rec.Name, resp.StatusCode)
+	}
 }
 
 func (c *KubeSecretsClient) secretsCollectionURL(namespace string) string {

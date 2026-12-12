@@ -337,7 +337,8 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `issuer_namespace` | `allodium-dataplane-issuer` | Namespace created for the issuer chart (the in-cluster token issuer, its ES256 signing key and its private-CA JWKS endpoint). A DNS-1123 label; must differ from `compute_namespace` and `storage_namespace`. |
 | `issuer_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `issuer_namespace` holding the certificate for `login.<dataplane_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`; leave empty with `tls.cert_manager`. |
 | `tools_tls_secret_name` | `""` (`tls.secret_name`) | Optional `kubernetes.io/tls` Secret in `compute_namespace` holding the certificate for `*.<tools_domain>` when using customer-managed TLS (`tls.secret_name`). Empty reuses `tls.secret_name`, whose certificate must then cover `*.<tools_domain>` too. Refused with `tls.cert_manager`, which issues one certificate for both, and when `tools_domain` equals `dataplane_domain`. See "Tools domain" below. |
-| `issuer_signing_key_secret_name` | `""` (generated in-cluster) | Optional existing Secret in `issuer_namespace` holding the ES256 signing key under `active.pem` (and optional `*.pub.pem` overlap keys during rotation). Empty generates and preserves the key in-cluster with zero private keys in Terraform state. |
+| `issuer_signing_key_secret_name` | `""` (generated in-cluster) | Optional existing Secret in `issuer_namespace` holding the ES256 signing key under `active.pem` (and optional `*.pub.pem` overlap keys during rotation). Empty lets the issuer generate, preserve and rotate `Secret/issuer-signing-keys` in-cluster with zero private keys in Helm releases or Terraform state. See "Issuer signing key custody and rotation" below. |
+| `issuer_signing_key_rotation` | `{ enabled = true, schedule = "*/10 * * * *", max_key_age = "2160h", publish_wait = "20m", retire_wait = "75m" }` | Automatic in-cluster ES256 signing key rotation via CronJob for the issuer-managed key (ignored when `issuer_signing_key_secret_name` is set). Set `enabled = false` to disable scheduled rotation while keeping manual `kubectl exec` rotation available. See "Issuer signing key custody and rotation" below. |
 | `issuer_image` | `""` (published image) | Image for the in-cluster token issuer, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/issuer@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/issuer`). |
 | `idp_mapping` | `{}` (fail closed) | Customer-held mapping from upstream IdP groups and subjects to Allodium Polaris groups (`groups`), data-plane roles (`role_bindings.by_group`, `role_bindings.by_subject`), catalog admin subjects (`catalog_admin_subjects`), and service-account bindings (`service_accounts`). Stored in ConfigMap `issuer-idp-mapping` in `issuer_namespace`, outside the agent's Role. Validated at plan time and on issuer load/reload: Allodium group names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and cannot be `service_admin`, `ALL`, `trino-catalog-reader`, or `spark-catalog-writer`; roles must come from the data-plane role enum; and `service_accounts` keys must match `svc-<name>` and cannot grant `workspace:admin` or `catalog:admin`. |
 | `idp` | `null` | Upstream OIDC identity provider for the in-cluster issuer: `{ issuer, client_id, client_secret_ref = { name, key }, ca_bundle, preset, hosted_domain, subject_claim, username_claim, groups_claim, scopes, egress_cidrs, egress_ports, egress_proxy }`. `client_secret_ref` names an existing Secret in `issuer_namespace` (never defaulted). `preset` is `generic`, `entra`, `okta`, or `google`; `hosted_domain` is required when `preset = "google"`. Requires `egress_cidrs` or `egress_proxy` under default-deny egress. Null leaves interactive sign-in off (endpoints fail closed). |
@@ -1517,6 +1518,129 @@ To make one catalog differ from the rest, set its property
 Polaris management API. It overrides `drop_with_purge` for that catalog, and
 upgrades leave it alone: the bootstrap Job writes only a catalog's storage
 config.
+
+## Issuer signing key custody and rotation
+
+The data-plane token issuer signs every access token with an ES256 (ECDSA P-256)
+private key held exclusively in `issuer_namespace`, outside the agent's
+namespace and RBAC. Neither Helm nor Terraform ever renders or reads the
+private key:
+
+- **Default (in-cluster custody):** when `issuer_signing_key_secret_name` is
+  empty, the issuer chart's pre-install/pre-upgrade hook Job
+  (`issuer-signing-key-init`) runs `issuer init-signing-key` inside the cluster
+  to ensure `Secret/issuer-signing-keys` exists. On a fresh install it
+  generates a P-256 key in-cluster; on an upgrade from an existing install that
+  holds a legacy `Secret/issuer-signing-key`, it adopts the existing key
+  verbatim with no key change and no outage; on subsequent upgrades it leaves
+  the active key and any in-progress rotation untouched.
+- **Customer-managed (`issuer_signing_key_secret_name`):** when set, the chart
+  mounts that Secret read-only and skips the init Job, rotator RBAC and
+  rotation CronJob.
+
+### Rotation procedure and timings
+
+Every rotation follows six idempotent, crash-resumable steps driven by state
+persisted in `Secret/issuer-signing-keys` (`rotation.json`):
+
+1. **Generate** a fresh P-256 key in-cluster (`next.pem`).
+2. **Publish** its public key (`next.pub.pem`) in the Secret so `/jwks.json`
+   serves both the active key and the next key together.
+3. **Wait** (`publish_wait`, default `20m`) until every verifier's key-set
+   cache has refreshed:
+   - **Trino coordinator** (`JwkService`): polls `/jwks.json` every **15m**
+     with no forced refresh on unknown `kid` (the longest interval).
+   - **Polaris** (Quarkus OIDC): forces a refresh on unknown `kid` with a
+     **10m** cooldown (`quarkus.oidc.token.forced-jwk-refresh-interval`).
+   - **Trino OPA sidecar**: `force_cache_duration_seconds = 300` (**5m**, no
+     forced refresh).
+   - **Spark Connect Envoy**: `cache_duration = 300s` (**5m**, async fetch).
+   - **Auth gateway & query-log reader**: `cacheTTL = 5m` with a **30s**
+     forced-refresh cooldown on unknown `kid`.
+   - Kubelet Secret volume sync (~1m) plus issuer reload (`15s`) account for
+     the remaining propagation time before verifiers see the new key.
+4. **Switch** signing to the new key: promote `next.pem` to `active.pem`,
+   discard the old private key, and keep only the old public key in
+   `previous.pub.pem`. Both keys stay published in `/jwks.json`.
+5. **Wait** (`retire_wait`, default `75m`) until every token signed by the old
+   key has expired:
+   - **Service-account / machine Bearer tokens:** **65m** lifetime (longest
+     signed JWT).
+   - **Browser, notebook kernel and break-glass DPoP access tokens:** **5m**
+     lifetime.
+   - **Refresh tokens:** opaque random tokens stored hashed in Valkey (not
+     signed by the ES256 key), so refreshing immediately mints an access token
+     with the active key.
+   - Kubelet propagation (~1m), issuer reload (`15s`) and clock-skew leeway
+     (`10s`) fit comfortably inside the remaining 10m margin.
+6. **Retire** the old public key by removing `previous.pub.pem`.
+
+### Scheduled and on-demand rotation
+
+By default (`issuer_signing_key_rotation.enabled = true`), a CronJob
+(`issuer-signing-key-rotate`, running every 10 minutes with a dedicated
+ServiceAccount holding only `get`/`update` on `Secret/issuer-signing-keys`)
+calls `issuer rotate-key advance`. When the active key reaches `max_key_age`
+(default `2160h` / 90 days), successive ticks advance `publish` → `switch` →
+`retire` automatically. Set `issuer_signing_key_rotation = { enabled = false }`
+to disable the CronJob.
+
+Operators with cluster credentials in `issuer_namespace` can also inspect or
+drive rotation on demand (each command is safe to re-run and resumes from the
+persisted phase if interrupted):
+
+```bash
+# Inspect current phase, key IDs, and step deadlines:
+kubectl -n <issuer-namespace> exec deploy/issuer -- issuer rotate-key status
+
+# Step-by-step manual rotation:
+kubectl -n <issuer-namespace> exec deploy/issuer -- issuer rotate-key publish
+# Wait at least publish_wait (20m), then switch signing:
+kubectl -n <issuer-namespace> exec deploy/issuer -- issuer rotate-key switch
+# Wait at least retire_wait (75m), then retire the old public key:
+kubectl -n <issuer-namespace> exec deploy/issuer -- issuer rotate-key retire
+
+# Or run the entire resumable workflow in one command:
+kubectl -n <issuer-namespace> exec deploy/issuer -- issuer rotate-key run
+```
+
+### Observability
+
+Every step emits a structured JSON log naming `step`, `phase`, `active_kid`,
+`next_kid`, `previous_kid`, `retired_kid` and `at`. The issuer pod also
+reloads `rotation.json` from the mounted Secret and exposes Prometheus metrics
+on `:8081/metrics`:
+
+- `allodium_issuer_key_rotation_steps_total{step="init|adopt|publish|switch|retire"}`
+- `allodium_issuer_key_rotation_step_timestamp_seconds{step="init|adopt|publish|switch|retire"}`
+- `allodium_issuer_key_rotation_phase{phase="idle|staged|switched"}`
+- `allodium_issuer_key_rotation_active_key_since_timestamp_seconds`
+- `allodium_issuer_keyset_changes_total`, `allodium_issuer_keyset_keys`,
+  `allodium_issuer_keyset_last_change_timestamp_seconds`
+
+Verifiers using `jwks.Source` (the auth gateway and query-log reader) log
+`jwks: issuer key set changed` at `WARN` level and increment
+`allodium_authz_jwks_keyset_changes_total` /
+`allodium_query_log_jwks_keyset_changes_total` whenever keys are published or
+retired.
+
+### Rotating an externally managed signing key (`issuer_signing_key_secret_name`)
+
+When you supply `issuer_signing_key_secret_name` (for example via External
+Secrets Operator or your own KMS pipeline), `issuer rotate-key` refuses to
+modify the Secret and you drive the same overlap sequence against your Secret:
+
+1. Generate a new ECDSA P-256 key pair in your KMS or secret manager.
+2. Add its PKIX public key PEM to your Secret under `next.pub.pem` while
+   keeping the current private key in `active.pem`.
+3. Wait at least **20 minutes** (so Trino's 15m JWK poll, Polaris's 10m
+   cooldown, OPA, Spark Envoy, gateway and query-log reader all cache the new
+   public key).
+4. Replace `active.pem` with the new private key PEM, write the old key's PKIX
+   public key PEM to `previous.pub.pem`, and remove `next.pub.pem`.
+5. Wait at least **75 minutes** (until every 65m service-account token and 5m
+   access token signed by the old key has expired).
+6. Remove `previous.pub.pem` from the Secret.
 
 ## Versioning
 

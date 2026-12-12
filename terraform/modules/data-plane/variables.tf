@@ -207,7 +207,7 @@ variable "issuer_tls_secret_name" {
 }
 
 variable "issuer_signing_key_secret_name" {
-  description = "Optional existing Secret in issuer_namespace holding the issuer's ES256 P-256 signing key under active.pem (and optional *.pub.pem overlap keys during rotation). Empty (the default) lets the issuer chart generate and preserve the signing key in-cluster with zero private keys in Terraform state."
+  description = "Optional existing Secret in issuer_namespace holding the issuer's ES256 P-256 signing key under active.pem (and optional *.pub.pem overlap keys during rotation). Empty (the default) lets the issuer generate, preserve and rotate Secret/issuer-signing-keys in-cluster with zero private keys in Helm releases or Terraform state."
   type        = string
   default     = ""
   nullable    = false
@@ -215,6 +215,39 @@ variable "issuer_signing_key_secret_name" {
   validation {
     condition     = var.issuer_signing_key_secret_name == "" || (length(var.issuer_signing_key_secret_name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.issuer_signing_key_secret_name)))
     error_message = "issuer_signing_key_secret_name must be empty or a valid Kubernetes Secret name: lowercase a-z, 0-9, '-' and '.', starting and ending with an alphanumeric character, at most 253 characters."
+  }
+}
+
+variable "issuer_signing_key_rotation" {
+  description = "Automatic in-cluster ES256 signing key rotation for the issuer-managed signing key (ignored when issuer_signing_key_secret_name is set). enabled turns the CronJob on or off; schedule is a 5-field cron expression; max_key_age is how long an active key signs before rotation starts; publish_wait is the minimum wait after publishing the next public key before switching (covering Trino's 15m JwkService poll and other verifiers' caches plus kubelet propagation); retire_wait is the minimum wait after switching before retiring the old public key (covering the 65m machine token lifetime plus propagation and skew)."
+  type = object({
+    enabled      = optional(bool, true)
+    schedule     = optional(string, "*/10 * * * *")
+    max_key_age  = optional(string, "2160h")
+    publish_wait = optional(string, "20m")
+    retire_wait  = optional(string, "75m")
+  })
+  default  = {}
+  nullable = false
+
+  validation {
+    condition     = !var.issuer_signing_key_rotation.enabled || trimspace(var.issuer_signing_key_rotation.schedule) != ""
+    error_message = "issuer_signing_key_rotation.schedule must not be empty when rotation is enabled."
+  }
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.max_key_age))
+    error_message = "issuer_signing_key_rotation.max_key_age must be a positive Go duration such as \"2160h\" or \"720h\"."
+  }
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.publish_wait))
+    error_message = "issuer_signing_key_rotation.publish_wait must be a positive Go duration such as \"20m\"."
+  }
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.retire_wait))
+    error_message = "issuer_signing_key_rotation.retire_wait must be a positive Go duration such as \"75m\"."
   }
 }
 

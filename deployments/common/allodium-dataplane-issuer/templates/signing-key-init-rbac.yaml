@@ -1,0 +1,113 @@
+{{- $sk := .Values.signingKey | default dict -}}
+{{- if not ($sk.existingSecret | default "" | toString | trim) -}}
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $api := $np.apiServer | default dict -}}
+{{- $apiCidrs := $api.cidrs | default list -}}
+{{- $apiPorts := $api.ports | default list -}}
+{{- if and $np.enabled $apiCidrs (not $apiPorts) -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.apiServer.ports must be non-empty when networkPolicy.apiServer.cidrs is set." -}}
+{{- end -}}
+# Narrowly-scoped identity, RBAC and temporary API-server egress for the
+# pre-install/pre-upgrade hook Job that ensures Secret/issuer-signing-keys
+# exists in-cluster (generating a fresh ES256 key on first install, adopting an
+# existing legacy Secret/issuer-signing-key verbatim on upgrade, or preserving
+# an existing key ring untouched). Neither Helm nor Terraform reads or renders
+# private key material.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: issuer-signing-key-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-init
+    app.kubernetes.io/component: signing-key-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: issuer-signing-key-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-init
+    app.kubernetes.io/component: signing-key-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - "issuer-signing-keys"
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - "issuer-signing-key"
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: issuer-signing-key-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-init
+    app.kubernetes.io/component: signing-key-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: issuer-signing-key-init
+subjects:
+  - kind: ServiceAccount
+    name: issuer-signing-key-init
+    namespace: {{ .Release.Namespace }}
+{{- if and $np.enabled $apiCidrs }}
+---
+# Temporary egress allowance for the pre-install/pre-upgrade signing-key init
+# Job to reach the Kubernetes API server while default-deny-egress is active.
+# Deleted automatically once the hook succeeds.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-signing-key-init-api-server-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-signing-key-init
+    app.kubernetes.io/component: signing-key-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: issuer-signing-key-init
+      app.kubernetes.io/component: signing-key-init
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $apiCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $apiPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}
+{{- end }}

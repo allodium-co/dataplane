@@ -29,15 +29,44 @@ imagePullPolicy: IfNotPresent
 # Pull secrets for private image mirrors.
 imagePullSecrets: []
 
-# ES256 (P-256) signing key custody. When existingSecret is empty, the chart
-# generates a P-256 key once in-cluster via Helm lookup + genPrivateKey and
-# stores it in Secret/issuer-signing-key under active.pem, keeping all private
-# key material out of Terraform state. Supply existingSecret to manage the
-# Secret externally (e.g. External Secrets Operator or manual key rotation with
-# active.pem plus *.pub.pem overlap keys).
+# ES256 (P-256) signing key custody and rotation.
+#
+# When existingSecret is empty, the issuer manages Secret/issuer-signing-keys
+# in-cluster: a pre-install/pre-upgrade hook generates the initial P-256 key
+# (or adopts an existing legacy Secret/issuer-signing-key verbatim on upgrade),
+# and an optional CronJob rotates it on schedule with zero downtime. Neither
+# Helm nor Terraform ever renders or reads the private key.
+#
+# Supply existingSecret to manage the Secret externally (e.g. External Secrets
+# Operator or manual key rotation with active.pem plus *.pub.pem overlap keys);
+# the chart then skips key initialization, rotation RBAC and the CronJob.
 signingKey:
   existingSecret: ""
   activeKeyFile: "active.pem"
+  rotation:
+    # Automatic in-cluster key rotation via CronJob calling
+    # `issuer rotate-key advance`. Set enabled: false to turn off scheduled
+    # rotation (manual `kubectl exec deploy/issuer -- issuer rotate-key ...`
+    # remains available whenever existingSecret is empty).
+    enabled: true
+    # How often the CronJob checks whether to start or advance a rotation.
+    # Each run exits in under a second; rotation state is persisted in
+    # Secret/issuer-signing-keys so every step is crash-resumable.
+    schedule: "*/10 * * * *"
+    # Start a new rotation once the active key has been signing for this long
+    # (positive Go duration, e.g. "2160h" = 90 days).
+    maxKeyAge: "2160h"
+    # Minimum wait after publishing next.pub.pem before switching active.pem.
+    # Covers the longest verifier JWKS cache/refresh interval (Trino
+    # coordinator JwkService polls every 15m with no forced refresh; Polaris
+    # forced-refresh cooldown is 10m; OPA, Spark Envoy, gateway and query-log
+    # reader cache 5m) plus kubelet Secret propagation and issuer reload.
+    publishWait: "20m"
+    # Minimum wait after switching active.pem before retiring previous.pub.pem.
+    # Covers the longest signed token lifetime (machine/service-account tokens
+    # live 65m; user/kernel/break-glass DPoP access tokens live 5m; refresh
+    # tokens are opaque Valkey records) plus kubelet propagation and skew.
+    retireWait: "75m"
 
 # How often the issuer polls the mounted signing-key directory and IdP mapping
 # ConfigMap for updates.
