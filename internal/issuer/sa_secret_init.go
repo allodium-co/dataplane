@@ -415,8 +415,33 @@ func (c *KubeSecretsClient) createBootstrapSecret(ctx context.Context, namespace
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusCreated, http.StatusOK:
+		return nil
+	case http.StatusConflict:
+		return c.patchBootstrapSecret(ctx, namespace, name, clientID, plainSecret)
+	default:
 		return fmt.Errorf("issuer: create bootstrap secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	}
+}
+
+func (c *KubeSecretsClient) patchBootstrapSecret(ctx context.Context, namespace, name, clientID, plainSecret string) error {
+	patchBody, err := json.Marshal(map[string]any{
+		"data": map[string]string{
+			"client_id": base64.StdEncoding.EncodeToString([]byte(clientID)),
+			"secret":    base64.StdEncoding.EncodeToString([]byte(plainSecret)),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("issuer: encode bootstrap secret patch %s/%s: %w", namespace, name, err)
+	}
+	resp, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/merge-patch+json", patchBody)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("issuer: patch bootstrap secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
 	}
 	return nil
 }

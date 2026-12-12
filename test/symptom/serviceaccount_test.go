@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -231,6 +233,7 @@ func TestIssuerServiceAccountSecretInitAgainstEnvtest(t *testing.T) {
 		"rules": []map[string]any{
 			{"apiGroups": []string{""}, "resources": []string{"secrets"}, "verbs": []string{"create"}},
 			{"apiGroups": []string{""}, "resources": []string{"secrets"}, "resourceNames": []string{"issuer-service-accounts"}, "verbs": []string{"get", "patch"}},
+			{"apiGroups": []string{""}, "resources": []string{"secrets"}, "resourceNames": []string{issuer.BootstrapSecretName("svc-dbt")}, "verbs": []string{"patch"}},
 		},
 	})
 	createObject(ctx, t, k8s, rbacBase+"/rolebindings", map[string]any{
@@ -296,6 +299,72 @@ func TestIssuerServiceAccountSecretInitAgainstEnvtest(t *testing.T) {
 	}
 	if strings.Contains(string(accRaw), string(plainBytes)) {
 		t.Fatalf("issuer-service-accounts contains plaintext secret")
+	}
+
+	if _, err := issuer.EnsureServiceAccountSecrets(ctx, client, issuer.ServiceAccountInitConfig{
+		Namespace:  ns,
+		SecretName: "issuer-service-accounts",
+		Desired:    map[string]issuer.DesiredServiceAccount{},
+	}); err != nil {
+		t.Fatalf("remove svc-dbt: %v", err)
+	}
+	createObject(ctx, t, k8s, "/api/v1/namespaces/"+ns+"/secrets", map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata":   map[string]any{"name": issuer.BootstrapSecretName("svc-dbt")},
+		"data": map[string]string{
+			"client_id": base64.StdEncoding.EncodeToString([]byte("svc-dbt")),
+			"secret":    base64.StdEncoding.EncodeToString([]byte("stale-leftover-secret")),
+		},
+	})
+	res3, err := issuer.EnsureServiceAccountSecrets(ctx, client, issuer.ServiceAccountInitConfig{
+		Namespace:  ns,
+		SecretName: "issuer-service-accounts",
+		Desired: map[string]issuer.DesiredServiceAccount{
+			"svc-dbt": {Enabled: true, ExpiresAt: "2032-01-01T00:00:00Z"},
+		},
+	})
+	if err != nil || res3.Created != 1 {
+		t.Fatalf("re-add over existing bootstrap secret = (%+v, %v), want Created=1", res3, err)
+	}
+	bootRaw2, st, err := k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+issuer.BootstrapSecretName("svc-dbt"))
+	if err != nil || st != http.StatusOK {
+		t.Fatalf("get refreshed bootstrap secret: HTTP %d, %v", st, err)
+	}
+	var bootSec2 struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(bootRaw2, &bootSec2); err != nil {
+		t.Fatal(err)
+	}
+	plain2, err := base64.StdEncoding.DecodeString(bootSec2.Data["secret"])
+	if err != nil || !issuer.ValidServiceAccountSecret(string(plain2)) || string(plain2) == string(plainBytes) {
+		t.Fatalf("refreshed bootstrap secret invalid or unchanged: %v", err)
+	}
+	accRaw2, st, err := k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/issuer-service-accounts")
+	if err != nil || st != http.StatusOK {
+		t.Fatalf("get refreshed issuer-service-accounts: HTTP %d, %v", st, err)
+	}
+	var accSec2 struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(accRaw2, &accSec2); err != nil {
+		t.Fatal(err)
+	}
+	accJSON2, err := base64.StdEncoding.DecodeString(accSec2.Data["accounts.json"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	accPath := filepath.Join(t.TempDir(), "accounts.json")
+	if err := os.WriteFile(accPath, accJSON2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store2, err := issuer.LoadFileServiceAccountStore(accPath, nil)
+	if err != nil {
+		t.Fatalf("LoadFileServiceAccountStore: %v", err)
+	}
+	if err := store2.Verify(ctx, "svc-dbt", string(plain2), time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("refreshed hash did not match patched bootstrap secret: %v", err)
 	}
 }
 

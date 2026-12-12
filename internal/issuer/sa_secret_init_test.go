@@ -180,6 +180,42 @@ func TestEnsureServiceAccountSecretsLifecycle(t *testing.T) {
 	if res3.Removed != 1 {
 		t.Fatalf("removal res = %+v, want Removed=1", res3)
 	}
+
+	api.secrets["tenant-issuer/"+BootstrapSecretName("svc-dbt")] = k8sSecretObject{
+		APIVersion: "v1",
+		Kind:       "Secret",
+		Metadata:   k8sSecretMetadata{Name: BootstrapSecretName("svc-dbt"), Namespace: "tenant-issuer"},
+		Data: map[string]string{
+			"client_id": base64.StdEncoding.EncodeToString([]byte("svc-dbt")),
+			"secret":    base64.StdEncoding.EncodeToString([]byte("stale-secret")),
+		},
+	}
+	res4, err := EnsureServiceAccountSecrets(context.Background(), client, ServiceAccountInitConfig{
+		Namespace:  "tenant-issuer",
+		SecretName: defaultServiceAccountsSecretName,
+		Desired: map[string]DesiredServiceAccount{
+			"svc-dbt": {Enabled: true},
+		},
+	})
+	if err != nil || res4.Created != 1 {
+		t.Fatalf("re-add over stale bootstrap secret = (%+v, %v), want Created=1", res4, err)
+	}
+	refreshedBoot := api.secrets["tenant-issuer/"+BootstrapSecretName("svc-dbt")]
+	refreshedPlain, err := base64.StdEncoding.DecodeString(refreshedBoot.Data["secret"])
+	if err != nil || !ValidServiceAccountSecret(string(refreshedPlain)) {
+		t.Fatalf("refreshed bootstrap secret invalid: %v", err)
+	}
+	refreshedAccRaw, err := base64.StdEncoding.DecodeString(api.secrets["tenant-issuer/"+defaultServiceAccountsSecretName].Data[serviceAccountsSecretDataKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshedCompiled, err := parseServiceAccountsFile(refreshedAccRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !refreshedCompiled["svc-dbt"].secrets[0].matches(string(refreshedPlain)) {
+		t.Fatalf("re-added secret hash does not match patched bootstrap secret")
+	}
 }
 
 func TestInitServiceAccountsValidationAndHelpers(t *testing.T) {
