@@ -89,16 +89,14 @@ database:
   adminUser: "pgadmin"
   # Secret (key: password) the admin password is read from.
   adminPasswordSecret: "pgadmin-secret"
-  # createSecret=true: the chart creates adminPasswordSecret. It holds
-  # adminPassword when that is set, and otherwise a random password,
-  # generated on install and kept across upgrades of the release. Keeping it
-  # reads the live Secret, so a render without cluster access (helm template,
-  # GitOps) generates a new one each time: set adminPassword there instead.
-  # createSecret=false: create adminPasswordSecret yourself.
+  # createSecret=true: a pre-install/pre-upgrade hook Job creates
+  # adminPasswordSecret inside the cluster when missing and keeps an existing
+  # one untouched, surviving `helm uninstall` just as the Postgres PVC does.
+  # createSecret=false: create adminPasswordSecret yourself (the Terraform
+  # module writes it as a Kubernetes Secret and passes its name here).
   # Only the setup Job (setup below) connects as adminUser; no running service
   # does. Polaris connects as its own role (polaris below), so this password
   # never leaves this namespace.
-  adminPassword: ""
   createSecret: true
   # extraDatabases: additional databases created at first boot via initdb script.
   extraDatabases: []

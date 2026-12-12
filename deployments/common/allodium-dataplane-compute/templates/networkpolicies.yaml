@@ -769,6 +769,39 @@ spec:
           port: {{ . }}
         {{- end }}
 {{- end }}
+---
+# 8d. Temporary API-server egress for the pre-install/pre-upgrade create-if-absent
+#     Secret initializer hook Jobs (Polaris catalog credentials, Trino internal
+#     secret, gateway mask salt, gateway Valkey password and TLS). Runs at hook
+#     weight -15 so it is active before any init Job runs even on an upgrade
+#     where default-deny-egress is already in place, and is deleted automatically
+#     once the hook phase succeeds.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-init-secrets-apiserver-egress
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: allodium-init-secrets
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $.Values.networkPolicy.apiServer.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
 {{- end }}
 {{- /* Read the subchart value defensively: a disabled allodium-agent
        contributes no defaults, so any level of compute.jwt may be absent or

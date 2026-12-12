@@ -51,16 +51,16 @@ bootstrap:
 # bootstrap jobs, plus the allodium-agent chart (compute.catalogCredentialSecret,
 # for the warehouses and clusters it spawns), all read from it by name.
 #
-#   create=true  → this chart owns the Secret (default). Leave rootSecret /
-#                  trinoSecret empty to auto-generate a random secret on first
-#                  install (preserved across upgrades); pin them only where an
-#                  out-of-band consumer needs a KNOWN value (e.g. a dev overlay
-#                  whose control-plane UI authenticates to Polaris).
+#   create=true  → a pre-install/pre-upgrade hook Job creates the Secret
+#                  in-cluster when missing and keeps an existing Secret
+#                  untouched (default). Leave rootSecret empty to generate a
+#                  random secret on first install; pin it only where an
+#                  out-of-band consumer needs a KNOWN value.
 #   create=false → reference an existing (vault/operator-managed) Secret via
-#                  secretName; required for a relational-jdbc deploy whose
-#                  pre-install schema-bootstrap job must read it. The Secret must
-#                  provide keys: root-secret, trino-secret, root-credential,
-#                  trino-credential, bootstrap-credentials.
+#                  secretName; the chart renders no hook Job. The Secret must
+#                  provide keys: root-secret, root-credential,
+#                  bootstrap-credentials, trino-credential, spark-credential,
+#                  identity-sync-credential.
 # -----------------------------------------------------------------------
 catalogCredentials:
   create: true

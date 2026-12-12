@@ -476,14 +476,69 @@ tests:
           any: true
         template: templates/job-bootstrap-catalog.yaml
 
-  - it: keeps an identity-sync-credential key in the catalog-credentials Secret
-    # Empty on first install; the bootstrap job writes it. Upgrades keep what
-    # the job last wrote (read back via lookup, which unittest cannot fake).
+  - it: renders a create-if-absent hook Job and RBAC for catalog-credentials instead of a Secret
+    # Empty placeholders on first install; the bootstrap job writes service
+    # principal credentials, and upgrades preserve existing Secret values
+    # in-cluster without rendering a Secret.
     template: templates/catalog-credentials-secret.yaml
     asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
       - equal:
-          path: stringData["identity-sync-credential"]
-          value: ""
+          path: automountServiceAccountToken
+          value: false
+        documentIndex: 0
+      - isKind:
+          of: Role
+        documentIndex: 1
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["secrets"]
+              verbs: ["create"]
+            - apiGroups: [""]
+              resources: ["secrets"]
+              resourceNames: ["polaris-catalog-credentials"]
+              verbs: ["get", "patch"]
+        documentIndex: 1
+      - isKind:
+          of: RoleBinding
+        documentIndex: 2
+      - isKind:
+          of: Job
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-10"
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        documentIndex: 3
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: allodium-init-secrets
+        documentIndex: 3
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'identity-sync-credential'
+        documentIndex: 3
+
+  - it: renders no catalog-credentials hook Job when catalogCredentials.create is false
+    template: templates/catalog-credentials-secret.yaml
+    set:
+      catalogCredentials.create: false
+    asserts:
+      - hasDocuments:
+          count: 0
 
   # --- catalog:admin principal role ---------------------------------------------
   # The gateway's identity sync assigns this role from allodium_roles and
@@ -854,46 +909,35 @@ tests:
           pattern: 'api DELETE "\$API/api/management/v1/principals/\$SPARK_CLIENT_ID" "" 404 >/dev/null'
         template: templates/job-bootstrap-catalog.yaml
 
-  # The live Secret below stands in for one an earlier install's bootstrap
-  # job wrote; the chart reads it back through lookup.
-  - it: blanks a stored spark-credential when the Spark principal is off
+  # The init Job reconciles spark-credential according to SPARK_ENABLED:
+  # blanking it when Spark is off and keeping it when Spark is on.
+  - it: passes SPARK_ENABLED=false to the init Job when the Spark principal is off
     template: templates/catalog-credentials-secret.yaml
     set:
       spark.principal.enabled: false
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr: { version: "v1", resource: "secrets" }
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata: { name: polaris-catalog-credentials, namespace: NAMESPACE }
-          data:
-            spark-credential: c3Bhcmstb2xkOnNwYXJrLXNlY3JldA==
-            trino-credential: dHJpbm8tb2xkOnRyaW5vLXNlY3JldA==
+    documentSelector:
+      path: kind
+      value: Job
     asserts:
-      - equal:
-          path: stringData["spark-credential"]
-          value: ""
-      - equal:
-          path: stringData["trino-credential"]
-          value: trino-old:trino-secret
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_ENABLED
+            value: "false"
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'if \[ "\$SPARK_ENABLED" = "true" \]; then\s+_want_sc="\$_cur_sc"\s+else\s+_want_sc=""'
 
-  - it: keeps a stored spark-credential across upgrades when the Spark principal is on
+  - it: passes SPARK_ENABLED=true to the init Job when the Spark principal is on
     template: templates/catalog-credentials-secret.yaml
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr: { version: "v1", resource: "secrets" }
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata: { name: polaris-catalog-credentials, namespace: NAMESPACE }
-          data:
-            spark-credential: c3Bhcmstb2xkOnNwYXJrLXNlY3JldA==
+    set:
+      spark.principal.enabled: true
+    documentSelector:
+      path: kind
+      value: Job
     asserts:
-      - equal:
-          path: stringData["spark-credential"]
-          value: spark-old:spark-secret
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_ENABLED
+            value: "true"

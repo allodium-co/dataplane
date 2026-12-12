@@ -525,7 +525,7 @@ spec:
         # in-place update is enough.
         - name: valkey-ca
           secret:
-            secretName: gateway-valkey-tls
+            secretName: {{ include "allodium-dataplane-compute.gateway.valkeyTlsSecretName" . }}
             items:
               - key: ca.crt
                 path: ca.crt
@@ -537,7 +537,7 @@ spec:
         # items rather than subPath, so a replaced key reaches running pods.
         - name: mask-salt
           secret:
-            secretName: gateway-mask-salt
+            secretName: {{ include "allodium-dataplane-compute.gateway.maskSaltSecretName" . }}
             defaultMode: 0444
             items:
               - key: key

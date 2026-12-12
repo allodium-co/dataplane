@@ -506,6 +506,20 @@ resource "kubernetes_config_map" "tool_gateway_ca" {
   }
 }
 
+# Postgres superuser (pgadmin) password, created in the storage namespace and
+# referenced by name from the storage chart so no password ever appears in
+# chart values or an install ConfigMap.
+resource "kubernetes_secret" "postgres_admin" {
+  metadata {
+    name      = "postgres-admin-password"
+    namespace = kubernetes_namespace.pl_storage.metadata[0].name
+  }
+
+  data = {
+    password = var.postgres_password
+  }
+}
+
 resource "helm_release" "pl_storage" {
   name       = "allodium-dataplane-storage"
   repository = "oci://${var.chart_registry}"
@@ -525,10 +539,10 @@ resource "helm_release" "pl_storage" {
           size             = var.postgres_storage_size
         }
         database = {
-          name          = "lakehouse_db"
-          adminUser     = "pgadmin"
-          adminPassword = var.postgres_password
-          createSecret  = true
+          name                = "lakehouse_db"
+          adminUser           = "pgadmin"
+          adminPasswordSecret = kubernetes_secret.postgres_admin.metadata[0].name
+          createSecret        = false
         }
         # Generates missing role password Secrets inside the cluster and
         # mirrors only the three compute-facing ones (polaris, query_log_writer,
@@ -591,6 +605,7 @@ resource "helm_release" "pl_storage" {
     helm_release.pl_issuer,
     kubernetes_namespace.pl_storage,
     kubernetes_namespace.pl_compute,
+    kubernetes_secret.postgres_admin,
     kubernetes_secret.storage_image_pull,
   ]
 }
