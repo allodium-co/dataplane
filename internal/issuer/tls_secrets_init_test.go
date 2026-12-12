@@ -560,7 +560,7 @@ func TestKubeSecretsClientPatchAndCLISubcommands(t *testing.T) {
 		"--token-file", tokenFile,
 	}, getenv, &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("init-jwks-tls exit = %d, stderr = %s", code, stderr.String())
+		t.Fatalf("init-jwks-tls exit = %d, stdout = %s, stderr = %s", code, stdout.String(), stderr.String())
 	}
 
 	tlsObj := secrets["tenant-acme-issuer/"+DefaultJWKSTLSSecretName]
