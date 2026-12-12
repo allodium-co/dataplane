@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -172,6 +173,55 @@ func TestOrRefuse(t *testing.T) {
 	if err := dialAndClose(t, valkeytls.OrRefuse(valkeytls.NewDialer(ca.WriteFile(t))), mr.Addr()); err != nil {
 		t.Fatalf("a given dialer is used: %v", err)
 	}
+}
+
+func TestCheckableExposesSyscallConnForTLS(t *testing.T) {
+	ca := valkeytlstest.NewCA(t, "valkey-ca")
+	mr := valkeytlstest.Run(t, ca)
+
+	if err := dialAndClose(t, valkeytls.Checkable(nil), mr.Addr()); err == nil {
+		t.Fatal("nil dialer must fail")
+	}
+
+	d := valkeytls.Checkable(valkeytls.NewDialer(ca.WriteFile(t)))
+	conn, err := d(t.Context(), "tcp", mr.Addr())
+	if err != nil {
+		t.Fatalf("dial TLS: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		t.Fatal("TLS conn does not implement syscall.Conn")
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil || raw == nil {
+		t.Fatalf("SyscallConn() = (%v, %v), want non-nil raw conn", raw, err)
+	}
+
+	plain := valkeytls.Checkable(func(_ context.Context, _, _ string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		return c1, nil
+	})
+	pc, err := plain(t.Context(), "tcp", "unused")
+	if err != nil {
+		t.Fatalf("dial pipe: %v", err)
+	}
+	_ = pc.Close()
+
+	nonSysTLS := valkeytls.Checkable(func(_ context.Context, _, _ string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		return tls.Client(c1, &tls.Config{ServerName: "localhost", MinVersion: tls.VersionTLS13}), nil
+	})
+	tc, err := nonSysTLS(t.Context(), "tcp", "unused")
+	if err != nil {
+		t.Fatalf("dial non-syscall TLS: %v", err)
+	}
+	if _, ok := tc.(syscall.Conn); ok {
+		t.Fatal("TLS conn over net.Pipe must not claim syscall.Conn")
+	}
+	_ = tc.Close()
 }
 
 func writeFile(t testing.TB, content string) string {

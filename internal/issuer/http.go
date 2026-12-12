@@ -1,9 +1,11 @@
 package issuer
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	jose "github.com/go-jose/go-jose/v4"
 
@@ -208,14 +210,23 @@ func registerInternalOAuthRoutes(mux *http.ServeMux, oauth *OAuthService) {
 	})
 }
 
-func NewHealthHandler(ready func() bool, metrics *Metrics) http.Handler {
+func withDrainCloseHeader(draining *atomic.Bool, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if draining != nil && draining.Load() {
+			w.Header().Set("Connection", "close")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func NewHealthHandler(ready func(context.Context) bool, metrics *Metrics) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(PathHealthz, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
-	mux.HandleFunc(PathReadyz, func(w http.ResponseWriter, _ *http.Request) {
-		if ready != nil && !ready() {
+	mux.HandleFunc(PathReadyz, func(w http.ResponseWriter, r *http.Request) {
+		if ready != nil && !ready(r.Context()) {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}

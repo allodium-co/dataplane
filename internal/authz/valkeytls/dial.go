@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"syscall"
 )
 
 // Dial is the shape of go-redis's Options.Dialer: it opens one connection
@@ -87,4 +88,36 @@ func OrRefuse(d Dial) Dial {
 		return Refuse
 	}
 	return d
+}
+
+type checkableTLSConn struct {
+	*tls.Conn
+	raw syscall.Conn
+}
+
+func (c checkableTLSConn) SyscallConn() (syscall.RawConn, error) {
+	return c.raw.SyscallConn()
+}
+
+func Checkable(d Dial) Dial {
+	base := OrRefuse(d)
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := base(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		return wrapCheckableConn(conn), nil
+	}
+}
+
+func wrapCheckableConn(conn net.Conn) net.Conn {
+	tc, ok := conn.(*tls.Conn)
+	if !ok {
+		return conn
+	}
+	sc, ok := tc.NetConn().(syscall.Conn)
+	if !ok {
+		return conn
+	}
+	return checkableTLSConn{Conn: tc, raw: sc}
 }

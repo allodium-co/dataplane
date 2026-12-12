@@ -614,3 +614,78 @@ func TestMachineLogsCarryNoCredential(t *testing.T) {
 		}
 	}
 }
+
+func TestMachineWarmCacheFailsClosedWith503AndRetryAfterWhenIssuerUnreachable(t *testing.T) {
+	const validClient = "svc-dbt"
+	f := newMachineFixture(t)
+	f.verifier.secrets[validClient] = machineSecret
+	req := domain.Request{Method: "POST", Host: host, Path: path, Authorization: basicAuth(validClient, machineSecret)}
+
+	first := f.check(t, req)
+	wantMachineAllowed(t, first, f.tokens.last())
+
+	f.verifier.setErr(errors.New("dial tcp: connection refused"))
+	outage := f.check(t, req)
+	wantMachineDenied(t, outage, 503, domain.ReasonMachineBackendUnavailable)
+	if outage.ResponseHeaders["retry-after"] != "1" {
+		t.Fatalf("Retry-After = %q, want 1", outage.ResponseHeaders["retry-after"])
+	}
+
+	f.verifier.setErr(ErrCredentialRefused)
+	refused := f.check(t, req)
+	wantMachineDenied(t, refused, 401, domain.ReasonCredentialRefused)
+
+	var prom bytes.Buffer
+	f.c.WriteMetrics(&prom)
+	out := prom.String()
+	for _, want := range []string{
+		`gateway_machine_verify_total{outcome="ok"} 1`,
+		`gateway_machine_verify_total{outcome="refused"} 1`,
+		`gateway_machine_verify_total{outcome="unavailable"} 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("metrics missing %q in:\n%s", want, out)
+		}
+	}
+
+	logs := f.logs.String()
+	if strings.Contains(logs, machineSecret) {
+		t.Fatalf("logs leaked machine secret: %s", logs)
+	}
+	for _, want := range []string{
+		"client_id=" + validClient,
+		"reason=" + string(domain.ReasonMachineBackendUnavailable),
+		"reason=" + string(domain.ReasonCredentialRefused),
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs missing %q in:\n%s", want, logs)
+		}
+	}
+}
+
+func TestMachineLogsRedactInvalidClientIDOnSwappedCredentials(t *testing.T) {
+	f := newMachineFixture(t)
+	swappedSecret := "alm_svc_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA123456"
+	swappedReq := domain.Request{
+		Method:        "POST",
+		Host:          host,
+		Path:          path,
+		Authorization: basicAuth(swappedSecret, "svc-dbt"),
+	}
+
+	f.verifier.setErr(ErrCredentialRefused)
+	refused := f.check(t, swappedReq)
+	wantMachineDenied(t, refused, 401, domain.ReasonCredentialRefused)
+
+	f.verifier.setErr(errors.New("dial tcp: connection refused"))
+	outage := f.check(t, swappedReq)
+	wantMachineDenied(t, outage, 503, domain.ReasonMachineBackendUnavailable)
+
+	logs := f.logs.String()
+	if strings.Contains(logs, swappedSecret) || strings.Contains(logs, "alm_svc_") {
+		t.Fatalf("logs leaked secret placed in Basic username: %s", logs)
+	}
+	if !strings.Contains(logs, "client_id=<invalid>") {
+		t.Fatalf("logs missing redacted client_id=<invalid>: %s", logs)
+	}
+}

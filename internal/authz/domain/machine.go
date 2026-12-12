@@ -230,6 +230,14 @@ func isPrintableUTF8(b []byte) bool {
 	return utf8.Valid(b) && strings.IndexFunc(string(b), unicode.IsControl) < 0
 }
 
+var serviceAccountClientIDPattern = regexp.MustCompile(`^svc-[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
+
+const maxServiceAccountClientIDLen = 63
+
+func ValidServiceAccountClientID(id string) bool {
+	return len(id) <= maxServiceAccountClientIDLen && serviceAccountClientIDPattern.MatchString(id)
+}
+
 // machinePathPattern is /v1/statement followed by one or more segments of
 // RFC 3986 unreserved characters: the shape of every nextUri Trino hands out.
 // It admits no percent-encoding, which could hide a dot segment or a slash,

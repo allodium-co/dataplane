@@ -439,3 +439,25 @@ func TestVerifyAccessTokenIgnoresMachineClaims(t *testing.T) {
 		t.Fatalf("VerifyAccessToken: %v", err)
 	}
 }
+
+func TestValidServiceAccountClientID(t *testing.T) {
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"svc-dbt", true},
+		{"svc-a", true},
+		{"svc-123-abc", true},
+		{"svc-" + strings.Repeat("a", 59), true},
+		{"svc-" + strings.Repeat("a", 60), false},
+		{"etl-client", false},
+		{"alm_svc_secretvalue", false},
+		{"svc-bad-", false},
+		{"svc-Bad", false},
+		{"", false},
+	} {
+		if got := ValidServiceAccountClientID(tc.id); got != tc.want {
+			t.Errorf("ValidServiceAccountClientID(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}

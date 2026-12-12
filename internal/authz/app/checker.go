@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/allodium-co/contract/tokenclaims"
@@ -84,7 +85,27 @@ type Checker struct {
 	ruleTables RuleTables
 	// machine, when set, decides Basic requests from machine clients. See
 	// EnableMachineAccess.
-	machine *machineAccess
+	machine       *machineAccess
+	machineVerify machineVerifyMetrics
+}
+
+type machineVerifyMetrics struct {
+	ok          atomic.Uint64
+	refused     atomic.Uint64
+	unavailable atomic.Uint64
+}
+
+func (c *Checker) WriteMetrics(w io.Writer) {
+	_, _ = fmt.Fprintf(w,
+		"# HELP gateway_machine_verify_total Total number of gateway machine credential verifications by outcome.\n"+
+			"# TYPE gateway_machine_verify_total counter\n"+
+			"gateway_machine_verify_total{outcome=\"ok\"} %d\n"+
+			"gateway_machine_verify_total{outcome=\"refused\"} %d\n"+
+			"gateway_machine_verify_total{outcome=\"unavailable\"} %d\n",
+		c.machineVerify.ok.Load(),
+		c.machineVerify.refused.Load(),
+		c.machineVerify.unavailable.Load(),
+	)
 }
 
 // RuleTables names the tables that have access rules.

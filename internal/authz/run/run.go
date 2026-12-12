@@ -969,7 +969,11 @@ type pinger interface {
 func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs, activity, ruleBundle http.Handler) error {
 	g := grpc.NewServer()
 	hs := extauthz.Register(g, extauthz.New(checker, slog.Default()))
-	servers := httpServers(ls, newHealthMux(keys, store), activity, catalogs, ruleBundle)
+	var extraMetrics []metricsWriter
+	if mw, ok := checker.(metricsWriter); ok {
+		extraMetrics = append(extraMetrics, mw)
+	}
+	servers := httpServers(ls, newHealthMux(keys, store, extraMetrics...), activity, catalogs, ruleBundle)
 
 	errc := make(chan error, 1+len(servers))
 	go func() { errc <- g.Serve(ls.grpc) }()
@@ -1068,19 +1072,28 @@ type jwksMetricsWriter interface {
 	WriteMetrics(w io.Writer, prefix string)
 }
 
-func newHealthMux(keys readiness, store pinger) *http.ServeMux {
+type metricsWriter interface {
+	WriteMetrics(w io.Writer)
+}
+
+func newHealthMux(keys readiness, store pinger, extra ...metricsWriter) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthzHandler)
 	mux.HandleFunc("GET /readyz", readyzHandler(keys, store))
-	mux.HandleFunc("GET /metrics", metricsHandler(keys))
+	mux.HandleFunc("GET /metrics", metricsHandler(keys, extra...))
 	return mux
 }
 
-func metricsHandler(keys readiness) http.HandlerFunc {
+func metricsHandler(keys readiness, extra ...metricsWriter) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		if m, ok := keys.(jwksMetricsWriter); ok {
 			m.WriteMetrics(w, "allodium_authz_jwks")
+		}
+		for _, m := range extra {
+			if m != nil {
+				m.WriteMetrics(w)
+			}
 		}
 	}
 }
