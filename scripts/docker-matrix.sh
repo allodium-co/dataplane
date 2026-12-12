@@ -39,12 +39,22 @@ if [ "$1" = "--all" ]; then
 fi
 
 dockerfile_copy_sources() {
-  local df="$1" line rest tok count i from_stage
+  local df="$1" line rest tok count i from_stage emitted=0
   local -a tokens=() srcs=()
-  while IFS= read -r line; do
+  if [ ! -r "$df" ]; then
+    echo "error: cannot read Dockerfile: $df" >&2
+    return 1
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       COPY[[:space:]]*) ;;
       *) continue ;;
+    esac
+    case "$line" in
+      *\\)
+        echo "error: multi-line COPY in $df is not supported by docker-matrix.sh" >&2
+        return 1
+        ;;
     esac
     rest="${line#COPY}"
     set -f
@@ -57,6 +67,10 @@ dockerfile_copy_sources() {
       case "$tok" in
         --from=*) from_stage=1; break ;;
         --*) continue ;;
+        \[*)
+          echo "error: JSON-array COPY in $df is not supported by docker-matrix.sh" >&2
+          return 1
+          ;;
         *) srcs+=("$tok") ;;
       esac
     done
@@ -68,10 +82,28 @@ dockerfile_copy_sources() {
       tok="${srcs[$i]}"
       tok="${tok#./}"
       tok="${tok%/}"
-      [ -n "$tok" ] && printf '%s\n' "$tok"
+      if [ -z "$tok" ] || [ "$tok" = "." ]; then
+        echo "error: whole-context COPY in $df is not supported by docker-matrix.sh" >&2
+        return 1
+      fi
+      printf '%s\n' "$tok"
+      emitted=$((emitted + 1))
       i=$((i + 1))
     done
   done <"$df"
+  if [ "$emitted" -eq 0 ]; then
+    echo "error: found no context COPY lines in $df" >&2
+    return 1
+  fi
+}
+
+load_copy_sources() {
+  local df="$1" out line
+  out="$(dockerfile_copy_sources "$df")"
+  LOADED_SRCS=()
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] && LOADED_SRCS+=("$line")
+  done <<<"$out"
 }
 
 is_go_test_path() {
@@ -94,31 +126,27 @@ matches_any_prefix() {
   return 1
 }
 
-AGENT_SRCS=()
-while IFS= read -r src; do
-  [ -n "$src" ] && AGENT_SRCS+=("$src")
-done < <(dockerfile_copy_sources "Dockerfile")
+LOADED_SRCS=()
+load_copy_sources "Dockerfile"
+AGENT_SRCS=("${LOADED_SRCS[@]}")
 
-QUERY_LOG_SRCS=()
-while IFS= read -r src; do
-  [ -n "$src" ] && QUERY_LOG_SRCS+=("$src")
-done < <(dockerfile_copy_sources "images/query-log/Dockerfile")
+load_copy_sources "images/query-log/Dockerfile"
+QUERY_LOG_SRCS=("${LOADED_SRCS[@]}")
 
-ISSUER_SRCS=()
-while IFS= read -r src; do
-  [ -n "$src" ] && ISSUER_SRCS+=("$src")
-done < <(dockerfile_copy_sources "images/issuer/Dockerfile")
+load_copy_sources "images/issuer/Dockerfile"
+ISSUER_SRCS=("${LOADED_SRCS[@]}")
 
 CHANGED_FILES=()
 if [ "$1" = "--files" ]; then
-  while IFS= read -r f; do
+  while IFS= read -r f || [ -n "$f" ]; do
     [ -n "$f" ] && CHANGED_FILES+=("$f")
   done
 else
   BASE_REF="$1"
-  while IFS= read -r f; do
+  diff_out="$(git diff --name-only --no-renames "${BASE_REF}...HEAD")"
+  while IFS= read -r f || [ -n "$f" ]; do
     [ -n "$f" ] && CHANGED_FILES+=("$f")
-  done < <(git diff --name-only --no-renames "${BASE_REF}...HEAD")
+  done <<<"$diff_out"
 fi
 
 if [ "${#CHANGED_FILES[@]}" -eq 0 ]; then
@@ -144,7 +172,6 @@ for f in "${CHANGED_FILES[@]}"; do
     Dockerfile | .dockerignore)
       need_agent=1
       ;;
-    internal/issuer/* | internal/querylog/*) ;;
     *)
       if ! is_go_test_path "$f" && matches_any_prefix "$f" "${AGENT_SRCS[@]}"; then
         need_agent=1

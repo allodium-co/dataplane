@@ -88,7 +88,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
             go-mod-${{ runner.os }}-
 
@@ -96,7 +96,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
             go-build-${{ runner.os }}-
 
@@ -105,10 +105,15 @@ jobs:
 
       # Runs every package except test/symptom (which runs in parallel in
       # go-symptom against envtest; test/symptom has no statements of its own,
-      # so cover.out for CRAP is identical).
+      # so cover.out for CRAP is identical). ENVTEST_REQUIRED=1 fails loudly
+      # if any test outside test/symptom ever starts using internal/k8stest.
       - name: go test (unit)
+        env:
+          ENVTEST_REQUIRED: "1"
         run: |
-          mapfile -t pkgs < <(go list ./... | grep -v '^github.com/allodium-co/dataplane/test/symptom$')
+          all_pkgs="$(go list ./...)"
+          mapfile -t pkgs < <(grep -Ev '^github\.com/allodium-co/dataplane/test/symptom(/|$)' <<<"$all_pkgs")
+          test "${#pkgs[@]}" -gt 0
           go test -count=1 -coverprofile=cover.out "${pkgs[@]}"
 
       # Scores the profile above (no second test run) with the settings in
@@ -160,8 +165,8 @@ jobs:
         run: go tool govulncheck ./...
 
   # Runs the envtest-backed symptom suite in parallel with the unit/lint job.
-  # Restores go's module cache read-only so it never races go to write a
-  # partial module cache under the go.sum key.
+  # Restores go's module and build caches read-only so it never races go to
+  # write a partial cache under the shared go.mod/go.sum key.
   go-symptom:
     name: go-symptom
     runs-on: ubuntu-latest
@@ -177,7 +182,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/go/pkg/mod
-          key: go-mod-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
             go-mod-${{ runner.os }}-
 
@@ -185,7 +190,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
             go-build-${{ runner.os }}-
 
@@ -201,10 +206,10 @@ jobs:
           test -d "$assets"
           echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
-      - name: go test ./test/symptom
+      - name: go test ./test/symptom/...
         env:
           ENVTEST_REQUIRED: "1"
-        run: go test -count=1 ./test/symptom
+        run: go test -count=1 ./test/symptom/...
 
   helm:
     name: helm
@@ -233,7 +238,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: helm-go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: helm-go-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
           restore-keys: |
             helm-go-${{ runner.os }}-
 
