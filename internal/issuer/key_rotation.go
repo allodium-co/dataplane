@@ -719,13 +719,17 @@ func (m *SigningKeyManager) retryOnConflict(ctx context.Context, fn func() error
 }
 
 func (m *SigningKeyManager) parseActiveKey(sec SecretRecord) (*signing.P256Key, error) {
+	name := sec.Name
+	if name == "" {
+		name = m.secretName
+	}
 	raw, ok := sec.Data[m.activeKeyFile]
 	if !ok || len(raw) == 0 {
-		return nil, fmt.Errorf("issuer: secret %s/%s missing %s", m.namespace, m.secretName, m.activeKeyFile)
+		return nil, fmt.Errorf("issuer: secret %s/%s missing %s", m.namespace, name, m.activeKeyFile)
 	}
 	key, err := signing.ParseP256PrivateKey(raw)
 	if err != nil {
-		return nil, fmt.Errorf("issuer: secret %s/%s %s: %w", m.namespace, m.secretName, m.activeKeyFile, err)
+		return nil, fmt.Errorf("issuer: secret %s/%s %s: %w", m.namespace, name, m.activeKeyFile, err)
 	}
 	return key, nil
 }

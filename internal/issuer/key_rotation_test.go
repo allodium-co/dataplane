@@ -811,3 +811,29 @@ func TestRotationHelpersEdgeCases(t *testing.T) {
 		t.Fatalf("CLI unknown action = %d, want 1", code)
 	}
 }
+
+func TestSigningKeyManager_AdoptMalformedLegacySecretNamesLegacySecret(t *testing.T) {
+	store := newMemSecretStore()
+	if _, err := store.CreateSecret(t.Context(), SecretRecord{
+		Namespace: "ns1",
+		Name:      LegacySigningKeySecretName,
+		Data:      map[string][]byte{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewSigningKeyManager(store, SigningKeyManagerConfig{
+		Namespace:   "ns1",
+		AdoptSecret: LegacySigningKeySecretName,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.Ensure(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "ns1/"+LegacySigningKeySecretName+" missing") {
+		t.Fatalf("Ensure malformed legacy secret err = %v, want error naming %s", err, LegacySigningKeySecretName)
+	}
+	if _, err := mgr.parseActiveKey(SecretRecord{Data: map[string][]byte{}}); err == nil || !strings.Contains(err.Error(), "ns1/"+DefaultSigningKeySecretName+" missing") {
+		t.Fatalf("parseActiveKey empty name err = %v, want fallback %s", err, DefaultSigningKeySecretName)
+	}
+}

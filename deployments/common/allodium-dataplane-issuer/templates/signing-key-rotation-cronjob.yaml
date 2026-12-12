@@ -14,13 +14,13 @@
 {{- fail "allodium-dataplane-issuer: signingKey.rotation.schedule must not be empty when signingKey.rotation.enabled is true." -}}
 {{- end -}}
 {{- $durPattern := "^([0-9]+(h|m|s))+$" -}}
-{{- if not (regexMatch $durPattern $maxKeyAge) -}}
+{{- if not (and (regexMatch $durPattern $maxKeyAge) (regexMatch "[1-9]" $maxKeyAge)) -}}
 {{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.maxKeyAge %q must be a positive Go duration (e.g. 2160h)." $maxKeyAge) -}}
 {{- end -}}
-{{- if not (regexMatch $durPattern $publishWait) -}}
+{{- if not (and (regexMatch $durPattern $publishWait) (regexMatch "[1-9]" $publishWait)) -}}
 {{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.publishWait %q must be a positive Go duration (e.g. 20m)." $publishWait) -}}
 {{- end -}}
-{{- if not (regexMatch $durPattern $retireWait) -}}
+{{- if not (and (regexMatch $durPattern $retireWait) (regexMatch "[1-9]" $retireWait)) -}}
 {{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.retireWait %q must be a positive Go duration (e.g. 75m)." $retireWait) -}}
 {{- end -}}
 {{- $np := .Values.networkPolicy | default dict -}}

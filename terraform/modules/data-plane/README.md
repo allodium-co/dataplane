@@ -1618,11 +1618,9 @@ on `:8081/metrics`:
 - `allodium_issuer_keyset_changes_total`, `allodium_issuer_keyset_keys`,
   `allodium_issuer_keyset_last_change_timestamp_seconds`
 
-Verifiers using `jwks.Source` (the auth gateway and query-log reader) log
-`jwks: issuer key set changed` at `WARN` level and increment
-`allodium_authz_jwks_keyset_changes_total` /
-`allodium_query_log_jwks_keyset_changes_total` whenever keys are published or
-retired.
+Both the auth gateway and query-log reader log `jwks: issuer key set changed`
+at `WARN` level whenever keys are published or retired, and the auth gateway
+additionally increments `allodium_authz_jwks_keyset_changes_total`.
 
 ### Rotating an externally managed signing key (`issuer_signing_key_secret_name`)
 

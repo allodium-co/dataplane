@@ -236,17 +236,17 @@ variable "issuer_signing_key_rotation" {
   }
 
   validation {
-    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.max_key_age))
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.max_key_age)) && can(regex("[1-9]", var.issuer_signing_key_rotation.max_key_age))
     error_message = "issuer_signing_key_rotation.max_key_age must be a positive Go duration such as \"2160h\" or \"720h\"."
   }
 
   validation {
-    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.publish_wait))
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.publish_wait)) && can(regex("[1-9]", var.issuer_signing_key_rotation.publish_wait))
     error_message = "issuer_signing_key_rotation.publish_wait must be a positive Go duration such as \"20m\"."
   }
 
   validation {
-    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.retire_wait))
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.issuer_signing_key_rotation.retire_wait)) && can(regex("[1-9]", var.issuer_signing_key_rotation.retire_wait))
     error_message = "issuer_signing_key_rotation.retire_wait must be a positive Go duration such as \"75m\"."
   }
 }
