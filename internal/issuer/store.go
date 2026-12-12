@@ -30,6 +30,7 @@ const (
 	storeKeyPrefix                 = "issuer:"
 	txKeyNamespace                 = "tx:"
 	codeKeyNamespace               = "code:"
+	breakGlassKeyNamespace         = "bg:"
 	refreshFamilyNamespace         = "rf:"
 	refreshTokenNamespace          = "rt:"
 )
@@ -140,12 +141,24 @@ type AuthCodeRecord struct {
 	PreferredUsername string   `json:"preferred_username"`
 	UpstreamGroups    []string `json:"upstream_groups,omitempty"`
 	IssuedAtUnix      int64    `json:"issued_at_unix"`
+	BreakGlass        bool     `json:"break_glass,omitempty"`
+	BreakGlassCapUnix int64    `json:"break_glass_cap_unix,omitempty"`
+}
+
+type BreakGlassRecord struct {
+	InvocationID  string `json:"invocation_id"`
+	Operator      string `json:"operator"`
+	Reason        string `json:"reason"`
+	CreatedAtUnix int64  `json:"created_at_unix"`
+	ExpiresAtUnix int64  `json:"expires_at_unix"`
 }
 
 type RefreshIdentity struct {
 	Subject           string   `json:"sub"`
 	PreferredUsername string   `json:"preferred_username"`
 	UpstreamGroups    []string `json:"upstream_groups,omitempty"`
+	BreakGlass        bool     `json:"break_glass,omitempty"`
+	BreakGlassCapUnix int64    `json:"break_glass_cap_unix,omitempty"`
 }
 
 type RefreshFamilyParams struct {
@@ -215,6 +228,21 @@ func (s *SessionStore) ConsumeAuthCode(ctx context.Context, code string) (AuthCo
 	var rec AuthCodeRecord
 	if err := s.getDelJSON(ctx, s.codeKey(code), &rec); err != nil {
 		return AuthCodeRecord{}, err
+	}
+	return rec, nil
+}
+
+func (s *SessionStore) SaveBreakGlass(ctx context.Context, secret string, rec BreakGlassRecord, ttl time.Duration) error {
+	if ttl <= 0 {
+		ttl = BreakGlassLinkTTL
+	}
+	return s.setJSON(ctx, s.breakGlassKey(secret), rec, ttl)
+}
+
+func (s *SessionStore) ConsumeBreakGlass(ctx context.Context, secret string) (BreakGlassRecord, error) {
+	var rec BreakGlassRecord
+	if err := s.getDelJSON(ctx, s.breakGlassKey(secret), &rec); err != nil {
+		return BreakGlassRecord{}, err
 	}
 	return rec, nil
 }
@@ -410,6 +438,10 @@ func (s *SessionStore) txKey(state string) string {
 
 func (s *SessionStore) codeKey(code string) string {
 	return s.prefix + codeKeyNamespace + sha256Hex(code)
+}
+
+func (s *SessionStore) breakGlassKey(secret string) string {
+	return s.prefix + breakGlassKeyNamespace + sha256Hex(secret)
 }
 
 func (s *SessionStore) refreshTokenKey(tokHash string) string {

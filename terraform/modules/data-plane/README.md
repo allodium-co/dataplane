@@ -63,6 +63,10 @@ control-plane credential.
   Job, which writes only salted hashes into `Secret/issuer-service-accounts`
   in `issuer_namespace` and creates a one-time `Secret/issuer-sa-secret-<client_id>`
   for the operator to read once and delete (never entering Terraform state).
+- A namespaced Role and RoleBinding `issuer-event-writer` in
+  `issuer_namespace` on the same `issuer` ServiceAccount that let the
+  data-plane issuer create Kubernetes `Event` objects in `issuer_namespace`
+  (for break-glass Warning Events) and nothing else.
 - A PriorityClass `allodium-spark-executor.<compute namespace>`
   (cluster-scoped, value 0, never preempts other pods, not a global default)
   that every Spark executor must carry, and a ResourceQuota in the compute
@@ -306,7 +310,7 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `postgres_password` | Password of the Postgres admin (superuser) role, `pgadmin`. Only the storage chart's setup Job connects with it; Polaris and the query-log service connect as their own roles with generated passwords, and nothing in the compute namespace holds this one. Postgres takes it once, when it initialises its volume, and every storage upgrade logs in with it, so changing it later fails the upgrade: first set the new password on the role yourself (`ALTER ROLE pgadmin PASSWORD '…'` as `pgadmin` in the Postgres pod), then apply. Sensitive. |
 | `control_plane_endpoint` | gRPC endpoint of your hosted control-plane agent server. |
 | `control_plane_cidrs` | CIDR(s) of the control plane's gRPC endpoint (`control_plane_endpoint`). Only the reconciler agent may reach these CIDRs; no compute workload or token verifier does. Required for a cross-cluster install; pass `[]` only for a co-located same-cluster harness. See "Egress" below. |
-| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job, Spark Connect drivers and the auth gateway (to check warehouse identity tokens) may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
+| `api_server_cidrs` | CIDR(s) of your cluster's Kubernetes API server **endpoints**, which the agent, the Polaris bootstrap Job, Spark Connect drivers, the auth gateway (to check warehouse identity tokens) and the data-plane issuer (to emit break-glass Warning Events in `issuer_namespace`) may reach on ports 6443 and 443. List the endpoint addresses, not the `kubernetes` Service ClusterIP: `kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'`, each as `/32` (IPv4) or `/128` (IPv6). On a managed cluster whose endpoint addresses can change, list the narrowest range that holds only the API endpoint, such as GKE's control-plane range or, on EKS, subnets you dedicate to the cluster's control-plane network interfaces. Never a range shared with nodes or other workloads: drivers run your users' code, which could then reach anything listening on those ports in it. At least one entry. A wrong value blocks the agent from the API. See "Network policies" below. |
 | `workspace_id` | Workspace ID issued by the control plane at provisioning. |
 | `enrollment_token` | One-time enrollment credential issued by the control plane. Sensitive. |
 | `jwt_audience` | Audience (`aud`) the access tokens minted by the in-cluster issuer must carry for this data plane. Must not be empty. |
@@ -574,12 +578,15 @@ To keep Spark:
 
 The compute chart locks its namespace down with NetworkPolicies: default-deny
 egress and ingress, with narrow allows. The agent, the Polaris bootstrap Job,
-Spark Connect drivers and the auth gateway may reach the Kubernetes API, and
+Spark Connect drivers, the auth gateway and the data-plane issuer (in
+`issuer_namespace`) may reach the Kubernetes API, and
 only at `api_server_cidrs`: the agent to run your workloads and report usage,
 the bootstrap Job to store the catalog's credentials in a Secret, a driver to
 start its executors, which it may do only within the Spark admission policy,
-and the gateway to check the identity token each warehouse presents when it
-fetches its access rules, which is all its cluster role allows.
+the gateway to check the identity token each warehouse presents when it
+fetches its access rules, which is all its cluster role allows, and the
+data-plane issuer to record break-glass Warning Events in `issuer_namespace`,
+which is all its namespaced role allows.
 NetworkPolicy sees the API server's endpoint address, not the `kubernetes`
 Service ClusterIP, so a CIDR that misses the endpoints blocks the agent.
 
@@ -1175,6 +1182,76 @@ already running keep their old origin and stop working until they are
 stopped and started again, so ask users to restart open notebooks, or
 switch when none are running. The same holds for any later change to
 `tools_domain`.
+
+## Break-glass sign-in
+
+When your upstream OIDC identity provider is unavailable or misconfigured, or
+`idp_mapping` locks administrators out, recover data-plane access using your
+Kubernetes cluster credentials alone. **There is no vendor recovery path**:
+Allodium cannot mint a break-glass link or bypass your data-plane issuer.
+
+### Minting a single-use link
+
+Run the command inside the issuer Deployment (requires `pods/exec` RBAC in
+`issuer_namespace`):
+
+```bash
+kubectl exec -n <issuer_namespace> deploy/issuer -- \
+  issuer break-glass --operator <name> --reason "<text>"
+```
+
+The command talks only to the issuer pod's loopback-only admin listener
+(`127.0.0.1:8082`) and prints a single-use URL on
+`https://login.<dataplane_domain>/break-glass?token=<secret>`:
+
+- **Single use and 15-minute expiry.** The token hash is stored in the issuer's
+  Valkey with a 15-minute TTL and consumed atomically (`GETDEL`) on the first
+  redemption attempt. A second attempt or an expired link is refused.
+- **Reuses the normal token flow.** Redeeming the link skips only the upstream
+  IdP leg and completes the standard OAuth 2.0 PKCE (`S256`) + DPoP redirect to
+  `<workspace_origin>/auth/dataplane/callback`, yielding an authorization code
+  exchanged at `POST /oauth/token`.
+- **Reserved identity.** Tokens carry `sub` and `preferred_username` set to
+  `break-glass:<invocation_id>`. The issuer refuses any upstream IdP ID token
+  whose subject starts with `break-glass:`.
+- **Fixed human roles, no mapping lookup.** Break-glass tokens carry every human
+  data-plane role (`workspace:admin`, `workspace:viewer`, `compute:manager`,
+  `compute:monitor`, `compute:user`, `spark:user`, `catalog:admin`), bypassing
+  `idp_mapping` so a broken mapping cannot block recovery. Break-glass sessions
+  cannot mint notebook kernel or service-account tokens.
+- **Hard 1-hour session cap.** Access tokens live for 5 minutes with rotating
+  DPoP-bound refresh tokens, capped at 1 hour from link redemption. Refresh
+  never extends the cap, and access token `exp` is clamped to it. To continue
+  after an hour, run `issuer break-glass` again for a new audited invocation.
+
+### Audit records
+
+Every minting, redemption and refusal (including a refused upstream
+`break-glass:` subject) emits three independent records. The link's secret is
+never written to any log, Event or error response:
+
+1. **Structured JSON audit log on stdout** (`kubectl logs -n <issuer_namespace> deploy/issuer`):
+   a `WARN` JSON record with `audit: "break_glass"`, `action` (`minted`,
+   `redeemed` or `refused`), `invocation_id`, `subject`, `operator`, `reason`,
+   `roles`, `expires_at`, `redeeming_addr` and (on refusal) `refusal_reason`.
+2. **Kubernetes Warning Event** in `issuer_namespace` attached to
+   `Deployment/issuer` (`kubectl get events -n <issuer_namespace> --field-selector type=Warning`),
+   with reason `BreakGlassMinted`, `BreakGlassRedeemed` or `BreakGlassRefused`.
+   Minting and redemption emit one Event per occurrence; refusal Events are
+   rate-limited to at most one per minute (carrying the aggregated count) so
+   unauthenticated traffic to `login.<dataplane_domain>` cannot flood the
+   Kubernetes API, while every refusal still writes its JSON stdout record and
+   increments the metric. The issuer's `ServiceAccount` (`issuer`) holds a
+   namespaced Role (`issuer-event-writer`) permitting only `create` on `events`
+   in `issuer_namespace`.
+3. **Prometheus counter** on the issuer's `:8081/metrics` endpoint:
+   `allodium_issuer_break_glass_events_total{action="minted"|"redeemed"|"refused"}`.
+   Alert on any increase of this counter (and on Kubernetes API server audit
+   logs for `pods/exec` in `issuer_namespace`).
+
+Recovery through a browser UI without vendor involvement is not part of the
+hosted workspace UI (which signs in through Allodium's realm); it arrives with
+the in-cluster data-plane console using the same break-glass link unchanged.
 
 ## Ingress controller
 

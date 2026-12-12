@@ -1,9 +1,10 @@
 {{- $name := printf "allodium-issuer-tokenreview-%s" .Release.Namespace -}}
 # The issuer pods' identity. Only the issuer container gets a projected API
-# token, and its sole Kubernetes permission is creating TokenReviews so it can
-# verify the compute namespace's gateway ServiceAccount token on
-# /internal/machine-token. No ClusterRole access to Secrets, Pods or anything
-# else.
+# token (never automounted by default), and its sole Kubernetes permissions are:
+# - cluster-scoped TokenReview creation to verify the compute namespace's
+#   gateway ServiceAccount token on /internal/machine-token;
+# - namespaced Event creation in this namespace for break-glass Warning Events.
+# No access to Secrets, Pods or anything else.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -34,6 +35,34 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: issuer
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: issuer-event-writer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: issuer-event-writer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: issuer-event-writer
 subjects:
   - kind: ServiceAccount
     name: issuer

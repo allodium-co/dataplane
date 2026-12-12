@@ -64,6 +64,7 @@ type OAuthConfig struct {
 	KernelIdleTTL    time.Duration
 	RefreshAbsTTL    time.Duration
 	AccessTokenTTL   time.Duration
+	Auditor          *BreakGlassAuditor
 }
 
 type OAuthService struct {
@@ -80,6 +81,7 @@ type OAuthService struct {
 	store                 *SessionStore
 	replay                ReplayClaimer
 	upstream              UpstreamAuthenticator
+	auditor               *BreakGlassAuditor
 	now                   func() time.Time
 	logger                *slog.Logger
 }
@@ -125,6 +127,7 @@ func NewOAuthService(
 		store:                 store,
 		replay:                replayStore,
 		upstream:              upstream,
+		auditor:               cfg.Auditor,
 		now:                   now,
 		logger:                logger,
 	}, nil
@@ -135,10 +138,10 @@ func validateOAuthServiceDeps(
 	signer signing.Signer,
 	store *SessionStore,
 	replayStore ReplayClaimer,
-	upstream UpstreamAuthenticator,
+	_ UpstreamAuthenticator,
 ) error {
-	if !hasRequiredOAuthDeps(signer, store, replayStore, upstream) {
-		return errors.New("issuer: oauth service requires signer, store, replay store and upstream client")
+	if signer == nil || store == nil || replayStore == nil {
+		return errors.New("issuer: oauth service requires signer, store and replay store")
 	}
 	if !tokenclaims.ValidAudience(tokenclaims.Audience(cfg.WorkspaceID)) {
 		return errors.New("issuer: valid workspace_id is required for oauth service")
@@ -174,16 +177,6 @@ func isHTTPSOrigin(u *url.URL) bool {
 func hasNoURLQueryOrFragment(u *url.URL) bool {
 	return u.RawQuery == "" && !u.ForceQuery && u.Fragment == ""
 }
-
-func hasRequiredOAuthDeps(
-	signer signing.Signer,
-	store *SessionStore,
-	replayStore ReplayClaimer,
-	upstream UpstreamAuthenticator,
-) bool {
-	return signer != nil && store != nil && replayStore != nil && upstream != nil
-}
-
 func applyOAuthDefaults(cfg OAuthConfig) OAuthConfig {
 	if cfg.ProofMaxAge <= 0 {
 		cfg.ProofMaxAge = DefaultProofMaxAge
@@ -211,6 +204,10 @@ func applyOAuthDefaults(cfg OAuthConfig) OAuthConfig {
 
 func (s *OAuthService) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
+	if s.upstream == nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "upstream identity provider is not configured")
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		writeOAuthError(w, http.StatusMethodNotAllowed, oauthErrInvalidRequest, "method not allowed")
@@ -357,6 +354,10 @@ func (s *OAuthService) startUpstreamSignIn(w http.ResponseWriter, r *http.Reques
 
 func (s *OAuthService) HandleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	setNoStoreHeaders(w)
+	if s.upstream == nil {
+		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "upstream identity provider is not configured")
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
 		writeOAuthError(w, http.StatusMethodNotAllowed, oauthErrInvalidRequest, "method not allowed")
@@ -373,7 +374,11 @@ func (s *OAuthService) HandleOIDCCallback(w http.ResponseWriter, r *http.Request
 	}
 	identity, err := s.upstream.ExchangeAndVerify(r.Context(), code, s.callbackURI, tx.UpstreamPKCEVerifier, tx.UpstreamNonce)
 	if err != nil {
-		s.writeUpstreamCallbackError(w, err)
+		s.writeUpstreamCallbackError(w, r, err)
+		return
+	}
+	if HasBreakGlassSubjectPrefix(identity.Subject) {
+		s.refuseReservedUpstreamSubject(w, r, identity.Subject)
 		return
 	}
 	if !s.authorizeMappedUser(w, r.Context(), tx.ClientID, identity.Subject, identity.Groups) {
@@ -444,8 +449,10 @@ func (s *OAuthService) consumeCallbackTx(w http.ResponseWriter, ctx context.Cont
 	return tx, true
 }
 
-func (s *OAuthService) writeUpstreamCallbackError(w http.ResponseWriter, err error) {
+func (s *OAuthService) writeUpstreamCallbackError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, ErrReservedSubjectPrefix):
+		s.refuseReservedUpstreamSubject(w, r, "")
 	case errors.Is(err, ErrEntraGroupOverage):
 		writeOAuthError(w, http.StatusForbidden, oauthErrAccessDenied, err.Error())
 	case errors.Is(err, ErrEmptySubject), errors.Is(err, ErrEmptyUsername),
@@ -458,6 +465,16 @@ func (s *OAuthService) writeUpstreamCallbackError(w http.ResponseWriter, err err
 		s.logger.Warn("issuer: upstream callback failed", "err", err)
 		writeOAuthError(w, http.StatusBadGateway, oauthErrTemporarilyUnavail, "upstream identity verification failed")
 	}
+}
+
+func (s *OAuthService) refuseReservedUpstreamSubject(w http.ResponseWriter, r *http.Request, subject string) {
+	s.auditBreakGlass(r.Context(), BreakGlassAuditEvent{
+		Action:        BreakGlassActionRefused,
+		Subject:       subject,
+		RedeemingAddr: redeemingAddr(r),
+		RefusalReason: "reserved_subject_prefix",
+	})
+	writeOAuthError(w, http.StatusForbidden, oauthErrAccessDenied, ErrReservedSubjectPrefix.Error())
 }
 
 func (s *OAuthService) finishCallbackRedirect(w http.ResponseWriter, r *http.Request, tx AuthTransaction, id UpstreamIdentity) {
@@ -729,6 +746,10 @@ func (s *OAuthService) validateAuthCodeBinding(w http.ResponseWriter, rec AuthCo
 }
 
 func (s *OAuthService) issueInitialTokenPair(w http.ResponseWriter, r *http.Request, rec AuthCodeRecord, jkt string) {
+	if rec.BreakGlass {
+		s.issueBreakGlassInitialTokenPair(w, r, rec, jkt)
+		return
+	}
 	id := RefreshIdentity{
 		Subject:           rec.Subject,
 		PreferredUsername: rec.PreferredUsername,
@@ -755,11 +776,49 @@ func (s *OAuthService) issueInitialTokenPair(w http.ResponseWriter, r *http.Requ
 	writeTokenResponse(w, accessToken, refreshToken, s.cfg.AccessTokenTTL)
 }
 
+func (s *OAuthService) issueBreakGlassInitialTokenPair(w http.ResponseWriter, r *http.Request, rec AuthCodeRecord, jkt string) {
+	now := s.now()
+	rem, ok := s.validateBreakGlassTokenGrant(w, r, rec.ClientID, rec.Subject, rec.BreakGlassCapUnix, now)
+	if !ok {
+		return
+	}
+	id := RefreshIdentity{
+		Subject:           rec.Subject,
+		PreferredUsername: rec.PreferredUsername,
+		BreakGlass:        true,
+		BreakGlassCapUnix: rec.BreakGlassCapUnix,
+	}
+	lifetime := min(s.cfg.AccessTokenTTL, rem)
+	accessToken, ok := s.signAccessTokenWithLifetime(w, r.Context(), rec.ClientID, jkt, id, MappedClaims{Roles: BreakGlassRoles()}, lifetime)
+	if !ok {
+		return
+	}
+	refreshToken := randomToken()
+	err := s.store.CreateRefreshFamily(r.Context(), refreshToken, RefreshFamilyParams{
+		ClientID:    rec.ClientID,
+		DPoPJKT:     jkt,
+		Identity:    id,
+		IdleTTL:     min(s.cfg.WorkspaceIdleTTL, rem),
+		AbsoluteTTL: rem,
+		Now:         now,
+	})
+	if err != nil {
+		s.logger.Error("issuer: create break-glass refresh family failed", "err", err)
+		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "session store unavailable")
+		return
+	}
+	writeTokenResponse(w, accessToken, refreshToken, lifetime)
+}
+
 func (s *OAuthService) handleRefreshGrant(w http.ResponseWriter, r *http.Request, presented, clientID string, proof TokenDPoPProof) {
 	now := s.now()
 	id, err := s.store.PeekRefresh(r.Context(), presented, clientID, proof.JKT, now)
 	if err != nil {
 		s.writeRefreshError(w, err)
+		return
+	}
+	if id.BreakGlass {
+		s.handleBreakGlassRefreshGrant(w, r, presented, clientID, proof, id, now)
 		return
 	}
 	mapped, ok := s.evaluateMappingOrWriteError(w, r.Context(), clientID, id.Subject, id.UpstreamGroups, func() {
@@ -778,6 +837,64 @@ func (s *OAuthService) handleRefreshGrant(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeTokenResponse(w, accessToken, nextRefresh, s.cfg.AccessTokenTTL)
+}
+
+func (s *OAuthService) handleBreakGlassRefreshGrant(
+	w http.ResponseWriter,
+	r *http.Request,
+	presented, clientID string,
+	proof TokenDPoPProof,
+	id RefreshIdentity,
+	now time.Time,
+) {
+	rem, ok := s.validateBreakGlassTokenGrant(w, r, clientID, id.Subject, id.BreakGlassCapUnix, now)
+	if !ok {
+		_ = s.store.RevokeRefreshFamily(r.Context(), presented)
+		return
+	}
+	nextRefresh := randomToken()
+	if _, err := s.store.RotateRefresh(r.Context(), presented, nextRefresh, clientID, proof.JKT, now); err != nil {
+		s.writeRefreshError(w, err)
+		return
+	}
+	lifetime := min(s.cfg.AccessTokenTTL, rem)
+	accessToken, ok := s.signAccessTokenWithLifetime(w, r.Context(), clientID, proof.JKT, id, MappedClaims{Roles: BreakGlassRoles()}, lifetime)
+	if !ok {
+		return
+	}
+	writeTokenResponse(w, accessToken, nextRefresh, lifetime)
+}
+
+func (s *OAuthService) validateBreakGlassTokenGrant(
+	w http.ResponseWriter,
+	r *http.Request,
+	clientID, subject string,
+	capUnix int64,
+	now time.Time,
+) (time.Duration, bool) {
+	if clientID != s.workspaceCID {
+		s.auditBreakGlass(r.Context(), BreakGlassAuditEvent{
+			Action:        BreakGlassActionRefused,
+			Subject:       subject,
+			RedeemingAddr: redeemingAddr(r),
+			RefusalReason: "forbidden_client_id",
+		})
+		writeOAuthError(w, http.StatusForbidden, oauthErrAccessDenied, "break-glass sessions are limited to workspace sign-in")
+		return 0, false
+	}
+	rem := time.Unix(capUnix, 0).Sub(now)
+	if rem <= 0 {
+		s.auditBreakGlass(r.Context(), BreakGlassAuditEvent{
+			Action:        BreakGlassActionRefused,
+			Subject:       subject,
+			ExpiresAt:     time.Unix(capUnix, 0).UTC().Format(time.RFC3339),
+			RedeemingAddr: redeemingAddr(r),
+			RefusalReason: "session_expired",
+		})
+		writeOAuthError(w, http.StatusBadRequest, oauthErrInvalidGrant, "break-glass session has expired")
+		return 0, false
+	}
+	return rem, true
 }
 
 func (s *OAuthService) writeRefreshError(w http.ResponseWriter, err error) {
@@ -850,6 +967,10 @@ func (s *OAuthService) mintMappedAccessToken(w http.ResponseWriter, ctx context.
 
 func (s *OAuthService) signMappedAccessToken(w http.ResponseWriter, ctx context.Context, clientID, jkt string, id RefreshIdentity, mapped MappedClaims) (string, bool) {
 	effective := s.filterClaimsForClient(clientID, mapped)
+	return s.signAccessTokenWithLifetime(w, ctx, clientID, jkt, id, effective, s.cfg.AccessTokenTTL)
+}
+
+func (s *OAuthService) signAccessTokenWithLifetime(w http.ResponseWriter, ctx context.Context, clientID, jkt string, id RefreshIdentity, mapped MappedClaims, lifetime time.Duration) (string, bool) {
 	tok, err := SignDPoPAccessToken(ctx, s.signer, AccessTokenRequest{
 		Issuer:            strings.TrimRight(s.cfg.IssuerURL, "/"),
 		Subject:           id.Subject,
@@ -857,9 +978,9 @@ func (s *OAuthService) signMappedAccessToken(w http.ResponseWriter, ctx context.
 		PreferredUsername: id.PreferredUsername,
 		DPoPJKT:           jkt,
 		AuthorizedParty:   clientID,
-		Groups:            effective.Groups,
-		Roles:             effective.Roles,
-		Lifetime:          s.cfg.AccessTokenTTL,
+		Groups:            mapped.Groups,
+		Roles:             mapped.Roles,
+		Lifetime:          lifetime,
 		Now:               s.now(),
 	})
 	if err != nil {

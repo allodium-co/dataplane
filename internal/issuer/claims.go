@@ -17,15 +17,16 @@ const (
 )
 
 var (
-	ErrEntraGroupOverage    = errors.New("issuer: upstream ID token indicates Entra group overage; configure app-assigned groups or app roles")
-	ErrEmptySubject         = errors.New("issuer: upstream ID token has empty subject claim")
-	ErrEmptyUsername        = errors.New("issuer: upstream ID token has empty username claim")
-	ErrUnverifiedEmail      = errors.New("issuer: upstream ID token email is not verified")
-	ErrMalformedGroupsClaim = errors.New("issuer: upstream ID token groups claim is malformed")
-	ErrInvalidIdPPreset     = errors.New("issuer: unknown upstream IdP preset")
-	ErrMissingHostedDomain  = errors.New("issuer: google preset requires hosted_domain")
-	ErrInvalidHostedDomain  = errors.New("issuer: hosted_domain must be a valid lowercase DNS domain")
-	ErrHostedDomainMismatch = errors.New("issuer: upstream ID token hosted domain does not match configured hosted_domain")
+	ErrEntraGroupOverage     = errors.New("issuer: upstream ID token indicates Entra group overage; configure app-assigned groups or app roles")
+	ErrEmptySubject          = errors.New("issuer: upstream ID token has empty subject claim")
+	ErrEmptyUsername         = errors.New("issuer: upstream ID token has empty username claim")
+	ErrUnverifiedEmail       = errors.New("issuer: upstream ID token email is not verified")
+	ErrMalformedGroupsClaim  = errors.New("issuer: upstream ID token groups claim is malformed")
+	ErrInvalidIdPPreset      = errors.New("issuer: unknown upstream IdP preset")
+	ErrMissingHostedDomain   = errors.New("issuer: google preset requires hosted_domain")
+	ErrInvalidHostedDomain   = errors.New("issuer: hosted_domain must be a valid lowercase DNS domain")
+	ErrHostedDomainMismatch  = errors.New("issuer: upstream ID token hosted domain does not match configured hosted_domain")
+	ErrReservedSubjectPrefix = errors.New("issuer: upstream ID token subject uses reserved break-glass prefix")
 )
 
 type ClaimExtractorConfig struct {
@@ -180,6 +181,9 @@ func (e ClaimExtractor) extractIdentityClaims(claims map[string]json.RawMessage)
 	subject := readStringClaim(claims, e.subjectClaim)
 	if subject == "" {
 		return UpstreamIdentity{}, fmt.Errorf("%w (%s)", ErrEmptySubject, e.subjectClaim)
+	}
+	if HasBreakGlassSubjectPrefix(subject) {
+		return UpstreamIdentity{}, ErrReservedSubjectPrefix
 	}
 	username, err := e.extractUsername(claims)
 	if err != nil {

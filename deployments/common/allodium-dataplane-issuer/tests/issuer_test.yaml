@@ -5,6 +5,7 @@ templates:
   - templates/valkey.yaml
   - templates/idp-ca-configmap.yaml
   - templates/deployment.yaml
+  - templates/rbac.yaml
   - templates/ingress.yaml
   - templates/networkpolicies.yaml
 tests:
@@ -495,3 +496,124 @@ tests:
           value:
             - protocol: TCP
               port: 8443
+
+  - it: renders least-privilege namespaced RBAC for break-glass Warning Events alongside TokenReview ClusterRole
+    template: templates/rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 5
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: issuer
+        documentIndex: 0
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        documentIndex: 0
+      - isKind:
+          of: Role
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: issuer-event-writer
+        documentIndex: 3
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["events"]
+              verbs: ["create"]
+        documentIndex: 3
+      - isKind:
+          of: RoleBinding
+        documentIndex: 4
+      - equal:
+          path: roleRef.name
+          value: issuer-event-writer
+        documentIndex: 4
+      - equal:
+          path: subjects[0].name
+          value: issuer
+        documentIndex: 4
+
+  - it: wires issuer ServiceAccount, loopback admin listener, Downward API and projected kube-api-access token
+    template: templates/deployment.yaml
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: issuer
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_ADMIN_ADDR
+            value: 127.0.0.1:8082
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_NAMESPACE
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: metadata.namespace
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_POD_NAME
+            valueFrom:
+              fieldRef:
+                apiVersion: v1
+                fieldPath: metadata.name
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: kube-api-access
+            mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+            readOnly: true
+      - equal:
+          path: spec.template.spec.volumes[4].name
+          value: kube-api-access
+      - equal:
+          path: spec.template.spec.volumes[4].projected.sources[0].serviceAccountToken.expirationSeconds
+          value: 3600
+
+  - it: renders allow-issuer-api-server-egress when apiServer.cidrs is set and refuses empty ports
+    template: templates/networkpolicies.yaml
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 10.0.0.12/32
+    asserts:
+      - hasDocuments:
+          count: 8
+      - equal:
+          path: metadata.name
+          value: allow-issuer-api-server-egress
+        documentIndex: 7
+      - equal:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
+          value: issuer
+        documentIndex: 7
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.cidr
+          value: 10.0.0.12/32
+        documentIndex: 7
+      - equal:
+          path: spec.egress[0].ports[0].port
+          value: 6443
+        documentIndex: 7
+
+  - it: refuses apiServer.cidrs with empty apiServer.ports
+    template: templates/networkpolicies.yaml
+    set:
+      networkPolicy.apiServer.cidrs:
+        - 10.0.0.12/32
+      networkPolicy.apiServer.ports: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "networkPolicy.apiServer.ports must be non-empty"
