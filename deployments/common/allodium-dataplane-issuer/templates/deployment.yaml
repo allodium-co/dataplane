@@ -1,12 +1,15 @@
 {{- $signingKeyDir := "/etc/issuer/signing-key" -}}
 {{- $jwksTLSDir := "/etc/issuer/jwks-tls" -}}
 {{- $mappingDir := "/etc/issuer/mapping" -}}
+{{- $serviceAccountsDir := "/etc/issuer/service-accounts" -}}
 {{- $valkeyCADir := "/etc/issuer/valkey-ca" -}}
 {{- $idpCADir := "/etc/issuer/idp-ca" -}}
 {{- $sk := .Values.signingKey | default dict -}}
 {{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" -}}
 {{- $replicas := .Values.replicas | default 1 | int -}}
 {{- $workspaceId := .Values.workspaceId | default "" | toString | trim -}}
+{{- $computeNs := (.Values.networkPolicy | default dict).computeNamespace | default "allodium-dataplane-compute" | toString | trim -}}
+{{- $machineAudience := "allodium-issuer-machine" -}}
 {{- $idp := .Values.idp | default dict -}}
 {{- $idpIssuer := $idp.issuer | default "" | toString | trim -}}
 {{- $idpClientId := $idp.clientId | default "" | toString | trim -}}
@@ -65,6 +68,7 @@ spec:
         checksum/idp-ca: {{ $idpCABundle | sha256sum }}
       {{- end }}
     spec:
+      serviceAccountName: issuer
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
@@ -95,6 +99,14 @@ spec:
               value: {{ $jwksTLSDir | quote }}
             - name: ISSUER_MAPPING_FILE
               value: {{ printf "%s/mapping.json" $mappingDir | quote }}
+            - name: ISSUER_SERVICE_ACCOUNTS_FILE
+              value: {{ printf "%s/accounts.json" $serviceAccountsDir | quote }}
+            {{- if and $workspaceId $computeNs }}
+            - name: ISSUER_MACHINE_AUDIENCE
+              value: {{ $machineAudience | quote }}
+            - name: ISSUER_MACHINE_SERVICE_ACCOUNT
+              value: {{ printf "system:serviceaccount:%s:gateway" $computeNs | quote }}
+            {{- end }}
             - name: ISSUER_PUBLIC_ADDR
               value: ":8080"
             - name: ISSUER_JWKS_ADDR
@@ -193,6 +205,12 @@ spec:
             - name: idp-mapping
               mountPath: {{ $mappingDir }}
               readOnly: true
+            - name: service-accounts
+              mountPath: {{ $serviceAccountsDir }}
+              readOnly: true
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
             - name: valkey-ca
               mountPath: {{ $valkeyCADir }}
               readOnly: true
@@ -225,6 +243,32 @@ spec:
           configMap:
             name: issuer-idp-mapping
             defaultMode: 0444
+        # Directory mount without subPath so Secret updates from the
+        # pre-install/pre-upgrade initializer propagate to running pods for
+        # live reload by FileServiceAccountStore. Holds salted hashes only.
+        - name: service-accounts
+          secret:
+            secretName: issuer-service-accounts
+            defaultMode: 0444
+        # Projected API credential for TokenReview on /internal/machine-token.
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
         # Public Valkey CA certificate only, never tls.key.
         - name: valkey-ca
           secret:

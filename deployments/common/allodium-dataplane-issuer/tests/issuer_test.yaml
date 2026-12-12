@@ -40,10 +40,10 @@ tests:
           path: spec.template.spec.volumes[0].secret.secretName
           value: customer-kms-signing-key
       - equal:
-          path: spec.template.spec.volumes[3].secret.secretName
+          path: spec.template.spec.volumes[5].secret.secretName
           value: issuer-valkey-tls
       - equal:
-          path: spec.template.spec.volumes[3].secret.items[0].key
+          path: spec.template.spec.volumes[5].secret.items[0].key
           value: ca.crt
       - contains:
           path: spec.template.spec.containers[0].env

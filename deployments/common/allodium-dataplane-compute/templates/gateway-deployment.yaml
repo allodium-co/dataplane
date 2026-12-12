@@ -75,24 +75,10 @@
 {{- /* Where the verifier finds the mask salt's key (gateway-mask-salt-secret.yaml). */}}
 {{- $maskSaltDir := "/etc/authz/mask-salt" }}
 {{- $agentCompute := (index .Values "allodium-agent" | default dict).compute | default dict }}
-{{- /* Where the verifier finds the machine key (gateway-machine-key-secret.yaml). */}}
-{{- $machineKeyDir := "/etc/authz/machine-key" }}
-{{- /*
-  The ClusterSpec the verifier reads machine clients' service accounts from:
-  the one the agent reconciles, reconciler.clusterSpecName (the agent chart
-  defaults it to "default"), in the release namespace, where the agent's own
-  Role lets it read and write ClusterSpecs, so the only place its CR can
-  live. Must equal the name and namespace in gateway-rbac.yaml. The agent's
-  values are read defensively, as in _gateway.tpl.
-*/}}
-{{- $reconciler := (index .Values "allodium-agent" | default dict).reconciler | default dict }}
-{{- $clusterSpecName := "default" }}
-{{- if hasKey $reconciler "clusterSpecName" }}
-{{- $clusterSpecName = $reconciler.clusterSpecName | default "" | toString | trim }}
-{{- end }}
-{{- if not $clusterSpecName }}
-{{- fail "allodium-dataplane-compute: allodium-agent.reconciler.clusterSpecName is empty, but the gateway serves machine clients. The verifier checks their Basic credentials against the service accounts in the agent's ClusterSpec, and the agent serves the gateway its routes only from that ClusterSpec too, so without one no warehouse is reachable. Set allodium-agent.reconciler.clusterSpecName (the agent chart defaults it to default)." }}
-{{- end }}
+{{- $issuerNs := (.Values.networkPolicy | default dict).issuerNamespace | default "allodium-dataplane-issuer" | toString | trim }}
+{{- /* Projected ServiceAccount token audience and mount for calling the in-cluster issuer's /internal/machine-token endpoint. */}}
+{{- $issuerMachineAudience := "allodium-issuer-machine" }}
+{{- $issuerMachineTokenDir := "/var/run/secrets/allodium/issuer-machine-token" }}
 {{- $ruleBundleCatalog := $agentCompute.catalogName | default "" | toString | trim }}
 {{- $warehouseSA := ($agentCompute.trinoRuleBundle | default dict).serviceAccount | default "allodium-warehouse" | toString | trim }}
 {{- if not $ruleBundleCatalog }}
@@ -113,8 +99,7 @@
 # reach, the kernel IdP route, which only tool session pods may reach, and
 # the rule bundle, which only warehouse coordinators may reach
 # (networkpolicies.yaml). The verifier is the one container that talks to
-# the Kubernetes API, only to review warehouses' tokens and to watch the
-# agent's ClusterSpec for machine clients' service accounts
+# the Kubernetes API, only to review warehouses' tokens
 # (gateway-rbac.yaml); Envoy holds no token. While a retired Spark key is
 # configured the verifier also signs requests to the object store with it,
 # to prove the key dead; nothing else in the pod talks to the store.
@@ -145,10 +130,11 @@ spec:
         # Envoy reads its bootstrap only at start; roll the pods when it changes.
         checksum/envoy-config: {{ include (print $.Template.BasePath "/gateway-envoy-config.yaml") . | sha256sum }}
     spec:
-      # The gateway ServiceAccount (gateway-rbac.yaml), whose rights are
-      # creating TokenReviews and reading the agent's one ClusterSpec. Its
-      # token is not mounted into every container: the verifier alone gets
-      # one, from kube-api-access below.
+      # The gateway ServiceAccount (gateway-rbac.yaml), whose sole Kubernetes
+      # permission is creating TokenReviews. Its token is not mounted into
+      # every container: the verifier alone gets one, from kube-api-access
+      # below, and an audience-scoped projected token for the in-cluster
+      # issuer's /internal/machine-token endpoint.
       serviceAccountName: gateway
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -398,23 +384,17 @@ spec:
               value: {{ printf ":%d" $kernelIdPPort | quote }}
             {{- end }}
             # Machine access, always on with the gateway: a Basic credential
-            # on wh-<id>.<domain> is checked against the service accounts in
-            # the agent's ClusterSpec, which the verifier watches itself, and
-            # for an accepted one the verifier mints that account's token
-            # from the issuer's token endpoint by client_credentials,
-            # authenticating with an assertion signed by the machine key
-            # (private_key_jwt). It trusts AUTHZ_JWKS_CA_FILE for that
-            # endpoint, the same IdP. All five or none.
+            # on wh-<id>.<domain> is verified and exchanged for a Bearer token
+            # at the in-cluster data-plane issuer's internal-only HTTPS
+            # endpoint, authenticated by the verifier's projected
+            # ServiceAccount token (audience allodium-issuer-machine) and
+            # trusting AUTHZ_JWKS_CA_FILE. All three or none.
             - name: AUTHZ_MACHINE_WAREHOUSE_DOMAIN
               value: {{ $gw.domain | quote }}
-            - name: AUTHZ_MACHINE_KEY_FILE
-              value: {{ printf "%s/key.pem" $machineKeyDir | quote }}
             - name: AUTHZ_MACHINE_TOKEN_ENDPOINT
-              value: {{ printf "%s/protocol/openid-connect/token" ($jwt.issuer | trimSuffix "/") | quote }}
-            - name: AUTHZ_CLUSTER_SPEC_NAMESPACE
-              value: {{ .Release.Namespace | quote }}
-            - name: AUTHZ_CLUSTER_SPEC_NAME
-              value: {{ $clusterSpecName | quote }}
+              value: {{ printf "https://issuer-jwks.%s.svc.cluster.local:8443/internal/machine-token" $issuerNs | quote }}
+            - name: AUTHZ_MACHINE_SA_TOKEN_FILE
+              value: {{ printf "%s/token" $issuerMachineTokenDir | quote }}
           ports:
             - name: authz-health
               containerPort: 9192
@@ -467,15 +447,14 @@ spec:
             - name: mask-salt
               mountPath: {{ $maskSaltDir }}
               readOnly: true
-            # The verifier only: Envoy faces the browser and never mints a
-            # service account's token.
-            - name: machine-key
-              mountPath: {{ $machineKeyDir }}
+            # The verifier only: Envoy faces the browser and never calls the
+            # in-cluster issuer's machine-token endpoint.
+            - name: issuer-machine-token
+              mountPath: {{ $issuerMachineTokenDir }}
               readOnly: true
             # The verifier only, at the path Kubernetes clients read, so its
-            # TokenReviews and its ClusterSpec watch authenticate as the
-            # gateway ServiceAccount. Envoy faces the browser and gets no API
-            # credential.
+            # TokenReviews authenticate as the gateway ServiceAccount. Envoy
+            # faces the browser and gets no API credential.
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
@@ -591,19 +570,18 @@ spec:
             items:
               - key: key
                 path: key
-        # The machine key (gateway-machine-key-secret.yaml), and nothing else
-        # from that Secret. 0444 for the same reason as mask-salt: the
-        # kubelet owns the file as root, and only the verifier's container
-        # mounts it, so world-readable reaches the verifier and nothing else;
-        # Envoy cannot see the mount at all. A directory mount with items
-        # rather than subPath, like mask-salt.
-        - name: machine-key
-          secret:
-            secretName: gateway-machine-key
+        # Projected ServiceAccount token scoped solely to the in-cluster
+        # issuer's /internal/machine-token audience (never usable against the
+        # Kubernetes API server), bound to this pod and rotated by the kubelet.
+        # Mounted into the verifier container alone, never Envoy.
+        - name: issuer-machine-token
+          projected:
             defaultMode: 0444
-            items:
-              - key: key.pem
-                path: key.pem
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ $issuerMachineAudience | quote }}
+                  expirationSeconds: 600
         # What automountServiceAccountToken would mount into every
         # container, for the verifier alone. The token has no audience of
         # its own, so it is for the API server, and is bound to this pod, so

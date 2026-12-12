@@ -113,46 +113,20 @@ type Config struct {
 	Machine MachineConfig
 }
 
-// machineVars must be set together to take machine clients' Basic
-// credentials.
 var machineVars = []string{
-	"AUTHZ_MACHINE_WAREHOUSE_DOMAIN", "AUTHZ_MACHINE_KEY_FILE", "AUTHZ_MACHINE_TOKEN_ENDPOINT",
-	"AUTHZ_CLUSTER_SPEC_NAMESPACE", "AUTHZ_CLUSTER_SPEC_NAME",
+	"AUTHZ_MACHINE_WAREHOUSE_DOMAIN",
+	"AUTHZ_MACHINE_TOKEN_ENDPOINT",
+	"AUTHZ_MACHINE_SA_TOKEN_FILE",
 }
 
-// MachineConfig enables the machine path: clients such as dbt, JDBC drivers
-// and BI tools send a service account's client ID and secret as Basic
-// credentials to a warehouse host, the gateway checks them against the
-// service accounts in desired state, and forwards the request with a token
-// it mints for that account. Set all of machineVars, or none.
 type MachineConfig struct {
-	// WarehouseDomain is the domain the warehouse hosts wh-<id>.<domain> are
-	// under, a lower-case DNS name without a port. Basic credentials are
-	// taken on those hosts and no other.
 	WarehouseDomain string
-	// KeyFile is the PEM file of the EC P-256 key the gateway signs its
-	// client assertions to the IdP with. It is read once, at start-up.
-	KeyFile string
-	// TokenEndpoint is the IdP realm's token endpoint, where the tokens are
-	// minted: the same IdP whose keys verify browser tokens.
-	TokenEndpoint string
-	// ClusterSpecNamespace and ClusterSpecName locate the ClusterSpec the
-	// agent writes desired state into, whose service accounts are watched.
-	ClusterSpecNamespace string
-	ClusterSpecName      string
-
-	// APIServer is the Kubernetes API's base URL, from kubernetesVars. The
-	// watch dials it after start-up and is never waited for.
-	APIServer string
-	// APICAFile and APITokenFile are the verifier's own ServiceAccount
-	// mount, at the kubelet's standard paths.
-	APICAFile    string
-	APITokenFile string
+	TokenEndpoint   string
+	SATokenFile     string
 }
 
 func (c MachineConfig) Enabled() bool {
-	return c.WarehouseDomain != "" && c.KeyFile != "" && c.TokenEndpoint != "" &&
-		c.ClusterSpecNamespace != "" && c.ClusterSpecName != ""
+	return c.WarehouseDomain != "" && c.TokenEndpoint != "" && c.SATokenFile != ""
 }
 
 // retiredSparkKeyVars must be set together to check that the object store
@@ -575,9 +549,6 @@ func (l *loader) ruleBundle() RuleBundleConfig {
 	return c
 }
 
-// machine reads the machine path's settings: all of machineVars, or none.
-// No error quotes the token endpoint, which could carry user info, or names
-// the key file's path.
 func (l *loader) machine() MachineConfig {
 	missing := l.missing(machineVars)
 	switch {
@@ -589,37 +560,25 @@ func (l *loader) machine() MachineConfig {
 		return MachineConfig{}
 	}
 	c := MachineConfig{
-		WarehouseDomain:      l.get("AUTHZ_MACHINE_WAREHOUSE_DOMAIN"),
-		KeyFile:              l.get("AUTHZ_MACHINE_KEY_FILE"),
-		TokenEndpoint:        l.get("AUTHZ_MACHINE_TOKEN_ENDPOINT"),
-		ClusterSpecNamespace: l.get("AUTHZ_CLUSTER_SPEC_NAMESPACE"),
-		ClusterSpecName:      l.get("AUTHZ_CLUSTER_SPEC_NAME"),
-		APIServer:            l.apiServer("machine access watches the ClusterSpec's service accounts"),
-		APICAFile:            rulebundle.DefaultAPICAFile,
-		APITokenFile:         rulebundle.DefaultAPITokenFile,
+		WarehouseDomain: l.get("AUTHZ_MACHINE_WAREHOUSE_DOMAIN"),
+		TokenEndpoint:   l.get("AUTHZ_MACHINE_TOKEN_ENDPOINT"),
+		SATokenFile:     l.get("AUTHZ_MACHINE_SA_TOKEN_FILE"),
 	}
 	l.check(wrap("AUTHZ_MACHINE_WAREHOUSE_DOMAIN", validateWarehouseDomain(c.WarehouseDomain)))
 	l.check(wrap("AUTHZ_MACHINE_TOKEN_ENDPOINT", validateMachineTokenEndpoint(c.TokenEndpoint)))
-	if !namespaceName.MatchString(c.ClusterSpecNamespace) {
-		l.check(fmt.Errorf("AUTHZ_CLUSTER_SPEC_NAMESPACE: %q is not a Kubernetes namespace name: a DNS label of at most 63 lower-case letters, digits and '-'", c.ClusterSpecNamespace))
-	}
-	if !objectName.MatchString(c.ClusterSpecName) || len(c.ClusterSpecName) > maxSubdomainLen {
-		l.check(fmt.Errorf("AUTHZ_CLUSTER_SPEC_NAME: %q is not a Kubernetes object name: a DNS subdomain of at most 253 lower-case letters, digits, '-' and '.'", c.ClusterSpecName))
+	if !filepath.IsAbs(c.SATokenFile) || strings.IndexFunc(c.SATokenFile, unicode.IsControl) >= 0 {
+		l.check(errors.New("AUTHZ_MACHINE_SA_TOKEN_FILE must be an absolute path without control characters"))
 	}
 	return c
 }
 
-// validateWarehouseDomain applies the checker's own domain rule, so a bad
-// domain is reported with every other problem at load time instead of on
-// its own once wiring starts. A zero Checker and backends that are never
-// asked suffice: EnableMachineAccess checks the domain before anything else
-// and dials nothing.
 func validateWarehouseDomain(domain string) error {
 	var probe app.Checker
+	stub := new(machine.IssuerTokens)
 	return probe.EnableMachineAccess(app.MachineAccess{
 		WarehouseDomain: domain,
-		Credentials:     machine.NewAccounts(nil, nil),
-		Tokens:          new(machine.KeycloakTokens),
+		Credentials:     stub,
+		Tokens:          stub,
 	})
 }
 
@@ -766,8 +725,6 @@ var (
 	// serviceAccountUser is a ServiceAccount's username: a DNS label
 	// namespace and a DNS subdomain name.
 	serviceAccountUser = regexp.MustCompile(`^system:serviceaccount:(` + dnsLabel + `):(` + dnsSubdomain + `)$`)
-	namespaceName      = regexp.MustCompile(`^` + dnsLabel + `$`)
-	objectName         = regexp.MustCompile(`^` + dnsSubdomain + `$`)
 )
 
 // validateServiceAccount requires a ServiceAccount's full username, so a

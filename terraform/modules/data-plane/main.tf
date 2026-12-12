@@ -422,6 +422,10 @@ resource "helm_release" "pl_issuer" {
           namespace = var.ingress_controller_namespace
         }
         dns = local.cluster_dns_values
+        apiServer = {
+          cidrs = var.api_server_cidrs
+          ports = [6443, 443]
+        }
       }
       }, var.idp != null ? {
       idp = {

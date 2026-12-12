@@ -13,12 +13,13 @@ import (
 const (
 	PathDiscovery = "/.well-known/openid-configuration"
 	//nolint:gosec // G101: HTTP route path, not a credential
-	PathToken     = "/oauth/token"
-	PathAuthorize = "/oauth/authorize"
-	PathJWKS      = "/jwks.json"
-	PathHealthz   = "/healthz"
-	PathReadyz    = "/readyz"
-	PathMetrics   = "/metrics"
+	PathToken                = "/oauth/token"
+	PathAuthorize            = "/oauth/authorize"
+	PathJWKS                 = "/jwks.json"
+	PathInternalMachineToken = "/internal/machine-token"
+	PathHealthz              = "/healthz"
+	PathReadyz               = "/readyz"
+	PathMetrics              = "/metrics"
 )
 
 type JWKSProvider interface {
@@ -152,6 +153,10 @@ func writePreflight(w http.ResponseWriter, r *http.Request, allowedOrigin string
 }
 
 func NewJWKSHandler(provider JWKSProvider) http.Handler {
+	return NewInternalHandler(provider, nil)
+}
+
+func NewInternalHandler(provider JWKSProvider, machine http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(PathJWKS, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -174,6 +179,14 @@ func NewJWKSHandler(provider JWKSProvider) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(body)
 	})
+	if machine != nil {
+		mux.Handle(PathInternalMachineToken, machine)
+	} else {
+		mux.HandleFunc(PathInternalMachineToken, func(w http.ResponseWriter, _ *http.Request) {
+			setNoStoreHeaders(w)
+			writeMachineJSON(w, http.StatusServiceUnavailable, map[string]string{"error": oauthErrTemporarilyUnavail})
+		})
+	}
 	return mux
 }
 

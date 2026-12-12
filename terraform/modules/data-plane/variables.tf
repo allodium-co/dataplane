@@ -248,6 +248,8 @@ variable "idp_mapping" {
     service_accounts = optional(map(object({
       groups         = optional(list(string), [])
       allodium_roles = optional(list(string), [])
+      enabled        = optional(bool, true)
+      expires_at     = optional(string, "")
     })), {})
   })
   default  = {}
@@ -327,6 +329,14 @@ variable "idp_mapping" {
       ]
     ]))
     error_message = "idp_mapping.service_accounts must not grant workspace:admin or catalog:admin to a service account."
+  }
+
+  validation {
+    condition = alltrue([
+      for sa in values(var.idp_mapping.service_accounts) :
+      trimspace(sa.expires_at) == "" || can(regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$", trimspace(sa.expires_at)))
+    ])
+    error_message = "idp_mapping.service_accounts expires_at must be empty or an RFC3339 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)."
   }
 }
 
