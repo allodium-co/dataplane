@@ -10,9 +10,10 @@
 # Build from the repository root:
 #   podman build -f images/issuer/Dockerfile -t allodium-issuer .
 #
-# Only the issuer's own packages and the shared P-256 signing package are
-# copied in, so the build fails if they start importing any agent or gateway
-# package; the agent's code is never in the image.
+# Only the issuer's own packages, the shared P-256 signing package, and the
+# authz verifier helper packages it reuses (domain, jwks, replay, valkeytls)
+# are copied in, so the build fails if it starts importing any agent package;
+# the agent's code is never in the image.
 #
 # Both bases are pinned by the digest of their multi-arch index, with the tag
 # kept for readability; move tag and digest together.
@@ -24,6 +25,10 @@ COPY go.mod go.sum ./
 COPY cmd/issuer ./cmd/issuer
 COPY internal/issuer ./internal/issuer
 COPY internal/signing ./internal/signing
+COPY internal/authz/domain ./internal/authz/domain
+COPY internal/authz/jwks ./internal/authz/jwks
+COPY internal/authz/replay ./internal/authz/replay
+COPY internal/authz/valkeytls ./internal/authz/valkeytls
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /issuer ./cmd/issuer
 

@@ -98,6 +98,7 @@ module "data_plane" {
   dataplane_domain = var.dataplane_domain
   workspace_origin = var.workspace_origin
   tls              = var.tls
+  idp              = var.idp
 
   # An empty tools_domain is the module's documented opt-out, tools served
   # beside sign-in under dataplane_domain, until the issued tfvars carry one.

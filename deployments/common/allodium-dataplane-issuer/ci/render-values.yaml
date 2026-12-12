@@ -1,10 +1,11 @@
 # Render fixture for .claude/scripts/gate.sh, .github/workflows/ci.yml and
 # .github/workflows/publish-charts.yml, never for an install. Sets what the
 # Terraform module always passes so every render check covers the Ingress,
-# signing key Secret, internal JWKS TLS Secret + public CA ConfigMap, Services,
-# Deployment, and NetworkPolicies. Placeholder values.
+# signing key Secret, internal JWKS TLS Secret + public CA ConfigMap, dedicated
+# TLS Valkey, Services, Deployment, and NetworkPolicies. Placeholder values.
 domain: lakehouse.example.com
 workspaceOrigin: https://acme.app.example.com
+workspaceId: ws-render-check
 tls:
   secretName: dataplane-tls
 networkPolicy:

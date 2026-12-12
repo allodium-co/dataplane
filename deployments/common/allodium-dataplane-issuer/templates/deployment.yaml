@@ -1,12 +1,44 @@
 {{- $signingKeyDir := "/etc/issuer/signing-key" -}}
 {{- $jwksTLSDir := "/etc/issuer/jwks-tls" -}}
 {{- $mappingDir := "/etc/issuer/mapping" -}}
+{{- $valkeyCADir := "/etc/issuer/valkey-ca" -}}
+{{- $idpCADir := "/etc/issuer/idp-ca" -}}
 {{- $sk := .Values.signingKey | default dict -}}
 {{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" -}}
 {{- $replicas := .Values.replicas | default 1 | int -}}
-# The data-plane token issuer: serves OIDC discovery on :8080 (behind the
-# exact-host login.<domain> Ingress), the internal-only HTTPS JWKS endpoint on
-# :8443 (behind the chart's private CA), and health/metrics on :8081.
+{{- $workspaceId := .Values.workspaceId | default "" | toString | trim -}}
+{{- $idp := .Values.idp | default dict -}}
+{{- $idpIssuer := $idp.issuer | default "" | toString | trim -}}
+{{- $idpClientId := $idp.clientId | default "" | toString | trim -}}
+{{- $idpSecretRef := $idp.clientSecretRef | default dict -}}
+{{- $idpSecretName := $idpSecretRef.name | default "" | toString | trim -}}
+{{- $idpSecretKey := $idpSecretRef.key | default "client-secret" | toString | trim -}}
+{{- $idpCABundle := $idp.caBundle | default "" | toString | trim -}}
+{{- $idpPreset := $idp.preset | default "generic" | toString | trim -}}
+{{- $idpHostedDomain := $idp.hostedDomain | default "" | toString | trim -}}
+{{- $idpProxy := $idp.egressProxy | default dict -}}
+{{- $idpProxyURL := $idpProxy.url | default "" | toString | trim -}}
+{{- if $idpIssuer -}}
+{{- if not $workspaceId -}}
+{{- fail "allodium-dataplane-issuer: workspaceId is required when idp.issuer is set." -}}
+{{- end -}}
+{{- if not $idpClientId -}}
+{{- fail "allodium-dataplane-issuer: idp.clientId is required when idp.issuer is set." -}}
+{{- end -}}
+{{- if or (not $idpSecretName) (not $idpSecretKey) -}}
+{{- fail "allodium-dataplane-issuer: idp.clientSecretRef.name and idp.clientSecretRef.key are required when idp.issuer is set." -}}
+{{- end -}}
+{{- if not (has $idpPreset (list "generic" "entra" "okta" "google")) -}}
+{{- fail (printf "allodium-dataplane-issuer: idp.preset %q must be one of generic, entra, okta, google." $idpPreset) -}}
+{{- end -}}
+{{- if and (eq $idpPreset "google") (not $idpHostedDomain) -}}
+{{- fail "allodium-dataplane-issuer: idp.hostedDomain is required when idp.preset is google." -}}
+{{- end -}}
+{{- end -}}
+# The data-plane token issuer: serves OIDC discovery, browser authorization and
+# token exchange on :8080 (behind the exact-host login.<domain> Ingress), the
+# internal-only HTTPS JWKS endpoint on :8443 (behind the chart's private CA),
+# and health/metrics on :8081.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,6 +60,10 @@ spec:
     metadata:
       labels:
         {{- include "allodium-dataplane-issuer.labels" . | nindent 8 }}
+      {{- if $idpCABundle }}
+      annotations:
+        checksum/idp-ca: {{ $idpCABundle | sha256sum }}
+      {{- end }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -47,6 +83,10 @@ spec:
               value: {{ include "allodium-dataplane-issuer.issuerURL" . | quote }}
             - name: ISSUER_WORKSPACE_ORIGIN
               value: {{ .Values.workspaceOrigin | default "https://localhost" | quote }}
+            {{- if $workspaceId }}
+            - name: ISSUER_WORKSPACE_ID
+              value: {{ $workspaceId | quote }}
+            {{- end }}
             - name: ISSUER_SIGNING_KEY_DIR
               value: {{ $signingKeyDir | quote }}
             - name: ISSUER_SIGNING_KEY_FILE
@@ -63,6 +103,56 @@ spec:
               value: ":8081"
             - name: ISSUER_KEY_RELOAD_INTERVAL
               value: {{ .Values.keyReloadInterval | default "15s" | quote }}
+            - name: ISSUER_VALKEY_ADDR
+              value: {{ printf "issuer-valkey.%s.svc:6379" .Release.Namespace | quote }}
+            - name: ISSUER_VALKEY_CA_FILE
+              value: {{ printf "%s/ca.crt" $valkeyCADir | quote }}
+            - name: ISSUER_VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "allodium-dataplane-issuer.valkeySecretName" . }}
+                  key: password
+            {{- if $idpIssuer }}
+            - name: ISSUER_IDP_ISSUER
+              value: {{ $idpIssuer | quote }}
+            - name: ISSUER_IDP_CLIENT_ID
+              value: {{ $idpClientId | quote }}
+            - name: ISSUER_IDP_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $idpSecretName | quote }}
+                  key: {{ $idpSecretKey | quote }}
+            - name: ISSUER_IDP_PRESET
+              value: {{ $idpPreset | quote }}
+            {{- if $idpHostedDomain }}
+            - name: ISSUER_IDP_HOSTED_DOMAIN
+              value: {{ $idpHostedDomain | quote }}
+            {{- end }}
+            {{- with ($idp.subjectClaim | default "" | toString | trim) }}
+            - name: ISSUER_IDP_SUBJECT_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with ($idp.usernameClaim | default "" | toString | trim) }}
+            - name: ISSUER_IDP_USERNAME_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with ($idp.groupsClaim | default "" | toString | trim) }}
+            - name: ISSUER_IDP_GROUPS_CLAIM
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with ($idp.scopes | default "" | toString | trim) }}
+            - name: ISSUER_IDP_SCOPES
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $idpCABundle }}
+            - name: ISSUER_IDP_CA_FILE
+              value: {{ printf "%s/ca.crt" $idpCADir | quote }}
+            {{- end }}
+            {{- if $idpProxyURL }}
+            - name: ISSUER_IDP_PROXY_URL
+              value: {{ $idpProxyURL | quote }}
+            {{- end }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -103,6 +193,14 @@ spec:
             - name: idp-mapping
               mountPath: {{ $mappingDir }}
               readOnly: true
+            - name: valkey-ca
+              mountPath: {{ $valkeyCADir }}
+              readOnly: true
+            {{- if and $idpIssuer $idpCABundle }}
+            - name: idp-ca
+              mountPath: {{ $idpCADir }}
+              readOnly: true
+            {{- end }}
       volumes:
         # Directory mount without items or subPath so rotated active.pem and
         # overlap *.pub.pem keys added to the Secret reach running pods.
@@ -127,6 +225,20 @@ spec:
           configMap:
             name: issuer-idp-mapping
             defaultMode: 0444
+        # Public Valkey CA certificate only, never tls.key.
+        - name: valkey-ca
+          secret:
+            secretName: issuer-valkey-tls
+            defaultMode: 0444
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- if and $idpIssuer $idpCABundle }}
+        - name: idp-ca
+          configMap:
+            name: issuer-idp-ca
+            defaultMode: 0444
+        {{- end }}
 ---
 # Public Ingress backend: only the HTTP listener (:8080). Never exposes :8443
 # or :8081.

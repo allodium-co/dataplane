@@ -330,6 +330,124 @@ variable "idp_mapping" {
   }
 }
 
+variable "idp" {
+  description = <<-EOT
+    Upstream OIDC identity provider the data-plane issuer signs users in through.
+    Null (the default) leaves interactive sign-in off (endpoints fail closed) while keeping the issuer's signing key, Valkey and internal JWKS running.
+    When set:
+      issuer            - Exact HTTPS OIDC issuer URL (e.g. https://login.microsoftonline.com/<tenant>/v2.0).
+      client_id         - Confidential OIDC client ID registered at the upstream IdP with redirect URI https://login.<dataplane_domain>/oidc/callback.
+      client_secret_ref - Reference { name, key } to a pre-existing Kubernetes Secret in issuer_namespace holding the client secret. Never defaulted; the module never reads or stores the secret value.
+      ca_bundle         - Optional PEM CA bundle (public certificates only, never a private key) trusted for the upstream IdP or TLS-intercepting proxy, appended to system roots.
+      preset            - Optional claim preset: "generic" (default), "entra", "okta", or "google".
+      hosted_domain     - Required when preset is "google": exact Google Workspace hosted domain (hd claim in the ID token). Personal Gmail accounts (no hd) and other domains are refused.
+      subject_claim     - Optional claim override for the stable user subject (defaults to "oid" for entra, "sub" otherwise).
+      username_claim    - Optional claim override for preferred_username.
+      groups_claim      - Optional claim override for upstream groups (defaults to "groups").
+      scopes            - Optional space-separated OIDC scopes requested from the upstream IdP (defaults to "openid profile email").
+      egress_cidrs      - Optional IPv4/IPv6 CIDRs the issuer may dial directly to reach the upstream IdP.
+      egress_ports      - Optional TCP ports for egress_cidrs (defaults to [443]).
+      egress_proxy      - Optional { url, cidrs, ports } for an HTTP/HTTPS egress proxy through which the issuer reaches the upstream IdP.
+  EOT
+  type = object({
+    issuer    = string
+    client_id = string
+    client_secret_ref = object({
+      name = string
+      key  = optional(string, "client-secret")
+    })
+    ca_bundle      = optional(string, "")
+    preset         = optional(string, "generic")
+    hosted_domain  = optional(string, "")
+    subject_claim  = optional(string, "")
+    username_claim = optional(string, "")
+    groups_claim   = optional(string, "")
+    scopes         = optional(string, "openid profile email")
+    egress_cidrs   = optional(list(string), [])
+    egress_ports   = optional(list(number), [443])
+    egress_proxy = optional(object({
+      url   = string
+      cidrs = list(string)
+      ports = list(number)
+    }), null)
+  })
+  default  = null
+  nullable = true
+
+  validation {
+    condition     = var.idp == null ? true : can(regex("^https://[^\\s]+$", var.idp.issuer))
+    error_message = "idp.issuer must be an https:// URL without whitespace."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (trimspace(var.idp.client_id) != "" && !can(regex("\\s", var.idp.client_id)))
+    error_message = "idp.client_id must be non-empty and contain no whitespace."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (length(var.idp.client_secret_ref.name) <= 253 && can(regex("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", var.idp.client_secret_ref.name)))
+    error_message = "idp.client_secret_ref.name must be a valid Kubernetes Secret name in issuer_namespace."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : can(regex("^[-._a-zA-Z0-9]{1,253}$", var.idp.client_secret_ref.key))
+    error_message = "idp.client_secret_ref.key must be a valid Secret data key (1-253 characters of letters, digits, '-', '_' and '.')."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (var.idp.ca_bundle == "" || strcontains(var.idp.ca_bundle, "-----BEGIN CERTIFICATE-----"))
+    error_message = "idp.ca_bundle must be empty or contain at least one PEM certificate (-----BEGIN CERTIFICATE-----)."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : !strcontains(var.idp.ca_bundle, "PRIVATE KEY")
+    error_message = "idp.ca_bundle must hold public CA certificates only, never a private key."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : contains(["generic", "entra", "okta", "google"], var.idp.preset)
+    error_message = "idp.preset must be one of generic, entra, okta, or google."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (var.idp.preset != "google" || trimspace(var.idp.hosted_domain) != "")
+    error_message = "idp.hosted_domain is required when idp.preset is \"google\": every Google account shares https://accounts.google.com, so a hosted domain is required to refuse personal Gmail accounts and other Workspace domains."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (var.idp.hosted_domain == "" || (length(var.idp.hosted_domain) <= 253 && can(regex("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$", var.idp.hosted_domain))))
+    error_message = "idp.hosted_domain must be empty or a lowercase DNS domain of at least two labels (e.g. acme.com)."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : alltrue([for c in var.idp.egress_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each idp.egress_cidrs entry must be a valid IPv4 or IPv6 CIDR."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (length(var.idp.egress_ports) > 0 && alltrue([for p in var.idp.egress_ports : p >= 1 && p <= 65535 && floor(p) == p]))
+    error_message = "idp.egress_ports must list at least one TCP port between 1 and 65535."
+  }
+
+  validation {
+    condition = var.idp == null ? true : (
+      var.idp.egress_proxy == null ? true : (
+        can(regex("^https?://[^\\s]+$", var.idp.egress_proxy.url)) &&
+        length(var.idp.egress_proxy.cidrs) > 0 &&
+        alltrue([for c in var.idp.egress_proxy.cidrs : can(cidrhost(c, 0))]) &&
+        length(var.idp.egress_proxy.ports) > 0 &&
+        alltrue([for p in var.idp.egress_proxy.ports : p >= 1 && p <= 65535 && floor(p) == p])
+      )
+    )
+    error_message = "idp.egress_proxy must specify an http:// or https:// url, at least one valid CIDR in cidrs, and at least one port (1-65535) in ports."
+  }
+
+  validation {
+    condition     = var.idp == null ? true : (length(var.idp.egress_cidrs) > 0 || var.idp.egress_proxy != null)
+    error_message = "idp must specify egress_cidrs or egress_proxy so the issuer can reach the upstream IdP under default-deny egress."
+  }
+}
+
 variable "control_plane_endpoint" {
   description = "host:port of the control plane's agent gateway, as issued in the tfvars file. The agent always dials it over TLS, trusting the system roots or control_plane_ca_bundle."
   type        = string

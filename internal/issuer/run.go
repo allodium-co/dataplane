@@ -9,11 +9,15 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/allodium-co/contract/tokenclaims"
+	"github.com/allodium-co/dataplane/internal/authz/replay"
+	"github.com/allodium-co/dataplane/internal/authz/valkeytls"
 	"github.com/allodium-co/dataplane/internal/signing"
 )
 
@@ -25,27 +29,40 @@ const (
 	defaultJWKSAddr       = ":8443"
 	defaultHealthAddr     = ":8081"
 	defaultReloadInterval = 15 * time.Second
+	defaultArmInterval    = 5 * time.Second
+	replayKeyPrefix       = "issuer:dpop:"
 	shutdownGrace         = 15 * time.Second
 	readHeaderTimeout     = 10 * time.Second
 )
 
 type Config struct {
-	IssuerURL       string
-	WorkspaceOrigin string
-	SigningKeyDir   string
-	SigningKeyFile  string
-	JWKSTLSDir      string
-	MappingFile     string
-	PublicAddr      string
-	JWKSAddr        string
-	HealthAddr      string
-	ReloadInterval  time.Duration
+	IssuerURL        string
+	WorkspaceOrigin  string
+	WorkspaceID      string
+	SigningKeyDir    string
+	SigningKeyFile   string
+	JWKSTLSDir       string
+	MappingFile      string
+	PublicAddr       string
+	JWKSAddr         string
+	HealthAddr       string
+	ReloadInterval   time.Duration
+	ValkeyAddr       string
+	ValkeyPassword   string
+	ValkeyCAFile     string
+	ValkeyDial       valkeytls.Dial
+	IdP              IdPConfig
+	ProofMaxAge      time.Duration
+	ProofMaxFuture   time.Duration
+	ProofsPerSubject int
+	Now              func() time.Time
 }
 
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	cfg := Config{
 		IssuerURL:       strings.TrimSpace(getenv("ISSUER_URL")),
 		WorkspaceOrigin: strings.TrimSpace(getenv("ISSUER_WORKSPACE_ORIGIN")),
+		WorkspaceID:     strings.TrimSpace(getenv("ISSUER_WORKSPACE_ID")),
 		SigningKeyDir:   envOrDefault(getenv, "ISSUER_SIGNING_KEY_DIR", defaultSigningKeyDir),
 		SigningKeyFile:  envOrDefault(getenv, "ISSUER_SIGNING_KEY_FILE", signing.DefaultActiveKeyFile),
 		JWKSTLSDir:      envOrDefault(getenv, "ISSUER_JWKS_TLS_DIR", defaultJWKSTLSDir),
@@ -54,18 +71,67 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		JWKSAddr:        envOrDefault(getenv, "ISSUER_JWKS_ADDR", defaultJWKSAddr),
 		HealthAddr:      envOrDefault(getenv, "ISSUER_HEALTH_ADDR", defaultHealthAddr),
 		ReloadInterval:  defaultReloadInterval,
+		ValkeyAddr:      strings.TrimSpace(getenv("ISSUER_VALKEY_ADDR")),
+		ValkeyPassword:  getenv("ISSUER_VALKEY_PASSWORD"),
+		ValkeyCAFile:    strings.TrimSpace(getenv("ISSUER_VALKEY_CA_FILE")),
+		IdP:             idpConfigFromEnv(getenv),
 	}
-	if raw := strings.TrimSpace(getenv("ISSUER_KEY_RELOAD_INTERVAL")); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 {
-			return Config{}, fmt.Errorf("issuer: invalid ISSUER_KEY_RELOAD_INTERVAL %q", raw)
-		}
-		cfg.ReloadInterval = d
+	if err := parseOptionalEnvDurations(&cfg, getenv); err != nil {
+		return Config{}, err
 	}
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func idpConfigFromEnv(getenv func(string) string) IdPConfig {
+	return IdPConfig{
+		Issuer:        strings.TrimSpace(getenv("ISSUER_IDP_ISSUER")),
+		ClientID:      strings.TrimSpace(getenv("ISSUER_IDP_CLIENT_ID")),
+		ClientSecret:  getenv("ISSUER_IDP_CLIENT_SECRET"),
+		CAFile:        strings.TrimSpace(getenv("ISSUER_IDP_CA_FILE")),
+		ProxyURL:      strings.TrimSpace(getenv("ISSUER_IDP_PROXY_URL")),
+		Preset:        strings.TrimSpace(getenv("ISSUER_IDP_PRESET")),
+		HostedDomain:  strings.TrimSpace(getenv("ISSUER_IDP_HOSTED_DOMAIN")),
+		SubjectClaim:  strings.TrimSpace(getenv("ISSUER_IDP_SUBJECT_CLAIM")),
+		UsernameClaim: strings.TrimSpace(getenv("ISSUER_IDP_USERNAME_CLAIM")),
+		GroupsClaim:   strings.TrimSpace(getenv("ISSUER_IDP_GROUPS_CLAIM")),
+		Scopes:        strings.TrimSpace(getenv("ISSUER_IDP_SCOPES")),
+	}
+}
+
+func parseOptionalEnvDurations(cfg *Config, getenv func(string) string) error {
+	if err := parsePositiveDuration(getenv, "ISSUER_KEY_RELOAD_INTERVAL", &cfg.ReloadInterval); err != nil {
+		return err
+	}
+	if err := parsePositiveDuration(getenv, "ISSUER_PROOF_MAX_AGE", &cfg.ProofMaxAge); err != nil {
+		return err
+	}
+	if err := parsePositiveDuration(getenv, "ISSUER_PROOF_MAX_FUTURE", &cfg.ProofMaxFuture); err != nil {
+		return err
+	}
+	if raw := strings.TrimSpace(getenv("ISSUER_PROOFS_PER_SUBJECT")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return fmt.Errorf("issuer: invalid ISSUER_PROOFS_PER_SUBJECT %q", raw)
+		}
+		cfg.ProofsPerSubject = n
+	}
+	return nil
+}
+
+func parsePositiveDuration(getenv func(string) string, key string, dst *time.Duration) error {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fmt.Errorf("issuer: invalid %s %q", key, raw)
+	}
+	*dst = d
+	return nil
 }
 
 func envOrDefault(getenv func(string) string, key, fallback string) string {
@@ -79,7 +145,29 @@ func validateConfig(cfg Config) error {
 	if err := validateHTTPSOrigin("ISSUER_URL", cfg.IssuerURL, false); err != nil {
 		return err
 	}
-	return validateHTTPSOrigin("ISSUER_WORKSPACE_ORIGIN", cfg.WorkspaceOrigin, true)
+	if err := validateHTTPSOrigin("ISSUER_WORKSPACE_ORIGIN", cfg.WorkspaceOrigin, true); err != nil {
+		return err
+	}
+	if err := cfg.IdP.Validate(); err != nil {
+		return err
+	}
+	return validateIdPDependencies(cfg)
+}
+
+func validateIdPDependencies(cfg Config) error {
+	if !cfg.IdP.Enabled() {
+		return nil
+	}
+	if !tokenclaims.ValidAudience(tokenclaims.Audience(cfg.WorkspaceID)) {
+		return errors.New("issuer: valid ISSUER_WORKSPACE_ID is required when ISSUER_IDP_ISSUER is set")
+	}
+	if cfg.ValkeyAddr == "" {
+		return errors.New("issuer: ISSUER_VALKEY_ADDR is required when ISSUER_IDP_ISSUER is set")
+	}
+	if cfg.ValkeyCAFile == "" && cfg.ValkeyDial == nil {
+		return errors.New("issuer: ISSUER_VALKEY_CA_FILE is required when ISSUER_VALKEY_ADDR is set")
+	}
+	return nil
 }
 
 func validateHTTPSOrigin(name, raw string, allowLocalhostHTTP bool) error {
@@ -122,6 +210,9 @@ type Runtime struct {
 	KeyRing         *signing.FileKeyRing
 	Mapping         MappingStore
 	Metrics         *Metrics
+	SessionStore    *SessionStore
+	ReplayStore     *replay.Store
+	OAuth           *OAuthService
 	PublicAddr      string
 	JWKSAddr        string
 	HealthAddr      string
@@ -133,10 +224,14 @@ type Runtime struct {
 	healthServer    *http.Server
 	mappingReloader mappingReloader
 	reloadEvery     time.Duration
+	replayTTL       time.Duration
 	logger          *slog.Logger
 }
 
 func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *slog.Logger) (*Runtime, error) {
+	if err := validateConfig(cfg); err != nil {
+		return nil, err
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -153,7 +248,7 @@ func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *s
 	if err != nil {
 		return nil, err
 	}
-	return bindRuntime(ctx, cfg, ring, store, mapReloader, metrics, reloader, logger)
+	return initRuntimeServices(ctx, cfg, ring, store, mapReloader, metrics, reloader, logger)
 }
 
 func resolveMappingStore(cfg Config, mapping MappingStore, metrics *Metrics, logger *slog.Logger) (MappingStore, mappingReloader, error) {
@@ -175,6 +270,76 @@ func resolveMappingStore(cfg Config, mapping MappingStore, metrics *Metrics, log
 		return nil, nil, err
 	}
 	return store, store, nil
+}
+
+func initRuntimeServices(
+	ctx context.Context,
+	cfg Config,
+	ring *signing.FileKeyRing,
+	mapping MappingStore,
+	mapReloader mappingReloader,
+	metrics *Metrics,
+	reloader *CertReloader,
+	logger *slog.Logger,
+) (*Runtime, error) {
+	sessionStore, replayStore := buildValkeyStores(cfg)
+	oauthSvc, err := buildOAuthService(cfg, ring, mapping, sessionStore, replayStore, logger)
+	if err != nil {
+		closeStores(sessionStore, replayStore)
+		return nil, err
+	}
+	rt, err := bindRuntime(ctx, cfg, ring, mapping, mapReloader, metrics, reloader, sessionStore, replayStore, oauthSvc, logger)
+	if err != nil {
+		closeStores(sessionStore, replayStore)
+		return nil, err
+	}
+	return rt, nil
+}
+
+func buildValkeyStores(cfg Config) (*SessionStore, *replay.Store) {
+	if cfg.ValkeyAddr == "" {
+		return nil, nil
+	}
+	dial := cfg.ValkeyDial
+	if dial == nil && cfg.ValkeyCAFile != "" {
+		dial = valkeytls.NewDialer(cfg.ValkeyCAFile)
+	}
+	return NewSessionStore(cfg.ValkeyAddr, cfg.ValkeyPassword, dial),
+		replay.New(cfg.ValkeyAddr, cfg.ValkeyPassword, replayKeyPrefix, dial)
+}
+
+func closeStores(sessionStore *SessionStore, replayStore *replay.Store) {
+	if sessionStore != nil {
+		_ = sessionStore.Close()
+	}
+	if replayStore != nil {
+		_ = replayStore.Close()
+	}
+}
+
+func buildOAuthService(
+	cfg Config,
+	ring *signing.FileKeyRing,
+	mapping MappingStore,
+	sessionStore *SessionStore,
+	replayStore *replay.Store,
+	logger *slog.Logger,
+) (*OAuthService, error) {
+	if !cfg.IdP.Enabled() {
+		return nil, nil
+	}
+	upstream, err := NewUpstreamOIDCClient(cfg.IdP, cfg.Now)
+	if err != nil {
+		return nil, err
+	}
+	return NewOAuthService(OAuthConfig{
+		IssuerURL:        cfg.IssuerURL,
+		WorkspaceOrigin:  cfg.WorkspaceOrigin,
+		WorkspaceID:      cfg.WorkspaceID,
+		ProofMaxAge:      cfg.ProofMaxAge,
+		ProofMaxFuture:   cfg.ProofMaxFuture,
+		ProofsPerSubject: cfg.ProofsPerSubject,
+	}, ring, mapping, sessionStore, replayStore, upstream, cfg.Now, logger)
 }
 
 func loadRing(cfg Config, metrics *Metrics, logger *slog.Logger) (*signing.FileKeyRing, error) {
@@ -202,19 +367,27 @@ func bindRuntime(
 	mapReloader mappingReloader,
 	metrics *Metrics,
 	reloader *CertReloader,
+	sessionStore *SessionStore,
+	replayStore *replay.Store,
+	oauthSvc *OAuthService,
 	logger *slog.Logger,
 ) (*Runtime, error) {
 	pubLn, jwksLn, healthLn, err := listenAll(ctx, cfg.PublicAddr, cfg.JWKSAddr, cfg.HealthAddr)
 	if err != nil {
 		return nil, err
 	}
-	ready := func() bool {
-		return ring.KeyID() != "" && reloader.Loaded()
-	}
+	ready := buildReadyFunc(ring, reloader, sessionStore)
+	oauthCfg := applyOAuthDefaults(OAuthConfig{
+		ProofMaxAge:    cfg.ProofMaxAge,
+		ProofMaxFuture: cfg.ProofMaxFuture,
+	})
 	return &Runtime{
 		KeyRing:         ring,
 		Mapping:         mapping,
 		Metrics:         metrics,
+		SessionStore:    sessionStore,
+		ReplayStore:     replayStore,
+		OAuth:           oauthSvc,
 		PublicAddr:      pubLn.Addr().String(),
 		JWKSAddr:        jwksLn.Addr().String(),
 		HealthAddr:      healthLn.Addr().String(),
@@ -223,7 +396,11 @@ func bindRuntime(
 		healthLn:        healthLn,
 		mappingReloader: mapReloader,
 		publicServer: &http.Server{
-			Handler:           NewPublicHandler(PublicConfig{IssuerURL: cfg.IssuerURL, WorkspaceOrigin: cfg.WorkspaceOrigin}),
+			Handler: NewPublicHandler(PublicConfig{
+				IssuerURL:       cfg.IssuerURL,
+				WorkspaceOrigin: cfg.WorkspaceOrigin,
+				OAuth:           oauthSvc,
+			}),
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
 		jwksServer: &http.Server{
@@ -239,8 +416,23 @@ func bindRuntime(
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
 		reloadEvery: cfg.ReloadInterval,
+		replayTTL:   oauthCfg.ProofMaxAge + oauthCfg.ProofMaxFuture,
 		logger:      logger,
 	}, nil
+}
+
+func buildReadyFunc(ring *signing.FileKeyRing, reloader *CertReloader, sessionStore *SessionStore) func() bool {
+	return func() bool {
+		if ring.KeyID() == "" || !reloader.Loaded() {
+			return false
+		}
+		if sessionStore != nil {
+			if err := sessionStore.Ping(context.Background()); err != nil {
+				return false
+			}
+		}
+		return true
+	}
 }
 
 func listenAll(ctx context.Context, pubAddr, jwksAddr, healthAddr string) (pub, jwks, health net.Listener, err error) {
@@ -264,6 +456,7 @@ func listenAll(ctx context.Context, pubAddr, jwksAddr, healthAddr string) (pub, 
 }
 
 func (rt *Runtime) Serve(ctx context.Context) error {
+	defer closeStores(rt.SessionStore, rt.ReplayStore)
 	rt.logger.Info("issuer: serving",
 		"public_addr", rt.PublicAddr,
 		"jwks_addr", rt.JWKSAddr,
@@ -278,7 +471,33 @@ func (rt *Runtime) Serve(ctx context.Context) error {
 		rt.reloadLoop(gctx)
 		return nil
 	})
+	if rt.ReplayStore != nil {
+		g.Go(func() error {
+			rt.armLoop(gctx)
+			return nil
+		})
+	}
 	return g.Wait()
+}
+
+func (rt *Runtime) armLoop(ctx context.Context) {
+	rt.armOnce(ctx)
+	ticker := time.NewTicker(defaultArmInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rt.armOnce(ctx)
+		}
+	}
+}
+
+func (rt *Runtime) armOnce(ctx context.Context) {
+	if _, err := rt.ReplayStore.Arm(ctx, rt.replayTTL); err != nil && ctx.Err() == nil {
+		rt.logger.Warn("issuer: replay store arm failed", "err", err)
+	}
 }
 
 func serveHTTP(ctx context.Context, srv *http.Server, ln net.Listener, useTLS bool) error {

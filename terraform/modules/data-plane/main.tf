@@ -449,6 +449,7 @@ resource "helm_release" "pl_issuer" {
     yamlencode(merge({
       domain          = var.dataplane_domain
       workspaceOrigin = var.workspace_origin
+      workspaceId     = var.workspace_id
       signingKey = {
         existingSecret = var.issuer_signing_key_secret_name
       }
@@ -471,7 +472,30 @@ resource "helm_release" "pl_issuer" {
         }
         dns = local.cluster_dns_values
       }
-    }, var.issuer_image != "" ? { image = var.issuer_image } : {}, length(local.issuer_image_pull_secrets) > 0 ? { imagePullSecrets = local.issuer_image_pull_secrets } : {}))
+      }, var.idp != null ? {
+      idp = {
+        issuer   = var.idp.issuer
+        clientId = var.idp.client_id
+        clientSecretRef = {
+          name = var.idp.client_secret_ref.name
+          key  = var.idp.client_secret_ref.key
+        }
+        caBundle      = var.idp.ca_bundle
+        preset        = var.idp.preset
+        hostedDomain  = var.idp.hosted_domain
+        subjectClaim  = var.idp.subject_claim
+        usernameClaim = var.idp.username_claim
+        groupsClaim   = var.idp.groups_claim
+        scopes        = var.idp.scopes
+        egressCidrs   = var.idp.egress_cidrs
+        egressPorts   = var.idp.egress_ports
+        egressProxy = var.idp.egress_proxy == null ? null : {
+          url   = var.idp.egress_proxy.url
+          cidrs = var.idp.egress_proxy.cidrs
+          ports = var.idp.egress_proxy.ports
+        }
+      }
+    } : {}, var.issuer_image != "" ? { image = var.issuer_image } : {}, length(local.issuer_image_pull_secrets) > 0 ? { imagePullSecrets = local.issuer_image_pull_secrets } : {}))
   ]
 
   depends_on = [

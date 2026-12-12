@@ -2,6 +2,8 @@ suite: allodium-dataplane-issuer
 templates:
   - templates/signing-key-secret.yaml
   - templates/jwks-tls.yaml
+  - templates/valkey.yaml
+  - templates/idp-ca-configmap.yaml
   - templates/deployment.yaml
   - templates/ingress.yaml
   - templates/networkpolicies.yaml
@@ -27,15 +29,32 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: mounts existingSecret into the issuer Deployment when supplied
+  - it: mounts existingSecret and Valkey TLS CA into the issuer Deployment
     template: templates/deployment.yaml
     documentIndex: 0
     set:
       signingKey.existingSecret: customer-kms-signing-key
+      workspaceId: ws-acme
     asserts:
       - equal:
           path: spec.template.spec.volumes[0].secret.secretName
           value: customer-kms-signing-key
+      - equal:
+          path: spec.template.spec.volumes[3].secret.secretName
+          value: issuer-valkey-tls
+      - equal:
+          path: spec.template.spec.volumes[3].secret.items[0].key
+          value: ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_WORKSPACE_ID
+            value: ws-acme
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_VALKEY_CA_FILE
+            value: /etc/issuer/valkey-ca/ca.crt
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -48,6 +67,200 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
+
+  - it: wires upstream IdP Secret reference, preset, overrides, CA bundle and proxy
+    template: templates/deployment.yaml
+    documentIndex: 0
+    set:
+      workspaceId: ws-acme
+      idp:
+        issuer: https://idp.example.com
+        clientId: issuer-client
+        clientSecretRef:
+          name: my-idp-secret
+          key: secret
+        preset: entra
+        subjectClaim: oid
+        usernameClaim: upn
+        groupsClaim: app_groups
+        caBundle: |
+          -----BEGIN CERTIFICATE-----
+          MIIB
+          -----END CERTIFICATE-----
+        egressProxy:
+          url: http://proxy.internal:3128
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_IDP_ISSUER
+            value: https://idp.example.com
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_IDP_CLIENT_SECRET
+            valueFrom:
+              secretKeyRef:
+                name: my-idp-secret
+                key: secret
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_IDP_PRESET
+            value: entra
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_IDP_CA_FILE
+            value: /etc/issuer/idp-ca/ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_IDP_PROXY_URL
+            value: http://proxy.internal:3128
+      - exists:
+          path: spec.template.metadata.annotations["checksum/idp-ca"]
+
+  - it: refuses upstream IdP without clientSecretRef.name
+    template: templates/deployment.yaml
+    set:
+      workspaceId: ws-acme
+      idp:
+        issuer: https://idp.example.com
+        clientId: issuer-client
+    asserts:
+      - failedTemplate:
+          errorPattern: "idp.clientSecretRef.name"
+
+  - it: refuses upstream IdP without workspaceId
+    template: templates/deployment.yaml
+    set:
+      idp:
+        issuer: https://idp.example.com
+        clientId: issuer-client
+        clientSecretRef:
+          name: my-idp-secret
+    asserts:
+      - failedTemplate:
+          errorPattern: "workspaceId is required"
+
+  - it: refuses google preset without hostedDomain
+    template: templates/deployment.yaml
+    set:
+      workspaceId: ws-acme
+      idp:
+        issuer: https://accounts.google.com
+        clientId: google-client
+        clientSecretRef:
+          name: google-secret
+        preset: google
+    asserts:
+      - failedTemplate:
+          errorPattern: "idp.hostedDomain is required"
+
+  - it: passes ISSUER_IDP_HOSTED_DOMAIN for google preset
+    template: templates/deployment.yaml
+    documentIndex: 0
+    set:
+      workspaceId: ws-acme
+      idp:
+        issuer: https://accounts.google.com
+        clientId: google-client
+        clientSecretRef:
+          name: google-secret
+        preset: google
+        hostedDomain: acme.com
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_IDP_HOSTED_DOMAIN
+            value: acme.com
+
+  - it: renders IdP CA ConfigMap and refuses private key material
+    template: templates/idp-ca-configmap.yaml
+    set:
+      idp.caBundle: |
+        -----BEGIN CERTIFICATE-----
+        MIIB
+        -----END CERTIFICATE-----
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isKind:
+          of: ConfigMap
+      - equal:
+          path: metadata.name
+          value: issuer-idp-ca
+
+  - it: refuses private key in idp.caBundle
+    template: templates/idp-ca-configmap.yaml
+    set:
+      idp.caBundle: |
+        -----BEGIN PRIVATE KEY-----
+        bad
+        -----END PRIVATE KEY-----
+    asserts:
+      - failedTemplate:
+          errorPattern: "never a private key"
+
+  - it: renders dedicated single-replica TLS 1.3 Valkey without persistence
+    template: templates/valkey.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: Secret
+        documentIndex: 0
+      - equal:
+          path: metadata.name
+          value: issuer-valkey
+        documentIndex: 0
+      - isKind:
+          of: Secret
+        documentIndex: 1
+      - equal:
+          path: metadata.name
+          value: issuer-valkey-tls
+        documentIndex: 1
+      - isKind:
+          of: Deployment
+        documentIndex: 2
+      - equal:
+          path: spec.replicas
+          value: 1
+        documentIndex: 2
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+        documentIndex: 2
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "TLSv1.3"
+        documentIndex: 2
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "noeviction"
+        documentIndex: 2
+      - isKind:
+          of: Service
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: issuer-valkey
+        documentIndex: 3
+
+  - it: omits generated Valkey password Secret when valkey.existingSecret is set
+    template: templates/valkey.yaml
+    set:
+      valkey.existingSecret: external-valkey-pass
+    asserts:
+      - hasDocuments:
+          count: 3
+      - equal:
+          path: metadata.name
+          value: issuer-valkey-tls
+        documentIndex: 0
 
   - it: publishes private-CA TLS Secret and public-only ca.crt ConfigMap together
     template: templates/jwks-tls.yaml
@@ -133,14 +346,24 @@ tests:
       - failedTemplate:
           errorPattern: "TLS is mandatory"
 
-  - it: renders default-deny and least-privilege verifier JWKS NetworkPolicies
+  - it: renders default-deny, Valkey, IdP egress and least-privilege verifier JWKS NetworkPolicies
     template: templates/networkpolicies.yaml
     set:
       networkPolicy.computeNamespace: tenant-a-compute
       networkPolicy.storageNamespace: tenant-a-storage
+      idp:
+        egressCidrs:
+          - 198.51.100.10/32
+        egressPorts:
+          - 443
+        egressProxy:
+          cidrs:
+            - 10.0.0.50/32
+          ports:
+            - 3128
     asserts:
       - hasDocuments:
-          count: 5
+          count: 8
       - equal:
           path: metadata.name
           value: default-deny-egress
@@ -158,14 +381,49 @@ tests:
           value: allow-issuer-public-ingress
         documentIndex: 3
       - equal:
+          path: metadata.name
+          value: allow-issuer-valkey-egress
+        documentIndex: 4
+      - equal:
+          path: spec.egress[0].ports[0].port
+          value: 6379
+        documentIndex: 4
+      - equal:
+          path: metadata.name
+          value: allow-issuer-valkey-ingress
+        documentIndex: 5
+      - equal:
           path: spec.ingress[0].ports[0].port
-          value: 8080
-        documentIndex: 3
+          value: 6379
+        documentIndex: 5
+      - equal:
+          path: metadata.name
+          value: allow-issuer-idp-egress
+        documentIndex: 6
+      - equal:
+          path: spec.egress[0].to[0].ipBlock.cidr
+          value: 198.51.100.10/32
+        documentIndex: 6
+      - equal:
+          path: spec.egress[1].to[0].ipBlock.cidr
+          value: 10.0.0.50/32
+        documentIndex: 6
       - equal:
           path: metadata.name
           value: allow-issuer-jwks-ingress
-        documentIndex: 4
+        documentIndex: 7
       - equal:
           path: spec.ingress[0].ports[0].port
           value: 8443
-        documentIndex: 4
+        documentIndex: 7
+
+  - it: refuses idp egressCidrs with empty egressPorts
+    template: templates/networkpolicies.yaml
+    set:
+      idp:
+        egressCidrs:
+          - 198.51.100.10/32
+        egressPorts: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "idp.egressPorts must be non-empty"

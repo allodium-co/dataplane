@@ -28,6 +28,7 @@ type JWKSProvider interface {
 type PublicConfig struct {
 	IssuerURL       string
 	WorkspaceOrigin string
+	OAuth           *OAuthService
 }
 
 type DiscoveryDocument struct {
@@ -72,8 +73,25 @@ func NewPublicHandler(cfg PublicConfig) http.Handler {
 		w.Header().Set("Cache-Control", "public, max-age=300")
 		_, _ = w.Write(docJSON)
 	})
+	registerOAuthRoutes(mux, cfg.OAuth)
 
 	return securityHeaders(corsMiddleware(cfg.WorkspaceOrigin, mux))
+}
+
+func registerOAuthRoutes(mux *http.ServeMux, oauth *OAuthService) {
+	if oauth != nil {
+		mux.HandleFunc(PathAuthorize, oauth.HandleAuthorize)
+		mux.HandleFunc(PathOIDCCallback, oauth.HandleOIDCCallback)
+		mux.HandleFunc(PathToken, oauth.HandleToken)
+		return
+	}
+	unconfigured := func(w http.ResponseWriter, _ *http.Request) {
+		setNoStoreHeaders(w)
+		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "upstream identity provider is not configured")
+	}
+	mux.HandleFunc(PathAuthorize, unconfigured)
+	mux.HandleFunc(PathOIDCCallback, unconfigured)
+	mux.HandleFunc(PathToken, unconfigured)
 }
 
 func securityHeaders(next http.Handler) http.Handler {
