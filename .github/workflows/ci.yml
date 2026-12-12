@@ -96,9 +96,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
             go-build-${{ runner.os }}-
 
       - run: go build ./...
@@ -182,14 +181,12 @@ jobs:
           restore-keys: |
             go-mod-${{ runner.os }}-
 
-      - name: Cache Go build
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Restore Go build cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cache/go-build
-          key: go-symptom-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          key: go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}
           restore-keys: |
-            go-symptom-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
-            go-build-${{ runner.os }}-${{ hashFiles('go.sum') }}-
             go-build-${{ runner.os }}-
 
       # The symptom tests boot a real kube-apiserver and etcd
