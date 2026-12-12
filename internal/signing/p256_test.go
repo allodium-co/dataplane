@@ -268,3 +268,32 @@ func TestP256KeyRedactsPrivateMaterial(t *testing.T) {
 		t.Fatalf("formatted key missing kid %q: %s", k.KeyID(), printed)
 	}
 }
+
+func TestGenerateAndMarshalP256Key(t *testing.T) {
+	k, err := signing.GenerateP256Key()
+	if err != nil {
+		t.Fatalf("GenerateP256Key: %v", err)
+	}
+	privPEM, err := k.MarshalPrivatePEM()
+	if err != nil {
+		t.Fatalf("MarshalPrivatePEM: %v", err)
+	}
+	pubPEM, err := k.MarshalPublicPEM()
+	if err != nil {
+		t.Fatalf("MarshalPublicPEM: %v", err)
+	}
+	roundTrip, err := signing.ParseP256PrivateKey(privPEM)
+	if err != nil {
+		t.Fatalf("ParseP256PrivateKey: %v", err)
+	}
+	if roundTrip.KeyID() != k.KeyID() {
+		t.Fatalf("round-trip kid = %q, want %q", roundTrip.KeyID(), k.KeyID())
+	}
+	pubJWK, err := signing.ParseP256PublicKey(pubPEM)
+	if err != nil {
+		t.Fatalf("ParseP256PublicKey: %v", err)
+	}
+	if pubJWK.KeyID != k.KeyID() {
+		t.Fatalf("public kid = %q, want %q", pubJWK.KeyID, k.KeyID())
+	}
+}

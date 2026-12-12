@@ -1,6 +1,5 @@
 suite: allodium-dataplane-issuer
 templates:
-  - templates/signing-key-secret.yaml
   - templates/jwks-tls.yaml
   - templates/valkey.yaml
   - templates/idp-ca-configmap.yaml
@@ -9,27 +8,6 @@ templates:
   - templates/ingress.yaml
   - templates/networkpolicies.yaml
 tests:
-  - it: generates an in-cluster ES256 signing key Secret by default
-    template: templates/signing-key-secret.yaml
-    asserts:
-      - hasDocuments:
-          count: 1
-      - isKind:
-          of: Secret
-      - equal:
-          path: metadata.name
-          value: issuer-signing-key
-      - exists:
-          path: data["active.pem"]
-
-  - it: omits the generated signing key Secret when existingSecret is supplied
-    template: templates/signing-key-secret.yaml
-    set:
-      signingKey.existingSecret: customer-kms-signing-key
-    asserts:
-      - hasDocuments:
-          count: 0
-
   - it: mounts existingSecret and Valkey TLS CA into the issuer Deployment
     template: templates/deployment.yaml
     documentIndex: 0
@@ -497,11 +475,11 @@ tests:
             - protocol: TCP
               port: 8443
 
-  - it: renders least-privilege namespaced RBAC for break-glass Warning Events alongside TokenReview ClusterRole
+  - it: renders least-privilege namespaced RBAC for break-glass Warning Events and managed signing key rotation alongside TokenReview ClusterRole
     template: templates/rbac.yaml
     asserts:
       - hasDocuments:
-          count: 5
+          count: 7
       - isKind:
           of: ServiceAccount
         documentIndex: 0
