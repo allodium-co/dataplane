@@ -216,6 +216,7 @@ func (s *OAuthService) MintBreakGlass(ctx context.Context, operator, reason stri
 		ExpiresAtUnix: expiresAt.Unix(),
 	}
 	if err := s.store.SaveBreakGlass(ctx, secret, rec, BreakGlassLinkTTL); err != nil {
+		s.recordValkeyDown()
 		return BreakGlassMintResponse{}, err
 	}
 	subject := BreakGlassSubjectPrefix + invocationID

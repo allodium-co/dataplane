@@ -202,7 +202,7 @@ func (c *Checker) verifyCredential(ctx context.Context, key string, creds domain
 		c.machine.cache.evict(key)
 		c.machineVerify.refused.Add(1)
 		c.logLimited(ctx, slog.LevelWarn, domain.ReasonCredentialRefused, "authz: machine credential refused",
-			"client_id", creds.ClientID)
+			"client_id", loggableClientID(creds.ClientID))
 		return MachineIdentity{}, domain.MachineDenied(domain.ReasonCredentialRefused, "machine credential refused")
 	case err == nil && id.ClientID == "":
 		err = errors.New("credential verifier accepted a credential without naming its client")
@@ -210,9 +210,16 @@ func (c *Checker) verifyCredential(ctx context.Context, key string, creds domain
 	if err != nil {
 		c.machineVerify.unavailable.Add(1)
 		c.logLimited(ctx, slog.LevelError, domain.ReasonMachineBackendUnavailable, "authz: machine credential verifier is unavailable",
-			"client_id", creds.ClientID, "err", err)
+			"client_id", loggableClientID(creds.ClientID), "err", err)
 		return MachineIdentity{}, domain.NewRetryError(domain.ReasonMachineBackendUnavailable, "machine credential verifier is unavailable", machineVerifyRetryAfter)
 	}
 	c.machineVerify.ok.Add(1)
 	return id, nil
+}
+
+func loggableClientID(id string) string {
+	if domain.ValidServiceAccountClientID(id) {
+		return id
+	}
+	return "<invalid>"
 }

@@ -25,7 +25,6 @@ const (
 	serviceAccountSecretCRC    = 6
 	serviceAccountSecretLen    = len(serviceAccountSecretPrefix) + serviceAccountSecretBody + serviceAccountSecretCRC
 	base62Digits               = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	maxClientIDLen             = 63
 	maxResponseBytes           = 64 << 10
 	defaultHTTPTimeout         = 10 * time.Second
 	verifyTotalBudget          = 2 * time.Second
@@ -33,7 +32,6 @@ const (
 )
 
 var (
-	clientIDPattern  = regexp.MustCompile(`^svc-[a-z0-9]([a-z0-9-]*[a-z0-9])?$`)
 	errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	errMalformedCred = fmt.Errorf("machine credentials malformed: %w", app.ErrCredentialRefused)
 	errTokenFileRead = errors.New("read gateway service account token")
@@ -111,7 +109,7 @@ func freshConnHTTPClient(base *http.Client) *http.Client {
 }
 
 func ValidServiceAccountClientID(id string) bool {
-	return len(id) <= maxClientIDLen && clientIDPattern.MatchString(id)
+	return domain.ValidServiceAccountClientID(id)
 }
 
 func ValidServiceAccountSecret(secret string) bool {
