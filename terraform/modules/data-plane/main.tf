@@ -409,6 +409,13 @@ resource "helm_release" "pl_issuer" {
       workspaceId     = var.workspace_id
       signingKey = {
         existingSecret = var.issuer_signing_key_secret_name
+        rotation = {
+          enabled     = var.issuer_signing_key_rotation.enabled
+          schedule    = var.issuer_signing_key_rotation.schedule
+          maxKeyAge   = var.issuer_signing_key_rotation.max_key_age
+          publishWait = var.issuer_signing_key_rotation.publish_wait
+          retireWait  = var.issuer_signing_key_rotation.retire_wait
+        }
       }
       idpMapping = var.idp_mapping
       ingress = {

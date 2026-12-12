@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -95,6 +96,14 @@ func ParseP256PublicKey(data []byte) (jose.JSONWebKey, error) {
 	}
 	jwk, _, _, err := p256PublicJWK(pub)
 	return jwk, err
+}
+
+func GenerateP256Key() (*P256Key, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("generate P-256 key: %w", err)
+	}
+	return NewP256Key(priv)
 }
 
 func NewP256Key(priv *ecdsa.PrivateKey) (*P256Key, error) {
@@ -202,6 +211,22 @@ func (k *P256Key) SignJWT(ctx context.Context, claims any) (string, error) {
 		return "", err
 	}
 	return jwt.Signed(k.joseSigner).Claims(claims).Serialize()
+}
+
+func (k *P256Key) MarshalPrivatePEM() ([]byte, error) {
+	der, err := x509.MarshalECPrivateKey(k.priv)
+	if err != nil {
+		return nil, fmt.Errorf("marshal EC private key: %w", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der}), nil
+}
+
+func (k *P256Key) MarshalPublicPEM() ([]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(&k.priv.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("marshal PKIX public key: %w", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}), nil
 }
 
 func (k P256Key) String() string { return "signing.P256Key{kid:" + k.kid + "}" }

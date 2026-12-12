@@ -30,10 +30,15 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 	case "init-service-accounts":
 		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
 		return InitServiceAccountsMain(ctx, args[1:], getenv)
+	case "init-signing-key":
+		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
+		return InitSigningKeyMain(ctx, args[1:], getenv)
+	case "rotate-key":
+		return RunRotateKeyCLI(ctx, args[1:], getenv, stdout, stderr)
 	case "break-glass":
 		return runBreakGlassSubcommand(ctx, args[1:], getenv, stdout, stderr)
 	default:
-		_, _ = fmt.Fprintf(stderr, "issuer: unknown command %q (usage: issuer [init-service-accounts | break-glass --operator <name> --reason <text>])\n", args[0])
+		_, _ = fmt.Fprintf(stderr, "issuer: unknown command %q (usage: issuer [init-service-accounts | init-signing-key | rotate-key <status|publish|switch|retire|advance|run> | break-glass --operator <name> --reason <text>])\n", args[0])
 		return 2
 	}
 }

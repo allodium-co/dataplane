@@ -324,6 +324,7 @@ type Runtime struct {
 	adminServer            *http.Server
 	mappingReloader        mappingReloader
 	serviceAccountReloader serviceAccountReloader
+	rotationObserver       *RotationStateObserver
 	reloadEvery            time.Duration
 	replayTTL              time.Duration
 	logger                 *slog.Logger
@@ -345,7 +346,7 @@ func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *s
 	if err != nil {
 		return nil, err
 	}
-	ring, err := loadRing(cfg, metrics, logger)
+	ring, rotObserver, err := loadSigningMaterial(cfg, metrics, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -353,7 +354,40 @@ func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *s
 	if err != nil {
 		return nil, err
 	}
-	return initRuntimeServices(ctx, cfg, ring, store, mapReloader, saStore, saReloader, metrics, reloader, logger)
+	return initRuntimeServices(ctx, cfg, ring, rotObserver, store, mapReloader, saStore, saReloader, metrics, reloader, logger)
+}
+
+func loadSigningMaterial(cfg Config, metrics *Metrics, logger *slog.Logger) (*signing.FileKeyRing, *RotationStateObserver, error) {
+	ring, err := loadRing(cfg, metrics, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	rotObserver, err := loadRotationObserver(cfg, metrics, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ring, rotObserver, nil
+}
+
+func loadRotationObserver(cfg Config, metrics *Metrics, logger *slog.Logger) (*RotationStateObserver, error) {
+	obs, initial, err := LoadRotationStateObserver(cfg.SigningKeyDir, func(state KeyRotationState) {
+		metrics.RecordRotationState(state)
+		logger.Warn("issuer: signing key rotation state updated",
+			"step", string(state.LastStep),
+			"phase", string(state.Phase),
+			"active_kid", state.ActiveKID,
+			"next_kid", state.NextKID,
+			"previous_kid", state.PreviousKID,
+			"at", state.LastStepAt,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if initial != nil {
+		metrics.RecordRotationState(*initial)
+	}
+	return obs, nil
 }
 
 func resolveServiceAccountStore(cfg Config, metrics *Metrics, logger *slog.Logger) (ServiceAccountStore, serviceAccountReloader, error) {
@@ -395,6 +429,7 @@ func initRuntimeServices(
 	ctx context.Context,
 	cfg Config,
 	ring *signing.FileKeyRing,
+	rotObserver *RotationStateObserver,
 	mapping MappingStore,
 	mapReloader mappingReloader,
 	saStore ServiceAccountStore,
@@ -414,7 +449,7 @@ func initRuntimeServices(
 		closeStores(sessionStore, replayStore)
 		return nil, err
 	}
-	rt, err := bindRuntime(ctx, cfg, ring, mapping, mapReloader, saStore, saReloader, metrics, reloader, sessionStore, replayStore, oauthSvc, machineSvc, logger)
+	rt, err := bindRuntime(ctx, cfg, ring, rotObserver, mapping, mapReloader, saStore, saReloader, metrics, reloader, sessionStore, replayStore, oauthSvc, machineSvc, logger)
 	if err != nil {
 		closeStores(sessionStore, replayStore)
 		return nil, err
@@ -551,6 +586,7 @@ func bindRuntime(
 	ctx context.Context,
 	cfg Config,
 	ring *signing.FileKeyRing,
+	rotObserver *RotationStateObserver,
 	mapping MappingStore,
 	mapReloader mappingReloader,
 	saStore ServiceAccountStore,
@@ -599,6 +635,7 @@ func bindRuntime(
 		adminLn:                adminLn,
 		mappingReloader:        mapReloader,
 		serviceAccountReloader: saReloader,
+		rotationObserver:       rotObserver,
 		publicServer: &http.Server{
 			Handler: NewPublicHandler(PublicConfig{
 				IssuerURL:       cfg.IssuerURL,
@@ -760,10 +797,7 @@ func (rt *Runtime) reloadLoop(ctx context.Context) {
 }
 
 func (rt *Runtime) reloadOnce() {
-	if _, err := rt.KeyRing.Reload(); err != nil {
-		rt.Metrics.RecordReloadError()
-		rt.logger.Error("issuer: signing key reload failed", "err", err)
-	}
+	rt.reloadSigningMaterial()
 	if rt.mappingReloader != nil {
 		if _, err := rt.mappingReloader.Reload(); err != nil {
 			rt.Metrics.RecordMappingReloadError()
@@ -774,6 +808,19 @@ func (rt *Runtime) reloadOnce() {
 		if _, err := rt.serviceAccountReloader.Reload(); err != nil {
 			rt.Metrics.RecordServiceAccountsReloadError()
 			rt.logger.Error("issuer: service accounts reload failed", "err", err)
+		}
+	}
+}
+
+func (rt *Runtime) reloadSigningMaterial() {
+	if _, err := rt.KeyRing.Reload(); err != nil {
+		rt.Metrics.RecordReloadError()
+		rt.logger.Error("issuer: signing key reload failed", "err", err)
+	}
+	if rt.rotationObserver != nil {
+		if _, err := rt.rotationObserver.Reload(); err != nil {
+			rt.Metrics.RecordReloadError()
+			rt.logger.Error("issuer: signing key rotation state reload failed", "err", err)
 		}
 	}
 }

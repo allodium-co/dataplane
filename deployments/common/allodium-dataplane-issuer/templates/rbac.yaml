@@ -1,10 +1,15 @@
+{{- $sk := .Values.signingKey | default dict -}}
+{{- $managedSigningKey := not ($sk.existingSecret | default "" | toString | trim) -}}
 {{- $name := printf "allodium-issuer-tokenreview-%s" .Release.Namespace -}}
 # The issuer pods' identity. Only the issuer container gets a projected API
-# token (never automounted by default), and its sole Kubernetes permissions are:
+# token (never automounted by default), and its Kubernetes permissions are:
 # - cluster-scoped TokenReview creation to verify the compute namespace's
 #   gateway ServiceAccount token on /internal/machine-token;
-# - namespaced Event creation in this namespace for break-glass Warning Events.
-# No access to Secrets, Pods or anything else.
+# - namespaced Event creation in this namespace for break-glass Warning Events;
+# - when signingKey.existingSecret is empty, get/update on the single Secret
+#   issuer-signing-keys (which the pod already mounts) so an operator with
+#   cluster credentials can drive `kubectl exec deploy/issuer -- issuer rotate-key`.
+# No access to any other Secret, Pod or resource.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -67,3 +72,35 @@ subjects:
   - kind: ServiceAccount
     name: issuer
     namespace: {{ .Release.Namespace }}
+{{- if $managedSigningKey }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: issuer-signing-key-rotator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - "issuer-signing-keys"
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: issuer-signing-key-rotator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "allodium-dataplane-issuer.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: issuer-signing-key-rotator
+subjects:
+  - kind: ServiceAccount
+    name: issuer
+    namespace: {{ .Release.Namespace }}
+{{- end }}
