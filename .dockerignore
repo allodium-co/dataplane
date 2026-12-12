@@ -1,2 +1,16 @@
-# Local test binaries (make envtest) are never part of an image build.
-/bin/
+# Root-context image builds (agent, query-log, issuer) compile Go binaries from
+# cmd/ and internal/. Ignore everything else so edits to charts, Terraform,
+# docs, scripts, tests, or other images do not invalidate build layers.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+!Dockerfile
+!images/query-log/Dockerfile
+!images/issuer/Dockerfile
+internal/k8stest/
+internal/pgtest/
+**/*_test.go
+**/testdata/
+**/.DS_Store
