@@ -11,6 +11,12 @@ tls:
 networkPolicy:
   computeNamespace: render-check-compute
   storageNamespace: render-check-storage
+  apiServer:
+    cidrs:
+      - 10.0.0.1/32
+    ports:
+      - 6443
+      - 443
 idpMapping:
   groups:
     idp-analysts: analysts
@@ -30,3 +36,5 @@ idpMapping:
         - analysts
       allodium_roles:
         - compute:user
+      enabled: true
+      expires_at: "2030-01-01T00:00:00Z"

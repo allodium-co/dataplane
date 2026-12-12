@@ -6,16 +6,31 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"strconv"
 
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 )
 
-// MachineIdentity is a client the CredentialVerifier accepted.
 type MachineIdentity struct {
-	// ClientID names the client to the token source, and is the azp its
-	// tokens must carry.
 	ClientID string
+	secret   string
 }
+
+func NewMachineIdentity(clientID, secret string) MachineIdentity {
+	return MachineIdentity{ClientID: clientID, secret: secret}
+}
+
+func (m MachineIdentity) Secret() string { return m.secret }
+
+func (m MachineIdentity) String() string { return "client " + strconv.Quote(m.ClientID) }
+
+func (m MachineIdentity) GoString() string { return m.String() }
+
+func (m MachineIdentity) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, m.String()) }
+
+func (m MachineIdentity) LogValue() slog.Value { return slog.StringValue(m.ClientID) }
 
 // CredentialVerifier checks a machine client's credentials. The checker
 // asks it on every Basic request, before it looks at any cached token, so a

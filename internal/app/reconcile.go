@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"time"
 
 	"github.com/allodium-co/contract/clusterspec"
@@ -41,7 +40,6 @@ type Reconciler struct {
 	// timeout of this agent's own watching.
 	startedAt time.Time
 	idle      toolIdleState
-	machine   gatewayMachineState
 }
 
 // NewReconciler builds a Reconciler. routes may be nil, which skips the
@@ -54,7 +52,6 @@ func NewReconciler(cfg ReconcilerConfig, store SpecStore, workload WorkloadManag
 	return &Reconciler{
 		cfg: cfg, store: store, workload: workload, routes: routes,
 		trigger: make(chan struct{}, 1), now: now, startedAt: now(), idle: newToolIdleState(),
-		machine: gatewayMachineState{lastUse: domain.ServiceAccountUse{}},
 	}
 }
 
@@ -177,7 +174,6 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	if toolsPresent {
 		r.syncRoutes(ctx)
 	}
-	status.GatewayKeys, status.ServiceAccounts = r.gatewayMachineStatus(ctx, spec.ServiceAccounts)
 
 	if err := r.store.PatchStatus(ctx, status); err != nil {
 		slog.Warn("reconciler: patch status failed", "err", err)
@@ -187,61 +183,6 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 		"warehouses", len(status.Warehouses),
 		"spark_clusters", len(status.SparkClusters),
 		"tool_sessions", len(status.ToolSessions))
-}
-
-// gatewayMachineState is what the reconciler remembers between passes of the
-// gateway's machine status. Reconcile passes run one at a time on the Run
-// goroutine, so it needs no lock.
-type gatewayMachineState struct {
-	// keys is the last valid key set the gateway reported. A pass that reads
-	// none reports these again rather than none, so the keys the control
-	// plane registers with the identity provider do not flap with a gateway
-	// restart.
-	keys *clusterspec.JWKS
-	// lastUse is the latest use seen of each desired service account. A
-	// gateway pod keeps its last uses in memory, so a restarted pod reports
-	// older ones or none; held here, an account's last use never goes
-	// backwards for as long as this agent runs.
-	lastUse domain.ServiceAccountUse
-}
-
-// gatewayMachineStatus reads the gateway's machine status and returns the
-// keys and last uses to report: the last keys read, and the latest use seen
-// of each service account in desired, sorted by client ID. A failed read is
-// logged and reports what was read before, since neither is worth failing a
-// pass over.
-func (r *Reconciler) gatewayMachineStatus(ctx context.Context, desired []clusterspec.ServiceAccountSpec) (*clusterspec.JWKS, []clusterspec.ServiceAccountStatus) {
-	read, err := r.workload.GatewayMachineStatus(ctx)
-	if err != nil {
-		slog.Warn("reconciler: reading the gateway's machine status failed, reporting the last reading", "err", err)
-	} else {
-		r.machine.observe(read)
-	}
-	r.machine.forgetRemoved(desired)
-	return r.machine.keys, r.machine.lastUse.Sorted()
-}
-
-func (s *gatewayMachineState) observe(read domain.GatewayMachineStatus) {
-	if read.Keys != nil {
-		s.keys = read.Keys
-	}
-	for _, u := range read.ServiceAccounts {
-		s.lastUse.Observe(u)
-	}
-}
-
-// forgetRemoved drops the last use of every account no longer in desired, so
-// the status stops reporting an account the control plane has deleted, and
-// what is held stays bounded by the accounts that exist.
-func (s *gatewayMachineState) forgetRemoved(desired []clusterspec.ServiceAccountSpec) {
-	want := make(map[string]struct{}, len(desired))
-	for _, a := range desired {
-		want[a.ClientID] = struct{}{}
-	}
-	maps.DeleteFunc(s.lastUse, func(id string, _ clusterspec.ServiceAccountStatus) bool {
-		_, ok := want[id]
-		return !ok
-	})
 }
 
 // syncRoutes refreshes the gateway's routes. A failure only means stale routes

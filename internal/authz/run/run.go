@@ -246,8 +246,7 @@ func Run(ctx context.Context, cfg Config) error {
 	defer startArming(ctx, stores.replay, domain.ReplayTTL(cfg.Policy), armInterval, slog.Default())()
 	defer ep.bundle.start(ctx)()
 	defer ep.netpol.start(ctx)()
-	defer ep.machine.start(ctx)()
-	activity := activityapi.NewHandler(checker, newSparkAdmission(cfg.Spark.Enabled, ruleStore), ep.machine)
+	activity := activityapi.NewHandler(checker, newSparkAdmission(cfg.Spark.Enabled, ruleStore))
 	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activity, ep.bundle.handler)
 }
 
@@ -296,20 +295,12 @@ func (a sparkAdmission) SparkAdmission(ctx context.Context) (bool, error) {
 	return !has, nil
 }
 
-// endpoints are the HTTP handlers that are each served only when
-// configured, nil, or a zero ruleBundle or netpolGuard, when off; and the
-// machine path, whose status is served either way, zero when off.
 type endpoints struct {
 	catalogs, kernelIdP http.Handler
 	bundle              ruleBundle
 	netpol              netpolGuard
-	machine             machineAccess
 }
 
-// newEndpoints builds the catalog list, the kernel IdP route, the rule
-// bundle and the machine path, each as cfg configures it, sharing checker,
-// keys and the rule store, and the NetworkPolicy guard the rules API asks
-// before it creates a rule.
 func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStore *rulestore.Store) (endpoints, error) {
 	netpol, err := newNetpolGuard(cfg)
 	if err != nil {
@@ -327,11 +318,10 @@ func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStor
 	if err != nil {
 		return endpoints{}, err
 	}
-	machinePath, err := enableMachineAccess(cfg, checker, os.ReadFile)
-	if err != nil {
+	if err := enableMachineAccess(cfg, checker, os.ReadFile); err != nil {
 		return endpoints{}, err
 	}
-	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle, netpol: netpol, machine: machinePath}, nil
+	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle, netpol: netpol}, nil
 }
 
 // valkeyStores are the replay store and the tool session store, on the

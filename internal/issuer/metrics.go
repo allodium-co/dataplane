@@ -8,12 +8,14 @@ import (
 )
 
 type Metrics struct {
-	keySetChanges       atomic.Uint64
-	keySetReloadErrors  atomic.Uint64
-	publishedKeys       atomic.Int64
-	lastChangeUnix      atomic.Int64
-	mappingReloads      atomic.Uint64
-	mappingReloadErrors atomic.Uint64
+	keySetChanges               atomic.Uint64
+	keySetReloadErrors          atomic.Uint64
+	publishedKeys               atomic.Int64
+	lastChangeUnix              atomic.Int64
+	mappingReloads              atomic.Uint64
+	mappingReloadErrors         atomic.Uint64
+	serviceAccountsReloads      atomic.Uint64
+	serviceAccountsReloadErrors atomic.Uint64
 }
 
 func NewMetrics(initialKeys int) *Metrics {
@@ -40,6 +42,14 @@ func (m *Metrics) RecordMappingReloadError() {
 	m.mappingReloadErrors.Add(1)
 }
 
+func (m *Metrics) RecordServiceAccountsReload() {
+	m.serviceAccountsReloads.Add(1)
+}
+
+func (m *Metrics) RecordServiceAccountsReloadError() {
+	m.serviceAccountsReloadErrors.Add(1)
+}
+
 func (m *Metrics) WritePrometheus(w io.Writer) {
 	_, _ = fmt.Fprintf(w,
 		"# HELP allodium_issuer_keyset_changes_total Number of signing key set changes observed.\n"+
@@ -59,12 +69,20 @@ func (m *Metrics) WritePrometheus(w io.Writer) {
 			"allodium_issuer_mapping_reloads_total %d\n"+
 			"# HELP allodium_issuer_mapping_reload_errors_total Number of failed IdP mapping reloads.\n"+
 			"# TYPE allodium_issuer_mapping_reload_errors_total counter\n"+
-			"allodium_issuer_mapping_reload_errors_total %d\n",
+			"allodium_issuer_mapping_reload_errors_total %d\n"+
+			"# HELP allodium_issuer_service_accounts_reloads_total Number of successful service account credential reloads.\n"+
+			"# TYPE allodium_issuer_service_accounts_reloads_total counter\n"+
+			"allodium_issuer_service_accounts_reloads_total %d\n"+
+			"# HELP allodium_issuer_service_accounts_reload_errors_total Number of failed service account credential reloads.\n"+
+			"# TYPE allodium_issuer_service_accounts_reload_errors_total counter\n"+
+			"allodium_issuer_service_accounts_reload_errors_total %d\n",
 		m.keySetChanges.Load(),
 		m.keySetReloadErrors.Load(),
 		m.publishedKeys.Load(),
 		m.lastChangeUnix.Load(),
 		m.mappingReloads.Load(),
 		m.mappingReloadErrors.Load(),
+		m.serviceAccountsReloads.Load(),
+		m.serviceAccountsReloadErrors.Load(),
 	)
 }

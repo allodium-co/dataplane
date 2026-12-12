@@ -94,7 +94,8 @@
 {{- if not (kindIs "map" $serviceAccounts) -}}
 {{- fail "allodium-dataplane-issuer: idpMapping.service_accounts must be a map" -}}
 {{- end -}}
-{{- $allowedSA := list "groups" "allodium_roles" -}}
+{{- $allowedSA := list "groups" "allodium_roles" "enabled" "expires_at" -}}
+{{- $rfc3339Pattern := "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" -}}
 {{- $normSAs := dict -}}
 {{- range $clientID, $sa := $serviceAccounts -}}
 {{- $idStr := toString $clientID -}}
@@ -132,6 +133,21 @@
 {{- end -}}
 {{- if has . $forbiddenSARoles -}}
 {{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].allodium_roles must not grant forbidden admin role %q to a service account" $idStr .) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $saMap "enabled" -}}
+{{- if not (kindIs "bool" $saMap.enabled) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].enabled must be a boolean" $idStr) -}}
+{{- end -}}
+{{- end -}}
+{{- if hasKey $saMap "expires_at" -}}
+{{- $exp := $saMap.expires_at | default "" -}}
+{{- if not (kindIs "string" $exp) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].expires_at must be a string" $idStr) -}}
+{{- end -}}
+{{- $expTrim := trim $exp -}}
+{{- if and (ne $expTrim "") (not (regexMatch $rfc3339Pattern $expTrim)) -}}
+{{- fail (printf "allodium-dataplane-issuer: idpMapping.service_accounts[%q].expires_at %q must be an RFC3339 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)" $idStr $expTrim) -}}
 {{- end -}}
 {{- end -}}
 {{- $_ := set $normSAs $idStr (dict "groups" $saGroups "allodium_roles" $saRoles) -}}

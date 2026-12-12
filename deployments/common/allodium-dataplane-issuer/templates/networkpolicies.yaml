@@ -9,11 +9,17 @@
 {{- $idpProxy := $idp.egressProxy | default dict -}}
 {{- $proxyCidrs := $idpProxy.cidrs | default list -}}
 {{- $proxyPorts := $idpProxy.ports | default list -}}
+{{- $api := $np.apiServer | default dict -}}
+{{- $apiCidrs := $api.cidrs | default list -}}
+{{- $apiPorts := $api.ports | default list -}}
 {{- if and $idpCidrs (not $idpPorts) -}}
 {{- fail "allodium-dataplane-issuer: idp.egressPorts must be non-empty when idp.egressCidrs is set, or egress would open every port." -}}
 {{- end -}}
 {{- if and $proxyCidrs (not $proxyPorts) -}}
 {{- fail "allodium-dataplane-issuer: idp.egressProxy.ports must be non-empty when idp.egressProxy.cidrs is set, or egress would open every port." -}}
+{{- end -}}
+{{- if and $apiCidrs (not $apiPorts) -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.apiServer.ports must be non-empty when networkPolicy.apiServer.cidrs is set, or egress would open every port." -}}
 {{- end -}}
 # 1. Default-deny all egress in issuer_namespace.
 apiVersion: networking.k8s.io/v1
@@ -217,5 +223,32 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+{{- end }}
+{{- if $apiCidrs }}
+---
+# 9. Allow issuer pods (never Valkey) to reach the Kubernetes API server for
+#    TokenReview on /internal/machine-token.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-api-server-egress
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $apiCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $apiPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
 {{- end }}
 {{- end }}

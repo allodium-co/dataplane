@@ -24,8 +24,6 @@ type WorkloadManager interface {
 	EnsureToolSessionRunning(ctx context.Context, spec domain.ToolSessionSpec) error
 	EnsureToolSessionStopped(ctx context.Context, sessionID string) error
 	ToolSessionActivity(ctx context.Context) (map[string]domain.ToolSessionActivity, error)
-
-	GatewayMachineStatus(ctx context.Context) (domain.GatewayMachineStatus, error)
 }
 
 type SpecStore interface {

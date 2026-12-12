@@ -55,11 +55,14 @@ control-plane credential.
   and nothing else. The gateway uses them to check the token each warehouse
   presents when it fetches its access rules. The warehouses run as a
   ServiceAccount, `allodium-warehouse`, that holds no permissions.
-- A Role and RoleBinding `gateway-clusterspec-reader` in the compute
-  namespace that let the auth gateway get, list and watch the agent's one
-  ClusterSpec, by name, and nothing else. Each gateway replica reads the
-  service accounts machine clients authenticate as from it, so a disabled,
-  deleted or rotated account is refused at once.
+- A ClusterRole and ClusterRoleBinding `allodium-issuer-tokenreview-<issuer
+  namespace>` (cluster-scoped) that let the data-plane issuer create
+  TokenReviews and nothing else, to verify the gateway's projected
+  ServiceAccount token on `/internal/machine-token`. Service-account secrets
+  are generated in-cluster by the issuer chart's pre-install/pre-upgrade hook
+  Job, which writes only salted hashes into `Secret/issuer-service-accounts`
+  in `issuer_namespace` and creates a one-time `Secret/issuer-sa-secret-<client_id>`
+  for the operator to read once and delete (never entering Terraform state).
 - A PriorityClass `allodium-spark-executor.<compute namespace>`
   (cluster-scoped, value 0, never preempts other pods, not a global default)
   that every Spark executor must carry, and a ResourceQuota in the compute

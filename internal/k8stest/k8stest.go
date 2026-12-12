@@ -228,6 +228,63 @@ func ServiceAccountAccess(t testing.TB, ns, name string) (apiServer, caFile, tok
 	return strings.TrimSuffix(base.String(), "/"), caFile, tokenFile
 }
 
+func BoundServiceAccountToken(t testing.TB, ns, saName, podName, podUID, audience string) string {
+	t.Helper()
+	c := config(t)
+	base, _, err := rest.DefaultServerUrlFor(c)
+	if err != nil {
+		t.Fatalf("k8stest: API server URL: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	httpClient, err := rest.HTTPClientFor(c)
+	if err != nil {
+		t.Fatalf("k8stest: HTTP client for envtest: %v", err)
+	}
+	spec := map[string]any{
+		"expirationSeconds": 600,
+	}
+	if audience != "" {
+		spec["audiences"] = []string{audience}
+	}
+	if podName != "" {
+		spec["boundObjectRef"] = map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"name":       podName,
+			"uid":        podUID,
+		}
+	}
+	body, err := json.Marshal(map[string]any{
+		"apiVersion": "authentication.k8s.io/v1",
+		"kind":       "TokenRequest",
+		"spec":       spec,
+	})
+	if err != nil {
+		t.Fatalf("k8stest: marshal token request: %v", err)
+	}
+	endpoint := strings.TrimSuffix(base.String(), "/") + "/api/v1/namespaces/" + ns + "/serviceaccounts/" + saName + "/token"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(string(body)))
+	if err != nil {
+		t.Fatalf("k8stest: token request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("k8stest: token request: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var out struct {
+		Status struct {
+			Token string `json:"token"`
+		} `json:"status"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || resp.StatusCode != http.StatusCreated || out.Status.Token == "" {
+		t.Fatalf("k8stest: bound token request: HTTP %d, %v", resp.StatusCode, err)
+	}
+	return out.Status.Token
+}
+
 // requestToken asks the TokenRequest API at url for a token of an hour, as
 // the admin user, and returns it.
 func requestToken(ctx context.Context, t testing.TB, c *rest.Config, url string) string {

@@ -233,6 +233,8 @@ variable "idp_mapping" {
     service_accounts = optional(map(object({
       groups         = optional(list(string), [])
       allodium_roles = optional(list(string), [])
+      enabled        = optional(bool, true)
+      expires_at     = optional(string, "")
     })), {})
   })
   default  = {}

@@ -2,179 +2,303 @@ package symptom
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	jose "github.com/go-jose/go-jose/v4"
 
 	"github.com/allodium-co/contract/agentpb"
 	"github.com/allodium-co/contract/clusterspec"
+	"github.com/allodium-co/dataplane/internal/authz/domain"
+	"github.com/allodium-co/dataplane/internal/issuer"
+	"github.com/allodium-co/dataplane/internal/k8stest"
+	"github.com/allodium-co/dataplane/internal/signing"
 )
 
-// The service account a workspace admin creates for a dbt project, the
-// warehouse it queries, and where its requests come from as the edge proxy
-// reports it.
 const (
-	saClientID      = "svc-dbt"
-	saWarehouseHost = "wh-orders." + saWarehouseDomain
-	saClientIP      = "198.51.100.23"
-	// saRevocationBound is how soon every gateway replica must refuse a
-	// credential the control plane revoked: "at once", far inside the
-	// five minutes a minted token stays cached.
-	saRevocationBound = 10 * time.Second
+	saClientID        = "svc-dbt"
+	saWarehouseHost   = "wh-orders." + saWarehouseDomain
+	saClientIP        = "198.51.100.23"
+	saRevocationBound = 5 * time.Second
 )
 
-// Symptom: a workspace admin creates a service account in the control
-// plane, which sends it to the agent in desired state, and a dbt job then
-// queries a warehouse with Basic base64(<client id>:<secret>). Nothing could
-// serve it: the ClusterSpec CRD dropped the accounts, the gateway had no
-// verifier for them and no way to get a token, and the agent reported no
-// gateway keys for the control plane to register at the realm. Through the
-// agent's real connector and reconciler against a real API server, and two
-// real gateway verifiers (run.Run) watching the ClusterSpec with their own
-// ServiceAccount token, with a realm that accepts the gateway's client
-// assertion only with keys the control plane received from the agent:
-//
-//   - the agent reports the gateway's public keys up in observed state;
-//   - both replicas accept the secret on a warehouse host and forward the
-//     request with a token the realm minted for the account;
-//   - the agent reports the account's last use, with the client's IP;
-//   - when the control plane disables the account, rotates its secret or
-//     deletes it, both replicas refuse the old secret within seconds,
-//     although a token minted for it is cached, and mint nothing for it;
-//   - a browser's DPoP request to the same warehouse is still forwarded,
-//     and the secret is refused on a host that is no warehouse.
-func TestServiceAccountQueriesWarehouseUntilRevoked(t *testing.T) {
-	d := startServiceAccountDataPlane(t)
+func TestDataPlaneIssuerMintsAndEnforcesServiceAccountTokens(t *testing.T) {
+	dbtSecret, dbtHash := mustMakeServiceAccountSecret(t)
+	unmappedSecret, unmappedHash := mustMakeServiceAccountSecret(t)
+	disabledSecret, disabledHash := mustMakeServiceAccountSecret(t)
+	expiredSecret, expiredHash := mustMakeServiceAccountSecret(t)
+	wrongSecret, _ := mustMakeServiceAccountSecret(t)
+
+	initialMapping := issuer.MappingConfig{
+		ServiceAccounts: map[string]issuer.ServiceAccountBinding{
+			saClientID:     {Groups: []string{"analysts", "dbt-jobs"}, AllodiumRoles: []string{"compute:user"}},
+			"svc-disabled": {Groups: []string{"analysts"}, AllodiumRoles: []string{"compute:user"}},
+			"svc-expired":  {Groups: []string{"analysts"}, AllodiumRoles: []string{"compute:user"}},
+		},
+	}
+	initialAccounts := issuer.ServiceAccountsFile{
+		Accounts: map[string]issuer.StoredServiceAccount{
+			saClientID:     {Enabled: true, Secrets: []issuer.ServiceAccountSecretHash{dbtHash}},
+			"svc-unmapped": {Enabled: true, Secrets: []issuer.ServiceAccountSecretHash{unmappedHash}},
+			"svc-disabled": {Enabled: false, Secrets: []issuer.ServiceAccountSecretHash{disabledHash}},
+			"svc-expired":  {Enabled: true, ExpiresAt: time.Now().Add(-time.Minute).UTC().Format(time.RFC3339), Secrets: []issuer.ServiceAccountSecretHash{expiredHash}},
+		},
+	}
+
+	d := startServiceAccountDataPlane(t, initialMapping, initialAccounts)
 	ctx := timeout(t, 3*time.Minute)
-
-	// Two gateway replicas, running before the account exists, as they
-	// are in a data plane; the agent reads a's machine status.
 	a, b := d.startReplica(t, "a"), d.startReplica(t, "b")
-	d.agentServes(ctx, t, a)
 
-	account, secret := newServiceAccount(t)
-	phase(t, "the agent reports the gateway's keys and the control plane registers them", func(t *testing.T) {
-		d.realm.createClient(saClientID)
-		d.push(ctx, t, &clusterspec.ClusterSpec{ServiceAccounts: []clusterspec.ServiceAccountSpec{account}})
-		wantKeys := d.key.JWKS()
-		d.cpSees(ctx, t, "the gateway's keys", func(o *clusterspec.ClusterStatus) bool {
-			ok, _, _ := sameJSON(t, &wantKeys, o.GatewayKeys)
-			return o.GatewayKeys != nil && ok
-		})
-	})
-
-	phase(t, "both replicas take the secret on a warehouse host", func(t *testing.T) {
+	phase(t, "mapped service account authenticates over Basic and gets exact mapped claims", func(t *testing.T) {
 		for _, r := range []*saReplica{a, b} {
-			code, headers := r.basic(t, saWarehouseHost, secret)
+			code, headers := r.basic(t, saWarehouseHost, saClientID, dbtSecret)
 			if code != typev3.StatusCode_OK {
-				t.Fatalf("replica %s: dbt sees %d, want its statement forwarded", r.name, code)
+				t.Fatalf("replica %s: Basic auth status = %d, want 200", r.name, code)
 			}
-			if want := "Bearer " + d.realm.lastToken(); headers["authorization"] != want {
-				t.Fatalf("replica %s: Trino gets authorization %q, want the realm's token for %s", r.name, headers["authorization"], saClientID)
+			rawTok := strings.TrimPrefix(headers["authorization"], "Bearer ")
+			if rawTok == "" || rawTok == headers["authorization"] {
+				t.Fatalf("replica %s: missing Bearer token in forwarded headers", r.name)
 			}
-			if code, _ := r.basic(t, saWarehouseHost, secret); code != typev3.StatusCode_OK {
-				t.Fatalf("replica %s: dbt's next statement sees %d, want it forwarded", r.name, code)
+			verified, err := domain.VerifyMachineToken(rawTok, d.issuerRT.KeyRing.PublicJWKS(), domain.MachinePolicy{
+				Issuer:    saIssuerURL,
+				Audience:  saAudience,
+				TokenAlgs: []string{signing.AlgES256},
+			}, saClientID, time.Now())
+			if err != nil {
+				t.Fatalf("replica %s: forwarded token failed VerifyMachineToken: %v", r.name, err)
+			}
+			if verified.Subject != "sa:"+saClientID || verified.PreferredUsername != "service-account-"+saClientID {
+				t.Fatalf("replica %s: sub=%q username=%q", r.name, verified.Subject, verified.PreferredUsername)
+			}
+			if !slices.Equal(verified.Groups, []string{"analysts", "dbt-jobs"}) {
+				t.Fatalf("replica %s: groups = %v, want [analysts dbt-jobs]", r.name, verified.Groups)
+			}
+			if !slices.Equal(verified.Roles, []string{"compute:user"}) {
+				t.Fatalf("replica %s: roles = %v, want [compute:user]", r.name, verified.Roles)
 			}
 		}
-		// Each replica minted once and served its second request from its
-		// cache, so revocation below has a cached token to beat.
-		if got := d.realm.mints(); got != 2 {
-			t.Fatalf("the realm minted %d tokens for %s, want one per replica", got, saClientID)
-		}
-		if code, _ := a.basic(t, catalogHostName, secret); code != typev3.StatusCode_Unauthorized {
-			t.Fatalf("the secret on the catalog host = %d, want 401", code)
+		if code, _ := a.basic(t, catalogHostName, saClientID, dbtSecret); code != typev3.StatusCode_Unauthorized {
+			t.Fatalf("Basic auth on catalog host = %d, want 401", code)
 		}
 	})
 
-	phase(t, "the agent reports the account's last use", func(t *testing.T) {
-		d.agent.Trigger()
-		d.cpSees(ctx, t, "svc-dbt last used from "+saClientIP, func(o *clusterspec.ClusterStatus) bool {
-			for _, u := range o.ServiceAccounts {
-				if u.ClientID == saClientID && u.LastUsedIP == saClientIP && !u.LastUsedAt.IsZero() {
-					return true
-				}
+	phase(t, "unmapped, disabled, expired, wrong-secret and realm-minted tokens are refused", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			clientID string
+			secret   string
+		}{
+			{name: "unmapped", clientID: "svc-unmapped", secret: unmappedSecret},
+			{name: "disabled", clientID: "svc-disabled", secret: disabledSecret},
+			{name: "expired", clientID: "svc-expired", secret: expiredSecret},
+			{name: "wrong secret", clientID: saClientID, secret: wrongSecret},
+		} {
+			if code, _ := a.basic(t, saWarehouseHost, tc.clientID, tc.secret); code != typev3.StatusCode_Unauthorized {
+				t.Fatalf("%s: status = %d, want 401", tc.name, code)
 			}
-			return false
+		}
+		realmKey := newP256(t)
+		realmTok := signJWT(t, jose.SigningKey{Algorithm: jose.ES256, Key: jose.JSONWebKey{Key: realmKey, KeyID: "realm-kid"}}, nil, map[string]any{
+			"iss":                saIssuerURL,
+			"sub":                "sa:" + saClientID,
+			"aud":                saAudience,
+			"typ":                "Bearer",
+			"azp":                saClientID,
+			"allodium_machine":   true,
+			"preferred_username": "service-account-" + saClientID,
+			"groups":             []string{"analysts"},
+			"allodium_roles":     []string{"compute:user"},
+			"iat":                time.Now().Unix(),
+			"exp":                time.Now().Add(time.Hour).Unix(),
 		})
+		if _, err := domain.VerifyMachineToken(realmTok, d.issuerRT.KeyRing.PublicJWKS(), domain.MachinePolicy{
+			Issuer:    saIssuerURL,
+			Audience:  saAudience,
+			TokenAlgs: []string{signing.AlgES256},
+		}, saClientID, time.Now()); err == nil {
+			t.Fatalf("realm-minted service-account token verified against data-plane issuer JWKS, want refusal")
+		}
+		if code, _ := a.check(t, saWarehouseHost, map[string]string{"authorization": "Bearer " + realmTok}); code != typev3.StatusCode_Unauthorized {
+			t.Fatalf("realm-minted Bearer token at gateway = %d, want 401", code)
+		}
 	})
 
-	phase(t, "a rotation's start evicts the tokens every replica cached", func(t *testing.T) {
-		// A second slot starts a rotation: the old secret stays valid, so no
-		// request is refused, and only the eviction a desired-state change
-		// causes can make a replica mint again instead of serving its cache.
-		minted := d.realm.mints()
-		_, nextSecret := newServiceAccount(t)
-		next, err := clusterspec.HashServiceAccountSecret(nextSecret)
+	phase(t, "service account pushed via ClusterSpec is ignored and no gateway keys are reported", func(t *testing.T) {
+		cpSecret, err := clusterspec.NewServiceAccountSecret()
 		if err != nil {
-			t.Fatalf("hash the next secret: %v", err)
+			t.Fatal(err)
 		}
-		next.NeverExpires = true
-		rotating := account
-		rotating.Secrets = append(slices.Clone(account.Secrets), next)
-		d.push(ctx, t, &clusterspec.ClusterSpec{ServiceAccounts: []clusterspec.ServiceAccountSpec{rotating}})
-		for deadline := time.Now().Add(saRevocationBound); d.realm.mints() < minted+2; {
-			if time.Now().After(deadline) {
-				t.Fatalf("the realm minted %d tokens after the rotation started, want one per replica: a replica still serves the token it cached", d.realm.mints()-minted)
-			}
-			for _, r := range []*saReplica{a, b} {
-				if code, _ := r.basic(t, saWarehouseHost, secret); code != typev3.StatusCode_OK {
-					t.Fatalf("replica %s: the old secret during the rotation = %d, want it forwarded", r.name, code)
-				}
-			}
-			time.Sleep(50 * time.Millisecond)
+		slot, err := clusterspec.HashServiceAccountSecret(cpSecret)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if got := d.realm.mints(); got != minted+2 {
-			t.Fatalf("the realm minted %d tokens after the rotation started, want exactly one per replica", got-minted)
+		slot.NeverExpires = true
+		cpAccount := clusterspec.ServiceAccountSpec{
+			ClientID:    "svc-from-cp",
+			DisplayName: "control plane account",
+			Enabled:     true,
+			Secrets:     []clusterspec.ServiceAccountSecret{slot},
+		}
+		desired := &clusterspec.ClusterSpec{ServiceAccounts: []clusterspec.ServiceAccountSpec{cpAccount}}
+		if err := d.stream.SendDesired(desired); err != nil {
+			t.Fatalf("SendDesired: %v", err)
+		}
+		waitForSpec(ctx, t, d.store, desired)
+		if code, _ := a.basic(t, saWarehouseHost, "svc-from-cp", cpSecret); code != typev3.StatusCode_Unauthorized {
+			t.Fatalf("ClusterSpec service account status = %d, want 401", code)
+		}
+		d.agent.Trigger()
+		d.reconnect(ctx, t)
+		soon, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		msg, err := d.cp.WaitFor(soon, func(m *agentpb.AgentMessage) bool {
+			return m.Observed != nil
+		})
+		if err != nil {
+			t.Fatalf("wait for observed status: %v", err)
+		}
+		if msg.Observed.GatewayKeys != nil {
+			t.Fatalf("observed GatewayKeys = %+v, want nil", msg.Observed.GatewayKeys)
+		}
+		if len(msg.Observed.ServiceAccounts) != 0 {
+			t.Fatalf("observed ServiceAccounts = %+v, want empty", msg.Observed.ServiceAccounts)
 		}
 	})
 
-	phase(t, "a disabled account is refused by every replica at once", func(t *testing.T) {
-		minted := d.realm.mints()
-		disabled := account
-		disabled.Enabled = false
-		sent := d.push(ctx, t, &clusterspec.ClusterSpec{ServiceAccounts: []clusterspec.ServiceAccountSpec{disabled}})
-		d.refusedEverywhere(t, sent, "the disabled account's secret", secret, a, b)
-		if got := d.realm.mints(); got != minted {
-			t.Fatalf("the realm minted %d more tokens for the disabled account", got-minted)
+	phase(t, "issuer refuses machine-token requests without a valid gateway ServiceAccount token", func(t *testing.T) {
+		payload := map[string]any{"client_id": saClientID, "client_secret": dbtSecret}
+		for _, tc := range []struct {
+			name  string
+			token string
+		}{
+			{name: "missing header", token: ""},
+			{name: "forged token", token: "not-a-k8s-token"},
+			{name: "wrong service account", token: d.wrongSAToken},
+			{name: "wrong audience", token: d.wrongAudToken},
+		} {
+			if st := d.postMachineToken(t, tc.token, payload); st != http.StatusUnauthorized {
+				t.Fatalf("%s: POST /internal/machine-token = %d, want 401", tc.name, st)
+			}
 		}
 	})
 
-	rotated, newSecret := newServiceAccount(t)
-	phase(t, "a rotated secret replaces the old one on every replica", func(t *testing.T) {
-		sent := d.push(ctx, t, &clusterspec.ClusterSpec{ServiceAccounts: []clusterspec.ServiceAccountSpec{rotated}})
-		d.acceptedEverywhere(t, sent, "the new secret", newSecret, a, b)
+	phase(t, "disabling an account revokes cached tokens on every gateway replica", func(t *testing.T) {
+		disabledAccounts := issuer.ServiceAccountsFile{
+			Accounts: map[string]issuer.StoredServiceAccount{
+				saClientID: {Enabled: false, Secrets: []issuer.ServiceAccountSecretHash{dbtHash}},
+			},
+		}
+		sent := time.Now()
+		d.writeAccounts(t, disabledAccounts)
 		for _, r := range []*saReplica{a, b} {
-			if code, _ := r.basic(t, saWarehouseHost, secret); code != typev3.StatusCode_Unauthorized {
-				t.Fatalf("replica %s: the old secret after the rotation = %d, want 401", r.name, code)
+			for {
+				if code, _ := r.basic(t, saWarehouseHost, saClientID, dbtSecret); code == typev3.StatusCode_Unauthorized {
+					break
+				}
+				if time.Since(sent) > saRevocationBound {
+					t.Fatalf("replica %s still accepted disabled account after %s", r.name, saRevocationBound)
+				}
+				time.Sleep(50 * time.Millisecond)
 			}
 		}
 	})
 
-	phase(t, "a deleted account is refused by every replica at once", func(t *testing.T) {
-		minted := d.realm.mints()
-		deleted := &clusterspec.ClusterSpec{}
-		sent := d.send(t, deleted)
-		d.refusedEverywhere(t, sent, "the deleted account's secret", newSecret, a, b)
-		d.specHolds(ctx, t, deleted)
-		if got := d.realm.mints(); got != minted {
-			t.Fatalf("the realm minted %d more tokens for the deleted account", got-minted)
-		}
-	})
-
-	phase(t, "a browser's DPoP request on the warehouse is unaffected", func(t *testing.T) {
-		user := d.realm.signIn(t)
+	phase(t, "browser DPoP control on the same warehouse still succeeds", func(t *testing.T) {
+		user := d.signBrowserDPoP(t)
 		for _, r := range []*saReplica{a, b} {
 			if code := r.dpop(t, user); code != typev3.StatusCode_OK {
-				t.Fatalf("replica %s: the browser sees %d, want its statement forwarded", r.name, code)
+				t.Fatalf("replica %s: browser DPoP = %d, want 200", r.name, code)
 			}
 		}
 	})
 }
 
-// phase runs one step of the symptom, and ends the test if it failed: every
-// step builds on the state the one before left.
+func TestIssuerServiceAccountSecretInitAgainstEnvtest(t *testing.T) {
+	ns := k8stest.Namespace(t)
+	ctx := timeout(t, 60*time.Second)
+	k8s := k8stest.Client(t)
+	apiServer, caFile, tokenFile := k8stest.ServiceAccountAccess(t, ns, "issuer-service-accounts-init")
+	rbacBase := "/apis/rbac.authorization.k8s.io/v1/namespaces/" + ns
+	createObject(ctx, t, k8s, rbacBase+"/roles", map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+		"metadata": map[string]any{"name": "issuer-service-accounts-init"},
+		"rules": []map[string]any{
+			{"apiGroups": []string{""}, "resources": []string{"secrets"}, "verbs": []string{"create"}},
+			{"apiGroups": []string{""}, "resources": []string{"secrets"}, "resourceNames": []string{"issuer-service-accounts"}, "verbs": []string{"get", "patch"}},
+		},
+	})
+	createObject(ctx, t, k8s, rbacBase+"/rolebindings", map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+		"metadata": map[string]any{"name": "issuer-service-accounts-init"},
+		"roleRef":  map[string]any{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "issuer-service-accounts-init"},
+		"subjects": []map[string]any{{"kind": "ServiceAccount", "name": "issuer-service-accounts-init", "namespace": ns}},
+	})
+
+	client, err := issuer.NewKubeSecretsClient(issuer.KubeSecretsConfig{
+		APIServer: apiServer,
+		CAFile:    caFile,
+		TokenFile: tokenFile,
+	})
+	if err != nil {
+		t.Fatalf("NewKubeSecretsClient: %v", err)
+	}
+	res, err := issuer.EnsureServiceAccountSecrets(ctx, client, issuer.ServiceAccountInitConfig{
+		Namespace:  ns,
+		SecretName: "issuer-service-accounts",
+		Desired: map[string]issuer.DesiredServiceAccount{
+			"svc-dbt": {Enabled: true, ExpiresAt: "2030-01-01T00:00:00Z"},
+		},
+	})
+	if err != nil || res.Created != 1 {
+		t.Fatalf("first EnsureServiceAccountSecrets = (%+v, %v), want Created=1", res, err)
+	}
+	bootRaw, st, err := k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+issuer.BootstrapSecretName("svc-dbt"))
+	if err != nil || st != http.StatusOK {
+		t.Fatalf("get bootstrap secret: HTTP %d, %v", st, err)
+	}
+	var bootSec struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(bootRaw, &bootSec); err != nil {
+		t.Fatal(err)
+	}
+	plainBytes, err := base64.StdEncoding.DecodeString(bootSec.Data["secret"])
+	if err != nil || !issuer.ValidServiceAccountSecret(string(plainBytes)) {
+		t.Fatalf("bootstrap secret malformed: %v", err)
+	}
+	if err := k8s.Delete(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+issuer.BootstrapSecretName("svc-dbt")); err != nil {
+		t.Fatalf("delete bootstrap secret: %v", err)
+	}
+
+	res2, err := issuer.EnsureServiceAccountSecrets(ctx, client, issuer.ServiceAccountInitConfig{
+		Namespace:  ns,
+		SecretName: "issuer-service-accounts",
+		Desired: map[string]issuer.DesiredServiceAccount{
+			"svc-dbt": {Enabled: true, ExpiresAt: "2031-01-01T00:00:00Z"},
+		},
+	})
+	if err != nil || res2.Kept != 1 || res2.Created != 0 {
+		t.Fatalf("second EnsureServiceAccountSecrets = (%+v, %v), want Kept=1", res2, err)
+	}
+	_, st, _ = k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/"+issuer.BootstrapSecretName("svc-dbt"))
+	if st != http.StatusNotFound {
+		t.Fatalf("bootstrap secret recreated on second run: HTTP %d, want 404", st)
+	}
+	accRaw, st, err := k8s.Get(ctx, "/api/v1/namespaces/"+ns+"/secrets/issuer-service-accounts")
+	if err != nil || st != http.StatusOK {
+		t.Fatalf("get issuer-service-accounts: HTTP %d, %v", st, err)
+	}
+	if strings.Contains(string(accRaw), string(plainBytes)) {
+		t.Fatalf("issuer-service-accounts contains plaintext secret")
+	}
+}
+
 func phase(t *testing.T, name string, f func(t *testing.T)) {
 	t.Helper()
 	if !t.Run(name, f) {
@@ -182,112 +306,15 @@ func phase(t *testing.T, name string, f func(t *testing.T)) {
 	}
 }
 
-// newServiceAccount is an enabled account as the control plane sends it for
-// saClientID: one secret slot that never expires, and the secret it takes.
-func newServiceAccount(t *testing.T) (clusterspec.ServiceAccountSpec, string) {
+func mustMakeServiceAccountSecret(t *testing.T) (string, issuer.ServiceAccountSecretHash) {
 	t.Helper()
-	secret, err := clusterspec.NewServiceAccountSecret()
+	sec, err := issuer.NewServiceAccountSecret()
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot, err := clusterspec.HashServiceAccountSecret(secret)
+	h, err := issuer.HashServiceAccountSecret(sec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot.NeverExpires = true
-	return clusterspec.ServiceAccountSpec{
-		ClientID: saClientID, DisplayName: "dbt nightly", Enabled: true,
-		Secrets: []clusterspec.ServiceAccountSecret{slot},
-	}, secret
-}
-
-// push is the control plane sending desired state, and the agent writing
-// it into the ClusterSpec: the CR's spec must hold it as sent, which it
-// does only if the CRD keeps every field of it. It returns when it was
-// sent.
-func (d *saDataPlane) push(ctx context.Context, t *testing.T, desired *clusterspec.ClusterSpec) time.Time {
-	t.Helper()
-	sent := d.send(t, desired)
-	d.specHolds(ctx, t, desired)
-	return sent
-}
-
-// send is the control plane sending desired state; it returns when.
-func (d *saDataPlane) send(t *testing.T, desired *clusterspec.ClusterSpec) time.Time {
-	t.Helper()
-	sent := time.Now()
-	if err := d.stream.SendDesired(desired); err != nil {
-		t.Fatalf("SendDesired: %v", err)
-	}
-	return sent
-}
-
-func (d *saDataPlane) specHolds(ctx context.Context, t *testing.T, desired *clusterspec.ClusterSpec) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	waitForSpec(ctx, t, d.store, desired)
-}
-
-// cpSees waits until the control plane has received observed state that
-// match accepts. The agent writes it into the CR's status on a reconcile
-// pass and streams the status up every 15 s and on every connect; the test
-// waits for the status, then has the control plane reconnect, so it hears
-// it at once rather than on the next tick.
-func (d *saDataPlane) cpSees(ctx context.Context, t *testing.T, what string, match func(*clusterspec.ClusterStatus) bool) {
-	t.Helper()
-	written, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if st, err := d.store.ObservedStatus(written); err == nil && st != nil && match(st) {
-			break
-		}
-		select {
-		case <-written.Done():
-			t.Fatalf("the agent never wrote %s into the ClusterSpec's status: %v", what, written.Err())
-		case <-tick.C:
-		}
-	}
-	d.reconnect(ctx, t)
-	soon, cancelSoon := context.WithTimeout(ctx, 20*time.Second)
-	defer cancelSoon()
-	if _, err := d.cp.WaitFor(soon, func(m *agentpb.AgentMessage) bool {
-		return m.Observed != nil && match(m.Observed)
-	}); err != nil {
-		t.Fatalf("the control plane never received %s in observed state: %v", what, err)
-	}
-}
-
-// refusedEverywhere waits until every replica refuses secret with 401, and
-// fails unless all did within saRevocationBound of the control plane
-// sending the change at sent.
-func (d *saDataPlane) refusedEverywhere(t *testing.T, sent time.Time, what, secret string, replicas ...*saReplica) {
-	t.Helper()
-	everywhere(t, sent, what+" refused", secret, typev3.StatusCode_Unauthorized, replicas)
-}
-
-// acceptedEverywhere is refusedEverywhere for a secret every replica must
-// come to forward.
-func (d *saDataPlane) acceptedEverywhere(t *testing.T, sent time.Time, what, secret string, replicas ...*saReplica) {
-	t.Helper()
-	everywhere(t, sent, what+" accepted", secret, typev3.StatusCode_OK, replicas)
-}
-
-func everywhere(t *testing.T, start time.Time, what, secret string, want typev3.StatusCode, replicas []*saReplica) {
-	t.Helper()
-	for _, r := range replicas {
-		var last typev3.StatusCode
-		for {
-			if last, _ = r.basic(t, saWarehouseHost, secret); last == want {
-				break
-			}
-			if time.Since(start) > saRevocationBound {
-				t.Fatalf("replica %s: %s: still %d after %s, want %d", r.name, what, last, saRevocationBound, want)
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		t.Logf("replica %s: %s %s after the control plane sent the change", r.name, what, time.Since(start).Round(time.Millisecond))
-	}
+	return sec, h
 }

@@ -39,10 +39,15 @@ keyReloadInterval: "15s"
 
 # Customer-held mapping from upstream IdP groups and subjects to Allodium
 # Polaris principal roles (groups), data-plane roles (allodium_roles), catalog
-# admin subjects, and explicit service-account bindings (svc-*). Rendered into
-# ConfigMap issuer-idp-mapping in this namespace and mounted read-only into the
-# issuer. Empty by default (fail closed: unmapped groups grant nothing and
-# unmapped service accounts are refused).
+# admin subjects, and explicit service-account bindings (svc-*). Each
+# service_accounts entry may also set enabled (bool, default true) and
+# expires_at (optional RFC3339 UTC timestamp; empty means never expires); the
+# pre-install/pre-upgrade hook generates each new account's secret in-cluster,
+# stores only its salted hash in Secret/issuer-service-accounts, and creates a
+# one-time Secret/issuer-sa-secret-<client_id> to read once and delete.
+# Rendered into ConfigMap issuer-idp-mapping in this namespace and mounted
+# read-only into the issuer. Empty by default (fail closed: unmapped groups
+# grant nothing and unmapped service accounts are refused).
 idpMapping:
   groups: {}
   role_bindings:
@@ -143,3 +148,11 @@ networkPolicy:
     cidrs: []
     ports:
       - 53
+  # Kubernetes API server endpoints the issuer (for TokenReview on
+  # /internal/machine-token) and the pre-install/pre-upgrade service-accounts
+  # initializer Job may reach. Empty renders no API-server egress rule.
+  apiServer:
+    cidrs: []
+    ports:
+      - 6443
+      - 443

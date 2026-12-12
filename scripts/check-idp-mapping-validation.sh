@@ -52,6 +52,8 @@ variable "idp_mapping" {
     service_accounts = optional(map(object({
       groups         = optional(list(string), [])
       allodium_roles = optional(list(string), [])
+      enabled        = optional(bool, true)
+      expires_at     = optional(string, "")
     })), {})
   })
   default = {}
@@ -132,7 +134,9 @@ plan_case "valid populated mapping" '{
   "service_accounts": {
     "svc-dbt": {
       "groups": ["analysts"],
-      "allodium_roles": ["compute:user", "spark:user"]
+      "allodium_roles": ["compute:user", "spark:user"],
+      "enabled": true,
+      "expires_at": "2030-01-01T00:00:00Z"
     }
   }
 }' ""
@@ -192,5 +196,9 @@ plan_case "service_accounts refuses workspace:admin" \
 plan_case "service_accounts refuses catalog:admin" \
   '{"service_accounts":{"svc-dbt":{"allodium_roles":["catalog:admin"]}}}' \
   "idp_mapping.service_accounts must not grant workspace:admin or catalog:admin"
+
+plan_case "service_accounts refuses invalid expires_at" \
+  '{"service_accounts":{"svc-dbt":{"groups":["analysts"],"expires_at":"2030-01-01"}}}' \
+  "idp_mapping.service_accounts expires_at must be empty or an RFC3339 UTC timestamp"
 
 exit "$failed"

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -35,46 +36,63 @@ const (
 	readHeaderTimeout     = 10 * time.Second
 )
 
+type MachineTokenConfig struct {
+	Audience       string
+	ServiceAccount string
+	APIServer      string
+	APICAFile      string
+	APITokenFile   string
+	Authenticator  MachineAuthenticator
+}
+
+func (c MachineTokenConfig) Enabled() bool {
+	return c.Authenticator != nil || (c.Audience != "" && c.ServiceAccount != "")
+}
+
 type Config struct {
-	IssuerURL        string
-	WorkspaceOrigin  string
-	WorkspaceID      string
-	SigningKeyDir    string
-	SigningKeyFile   string
-	JWKSTLSDir       string
-	MappingFile      string
-	PublicAddr       string
-	JWKSAddr         string
-	HealthAddr       string
-	ReloadInterval   time.Duration
-	ValkeyAddr       string
-	ValkeyPassword   string
-	ValkeyCAFile     string
-	ValkeyDial       valkeytls.Dial
-	IdP              IdPConfig
-	ProofMaxAge      time.Duration
-	ProofMaxFuture   time.Duration
-	ProofsPerSubject int
-	Now              func() time.Time
+	IssuerURL           string
+	WorkspaceOrigin     string
+	WorkspaceID         string
+	SigningKeyDir       string
+	SigningKeyFile      string
+	JWKSTLSDir          string
+	MappingFile         string
+	ServiceAccountsFile string
+	PublicAddr          string
+	JWKSAddr            string
+	HealthAddr          string
+	ReloadInterval      time.Duration
+	ValkeyAddr          string
+	ValkeyPassword      string
+	ValkeyCAFile        string
+	ValkeyDial          valkeytls.Dial
+	IdP                 IdPConfig
+	Machine             MachineTokenConfig
+	ProofMaxAge         time.Duration
+	ProofMaxFuture      time.Duration
+	ProofsPerSubject    int
+	Now                 func() time.Time
 }
 
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	cfg := Config{
-		IssuerURL:       strings.TrimSpace(getenv("ISSUER_URL")),
-		WorkspaceOrigin: strings.TrimSpace(getenv("ISSUER_WORKSPACE_ORIGIN")),
-		WorkspaceID:     strings.TrimSpace(getenv("ISSUER_WORKSPACE_ID")),
-		SigningKeyDir:   envOrDefault(getenv, "ISSUER_SIGNING_KEY_DIR", defaultSigningKeyDir),
-		SigningKeyFile:  envOrDefault(getenv, "ISSUER_SIGNING_KEY_FILE", signing.DefaultActiveKeyFile),
-		JWKSTLSDir:      envOrDefault(getenv, "ISSUER_JWKS_TLS_DIR", defaultJWKSTLSDir),
-		MappingFile:     envOrDefault(getenv, "ISSUER_MAPPING_FILE", defaultMappingFile),
-		PublicAddr:      envOrDefault(getenv, "ISSUER_PUBLIC_ADDR", defaultPublicAddr),
-		JWKSAddr:        envOrDefault(getenv, "ISSUER_JWKS_ADDR", defaultJWKSAddr),
-		HealthAddr:      envOrDefault(getenv, "ISSUER_HEALTH_ADDR", defaultHealthAddr),
-		ReloadInterval:  defaultReloadInterval,
-		ValkeyAddr:      strings.TrimSpace(getenv("ISSUER_VALKEY_ADDR")),
-		ValkeyPassword:  getenv("ISSUER_VALKEY_PASSWORD"),
-		ValkeyCAFile:    strings.TrimSpace(getenv("ISSUER_VALKEY_CA_FILE")),
-		IdP:             idpConfigFromEnv(getenv),
+		IssuerURL:           strings.TrimSpace(getenv("ISSUER_URL")),
+		WorkspaceOrigin:     strings.TrimSpace(getenv("ISSUER_WORKSPACE_ORIGIN")),
+		WorkspaceID:         strings.TrimSpace(getenv("ISSUER_WORKSPACE_ID")),
+		SigningKeyDir:       envOrDefault(getenv, "ISSUER_SIGNING_KEY_DIR", defaultSigningKeyDir),
+		SigningKeyFile:      envOrDefault(getenv, "ISSUER_SIGNING_KEY_FILE", signing.DefaultActiveKeyFile),
+		JWKSTLSDir:          envOrDefault(getenv, "ISSUER_JWKS_TLS_DIR", defaultJWKSTLSDir),
+		MappingFile:         envOrDefault(getenv, "ISSUER_MAPPING_FILE", defaultMappingFile),
+		ServiceAccountsFile: strings.TrimSpace(getenv("ISSUER_SERVICE_ACCOUNTS_FILE")),
+		PublicAddr:          envOrDefault(getenv, "ISSUER_PUBLIC_ADDR", defaultPublicAddr),
+		JWKSAddr:            envOrDefault(getenv, "ISSUER_JWKS_ADDR", defaultJWKSAddr),
+		HealthAddr:          envOrDefault(getenv, "ISSUER_HEALTH_ADDR", defaultHealthAddr),
+		ReloadInterval:      defaultReloadInterval,
+		ValkeyAddr:          strings.TrimSpace(getenv("ISSUER_VALKEY_ADDR")),
+		ValkeyPassword:      getenv("ISSUER_VALKEY_PASSWORD"),
+		ValkeyCAFile:        strings.TrimSpace(getenv("ISSUER_VALKEY_CA_FILE")),
+		IdP:                 idpConfigFromEnv(getenv),
+		Machine:             machineConfigFromEnv(getenv),
 	}
 	if err := parseOptionalEnvDurations(&cfg, getenv); err != nil {
 		return Config{}, err
@@ -83,6 +101,22 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func machineConfigFromEnv(getenv func(string) string) MachineTokenConfig {
+	aud := strings.TrimSpace(getenv("ISSUER_MACHINE_AUDIENCE"))
+	sa := strings.TrimSpace(getenv("ISSUER_MACHINE_SERVICE_ACCOUNT"))
+	if aud == "" && sa == "" {
+		return MachineTokenConfig{}
+	}
+	apiServer, _ := inClusterAPIServer(getenv)
+	return MachineTokenConfig{
+		Audience:       aud,
+		ServiceAccount: sa,
+		APIServer:      apiServer,
+		APICAFile:      defaultKubeAPICAFile,
+		APITokenFile:   defaultKubeAPITokenFile,
+	}
 }
 
 func idpConfigFromEnv(getenv func(string) string) IdPConfig {
@@ -151,7 +185,39 @@ func validateConfig(cfg Config) error {
 	if err := cfg.IdP.Validate(); err != nil {
 		return err
 	}
-	return validateIdPDependencies(cfg)
+	if err := validateIdPDependencies(cfg); err != nil {
+		return err
+	}
+	return validateMachineConfig(cfg)
+}
+
+var issuerServiceAccountUserPattern = regexp.MustCompile(`^system:serviceaccount:[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?:[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+
+func validateMachineConfig(cfg Config) error {
+	m := cfg.Machine
+	if m.Authenticator == nil && m.Audience == "" && m.ServiceAccount == "" {
+		return nil
+	}
+	if !tokenclaims.ValidAudience(tokenclaims.Audience(cfg.WorkspaceID)) {
+		return errors.New("issuer: valid ISSUER_WORKSPACE_ID is required when machine tokens are enabled")
+	}
+	if m.Authenticator != nil {
+		return nil
+	}
+	return validateMachineKubeConfig(m)
+}
+
+func validateMachineKubeConfig(m MachineTokenConfig) error {
+	if m.Audience == "" || m.ServiceAccount == "" {
+		return errors.New("issuer: ISSUER_MACHINE_AUDIENCE and ISSUER_MACHINE_SERVICE_ACCOUNT must be set together")
+	}
+	if !issuerServiceAccountUserPattern.MatchString(m.ServiceAccount) {
+		return fmt.Errorf("issuer: invalid ISSUER_MACHINE_SERVICE_ACCOUNT %q", m.ServiceAccount)
+	}
+	if m.APIServer == "" {
+		return errors.New("issuer: KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT are required when machine tokens are enabled")
+	}
+	return nil
 }
 
 func validateIdPDependencies(cfg Config) error {
@@ -206,26 +272,33 @@ type mappingReloader interface {
 	Reload() (bool, error)
 }
 
+type serviceAccountReloader interface {
+	Reload() (bool, error)
+}
+
 type Runtime struct {
-	KeyRing         *signing.FileKeyRing
-	Mapping         MappingStore
-	Metrics         *Metrics
-	SessionStore    *SessionStore
-	ReplayStore     *replay.Store
-	OAuth           *OAuthService
-	PublicAddr      string
-	JWKSAddr        string
-	HealthAddr      string
-	publicLn        net.Listener
-	jwksLn          net.Listener
-	healthLn        net.Listener
-	publicServer    *http.Server
-	jwksServer      *http.Server
-	healthServer    *http.Server
-	mappingReloader mappingReloader
-	reloadEvery     time.Duration
-	replayTTL       time.Duration
-	logger          *slog.Logger
+	KeyRing                *signing.FileKeyRing
+	Mapping                MappingStore
+	ServiceAccounts        ServiceAccountStore
+	Metrics                *Metrics
+	SessionStore           *SessionStore
+	ReplayStore            *replay.Store
+	OAuth                  *OAuthService
+	Machine                *MachineTokenService
+	PublicAddr             string
+	JWKSAddr               string
+	HealthAddr             string
+	publicLn               net.Listener
+	jwksLn                 net.Listener
+	healthLn               net.Listener
+	publicServer           *http.Server
+	jwksServer             *http.Server
+	healthServer           *http.Server
+	mappingReloader        mappingReloader
+	serviceAccountReloader serviceAccountReloader
+	reloadEvery            time.Duration
+	replayTTL              time.Duration
+	logger                 *slog.Logger
 }
 
 func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *slog.Logger) (*Runtime, error) {
@@ -240,6 +313,10 @@ func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *s
 	if err != nil {
 		return nil, err
 	}
+	saStore, saReloader, err := resolveServiceAccountStore(cfg, metrics, logger)
+	if err != nil {
+		return nil, err
+	}
 	ring, err := loadRing(cfg, metrics, logger)
 	if err != nil {
 		return nil, err
@@ -248,7 +325,21 @@ func NewRuntime(ctx context.Context, cfg Config, mapping MappingStore, logger *s
 	if err != nil {
 		return nil, err
 	}
-	return initRuntimeServices(ctx, cfg, ring, store, mapReloader, metrics, reloader, logger)
+	return initRuntimeServices(ctx, cfg, ring, store, mapReloader, saStore, saReloader, metrics, reloader, logger)
+}
+
+func resolveServiceAccountStore(cfg Config, metrics *Metrics, logger *slog.Logger) (ServiceAccountStore, serviceAccountReloader, error) {
+	if cfg.ServiceAccountsFile == "" {
+		return DenyAllServiceAccountStore{}, nil, nil
+	}
+	store, err := LoadFileServiceAccountStore(cfg.ServiceAccountsFile, func(c ServiceAccountChange) {
+		metrics.RecordServiceAccountsReload()
+		logger.Info("issuer: service accounts reloaded", "accounts", c.Accounts)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, store, nil
 }
 
 func resolveMappingStore(cfg Config, mapping MappingStore, metrics *Metrics, logger *slog.Logger) (MappingStore, mappingReloader, error) {
@@ -278,6 +369,8 @@ func initRuntimeServices(
 	ring *signing.FileKeyRing,
 	mapping MappingStore,
 	mapReloader mappingReloader,
+	saStore ServiceAccountStore,
+	saReloader serviceAccountReloader,
 	metrics *Metrics,
 	reloader *CertReloader,
 	logger *slog.Logger,
@@ -288,12 +381,44 @@ func initRuntimeServices(
 		closeStores(sessionStore, replayStore)
 		return nil, err
 	}
-	rt, err := bindRuntime(ctx, cfg, ring, mapping, mapReloader, metrics, reloader, sessionStore, replayStore, oauthSvc, logger)
+	machineSvc, err := buildMachineTokenService(cfg, ring, mapping, saStore, logger)
+	if err != nil {
+		closeStores(sessionStore, replayStore)
+		return nil, err
+	}
+	rt, err := bindRuntime(ctx, cfg, ring, mapping, mapReloader, saStore, saReloader, metrics, reloader, sessionStore, replayStore, oauthSvc, machineSvc, logger)
 	if err != nil {
 		closeStores(sessionStore, replayStore)
 		return nil, err
 	}
 	return rt, nil
+}
+
+func buildMachineTokenService(
+	cfg Config,
+	ring *signing.FileKeyRing,
+	mapping MappingStore,
+	saStore ServiceAccountStore,
+	logger *slog.Logger,
+) (*MachineTokenService, error) {
+	if !cfg.Machine.Enabled() {
+		return nil, nil
+	}
+	auth := cfg.Machine.Authenticator
+	if auth == nil {
+		reviewer := NewKubeTokenReviewer(KubeReviewerConfig{
+			APIServer:      cfg.Machine.APIServer,
+			CAFile:         cfg.Machine.APICAFile,
+			TokenFile:      cfg.Machine.APITokenFile,
+			Audience:       cfg.Machine.Audience,
+			ServiceAccount: cfg.Machine.ServiceAccount,
+		})
+		auth = NewCachedMachineAuthenticator(reviewer, cfg.Now, logger)
+	}
+	return NewMachineTokenService(MachineTokenServiceConfig{
+		IssuerURL:   cfg.IssuerURL,
+		WorkspaceID: cfg.WorkspaceID,
+	}, ring, mapping, saStore, auth, cfg.Now, logger)
 }
 
 func buildValkeyStores(cfg Config) (*SessionStore, *replay.Store) {
@@ -365,11 +490,14 @@ func bindRuntime(
 	ring *signing.FileKeyRing,
 	mapping MappingStore,
 	mapReloader mappingReloader,
+	saStore ServiceAccountStore,
+	saReloader serviceAccountReloader,
 	metrics *Metrics,
 	reloader *CertReloader,
 	sessionStore *SessionStore,
 	replayStore *replay.Store,
 	oauthSvc *OAuthService,
+	machineSvc *MachineTokenService,
 	logger *slog.Logger,
 ) (*Runtime, error) {
 	pubLn, jwksLn, healthLn, err := listenAll(ctx, cfg.PublicAddr, cfg.JWKSAddr, cfg.HealthAddr)
@@ -381,20 +509,27 @@ func bindRuntime(
 		ProofMaxAge:    cfg.ProofMaxAge,
 		ProofMaxFuture: cfg.ProofMaxFuture,
 	})
+	var machineHandler http.Handler
+	if machineSvc != nil {
+		machineHandler = machineSvc
+	}
 	return &Runtime{
-		KeyRing:         ring,
-		Mapping:         mapping,
-		Metrics:         metrics,
-		SessionStore:    sessionStore,
-		ReplayStore:     replayStore,
-		OAuth:           oauthSvc,
-		PublicAddr:      pubLn.Addr().String(),
-		JWKSAddr:        jwksLn.Addr().String(),
-		HealthAddr:      healthLn.Addr().String(),
-		publicLn:        pubLn,
-		jwksLn:          jwksLn,
-		healthLn:        healthLn,
-		mappingReloader: mapReloader,
+		KeyRing:                ring,
+		Mapping:                mapping,
+		ServiceAccounts:        saStore,
+		Metrics:                metrics,
+		SessionStore:           sessionStore,
+		ReplayStore:            replayStore,
+		OAuth:                  oauthSvc,
+		Machine:                machineSvc,
+		PublicAddr:             pubLn.Addr().String(),
+		JWKSAddr:               jwksLn.Addr().String(),
+		HealthAddr:             healthLn.Addr().String(),
+		publicLn:               pubLn,
+		jwksLn:                 jwksLn,
+		healthLn:               healthLn,
+		mappingReloader:        mapReloader,
+		serviceAccountReloader: saReloader,
 		publicServer: &http.Server{
 			Handler: NewPublicHandler(PublicConfig{
 				IssuerURL:       cfg.IssuerURL,
@@ -404,7 +539,7 @@ func bindRuntime(
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
 		jwksServer: &http.Server{
-			Handler:           NewJWKSHandler(ring),
+			Handler:           NewInternalHandler(ring, machineHandler),
 			ReadHeaderTimeout: readHeaderTimeout,
 			TLSConfig: &tls.Config{
 				MinVersion:     tls.VersionTLS12,
@@ -555,6 +690,19 @@ func (rt *Runtime) reloadOnce() {
 			rt.logger.Error("issuer: idp mapping reload failed", "err", err)
 		}
 	}
+	if rt.serviceAccountReloader != nil {
+		if _, err := rt.serviceAccountReloader.Reload(); err != nil {
+			rt.Metrics.RecordServiceAccountsReloadError()
+			rt.logger.Error("issuer: service accounts reload failed", "err", err)
+		}
+	}
+}
+
+func RunCLI(ctx context.Context, args []string, getenv func(string) string) int {
+	if len(args) > 0 && args[0] == "init-service-accounts" {
+		return InitServiceAccountsMain(ctx, args[1:], getenv)
+	}
+	return Main(ctx, getenv)
 }
 
 func Main(ctx context.Context, getenv func(string) string) int {
