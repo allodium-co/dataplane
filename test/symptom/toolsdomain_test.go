@@ -173,7 +173,7 @@ func toolsDomainExecutorConfig(ns, toolsDomain string) executor.Config {
 		TrinoJWTJWKSURI:            "https://idp.example.com/realms/acme/protocol/openid-connect/certs",
 		TrinoInternalSecret:        executor.TrinoInternalSecret{Name: "agent-trino-internal"},
 		ToolCatalog: domain.ToolCatalog{
-			Kernel: domain.ToolKernel{TokenURL: "http://gateway-idp:9194/token"},
+			Kernel: domain.ToolKernel{TokenURL: "https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token"},
 			Catalog: map[string]domain.ToolEntry{"marimo": {
 				Image: toolsDomainImage, Port: 2718, HealthPath: "/health", OriginFlag: "--allow-origins",
 				WorkDir: "/home/tool/work", RunAsUser: 1000, Storage: "1Gi",

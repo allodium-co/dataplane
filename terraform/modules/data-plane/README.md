@@ -391,8 +391,9 @@ Instead, the five token verifiers — the auth gateway, Polaris, Trino warehouse
 coordinators, Spark Connect drivers and the query-log reader — fetch the
 signing key set solely from the in-cluster issuer (`issuer-jwks` in
 `issuer_namespace` on TCP 8443), authenticated with the issuer's private CA
-(`issuer-jwks-ca`); workers, executors, tool pods and the agent stay blocked
-from it. Because the NetworkPolicy this module configures for the agent is
+(`issuer-jwks-ca`); tool session pods also reach it on TCP 8443 solely for
+kernel `/oauth/token` exchanges and refreshes, while workers, executors and the
+agent stay blocked from it. Because the NetworkPolicy this module configures for the agent is
 CIDR-only, not FQDN-based, an incorrect or stale CIDR in `control_plane_cidrs`
 silently blocks the agent from ever registering. Leaving `control_plane_cidrs`
 empty falls back to an in-cluster namespace selector, which only works when the

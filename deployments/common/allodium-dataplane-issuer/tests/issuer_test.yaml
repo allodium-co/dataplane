@@ -427,3 +427,71 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "idp.egressPorts must be non-empty"
+
+  - it: wires ISSUER_TOOLS_DOMAIN and ISSUER_INTERNAL_TOKEN_URL on the issuer deployment
+    template: templates/deployment.yaml
+    release:
+      namespace: tenant-acme-issuer
+    set:
+      domain: lakehouse.acme.internal
+      tls.secretName: issuer-tls
+      toolsDomain: lakehouse-tools.acme.net
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_TOOLS_DOMAIN
+            value: lakehouse-tools.acme.net
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_INTERNAL_TOKEN_URL
+            value: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token
+
+  - it: falls back ISSUER_TOOLS_DOMAIN to domain when toolsDomain is empty
+    template: templates/deployment.yaml
+    set:
+      domain: lakehouse.acme.internal
+      tls.secretName: issuer-tls
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_TOOLS_DOMAIN
+            value: lakehouse.acme.internal
+
+  - it: refuses toolsDomain that is a subdomain of domain
+    template: templates/deployment.yaml
+    set:
+      domain: lakehouse.acme.internal
+      tls.secretName: issuer-tls
+      toolsDomain: tools.lakehouse.acme.internal
+    asserts:
+      - failedTemplate:
+          errorPattern: "must not be a subdomain or parent of domain"
+
+  - it: admits tool session pods in computeNamespace to issuer port 8443
+    template: templates/networkpolicies.yaml
+    set:
+      networkPolicy.computeNamespace: tenant-acme-compute
+      networkPolicy.storageNamespace: tenant-acme-storage
+    documentSelector:
+      path: metadata.name
+      value: allow-issuer-jwks-ingress
+    asserts:
+      - contains:
+          path: spec.ingress[0].from
+          content:
+            namespaceSelector:
+              matchLabels:
+                kubernetes.io/metadata.name: tenant-acme-compute
+            podSelector:
+              matchLabels:
+                app: tool-session
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - protocol: TCP
+              port: 8443

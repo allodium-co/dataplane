@@ -394,11 +394,11 @@ tools:
   # its token fresh; the kernel then calls the gateway's public names as that
   # user, with a DPoP proof like any browser request.
   kernel:
-    # Where the identity sidecar sends its token requests: the IdP route the
-    # gateway's verifier serves. Must name the compute umbrella's gateway-idp
-    # Service and its port; the NetworkPolicies admit tool pods to that port
-    # on the gateway pods and to nothing else in the namespace.
-    tokenURL: http://gateway-idp:9194/token
+    # Where the identity sidecar sends its token requests: the in-cluster
+    # data-plane issuer's internal HTTPS endpoint on port 8443. The tool
+    # pod's NetworkPolicy admits egress to the issuer pods on TCP 8443 and
+    # nothing else in the issuer namespace.
+    tokenURL: https://issuer-jwks.allodium-dataplane-issuer.svc.cluster.local:8443/oauth/token
     # host:port the kernel dials for the gateway's public names
     # (wh-<id>.<domain>, catalog.<domain>), sending the real name as SNI and
     # Host. *.<domain> usually does not resolve inside the cluster, and the

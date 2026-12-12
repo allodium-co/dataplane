@@ -97,6 +97,10 @@ const (
 	toolGatewayCAVolume = "gateway-ca"
 	toolGatewayCADir    = "/etc/allodium/gateway-ca"
 	toolGatewayCAKey    = "ca.crt"
+
+	toolIssuerCAVolume = "issuer-jwks-ca"
+	toolIssuerCADir    = "/etc/allodium/issuer-jwks-ca"
+	toolIssuerCAKey    = "ca.crt"
 )
 
 // toolImageDigestPattern is an image reference pinned by digest. A tag can be
@@ -369,8 +373,8 @@ func toolDistinctPorts(ports ...int) bool {
 // absolute token URL, a gateway address that is not host:port, or a CA
 // ConfigMap name Kubernetes would refuse.
 func (k ToolKernel) check() error {
-	if !toolAbsoluteHTTPURL(k.TokenURL) {
-		return fmt.Errorf("tokenURL %q must be an absolute http(s) URL", k.TokenURL)
+	if !toolAbsoluteHTTPSURL(k.TokenURL) {
+		return fmt.Errorf("tokenURL %q must be an absolute https URL", k.TokenURL)
 	}
 	if k.GatewayAddress != "" && !toolHostPort(k.GatewayAddress) {
 		return fmt.Errorf("gatewayAddress %q must be host:port", k.GatewayAddress)
@@ -381,12 +385,12 @@ func (k ToolKernel) check() error {
 	return nil
 }
 
-func toolAbsoluteHTTPURL(raw string) bool {
+func toolAbsoluteHTTPSURL(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || u.User != nil {
 		return false
 	}
-	return u.Scheme == "http" || u.Scheme == "https"
+	return u.Scheme == "https"
 }
 
 func toolHostPort(addr string) bool {
@@ -472,11 +476,12 @@ type ToolPodContext struct {
 	// WorkspaceID, Issuer and Audience are needed only by a tool with an
 	// identity: they name the IdP client its kernel signs in as, the IdP,
 	// and the scope of the tokens it asks for.
-	WorkspaceID string
-	Issuer      string
-	Audience    string
-	// ImagePullSecrets names the Secrets the pod pulls its images with.
-	ImagePullSecrets []string
+	WorkspaceID        string
+	Issuer             string
+	Audience           string
+	IssuerCASecretName string
+	IssuerCASecretKey  string
+	ImagePullSecrets   []string
 }
 
 // RenderToolPod is the session's pod. It runs as the catalog's non-root user
@@ -500,7 +505,7 @@ func RenderToolPod(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) map[stri
 				"seccompProfile": map[string]any{"type": "RuntimeDefault"},
 			},
 			"containers": toolContainers(s, t, c),
-			"volumes":    toolVolumes(s, t),
+			"volumes":    toolVolumes(s, t, c),
 		}, c.ImagePullSecrets),
 	}
 }
@@ -633,7 +638,7 @@ func toolVolumeMounts(t ResolvedTool) []map[string]any {
 	return mounts
 }
 
-func toolVolumes(s ToolSessionSpec, t ResolvedTool) []map[string]any {
+func toolVolumes(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[string]any {
 	vols := []map[string]any{{
 		"name":                  toolWorkVolume,
 		"persistentVolumeClaim": map[string]any{"claimName": ToolVolumeName(s.Tool, s.OwnerSub)},
@@ -644,12 +649,10 @@ func toolVolumes(s ToolSessionSpec, t ResolvedTool) []map[string]any {
 			map[string]any{"name": toolHomeVolume, "emptyDir": map[string]any{}},
 		)
 	}
-	return append(vols, toolIdentityVolumes(t)...)
+	return append(vols, toolIdentityVolumes(t, c)...)
 }
 
-// toolIdentityVolumes is the identity container's state, held in memory so the
-// key and tokens never reach a disk, and the gateway CA when one is set.
-func toolIdentityVolumes(t ResolvedTool) []map[string]any {
+func toolIdentityVolumes(t ResolvedTool, c ToolPodContext) []map[string]any {
 	if t.Entry.Identity == nil {
 		return nil
 	}
@@ -666,7 +669,24 @@ func toolIdentityVolumes(t ResolvedTool) []map[string]any {
 			},
 		})
 	}
+	if c.IssuerCASecretName != "" {
+		caKey := toolIssuerCAKeyName(c)
+		vols = append(vols, map[string]any{
+			"name": toolIssuerCAVolume,
+			"secret": map[string]any{
+				"secretName": c.IssuerCASecretName,
+				"items":      []map[string]any{{"key": caKey, "path": caKey}},
+			},
+		})
+	}
 	return vols
+}
+
+func toolIssuerCAKeyName(c ToolPodContext) string {
+	if key := strings.TrimSpace(c.IssuerCASecretKey); key != "" {
+		return key
+	}
+	return toolIssuerCAKey
 }
 
 func toolUsesGatewayCA(t ResolvedTool) bool {
@@ -711,19 +731,27 @@ func toolIdentityContainer(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) 
 			"capabilities":             map[string]any{"drop": []string{"ALL"}},
 			"readOnlyRootFilesystem":   true,
 		},
-		"volumeMounts": []map[string]any{
-			{"name": toolIdentityStateVolume, "mountPath": toolIdentityStateDir},
-		},
+		"volumeMounts": toolIdentityVolumeMounts(c),
 	}
 }
 
-// toolIdentityEnv is everything the identity container needs to sign the
-// session's owner in and keep them signed in, then what it needs to tell the
-// agent the session's activity: the port to serve it on and the tool's port,
-// in a fixed order.
+func toolIdentityVolumeMounts(c ToolPodContext) []map[string]any {
+	mounts := []map[string]any{
+		{"name": toolIdentityStateVolume, "mountPath": toolIdentityStateDir},
+	}
+	if c.IssuerCASecretName != "" {
+		mounts = append(mounts, map[string]any{
+			"name":      toolIssuerCAVolume,
+			"mountPath": toolIssuerCADir,
+			"readOnly":  true,
+		})
+	}
+	return mounts
+}
+
 func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[string]any {
 	id := t.Entry.Identity
-	return []map[string]any{
+	env := []map[string]any{
 		toolEnvVar("ALLODIUM_IDENTITY_PORT", strconv.Itoa(id.Port)),
 		toolEnvVar("ALLODIUM_SIGNER_PORT", strconv.Itoa(id.SignerPort)),
 		toolEnvVar("ALLODIUM_IDENTITY_STATE_DIR", toolIdentityStateDir),
@@ -733,28 +761,24 @@ func toolIdentityEnv(s ToolSessionSpec, t ResolvedTool, c ToolPodContext) []map[
 		toolEnvVar("ALLODIUM_KERNEL_CLIENT_ID", ToolKernelClientID(c.WorkspaceID)),
 		toolEnvVar("ALLODIUM_KERNEL_SCOPE", c.Audience),
 		toolEnvVar("ALLODIUM_KERNEL_REDIRECT_URI", toolKernelRedirectURI(s.ID, c.ToolsDomain)),
-		toolEnvVar("ALLODIUM_IDP_AUTH_ENDPOINT", toolOIDCEndpoint(c.Issuer, "auth")),
-		toolEnvVar("ALLODIUM_IDP_TOKEN_ENDPOINT", toolOIDCEndpoint(c.Issuer, "token")),
+		toolEnvVar("ALLODIUM_IDP_AUTH_ENDPOINT", toolIssuerAuthorizeEndpoint(c.Issuer)),
+		toolEnvVar("ALLODIUM_IDP_TOKEN_ENDPOINT", t.Kernel.TokenURL),
 		toolEnvVar("ALLODIUM_IDP_TOKEN_URL", t.Kernel.TokenURL),
 		toolEnvVar("ALLODIUM_ACTIVITY_PORT", strconv.Itoa(id.ActivityPort)),
 		toolEnvVar("ALLODIUM_TOOL_PORT", strconv.Itoa(t.Entry.Port)),
 	}
+	if c.IssuerCASecretName != "" {
+		env = append(env, toolEnvVar("ALLODIUM_IDP_CA_FILE", toolIssuerCADir+"/"+toolIssuerCAKeyName(c)))
+	}
+	return env
 }
 
-// toolKernelRedirectURI is where the IdP sends a session's authorization
-// code: the one callback host, which the gateway bounces to the session's
-// own host.
 func toolKernelRedirectURI(id, toolsDomain string) string {
 	return "https://" + ToolKernelCallbackHostLabel + "." + toolsDomain + "/" + id
 }
 
-// toolOIDCEndpoint is one of the IdP's OpenID Connect endpoints, named by its
-// last path segment. The tenant's IdP is a realm of the control plane's
-// Keycloak, which serves a realm's endpoints under
-// <issuer>/protocol/openid-connect/, so they follow from the issuer without
-// a discovery fetch.
-func toolOIDCEndpoint(issuer, endpoint string) string {
-	return strings.TrimRight(issuer, "/") + "/protocol/openid-connect/" + endpoint
+func toolIssuerAuthorizeEndpoint(issuer string) string {
+	return strings.TrimRight(issuer, "/") + "/oauth/authorize"
 }
 
 // render is the quantities that are set, as a resource list.

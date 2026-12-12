@@ -1,14 +1,15 @@
-"""Token requests to the IdP, each carrying the pod's own DPoP proof.
+"""Token requests to the data-plane issuer, each carrying the pod's own DPoP proof.
 
-Requests go to the gateway's IdP route (plain http inside the cluster), which
-forwards them to the IdP's token endpoint. The proof's htu is that endpoint's
-own URL, since the IdP compares it with the URL it was reached at.
+Requests go over HTTPS directly to the in-cluster issuer's internal token
+endpoint, verified against the issuer's private CA when configured. The proof's
+htu matches that endpoint's URL.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -66,30 +67,51 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-# No proxy handler: the IdP route is a cluster Service, and a proxy from the
-# environment would see every refresh token.
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+def _build_opener(ca_file: str | None = None) -> urllib.request.OpenerDirector:
+    """Build an opener with no proxy and no redirects. When ca_file is set,
+    TLS trusts only that CA bundle (no system-root fallback)."""
+    ctx = ssl.create_default_context(cafile=ca_file) if ca_file else ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirect(),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+
+
+def make_urllib_poster(ca_file: str | None = None) -> Poster:
+    """Return a Poster that POSTs form-encoded token requests over HTTPS,
+    verifying the server against ca_file exclusively when provided."""
+    opener = _build_opener(ca_file)
+
+    def post(url: str, form: Mapping[str, str], headers: Mapping[str, str], timeout: float) -> HttpResponse:
+        request = urllib.request.Request(
+            url,
+            data=urlencode(form).encode("ascii"),
+            method="POST",
+            headers={
+                **headers,
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with opener.open(request, timeout=timeout) as resp:
+                return HttpResponse(resp.status, _lower(resp.headers.items()), resp.read(_MAX_RESPONSE_BYTES))
+        except urllib.error.HTTPError as err:
+            with err:
+                return HttpResponse(err.code, _lower(err.headers.items()), err.read(_MAX_RESPONSE_BYTES))
+
+    return post
+
+
+_DEFAULT_POSTER = make_urllib_poster()
 
 
 def urllib_poster(url: str, form: Mapping[str, str], headers: Mapping[str, str], timeout: float) -> HttpResponse:
     """POST form as application/x-www-form-urlencoded and return the answer,
     whatever its status."""
-    request = urllib.request.Request(
-        url,
-        data=urlencode(form).encode("ascii"),
-        method="POST",
-        headers={
-            **headers,
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-        },
-    )
-    try:
-        with _OPENER.open(request, timeout=timeout) as resp:
-            return HttpResponse(resp.status, _lower(resp.headers.items()), resp.read(_MAX_RESPONSE_BYTES))
-    except urllib.error.HTTPError as err:
-        with err:
-            return HttpResponse(err.code, _lower(err.headers.items()), err.read(_MAX_RESPONSE_BYTES))
+    return _DEFAULT_POSTER(url, form, headers, timeout)
 
 
 def _lower(items: Iterable[tuple[str, str]]) -> dict[str, str]:

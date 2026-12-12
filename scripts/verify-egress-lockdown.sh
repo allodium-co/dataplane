@@ -515,9 +515,10 @@ OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
   | grep -v "^namespace/${STORAGE_NS}$" \
   | head -1 | cut -d/ -f2 || true)
 
-# In-cluster token issuer JWKS endpoint: only the five verifiers (gateway,
-# Polaris server, warehouse coordinator, Spark driver, query-log reader) may
-# reach issuer-jwks.<ISSUER_NS>.svc.cluster.local:8443.
+# In-cluster token issuer internal HTTPS endpoint: only the five verifiers
+# (gateway, Polaris server, warehouse coordinator, Spark driver, query-log
+# reader) and tool session pods (when the gateway is deployed, for kernel
+# /oauth/token) may reach issuer-jwks.<ISSUER_NS>.svc.cluster.local:8443.
 ISSUER=0
 ISSUER_HOST=""
 if [ -n "$ISSUER_NS" ] && kubectl get service issuer-jwks -n "$ISSUER_NS" >/dev/null 2>&1; then
@@ -933,11 +934,12 @@ else
   echo "  (skip — no query-log-reader Service in $STORAGE_NS; queryHistory.reader.enabled is false)"
 fi
 
-# ── In-cluster issuer JWKS ───────────────────────────────────────────────────
+# ── In-cluster issuer internal HTTPS (:8443) ─────────────────────────────────
 if [ "$ISSUER" = 1 ]; then
-  section "In-cluster issuer JWKS ALLOWED (expect: zero exit)"
+  section "In-cluster issuer (:8443) ALLOWED (expect: zero exit)"
   if [ "$GATEWAY" = 1 ]; then
     check_allowed issuer_gateway "Issuer JWKS (${ISSUER_HOST}:8443) from gateway pod"
+    check_allowed issuer_tool "Issuer token endpoint (${ISSUER_HOST}:8443) from tool session pod"
   fi
   [ -z "$POLARIS_INSTANCE" ] \
     || check_allowed issuer_polaris "Issuer JWKS (${ISSUER_HOST}:8443) from Polaris server pod"
@@ -946,13 +948,15 @@ if [ "$ISSUER" = 1 ]; then
   [ -z "$READER_INSTANCE" ] \
     || check_allowed issuer_reader "Issuer JWKS (${ISSUER_HOST}:8443) from query-log reader pod in $STORAGE_NS"
 
-  section "In-cluster issuer JWKS BLOCKED (expect: non-zero exit)"
-  check_blocked issuer_any "Issuer JWKS (${ISSUER_HOST}:8443) from unlabelled compute pod"
-  check_blocked issuer_agent "Issuer JWKS (${ISSUER_HOST}:8443) from agent pod"
-  check_blocked issuer_worker "Issuer JWKS (${ISSUER_HOST}:8443) from warehouse worker pod"
-  check_blocked issuer_executor "Issuer JWKS (${ISSUER_HOST}:8443) from Spark executor pod"
-  check_blocked issuer_tool "Issuer JWKS (${ISSUER_HOST}:8443) from tool session pod"
-  check_blocked issuer_storage_any "Issuer JWKS (${ISSUER_HOST}:8443) from unlabelled pod in $STORAGE_NS"
+  section "In-cluster issuer (:8443) BLOCKED (expect: non-zero exit)"
+  check_blocked issuer_any "Issuer (${ISSUER_HOST}:8443) from unlabelled compute pod"
+  check_blocked issuer_agent "Issuer (${ISSUER_HOST}:8443) from agent pod"
+  check_blocked issuer_worker "Issuer (${ISSUER_HOST}:8443) from warehouse worker pod"
+  check_blocked issuer_executor "Issuer (${ISSUER_HOST}:8443) from Spark executor pod"
+  if [ "$GATEWAY" != 1 ]; then
+    check_blocked issuer_tool "Issuer (${ISSUER_HOST}:8443) from tool session pod (no gateway)"
+  fi
+  check_blocked issuer_storage_any "Issuer (${ISSUER_HOST}:8443) from unlabelled pod in $STORAGE_NS"
 fi
 
 # ── Control-plane egress lockdown ────────────────────────────────────────────

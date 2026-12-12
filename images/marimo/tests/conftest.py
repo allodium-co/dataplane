@@ -22,8 +22,8 @@ from allodium_kernel.oauth import HttpResponse
 
 OWNER = "owner-sub"
 DOMAIN = "dp.test.example"
-TOKEN_URL = "http://gateway-idp:9194/token"
-TOKEN_ENDPOINT = "https://idp.test.example/realms/r/protocol/openid-connect/token"
+TOKEN_URL = "https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token"
+TOKEN_ENDPOINT = "https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token"
 
 
 def b64d(segment: str) -> bytes:

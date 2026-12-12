@@ -53,6 +53,8 @@ type Config struct {
 	IssuerURL           string
 	WorkspaceOrigin     string
 	WorkspaceID         string
+	ToolsDomain         string
+	InternalTokenURL    string
 	SigningKeyDir       string
 	SigningKeyFile      string
 	JWKSTLSDir          string
@@ -79,6 +81,8 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 		IssuerURL:           strings.TrimSpace(getenv("ISSUER_URL")),
 		WorkspaceOrigin:     strings.TrimSpace(getenv("ISSUER_WORKSPACE_ORIGIN")),
 		WorkspaceID:         strings.TrimSpace(getenv("ISSUER_WORKSPACE_ID")),
+		ToolsDomain:         strings.TrimSpace(getenv("ISSUER_TOOLS_DOMAIN")),
+		InternalTokenURL:    strings.TrimSpace(getenv("ISSUER_INTERNAL_TOKEN_URL")),
 		SigningKeyDir:       envOrDefault(getenv, "ISSUER_SIGNING_KEY_DIR", defaultSigningKeyDir),
 		SigningKeyFile:      envOrDefault(getenv, "ISSUER_SIGNING_KEY_FILE", signing.DefaultActiveKeyFile),
 		JWKSTLSDir:          envOrDefault(getenv, "ISSUER_JWKS_TLS_DIR", defaultJWKSTLSDir),
@@ -180,6 +184,9 @@ func validateConfig(cfg Config) error {
 		return err
 	}
 	if err := validateHTTPSOrigin("ISSUER_WORKSPACE_ORIGIN", cfg.WorkspaceOrigin, true); err != nil {
+		return err
+	}
+	if err := validateKernelOAuthConfig(cfg.ToolsDomain, cfg.InternalTokenURL); err != nil {
 		return err
 	}
 	if err := cfg.IdP.Validate(); err != nil {
@@ -461,6 +468,8 @@ func buildOAuthService(
 		IssuerURL:        cfg.IssuerURL,
 		WorkspaceOrigin:  cfg.WorkspaceOrigin,
 		WorkspaceID:      cfg.WorkspaceID,
+		ToolsDomain:      cfg.ToolsDomain,
+		InternalTokenURL: cfg.InternalTokenURL,
 		ProofMaxAge:      cfg.ProofMaxAge,
 		ProofMaxFuture:   cfg.ProofMaxFuture,
 		ProofsPerSubject: cfg.ProofsPerSubject,
@@ -539,7 +548,7 @@ func bindRuntime(
 			ReadHeaderTimeout: readHeaderTimeout,
 		},
 		jwksServer: &http.Server{
-			Handler:           NewInternalHandler(ring, machineHandler),
+			Handler:           NewInternalHandler(ring, oauthSvc, machineHandler),
 			ReadHeaderTimeout: readHeaderTimeout,
 			TLSConfig: &tls.Config{
 				MinVersion:     tls.VersionTLS12,

@@ -153,10 +153,10 @@ func writePreflight(w http.ResponseWriter, r *http.Request, allowedOrigin string
 }
 
 func NewJWKSHandler(provider JWKSProvider) http.Handler {
-	return NewInternalHandler(provider, nil)
+	return NewInternalHandler(provider, nil, nil)
 }
 
-func NewInternalHandler(provider JWKSProvider, machine http.Handler) http.Handler {
+func NewInternalHandler(provider JWKSProvider, oauth *OAuthService, machine http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(PathJWKS, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -179,15 +179,31 @@ func NewInternalHandler(provider JWKSProvider, machine http.Handler) http.Handle
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		_, _ = w.Write(body)
 	})
+	registerInternalOAuthRoutes(mux, oauth)
+	registerInternalMachineRoutes(mux, machine)
+	return mux
+}
+
+func registerInternalMachineRoutes(mux *http.ServeMux, machine http.Handler) {
 	if machine != nil {
 		mux.Handle(PathInternalMachineToken, machine)
-	} else {
-		mux.HandleFunc(PathInternalMachineToken, func(w http.ResponseWriter, _ *http.Request) {
-			setNoStoreHeaders(w)
-			writeMachineJSON(w, http.StatusServiceUnavailable, map[string]string{"error": oauthErrTemporarilyUnavail})
-		})
+		return
 	}
-	return mux
+	mux.HandleFunc(PathInternalMachineToken, func(w http.ResponseWriter, _ *http.Request) {
+		setNoStoreHeaders(w)
+		writeMachineJSON(w, http.StatusServiceUnavailable, map[string]string{"error": oauthErrTemporarilyUnavail})
+	})
+}
+
+func registerInternalOAuthRoutes(mux *http.ServeMux, oauth *OAuthService) {
+	if oauth != nil {
+		mux.HandleFunc(PathToken, oauth.HandleInternalToken)
+		return
+	}
+	mux.HandleFunc(PathToken, func(w http.ResponseWriter, _ *http.Request) {
+		setNoStoreHeaders(w)
+		writeOAuthError(w, http.StatusServiceUnavailable, oauthErrTemporarilyUnavail, "upstream identity provider is not configured")
+	})
 }
 
 func NewHealthHandler(ready func() bool, metrics *Metrics) http.Handler {

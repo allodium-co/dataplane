@@ -5,8 +5,7 @@
 # catalog admin group, which the module always passes, so the render covers
 # the bootstrap Job's admin-group block, and the storage credential mode,
 # which the module always passes to both Polaris and the agent, and the
-# workspace ID, which the module always passes and which turns on the
-# gateway's kernel IdP route. It sets the kernel's gateway address, which the
+# workspace ID, which the module always passes for tool kernel identity. It sets the kernel's token URL and gateway address, which the
 # module always passes (a non-default one here), and the gateway CA ConfigMap
 # by the name the module gives it when tool_gateway_ca_bundle is set;
 # ci/agent-only-values.yaml renders the agent with both at the chart's
@@ -50,6 +49,7 @@ allodium-agent:
         name: spark-object-store-credentials
   tools:
     kernel:
+      tokenURL: https://issuer-jwks.render-check-issuer.svc.cluster.local:8443/oauth/token
       gatewayAddress: ingress.example.com:443
       gatewayCAConfigMap: tool-gateway-ca
 

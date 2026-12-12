@@ -22,7 +22,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/authz/domain"
 	"github.com/allodium-co/dataplane/internal/authz/extauthz"
 	"github.com/allodium-co/dataplane/internal/authz/jwks"
-	"github.com/allodium-co/dataplane/internal/authz/kernelidp"
 	"github.com/allodium-co/dataplane/internal/authz/netcanary"
 	"github.com/allodium-co/dataplane/internal/authz/polaris"
 	"github.com/allodium-co/dataplane/internal/authz/replay"
@@ -120,24 +119,6 @@ const (
 	// rather than at the first request, which on a quiet data plane could
 	// be much later and would then refuse requests for a whole window.
 	armInterval = 5 * time.Second
-
-	// kernelUpstreamTimeout bounds one token request to the IdP, connect to
-	// last byte. The identity container retries a failed refresh well
-	// before its access token expires, so a slow IdP costs a retry, not a
-	// sign-out.
-	kernelUpstreamTimeout = 10 * time.Second
-	// kernelReadTimeout bounds reading a token request, at most a few KiB,
-	// so a client trickling its body cannot hold a connection open.
-	kernelReadTimeout = 10 * time.Second
-	// kernelWriteTimeout outlasts kernelUpstreamTimeout, so a slow IdP
-	// still gets its 502 written instead of a dropped connection.
-	kernelWriteTimeout = kernelUpstreamTimeout + 5*time.Second
-	// kernelIdleTimeout closes keep-alive connections a tool pod leaves open
-	// between refreshes, minutes apart.
-	kernelIdleTimeout = 60 * time.Second
-	// kernelMaxHeaderBytes caps a token request's headers: a DPoP proof
-	// carrying its public key is under 1 KiB.
-	kernelMaxHeaderBytes = 16 << 10
 
 	// The activity server's client is the agent, polling with a bodiless
 	// GET; the answer is built from memory. Its bounds only keep a stuck
@@ -247,7 +228,7 @@ func Run(ctx context.Context, cfg Config) error {
 	defer ep.bundle.start(ctx)()
 	defer ep.netpol.start(ctx)()
 	activity := activityapi.NewHandler(checker, newSparkAdmission(cfg.Spark.Enabled, ruleStore))
-	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, ep.kernelIdP, activity, ep.bundle.handler)
+	return serve(ctx, ls, checker, keys, stores.replay, ep.catalogs, activity, ep.bundle.handler)
 }
 
 // ruleCounter reports whether any catalog has a rule. *rulestore.Store
@@ -296,9 +277,9 @@ func (a sparkAdmission) SparkAdmission(ctx context.Context) (bool, error) {
 }
 
 type endpoints struct {
-	catalogs, kernelIdP http.Handler
-	bundle              ruleBundle
-	netpol              netpolGuard
+	catalogs http.Handler
+	bundle   ruleBundle
+	netpol   netpolGuard
 }
 
 func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStore *rulestore.Store) (endpoints, error) {
@@ -310,10 +291,6 @@ func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStor
 	if err != nil {
 		return endpoints{}, err
 	}
-	kernelIdP, err := newKernelIdP(cfg, os.ReadFile)
-	if err != nil {
-		return endpoints{}, err
-	}
 	bundle, err := newRuleBundle(cfg.RuleBundle, ruleStore)
 	if err != nil {
 		return endpoints{}, err
@@ -321,7 +298,7 @@ func newEndpoints(cfg Config, checker *app.Checker, keys app.KeySource, ruleStor
 	if err := enableMachineAccess(cfg, checker, os.ReadFile); err != nil {
 		return endpoints{}, err
 	}
-	return endpoints{catalogs: catalogs, kernelIdP: kernelIdP, bundle: bundle, netpol: netpol}, nil
+	return endpoints{catalogs: catalogs, bundle: bundle, netpol: netpol}, nil
 }
 
 // valkeyStores are the replay store and the tool session store, on the
@@ -749,30 +726,6 @@ func (w *armWatch) observe(log *slog.Logger, left time.Duration, err error) {
 	w.warming = warming
 }
 
-// newKernelIdP builds the kernel IdP route when cfg enables it, and returns
-// nil otherwise. Its client trusts the JWKS CA bundle when one is set: the
-// token endpoint is on the same IdP as the jwks_uri.
-func newKernelIdP(cfg Config, readFile func(string) ([]byte, error)) (http.Handler, error) {
-	if !cfg.KernelIdP.Enabled() {
-		return nil, nil
-	}
-	caPEM, err := readCA(cfg.JWKSCAFile, readFile)
-	if err != nil {
-		return nil, err
-	}
-	client, err := jwks.NewHTTPClient(caPEM)
-	if err != nil {
-		return nil, wrap("AUTHZ_JWKS_CA_FILE", err)
-	}
-	client.Timeout = kernelUpstreamTimeout
-	p, err := kernelidp.New(cfg.KernelIdP.ClientID, cfg.KernelIdP.TokenEndpoint, client, slog.Default())
-	if err != nil {
-		return nil, fmt.Errorf("kernel IdP route: %w", err)
-	}
-	slog.Info("authz: kernel IdP route enabled", "client_id", cfg.KernelIdP.ClientID)
-	return p, nil
-}
-
 // newChecker builds the checker on the replay store and lets it decide tool
 // hosts with tools. Tool sessions are always enabled: a tool host depends on
 // neither the identity sync nor the catalog. tools shares Valkey with the
@@ -940,11 +893,9 @@ func gatewayAPI(catalogs, groups, signIn, rules http.Handler) http.Handler {
 // not served, kernelIdP when the kernel IdP route is not, ruleBundle when
 // the rule bundle is not; the tool session activity is always served.
 type listeners struct {
-	grpc, health, activity, catalogs, kernelIdP, ruleBundle net.Listener
+	grpc, health, activity, catalogs, ruleBundle net.Listener
 }
 
-// listen binds every port before anything is served, so a port conflict is
-// a start-up error rather than a half-running gateway.
 func listen(ctx context.Context, cfg Config) (listeners, error) {
 	var lc net.ListenConfig
 	g, err := lc.Listen(ctx, "tcp", cfg.GRPCAddr)
@@ -966,21 +917,14 @@ func listen(ctx context.Context, cfg Config) (listeners, error) {
 		closeAll(g, h, a)
 		return listeners{}, err
 	}
-	k, err := listenKernelIdP(ctx, lc, cfg.KernelIdP)
+	b, err := listenRuleBundle(ctx, lc, cfg.RuleBundle)
 	if err != nil {
 		closeAll(g, h, a, c)
 		return listeners{}, err
 	}
-	b, err := listenRuleBundle(ctx, lc, cfg.RuleBundle)
-	if err != nil {
-		closeAll(g, h, a, c, k)
-		return listeners{}, err
-	}
-	return listeners{grpc: g, health: h, activity: a, catalogs: c, kernelIdP: k, ruleBundle: b}, nil
+	return listeners{grpc: g, health: h, activity: a, catalogs: c, ruleBundle: b}, nil
 }
 
-// listenRuleBundle binds the rule bundle's port when it is enabled, and
-// returns nil otherwise.
 func listenRuleBundle(ctx context.Context, lc net.ListenConfig, cfg RuleBundleConfig) (net.Listener, error) {
 	if !cfg.Enabled() {
 		return nil, nil
@@ -989,23 +933,12 @@ func listenRuleBundle(ctx context.Context, lc net.ListenConfig, cfg RuleBundleCo
 	return b, wrap("AUTHZ_RULE_BUNDLE_ADDR", err)
 }
 
-// closeAll closes every listener in ls that was bound.
 func closeAll(ls ...net.Listener) {
 	for _, l := range ls {
 		if l != nil {
 			_ = l.Close()
 		}
 	}
-}
-
-// listenKernelIdP binds the kernel IdP route's port when the route is
-// enabled, and returns nil otherwise.
-func listenKernelIdP(ctx context.Context, lc net.ListenConfig, cfg KernelIdPConfig) (net.Listener, error) {
-	if !cfg.Enabled() {
-		return nil, nil
-	}
-	k, err := lc.Listen(ctx, "tcp", cfg.Addr)
-	return k, wrap("AUTHZ_KERNEL_IDP_ADDR", err)
 }
 
 // listenCatalogs binds the catalog list's port when the sync is enabled,
@@ -1033,10 +966,10 @@ type pinger interface {
 // list server, the kernel IdP route and the rule bundle until ctx is done
 // or any server fails, then shuts them all down. It returns the server
 // failure, or nil after a requested shutdown.
-func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs, kernelIdP, activity, ruleBundle http.Handler) error {
+func serve(ctx context.Context, ls listeners, checker extauthz.Checker, keys readiness, store pinger, catalogs, activity, ruleBundle http.Handler) error {
 	g := grpc.NewServer()
 	hs := extauthz.Register(g, extauthz.New(checker, slog.Default()))
-	servers := httpServers(ls, newHealthMux(keys, store), activity, catalogs, kernelIdP, ruleBundle)
+	servers := httpServers(ls, newHealthMux(keys, store), activity, catalogs, ruleBundle)
 
 	errc := make(chan error, 1+len(servers))
 	go func() { errc <- g.Serve(ls.grpc) }()
@@ -1063,7 +996,7 @@ type httpServer struct {
 // httpServers pairs the health and tool session activity handlers, and the
 // catalog list handler, the kernel IdP route and the rule bundle each when
 // ls has its listener, with their listeners.
-func httpServers(ls listeners, health, activity, catalogs, kernelIdP, ruleBundle http.Handler) []httpServer {
+func httpServers(ls listeners, health, activity, catalogs, ruleBundle http.Handler) []httpServer {
 	out := []httpServer{
 		{srv: newHTTPServer(health), ln: ls.health},
 		{srv: newActivityServer(activity), ln: ls.activity},
@@ -1072,10 +1005,6 @@ func httpServers(ls listeners, health, activity, catalogs, kernelIdP, ruleBundle
 	if ls.catalogs != nil {
 		out = append(out, httpServer{srv: newHTTPServer(catalogs), ln: ls.catalogs})
 		slog.Info("authz: serving the catalog list", "addr", ls.catalogs.Addr().String())
-	}
-	if ls.kernelIdP != nil {
-		out = append(out, httpServer{srv: newKernelIdPServer(kernelIdP), ln: ls.kernelIdP})
-		slog.Info("authz: serving the kernel IdP route", "addr", ls.kernelIdP.Addr().String())
 	}
 	if ls.ruleBundle != nil {
 		out = append(out, httpServer{srv: newRuleBundleServer(ruleBundle), ln: ls.ruleBundle})
@@ -1086,19 +1015,6 @@ func httpServers(ls listeners, health, activity, catalogs, kernelIdP, ruleBundle
 
 func newHTTPServer(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: readHeaderTimeout}
-}
-
-// newKernelIdPServer bounds every phase of a connection, since its clients
-// are tool pods, which run users' code, rather than Envoy in this pod.
-func newKernelIdPServer(h http.Handler) *http.Server {
-	return &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: readHeaderTimeout,
-		ReadTimeout:       kernelReadTimeout,
-		WriteTimeout:      kernelWriteTimeout,
-		IdleTimeout:       kernelIdleTimeout,
-		MaxHeaderBytes:    kernelMaxHeaderBytes,
-	}
 }
 
 // newActivityServer bounds every phase of a connection: it listens on the

@@ -486,9 +486,11 @@ func TestRenderTool_SubjectOnlyInOwnerAnnotation(t *testing.T) {
 
 // testIdentityCatalogJSON is TOOL_CATALOG with kernel settings and a tool
 // that has an identity, as the agent chart renders them.
+const testKernelTokenURL = "https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token"
+
 const testIdentityCatalogJSON = `{
   "kernel": {
-    "tokenURL": "http://gateway-idp:9194/token",
+    "tokenURL": "` + testKernelTokenURL + `",
     "gatewayAddress": "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443",
     "gatewayCAConfigMap": "gateway-ca"
   },
@@ -514,7 +516,7 @@ func TestParseToolCatalog_Identity(t *testing.T) {
 		t.Fatalf("ParseToolCatalog: %v", err)
 	}
 	wantKernel := ToolKernel{
-		TokenURL:           "http://gateway-idp:9194/token",
+		TokenURL:           testKernelTokenURL,
 		GatewayAddress:     "ingress-nginx-controller.ingress-nginx.svc.cluster.local:443",
 		GatewayCAConfigMap: "gateway-ca",
 	}
@@ -594,9 +596,10 @@ func TestToolCatalogResolve_IdentityErrors(t *testing.T) {
 		{name: "the tool's user", identity: func(i *ToolIdentity) { i.RunAsUser = 1000 }, wantErr: "identity: runAsUser 1000 is the tool's"},
 		{name: "no token URL", kernel: func(k *ToolKernel) { k.TokenURL = "" }, wantErr: `kernel: tokenURL ""`},
 		{name: "relative token URL", kernel: func(k *ToolKernel) { k.TokenURL = "/token" }, wantErr: "kernel: tokenURL"},
-		{name: "token URL without a host", kernel: func(k *ToolKernel) { k.TokenURL = "http:///token" }, wantErr: "kernel: tokenURL"},
-		{name: "token URL of another scheme", kernel: func(k *ToolKernel) { k.TokenURL = "ftp://gateway-idp/token" }, wantErr: "kernel: tokenURL"},
-		{name: "unparseable token URL", kernel: func(k *ToolKernel) { k.TokenURL = "http://bad host/%zz" }, wantErr: "kernel: tokenURL"},
+		{name: "token URL without a host", kernel: func(k *ToolKernel) { k.TokenURL = "https:///token" }, wantErr: "kernel: tokenURL"},
+		{name: "plaintext http token URL", kernel: func(k *ToolKernel) { k.TokenURL = "http://gateway-idp:9194/token" }, wantErr: "kernel: tokenURL"},
+		{name: "token URL of another scheme", kernel: func(k *ToolKernel) { k.TokenURL = "ftp://issuer-jwks/oauth/token" }, wantErr: "kernel: tokenURL"},
+		{name: "unparseable token URL", kernel: func(k *ToolKernel) { k.TokenURL = "https://bad host/%zz" }, wantErr: "kernel: tokenURL"},
 		{name: "gateway address without a port", kernel: func(k *ToolKernel) { k.GatewayAddress = "ingress.example" }, wantErr: "kernel: gatewayAddress"},
 		{name: "gateway address without a host", kernel: func(k *ToolKernel) { k.GatewayAddress = ":443" }, wantErr: "kernel: gatewayAddress"},
 		{name: "gateway address with a bad port", kernel: func(k *ToolKernel) { k.GatewayAddress = "ingress.example:https" }, wantErr: "kernel: gatewayAddress"},
@@ -703,9 +706,9 @@ func TestRenderToolPod_Identity(t *testing.T) {
 			map[string]any{"name": "ALLODIUM_KERNEL_CLIENT_ID", "value": "dataplane-kernel-ws-1"},
 			map[string]any{"name": "ALLODIUM_KERNEL_SCOPE", "value": "allodium-dataplane"},
 			map[string]any{"name": "ALLODIUM_KERNEL_REDIRECT_URI", "value": "https://tools-callback." + testToolsDomain + "/" + testToolSessionID},
-			map[string]any{"name": "ALLODIUM_IDP_AUTH_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/auth"},
-			map[string]any{"name": "ALLODIUM_IDP_TOKEN_ENDPOINT", "value": "https://idp.example.com/realms/acme/protocol/openid-connect/token"},
-			map[string]any{"name": "ALLODIUM_IDP_TOKEN_URL", "value": "http://gateway-idp:9194/token"},
+			map[string]any{"name": "ALLODIUM_IDP_AUTH_ENDPOINT", "value": "https://idp.example.com/realms/acme/oauth/authorize"},
+			map[string]any{"name": "ALLODIUM_IDP_TOKEN_ENDPOINT", "value": testKernelTokenURL},
+			map[string]any{"name": "ALLODIUM_IDP_TOKEN_URL", "value": testKernelTokenURL},
 			map[string]any{"name": "ALLODIUM_ACTIVITY_PORT", "value": "8093"},
 			map[string]any{"name": "ALLODIUM_TOOL_PORT", "value": "2718"},
 		},
@@ -811,11 +814,68 @@ func TestRenderToolPod_IdentitySubjectOnlyInIdentityEnv(t *testing.T) {
 	}
 }
 
-func TestToolOIDCEndpoint(t *testing.T) {
-	for _, issuer := range []string{"https://idp.example.com/realms/acme", "https://idp.example.com/realms/acme/"} {
-		if got, want := toolOIDCEndpoint(issuer, "token"), "https://idp.example.com/realms/acme/protocol/openid-connect/token"; got != want {
-			t.Errorf("toolOIDCEndpoint(%q) = %q, want %q", issuer, got, want)
+func TestToolIssuerAuthorizeEndpoint(t *testing.T) {
+	for _, issuer := range []string{"https://login.lakehouse.example.com", "https://login.lakehouse.example.com/"} {
+		if got, want := toolIssuerAuthorizeEndpoint(issuer), "https://login.lakehouse.example.com/oauth/authorize"; got != want {
+			t.Errorf("toolIssuerAuthorizeEndpoint(%q) = %q, want %q", issuer, got, want)
 		}
+	}
+}
+
+func TestRenderToolPod_IssuerCAMountedOnlyInIdentity(t *testing.T) {
+	s := testToolSession()
+	ctx := testToolPodContext
+	ctx.Issuer = "https://login.lakehouse.example.com"
+	ctx.IssuerCASecretName = "issuer-jwks-ca"
+	pod := asJSON(t, RenderToolPod(s, resolveTest(t, testIdentityCatalog(t), s), ctx))
+
+	volumes := at(t, pod, "spec", "volumes").([]any)
+	foundVol := false
+	for _, v := range volumes {
+		if at(t, v, "name") == "issuer-jwks-ca" {
+			foundVol = true
+			want := map[string]any{
+				"secretName": "issuer-jwks-ca",
+				"items":      []any{map[string]any{"key": "ca.crt", "path": "ca.crt"}},
+			}
+			if got := at(t, v, "secret"); !reflect.DeepEqual(got, want) {
+				t.Errorf("issuer-jwks-ca secret volume = %v, want %v", got, want)
+			}
+		}
+	}
+	if !foundVol {
+		t.Fatal("issuer-jwks-ca volume not found")
+	}
+
+	toolMounts := at(t, pod, "spec", "containers", 0, "volumeMounts").([]any)
+	for _, m := range toolMounts {
+		if at(t, m, "name") == "issuer-jwks-ca" {
+			t.Fatal("tool container must not mount issuer-jwks-ca")
+		}
+	}
+
+	idMounts := at(t, pod, "spec", "containers", 1, "volumeMounts").([]any)
+	wantMount := map[string]any{"name": "issuer-jwks-ca", "mountPath": "/etc/allodium/issuer-jwks-ca", "readOnly": true}
+	mounted := false
+	for _, m := range idMounts {
+		if reflect.DeepEqual(m, wantMount) {
+			mounted = true
+		}
+	}
+	if !mounted {
+		t.Errorf("identity volumeMounts = %v, want %v", idMounts, wantMount)
+	}
+
+	idEnv := at(t, pod, "spec", "containers", 1, "env").([]any)
+	wantCAEnv := map[string]any{"name": "ALLODIUM_IDP_CA_FILE", "value": "/etc/allodium/issuer-jwks-ca/ca.crt"}
+	hasCAEnv := false
+	for _, e := range idEnv {
+		if reflect.DeepEqual(e, wantCAEnv) {
+			hasCAEnv = true
+		}
+	}
+	if !hasCAEnv {
+		t.Errorf("identity env missing %v: %v", wantCAEnv, idEnv)
 	}
 }
 

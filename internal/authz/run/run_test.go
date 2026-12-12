@@ -112,17 +112,16 @@ func httpGet(t *testing.T, url string) int {
 func TestServeAnswersAndShutsDown(t *testing.T) {
 	ls := listeners{
 		grpc: localListener(t), health: localListener(t), activity: localListener(t),
-		catalogs: localListener(t), kernelIdP: localListener(t), ruleBundle: localListener(t),
+		catalogs: localListener(t), ruleBundle: localListener(t),
 	}
 	ping := &fakePinger{}
 	catalogs := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
-	kernelIdP := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
 	activity := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNonAuthoritativeInfo) })
 	ruleBundle := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusPartialContent) })
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, kernelIdP, activity, ruleBundle)
+		done <- serve(ctx, ls, denyAll{}, fakeReady(true), ping, catalogs, activity, ruleBundle)
 	}()
 
 	conn, err := grpc.NewClient(ls.grpc.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -152,9 +151,6 @@ func TestServeAnswersAndShutsDown(t *testing.T) {
 	if got := httpGet(t, "http://"+ls.catalogs.Addr().String()+"/"); got != http.StatusTeapot {
 		t.Fatalf("catalog list server = %d, want the catalogs handler's answer", got)
 	}
-	if got := httpGet(t, "http://"+ls.kernelIdP.Addr().String()+"/token"); got != http.StatusAccepted {
-		t.Fatalf("kernel IdP server = %d, want the kernel IdP handler's answer", got)
-	}
 	if got := httpGet(t, "http://"+ls.activity.Addr().String()+activityapi.Path); got != http.StatusNonAuthoritativeInfo {
 		t.Fatalf("activity server = %d, want the activity handler's answer", got)
 	}
@@ -177,7 +173,7 @@ func TestServeReturnsServerFailure(t *testing.T) {
 	health := localListener(t)
 	_ = health.Close() // Serve fails at once on a closed listener
 	ls := listeners{grpc: localListener(t), health: health, activity: localListener(t)}
-	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler(), nil)
+	err := serve(t.Context(), ls, denyAll{}, fakeReady(true), fakePinger{}, nil, http.NotFoundHandler(), nil)
 	if err == nil {
 		t.Fatal("serve must return the failed server's error")
 	}
@@ -187,7 +183,7 @@ func TestServeWithoutTheCatalogList(t *testing.T) {
 	ls := listeners{grpc: localListener(t), health: localListener(t), activity: localListener(t)}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, nil, http.NotFoundHandler(), nil); err != nil {
+	if err := serve(ctx, ls, denyAll{}, fakeReady(true), fakePinger{}, nil, http.NotFoundHandler(), nil); err != nil {
 		t.Fatalf("serve = %v, want nil", err)
 	}
 }
@@ -284,41 +280,12 @@ func TestRunWiringErrors(t *testing.T) {
 			want: "AUTHZ_CATALOGS_ADDR",
 		},
 		{
-			name: "kernel IdP port cannot be bound",
-			edit: func(cfg *Config) {
-				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
-				cfg.KernelIdP = testKernelIdP("256.0.0.1:1")
-			},
-			want: "AUTHZ_KERNEL_IDP_ADDR",
-		},
-		{
-			name: "kernel IdP port cannot be bound with the catalog list",
-			edit: func(cfg *Config) {
-				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
-				cfg.IdentitySync = IdentitySyncConfig{
-					CatalogHost: "catalog.acme.internal", PolarisURL: "http://polaris:8181", CredentialFile: "/c",
-					CatalogsAddr: "127.0.0.1:0",
-				}
-				cfg.KernelIdP = testKernelIdP("256.0.0.1:1")
-			},
-			want: "AUTHZ_KERNEL_IDP_ADDR",
-		},
-		{
 			name: "rule bundle port cannot be bound",
 			edit: func(cfg *Config) {
 				cfg.GRPCAddr, cfg.HealthAddr = "127.0.0.1:0", "127.0.0.1:0"
-				cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
 				cfg.RuleBundle = testRuleBundle(t, "256.0.0.1:1")
 			},
 			want: "AUTHZ_RULE_BUNDLE_ADDR",
-		},
-		{
-			name: "kernel IdP CA file missing",
-			edit: func(cfg *Config) {
-				cfg.JWKSCAFile = filepath.Join(t.TempDir(), "nope")
-				cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
-			},
-			want: "AUTHZ_JWKS_CA_FILE",
 		},
 		{
 			name: "rule bundle salt key file missing",
@@ -908,138 +875,16 @@ func TestNewCheckerEnablesToolSessions(t *testing.T) {
 	}
 }
 
-func testKernelIdP(addr string) KernelIdPConfig {
-	return KernelIdPConfig{
-		ClientID:      "dataplane-kernel-ws-7f3a",
-		TokenEndpoint: "https://idp.acme.internal/realms/acme/protocol/openid-connect/token",
-		Addr:          addr,
-	}
-}
-
-// The route's port is bound only when the route is enabled, so a gateway
-// without it has nothing listening there.
-func TestListenBindsTheKernelIdPPortOnlyWhenEnabled(t *testing.T) {
-	cfg := Config{GRPCAddr: "127.0.0.1:0", HealthAddr: "127.0.0.1:0", ActivityAddr: "127.0.0.1:0"}
-	ls, err := listen(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP)
-	if ls.kernelIdP != nil {
-		t.Fatalf("kernel IdP listener %v bound while the route is off", ls.kernelIdP.Addr())
-	}
-
-	cfg.KernelIdP = testKernelIdP("127.0.0.1:0")
-	ls, err = listen(t.Context(), cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP)
-	if ls.kernelIdP == nil {
-		t.Fatal("no kernel IdP listener while the route is on")
-	}
-	if ls.catalogs != nil {
-		t.Fatal("catalog list listener bound without the identity sync")
-	}
-}
-
-func TestHTTPServersBoundTheKernelIdPServer(t *testing.T) {
-	ls := listeners{health: localListener(t), activity: localListener(t), kernelIdP: localListener(t)}
-	defer closeAll(ls.health, ls.activity, ls.kernelIdP)
-	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, http.NotFoundHandler(), nil)
-	if len(servers) != 3 || servers[2].ln != ls.kernelIdP {
-		t.Fatalf("servers = %+v, want health, the activity and the kernel IdP route", servers)
-	}
-	s := servers[2].srv
-	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
-		t.Fatalf("kernel IdP server unbounded: %+v", s)
-	}
-	if s.WriteTimeout <= kernelUpstreamTimeout {
-		t.Fatalf("write timeout %s must outlast the upstream timeout %s", s.WriteTimeout, kernelUpstreamTimeout)
-	}
-}
-
-// The activity is always served, with every phase of a connection bounded:
-// its port is on the pod network.
 func TestHTTPServersAlwaysServeTheBoundedActivity(t *testing.T) {
 	ls := listeners{health: localListener(t), activity: localListener(t)}
 	defer closeAll(ls.health, ls.activity)
-	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, nil)
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil)
 	if len(servers) != 2 || servers[1].ln != ls.activity {
 		t.Fatalf("servers = %+v, want health and the activity", servers)
 	}
 	s := servers[1].srv
 	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.WriteTimeout <= 0 || s.IdleTimeout <= 0 || s.MaxHeaderBytes <= 0 {
 		t.Fatalf("activity server unbounded: %+v", s)
-	}
-}
-
-func TestNewKernelIdP(t *testing.T) {
-	idp := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("DPoP") != "proof" || r.Header.Get("Authorization") != "" {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"access_token":"at"}`))
-	}))
-	defer idp.Close()
-	caFile := writeFile(t, string(pemCert(idp)))
-
-	t.Run("off", func(t *testing.T) {
-		h, err := newKernelIdP(Config{}, os.ReadFile)
-		if err != nil || h != nil {
-			t.Fatalf("newKernelIdP = %v, %v; want nil, nil", h, err)
-		}
-	})
-	t.Run("relays through the CA bundle", func(t *testing.T) {
-		cfg := Config{JWKSCAFile: caFile, KernelIdP: KernelIdPConfig{ClientID: "dataplane-kernel-ws", TokenEndpoint: idp.URL + "/token"}}
-		h, err := newKernelIdP(cfg, os.ReadFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/token",
-			strings.NewReader("grant_type=refresh_token&client_id=dataplane-kernel-ws&refresh_token=rt"))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("DPoP", "proof")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"access_token":"at"`) {
-			t.Fatalf("relay = %d %q, want the IdP's token", rec.Code, rec.Body)
-		}
-	})
-
-	tests := []struct {
-		name string
-		cfg  Config
-		want string
-	}{
-		{name: "CA file without PEM", cfg: Config{JWKSCAFile: writeFile(t, "garbage"), KernelIdP: testKernelIdP("")}, want: "AUTHZ_JWKS_CA_FILE"},
-		{name: "missing CA file", cfg: Config{JWKSCAFile: filepath.Join(t.TempDir(), "nope"), KernelIdP: testKernelIdP("")}, want: "AUTHZ_JWKS_CA_FILE"},
-		{
-			name: "bad client id",
-			cfg:  Config{KernelIdP: KernelIdPConfig{ClientID: "workspace-ui", TokenEndpoint: idp.URL}},
-			want: "kernel IdP route",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := newKernelIdP(tc.cfg, os.ReadFile); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("err = %v, want containing %q", err, tc.want)
-			}
-		})
-	}
-}
-
-func TestMainStartsWithTheKernelIdPRoute(t *testing.T) {
-	cancelled, cancel := context.WithCancel(t.Context())
-	cancel()
-	env := runEnv(t)
-	env["AUTHZ_KERNEL_CLIENT_ID"] = "dataplane-kernel-ws-7f3a"
-	env["AUTHZ_KERNEL_TOKEN_ENDPOINT"] = "https://127.0.0.1:1/token"
-	env["AUTHZ_KERNEL_IDP_ADDR"] = "127.0.0.1:0"
-	if code := Main(cancelled, getenvFrom(env)); code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
 	}
 }
 
@@ -1474,7 +1319,7 @@ func TestListenBindsTheRuleBundlePortOnlyWhenEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP, ls.ruleBundle)
+	closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.ruleBundle)
 	if ls.ruleBundle != nil {
 		t.Fatalf("rule bundle listener %v bound while it is off", ls.ruleBundle.Addr())
 	}
@@ -1484,19 +1329,16 @@ func TestListenBindsTheRuleBundlePortOnlyWhenEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.kernelIdP, ls.ruleBundle)
+	defer closeAll(ls.grpc, ls.health, ls.activity, ls.catalogs, ls.ruleBundle)
 	if ls.ruleBundle == nil {
 		t.Fatal("no rule bundle listener while it is on")
 	}
 }
 
-// The bundle listens on the pod network, so every phase of a connection is
-// bounded, and long enough for the longest long poll, after a review, to
-// be answered.
 func TestHTTPServersBoundTheRuleBundleServer(t *testing.T) {
 	ls := listeners{health: localListener(t), activity: localListener(t), ruleBundle: localListener(t)}
 	defer closeAll(ls.health, ls.activity, ls.ruleBundle)
-	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, nil, http.NotFoundHandler())
+	servers := httpServers(ls, http.NotFoundHandler(), http.NotFoundHandler(), nil, http.NotFoundHandler())
 	if len(servers) != 3 || servers[2].ln != ls.ruleBundle {
 		t.Fatalf("servers = %+v, want health, the activity and the rule bundle", servers)
 	}

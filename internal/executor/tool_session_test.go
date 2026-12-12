@@ -197,9 +197,10 @@ func mustResolve(t *testing.T, s domain.ToolSessionSpec) domain.ResolvedTool {
 func toolIdentityCfg() Config {
 	cfg := toolCfg()
 	cfg.WorkspaceID = "ws-1"
-	cfg.TrinoJWTIssuer = "https://idp.example.com/realms/acme"
-	cfg.TrinoJWTAudience = "allodium-dataplane"
-	cfg.ToolCatalog.Kernel = domain.ToolKernel{TokenURL: "http://gateway-idp:9194/token"}
+	cfg.TrinoJWTIssuer = "https://login.dp.example.com"
+	cfg.TrinoJWTAudience = "dataplane-ws-1"
+	cfg.TrinoJWTJWKSCASecretName = "issuer-jwks-ca"
+	cfg.ToolCatalog.Kernel = domain.ToolKernel{TokenURL: "https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token"}
 	e := cfg.ToolCatalog.Catalog["marimo"]
 	e.Identity = &domain.ToolIdentity{Command: []string{"identity"}, Port: 8091, SignerPort: 8092, ActivityPort: 8093, RunAsUser: 1001}
 	cfg.ToolCatalog.Catalog["marimo"] = e
@@ -226,7 +227,8 @@ func TestEnsureToolSessionRunning_Identity(t *testing.T) {
 	}
 	podCtx := domain.ToolPodContext{
 		Namespace: toolNamespace, GatewayDomain: "dp.example.com", ToolsDomain: "dp-tools.example.net",
-		WorkspaceID: "ws-1", Issuer: "https://idp.example.com/realms/acme", Audience: "allodium-dataplane",
+		WorkspaceID: "ws-1", Issuer: "https://login.dp.example.com", Audience: "dataplane-ws-1",
+		IssuerCASecretName: "issuer-jwks-ca", IssuerCASecretKey: "ca.crt",
 	}
 	var pod, svc map[string]any
 	for i, v := range []*map[string]any{&pod, &svc} {

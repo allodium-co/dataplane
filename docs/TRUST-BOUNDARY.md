@@ -1068,10 +1068,10 @@ tool pod.
   `Authorization` header and a fresh DPoP proof for each request, and only
   for https URLs under `<domain>`. User code can therefore act as its owner,
   which is the point, but it can't copy out a credential that outlives the
-  access token. The refresh tokens are ordinary tokens of the user's session
-  in the sign-in realm. The kernel's refreshes keep that session from idling
-  out while the tool runs. The session's maximum lifetime still bounds them,
-  and signing out of the sign-in service ends them.
+  access token. The refresh tokens are rotating, DPoP-bound tokens issued by
+  the data-plane issuer and stored in the issuer's Valkey. A kernel refresh
+  family expires after 4 hours idle or 12 hours absolute, and reuse of a
+  rotated refresh token revokes the entire family.
 - **What it can reach.** A tool pod admits only the gateway, on the tool's
   port and the identity container's port, and the agent, on the identity
   container's activity port (see below). It may connect to only three
@@ -1079,38 +1079,38 @@ tool pod.
   - the ingress controller on 443, the same way a browser reaches the
     gateway, with TLS and the same token and proof checks, so a kernel's
     query is checked like a browser's, compute role included. A kernel's
-    token carries `compute:user` and no other platform role, and only for
-    an owner whose roles include it, so code in the tool can run its
-    owner's queries but never read other users' query history or manage
-    compute;
-  - the gateway's sign-in route (`gateway-idp`, port 9194);
+    token carries at most `compute:user` (plus `workspace:viewer` if the
+    owner holds it) and no administrative or other platform role, so code in
+    the tool can run its owner's queries but never read other users' query
+    history, manage compute, or obtain `catalog:admin`;
+  - the data-plane issuer's internal HTTPS endpoint (`issuer-jwks`, port
+    8443), over TLS verified against the issuer's private CA mounted
+    read-only in the identity container alone (never in the tool container);
   - the cluster's DNS pods, which forward names they don't serve (see
     [What the egress lockdown does not stop](#what-the-egress-lockdown-does-not-stop)).
 
   It can't reach Polaris, the Trino coordinators, the gateway's Valkey, the
-  agent, other tool pods, the sign-in service or the rest of the control
+  agent, other tool pods, the customer IdP or the rest of the control
   plane, or the internet directly.
-- **The gateway's sign-in route** is a separate port on the gateway pods. Only
-  tool pods may connect to it, and the Ingress never routes to it. It relays
-  exactly two grants, `authorization_code` and `refresh_token`, for exactly
-  one client: this workspace's kernel client. It refuses every other grant,
-  any client authentication and any extra parameter. It forwards only the
-  grant's parameters and the pod's own DPoP header, and it adds no credential
-  of its own: the gateway holds none for the sign-in service. These requests
-  cross the pod network in plain HTTP between the tool pod and the gateway,
-  like the gateway's own hop to Trino. Everything on them is either bound to the pod's
-  key or spent on first use.
+- **The issuer's internal token endpoint** listens on the issuer's internal
+  HTTPS port (8443, alongside `/jwks.json`) and is never exposed by Ingress.
+  NetworkPolicy admits only tool pods in the compute namespace (plus the
+  in-cluster verifiers that fetch `/jwks.json`). It accepts only the
+  workspace's kernel client (`dataplane-kernel-<workspace_id>`) on
+  `authorization_code` and `refresh_token` grants, requires a DPoP proof
+  whose `htu` matches the internal HTTPS token URL, refuses any scope
+  escalation, and never issues workspace browser tokens.
 - **The callback host is the one host without the cookie check.** The
-  browser arrives there from the sign-in service. Cookies are bound to their
-  own host, so the browser has none to present there. That host only redirects: it
-  reaches no upstream, and an unknown session ID matches no route. Its one
-  difference from the "every refusal looks the same" rule above is that a
-  live session's ID gets a redirect rather than a 404. Learning that requires
-  already knowing the 128-bit random session ID, and the redirect leads only
-  to the owner-checked identity host.
+  browser arrives there from the data-plane issuer on `login.<domain>`.
+  Cookies are bound to their own host, so the browser has none to present
+  there. That host only redirects: it reaches no upstream, and an unknown
+  session ID matches no route. Its one difference from the "every refusal
+  looks the same" rule above is that a live session's ID gets a redirect
+  rather than a 404. Learning that requires already knowing the 128-bit
+  random session ID, and the redirect leads only to the owner-checked
+  identity host.
 - **`X-Forwarded-Proto` stays trustworthy.** A tool pod reaches Envoy's
   router only through the ingress controller, which sets the header itself.
-  The sign-in route's port is the verifier, not Envoy.
 
 #### When a tool session stops on its own
 

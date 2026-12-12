@@ -3,6 +3,12 @@
 # as https://login.<domain>.
 domain: ""
 
+# Parent domain the browser tools are served under (t-<sid>, k-<sid>, and
+# tools-callback). The kernel client's redirect allowlist is strictly
+# https://tools-callback.<toolsDomain>/*. Must be a different registrable
+# domain from domain, or equal to domain to opt out. Empty falls back to domain.
+toolsDomain: ""
+
 # Exact browser origin of the workspace UI, e.g. https://acme.app.allodium.io.
 # Admitted by CORS on /oauth/token and /.well-known/openid-configuration only.
 workspaceOrigin: ""
