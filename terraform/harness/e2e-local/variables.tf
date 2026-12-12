@@ -178,7 +178,7 @@ variable "api_server_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM CA bundle the data plane trusts for the control plane's endpoints (agent gRPC, Keycloak JWKS), in addition to the system root CAs. Empty = system root CAs only. scripts/tenant-tf.sh sets it to the controlplane's agent-gateway cert plus mkcert's rootCA.pem."
+  description = "PEM CA bundle the agent trusts for its gRPC connection to the control plane, in addition to the system root CAs. Empty = system root CAs only. scripts/tenant-tf.sh sets it to the controlplane's agent-gateway cert plus mkcert's rootCA.pem."
   type        = string
   default     = ""
 }
@@ -191,26 +191,9 @@ variable "tool_gateway_ca_bundle" {
 
 # Tenant identity — from the tfvars the control plane issues --------------------
 
-variable "jwt_issuer" {
-  description = "Token issuer of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>; from the downloaded tfvars"
-  type        = string
-}
-
 variable "jwt_audience" {
   description = "Audience the workspace's access tokens carry; from the downloaded tfvars"
   type        = string
-}
-
-variable "jwks_json" {
-  description = "Optional static JWKS of the workspace's realm (PUBLIC keys), alongside jwks_uri; from the downloaded tfvars."
-  type        = string
-  default     = ""
-}
-
-variable "jwks_uri" {
-  description = "Live JWKS endpoint of the workspace's realm, e.g. https://keycloak.localhost/realms/<realm>/protocol/openid-connect/certs; required; from the downloaded tfvars."
-  type        = string
-  default     = ""
 }
 
 variable "require_auth" {

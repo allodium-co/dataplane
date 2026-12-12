@@ -1,8 +1,8 @@
 {{- if (.Values.queryHistory.reader | default dict).enabled }}
 {{- $reader := .Values.queryHistory.reader }}
 {{- $s := include "allodium-dataplane-postgres.readerSettings" . | fromYaml }}
-{{- /* Where the reader finds the projected CA bundle. */}}
-{{- $caDir := "/etc/query-log/control-plane-ca" }}
+{{- /* Where the reader finds the projected issuer private CA certificate. */}}
+{{- $caDir := "/etc/query-log/issuer-jwks-ca" }}
 {{- /* Must equal the port in networkpolicy.yaml's reader ingress and the
        compute chart's queryLog.readerUrl. */}}
 {{- $port := 8080 }}
@@ -112,16 +112,16 @@ spec:
             {{- toYaml ($reader.resources | default dict) | nindent 12 }}
           {{- if $s.caName }}
           volumeMounts:
-            - name: control-plane-ca
+            - name: issuer-jwks-ca
               mountPath: {{ $caDir }}
               readOnly: true
           {{- end }}
       {{- if $s.caName }}
       volumes:
         # Only the configured key is projected, so nothing else in that
-        # Secret reaches the pod. The reader reads the bundle once at start,
+        # Secret reaches the pod. The reader reads the CA once at start,
         # so a rotated CA takes effect when its pod restarts.
-        - name: control-plane-ca
+        - name: issuer-jwks-ca
           secret:
             secretName: {{ $s.caName }}
             items:

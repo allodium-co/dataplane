@@ -1066,7 +1066,7 @@ jwks_uri := "https://kc.example/realms/acme/protocol/openid-connect/certs"
 
 uri_identity := {"issuer": issuer, "audience": "trino", "jwksUri": jwks_uri}
 
-ca_file := "/etc/trino/control-plane-ca/ca-bundle.pem"
+ca_file := "/etc/trino/issuer-jwks-ca/ca.crt"
 
 uri_identity_with_ca := object.union(uri_identity, {"caFile": ca_file})
 
@@ -1225,6 +1225,7 @@ mock_send_no_ca(req) := jwks_response if {
 mock_send_with_ca(req) := jwks_response if {
 	base_request_ok(req)
 	req.tls_ca_cert_file == ca_file
+	req.tls_use_system_certs == false
 }
 
 mock_send_unavailable(_) := {"status_code": 503, "raw_body": json.marshal(two_key_jwks)}

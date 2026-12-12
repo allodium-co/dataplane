@@ -217,8 +217,12 @@ func secretVolumes(spec map[string]any) []string {
 func assertOPANoSecretMount(t *testing.T, spec, opa map[string]any) {
 	t.Helper()
 	for _, m := range opa["volumeMounts"].([]map[string]any) {
-		if slices.Contains(secretVolumes(spec), m["name"].(string)) {
-			t.Errorf("opa mounts Secret volume %v", m["name"])
+		name := m["name"].(string)
+		if name == jwksCAVolumeName {
+			continue
+		}
+		if slices.Contains(secretVolumes(spec), name) {
+			t.Errorf("opa mounts Secret volume %v", name)
 		}
 	}
 }

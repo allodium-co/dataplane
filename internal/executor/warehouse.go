@@ -732,7 +732,7 @@ func (e *Executor) buildWhCoordDeployment(w domain.WarehouseSpec, pre, cmName st
 	if trust, ok := e.coordJWKSCATrust(auth); ok {
 		mounts = append(mounts, trust.mount)
 		opaMounts = append(opaMounts, trust.mount)
-		extras = whPodExtras{volumes: trust.volumes, initContainers: []map[string]any{trust.initContainer}}
+		extras = whPodExtras{volumes: []map[string]any{trust.volume}}
 	}
 	// The rule bundle token's projected volume, which only the sidecar
 	// mounts (in whOPAMounts): trino and the init containers never see the
@@ -768,7 +768,7 @@ func (e *Executor) coordJWKSCATrust(auth warehouseAuth) (jwksCATrust, bool) {
 	if auth.trino.JWKSTrustStorePath == "" || auth.jwksCA.name == "" {
 		return jwksCATrust{}, false
 	}
-	return auth.jwksCA.mergedTrust(e.cfg.TrinoImage, jwksCADir), true
+	return auth.jwksCA.directTrust(jwksCADir), true
 }
 
 func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName string, auth warehouseAuth) map[string]any {
@@ -803,17 +803,8 @@ func (e *Executor) buildWhWorkerDeployment(w domain.WarehouseSpec, pre, cmName s
 // whPodExtras is what a Trino pod carries beyond the trino container and the
 // shared config ConfigMap volume. The zero value adds nothing.
 type whPodExtras struct {
-	// volumes are appended after the config volume, for mounts that need
-	// another source.
-	volumes []map[string]any
-	// initContainers run before trino; the pod spec has no initContainers key
-	// when there are none.
-	initContainers []map[string]any
-	// sidecars run beside trino, after it in the pod's containers, so trino
-	// stays the first container.
-	sidecars []map[string]any
-	// serviceAccount, when set, is the pod's ServiceAccount; empty leaves the
-	// pod spec without serviceAccountName.
+	volumes        []map[string]any
+	sidecars       []map[string]any
 	serviceAccount string
 }
 
@@ -870,10 +861,10 @@ func (e *Executor) buildWhPodDeployment(depName, cmName string, heapSizeGb, vcpu
 			"selector": map[string]any{"matchLabels": selector},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
-				"spec": domain.WithImagePullSecrets(withInitContainers(withServiceAccount(map[string]any{
+				"spec": domain.WithImagePullSecrets(withServiceAccount(map[string]any{
 					"containers": append([]map[string]any{container}, extras.sidecars...),
 					"volumes":    append([]map[string]any{{"name": "config", "configMap": map[string]any{"name": cmName}}}, extras.volumes...),
-				}, extras.serviceAccount), extras.initContainers), e.cfg.ImagePullSecrets),
+				}, extras.serviceAccount), e.cfg.ImagePullSecrets),
 			},
 		},
 	}

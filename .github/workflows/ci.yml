@@ -433,22 +433,12 @@ jobs:
             echo "::endgroup::"
           done < <(find terraform -name '*.tf' -not -path '*/.terraform/*' -exec dirname {} \; | sort -u)
 
-      # The module must refuse a jwks_json holding secret key material at
-      # plan time, and its error must not print the value. Plans a throwaway
-      # root in a temp dir against no cluster. Same check as the tf section
-      # of gate.sh.
-      - name: Check jwks_json refusal
-        env:
-          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
-        run: bash scripts/check-jwks-refusal.sh
-
       # The module must enforce every idp_mapping validation rule at plan time.
       # Same check as the tf section of gate.sh.
       - name: Check idp_mapping plan-time validation
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-idp-mapping-validation.sh
-
   python:
     name: python
     runs-on: ubuntu-latest

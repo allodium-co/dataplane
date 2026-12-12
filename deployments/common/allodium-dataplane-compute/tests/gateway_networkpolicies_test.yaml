@@ -388,9 +388,10 @@ tests:
       - failedTemplate:
           errorPattern: "allodium-agent.compute.jwt.jwksUri is empty"
 
-  - it: lets the gateway fetch a live JWKS from the control plane's endpoints
+  - it: lets the gateway fetch a live JWKS only from the in-cluster issuer on TCP 8443
     set:
       <<: *base
+      networkPolicy.issuerNamespace: tenant-acme-issuer
       networkPolicy.controlPlane.cidrs:
         - 203.0.113.10/32
     documentSelector:
@@ -411,11 +412,15 @@ tests:
           path: spec.egress
           value:
             - to:
-                - ipBlock:
-                    cidr: 203.0.113.10/32
+                - namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: tenant-acme-issuer
+                  podSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: allodium-issuer
               ports:
                 - protocol: TCP
-                  port: 443
+                  port: 8443
 
   # --- Gateway off ---------------------------------------------------------
 

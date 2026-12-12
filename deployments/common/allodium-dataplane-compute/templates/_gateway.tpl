@@ -110,12 +110,12 @@ The Polaris values are read defensively, like the agent's.
 {{- $ca := $oidc.caSecretRef | default dict -}}
 {{- $caName := $ca.name | default "" | toString -}}
 {{- if ne $caName $wantName -}}
-{{- fail (printf "allodium-dataplane-compute: polaris.oidc.caSecretRef.name %q must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.name %q. Both trust a CA for the same jwksUri fetch, so with a different bundle Polaris fails to fetch the keys and answers every user with 401, or trusts a CA the gateway does not. Set both to the same Secret (both empty for the system CAs)." $caName $wantName) -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.caSecretRef.name %q must equal allodium-agent.compute.jwt.jwksCaSecretRef.name %q. Both trust a private CA for the same jwksUri fetch, so with a different bundle Polaris fails to fetch the keys and answers every user with 401, or trusts a CA the gateway does not. Set both to the same Secret (both empty for the system CAs)." $caName $wantName) -}}
 {{- end -}}
 {{- /* The key matters only when a Secret is mounted. */ -}}
 {{- $caKey := $ca.key | default "ca.crt" | toString -}}
 {{- if and $wantName (ne $caKey $want.key) -}}
-{{- fail (printf "allodium-dataplane-compute: polaris.oidc.caSecretRef.key %q must equal allodium-agent.controlPlaneTlsCaBundleSecretRef.key %q. Both read the CA bundle for the same jwksUri fetch from Secret %q, so a different key makes Polaris trust a different bundle than the gateway, or fail to mount one. Set both to the same key (default ca.crt)." $caKey $want.key $wantName) -}}
+{{- fail (printf "allodium-dataplane-compute: polaris.oidc.caSecretRef.key %q must equal allodium-agent.compute.jwt.jwksCaSecretRef.key %q. Both read the private CA for the same jwksUri fetch from Secret %q, so a different key makes Polaris trust a different bundle than the gateway, or fail to mount one. Set both to the same key (default ca.crt)." $caKey $want.key $wantName) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -289,14 +289,16 @@ jwksJson: {{ $jwt.jwksJson | default "" | trim | quote }}
 {{- end -}}
 
 {{- /*
-The control-plane CA Secret the verifier trusts for a live JWKS fetch, as
-YAML (name, key), or empty when none applies. Only in jwksUri mode: a static
-JWKS fetches nothing. The key defaults to ca.crt, the agent chart's default.
+The issuer private CA Secret the verifier trusts for a live JWKS fetch, as
+YAML (name, key), or empty when none applies. Decoupled from
+controlPlaneTlsCaBundleSecretRef (which covers the agent's gRPC dial only).
+Only in jwksUri mode: a static JWKS fetches nothing. The key defaults to
+ca.crt, the agent chart's default.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.jwksCA" -}}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
-{{- $ref := $agent.controlPlaneTlsCaBundleSecretRef | default dict -}}
+{{- $ref := (($agent.compute | default dict).jwt | default dict).jwksCaSecretRef | default dict -}}
 {{- if and $jwt.jwksUri $ref.name -}}
 name: {{ $ref.name | quote }}
 key: {{ $ref.key | default "ca.crt" | quote }}

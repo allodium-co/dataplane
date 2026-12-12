@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -852,12 +853,19 @@ func newKeySource(cfg Config, readFile func(string) ([]byte, error)) (*jwks.Sour
 	if err != nil {
 		return nil, err
 	}
-	client, err := jwks.NewHTTPClient(caPEM)
+	client, err := newJWKSHTTPClient(caPEM)
 	if err != nil {
 		return nil, wrap("AUTHZ_JWKS_CA_FILE", err)
 	}
 	s, err := jwks.NewLive(cfg.JWKSURI, client, nil)
 	return s, wrap("AUTHZ_JWKS_URI", err)
+}
+
+func newJWKSHTTPClient(caPEM []byte) (*http.Client, error) {
+	if len(caPEM) > 0 {
+		return jwks.NewPrivateCAHTTPClient(caPEM)
+	}
+	return jwks.NewHTTPClient(nil)
 }
 
 // readCA reads the optional CA bundle once, at start-up; a rotated bundle
@@ -1150,11 +1158,25 @@ func shutdown(g *grpc.Server, servers []httpServer) {
 	}
 }
 
+type jwksMetricsWriter interface {
+	WriteMetrics(w io.Writer, prefix string)
+}
+
 func newHealthMux(keys readiness, store pinger) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthzHandler)
 	mux.HandleFunc("GET /readyz", readyzHandler(keys, store))
+	mux.HandleFunc("GET /metrics", metricsHandler(keys))
 	return mux
+}
+
+func metricsHandler(keys readiness) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		if m, ok := keys.(jwksMetricsWriter); ok {
+			m.WriteMetrics(w, "allodium_authz_jwks")
+		}
+	}
 }
 
 // healthzHandler is the liveness probe: 200 while the process serves HTTP.

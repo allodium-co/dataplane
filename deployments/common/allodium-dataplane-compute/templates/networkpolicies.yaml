@@ -1,10 +1,9 @@
 {{- /*
-One egress rule to the control plane's public endpoints, the agent gateway's
-gRPC ingress and Keycloak's JWKS endpoint alike, at networkPolicy.controlPlane:
-cidrs set renders ipBlocks (cross-cluster); cidrs empty renders a
-namespaceSelector on controlPlane.namespace (co-located harness). #3, #9, #9b,
-#9c and #9d share it so they can never disagree about where the control plane
-is.
+One egress rule to the control plane's gRPC endpoint at
+networkPolicy.controlPlane: cidrs set renders ipBlocks (cross-cluster); cidrs
+empty renders a namespaceSelector on controlPlane.namespace (co-located
+harness). Used ONLY by #3 (allow-agent-gateway-egress); no compute verifier
+gets egress to the control plane.
 */ -}}
 {{- define "allodium-dataplane-compute.controlPlaneEgress" -}}
 - to:
@@ -21,6 +20,25 @@ is.
   ports:
     - protocol: TCP
       port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
+{{- end }}
+{{- /*
+One narrow cross-namespace egress rule to the in-cluster data-plane issuer's
+internal HTTPS JWKS endpoint (app.kubernetes.io/name: allodium-issuer, TCP
+8443) in networkPolicy.issuerNamespace. #9, #9b, #9c and #9d share it so every
+compute verifier reaches the issuer and none reaches the control plane.
+*/ -}}
+{{- define "allodium-dataplane-compute.issuerJwksEgress" -}}
+{{- $ns := required "allodium-dataplane-compute: networkPolicy.issuerNamespace is required" .Values.networkPolicy.issuerNamespace -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ $ns }}
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: allodium-issuer
+  ports:
+    - protocol: TCP
+      port: 8443
 {{- end }}
 {{- /*
 One egress rule to the cluster DNS pods at networkPolicy.dns: a peer per
@@ -782,21 +800,16 @@ spec:
 {{- $jwt := ($agent.compute | default dict).jwt | default dict }}
 {{- if $jwt.jwksUri }}
 ---
-# 9. Allow Trino warehouse COORDINATORS to fetch the tenant's JWKS live from
-#    the control plane's Keycloak (allodium-agent.compute.jwt.jwksUri). Rendered
-#    only when a live JWKS URI is configured; with a static jwksJson, or no
-#    identity at all, nothing leaves the namespace for keys.
+# 9. Allow Trino warehouse COORDINATORS (and their OPA sidecars) to fetch the
+#    tenant's JWKS live from the in-cluster data-plane issuer
+#    (allodium-agent.compute.jwt.jwksUri) in networkPolicy.issuerNamespace on
+#    TCP 8443. Rendered only when a live JWKS URI is configured; with a static
+#    jwksJson, or no identity at all, nothing leaves the namespace for keys.
 #    Only coordinators get it: the coordinator is the one Trino node that
 #    authenticates clients and so the only one that validates JWTs. Workers
 #    (role: worker) take work from the coordinator and never fetch keys, so
-#    they stay denied.
-#    Keycloak is one of the control plane's public endpoints, reached through
-#    the same ingress / load balancer as the agent gateway, so this rule shares
-#    #3's destination and port (networkPolicy.controlPlane) instead of adding
-#    a second one. NetworkPolicy is CIDR-only, not FQDN-based: in production
-#    networkPolicy.controlPlane.cidrs must also list the CIDR the jwksUri host
-#    resolves to, or default-deny silently blocks the fetch and every
-#    authenticated query fails.
+#    they stay denied. Neither coordinators nor workers have egress to the
+#    control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -810,23 +823,19 @@ spec:
   policyTypes:
     - Egress
   egress:
-    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+    {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
 ---
-# 9b. Allow Spark Connect DRIVERS to fetch the same JWKS live. The driver pod's
-#     Envoy auth-proxy sidecar validates every Spark Connect session's JWT and,
-#     when a live JWKS URI is configured, fetches the keys itself (Envoy
-#     remote_jwks), so it needs the same destination as #9. Rendered under the
-#     same condition: a static jwksJson is inlined into the sidecar and needs
-#     no egress.
+# 9b. Allow Spark Connect DRIVERS to fetch the same in-cluster issuer JWKS live
+#     on TCP 8443. The driver pod's Envoy auth-proxy sidecar validates every
+#     Spark Connect session's JWT and, when a live JWKS URI is configured,
+#     fetches the keys itself (Envoy remote_jwks). Rendered under the same
+#     condition: a static jwksJson is inlined into the sidecar and needs no
+#     egress.
 #     Only drivers get it, selected exactly as #10 selects them (app:
 #     spark-cluster with a cluster-id): the sidecar runs only in the driver pod.
 #     Executors carry no agent labels, never validate tokens and never fetch
-#     keys, so they stay denied. The rule covers the whole driver pod, so the
-#     Spark container shares it, on the control-plane port only.
-#     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production
-#     networkPolicy.controlPlane.cidrs must list the CIDR the jwksUri host
-#     resolves to, or default-deny silently blocks the fetch and every Spark
-#     Connect session is rejected.
+#     keys, so they stay denied. Drivers have no egress to the control plane,
+#     so user code on a driver can never reach control-plane CIDRs.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -842,24 +851,14 @@ spec:
   policyTypes:
     - Egress
   egress:
-    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+    {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
 {{- if $gateway }}
 ---
-# 9c. Allow the auth GATEWAY to fetch the same JWKS live. The verifier
-#     sidecar checks every browser request's access token and, with a live
-#     JWKS URI, fetches the keys itself, so it needs the same destination as
-#     #9. Rendered under the same condition, and only with the gateway,
-#     which always has a live jwksUri.
-#     The rule covers the whole gateway pod, so Envoy shares it, on the
-#     control-plane port only. The verifier's kernel IdP route relays tool
-#     pods' token requests to the issuer's token endpoint over this same
-#     rule, since the issuer is the same IdP, and so do its mints of
-#     machine clients' service account tokens.
-#     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production
-#     networkPolicy.controlPlane.cidrs must list the CIDR the jwksUri host
-#     resolves to, or default-deny silently blocks the fetch and the gateway
-#     denies every browser request, and the issuer host's CIDR too if it
-#     differs, or kernel sign-in and every machine client fail.
+# 9c. Allow the auth GATEWAY to fetch the same in-cluster issuer JWKS live on
+#     TCP 8443. The verifier sidecar checks every browser request's access
+#     token and, with a live JWKS URI, fetches the keys itself. Rendered under
+#     the same condition, and only with the gateway, which always has a live
+#     jwksUri. The gateway has no egress to the control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -872,24 +871,19 @@ spec:
   policyTypes:
     - Egress
   egress:
-    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+    {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
 {{- end }}
 {{- if ((.Values.polaris | default dict).oidc | default dict).enabled }}
 ---
-# 9d. Allow the Polaris SERVER to fetch the same JWKS live. Polaris validates
-#     a user's access token itself (polaris.oidc) rather than trusting the
-#     gateway, and fetches the tenant's key set from the URI to do it, so it
-#     needs the same destination as #9. Rendered under #9's condition and
-#     only while polaris.oidc is enabled: with it off Polaris fetches nothing,
-#     and the gateway's render check ties the two together whenever the
-#     gateway renders.
+# 9d. Allow the Polaris SERVER to fetch the same in-cluster issuer JWKS live on
+#     TCP 8443. Polaris validates a user's access token itself (polaris.oidc)
+#     rather than trusting the gateway, and fetches the key set from the
+#     in-cluster issuer to do it. Rendered under #9's condition and only while
+#     polaris.oidc is enabled: with it off Polaris fetches nothing, and the
+#     gateway's render check ties the two together whenever the gateway renders.
 #     Only the server is selected (component: server); the bootstrap Jobs
-#     authenticate with Polaris-issued credentials and fetch no keys.
-#     The fetch is a GET of public keys; nothing the catalog holds is sent.
-#     Same CIDR caveat as #9: NetworkPolicy is CIDR-only, so in production
-#     networkPolicy.controlPlane.cidrs must list the CIDR the jwksUri host
-#     resolves to, or default-deny silently blocks the fetch and Polaris
-#     rejects every user token.
+#     authenticate with Polaris-issued credentials and fetch no keys. Polaris
+#     has no egress to the control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -904,7 +898,7 @@ spec:
   policyTypes:
     - Egress
   egress:
-    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
+    {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
 {{- end }}
 {{- end }}
 {{- end }}

@@ -241,3 +241,47 @@ func TestSystemRootsUnavailable(t *testing.T) {
 		t.Fatalf("endpoint signed by the bundle's CA not trusted without system roots: %v", err)
 	}
 }
+
+func TestPrivateCAHTTPClientRefusesSystemRoots(t *testing.T) {
+	public := newTestCA(t, "public-root")
+	private := newTestCA(t, "issuer-private-ca")
+	stubSystemRoots(t, public)
+
+	client, err := NewPrivateCAHTTPClient(private.pem)
+	if err != nil {
+		t.Fatalf("NewPrivateCAHTTPClient: %v", err)
+	}
+
+	reqPriv, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+private.serve(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(reqPriv)
+	if err != nil {
+		t.Fatalf("private CA endpoint must be trusted: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	reqPub, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+public.serve(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respPub, err := client.Do(reqPub)
+	if err == nil {
+		_ = respPub.Body.Close()
+		t.Fatal("private-CA-only client must refuse endpoint signed by a system root CA")
+	}
+	var unknown x509.UnknownAuthorityError
+	if !errors.As(err, &unknown) {
+		t.Fatalf("got error %v, want x509.UnknownAuthorityError", err)
+	}
+
+	for name, bad := range map[string][]byte{
+		"empty":   nil,
+		"not PEM": []byte("not a cert"),
+	} {
+		if _, err := NewPrivateCAHTTPClient(bad); !errors.Is(err, errNoCertificates) {
+			t.Fatalf("%s: got %v, want errNoCertificates", name, err)
+		}
+	}
+}

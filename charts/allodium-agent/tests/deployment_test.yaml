@@ -283,27 +283,27 @@ tests:
             name: QUERY_LOG_COLLECTOR_URL
             value: "http://query-log-collector:8088/v1/trino/events"
 
-  - it: passes the control-plane CA Secret ref to warehouses for the JWKS fetch
+  - it: passes the JWKS CA Secret ref to warehouses for the JWKS fetch
     # The agent forwards only the Secret's name and key; warehouse coordinators
-    # mount it as the trust store for Trino's live JWKS fetch.
+    # and Spark Connect drivers mount it as the sole trust root for live JWKS fetches.
     set:
-      controlPlaneTlsCaBundleSecretRef.name: controlplane-ingress-ca
-      controlPlaneTlsCaBundleSecretRef.key: bundle.pem
+      compute.jwt.jwksCaSecretRef.name: issuer-jwks-ca
+      compute.jwt.jwksCaSecretRef.key: bundle.pem
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: TRINO_JWT_JWKS_CA_SECRET_NAME
-            value: "controlplane-ingress-ca"
+            value: "issuer-jwks-ca"
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: TRINO_JWT_JWKS_CA_SECRET_KEY
             value: "bundle.pem"
 
-  - it: the JWKS CA Secret key defaults to the bundle's ca.crt
+  - it: the JWKS CA Secret key defaults to ca.crt
     set:
-      controlPlaneTlsCaBundleSecretRef.name: controlplane-ingress-ca
+      compute.jwt.jwksCaSecretRef.name: issuer-jwks-ca
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -311,7 +311,29 @@ tests:
             name: TRINO_JWT_JWKS_CA_SECRET_KEY
             value: "ca.crt"
 
-  - it: renders no JWKS CA Secret env when no CA bundle is configured
+  - it: decouples controlPlaneTlsCaBundleSecretRef from TRINO_JWT_JWKS_CA_SECRET_NAME
+    # The control-plane CA covers only the agent's gRPC dial, never the JWKS fetch.
+    set:
+      controlPlaneTlsCaBundleSecretRef.name: controlplane-ingress-ca
+      controlPlaneTlsCaBundleSecretRef.key: ca.crt
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CONTROL_PLANE_TLS_CA_FILE
+            value: "/etc/agent/tls/control-plane-ca/ca.crt"
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_NAME
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: TRINO_JWT_JWKS_CA_SECRET_KEY
+          any: true
+
+  - it: renders no JWKS CA Secret env when no JWKS CA is configured
     # Default trust for the JWKS fetch: nothing to mount, nothing to pass.
     asserts:
       - notContains:

@@ -303,11 +303,14 @@ tests:
       <<: *base
       # A static JWKS may accompany the live one; the live one wins.
       allodium-agent.compute.jwt.jwksJson: '{"keys":[]}'
-      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
-      allodium-agent.controlPlaneTlsCaBundleSecretRef.key: bundle.pem
+      allodium-agent.compute.jwt.jwksCaSecretRef.name: issuer-jwks-ca
+      allodium-agent.compute.jwt.jwksCaSecretRef.key: bundle.pem
       # Polaris fetches the same keys, so it must trust the same CA.
-      polaris.oidc.caSecretRef.name: controlplane-ca
+      polaris.oidc.caSecretRef.name: issuer-jwks-ca
       polaris.oidc.caSecretRef.key: bundle.pem
+      # A separate control-plane CA for the agent's gRPC dial must not leak into the gateway.
+      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
+      allodium-agent.controlPlaneTlsCaBundleSecretRef.key: cp.pem
       gateway.authz.proofMaxAge: 30s
       gateway.authz.proofMaxFuture: 10s
       gateway.authz.proofsPerSubject: 500
@@ -331,19 +334,19 @@ tests:
           path: spec.template.spec.containers[1].env
           content:
             name: AUTHZ_JWKS_CA_FILE
-            value: /etc/authz/control-plane-ca/bundle.pem
+            value: /etc/authz/issuer-jwks-ca/bundle.pem
       - contains:
           path: spec.template.spec.containers[1].volumeMounts
           content:
-            name: control-plane-ca
-            mountPath: /etc/authz/control-plane-ca
+            name: issuer-jwks-ca
+            mountPath: /etc/authz/issuer-jwks-ca
             readOnly: true
       - contains:
           path: spec.template.spec.volumes
           content:
-            name: control-plane-ca
+            name: issuer-jwks-ca
             secret:
-              secretName: controlplane-ca
+              secretName: issuer-jwks-ca
               items:
                 - key: bundle.pem
                   path: bundle.pem
@@ -379,7 +382,7 @@ tests:
       - notContains:
           path: spec.template.spec.containers[1].volumeMounts
           content:
-            name: control-plane-ca
+            name: issuer-jwks-ca
           any: true
 
   # --- Polaris identity sync ----------------------------------------------------
@@ -2445,9 +2448,9 @@ tests:
     # values; the control-plane CA is the other optional mount.
     set:
       <<: *base
-      allodium-agent.controlPlaneTlsCaBundleSecretRef.name: controlplane-ca
-      allodium-agent.controlPlaneTlsCaBundleSecretRef.key: bundle.pem
-      polaris.oidc.caSecretRef.name: controlplane-ca
+      allodium-agent.compute.jwt.jwksCaSecretRef.name: issuer-jwks-ca
+      allodium-agent.compute.jwt.jwksCaSecretRef.key: bundle.pem
+      polaris.oidc.caSecretRef.name: issuer-jwks-ca
       polaris.oidc.caSecretRef.key: bundle.pem
     template: templates/gateway-deployment.yaml
     documentSelector:
@@ -2469,8 +2472,8 @@ tests:
             - name: kube-api-access
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
-            - name: control-plane-ca
-              mountPath: /etc/authz/control-plane-ca
+            - name: issuer-jwks-ca
+              mountPath: /etc/authz/issuer-jwks-ca
               readOnly: true
             - name: polaris-identity-sync
               mountPath: /etc/authz/polaris

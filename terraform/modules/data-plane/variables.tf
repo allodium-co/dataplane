@@ -454,7 +454,7 @@ variable "control_plane_endpoint" {
 }
 
 variable "control_plane_cidrs" {
-  description = "CIDR(s) of the control plane's public endpoints — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name and the jwks_uri (Keycloak) host resolve to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so the agent may dial home, and Trino warehouse coordinators and Spark Connect drivers may fetch the JWKS, only to these CIDRs. List every address involved: if Keycloak is served from a different IP than the gRPC endpoint, include both. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
+  description = "CIDR(s) of the control plane's agent-gateway gRPC endpoint — the ingress / load-balancer IP block(s) that control_plane_endpoint's DNS name resolves to. The data plane runs default-deny egress and NetworkPolicy is CIDR-only (no FQDN), so ONLY the agent may dial home to these CIDRs. Verifiers (gateway, Polaris, Trino coordinators, Spark Connect drivers, query-log reader) fetch JWKS from the in-cluster issuer in issuer_namespace and never get egress to control_plane_cidrs. Required for cross-cluster (the control plane is in a separate cluster); pass an empty list ONLY for a co-located same-cluster harness (falls back to an in-cluster namespace selector)."
   type        = list(string)
 }
 
@@ -475,7 +475,7 @@ variable "api_server_cidrs" {
 }
 
 variable "control_plane_ca_bundle" {
-  description = "PEM-encoded CA certificate(s) the data plane trusts for the control plane's endpoints: the live JWKS fetch from Keycloak (jwks_uri) by the Trino warehouses, the auth gateway and Polaris, and the agent's gRPC connection to control_plane_endpoint. It is trusted IN ADDITION to the system root CAs for those connections, never instead of them, so it only needs the CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA), and a missing or rotated public CA cannot cut the data plane off. Leave empty when the control plane uses publicly trusted certificates and no proxy intercepts TLS. When set, the module stores it in a Secret in the compute namespace."
+  description = "PEM-encoded CA certificate(s) the agent trusts for its gRPC connection to control_plane_endpoint. It is trusted IN ADDITION to the system root CAs for that connection, never instead of them, so it only needs CAs that are not publicly trusted (a private issuer, or a TLS-intercepting proxy's CA). Decoupled from the in-cluster issuer's private CA (issuer-jwks-ca), which verifiers trust exclusively for JWKS fetches. Leave empty when control_plane_endpoint uses publicly trusted certificates and no proxy intercepts TLS. When set, the module stores it in a Secret in the compute namespace."
   type        = string
   default     = ""
   nullable    = false
@@ -503,49 +503,19 @@ variable "enrollment_token" {
   sensitive   = true
 }
 
-# The tenant identity: the data-plane auth gateway verifies every browser
-# request's token against it, and the agent hands it to the Trino warehouses
-# and Spark Connect clusters it spawns. The control plane's tfvars generator
-# emits tfvars matching these exact names, so do NOT rename one without
-# updating it. The gateway always runs, so the identity is mandatory:
-# jwt_issuer, jwt_audience and jwks_uri are required.
-variable "jwt_issuer" {
-  description = "OIDC issuer (iss) of the tenant's access tokens, e.g. https://keycloak.example.com/realms/TENANT. The auth gateway and the agent-spawned Trino warehouses accept only tokens from this issuer. From the allodium-<workspace>.auto.tfvars file the control plane issues."
-  type        = string
-  nullable    = false
-
-  validation {
-    condition     = trimspace(var.jwt_issuer) != ""
-    error_message = "jwt_issuer must be set: the data-plane auth gateway verifies every browser request's access token against this issuer. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
-  }
-}
-
+# The tenant audience: the data-plane auth gateway, Polaris, Trino warehouses,
+# Spark Connect drivers and query-log reader verify every token against the
+# in-cluster issuer URL (https://login.<dataplane_domain>), its internal HTTPS
+# JWKS endpoint (https://issuer-jwks.<issuer_namespace>.svc.cluster.local:8443/jwks.json),
+# and this workspace audience.
 variable "jwt_audience" {
-  description = "Audience (aud) the tenant's access tokens must carry for this data plane. The auth gateway and the agent-spawned Trino warehouses reject tokens without it. From the allodium-<workspace>.auto.tfvars file the control plane issues."
+  description = "Audience (aud) the tenant's access tokens must carry for this data plane. The auth gateway, Polaris, Trino warehouses, Spark Connect drivers and query-log reader reject tokens without it. From the allodium-<workspace>.auto.tfvars file the control plane issues."
   type        = string
   nullable    = false
 
   validation {
     condition     = trimspace(var.jwt_audience) != ""
     error_message = "jwt_audience must be set: the data-plane auth gateway rejects every access token that does not carry this audience. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
-  }
-}
-
-variable "jwks_json" {
-  description = "Optional raw JWKS document as a JSON string (RFC 7517 `{\"keys\":[...]}`), PUBLIC keys only, alongside jwks_uri. A key carrying private material, or a symmetric (oct) key, is refused at plan time, before anything is stored. Passed through verbatim as a string so JWK fields (e.g. `n`) are never coerced to YAML types. It cannot replace jwks_uri: warehouses read the catalog as each querying user, so Polaris must verify every user's token, and Polaris can only fetch keys from a URL. jwks_uri takes precedence wherever both could be used."
-  type        = string
-  default     = ""
-  nullable    = false
-}
-
-variable "jwks_uri" {
-  description = "HTTPS URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). Required. The auth gateway, Polaris, the Trino warehouses and Spark Connect clusters fetch the signing keys live from it, so key rotation needs no redeploy. Polaris needs it to verify each user's token: warehouses read the catalog as the querying user. Takes precedence over jwks_json when both are supplied."
-  type        = string
-  nullable    = false
-
-  validation {
-    condition     = can(regex("^https://[^/]", var.jwks_uri))
-    error_message = "jwks_uri must be set to the https:// URL of the tenant's JWKS endpoint (e.g. https://keycloak.example.com/realms/TENANT/protocol/openid-connect/certs). Warehouses read the catalog as each querying user, so Polaris must verify every user's token, and it can only fetch the signing keys from a URL; jwks_json alone is not enough. Use the value from the allodium-<workspace>.auto.tfvars file the control plane issues."
   }
 }
 

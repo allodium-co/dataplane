@@ -113,28 +113,23 @@ caKey: {{ $ca.key | default "ca.crt" | quote }}
 {{- end -}}
 
 {{/*
-One egress rule to the control plane's public endpoint, where the reader
-fetches the JWKS, at networkPolicy.controlPlane, with the compute chart's
-semantics so both namespaces agree on where the control plane is: cidrs set
-renders ipBlocks (cross-cluster); cidrs empty renders a namespaceSelector on
-controlPlane.namespace (co-located harness).
+One egress rule to the in-cluster data-plane issuer's internal HTTPS JWKS
+endpoint (app.kubernetes.io/name: allodium-issuer, TCP 8443) in
+networkPolicy.issuerNamespace. The query-log reader fetches public signing keys
+there and has no egress to the control plane.
 */}}
-{{- define "allodium-dataplane-postgres.controlPlaneEgress" -}}
-{{- $cp := .Values.networkPolicy.controlPlane | default dict -}}
+{{- define "allodium-dataplane-postgres.issuerJwksEgress" -}}
+{{- $ns := required "allodium-dataplane-postgres: networkPolicy.issuerNamespace is required" .Values.networkPolicy.issuerNamespace -}}
 - to:
-    {{- with $cp.cidrs }}
-    {{- range . }}
-    - ipBlock:
-        cidr: {{ . }}
-    {{- end }}
-    {{- else }}
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: {{ $cp.namespace | default "ingress-nginx" }}
-    {{- end }}
+          kubernetes.io/metadata.name: {{ $ns }}
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: allodium-issuer
   ports:
     - protocol: TCP
-      port: {{ $cp.port | default 443 }}
+      port: 8443
 {{- end -}}
 
 {{/*

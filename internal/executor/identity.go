@@ -15,53 +15,12 @@ import (
 // JWKS file there would be misread as an HMAC secret (ALL-170).
 const jwtKeyDir = "/etc/trino/jwt"
 
-// jwksCADir is the directory inside the Trino coordinator container that holds
-// the trust file for the live JWKS fetch: the image's system roots plus the
-// control-plane CA bundle, merged at pod start into a pod-local emptyDir.
-const jwksCADir = "/etc/trino/control-plane-ca"
+const jwksCADir = "/etc/trino/issuer-jwks-ca"
 
-// sparkJWKSCADir is the same trust file's directory inside the Spark Connect
-// driver's auth-proxy (Envoy) container, for the sidecar's live JWKS fetch.
-const sparkJWKSCADir = "/etc/envoy/control-plane-ca"
+const sparkJWKSCADir = "/etc/envoy/issuer-jwks-ca"
 
-// jwksCAMergedFile is the trust file's name in jwksCADir or sparkJWKSCADir.
-// Each consumer takes exactly one trust file, so the system roots and the
-// bundle have to be in the same one.
-const jwksCAMergedFile = "ca-bundle.pem"
+const jwksCAVolumeName = "issuer-jwks-ca"
 
-// jwksCASecretDir is where the init container that builds the trust file
-// mounts the control-plane CA Secret. Only the one configured key is projected
-// into it, so the directory holds nothing else from that Secret, and no other
-// container mounts it.
-const jwksCASecretDir = "/etc/control-plane-ca-secret"
-
-// jwksCAVolumeName names the pod volume carrying the CA Secret, and
-// jwksCAMergedVolumeName the emptyDir holding the merged trust file, in
-// coordinator and Spark driver pods alike.
-const (
-	jwksCAVolumeName       = "control-plane-ca"
-	jwksCAMergedVolumeName = "control-plane-ca-merged"
-)
-
-// jwksCAInitName names the init container that builds the trust file.
-const jwksCAInitName = "merge-control-plane-ca"
-
-// jwksCAMergedSizeLimit bounds the in-memory emptyDir holding the trust file.
-// A system bundle is a few hundred KiB, a private bundle far less.
-const jwksCAMergedSizeLimit = "1Mi"
-
-// jwksCAMergeScript writes the system bundle ($0), a newline, so a bundle whose
-// last line is unterminated cannot fuse with the next certificate, and the
-// Secret's bundle ($1) into the trust file ($2). The paths come in as
-// positional arguments, never interpolated into the script. Under -e a missing
-// system bundle fails the init container, and with it the pod, rather than
-// leaving a trust file that holds the private bundle alone and so silently
-// stops trusting public CAs.
-const jwksCAMergeScript = `{ cat "$0"; echo; cat "$1"; } > "$2"`
-
-// defaultJWKSCASecretKey is the bundle's data key when only the Secret name is
-// configured. It matches the agent chart's controlPlaneTlsCaBundleSecretRef.key
-// default.
 const defaultJWKSCASecretKey = "ca.crt"
 
 // internalSecretEnvVar is the environment variable, injected into every Trino
@@ -116,80 +75,29 @@ func (e *Executor) jwksCASecretRef() jwksCASecret {
 	return jwksCASecret{name: name, key: key}
 }
 
-// trustStorePath is the merged trust file's path in a consumer that mounts it
-// at dir, or "" when no Secret is configured (the JWKS fetch then keeps the
-// engine's default trust).
 func (ref jwksCASecret) trustStorePath(dir string) string {
 	if ref.name == "" {
 		return ""
 	}
-	return dir + "/" + jwksCAMergedFile
+	return dir + "/" + ref.key
 }
 
-// jwksCATrust is what a pod needs to give one container a trust file holding
-// its image's system roots plus the control-plane CA bundle: the init
-// container that writes the file, the Secret and emptyDir volumes, and the
-// consumer's read-only mount of the emptyDir at its trust directory.
 type jwksCATrust struct {
-	initContainer map[string]any
-	volumes       []map[string]any
-	mount         map[string]any
+	volume map[string]any
+	mount  map[string]any
 }
 
-// mergedTrust builds the jwksCATrust for a consumer running image that reads
-// the trust file at trustStorePath(dir). The init container runs the
-// consumer's own image, so the system roots are exactly the ones that image
-// trusts without a bundle, and no other image has to be pulled or mirrored.
-// The file is built once at pod start, so a rotated bundle reaches a pod on
-// its next restart; Airlift and Envoy load a static trust file once anyway.
-func (ref jwksCASecret) mergedTrust(image, dir string) jwksCATrust {
-	secretVolume := map[string]any{
-		"name": jwksCAVolumeName,
-		"secret": map[string]any{
-			"secretName": ref.name,
-			"items":      []map[string]any{{"key": ref.key, "path": ref.key}},
-		},
-	}
-	mergedVolume := map[string]any{
-		"name":     jwksCAMergedVolumeName,
-		"emptyDir": map[string]any{"medium": "Memory", "sizeLimit": jwksCAMergedSizeLimit},
-	}
-	init := map[string]any{
-		"name":            jwksCAInitName,
-		"image":           image,
-		"imagePullPolicy": "IfNotPresent",
-		"command":         []string{"sh", "-ec", jwksCAMergeScript},
-		"args":            []string{domain.SystemCABundlePath, jwksCASecretDir + "/" + ref.key, ref.trustStorePath(dir)},
-		"resources": map[string]any{
-			"requests": map[string]any{"memory": "16Mi", "cpu": "10m"},
-			"limits":   map[string]any{"memory": "64Mi"},
-		},
-		// No user is set: the init container runs as the image's own user,
-		// as its consumer does, so the consumer can read what it writes.
-		"securityContext": map[string]any{
-			"allowPrivilegeEscalation": false,
-			"capabilities":             map[string]any{"drop": []string{"ALL"}},
-			"readOnlyRootFilesystem":   true,
-		},
-		"volumeMounts": []map[string]any{
-			{"name": jwksCAVolumeName, "mountPath": jwksCASecretDir, "readOnly": true},
-			{"name": jwksCAMergedVolumeName, "mountPath": dir},
-		},
-	}
+func (ref jwksCASecret) directTrust(dir string) jwksCATrust {
 	return jwksCATrust{
-		initContainer: init,
-		volumes:       []map[string]any{secretVolume, mergedVolume},
-		mount:         map[string]any{"name": jwksCAMergedVolumeName, "mountPath": dir, "readOnly": true},
+		volume: map[string]any{
+			"name": jwksCAVolumeName,
+			"secret": map[string]any{
+				"secretName": ref.name,
+				"items":      []map[string]any{{"key": ref.key, "path": ref.key}},
+			},
+		},
+		mount: map[string]any{"name": jwksCAVolumeName, "mountPath": dir, "readOnly": true},
 	}
-}
-
-// withInitContainers sets podSpec's initContainers, leaving the key out when
-// there are none, so a pod without any renders as if this were never called.
-func withInitContainers(podSpec map[string]any, inits []map[string]any) map[string]any {
-	if len(inits) > 0 {
-		podSpec["initContainers"] = inits
-	}
-	return podSpec
 }
 
 // tenantIdentity assembles the domain TenantIdentity from the agent's namespaced

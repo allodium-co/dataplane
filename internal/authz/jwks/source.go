@@ -6,10 +6,12 @@ package jwks
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,6 +79,10 @@ type Source struct {
 	failedAt time.Time
 	// forcedAt is when RefreshKeySet last fetched; guarded by mu.
 	forcedAt time.Time
+
+	keySetChanges  atomic.Uint64
+	publishedKeys  atomic.Int64
+	lastChangeUnix atomic.Int64
 }
 
 type snapshot struct {
@@ -135,9 +142,21 @@ func NewHTTPClient(caPEM []byte) (*http.Client, error) {
 		}
 		tlsCfg.RootCAs = pool
 	}
+	return newTLSHTTPClient(tlsCfg), nil
+}
+
+func NewPrivateCAHTTPClient(caPEM []byte) (*http.Client, error) {
+	pool, err := privateOnly(caPEM)
+	if err != nil {
+		return nil, err
+	}
+	return newTLSHTTPClient(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}), nil
+}
+
+func newTLSHTTPClient(tlsCfg *tls.Config) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = tlsCfg
-	return &http.Client{Timeout: fetchTimeout, Transport: transport}, nil
+	return &http.Client{Timeout: fetchTimeout, Transport: transport}
 }
 
 // Start runs the background refresh until ctx is done: one fetch now, then
@@ -274,8 +293,107 @@ func (s *Source) fetchLocked(ctx context.Context, c *snapshot, now time.Time) (j
 		return c.fallback(now, err)
 	}
 	s.failedAt = time.Time{}
+	s.recordKeySet(ctx, c, set, now)
 	s.cached.Store(&snapshot{set: set, fetchedAt: now})
 	return set, nil
+}
+
+func (s *Source) KeySetChanges() uint64 {
+	return s.keySetChanges.Load()
+}
+
+func (s *Source) WriteMetrics(w io.Writer, prefix string) {
+	_, _ = fmt.Fprintf(w,
+		"# HELP %s_keyset_changes_total Number of issuer JWKS key set changes observed.\n"+
+			"# TYPE %s_keyset_changes_total counter\n"+
+			"%s_keyset_changes_total %d\n"+
+			"# HELP %s_keys Number of usable public signing keys currently cached.\n"+
+			"# TYPE %s_keys gauge\n"+
+			"%s_keys %d\n"+
+			"# HELP %s_last_change_timestamp_seconds Unix timestamp of the last observed JWKS key set change.\n"+
+			"# TYPE %s_last_change_timestamp_seconds gauge\n"+
+			"%s_last_change_timestamp_seconds %d\n",
+		prefix, prefix, prefix, s.keySetChanges.Load(),
+		prefix, prefix, prefix, s.publishedKeys.Load(),
+		prefix, prefix, prefix, s.lastChangeUnix.Load(),
+	)
+}
+
+type keySetDiff struct {
+	added     []string
+	removed   []string
+	changed   []string
+	published []string
+}
+
+func (d keySetDiff) hasChanges() bool {
+	return len(d.added) > 0 || len(d.removed) > 0 || len(d.changed) > 0
+}
+
+func (s *Source) recordKeySet(ctx context.Context, prev *snapshot, next jose.JSONWebKeySet, now time.Time) {
+	s.publishedKeys.Store(int64(len(next.Keys)))
+	if prev == nil {
+		return
+	}
+	diff := diffKeySets(prev.set, next)
+	if !diff.hasChanges() {
+		return
+	}
+	s.keySetChanges.Add(1)
+	s.lastChangeUnix.Store(now.Unix())
+	slog.WarnContext(ctx, "jwks: issuer key set changed",
+		"uri", s.uri,
+		"added_kids", diff.added,
+		"removed_kids", diff.removed,
+		"changed_kids", diff.changed,
+		"published_kids", diff.published,
+	)
+}
+
+func diffKeySets(prev, next jose.JSONWebKeySet) keySetDiff {
+	oldFP := keyFingerprints(prev)
+	newFP := keyFingerprints(next)
+	var d keySetDiff
+	for kid, fp := range newFP {
+		d.published = append(d.published, kid)
+		prevFP, existed := oldFP[kid]
+		if !existed {
+			d.added = append(d.added, kid)
+		} else if prevFP != fp {
+			d.changed = append(d.changed, kid)
+		}
+	}
+	for kid := range oldFP {
+		if _, exists := newFP[kid]; !exists {
+			d.removed = append(d.removed, kid)
+		}
+	}
+	slices.Sort(d.added)
+	slices.Sort(d.removed)
+	slices.Sort(d.changed)
+	slices.Sort(d.published)
+	return d
+}
+
+func keyFingerprints(set jose.JSONWebKeySet) map[string]string {
+	out := make(map[string]string, len(set.Keys))
+	for _, k := range set.Keys {
+		fp := keyThumbprint(k)
+		id := k.KeyID
+		if id == "" {
+			id = fp
+		}
+		out[id] = fp
+	}
+	return out
+}
+
+func keyThumbprint(k jose.JSONWebKey) string {
+	sum, err := k.Thumbprint(crypto.SHA256)
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(sum)
 }
 
 // fetch GETs the key set. It runs detached from the caller's cancellation,

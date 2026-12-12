@@ -44,25 +44,14 @@ controlPlaneUrl: ""
 # image's system roots. Mirrors the opt-in server-side TLS toggle.
 controlPlaneTls: false
 
-# Optional custom CA bundle used to validate the control-plane server cert, in
-# addition to the image's system root CAs, never instead of them, so it only
-# needs the CAs that are not publicly trusted. For the agent's own gRPC
-# connection it only takes effect when controlPlaneTls is true; for the
-# warehouses' JWKS fetch (below) it applies whenever it is set. Leave name
+# Optional custom CA bundle used to validate the control-plane server cert for
+# the agent's gRPC connection, in addition to the image's system root CAs, never
+# instead of them. Only takes effect when controlPlaneTls is true. Leave name
 # empty for the default: system root CA validation, nothing mounted, no
 # CONTROL_PLANE_TLS_CA_FILE env var set. Set name to an existing Secret
-# (created out-of-band) containing the PEM-encoded CA cert to trust — e.g. a
-# locally-trusted CA for local kind's control-plane ingress (the module's
+# containing the PEM-encoded CA cert to trust (the module's
 # control_plane_ca_bundle). key is the data key inside that Secret holding the
 # PEM bytes.
-#
-# The same bundle is what agent-spawned Trino warehouses and Spark Connect
-# auth proxies trust when they fetch signing keys from compute.jwt.jwksUri:
-# each pod mounts this Secret (by name; the agent never reads it) into an init
-# container that joins it to the image's own system roots, and the JWKS fetch
-# trusts the joined file. A publicly-issued endpoint cert therefore needs
-# nothing in here. Warehouses run in k8sNamespace, so the Secret must exist
-# there. Static compute.jwt.jwksJson fetches nothing and ignores it.
 controlPlaneTlsCaBundleSecretRef:
   name: ""
   key: ca.crt
@@ -87,9 +76,6 @@ controlPlaneTokenSecret:
 compute:
   # trinodb/trino:484, pinned by its multi-arch index digest so a repointed
   # tag cannot change what warehouses run; move tag comment and digest together.
-  # With controlPlaneTlsCaBundleSecretRef set, this image also runs the init
-  # container that joins its system roots to that bundle for the coordinator's
-  # JWKS fetch, so it needs sh, cat and /etc/ssl/certs/ca-certificates.crt.
   trinoImage: "trinodb/trino@sha256:0d22d9d4333a49dbb3194118d9a14e6726ed90f7eb76afdfe883df90a8b6ece1"
   # trinoOpaImage: the OPA image every warehouse coordinator runs as a sidecar,
   # which Trino asks for each access decision, passed to the agent as
@@ -282,6 +268,14 @@ compute:
     audience: ""
     jwksJson: ""
     jwksUri: ""
+    # Secret in k8sNamespace holding the in-cluster issuer's private CA
+    # certificate (issuer-jwks-ca, key ca.crt) that Trino coordinators, their
+    # OPA sidecars and Spark Connect Envoy auth proxies trust exclusively when
+    # fetching compute.jwt.jwksUri (no system-CA fallback). Passed by name and
+    # key only; the agent never reads the Secret.
+    jwksCaSecretRef:
+      name: ""
+      key: ca.crt
     requireAuth: false
 
   # gRPC-path auth for agent-spawned Spark Connect clusters. Spark Connect has no

@@ -275,20 +275,18 @@ spec:
               value: {{ .Values.compute.jwt.jwksJson | quote }}
             - name: TRINO_JWT_JWKS_URI
               value: {{ .Values.compute.jwt.jwksUri | quote }}
-            {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
-            # The live JWKS endpoint is served by the control plane, so its cert
-            # chains to the same CA the agent trusts for gRPC. The agent passes
-            # only the Secret's name and key; each warehouse coordinator and
-            # Spark Connect driver (its Envoy auth-proxy) mounts it into an
-            # init container that joins it to the image's system roots, and
-            # points its JWKS fetch at the joined file (live-URI mode only).
-            # The Secret must
-            # therefore also exist in k8sNamespace, where warehouses and Spark
-            # clusters run.
+            {{- $jwksCA := .Values.compute.jwt.jwksCaSecretRef | default dict }}
+            {{- if $jwksCA.name }}
+            # The in-cluster issuer's private CA Secret (issuer-jwks-ca),
+            # decoupled from controlPlaneTlsCaBundleSecretRef (which covers the
+            # agent's gRPC dial only). The agent passes only the Secret's name
+            # and key; each warehouse coordinator (Trino + OPA) and Spark
+            # Connect driver (Envoy) mounts only this key directly as its sole
+            # JWKS trust root (no system-CA merge).
             - name: TRINO_JWT_JWKS_CA_SECRET_NAME
-              value: {{ .Values.controlPlaneTlsCaBundleSecretRef.name | quote }}
+              value: {{ $jwksCA.name | quote }}
             - name: TRINO_JWT_JWKS_CA_SECRET_KEY
-              value: {{ .Values.controlPlaneTlsCaBundleSecretRef.key | quote }}
+              value: {{ $jwksCA.key | default "ca.crt" | quote }}
             {{- end }}
             - name: WAREHOUSE_REQUIRE_AUTH
               value: {{ .Values.compute.jwt.requireAuth | quote }}

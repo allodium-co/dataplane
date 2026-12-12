@@ -5,19 +5,25 @@ locals {
   # one workspace.
   agent_id = var.agent_id != "" ? var.agent_id : var.workspace_id
 
-  # The control-plane CA, as the charts' {name, key} Secret reference. The
-  # agent and Polaris must name the same Secret and key (the chart refuses to
-  # render otherwise), so both take it from here. Empty name keeps the
-  # charts' default: system root CAs, nothing mounted. The key matches the
-  # data key of control_plane_ca below.
+  # The control-plane CA for the agent's gRPC dial ONLY. Empty name keeps the
+  # chart's default: system root CAs, nothing mounted.
   control_plane_ca_ref = {
     name = try(kubernetes_secret.control_plane_ca[0].metadata[0].name, "")
     key  = "ca.crt"
   }
-  # The same CA, as the storage chart's reference to its copy in the storage
-  # namespace, for the query-log reader's JWKS fetch.
-  storage_control_plane_ca_ref = {
-    name = try(kubernetes_secret.storage_control_plane_ca[0].metadata[0].name, "")
+
+  # In-cluster data-plane issuer identity and private-CA trust references.
+  # Every verifier (gateway, Polaris, Trino + OPA, Spark Envoy, query-log
+  # reader) points exclusively at the issuer's internal HTTPS JWKS endpoint and
+  # trusts only the mirrored public issuer-jwks-ca Secret.
+  issuer_url      = "https://login.${var.dataplane_domain}"
+  issuer_jwks_uri = "https://issuer-jwks.${kubernetes_namespace.pl_issuer.metadata[0].name}.svc.cluster.local:8443/jwks.json"
+  compute_issuer_jwks_ca_ref = {
+    name = kubernetes_secret.compute_issuer_jwks_ca.metadata[0].name
+    key  = "ca.crt"
+  }
+  storage_issuer_jwks_ca_ref = {
+    name = kubernetes_secret.storage_issuer_jwks_ca.metadata[0].name
     key  = "ca.crt"
   }
 
@@ -182,28 +188,6 @@ locals {
       }
     }
   ]
-
-  # What is wrong with jwks_json, one entry per problem, naming the key's
-  # index and the member but never a value. Each key is held to the agent's
-  # own rules: a symmetric (oct) key, or a key carrying any RFC 7518 secret
-  # member, whatever its value (even null or empty), is refused outright.
-  # The document must be the documented {"keys":[...]} object, which is
-  # stricter than the agent, so a shape it would also read is refused here.
-  # Checking at plan time means a pasted private key never reaches the
-  # state, the Helm release or the agent's Deployment. Empty means unset.
-  jwks_secret_members = ["k", "d", "p", "q", "dp", "dq", "qi", "oth"]
-  jwks_json_keys      = try(jsondecode(var.jwks_json).keys, null)
-  # Any JSON array counts, mixed element types included (a tuple, which
-  # tolist would refuse). A for walks an object too, so keys() tells the two
-  # apart; null, a string or a number fails the for.
-  jwks_json_keys_is_array = can([for k in local.jwks_json_keys : k]) && !can(keys(local.jwks_json_keys))
-  jwks_json_problems = var.jwks_json == "" ? [] : !local.jwks_json_keys_is_array ? ["is not a JSON object with a \"keys\" array"] : flatten([
-    for i, k in local.jwks_json_keys : (
-      !can(keys(k)) ? ["key ${i} is not a JSON object"] :
-      try(k.kty, null) == "oct" ? ["key ${i} is a symmetric (oct) key"] :
-      [for m in local.jwks_secret_members : "key ${i} carries private member \"${m}\"" if contains(keys(k), m)]
-    )
-  ])
 }
 
 resource "kubernetes_namespace" "pl_issuer" {
@@ -250,7 +234,6 @@ resource "kubernetes_namespace" "pl_compute" {
       condition     = var.storage_namespace != var.compute_namespace
       error_message = "storage_namespace and compute_namespace must differ. Postgres must not share a namespace with the agent and your users' Trino and Spark pods."
     }
-
     # Browsers decide what is same-site from the registrable domain, so a
     # tools_domain inside or above dataplane_domain puts notebook JavaScript
     # on sign-in's site. Equal is the opt-out and passes. A sibling under the
@@ -275,20 +258,6 @@ resource "kubernetes_namespace" "pl_compute" {
     precondition {
       condition     = var.tools_tls_secret_name == "" || var.tools_domain != var.dataplane_domain
       error_message = "tools_tls_secret_name must be empty when tools_domain equals dataplane_domain: tool sessions are then served under *.<dataplane_domain>, with the certificate in tls.secret_name."
-    }
-
-    # A precondition, not a validation on var.jwks_json: a failing variable
-    # validation prints the variable's whole value in its diagnostic, which
-    # here would be the private key it refuses. A precondition whose
-    # condition reads only local.jwks_json_problems shows that list's length
-    # and nothing of the value. It sits on this resource because it depends
-    # on no data source or other resource, so every plan reaches it.
-    precondition {
-      condition = length(local.jwks_json_problems) == 0
-      # The list holds only indices and member names. A caller passing a
-      # sensitive jwks_json marks it too, and Terraform then hides the whole
-      # message; nonsensitive() errors on a value that is not marked.
-      error_message = "jwks_json: ${join("; ", try(nonsensitive(local.jwks_json_problems), local.jwks_json_problems))}. jwks_json holds public signing keys only: remove every private member and symmetric (oct) key, or leave jwks_json empty and rely on jwks_uri."
     }
   }
 }
@@ -342,35 +311,17 @@ resource "kubernetes_secret" "spark_object_store_credentials" {
   }
 }
 
-# The control plane's CA bundle, when it uses certificates that are not
-# publicly trusted. Lives in the compute namespace because nearly every
-# consumer does: the agent mounts it for its gRPC connection, and the Trino
-# warehouse coordinators the agent spawns, the auth gateway's verifier and
-# Polaris mount it to trust Keycloak for the live JWKS fetch. The query-log
-# reader, in the storage namespace, gets the copy below. Only public
-# certificates go in here, never a private key.
+# The control plane's CA bundle, when control_plane_endpoint uses certificates
+# that are not publicly trusted. Lives in the compute namespace for the agent's
+# gRPC dial only; verifiers trust the in-cluster issuer's private CA
+# (issuer-jwks-ca) instead. Only public certificates go in here, never a
+# private key.
 resource "kubernetes_secret" "control_plane_ca" {
   count = var.control_plane_ca_bundle != "" ? 1 : 0
 
   metadata {
     name      = "control-plane-ca"
     namespace = kubernetes_namespace.pl_compute.metadata[0].name
-  }
-
-  data = {
-    "ca.crt" = var.control_plane_ca_bundle
-  }
-}
-
-# The same CA bundle in the storage namespace, for the storage chart's
-# query-log reader, which fetches the same JWKS as the gateway. A copy, so no
-# pod reads a Secret across namespaces.
-resource "kubernetes_secret" "storage_control_plane_ca" {
-  count = var.control_plane_ca_bundle != "" ? 1 : 0
-
-  metadata {
-    name      = "control-plane-ca"
-    namespace = kubernetes_namespace.pl_storage.metadata[0].name
   }
 
   data = {
@@ -594,16 +545,13 @@ resource "helm_release" "pl_storage" {
         polaris = {
           passwordSecret = local.role_secret_names.polaris
         }
-        # The query-log reader's JWKS fetch goes to the control plane's
-        # public endpoint, like the compute namespace's (see the compute
-        # release's networkPolicy.controlPlane), and its lookups to the same
-        # cluster DNS servers (local.cluster_dns_values).
+        # The query-log reader's JWKS fetch goes only to the in-cluster issuer
+        # in issuerNamespace on TCP 8443, and its lookups to the cluster DNS
+        # servers (local.cluster_dns_values). No control-plane egress.
         networkPolicy = {
           clientNamespace = kubernetes_namespace.pl_compute.metadata[0].name
-          controlPlane = {
-            cidrs = var.control_plane_cidrs
-          }
-          dns = local.cluster_dns_values
+          issuerNamespace = kubernetes_namespace.pl_issuer.metadata[0].name
+          dns             = local.cluster_dns_values
         }
         # The query history's partitions are monthly, and the chart's
         # retention CronJob drops a month only once all of it is older than
@@ -612,8 +560,8 @@ resource "helm_release" "pl_storage" {
         # The query-log reader serves the history to browsers through the
         # gateway, which module installs always run, so it is always on. It
         # runs here, beside Postgres, so the compute namespace never holds
-        # its SELECT credential. It verifies tokens against the gateway's
-        # identity and CA, trimmed as the compute chart trims them.
+        # its SELECT credential. It verifies tokens exclusively against the
+        # in-cluster data-plane issuer and its mirrored private CA.
         queryHistory = {
           retentionMonths          = var.query_history_retention_months
           writerPasswordSecret     = local.role_secret_names.query_log_writer
@@ -621,10 +569,10 @@ resource "helm_release" "pl_storage" {
           maintainerPasswordSecret = local.role_secret_names.query_log_maintainer
           reader = {
             enabled     = true
-            issuer      = trimspace(var.jwt_issuer)
+            issuer      = local.issuer_url
             audience    = trimspace(var.jwt_audience)
-            jwksUri     = trimspace(var.jwks_uri)
-            caSecretRef = local.storage_control_plane_ca_ref
+            jwksUri     = local.issuer_jwks_uri
+            caSecretRef = local.storage_issuer_jwks_ca_ref
           }
         }
         # The access-rule store's verifier role, whose password the setup
@@ -639,14 +587,13 @@ resource "helm_release" "pl_storage" {
 
   # Both namespaces must exist before the storage release's pre-install hook
   # creates the role Secrets and mirrors the three compute-facing ones into
-  # pl_compute. The query-log reader mounts storage_control_plane_ca when it
-  # is set; installing before it exists would leave the pod stuck on a failed
-  # mount. Its pods pull with storage_image_pull when that is set, and can't
-  # pull before it exists.
+  # pl_compute. The query-log reader mounts storage_issuer_jwks_ca; installing
+  # before it exists would leave the pod stuck on a failed mount. Its pods pull
+  # with storage_image_pull when that is set, and can't pull before it exists.
   depends_on = [
     kubernetes_namespace.pl_storage,
     kubernetes_namespace.pl_compute,
-    kubernetes_secret.storage_control_plane_ca,
+    kubernetes_secret.storage_issuer_jwks_ca,
     kubernetes_secret.storage_image_pull,
   ]
 }
@@ -766,17 +713,14 @@ resource "helm_release" "pl_compute" {
         }
         # Polaris verifies the user tokens the gateway forwards, from
         # catalog.<dataplane_domain> and, through Trino, from warehouse SQL,
-        # against the same tenant identity and CA as the agent's compute.jwt
-        # below; the chart refuses to render when they differ. Always on:
-        # warehouses read the catalog as each user, and jwks_uri, the one key
-        # source Polaris can use, is required. Trimmed because Polaris uses
-        # these verbatim while the chart compares the agent's trimmed.
+        # exclusively against the in-cluster data-plane issuer and its private
+        # CA; the chart refuses to render when Polaris and the agent disagree.
         oidc = {
           enabled     = true
-          issuer      = trimspace(var.jwt_issuer)
+          issuer      = local.issuer_url
           audience    = trimspace(var.jwt_audience)
-          jwksUri     = trimspace(var.jwks_uri)
-          caSecretRef = local.control_plane_ca_ref
+          jwksUri     = local.issuer_jwks_uri
+          caSecretRef = local.compute_issuer_jwks_ca_ref
         }
         # The gateway-identity-sync principal holds service_admin, and the
         # gateway's verifier is its only consumer. Always on: every module
@@ -796,7 +740,8 @@ resource "helm_release" "pl_compute" {
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
         k8sNamespace    = kubernetes_namespace.pl_compute.metadata[0].name
-        # The same Secret as polaris.oidc.caSecretRef above.
+        # The control-plane CA for the agent's gRPC dial only (decoupled from
+        # compute.jwt.jwksCaSecretRef, which carries the issuer's private CA).
         controlPlaneTlsCaBundleSecretRef = local.control_plane_ca_ref
         # The agent serves the gateway its per-warehouse routes for this domain,
         # with this origin as their CORS origin. Helm can't hand them down
@@ -846,11 +791,11 @@ resource "helm_release" "pl_compute" {
           }
           vendedCredentials = local.vended
           jwt = {
-            issuer      = var.jwt_issuer
-            audience    = var.jwt_audience
-            jwksJson    = var.jwks_json
-            jwksUri     = var.jwks_uri
-            requireAuth = var.require_auth
+            issuer          = local.issuer_url
+            audience        = trimspace(var.jwt_audience)
+            jwksUri         = local.issuer_jwks_uri
+            jwksCaSecretRef = local.compute_issuer_jwks_ca_ref
+            requireAuth     = var.require_auth
           }
           spark = {
             enabled     = var.spark_enabled
@@ -872,16 +817,15 @@ resource "helm_release" "pl_compute" {
         # hands it to everything it runs from a mirrorable image, and the
         # agent puts it on the Trino, Spark and tool pods it starts.
       }, length(local.agent_image_values) > 0 ? { image = local.agent_image_values } : {}, length(local.image_pull_secrets) > 0 ? { imagePullSecrets = local.image_pull_secrets } : {}, local.tool_catalog_values)
-      # The data plane runs default-deny egress. The agent may dial the control
-      # plane, and Trino warehouse coordinators, Spark Connect drivers and the
-      # auth gateway may fetch the JWKS from its Keycloak (only when jwks_uri
-      # is set), ONLY at these CIDR(s) — the IP
-      # block(s) of the control plane's public endpoints (its ingress /
-      # load-balancer). Since NetworkPolicy is CIDR-only (no FQDN), supply the
-      # CIDR(s) that control_plane_endpoint's and jwks_uri's hosts resolve to.
-      # Empty falls back to an in-cluster namespace selector, valid ONLY for a
-      # co-located same-cluster harness; off-cluster an empty list silently
-      # blocks the agent from ever registering.
+      # The data plane runs default-deny egress. Only the agent may dial the
+      # control plane, ONLY at these CIDR(s) — the IP block(s) of
+      # control_plane_endpoint (its ingress / load-balancer). Compute verifiers
+      # fetch signing keys solely from the in-cluster issuer (issuerNamespace)
+      # and have no egress to the control plane. Since NetworkPolicy is
+      # CIDR-only (no FQDN), supply the CIDR(s) that control_plane_endpoint's
+      # host resolves to. Empty falls back to an in-cluster namespace selector,
+      # valid ONLY for a co-located same-cluster harness; off-cluster an empty
+      # list silently blocks the agent from ever registering.
       #
       # objectStore opens the object store to the Polaris server, Trino
       # warehouses and, while Spark is on, Spark Connect clusters only, on
@@ -910,6 +854,7 @@ resource "helm_release" "pl_compute" {
           ports = local.object_store_ports
         }
         storageNamespace = kubernetes_namespace.pl_storage.metadata[0].name
+        issuerNamespace  = kubernetes_namespace.pl_issuer.metadata[0].name
         ingressController = {
           namespace = var.ingress_controller_namespace
         }
@@ -1067,6 +1012,7 @@ resource "helm_release" "pl_compute" {
     kubernetes_secret.agent_token,
     kubernetes_secret.spark_object_store_credentials,
     kubernetes_secret.control_plane_ca,
+    kubernetes_secret.compute_issuer_jwks_ca,
     kubernetes_config_map.tool_gateway_ca,
     kubernetes_secret.image_pull,
   ]

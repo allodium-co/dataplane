@@ -45,8 +45,8 @@ tls = { secret_name = "lakehouse-tls" }
 # Catalog administrators hold the catalog:admin role, granted in the accounts
 # app. catalog_admin_group is deprecated and still honoured; leave it unset.
 
-# control_plane_endpoint, workspace_id, enrollment_token and the tenant identity
-# (jwt_issuer, jwt_audience, jwks_uri and optionally jwks_json) are NOT set here — they come from the allodium-<workspace>.auto.tfvars file you
+# control_plane_endpoint, workspace_id, enrollment_token and jwt_audience are
+# NOT set here — they come from the allodium-<workspace>.auto.tfvars file you
 # download from the accounts portal. Drop that file in this directory
 # unchanged; Terraform auto-loads every *.auto.tfvars file alongside this one.
 # See README.md.

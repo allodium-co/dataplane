@@ -340,7 +340,7 @@ verify-spark-connect-config:
 # ---------------------------------------------------------------------------
 verify-egress-lockdown:
 	@test -n "$(TENANT)" || { echo "usage: make verify-egress-lockdown TENANT=<name>" >&2; exit 1; }
-	@STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-egress-lockdown.sh "$(TENANT)"
+	@STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) ISSUER_NS=$(NS_ISSUER) bash scripts/verify-egress-lockdown.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-catalog-credentials — dev/prod-parity guard (af9z.22 + af9z.24).

@@ -4,8 +4,8 @@
 {{- $authz := $gw.authz | default dict }}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml }}
 {{- $ca := include "allodium-dataplane-compute.gateway.jwksCA" . | fromYaml }}
-{{- /* Where the verifier finds the projected CA bundle. */}}
-{{- $caDir := "/etc/authz/control-plane-ca" }}
+{{- /* Where the verifier finds the projected issuer private CA certificate. */}}
+{{- $caDir := "/etc/authz/issuer-jwks-ca" }}
 {{- $sync := include "allodium-dataplane-compute.gateway.identitySync" . | fromYaml }}
 {{- /* Where the verifier finds its Polaris identity-sync credential. */}}
 {{- $syncDir := "/etc/authz/polaris" }}
@@ -480,7 +480,7 @@ spec:
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
             {{- if $ca.name }}
-            - name: control-plane-ca
+            - name: issuer-jwks-ca
               mountPath: {{ $caDir }}
               readOnly: true
             {{- end }}
@@ -511,7 +511,7 @@ spec:
         # Only the configured key is projected, so nothing else in that
         # Secret reaches the pod. A directory mount with items rather than
         # subPath, so a rotated CA reaches running pods.
-        - name: control-plane-ca
+        - name: issuer-jwks-ca
           secret:
             secretName: {{ $ca.name }}
             items:

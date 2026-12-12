@@ -666,7 +666,6 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 		"name":      "spark-conf",
 		"configMap": map[string]any{"name": cmName},
 	}}
-	var initContainers []map[string]any
 	if auth.enabled {
 		containers = append(containers, e.buildScAuthProxyContainer(auth))
 		volumes = append(volumes, map[string]any{
@@ -677,8 +676,7 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 			},
 		})
 		if trust, ok := e.sparkJWKSCATrust(auth); ok {
-			volumes = append(volumes, trust.volumes...)
-			initContainers = append(initContainers, trust.initContainer)
+			volumes = append(volumes, trust.volume)
 		}
 	}
 
@@ -695,11 +693,11 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 			"selector": map[string]any{"matchLabels": selector},
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
-				"spec": domain.WithImagePullSecrets(withInitContainers(map[string]any{
+				"spec": domain.WithImagePullSecrets(map[string]any{
 					"serviceAccountName": e.cfg.SparkServiceAccount,
 					"containers":         containers,
 					"volumes":            volumes,
-				}, initContainers), e.cfg.ImagePullSecrets),
+				}, e.cfg.ImagePullSecrets),
 			},
 		},
 	}
@@ -762,5 +760,5 @@ func (e *Executor) sparkJWKSCATrust(auth sparkClusterAuth) (jwksCATrust, bool) {
 	if auth.spark.JWKSCAPath == "" || auth.jwksCA.name == "" {
 		return jwksCATrust{}, false
 	}
-	return auth.jwksCA.mergedTrust(e.sparkAuthProxyImage(), sparkJWKSCADir), true
+	return auth.jwksCA.directTrust(sparkJWKSCADir), true
 }
