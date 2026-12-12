@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,13 +41,14 @@ func TestMain_ConfigInvalid(t *testing.T) {
 }
 
 func TestWireUsage_OpenFails(t *testing.T) {
-	// A path inside a directory that doesn't exist fails bbolt's Open —
-	// exec is unused on this branch, so nil is safe to pass here.
 	cfg := Config{UsageBufferPath: filepath.Join(t.TempDir(), "missing-dir", "usage.db")}
 
-	drainer, closer := wireUsage(context.Background(), cfg, nil)
+	drainer, closer, check := wireUsage(context.Background(), cfg, nil)
 	if drainer != nil {
 		t.Errorf("drainer = %v, want nil", drainer)
+	}
+	if check != nil {
+		t.Errorf("check = %v, want nil", check)
 	}
 	if err := closer.Close(); err != nil {
 		t.Errorf("closer.Close() = %v, want nil (nopCloser)", err)
@@ -60,22 +62,73 @@ func TestWireSpecStore_Unconfigured(t *testing.T) {
 }
 
 func TestWireDesiredState_NoSpecStore(t *testing.T) {
-	applier, reporter := wireDesiredState(context.Background(), Config{}, nil, nil, nil)
+	applier, reporter, check := wireDesiredState(context.Background(), Config{}, nil, nil, nil)
 	if applier != nil {
 		t.Errorf("applier = %v, want nil", applier)
 	}
 	if reporter != nil {
 		t.Errorf("reporter = %v, want nil", reporter)
 	}
+	if check != nil {
+		t.Errorf("check = %v, want nil", check)
+	}
 }
 
-type fakeHealthChecker struct {
+type fakeHealthSource struct {
 	connected bool
+	metrics   string
 }
 
-func (f fakeHealthChecker) IsConnected() bool { return f.connected }
+func (f fakeHealthSource) IsConnected() bool { return f.connected }
+
+func (f fakeHealthSource) WriteMetrics(w io.Writer) { _, _ = io.WriteString(w, f.metrics) }
 
 func TestHealthzHandler(t *testing.T) {
+	tests := []struct {
+		name       string
+		checks     []LivenessCheck
+		wantStatus int
+		wantBody   string
+	}{
+		{name: "no checks reports OK", wantStatus: http.StatusOK},
+		{
+			name: "all loops alive reports OK",
+			checks: []LivenessCheck{
+				{Name: "reconciler", Alive: func() bool { return true }},
+				{Name: "usage-sampler", Alive: func() bool { return true }},
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			name: "stalled loop reports unavailable",
+			checks: []LivenessCheck{
+				{Name: "reconciler", Alive: func() bool { return true }},
+				{Name: "usage-sampler", Alive: func() bool { return false }},
+			},
+			wantStatus: http.StatusServiceUnavailable,
+			wantBody:   "usage-sampler stalled",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := healthzHandler(tt.checks)
+
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
+			rec := httptest.NewRecorder()
+			handler(rec, req)
+
+			if rec.Code != tt.wantStatus {
+				t.Errorf("status = %d, want %d", rec.Code, tt.wantStatus)
+			}
+			if tt.wantBody != "" && !strings.Contains(rec.Body.String(), tt.wantBody) {
+				t.Errorf("body = %q, want substring %q", rec.Body.String(), tt.wantBody)
+			}
+		})
+	}
+}
+
+func TestReadyzHandler(t *testing.T) {
 	tests := []struct {
 		name       string
 		connected  bool
@@ -87,9 +140,9 @@ func TestHealthzHandler(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			handler := healthzHandler(fakeHealthChecker{connected: tt.connected})
+			handler := readyzHandler(fakeHealthSource{connected: tt.connected})
 
-			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
+			req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil)
 			rec := httptest.NewRecorder()
 			handler(rec, req)
 
@@ -101,14 +154,43 @@ func TestHealthzHandler(t *testing.T) {
 }
 
 func TestNewHealthMux(t *testing.T) {
-	mux := newHealthMux(fakeHealthChecker{connected: true})
+	src := fakeHealthSource{
+		connected: false,
+		metrics:   "allodium_agent_control_plane_connected 0\n",
+	}
+	mux := NewHealthMux(src, LivenessCheck{Name: "reconciler", Alive: func() bool { return true }})
 
-	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
+	healthRec := httptest.NewRecorder()
+	mux.ServeHTTP(healthRec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil))
+	if healthRec.Code != http.StatusOK {
+		t.Errorf("/healthz status = %d, want %d", healthRec.Code, http.StatusOK)
+	}
 
-	if rec.Code != http.StatusOK {
-		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
+	readyRec := httptest.NewRecorder()
+	mux.ServeHTTP(readyRec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil))
+	if readyRec.Code != http.StatusServiceUnavailable {
+		t.Errorf("/readyz status = %d, want %d", readyRec.Code, http.StatusServiceUnavailable)
+	}
+
+	metricsRec := httptest.NewRecorder()
+	mux.ServeHTTP(metricsRec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
+	if metricsRec.Code != http.StatusOK {
+		t.Errorf("/metrics status = %d, want %d", metricsRec.Code, http.StatusOK)
+	}
+	if got := metricsRec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+		t.Errorf("/metrics Content-Type = %q, want text/plain", got)
+	}
+	if got := metricsRec.Body.String(); got != src.metrics {
+		t.Errorf("/metrics body = %q, want %q", got, src.metrics)
+	}
+}
+
+func TestCompactLivenessChecks(t *testing.T) {
+	a := &LivenessCheck{Name: "a", Alive: func() bool { return true }}
+	b := &LivenessCheck{Name: "b", Alive: func() bool { return false }}
+	got := compactLivenessChecks(nil, a, nil, b)
+	if len(got) != 2 || got[0].Name != "a" || got[1].Name != "b" {
+		t.Fatalf("compactLivenessChecks = %+v, want [a b]", got)
 	}
 }
 
@@ -150,16 +232,19 @@ func acceptOutsideCluster(t *testing.T, err error) {
 }
 
 func TestNewExecutor_GatewayOff(t *testing.T) {
-	_, xds, err := newExecutor(context.Background(), Config{})
+	_, xds, check, err := newExecutor(context.Background(), Config{})
 	acceptOutsideCluster(t, err)
 	if xds != nil {
 		t.Error("newExecutor started an xDS server with the gateway off")
+	}
+	if check != nil {
+		t.Error("newExecutor returned an xDS liveness check with the gateway off")
 	}
 }
 
 func TestNewExecutor_GatewayListenError(t *testing.T) {
 	cfg := Config{XDSPort: "not-a-port", Executor: executor.Config{GatewayDomain: "dp.example.com"}}
-	_, _, err := newExecutor(context.Background(), cfg)
+	_, _, _, err := newExecutor(context.Background(), cfg)
 	if err == nil || !strings.Contains(err.Error(), "xDS") {
 		t.Errorf("newExecutor err = %v, want an xDS listen error", err)
 	}
@@ -181,8 +266,11 @@ func TestNewExecutor_ServesXDSWhenGatewayOn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg := Config{XDSPort: port, Executor: executor.Config{GatewayDomain: "dp.example.com"}}
-	_, _, err := newExecutor(ctx, cfg)
+	_, _, check, err := newExecutor(ctx, cfg)
 	acceptOutsideCluster(t, err)
+	if check == nil || !check.Alive() {
+		t.Fatalf("xDS liveness check = %+v, want alive", check)
+	}
 
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", "127.0.0.1:"+port)
 	if err != nil {
@@ -202,10 +290,15 @@ func TestServeGatewayXDS_LogsServeError(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 	_ = lis.Close()
-	serveGatewayXDS(context.Background(), gatewayxds.New(slog.New(slog.NewTextHandler(io.Discard, nil))), lis)
+	alive := &atomic.Bool{}
+	alive.Store(true)
+	serveGatewayXDS(context.Background(), gatewayxds.New(slog.New(slog.NewTextHandler(io.Discard, nil))), lis, alive)
 
 	if !strings.Contains(buf.String(), "gateway xds server error") {
 		t.Errorf("log = %q, want the xDS server error", buf.String())
+	}
+	if alive.Load() {
+		t.Error("alive remained true after serve error")
 	}
 }
 
@@ -230,7 +323,7 @@ func TestReconcileOnRoutingChange_GatewayACKTriggers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg := Config{XDSPort: port, Executor: executor.Config{GatewayDomain: "dp.example.com"}}
-	_, xds, err := newExecutor(ctx, cfg)
+	_, xds, _, err := newExecutor(ctx, cfg)
 	acceptOutsideCluster(t, err)
 	triggered := make(chan struct{}, 4)
 	reconcileOnRoutingChange(xds, func() { triggered <- struct{}{} })
