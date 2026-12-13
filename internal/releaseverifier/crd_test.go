@@ -1,0 +1,358 @@
+package releaseverifier
+
+import (
+	"bytes"
+	"maps"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.yaml.in/yaml/v3"
+	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+const (
+	chartCRDPath = "../../charts/allodium-agent/crds/release.yaml"
+	tfCRDPath    = "../../terraform/modules/data-plane/modules/crds/crds/release.yaml"
+)
+
+type crdSchema struct {
+	Type       string                `yaml:"type"`
+	Enum       []string              `yaml:"enum"`
+	Required   []string              `yaml:"required"`
+	Properties map[string]*crdSchema `yaml:"properties"`
+	Items      *crdSchema            `yaml:"items"`
+}
+
+type crdPrinterColumn struct {
+	Name     string `yaml:"name"`
+	Type     string `yaml:"type"`
+	JSONPath string `yaml:"jsonPath"`
+}
+
+type crdVersion struct {
+	Name                     string             `yaml:"name"`
+	Served                   bool               `yaml:"served"`
+	Storage                  bool               `yaml:"storage"`
+	Subresources             map[string]any     `yaml:"subresources"`
+	AdditionalPrinterColumns []crdPrinterColumn `yaml:"additionalPrinterColumns"`
+	Schema                   struct {
+		OpenAPIV3Schema crdSchema `yaml:"openAPIV3Schema"`
+	} `yaml:"schema"`
+}
+
+type crdDocument struct {
+	APIVersion string `yaml:"apiVersion"`
+	Kind       string `yaml:"kind"`
+	Metadata   struct {
+		Name        string            `yaml:"name"`
+		Annotations map[string]string `yaml:"annotations"`
+	} `yaml:"metadata"`
+	Spec struct {
+		Group string `yaml:"group"`
+		Scope string `yaml:"scope"`
+		Names struct {
+			Plural     string   `yaml:"plural"`
+			Singular   string   `yaml:"singular"`
+			Kind       string   `yaml:"kind"`
+			ShortNames []string `yaml:"shortNames"`
+		} `yaml:"names"`
+		Versions []crdVersion `yaml:"versions"`
+	} `yaml:"spec"`
+}
+
+type objectSchema struct {
+	goType reflect.Type
+	schema *crdSchema
+	path   string
+}
+
+func loadReleaseCRD(t *testing.T) ([]byte, crdDocument) {
+	t.Helper()
+	raw, err := os.ReadFile(chartCRDPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", chartCRDPath, err)
+	}
+	var doc crdDocument
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", chartCRDPath, err)
+	}
+	if len(doc.Spec.Versions) != 1 {
+		t.Fatalf("versions len = %d, want 1", len(doc.Spec.Versions))
+	}
+	return raw, doc
+}
+
+func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	chartBytes, doc := loadReleaseCRD(t)
+	tfBytes, err := os.ReadFile(tfCRDPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", tfCRDPath, err)
+	}
+	if !bytes.Equal(chartBytes, tfBytes) {
+		t.Fatalf("%s and %s are not byte-identical", chartCRDPath, tfCRDPath)
+	}
+	if bytes.Contains(chartBytes, []byte("x-kubernetes-preserve-unknown-fields")) {
+		t.Fatal("release CRD must not use x-kubernetes-preserve-unknown-fields")
+	}
+
+	if doc.APIVersion != "apiextensions.k8s.io/v1" || doc.Kind != "CustomResourceDefinition" {
+		t.Errorf("GVK = %s %s, want apiextensions.k8s.io/v1 CustomResourceDefinition", doc.APIVersion, doc.Kind)
+	}
+	if doc.Metadata.Name != "releases.lakehouse.allodium.dev" {
+		t.Errorf("metadata.name = %q, want releases.lakehouse.allodium.dev", doc.Metadata.Name)
+	}
+	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
+		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
+	}
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "1" {
+		t.Errorf("schema-revision = %q, want 1", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	}
+	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
+		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
+	}
+	if doc.Spec.Names.Plural != ReleaseResource || doc.Spec.Names.Singular != "release" || doc.Spec.Names.Kind != ReleaseKind {
+		t.Errorf("names = %+v", doc.Spec.Names)
+	}
+	if !slices.Equal(doc.Spec.Names.ShortNames, []string{"rel"}) {
+		t.Errorf("shortNames = %v, want [rel]", doc.Spec.Names.ShortNames)
+	}
+
+	v := doc.Spec.Versions[0]
+	if v.Name != "v1alpha1" || !v.Served || !v.Storage {
+		t.Errorf("version = %s served=%v storage=%v", v.Name, v.Served, v.Storage)
+	}
+	if _, ok := v.Subresources["status"]; !ok {
+		t.Error("status subresource missing")
+	}
+	wantCols := []crdPrinterColumn{
+		{Name: "Version", Type: "string", JSONPath: ".status.version"},
+		{Name: "Phase", Type: "string", JSONPath: ".status.phase"},
+		{Name: "Kind", Type: "string", JSONPath: ".status.kind"},
+		{Name: "Reason", Type: "string", JSONPath: ".status.reason"},
+		{Name: "Drifted", Type: "integer", JSONPath: ".status.drift.driftedCount"},
+		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
+	}
+	if !slices.Equal(v.AdditionalPrinterColumns, wantCols) {
+		t.Errorf("additionalPrinterColumns = %+v, want %+v", v.AdditionalPrinterColumns, wantCols)
+	}
+}
+
+func jsonFieldInfo(f reflect.StructField) (string, bool, bool) {
+	tag := f.Tag.Get("json")
+	name, opts, _ := strings.Cut(tag, ",")
+	if !f.IsExported() || tag == "-" {
+		return "", false, false
+	}
+	if name == "" {
+		name = f.Name
+	}
+	return name, mayBeOmitted(f.Type, strings.Split(opts, ",")), true
+}
+
+func mayBeOmitted(t reflect.Type, opts []string) bool {
+	if slices.Contains(opts, "omitempty") || slices.Contains(opts, "omitzero") {
+		return true
+	}
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface:
+		return true
+	}
+	return false
+}
+
+func structJSONFields(t reflect.Type) map[string]bool {
+	out := map[string]bool{}
+	for f := range t.Fields() {
+		if name, omit, ok := jsonFieldInfo(f); ok {
+			out[name] = omit
+		}
+	}
+	return out
+}
+
+func derefType(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t
+}
+
+func walkObjectSchemas(o objectSchema) []objectSchema {
+	out := []objectSchema{o}
+	for f := range o.goType.Fields() {
+		name, _, ok := jsonFieldInfo(f)
+		prop := o.schema.Properties[name]
+		if !ok || prop == nil {
+			continue
+		}
+		ft, p := derefType(f.Type), o.path+"."+name
+		if ft.Kind() == reflect.Slice {
+			ft, prop, p = derefType(ft.Elem()), prop.Items, p+"[]"
+		}
+		if ft.Kind() == reflect.Struct && prop != nil {
+			out = append(out, walkObjectSchemas(objectSchema{goType: ft, schema: prop, path: p})...)
+		}
+	}
+	return out
+}
+
+func diffObjectSchema(o objectSchema) []string {
+	fields := structJSONFields(o.goType)
+	var errs []string
+	for _, name := range slices.Sorted(maps.Keys(fields)) {
+		if _, exists := o.schema.Properties[name]; !exists {
+			errs = append(errs, o.goType.String()+"."+name+": missing from CRD "+o.path+".properties")
+		}
+		if !fields[name] && !slices.Contains(o.schema.Required, name) {
+			errs = append(errs, o.goType.String()+"."+name+": always written, not in CRD "+o.path+".required")
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(o.schema.Properties)) {
+		if _, exists := fields[name]; !exists {
+			errs = append(errs, o.path+"."+name+": present in CRD properties, missing from "+o.goType.String())
+		}
+	}
+	for _, name := range o.schema.Required {
+		omit, ok := fields[name]
+		if !ok {
+			errs = append(errs, o.path+"."+name+": in CRD required, not a JSON field of "+o.goType.String())
+		} else if omit {
+			errs = append(errs, o.path+"."+name+": omittable in "+o.goType.String()+" but in CRD required")
+		}
+	}
+	return errs
+}
+
+func TestReleaseCRDSchemaMatchesGoTypes(t *testing.T) {
+	t.Parallel()
+
+	_, doc := loadReleaseCRD(t)
+	root := doc.Spec.Versions[0].Schema.OpenAPIV3Schema
+
+	specSchema := root.Properties["spec"]
+	statusSchema := root.Properties["status"]
+	if specSchema == nil || statusSchema == nil {
+		t.Fatal("CRD root schema missing spec or status")
+	}
+
+	objs := append(
+		walkObjectSchemas(objectSchema{goType: reflect.TypeFor[ReleaseSpec](), schema: specSchema, path: ".spec"}),
+		walkObjectSchemas(objectSchema{goType: reflect.TypeFor[ReleaseStatus](), schema: statusSchema, path: ".status"})...,
+	)
+
+	var paths []string
+	for _, o := range objs {
+		paths = append(paths, o.path)
+		for _, e := range diffObjectSchema(o) {
+			t.Error(e)
+		}
+	}
+
+	wantPaths := []string{
+		".spec",
+		".status",
+		".status.warnings[]",
+		".status.hold",
+		".status.checks[]",
+		".status.requirements",
+		".status.plan",
+		".status.plan.steps[]",
+		".status.plan.migrations[]",
+		".status.diff",
+		".status.diff.objects[]",
+		".status.diff.objects[].changes[]",
+		".status.drift",
+		".status.drift.objects[]",
+		".status.drift.objects[].changes[]",
+	}
+	for _, want := range wantPaths {
+		if !slices.Contains(paths, want) {
+			t.Errorf("schema walk missed %s; walked %v", want, paths)
+		}
+	}
+
+	assertEnum(t, ".status.phase", statusSchema.Properties["phase"].Enum, []string{
+		string(PhaseAvailable),
+		string(PhaseRefused),
+		string(PhaseStale),
+		string(PhaseBlocked),
+	})
+	assertEnum(t, ".status.checks[].status", statusSchema.Properties["checks"].Items.Properties["status"].Enum, []string{
+		string(CheckPassed),
+		string(CheckFailed),
+		string(CheckWarn),
+		string(CheckSkipped),
+	})
+	wantActions := []string{string(DiffActionCreate), string(DiffActionUpdate), string(DiffActionUnchanged)}
+	wantAdoptions := []string{string(AdoptionNew), string(AdoptionAdoptable), string(AdoptionDrifted), string(AdoptionManaged)}
+	for _, parent := range []string{"diff", "drift"} {
+		objProps := statusSchema.Properties[parent].Properties["objects"].Items.Properties
+		assertEnum(t, ".status."+parent+".objects[].action", objProps["action"].Enum, wantActions)
+		assertEnum(t, ".status."+parent+".objects[].adoption", objProps["adoption"].Enum, wantAdoptions)
+	}
+}
+
+func assertEnum(t *testing.T, path string, got, want []string) {
+	t.Helper()
+	if !slices.Equal(got, want) {
+		t.Errorf("%s enum = %v, want %v", path, got, want)
+	}
+}
+
+func TestReleaseAndFeedObjectNames(t *testing.T) {
+	t.Parallel()
+
+	releaseCases := []struct {
+		in   string
+		want string
+	}{
+		{"2026.12.13", "release-2026.12.13"},
+		{"v1.2.3-rc.1", "release-v1.2.3-rc.1"},
+		{"V1.2.3+Build_4/alpha", "release-v1.2.3-build-4-alpha"},
+		{"..1.2--", "release-1.2"},
+		{"", "release-unknown"},
+		{"---...___", "release-unknown"},
+	}
+	for _, tc := range releaseCases {
+		got := ReleaseObjectName(tc.in)
+		if got != tc.want {
+			t.Errorf("ReleaseObjectName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if errs := validation.IsDNS1123Subdomain(got); len(errs) > 0 {
+			t.Errorf("ReleaseObjectName(%q) = %q invalid DNS-1123 subdomain: %v", tc.in, got, errs)
+		}
+	}
+
+	feedCases := []struct {
+		in   string
+		want string
+	}{
+		{"stable", "feed-stable"},
+		{"Canary_Fast", "feed-canary-fast"},
+		{"", "feed-unknown"},
+		{"...", "feed-unknown"},
+	}
+	for _, tc := range feedCases {
+		got := FeedStatusObjectName(tc.in)
+		if got != tc.want {
+			t.Errorf("FeedStatusObjectName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if errs := validation.IsDNS1123Subdomain(got); len(errs) > 0 {
+			t.Errorf("FeedStatusObjectName(%q) = %q invalid DNS-1123 subdomain: %v", tc.in, got, errs)
+		}
+	}
+
+	longInput := strings.Repeat("a", 244) + "---" + strings.Repeat("b", 20)
+	gotLong := ReleaseObjectName(longInput)
+	if len(gotLong) > maxDNS1123SubdomainLen {
+		t.Errorf("long name len = %d, want <= %d", len(gotLong), maxDNS1123SubdomainLen)
+	}
+	if errs := validation.IsDNS1123Subdomain(gotLong); len(errs) > 0 {
+		t.Errorf("long name %q invalid DNS-1123 subdomain: %v", gotLong, errs)
+	}
+}

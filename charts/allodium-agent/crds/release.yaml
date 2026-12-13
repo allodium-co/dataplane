@@ -1,0 +1,405 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: releases.lakehouse.allodium.dev
+  annotations:
+    # Helm installs this CRD on first install only and never upgrades it. An
+    # upgrade applies it through the data-plane Terraform module's
+    # modules/crds submodule, which ships an identical copy, or with
+    # `kubectl apply --server-side`. The schema revision increases whenever
+    # this CRD changes.
+    "helm.sh/resource-policy": keep
+    lakehouse.allodium.dev/schema-revision: "1"
+spec:
+  group: lakehouse.allodium.dev
+  scope: Namespaced
+  names:
+    plural: releases
+    singular: release
+    kind: Release
+    shortNames: [rel]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Version
+          type: string
+          jsonPath: .status.version
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Kind
+          type: string
+          jsonPath: .status.kind
+        - name: Reason
+          type: string
+          jsonPath: .status.reason
+        - name: Drifted
+          type: integer
+          jsonPath: .status.drift.driftedCount
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        # Structural schema matching internal/releaseverifier ReleaseSpec and
+        # ReleaseStatus JSON tags 1-to-1 so the API server never prunes fields.
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [channel]
+              description: Release identity observed by the release verifier for a release channel.
+              properties:
+                channel:
+                  type: string
+                  description: Release channel name (e.g. stable).
+                version:
+                  type: string
+                  description: Release version string from the verified manifest.
+                sequence:
+                  type: integer
+                  format: int64
+                  description: Monotonic release sequence number.
+                digest:
+                  type: string
+                  description: Content digest of the release manifest.
+            status:
+              type: object
+              required: [phase, verified, stale]
+              description: Verification, compatibility, diff, and drift status reported by the release verifier.
+              properties:
+                phase:
+                  type: string
+                  enum: [Available, Refused, Stale, Blocked]
+                  description: Overall release verification outcome.
+                verified:
+                  type: boolean
+                  description: Whether cryptographic and policy verification succeeded.
+                stale:
+                  type: boolean
+                  description: Whether TUF timestamp metadata is past its freshness window.
+                version:
+                  type: string
+                  description: Verified release version.
+                sequence:
+                  type: integer
+                  format: int64
+                  description: Monotonic release sequence number.
+                channel:
+                  type: string
+                  description: Release channel from which this release was evaluated.
+                kind:
+                  type: string
+                  description: Effective release classification computed by the verifier.
+                declaredKind:
+                  type: string
+                  description: Release classification declared in the release manifest.
+                digest:
+                  type: string
+                  description: Verified content digest of the release manifest.
+                rootVersion:
+                  type: integer
+                  format: int64
+                  description: Verified TUF root metadata version.
+                rootFingerprint:
+                  type: string
+                  description: Fingerprint of the verified TUF root metadata.
+                reason:
+                  type: string
+                  description: Machine-readable reason code when refused, stale, or blocked.
+                message:
+                  type: string
+                  description: Human-readable summary of the verification outcome.
+                firstVerifiedAt:
+                  type: string
+                  format: date-time
+                  description: RFC3339 timestamp when this release digest was first verified.
+                lastCheckedAt:
+                  type: string
+                  format: date-time
+                  description: RFC3339 timestamp of the most recent verification check.
+                timestampExpiresAt:
+                  type: string
+                  format: date-time
+                  description: RFC3339 expiry timestamp of the verified TUF timestamp metadata.
+                warnings:
+                  type: array
+                  description: Non-fatal verification warnings.
+                  items:
+                    type: object
+                    required: [reason]
+                    properties:
+                      reason:
+                        type: string
+                        description: Machine-readable warning reason code.
+                      detail:
+                        type: string
+                        description: Human-readable warning detail.
+                hold:
+                  type: object
+                  required: [digest, reason, issuedAt, expires]
+                  description: Active release hold preventing rollout of this digest.
+                  properties:
+                    digest:
+                      type: string
+                      description: Held release manifest digest.
+                    reason:
+                      type: string
+                      description: Operator-provided hold reason.
+                    issuedAt:
+                      type: string
+                      format: date-time
+                      description: RFC3339 timestamp when the hold was issued.
+                    expires:
+                      type: string
+                      format: date-time
+                      description: RFC3339 timestamp when the hold expires.
+                checks:
+                  type: array
+                  description: Individual verification check outcomes.
+                  items:
+                    type: object
+                    required: [name, status]
+                    properties:
+                      name:
+                        type: string
+                        description: Check identifier.
+                      status:
+                        type: string
+                        enum: [passed, failed, warn, skipped]
+                        description: Outcome of the check.
+                      reason:
+                        type: string
+                        description: Machine-readable reason code when failed, warned, or skipped.
+                      detail:
+                        type: string
+                        description: Human-readable check detail.
+                requirements:
+                  type: object
+                  required: [met]
+                  description: Cluster and component prerequisite evaluation for this release.
+                  properties:
+                    met:
+                      type: boolean
+                      description: Whether all release requirements are satisfied.
+                    updater:
+                      type: integer
+                      description: Minimum required release updater schema/capability level.
+                    module:
+                      type: string
+                      description: Minimum required Terraform data-plane module version.
+                    crdRevision:
+                      type: integer
+                      description: Minimum required CRD schema revision.
+                    configSchema:
+                      type: integer
+                      description: Required configuration schema version.
+                    kubernetes:
+                      type: string
+                      description: Required Kubernetes version constraint.
+                    upgradeFromSequence:
+                      type: integer
+                      format: int64
+                      description: Minimum installed sequence required to upgrade directly to this release.
+                    blockedBy:
+                      type: array
+                      description: Unmet requirement descriptions blocking upgrade.
+                      items:
+                        type: string
+                plan:
+                  type: object
+                  description: Planned rollout steps and migrations declared for this release.
+                  properties:
+                    disruption:
+                      type: string
+                      description: Expected disruption level for applying this release.
+                    steps:
+                      type: array
+                      description: Ordered rollout steps.
+                      items:
+                        type: object
+                        required: [name, kind, component]
+                        properties:
+                          name:
+                            type: string
+                            description: Step identifier.
+                          kind:
+                            type: string
+                            description: Step action kind.
+                          component:
+                            type: string
+                            description: Target platform component.
+                          job:
+                            type: string
+                            description: Associated Kubernetes Job name when applicable.
+                          timeoutSeconds:
+                            type: integer
+                            description: Step timeout in seconds.
+                    migrations:
+                      type: array
+                      description: Database or state migrations included in this release.
+                      items:
+                        type: object
+                        required: [id, component, job, class]
+                        properties:
+                          id:
+                            type: string
+                            description: Unique migration identifier.
+                          component:
+                            type: string
+                            description: Component owning the migration.
+                          database:
+                            type: string
+                            description: Target database identifier.
+                          job:
+                            type: string
+                            description: Kubernetes Job name executing the migration.
+                          class:
+                            type: string
+                            description: Migration safety classification.
+                          requiresFromVersion:
+                            type: string
+                            description: Minimum source version required before running this migration.
+                diff:
+                  type: object
+                  required: [renderedCount, createdCount, modifiedCount, unchangedCount, adoptableCount, driftedCount]
+                  description: Dry-run diff between rendered manifests for this release and live cluster objects.
+                  properties:
+                    renderedCount:
+                      type: integer
+                      description: Total rendered Kubernetes objects compared.
+                    createdCount:
+                      type: integer
+                      description: Objects absent from the cluster that would be created.
+                    modifiedCount:
+                      type: integer
+                      description: Existing objects that differ from the rendered desired state.
+                    unchangedCount:
+                      type: integer
+                      description: Existing objects matching the rendered desired state.
+                    adoptableCount:
+                      type: integer
+                      description: Existing unmanaged objects eligible for adoption.
+                    driftedCount:
+                      type: integer
+                      description: Managed objects whose live state has drifted.
+                    objects:
+                      type: array
+                      description: Per-object diff entries.
+                      items:
+                        type: object
+                        required: [apiVersion, kind, name, action, adoption]
+                        properties:
+                          component:
+                            type: string
+                            description: Platform component owning the object.
+                          apiVersion:
+                            type: string
+                            description: Kubernetes API version of the object.
+                          kind:
+                            type: string
+                            description: Kubernetes Kind of the object.
+                          namespace:
+                            type: string
+                            description: Namespace of the object when namespaced.
+                          name:
+                            type: string
+                            description: Object name.
+                          action:
+                            type: string
+                            enum: [create, update, unchanged]
+                            description: Action required to converge live state to desired state.
+                          adoption:
+                            type: string
+                            enum: [new, adoptable, drifted, managed]
+                            description: Ownership and drift classification of the live object.
+                          helmRelease:
+                            type: string
+                            description: Helm release annotation observed on the live object.
+                          changes:
+                            type: array
+                            description: Field-level differences between live and desired state.
+                            items:
+                              type: object
+                              required: [path]
+                              properties:
+                                path:
+                                  type: string
+                                  description: Field path of the difference.
+                                live:
+                                  type: string
+                                  description: Summary of the live value.
+                                desired:
+                                  type: string
+                                  description: Summary of the desired value.
+                drift:
+                  type: object
+                  required: [drifted, driftedCount, adoptableCount]
+                  description: Drift summary comparing live cluster objects against the currently installed release version.
+                  properties:
+                    drifted:
+                      type: boolean
+                      description: Whether any managed object has drifted from the installed release.
+                    driftedCount:
+                      type: integer
+                      description: Count of drifted objects.
+                    adoptableCount:
+                      type: integer
+                      description: Count of adoptable unmanaged objects.
+                    checkedVersion:
+                      type: string
+                      description: Installed release version used as the drift baseline.
+                    objects:
+                      type: array
+                      description: Per-object drift entries.
+                      items:
+                        type: object
+                        required: [apiVersion, kind, name, action, adoption]
+                        properties:
+                          component:
+                            type: string
+                            description: Platform component owning the object.
+                          apiVersion:
+                            type: string
+                            description: Kubernetes API version of the object.
+                          kind:
+                            type: string
+                            description: Kubernetes Kind of the object.
+                          namespace:
+                            type: string
+                            description: Namespace of the object when namespaced.
+                          name:
+                            type: string
+                            description: Object name.
+                          action:
+                            type: string
+                            enum: [create, update, unchanged]
+                            description: Action required to converge live state to desired state.
+                          adoption:
+                            type: string
+                            enum: [new, adoptable, drifted, managed]
+                            description: Ownership and drift classification of the live object.
+                          helmRelease:
+                            type: string
+                            description: Helm release annotation observed on the live object.
+                          changes:
+                            type: array
+                            description: Field-level differences between live and desired state.
+                            items:
+                              type: object
+                              required: [path]
+                              properties:
+                                path:
+                                  type: string
+                                  description: Field path of the difference.
+                                live:
+                                  type: string
+                                  description: Summary of the live value.
+                                desired:
+                                  type: string
+                                  description: Summary of the desired value.

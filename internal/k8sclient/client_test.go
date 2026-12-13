@@ -2,6 +2,7 @@ package k8sclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -94,9 +95,12 @@ func TestNewFromFiles(t *testing.T) {
 			t.Fatalf("write ca: %v", err)
 		}
 
-		c, err := newFromFiles(srv.URL, tokenPath, caPath)
+		c, err := NewFromFiles(srv.URL, tokenPath, caPath)
 		if err != nil {
-			t.Fatalf("newFromFiles: %v", err)
+			t.Fatalf("NewFromFiles: %v", err)
+		}
+		if tr, ok := c.httpClient.Transport.(*http.Transport); !ok || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("TLS MinVersion = %v, want TLS 1.2", c.httpClient.Transport)
 		}
 		if c.httpClient.Timeout != 15*time.Second {
 			t.Errorf("httpClient.Timeout = %v, want 15s", c.httpClient.Timeout)

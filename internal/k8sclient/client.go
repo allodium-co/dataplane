@@ -43,6 +43,10 @@ func New() (*Client, error) {
 	return newFromFiles("https://kubernetes.default.svc", serviceAccountTokenPath, serviceAccountCAPath)
 }
 
+func NewFromFiles(baseURL, tokenPath, caPath string) (*Client, error) {
+	return newFromFiles(baseURL, tokenPath, caPath)
+}
+
 // newFromFiles builds a Client from a base URL and the on-disk token/CA
 // paths. New() calls this with the real in-cluster mount paths; tests call it
 // with temp files so the service-account-reading behaviour stays covered
@@ -60,7 +64,7 @@ func newFromFiles(baseURL, tokenPath, caPath string) (*Client, error) {
 	pool.AppendCertsFromPEM(caBytes)
 
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: pool},
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 	}
 	return &Client{
 		baseURL: baseURL,

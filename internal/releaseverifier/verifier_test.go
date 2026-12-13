@@ -1,0 +1,921 @@
+package releaseverifier
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
+	"github.com/sigstore/sigstore/pkg/signature"
+	"github.com/theupdateframework/go-tuf/v2/metadata"
+	sigsumcrypto "sigsum.org/sigsum-go/pkg/crypto"
+	"sigsum.org/sigsum-go/pkg/merkle"
+	"sigsum.org/sigsum-go/pkg/proof"
+	sigsumtypes "sigsum.org/sigsum-go/pkg/types"
+)
+
+type testKey struct {
+	signer signature.Signer
+	tufKey *metadata.Key
+}
+
+type testSigsum struct {
+	submitPub    sigsumcrypto.PublicKey
+	submitSigner sigsumcrypto.Signer
+	logPub       sigsumcrypto.PublicKey
+	logSigner    sigsumcrypto.Signer
+	witnessPub   sigsumcrypto.PublicKey
+	witnessSign  sigsumcrypto.Signer
+}
+
+type testFeedRepo struct {
+	t           *testing.T
+	now         time.Time
+	rootKeys    []testKey
+	targetKeys  []testKey
+	snapKey     testKey
+	tsKey       testKey
+	sigsum      testSigsum
+	snapVersion int64
+	tsVersion   int64
+	tgtVersion  int64
+	pinnedRoot  []byte
+	files       map[string][]byte
+	targets     map[string]*metadata.TargetFiles
+}
+
+func makeTestECDSAKey(t *testing.T) testKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := signature.LoadECDSASigner(priv, crypto.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tufKey, err := metadata.KeyFromPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testKey{signer: signer, tufKey: tufKey}
+}
+
+func makeTestEd25519Key(t *testing.T) testKey {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := signature.LoadED25519Signer(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tufKey, err := metadata.KeyFromPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testKey{signer: signer, tufKey: tufKey}
+}
+
+func makeTestSigsum(t *testing.T) testSigsum {
+	t.Helper()
+	sp, ss, err := sigsumcrypto.NewKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lp, ls, err := sigsumcrypto.NewKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wp, ws, err := sigsumcrypto.NewKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return testSigsum{
+		submitPub:    sp,
+		submitSigner: ss,
+		logPub:       lp,
+		logSigner:    ls,
+		witnessPub:   wp,
+		witnessSign:  ws,
+	}
+}
+
+func (s testSigsum) config(mode releasetrust.LogProofMode) releasetrust.SigsumConfig {
+	return releasetrust.SigsumConfig{
+		Mode:       mode,
+		Policy:     fmt.Sprintf("log %x\nwitness w1 %x\nquorum w1\n", s.logPub[:], s.witnessPub[:]),
+		SubmitKeys: []string{fmt.Sprintf("%x", s.submitPub[:])},
+	}
+}
+
+func (s testSigsum) prove(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	msg := sigsumcrypto.HashBytes(raw)
+	checksum := sigsumcrypto.HashBytes(msg[:])
+	sig, err := sigsumtypes.SignLeafChecksum(s.submitSigner, &checksum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := sigsumtypes.Leaf{Checksum: checksum, Signature: sig, KeyHash: s.submitPub.Hash()}
+	sibling := sigsumcrypto.HashBytes([]byte("test-sibling"))
+	lh := leaf.ToHash()
+	rootHash := merkle.HashInteriorNode(&sibling, &lh)
+	th := sigsumtypes.TreeHead{Size: 2, RootHash: rootHash}
+	sth, err := th.Sign(s.logSigner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, err := th.Cosign(s.witnessSign, sigsumtypes.SigsumCheckpointOrigin(&s.logPub), 1797163200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := proof.SigsumProof{
+		LogKeyHash: s.logPub.Hash(),
+		Leaf:       proof.NewShortLeaf(&leaf),
+		TreeHead: sigsumtypes.CosignedTreeHead{
+			SignedTreeHead: sth,
+			Cosignatures:   map[sigsumcrypto.Hash]sigsumtypes.Cosignature{s.witnessPub.Hash(): cs},
+		},
+		Inclusion: sigsumtypes.InclusionProof{LeafIndex: 1, Path: []sigsumcrypto.Hash{sibling}},
+	}
+	var buf bytes.Buffer
+	if err := sp.ToASCII(&buf); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func newTestFeedRepo(t *testing.T, now time.Time) *testFeedRepo {
+	return newTestFeedRepoWithMode(t, now, releasetrust.LogProofRequired)
+}
+
+func newTestFeedRepoWithMode(t *testing.T, now time.Time, mode releasetrust.LogProofMode) *testFeedRepo {
+	t.Helper()
+	r := &testFeedRepo{
+		t:          t,
+		now:        now.UTC().Truncate(time.Second),
+		rootKeys:   []testKey{makeTestECDSAKey(t), makeTestECDSAKey(t), makeTestECDSAKey(t)},
+		targetKeys: []testKey{makeTestECDSAKey(t), makeTestECDSAKey(t), makeTestECDSAKey(t)},
+		snapKey:    makeTestEd25519Key(t),
+		tsKey:      makeTestEd25519Key(t),
+		sigsum:     makeTestSigsum(t),
+		files:      make(map[string][]byte),
+		targets:    make(map[string]*metadata.TargetFiles),
+	}
+	r.writeRoot(1, r.now.Add(365*24*time.Hour), mode)
+	r.pinnedRoot = append([]byte(nil), r.files["metadata/1.root.json"]...)
+	r.writeRevocations(release.RevocationList{
+		Schema:  release.CurrentSchemaVersion,
+		Version: 1,
+		Expires: r.now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
+		Revoked: []release.Revocation{},
+	})
+	return r
+}
+
+func (r *testFeedRepo) writeRoot(version int64, exp time.Time, mode releasetrust.LogProofMode) {
+	r.t.Helper()
+	root := metadata.Root(exp)
+	root.Signed.Version = version
+	root.Signed.ConsistentSnapshot = true
+	for _, k := range r.rootKeys {
+		if err := root.Signed.AddKey(k.tufKey, metadata.ROOT); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	root.Signed.Roles[metadata.ROOT].Threshold = 2
+	for _, k := range r.targetKeys {
+		if err := root.Signed.AddKey(k.tufKey, metadata.TARGETS); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	root.Signed.Roles[metadata.TARGETS].Threshold = 2
+	if err := root.Signed.AddKey(r.snapKey.tufKey, metadata.SNAPSHOT); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := root.Signed.AddKey(r.tsKey.tufKey, metadata.TIMESTAMP); err != nil {
+		r.t.Fatal(err)
+	}
+	root.Signed.UnrecognizedFields = map[string]any{releasetrust.RootSigsumExtensionKey: r.sigsum.config(mode)}
+	for _, k := range r.rootKeys[:2] {
+		if _, err := root.Sign(k.signer); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	raw, err := root.ToBytes(false)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files[fmt.Sprintf("metadata/%d.root.json", version)] = raw
+}
+
+func (r *testFeedRepo) writeRevocations(rl release.RevocationList) {
+	r.t.Helper()
+	raw, err := releasetrust.SignRevocationList(rl, r.rootKeys[0].signer, r.rootKeys[1].signer)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files[releasetrust.RevocationsPath] = raw
+}
+
+func (r *testFeedRepo) writeHold(d release.Digest, reason string) {
+	r.t.Helper()
+	h := releasetrust.Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   d,
+		Reason:   reason,
+		IssuedAt: r.now.Add(-time.Hour).Format(time.RFC3339),
+		Expires:  r.now.Add(24 * time.Hour).Format(time.RFC3339),
+	}
+	raw, err := releasetrust.SignHold(h, r.targetKeys[0].signer)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	p, err := releasetrust.HoldPath(d)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files[p] = raw
+}
+
+func (r *testFeedRepo) publish(m release.Manifest, includeProof bool, targetSigners []testKey) release.Target {
+	r.t.Helper()
+	raw, err := json.Marshal(m)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	tgt, err := release.WrapTarget(raw)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	proofPath, err := release.SigsumProofPath(m.Channel, m.Version)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if includeProof {
+		tgt.Custom.SigsumProof = proofPath
+		r.files["targets/"+proofPath] = r.sigsum.prove(r.t, raw)
+	}
+	customBytes, err := json.Marshal(tgt.Custom)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	rawCustom := json.RawMessage(customBytes)
+	hBytes, err := hex.DecodeString(tgt.Hashes[release.HashSHA256])
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.targets[tgt.Path] = &metadata.TargetFiles{
+		Length: tgt.Length,
+		Hashes: metadata.Hashes{release.HashSHA256: hBytes},
+		Custom: &rawCustom,
+	}
+	idx := strings.LastIndex(tgt.Path, "/")
+	remote := tgt.Path[:idx+1] + tgt.Hashes[release.HashSHA256] + "." + tgt.Path[idx+1:]
+	r.files["targets/"+remote] = raw
+	r.resignOnline(targetSigners, r.now.Add(24*time.Hour))
+	return tgt
+}
+
+func (r *testFeedRepo) resignOnline(targetSigners []testKey, tsExp time.Time) {
+	r.t.Helper()
+	r.tgtVersion++
+	tgts := metadata.Targets(r.now.Add(180 * 24 * time.Hour))
+	tgts.Signed.Version = r.tgtVersion
+	for p, tf := range r.targets {
+		tgts.Signed.Targets[p] = tf
+	}
+	for _, k := range targetSigners {
+		if _, err := tgts.Sign(k.signer); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	tgtRaw, err := tgts.ToBytes(false)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files[fmt.Sprintf("metadata/%d.targets.json", r.tgtVersion)] = tgtRaw
+
+	r.snapVersion++
+	snap := metadata.Snapshot(r.now.Add(30 * 24 * time.Hour))
+	snap.Signed.Version = r.snapVersion
+	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
+	if _, err := snap.Sign(r.snapKey.signer); err != nil {
+		r.t.Fatal(err)
+	}
+	snapRaw, err := snap.ToBytes(false)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files[fmt.Sprintf("metadata/%d.snapshot.json", r.snapVersion)] = snapRaw
+	r.writeTimestamp(tsExp)
+}
+
+func (r *testFeedRepo) writeTimestamp(exp time.Time) {
+	r.t.Helper()
+	r.tsVersion++
+	ts := metadata.Timestamp(exp)
+	ts.Signed.Version = r.tsVersion
+	ts.Signed.Meta["snapshot.json"] = metadata.MetaFile(r.snapVersion)
+	if _, err := ts.Sign(r.tsKey.signer); err != nil {
+		r.t.Fatal(err)
+	}
+	tsRaw, err := ts.ToBytes(false)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files["metadata/timestamp.json"] = tsRaw
+}
+
+func (r *testFeedRepo) fsRepo() releasetrust.Repository {
+	m := make(fstest.MapFS, len(r.files))
+	for k, v := range r.files {
+		m[k] = &fstest.MapFile{Data: append([]byte(nil), v...)}
+	}
+	return releasetrust.NewFSRepository(m)
+}
+
+func (r *testFeedRepo) writeToDir(dir string) {
+	r.t.Helper()
+	for rel, data := range r.files {
+		dst := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+			r.t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, 0o600); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+}
+
+func sampleManifest(version string, seq int64, chart *release.Chart) release.Manifest {
+	return release.Manifest{
+		Schema:     release.CurrentSchemaVersion,
+		Version:    version,
+		Sequence:   seq,
+		Channel:    release.ChannelStable,
+		Kind:       release.KindFeature,
+		Disruption: release.DisruptionNone,
+		Source:     release.Source{Repo: "allodium-co/dataplane", Tag: "v" + version, Commit: strings.Repeat("a", 40)},
+		Requires:   release.Requirements{Updater: 1},
+		Components: []release.Component{{
+			Name:      "agent",
+			Module:    release.ModuleBase,
+			Namespace: "allodium-platform",
+			Chart:     chart,
+			Images: []release.Image{{
+				Name:   "allodium-agent",
+				Digest: release.Digest("sha256:" + strings.Repeat("1", 64)),
+				Origin: release.OriginFirstParty,
+			}},
+		}},
+		Steps: []release.Step{{
+			Name:           "apply-agent",
+			Kind:           release.StepApply,
+			Component:      "agent",
+			TimeoutSeconds: 120,
+		}},
+	}
+}
+
+type memReleaseStore struct {
+	mu        sync.Mutex
+	items     map[string]Release
+	listErr   error
+	upsertErr error
+}
+
+func newMemReleaseStore() *memReleaseStore {
+	return &memReleaseStore{items: make(map[string]Release)}
+}
+
+func (s *memReleaseStore) Get(_ context.Context, name string) (Release, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rel, ok := s.items[name]
+	return rel, ok, nil
+}
+
+func (s *memReleaseStore) List(_ context.Context) ([]Release, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	out := make([]Release, 0, len(s.items))
+	for _, rel := range s.items {
+		out = append(out, rel)
+	}
+	return out, nil
+}
+
+func (s *memReleaseStore) Upsert(_ context.Context, rel Release) (Release, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.upsertErr != nil {
+		return Release{}, s.upsertErr
+	}
+	if existing, ok := s.items[rel.Metadata.Name]; ok {
+		rel.Status.FirstVerifiedAt = preserveFirstVerifiedAt(existing.Status, rel.Status)
+	}
+	s.items[rel.Metadata.Name] = rel
+	return rel, nil
+}
+
+func (s *memReleaseStore) Delete(_ context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.items, name)
+	return nil
+}
+
+type recordedEvent struct {
+	eventType   string
+	reason      string
+	releaseName string
+	message     string
+}
+
+type memEventRecorder struct {
+	mu     sync.Mutex
+	events []recordedEvent
+}
+
+func (r *memEventRecorder) Record(_ context.Context, eventType, reason, releaseName, message string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, recordedEvent{
+		eventType:   eventType,
+		reason:      reason,
+		releaseName: releaseName,
+		message:     message,
+	})
+	return nil
+}
+
+func TestNewVerifierValidation(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable}, nil, nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for nil repo")
+	}
+	if _, err := NewVerifier(Config{Channel: release.ChannelStable}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for empty pinned root")
+	}
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: "invalid"}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for invalid channel")
+	}
+}
+
+func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	chartRaw, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.0.0", standardChartFiles("allodium-agent", "1.0.0"))
+	feed.files["charts/allodium-agent-1.0.0.tgz"] = chartRaw
+	manifest := sampleManifest("1.0.0", 1, &chartMeta)
+	feed.publish(manifest, true, feed.targetKeys[:2])
+
+	store := newMemReleaseStore()
+	_, _ = store.Upsert(context.Background(), Release{Metadata: ObjectMeta{Name: "feed-stable"}})
+	events := &memEventRecorder{}
+	metrics := NewMetrics()
+	cluster := &fakeClusterReader{
+		objects: map[string]map[string]any{
+			"apps/v1|Deployment|allodium-platform|agent-web": {
+				"apiVersion": "apps/v1",
+				"kind":       "Deployment",
+				"metadata":   map[string]any{"name": "agent-web", "labels": map[string]any{"app.kubernetes.io/name": "agent"}, "annotations": map[string]any{"lookup-present": "no"}},
+				"spec": map[string]any{
+					"replicas": float64(9),
+					"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "ghcr.io/allodium/app:1.0.0", "args": []any{"--serve"}}}}},
+				},
+			},
+			"v1|ConfigMap|allodium-platform|agent-cfg": {
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata": map[string]any{
+					"name":        "agent-cfg",
+					"labels":      map[string]any{"app.kubernetes.io/managed-by": "Helm"},
+					"annotations": map[string]any{"meta.helm.sh/release-name": "pl-agent"},
+				},
+				"data": map[string]any{"mode": "prod", "extra": "base"},
+			},
+		},
+	}
+
+	v, err := NewVerifier(Config{
+		PinnedRoot:     feed.pinnedRoot,
+		Channel:        release.ChannelStable,
+		RunningVersion: "0.9.0",
+		Now:            func() time.Time { return now },
+	}, feed.fsRepo(), nil, store, cluster, events, metrics)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	if v.Ready() {
+		t.Fatal("verifier should not be ready before first poll")
+	}
+
+	rel, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if !v.Ready() {
+		t.Fatal("verifier should be ready after first poll")
+	}
+	if rel.Metadata.Name != "release-1.0.0" || rel.Status.Phase != PhaseAvailable || !rel.Status.Verified || rel.Status.Stale {
+		t.Fatalf("unexpected release status: %+v", rel)
+	}
+	if rel.Status.TimestampExpiresAt == "" || rel.Status.Plan == nil || rel.Status.Diff == nil || rel.Status.Drift == nil {
+		t.Fatalf("expected plan, diff, drift, timestampExpiresAt: %+v", rel.Status)
+	}
+	if !rel.Status.Drift.Drifted || rel.Status.Drift.DriftedCount != 1 || rel.Status.Drift.AdoptableCount != 1 {
+		t.Errorf("drift = %+v, want drifted=1 adoptable=1", rel.Status.Drift)
+	}
+	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
+		t.Error("feed-stable should be cleared after recovery")
+	}
+	if len(events.events) != 2 || events.events[0].reason != "ReleaseVerified" || events.events[1].reason != "ReleaseDrifted" {
+		t.Errorf("events = %+v", events.events)
+	}
+
+	rec := httptest.NewRecorder()
+	NewHTTPHandler(metrics, v.Ready).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	for _, wantMetric := range []string{
+		"allodium_release_verifier_running_info",
+		"allodium_release_verifier_newest_verified_sequence 1",
+		"allodium_release_verifier_drifted_objects 1",
+		"allodium_release_verifier_adoptable_objects 1",
+		"allodium_release_verifier_feed_stale 0",
+	} {
+		if !strings.Contains(body, wantMetric) {
+			t.Errorf("/metrics missing %q", wantMetric)
+		}
+	}
+}
+
+func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single signature refused", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, now)
+		feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:1])
+
+		store := newMemReleaseStore()
+		events := &memEventRecorder{}
+		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, store, nil, events, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+		if rel.Metadata.Name != "feed-stable" || rel.Status.Phase != PhaseRefused || rel.Status.Reason != string(releasetrust.ReasonInsufficientSignatures) {
+			t.Errorf("got = %+v", rel)
+		}
+		if len(events.events) != 1 || events.events[0].reason != "ReleaseRefused" {
+			t.Errorf("events = %+v", events.events)
+		}
+	})
+
+	t.Run("tampered chart and missing chart refuse without advancing state", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, now)
+		chartRaw, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.0.0", standardChartFiles("allodium-agent", "1.0.0"))
+		tampered := append([]byte(nil), chartRaw...)
+		tampered[0] ^= 0xff
+		feed.files["charts/allodium-agent-1.0.0.tgz"] = tampered
+		feed.publish(sampleManifest("1.0.0", 1, &chartMeta), true, feed.targetKeys[:2])
+
+		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rel, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rel.Status.Phase != PhaseRefused || rel.Status.Reason != string(releasetrust.ReasonTampered) {
+			t.Errorf("tampered chart = %+v", rel.Status)
+		}
+
+		missingFeed := newTestFeedRepo(t, now)
+		missingFeed.publish(sampleManifest("1.0.0", 1, &chartMeta), true, missingFeed.targetKeys[:2])
+		v2, _ := NewVerifier(Config{PinnedRoot: missingFeed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, missingFeed.fsRepo(), nil, nil, nil, nil, nil)
+		rel2, err := v2.PollOnce(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rel2.Status.Reason != string(releasetrust.ReasonRepositoryUnavailable) {
+			t.Errorf("missing chart = %+v", rel2.Status)
+		}
+	})
+
+	t.Run("stale preserves prior verified release and recovers cleanly", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		currentTime := now
+		feed := newTestFeedRepo(t, now)
+		feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:2])
+
+		store := newMemReleaseStore()
+		events := &memEventRecorder{}
+		dynRepo := &mutableRepo{feed: feed}
+		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return currentTime }}, dynRepo, nil, store, nil, events, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rel, err := v.PollOnce(context.Background()); err != nil || rel.Status.Phase != PhaseAvailable {
+			t.Fatalf("initial poll = %+v, %v", rel, err)
+		}
+
+		currentTime = now.Add(48 * time.Hour)
+		staleRel, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if staleRel.Metadata.Name != "feed-stable" || staleRel.Status.Phase != PhaseStale || !staleRel.Status.Stale || staleRel.Status.Reason != string(releasetrust.ReasonStale) {
+			t.Errorf("stale rel = %+v", staleRel)
+		}
+		if prior, ok, _ := store.Get(context.Background(), "release-1.0.0"); !ok || prior.Status.Phase != PhaseAvailable {
+			t.Errorf("prior verified release corrupted: %+v", prior)
+		}
+		if events.events[len(events.events)-1].reason != "FeedStale" {
+			t.Errorf("last event = %+v, want FeedStale", events.events[len(events.events)-1])
+		}
+
+		feed.writeTimestamp(currentTime.Add(24 * time.Hour))
+		recovered, err := v.PollOnce(context.Background())
+		if err != nil || recovered.Status.Phase != PhaseAvailable {
+			t.Fatalf("recovery = %+v, %v", recovered, err)
+		}
+		if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
+			t.Error("feed-stable should be removed after recovery")
+		}
+	})
+
+	t.Run("held release also marks existing release CR refused", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, now)
+		tgt := feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:2])
+		store := newMemReleaseStore()
+		dynRepo := &mutableRepo{feed: feed}
+		v, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, dynRepo, nil, store, nil, nil, nil)
+
+		if _, err := v.PollOnce(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		feed.writeHold(tgt.Digest(), "regression in trino")
+		heldFeed, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if heldFeed.Status.Reason != string(releasetrust.ReasonHeld) || heldFeed.Status.Hold == nil {
+			t.Fatalf("held feed = %+v", heldFeed.Status)
+		}
+		existing, ok, _ := store.Get(context.Background(), "release-1.0.0")
+		if !ok || existing.Status.Phase != PhaseRefused || existing.Status.Reason != string(releasetrust.ReasonHeld) || existing.Status.Hold == nil {
+			t.Errorf("existing release should be marked held: %+v", existing)
+		}
+	})
+
+	t.Run("revoked and rollback refused", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, now)
+		tgt := feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:2])
+		feed.writeRevocations(release.RevocationList{
+			Schema:  release.CurrentSchemaVersion,
+			Version: 2,
+			Expires: now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
+			Revoked: []release.Revocation{{Digest: tgt.Digest(), Version: "1.0.0", Reason: "cve", RevokedAt: now.Format(time.RFC3339), MinReplacementSequence: 2}},
+		})
+		v, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, nil, nil, nil, nil)
+		rel, err := v.PollOnce(context.Background())
+		if err != nil || rel.Status.Reason != string(releasetrust.ReasonRevoked) {
+			t.Fatalf("revoked = %+v, %v", rel.Status, err)
+		}
+
+		store := newMemReleaseStore()
+		_, _ = store.Upsert(context.Background(), Release{
+			Metadata: ObjectMeta{Name: "release-2.0.0"},
+			Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Sequence: 5, Digest: "sha256:" + strings.Repeat("9", 64)},
+		})
+		rbFeed := newTestFeedRepo(t, now)
+		rbFeed.publish(sampleManifest("1.0.0", 4, nil), true, rbFeed.targetKeys[:2])
+		vRB, _ := NewVerifier(Config{PinnedRoot: rbFeed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, rbFeed.fsRepo(), nil, store, nil, nil, nil)
+		rbRel, err := vRB.PollOnce(context.Background())
+		if err != nil || rbRel.Status.Reason != string(releasetrust.ReasonRollback) {
+			t.Fatalf("rollback = %+v, %v", rbRel.Status, err)
+		}
+	})
+}
+
+type mutableRepo struct {
+	feed *testFeedRepo
+}
+
+func (m *mutableRepo) Fetch(ctx context.Context, relPath string, maxBytes int64) ([]byte, error) {
+	return m.feed.fsRepo().Fetch(ctx, relPath, maxBytes)
+}
+
+func TestVerifier_BlockedRequirementsSigsumWarnAndRun(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepoWithMode(t, now, releasetrust.LogProofWarn)
+	m := sampleManifest("1.0.1", 12, nil)
+	m.Requires = release.Requirements{
+		Updater:             1,
+		CRDRevision:         5,
+		ConfigSchema:        3,
+		UpgradeFromSequence: 10,
+		Module:              "2.0.0",
+		Kubernetes:          "1.31.0",
+	}
+	m.Migrations = []release.Migration{{
+		ID:        "m1",
+		Component: "agent",
+		Database:  "polaris",
+		Job:       "polaris-migrate",
+		Class:     release.MigrationExpand,
+	}}
+	feed.publish(m, false, feed.targetKeys[:2])
+
+	events := &memEventRecorder{}
+	metrics := NewMetrics()
+	v, err := NewVerifier(Config{
+		PinnedRoot:           feed.pinnedRoot,
+		Channel:              release.ChannelStable,
+		CurrentCRDRevision:   2,
+		CurrentConfigSchema:  1,
+		CurrentSequence:      1,
+		CurrentModuleVersion: "1.5.0",
+		CurrentKubeVersion:   "1.30.0",
+		PollInterval:         5 * time.Millisecond,
+		Now:                  func() time.Time { return now },
+	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, events, metrics)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Status.Phase != PhaseBlocked || rel.Status.Reason != "requirements_unmet" {
+		t.Fatalf("status = %+v, want Blocked", rel.Status)
+	}
+	if rel.Status.Kind != string(release.KindFeature) || rel.Status.DeclaredKind != string(release.KindFeature) {
+		t.Errorf("kind=%s declaredKind=%s, want feature/feature", rel.Status.Kind, rel.Status.DeclaredKind)
+	}
+	wantBlocked := []string{"crd_revision", "config_schema", "upgrade_from_sequence", "module", "kubernetes"}
+	if !slices.Equal(rel.Status.Requirements.BlockedBy, wantBlocked) {
+		t.Errorf("blockedBy = %v, want %v", rel.Status.Requirements.BlockedBy, wantBlocked)
+	}
+	if len(rel.Status.Warnings) == 0 {
+		t.Error("expected sigsum warn warning")
+	}
+	if events.events[0].reason != "ReleaseBlocked" {
+		t.Errorf("event = %+v, want ReleaseBlocked", events.events[0])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := v.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Run err = %v, want DeadlineExceeded", err)
+	}
+}
+
+func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	chartRaw, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.0.0", standardChartFiles("allodium-agent", "1.0.0"))
+	feed.files["charts/allodium-agent-1.0.0.tgz"] = chartRaw
+	feed.publish(sampleManifest("1.0.0", 1, &chartMeta), true, feed.targetKeys[:2])
+
+	listErrStore := newMemReleaseStore()
+	listErrStore.listErr = errors.New("list failed")
+	v1, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, listErrStore, nil, nil, nil)
+	if _, err := v1.PollOnce(context.Background()); err == nil {
+		t.Error("expected list error")
+	}
+
+	upsertErrStore := newMemReleaseStore()
+	upsertErrStore.upsertErr = errors.New("upsert failed")
+	v2, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, upsertErrStore, nil, nil, nil)
+	if _, err := v2.PollOnce(context.Background()); err == nil {
+		t.Error("expected upsert error")
+	}
+
+	v3, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, nil, &fakeClusterReader{err: errors.New("cluster down")}, nil, nil)
+	if _, err := v3.PollOnce(context.Background()); err == nil {
+		t.Error("expected cluster diff error")
+	}
+
+	installed := &release.Manifest{Version: "1.2.0"}
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity}, installed); got != release.KindSecurity {
+		t.Errorf("same minor security = %s, want security", got)
+	}
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.3.0", Kind: release.KindSecurity}, installed); got != release.KindFeature {
+		t.Errorf("minor bump security = %s, want feature", got)
+	}
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity, Migrations: []release.Migration{{ID: "m1"}}}, installed); got != release.KindFeature {
+		t.Errorf("security with migrations = %s, want feature", got)
+	}
+	if compareSemver("1.30", ">=1.29.0") <= 0 || compareSemver("1.29.1-rc.1", "1.29.1") != 0 || compareSemver("abc", "def") >= 0 {
+		t.Error("compareSemver failed")
+	}
+	if timestampExpiry(nil) != "" || timestampExpiry([]byte("{bad")) != "" {
+		t.Error("timestampExpiry invalid input should return empty")
+	}
+	if buildPlanStatus(release.Manifest{}) != nil {
+		t.Error("empty manifest should produce nil PlanStatus")
+	}
+	reqBlocked := evaluateRequirements(release.Requirements{Updater: 2}, Config{RunningUpdater: 1})
+	if reqBlocked.Met || !slices.Equal(reqBlocked.BlockedBy, []string{"updater"}) {
+		t.Errorf("updater blocked = %+v", reqBlocked)
+	}
+}
+
+func TestMetricsAndHTTPHandler(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetrics()
+	if m.Registry() == nil {
+		t.Fatal("Registry() is nil")
+	}
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	m.ObserveVerified(ReleaseStatus{
+		Version:            "1.0.0",
+		Sequence:           3,
+		Kind:               "feature",
+		Digest:             "sha256:abc",
+		LastCheckedAt:      now.Add(-10 * time.Second).Format(time.RFC3339),
+		TimestampExpiresAt: now.Add(time.Hour).Format(time.RFC3339),
+		Diff:               &DiffStatus{DriftedCount: 2, AdoptableCount: 1},
+	}, now)
+	m.ObserveVerified(ReleaseStatus{Version: "1.0.0", Sequence: 3}, now)
+	m.ObserveRefused("", false)
+
+	ready := false
+	h := NewHTTPHandler(nil, func() bool { return ready })
+
+	recHealth := httptest.NewRecorder()
+	h.ServeHTTP(recHealth, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/healthz", nil))
+	if recHealth.Code != http.StatusOK {
+		t.Errorf("/healthz = %d, want 200", recHealth.Code)
+	}
+
+	recNotReady := httptest.NewRecorder()
+	h.ServeHTTP(recNotReady, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil))
+	if recNotReady.Code != http.StatusServiceUnavailable {
+		t.Errorf("/readyz (false) = %d, want 503", recNotReady.Code)
+	}
+
+	ready = true
+	recReady := httptest.NewRecorder()
+	h.ServeHTTP(recReady, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/readyz", nil))
+	if recReady.Code != http.StatusOK {
+		t.Errorf("/readyz (true) = %d, want 200", recReady.Code)
+	}
+
+	recMetrics := httptest.NewRecorder()
+	NewHTTPHandler(m, nil).ServeHTTP(recMetrics, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
+	raw, _ := io.ReadAll(recMetrics.Body)
+	if recMetrics.Code != http.StatusOK || !strings.Contains(string(raw), `reason="unknown"`) {
+		t.Errorf("/metrics = %d, body missing unknown refusal counter", recMetrics.Code)
+	}
+}
