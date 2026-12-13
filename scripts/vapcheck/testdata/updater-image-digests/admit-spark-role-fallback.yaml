@@ -1,0 +1,24 @@
+operation: CREATE
+namespace: tenant-acme-compute
+username: system:serviceaccount:tenant-acme-compute:spark
+params:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: image-digest-allowlist
+  data:
+    tenant-acme-compute__executor: "sha256:5555555555555555555555555555555555555555555555555555555555555555"
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: spark-exec-1
+    namespace: tenant-acme-compute
+    labels:
+      spark-role: executor
+  spec:
+    containers:
+      - name: executor
+        image: ghcr.io/allodium-co/dataplane/spark-connect@sha256:5555555555555555555555555555555555555555555555555555555555555555
+expect:
+  admitted: true

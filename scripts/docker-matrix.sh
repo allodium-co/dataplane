@@ -3,7 +3,7 @@
 # build and scan.
 #
 # Usage:
-#   scripts/docker-matrix.sh --all        # all five images (e.g. pushes to main)
+#   scripts/docker-matrix.sh --all        # all six images (e.g. pushes to main)
 #   scripts/docker-matrix.sh <base-ref>   # images affected since <base-ref>...HEAD
 #   scripts/docker-matrix.sh --files      # images affected by paths read from stdin
 #
@@ -26,7 +26,8 @@ ALL_IMAGES_JSON='[
   {"name":"spark-connect","context":"images/spark-connect","file":"images/spark-connect/Dockerfile","trivyignores":".trivyignore.yaml"},
   {"name":"marimo","context":"images/marimo","file":"images/marimo/Dockerfile","trivyignores":""},
   {"name":"query-log","context":".","file":"images/query-log/Dockerfile","trivyignores":""},
-  {"name":"issuer","context":".","file":"images/issuer/Dockerfile","trivyignores":""}
+  {"name":"issuer","context":".","file":"images/issuer/Dockerfile","trivyignores":""},
+  {"name":"release-verifier","context":".","file":"images/release-verifier/Dockerfile","trivyignores":""}
 ]'
 
 emit_all() {
@@ -136,6 +137,9 @@ QUERY_LOG_SRCS=("${LOADED_SRCS[@]}")
 load_copy_sources "images/issuer/Dockerfile"
 ISSUER_SRCS=("${LOADED_SRCS[@]}")
 
+load_copy_sources "images/release-verifier/Dockerfile"
+RELEASE_VERIFIER_SRCS=("${LOADED_SRCS[@]}")
+
 CHANGED_FILES=()
 if [ "$1" = "--files" ]; then
   while IFS= read -r f || [ -n "$f" ]; do
@@ -159,6 +163,7 @@ need_spark=0
 need_marimo=0
 need_query_log=0
 need_issuer=0
+need_release_verifier=0
 
 for f in "${CHANGED_FILES[@]}"; do
   case "$f" in
@@ -213,6 +218,17 @@ for f in "${CHANGED_FILES[@]}"; do
       fi
       ;;
   esac
+
+  case "$f" in
+    images/release-verifier/* | .dockerignore)
+      need_release_verifier=1
+      ;;
+    *)
+      if ! is_go_test_path "$f" && matches_any_prefix "$f" "${RELEASE_VERIFIER_SRCS[@]}"; then
+        need_release_verifier=1
+      fi
+      ;;
+  esac
 done
 
 selected=()
@@ -221,6 +237,7 @@ selected=()
 [ "$need_marimo" -eq 1 ] && selected+=("marimo")
 [ "$need_query_log" -eq 1 ] && selected+=("query-log")
 [ "$need_issuer" -eq 1 ] && selected+=("issuer")
+[ "$need_release_verifier" -eq 1 ] && selected+=("release-verifier")
 
 if [ "${#selected[@]}" -eq 0 ]; then
   echo '[]'

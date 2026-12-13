@@ -1,0 +1,110 @@
+{
+	"signatures": [
+		{
+			"keyid": "878cb1f276315cf4ebb00c8a6901a3913d12efe302369bebaf17d9fe45ca1c21",
+			"sig": "304402206690ac4967965faac04d2079c6d42e67157216d2e7aa9ece8c170d64f771b8f20220236e8f79716bfc206230b4521ccf4d1b5560ba34ec2662cbc323c8ff46e51ab8"
+		},
+		{
+			"keyid": "0575cf120570a9c7eaae1170b7d8d8b77e7489dc5299a4422c076b7933f7ebf6",
+			"sig": "3045022008a16b196c092a815e8992a158d92524b0571d5d9b92556d335fbdd0426ae686022100ca26e99244b1b41ca36f495bfed1620340b9ed40d739b8efe01d531e77561a73"
+		}
+	],
+	"signed": {
+		"_type": "root",
+		"consistent_snapshot": true,
+		"expires": "2028-12-31T00:00:00Z",
+		"keys": {
+			"0575cf120570a9c7eaae1170b7d8d8b77e7489dc5299a4422c076b7933f7ebf6": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERz6PBFlBiickiVT10N4OdHNHm8+/\n2ngfrVq2rJnJEEecQ3QdUm3xdMnF74HIf9G9IXBssWxbH8KDXQJRnQwLTQ==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"124c1474f2cd1ac7357eeb8679b0449ba1d0103765a699de2bbda24dd7a97cee": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEECIC/jJIhAUv7JjvTFT6Qg+plR+5\nkadMrL8dWOw04P6x1ljaTMCWtgPE7U8AzSQ5YNREZjCVHkWGZVbFlDY3xQ==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"29b160301be6ad6386eff36bb14e848a41069f18510e09bb8db3de6373a2078f": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENz9oNAgyd4j4G+6HablPBw8ex9mc\nUdBYwiDeVgBPxySt0xT60xxbP+9K1jd8dgHykjbrhrTZLt06FngUGg+X+w==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"878cb1f276315cf4ebb00c8a6901a3913d12efe302369bebaf17d9fe45ca1c21": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE15CyklYUNEArjNTkEnoEvDKz1qEV\nHWmvrxaGfR4JnwI6Are/zdCm4WUPFRm5PfUbEgLS/vfISLOgCq/lcFCbzg==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"93afc855f60cf1db1b331042d391fbe384b9f1fb3e4424e1ac44535bbc529ef7": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjDWc8aCHj8TTCYHDUdBuxJS8ycGq\n//j3DG2giWa+DxqmTv6tIPrXPo5Rc7ZzRzxNLxL8TwPHsWyLuyB92Cb0Lg==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"95d767cb70350f5ae2f602f1e7358aed2f3049c11fb367f7deba020dfb03c70b": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENHg3Qty+Yz107rLi4UYqzXaWh5uO\n16PwjGCE3dJcaNGd82fHOn5Uhnks/Bg4K3tJll8GY8aFKMCg1FZEp8L8Bg==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"c07a8414aea0fab0226a910f1c7397ca2ea5d0c6519d4d6cdc1f56774a2ecb6f": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7nrG0pknqlbGi1PmyRi3YUq+7WJ0\nchOTPNLKyBcr/Z/ixFJSKLApoMWQ969sbtkV6oti6142aZ3tvCdXskLqGQ==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			},
+			"f5dcf80af84d8ff7d237dd4a11136a4e2d2a1079ac01870a8e0243cfba9fea4a": {
+				"keytype": "ecdsa",
+				"keyval": {
+					"public": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEEP/VDgsl8JFE95Lvc8QSAFqeaTv6\nRwLU8gMNZLEeqXLdMHqOerWF/EwyqYbqx5vKA1GuG+Oyf+owJEYrwXvBaw==\n-----END PUBLIC KEY-----\n"
+				},
+				"scheme": "ecdsa-sha2-nistp256"
+			}
+		},
+		"roles": {
+			"root": {
+				"keyids": [
+					"878cb1f276315cf4ebb00c8a6901a3913d12efe302369bebaf17d9fe45ca1c21",
+					"0575cf120570a9c7eaae1170b7d8d8b77e7489dc5299a4422c076b7933f7ebf6",
+					"95d767cb70350f5ae2f602f1e7358aed2f3049c11fb367f7deba020dfb03c70b"
+				],
+				"threshold": 2
+			},
+			"snapshot": {
+				"keyids": [
+					"c07a8414aea0fab0226a910f1c7397ca2ea5d0c6519d4d6cdc1f56774a2ecb6f"
+				],
+				"threshold": 1
+			},
+			"targets": {
+				"keyids": [
+					"93afc855f60cf1db1b331042d391fbe384b9f1fb3e4424e1ac44535bbc529ef7",
+					"124c1474f2cd1ac7357eeb8679b0449ba1d0103765a699de2bbda24dd7a97cee",
+					"f5dcf80af84d8ff7d237dd4a11136a4e2d2a1079ac01870a8e0243cfba9fea4a"
+				],
+				"threshold": 2
+			},
+			"timestamp": {
+				"keyids": [
+					"29b160301be6ad6386eff36bb14e848a41069f18510e09bb8db3de6373a2078f"
+				],
+				"threshold": 1
+			}
+		},
+		"spec_version": "1.0.37",
+		"version": 1,
+		"x-allodium-sigsum": {
+			"mode": "warn"
+		}
+	}
+}

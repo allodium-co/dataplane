@@ -266,7 +266,7 @@ jobs:
       # PriorityClass allodium-spark-executor.tenant-a) and the spark /
       # spark-executor ServiceAccounts, so the render pins them. Same commands
       # as the helm section of gate.sh.
-      - name: Evaluate the Spark admission policy's CEL
+      - name: Evaluate ValidatingAdmissionPolicy CEL
         run: |
           set -euo pipefail
           vap="$(mktemp -d)"
@@ -277,6 +277,20 @@ jobs:
             >"$vap/default.yaml"
           go run ./scripts/vapcheck -policy "$vap/default.yaml" \
             -cases scripts/vapcheck/testdata/default
+          echo "::endgroup::"
+          echo "::group::vapcheck updater-image-digests"
+          go run ./scripts/vapcheck \
+            -policy terraform/modules/data-plane/files/updater-image-digests-policy.yaml \
+            -cases scripts/vapcheck/testdata/updater-image-digests
+          echo "::endgroup::"
+          echo "::group::vapcheck updater-self-digest"
+          sed \
+            -e 's/[$]{updater_namespace}/tenant-a-updater/g' \
+            -e 's/[$]{updater_image_digest}/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/g' \
+            terraform/modules/data-plane/files/updater-self-digest-policy.yaml.tftpl \
+            >"$vap/self-digest.yaml"
+          go run ./scripts/vapcheck -policy "$vap/self-digest.yaml" \
+            -cases scripts/vapcheck/testdata/updater-self-digest
           echo "::endgroup::"
 
       # The release's anonymous-pull job reads the published chart list from

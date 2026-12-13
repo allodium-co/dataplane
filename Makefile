@@ -30,6 +30,7 @@ TENANT     ?=
 NS_STORAGE  = tenant-$(TENANT)-storage
 NS_COMPUTE  = tenant-$(TENANT)-compute
 NS_ISSUER   = tenant-$(TENANT)-issuer
+NS_UPDATER  = tenant-$(TENANT)-updater
 
 # The workspace's allodium-<ws>.auto.tfvars, downloaded from the accounts UI.
 TFVARS ?=
@@ -58,6 +59,7 @@ SPARK_IMAGE = localhost/spark-connect:$(IMAGE_TAG)
 MARIMO_IMAGE = localhost/allodium-marimo:$(IMAGE_TAG)
 QUERY_LOG_IMAGE = localhost/allodium-query-log:$(IMAGE_TAG)
 ISSUER_IMAGE = localhost/allodium-issuer:$(IMAGE_TAG)
+RELEASE_VERIFIER_IMAGE = localhost/allodium-release-verifier:$(IMAGE_TAG)
 
 # The kind node behind KUBE_CONTEXT, whose image store up-tenant checks before
 # deploying: taken from the context it deploys to, not CLUSTER_NAME, since a
@@ -84,7 +86,7 @@ LOCAL_CHARTS_VERSION_FILE := .local-charts/version
 
 .PHONY: up-tenant down-tenant build-dataplane-images prune-dataplane-images \
         seed-data seed-polaris \
-        verify-agent-rbac verify-spark-connect-auth verify-spark-connect-config \
+        verify-agent-rbac verify-updater-rbac verify-spark-connect-auth verify-spark-connect-config \
         verify-egress-lockdown \
         verify-catalog-credentials verify-catalog-credentials-lockdown \
         verify-controlplane-egress \
@@ -148,6 +150,7 @@ up-tenant:
 	AGENT_IMAGE='$(AGENT_IMAGE)' SPARK_IMAGE='$(SPARK_IMAGE)' \
 	QUERY_LOG_IMAGE='$(QUERY_LOG_IMAGE)' \
 	ISSUER_IMAGE='$(ISSUER_IMAGE)' \
+	UPDATER_IMAGE='$(RELEASE_VERIFIER_IMAGE)' \
 	KIND_NODE='$(KIND_NODE)' \
 	CATALOG_ADMIN_GROUP='$(CATALOG_ADMIN_GROUP)' \
 	bash scripts/tenant-tf.sh apply
@@ -209,6 +212,16 @@ build-dataplane-images:
 	podman build -f images/issuer/Dockerfile -t $(ISSUER_IMAGE) .
 	podman save $(ISSUER_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
 	@echo "==> Loaded $(ISSUER_IMAGE) into kind-$(CLUSTER_NAME)"
+	@echo "==> Building $(RELEASE_VERIFIER_IMAGE)"
+	podman build -f images/release-verifier/Dockerfile -t $(RELEASE_VERIFIER_IMAGE) .
+	podman save $(RELEASE_VERIFIER_IMAGE) | KIND_EXPERIMENTAL_PROVIDER=podman kind load image-archive /dev/stdin --name $(CLUSTER_NAME)
+	@ref='$(RELEASE_VERIFIER_IMAGE)' && \
+	for node in $$(KIND_EXPERIMENTAL_PROVIDER=podman kind get nodes --name $(CLUSTER_NAME)); do \
+	  digest="$$(podman exec "$$node" ctr -n k8s.io images ls "name==$$ref" | awk 'NR > 1 { print $$3 }')" && \
+	  test -n "$$digest" && \
+	  podman exec "$$node" ctr -n k8s.io images tag --force "$$ref" "$${ref%:*}@$$digest" >/dev/null && \
+	  echo "==> Loaded $$ref into $$node, also as $${ref%:*}@$$digest" || exit 1; \
+	done
 	@echo "==> Deploy it with: make up-tenant TENANT=<name> TFVARS=<path> IMAGE_TAG=$(IMAGE_TAG)"
 
 # ---------------------------------------------------------------------------
@@ -252,6 +265,18 @@ seed-polaris:
 verify-agent-rbac:
 	@test -n "$(TENANT)" || { echo "usage: make verify-agent-rbac TENANT=<name>" >&2; exit 1; }
 	@COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-agent-rbac.sh "$(TENANT)"
+
+# ---------------------------------------------------------------------------
+# verify-updater-rbac — live RBAC checks for the release-verifier ServiceAccount.
+# Live:   kubectl auth can-i confirms release/allow-list/event ops in the
+#         updater namespace, strictly read-only non-Secret ops in platform
+#         namespaces, and denial of mutations, Secrets, pod exec/log,
+#         pinned-root access, and cluster-scoped operations.
+# Requires: make up-tenant TENANT=<name> already done.
+# ---------------------------------------------------------------------------
+verify-updater-rbac:
+	@test -n "$(TENANT)" || { echo "usage: make verify-updater-rbac TENANT=<name>" >&2; exit 1; }
+	@UPDATER_NS=$(NS_UPDATER) ISSUER_NS=$(NS_ISSUER) STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) bash scripts/verify-updater-rbac.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-spark-connect-auth — live check of the Envoy jwt_authn auth-proxy in
@@ -340,7 +365,7 @@ verify-spark-connect-config:
 # ---------------------------------------------------------------------------
 verify-egress-lockdown:
 	@test -n "$(TENANT)" || { echo "usage: make verify-egress-lockdown TENANT=<name>" >&2; exit 1; }
-	@STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) ISSUER_NS=$(NS_ISSUER) bash scripts/verify-egress-lockdown.sh "$(TENANT)"
+	@STORAGE_NS=$(NS_STORAGE) COMPUTE_NS=$(NS_COMPUTE) ISSUER_NS=$(NS_ISSUER) UPDATER_NS=$(NS_UPDATER) bash scripts/verify-egress-lockdown.sh "$(TENANT)"
 
 # ---------------------------------------------------------------------------
 # verify-catalog-credentials — dev/prod-parity guard (af9z.22 + af9z.24).

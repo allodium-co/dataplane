@@ -1,0 +1,24 @@
+operation: CREATE
+namespace: tenant-acme-compute
+username: system:serviceaccount:kube-system:replicaset-controller
+params:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: image-digest-allowlist
+  data:
+    tenant-acme-compute__gateway: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: gateway-mirror-0
+    namespace: tenant-acme-compute
+    labels:
+      app.kubernetes.io/component: gateway
+  spec:
+    containers:
+      - name: envoy
+        image: mirror.corp.internal:5000/allodium/gateway@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect:
+  admitted: true

@@ -489,6 +489,53 @@ func TestNewVerifierValidation(t *testing.T) {
 	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: "invalid"}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
 		t.Error("expected error for invalid channel")
 	}
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, UpdatePolicy: "bad"}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for invalid update policy")
+	}
+}
+
+func TestVerifier_RefusalAfterRootRotationUsesRotatedRootFingerprint(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	currentTime := now
+	feed := newTestFeedRepo(t, now)
+	feed.writeRoot(2, now.Add(365*24*time.Hour), releasetrust.LogProofRequired)
+	feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:2])
+
+	v1Fingerprint := string(release.DigestBytes(feed.pinnedRoot))
+	v2Fingerprint := string(release.DigestBytes(feed.files["metadata/2.root.json"]))
+	if v1Fingerprint == v2Fingerprint {
+		t.Fatal("v1 and v2 root fingerprints must differ")
+	}
+
+	dynRepo := &mutableRepo{feed: feed}
+	store := newMemReleaseStore()
+	v, err := NewVerifier(Config{
+		PinnedRoot: feed.pinnedRoot,
+		Channel:    release.ChannelStable,
+		Now:        func() time.Time { return currentTime },
+	}, dynRepo, nil, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	rel1, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce 1: %v", err)
+	}
+	if rel1.Status.Phase != PhaseAvailable || rel1.Status.RootVersion != 2 || rel1.Status.RootFingerprint != v2Fingerprint {
+		t.Fatalf("poll 1 = %+v, want Available rootVersion=2 fingerprint=%s", rel1.Status, v2Fingerprint)
+	}
+
+	currentTime = now.Add(48 * time.Hour)
+	rel2, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce 2: %v", err)
+	}
+	if rel2.Status.Phase != PhaseStale || rel2.Status.RootFingerprint != v2Fingerprint {
+		t.Errorf("poll 2 refusal = %+v, want rotated v2 RootFingerprint %s (not v1 %s)", rel2.Status, v2Fingerprint, v1Fingerprint)
+	}
 }
 
 func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
@@ -858,11 +905,17 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity, Migrations: []release.Migration{{ID: "m1"}}}, installed, ""); got != release.KindFeature {
 		t.Errorf("security with migrations = %s, want feature", got)
 	}
+	if rootFingerprint(nil, nil) != "" {
+		t.Error("rootFingerprint empty fallback failed")
+	}
 	if rootFingerprint(nil, []byte("pinned")) != string(release.DigestBytes([]byte("pinned"))) {
 		t.Error("rootFingerprint fallback failed")
 	}
 	if rootFingerprint([]byte("rotated"), []byte("pinned")) != string(release.DigestBytes([]byte("rotated"))) {
 		t.Error("rootFingerprint rotated root failed")
+	}
+	if !parseTimestampOr("not-a-timestamp", now).Equal(now) {
+		t.Error("parseTimestampOr fallback failed")
 	}
 	var seeded releasetrust.State
 	seedFromStoredReleases(&seeded, release.ChannelStable, []Release{
@@ -911,6 +964,8 @@ func TestMetricsAndHTTPHandler(t *testing.T) {
 		Diff:               &DiffStatus{DriftedCount: 2, AdoptableCount: 1},
 	}, now)
 	m.ObserveVerified(ReleaseStatus{Version: "1.0.0", Sequence: 3}, now)
+	m.ObserveCurrentDrift("0.9.0", 1)
+	m.AddDriftedObjects(2)
 	m.ObserveRefused("", false)
 
 	ready := false

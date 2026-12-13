@@ -1,0 +1,15 @@
+operation: CREATE
+namespace: tenant-a-updater
+username: system:serviceaccount:kube-system:replicaset-controller
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: release-verifier-mirror-0
+    namespace: tenant-a-updater
+  spec:
+    containers:
+      - name: release-verifier
+        image: mirror.corp.internal:5000/allodium/release-verifier@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+expect:
+  admitted: true

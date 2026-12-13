@@ -118,6 +118,20 @@ run_helm() {
     && go run ./scripts/vapcheck -policy "$vap/default.yaml" \
       -cases scripts/vapcheck/testdata/default; } \
     || fail "vapcheck spark-admission (default)"
+  step "vapcheck updater-image-digests"
+  go run ./scripts/vapcheck \
+    -policy terraform/modules/data-plane/files/updater-image-digests-policy.yaml \
+    -cases scripts/vapcheck/testdata/updater-image-digests \
+    || fail "vapcheck updater-image-digests"
+  step "vapcheck updater-self-digest"
+  { sed \
+      -e 's/[$]{updater_namespace}/tenant-a-updater/g' \
+      -e 's/[$]{updater_image_digest}/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/g' \
+      terraform/modules/data-plane/files/updater-self-digest-policy.yaml.tftpl \
+      >"$vap/self-digest.yaml" \
+    && go run ./scripts/vapcheck -policy "$vap/self-digest.yaml" \
+      -cases scripts/vapcheck/testdata/updater-self-digest; } \
+    || fail "vapcheck updater-self-digest"
   rm -rf "$vap"
 
   # The release's anonymous-pull job reads the published chart list from this

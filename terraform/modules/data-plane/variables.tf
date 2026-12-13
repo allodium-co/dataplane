@@ -1156,3 +1156,125 @@ variable "image_registry_credentials" {
     error_message = "Each image_registry_credentials entry must set a non-empty username and password."
   }
 }
+
+# Read-only release verifier and audit-mode image-digest admission policies.
+
+variable "updater_namespace" {
+  description = "Namespace the module creates for the read-only release verifier (its Release CRs, pinned TUF root, and image-digest allow-list ConfigMap). Must differ from compute_namespace, storage_namespace, and issuer_namespace. A DNS-1123 label, e.g. allodium-dataplane-updater."
+  type        = string
+  default     = "allodium-dataplane-updater"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$", var.updater_namespace))
+    error_message = "updater_namespace must be a DNS-1123 label: 1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit."
+  }
+}
+
+variable "updater_image" {
+  description = "Digest-pinned image reference for the read-only release verifier (repository@sha256:<64 lowercase hex>). The updater namespace admission policy permits pods running only this digest."
+  type        = string
+  default     = "ghcr.io/allodium-co/dataplane/release-verifier@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[^@\\s]+@sha256:[0-9a-f]{64}$", var.updater_image))
+    error_message = "updater_image must be pinned by a lowercase sha256 digest (repository@sha256:<64 hex>)."
+  }
+}
+
+variable "updater_pinned_root" {
+  description = "Optional JSON-encoded signed TUF root metadata pinned for release verification. Empty (the default) uses the staging root bundled with this module."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.updater_pinned_root == "" || (can(jsondecode(var.updater_pinned_root)) && try(jsondecode(var.updater_pinned_root).signed._type == "root", false))
+    error_message = "updater_pinned_root must be empty or valid TUF root JSON with signed._type == \"root\"."
+  }
+}
+
+variable "updater_min_sequence" {
+  description = "Minimum acceptable release sequence number for rollback protection. Must be a whole number of at least 1."
+  type        = number
+  default     = 1
+  nullable    = false
+
+  validation {
+    condition     = var.updater_min_sequence >= 1 && floor(var.updater_min_sequence) == var.updater_min_sequence
+    error_message = "updater_min_sequence must be a whole number of at least 1."
+  }
+}
+
+variable "update_policy" {
+  description = "Release update policy mode: manual, approve, security-auto, or auto. Only \"manual\" has an effect in U1 (read-only verifier); other values are accepted for forward compatibility and perform no cluster mutations."
+  type        = string
+  default     = "manual"
+  nullable    = false
+
+  validation {
+    condition     = contains(["manual", "approve", "security-auto", "auto"], var.update_policy)
+    error_message = "update_policy must be one of manual, approve, security-auto, or auto."
+  }
+}
+
+variable "updater_feed_url" {
+  description = "Optional HTTP(S) base URL of the signed TUF release feed the verifier polls. Empty (the default) runs the verifier in offline mode (allow-list reconciliation and drift scanning only)."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.updater_feed_url == "" || can(regex("^https?://[^\\s]+$", var.updater_feed_url))
+    error_message = "updater_feed_url must be empty or an http:// or https:// URL without whitespace."
+  }
+}
+
+variable "updater_feed_cidrs" {
+  description = "Optional IPv4/IPv6 CIDR blocks the release verifier may dial to reach updater_feed_url under default-deny egress. Empty (the default) opens no outbound feed egress."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for c in var.updater_feed_cidrs : can(cidrhost(c, 0))])
+    error_message = "Each updater_feed_cidrs entry must be a valid IPv4 or IPv6 CIDR, e.g. 198.51.100.10/32 or fd00::10/128."
+  }
+}
+
+variable "updater_channel" {
+  description = "Release channel the verifier tracks: stable (default), rc, or canary."
+  type        = string
+  default     = "stable"
+  nullable    = false
+
+  validation {
+    condition     = contains(["stable", "rc", "canary"], var.updater_channel)
+    error_message = "updater_channel must be one of stable, rc, or canary."
+  }
+}
+
+variable "updater_poll_interval" {
+  description = "How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration (e.g. \"5m\", \"30s\")."
+  type        = string
+  default     = "5m"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_poll_interval)) && can(regex("[1-9]", var.updater_poll_interval))
+    error_message = "updater_poll_interval must be a positive Go duration such as \"5m\" or \"30s\"."
+  }
+}
+
+variable "updater_extra_allowed_digests" {
+  description = "Optional list of extra sha256 image digests (sha256:<64 lowercase hex>) written into the image-digest allow-list ConfigMap under the extra key."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for d in var.updater_extra_allowed_digests : can(regex("^sha256:[0-9a-f]{64}$", d))])
+    error_message = "Each updater_extra_allowed_digests entry must have the form sha256:<64 lowercase hex>."
+  }
+}

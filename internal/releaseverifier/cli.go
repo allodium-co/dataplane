@@ -113,16 +113,20 @@ func (f *k8sFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 }
 
 type daemonFlags struct {
-	feed           feedFlags
-	chart          chartFlags
-	render         renderFlags
-	k8s            k8sFlags
-	namespace      string
-	runningVersion string
-	pollInterval   time.Duration
-	metricsAddr    string
-	podName        string
-	once           bool
+	feed                feedFlags
+	chart               chartFlags
+	render              renderFlags
+	k8s                 k8sFlags
+	namespace           string
+	runningVersion      string
+	updatePolicy        string
+	platformNamespaces  string
+	allowListConfigMap  string
+	extraAllowedDigests string
+	pollInterval        time.Duration
+	metricsAddr         string
+	podName             string
+	once                bool
 }
 
 func parseDaemonFlags(args []string, getenv func(string) string, stderr io.Writer) (daemonFlags, error) {
@@ -135,6 +139,10 @@ func parseDaemonFlags(args []string, getenv func(string) string, stderr io.Write
 	f.k8s.bind(fs, getenv)
 	fs.StringVar(&f.namespace, "namespace", envOr(getenv, "VERIFIER_NAMESPACE", defaultNamespace), "namespace for Release CRs and Events")
 	fs.StringVar(&f.runningVersion, "running-version", getenv("VERIFIER_RUNNING_VERSION"), "currently installed platform release version")
+	fs.StringVar(&f.updatePolicy, "update-policy", envOr(getenv, "VERIFIER_UPDATE_POLICY", string(UpdatePolicyManual)), "release update policy (manual|approve|security-auto|auto)")
+	fs.StringVar(&f.platformNamespaces, "platform-namespaces", getenv("VERIFIER_PLATFORM_NAMESPACES"), "comma-separated platform namespaces for pod drift scanning")
+	fs.StringVar(&f.allowListConfigMap, "allowlist-configmap", getenv("VERIFIER_ALLOWLIST_CONFIGMAP"), "ConfigMap name in verifier namespace holding the image digest allow-list")
+	fs.StringVar(&f.extraAllowedDigests, "extra-allowed-digests", getenv("VERIFIER_EXTRA_ALLOWED_DIGESTS"), "comma-separated extra allowed sha256 image digests")
 	fs.DurationVar(&f.pollInterval, "poll-interval", envDuration(getenv, "VERIFIER_POLL_INTERVAL", defaultPollInterval), "feed poll interval")
 	fs.StringVar(&f.metricsAddr, "metrics-addr", envOr(getenv, "VERIFIER_METRICS_ADDR", defaultMetricsAddr), "HTTP listen address for /metrics, /healthz, /readyz")
 	fs.StringVar(&f.podName, "pod-name", getenv("VERIFIER_POD_NAME"), "pod name for Kubernetes Event source.host")
@@ -185,7 +193,12 @@ func executeDaemon(ctx context.Context, v *Verifier, once bool, stdout, stderr i
 }
 
 func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
-	repo, cfg, err := loadFeedConfig(f.feed)
+	platformNS := parseCommaList(f.platformNamespaces)
+	policy, extraDigests, err := parseDaemonPolicyFlags(f.updatePolicy, f.extraAllowedDigests)
+	if err != nil {
+		return nil, err
+	}
+	repo, cfg, err := loadDaemonFeedOrOffline(f, platformNS)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +209,7 @@ func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 	cfg.Render = renderOpts
 	cfg.RunningVersion = f.runningVersion
 	cfg.PollInterval = f.pollInterval
-	charts, err := openChartSource(f.chart, repo)
+	charts, err := openOptionalChartSource(f.chart, repo)
 	if err != nil {
 		return nil, err
 	}
@@ -204,10 +217,106 @@ func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 	if err != nil {
 		return nil, err
 	}
+	wireDaemonAllowList(&cfg, k8sClient, f.namespace, f.allowListConfigMap, policy, platformNS, extraDigests)
 	store := NewK8sReleaseStore(k8sClient, f.namespace)
 	cluster := NewK8sClusterReader(k8sClient)
 	events := NewK8sEventRecorder(k8sClient, f.namespace, f.podName, nil)
 	return NewVerifier(cfg, repo, charts, store, cluster, events, NewMetrics())
+}
+
+func parseDaemonPolicyFlags(rawPolicy, rawExtra string) (UpdatePolicy, []string, error) {
+	policy, err := ParseUpdatePolicy(rawPolicy)
+	if err != nil {
+		return "", nil, err
+	}
+	extraDigests, err := parseExtraAllowedDigests(rawExtra)
+	if err != nil {
+		return "", nil, err
+	}
+	return policy, extraDigests, nil
+}
+
+func loadDaemonFeedOrOffline(f daemonFlags, platformNS []string) (releasetrust.Repository, Config, error) {
+	if f.feed.feedURL != "" || f.feed.feedDir != "" {
+		return loadFeedConfig(f.feed)
+	}
+	if f.allowListConfigMap != "" && len(platformNS) > 0 {
+		cfg, err := loadOfflineConfig(f.feed)
+		return nil, cfg, err
+	}
+	return loadFeedConfig(f.feed)
+}
+
+func loadOfflineConfig(f feedFlags) (Config, error) {
+	var pinnedRoot []byte
+	if f.pinnedRoot != "" {
+		raw, err := os.ReadFile(f.pinnedRoot)
+		if err != nil {
+			return Config{}, fmt.Errorf("read pinned root: %w", err)
+		}
+		pinnedRoot = raw
+	}
+	ch, err := release.ParseChannel(f.channel)
+	if err != nil {
+		return Config{}, err
+	}
+	return Config{
+		PinnedRoot:  pinnedRoot,
+		MinSequence: f.minSequence,
+		Channel:     ch,
+	}, nil
+}
+
+func openOptionalChartSource(f chartFlags, feedRepo releasetrust.Repository) (ChartSource, error) {
+	if feedRepo == nil && f.chartDir == "" && f.chartBaseURL == "" {
+		return nil, nil
+	}
+	return openChartSource(f, feedRepo)
+}
+
+func wireDaemonAllowList(
+	cfg *Config,
+	k8sClient *k8sclient.Client,
+	namespace, configMapName string,
+	policy UpdatePolicy,
+	platformNS, extraDigests []string,
+) {
+	cfg.UpdatePolicy = policy
+	cfg.PlatformNamespaces = platformNS
+	cfg.ExtraAllowedDigests = extraDigests
+	if configMapName != "" {
+		cfg.AllowList = NewK8sAllowListStore(k8sClient, namespace, configMapName)
+		cfg.Pods = NewK8sPodReader(k8sClient)
+	}
+}
+
+func parseCommaList(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	for _, entry := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(entry)
+		if item == "" {
+			continue
+		}
+		if _, dup := seen[item]; !dup {
+			seen[item] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func parseExtraAllowedDigests(raw string) ([]string, error) {
+	items := parseCommaList(raw)
+	for _, item := range items {
+		if !isValidDigest(item) {
+			return nil, fmt.Errorf("invalid extra allowed digest %q (expected sha256:<64hex>)", item)
+		}
+	}
+	return items, nil
 }
 
 func runStatusCommand(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {

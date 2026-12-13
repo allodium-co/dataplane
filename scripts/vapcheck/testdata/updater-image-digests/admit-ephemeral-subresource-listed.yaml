@@ -1,0 +1,30 @@
+operation: UPDATE
+subResource: ephemeralcontainers
+namespace: tenant-acme-compute
+username: ops@example.com
+params:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: image-digest-allowlist
+  data:
+    tenant-acme-compute__gateway: |-
+      sha256:1111111111111111111111111111111111111111111111111111111111111111
+      sha256:3333333333333333333333333333333333333333333333333333333333333333
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: gateway-0
+    namespace: tenant-acme-compute
+    labels:
+      app.kubernetes.io/component: gateway
+  spec:
+    containers:
+      - name: envoy
+        image: ghcr.io/allodium-co/dataplane/gateway@sha256:1111111111111111111111111111111111111111111111111111111111111111
+    ephemeralContainers:
+      - name: debug
+        image: ghcr.io/allodium-co/dataplane/debug@sha256:3333333333333333333333333333333333333333333333333333333333333333
+expect:
+  admitted: true

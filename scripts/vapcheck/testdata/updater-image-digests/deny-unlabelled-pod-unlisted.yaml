@@ -1,0 +1,23 @@
+operation: CREATE
+namespace: tenant-acme-compute
+username: ops@example.com
+params:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: image-digest-allowlist
+  data:
+    tenant-acme-compute__gateway: "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: unlabelled-0
+    namespace: tenant-acme-compute
+  spec:
+    containers:
+      - name: app
+        image: ghcr.io/allodium-co/dataplane/gateway@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect:
+  denied:
+    - "not in the release verifier allow-list"

@@ -19,8 +19,10 @@ type testCase struct {
 	file        string
 	Operation   string              `yaml:"operation"`
 	SubResource string              `yaml:"subResource"`
+	Namespace   string              `yaml:"namespace"`
 	Username    string              `yaml:"username"`
 	Extra       map[string][]string `yaml:"extra"`
+	Params      any                 `yaml:"params"`
 	Object      any                 `yaml:"object"`
 	OldObject   any                 `yaml:"oldObject"`
 	Expect      expectation         `yaml:"expect"`
@@ -60,6 +62,9 @@ func (c *testCase) request() map[string]any {
 	}
 	if c.SubResource != "" {
 		req["subResource"] = c.SubResource
+	}
+	if c.Namespace != "" {
+		req["namespace"] = c.Namespace
 	}
 	return req
 }

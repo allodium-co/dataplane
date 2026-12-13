@@ -32,3 +32,18 @@ output "chart_version" {
   description = "Chart version deployed to both namespaces (echoes var.chart_version)."
   value       = helm_release.pl_compute.version
 }
+
+output "updater_namespace" {
+  description = "Kubernetes namespace the read-only release verifier is installed into."
+  value       = kubernetes_namespace.pl_updater.metadata[0].name
+}
+
+output "updater_allowlist_configmap" {
+  description = "Name of the ConfigMap in updater_namespace holding the verified image-digest allow-list."
+  value       = kubernetes_config_map.updater_allowlist.metadata[0].name
+}
+
+output "updater_admission_policy_name" {
+  description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install."
+  value       = local.updater_image_digests_policy_name
+}
