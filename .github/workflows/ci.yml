@@ -100,6 +100,9 @@ jobs:
           restore-keys: |
             go-build-${{ runner.os }}-
 
+      - name: Install PC/SC headers for PIV
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcsclite-dev pkg-config
+
       - run: go build ./...
       - run: go vet ./...
 

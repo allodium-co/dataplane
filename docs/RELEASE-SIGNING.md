@@ -1,0 +1,203 @@
+# Release Signing (`allodium-release`)
+
+`allodium-release` builds, signs, inspects, and verifies Allodium's TUF release
+repository and submits every release manifest checksum to Sigsum.
+
+## Trust Model and Key Separation
+
+- **Root role (2-of-3 offline hardware tokens):** `R1`, `R2`, and a sealed
+  offline spare `R3` held in escrow. Root keys never sit on a workstation disk
+  and are never reused as targets or online keys.
+- **Targets role (2-of-3 human hardware tokens):** `T1`, `T2`, and a sealed
+  offline spare `T3`. **No CI key counts toward the threshold.** `allodium-release`
+  unconditionally refuses to sign `targets` with any non-hardware key (software
+  PEM keys are rejected with an error). CI provenance and SBOM digests are shown
+  to the human signer in `allodium-release diff` as evidence to check before
+  touching their YubiKey.
+- **Online roles (`snapshot`, `timestamp`, 1-of-1):** re-signed frequently to
+  bound metadata freshness. In staging, software keys may sign `snapshot` and
+  `timestamp`; production online keys live in the dedicated key service.
+- **Holds (1-of-N):** any single authorized `root` or `targets` key may sign a
+  hold on a manifest digest to delay rollout during its soak window. A hold can
+  only delay, never approve or ship a release.
+- **Sigsum transparency log (required):** every release manifest's SHA-256
+  checksum is submitted to Sigsum and the ASCII v2 proof is stored next to the
+  target (`releases/<channel>/<version>.json.proof`, referenced by
+  `custom.sigsum_proof`). The Sigsum policy and trusted Ed25519 submitter keys
+  are embedded under the root metadata (`x-allodium-sigsum`). Without a valid
+  Sigsum proof, verification refuses the manifest.
+
+### Two-Token Separation (Signing Token vs GitHub Sign-In Token)
+
+**Your release signing YubiKey MUST NOT be the same hardware token you use for
+GitHub sign-in (WebAuthn / FIDO2 / SSH).**
+
+- A compromised laptop or browser session that triggers a GitHub sign-in touch
+  must never be able to elicit a TUF signing operation on the same token, and
+  losing or carrying your everyday GitHub MFA key must not expose your release
+  signing key.
+- Keep dedicated YubiKey 5 tokens for release signing (separate tokens for root
+  vs targets, and separate from GitHub sign-in tokens).
+- Every signing PR in the `releases` repository also requires branch protection
+  with approval from the second human signer.
+
+## Building
+
+`allodium-release` uses PC/SC via `piv-go` for YubiKey PIV access:
+
+- **macOS:** built-in `PCSC.framework` — `go build ./cmd/allodium-release` works
+  with no extra packages.
+- **Linux:** install `libpcsclite-dev` (Debian/Ubuntu) or `pcsc-lite-devel`
+  (Fedora/RHEL) and run `pcscd`, then `go build ./cmd/allodium-release`.
+
+## Manual YubiKey PIV Exercise
+
+1. Verify the YubiKey is visible over PC/SC:
+
+   ```bash
+   allodium-release key list-piv
+   ```
+
+2. Generate an ECDSA P-256 signing key on slot `9c` (Signature) with
+   `PINPolicyAlways` and `TouchPolicyAlways` (change PIN, PUK, and management
+   key from defaults before production use):
+
+   ```bash
+   allodium-release key generate-piv \
+     --slot 9c \
+     --serial <SERIAL> \
+     --out-pub t1.pub.pem \
+     --out-attestation t1.attest.pem
+   ```
+
+3. Export an existing slot's public key and TUF key ID at any time:
+
+   ```bash
+   allodium-release key export --key "piv:serial=<SERIAL>,slot=9c" --out t1.pub.pem
+   ```
+
+4. Initialize a staging repository with 3 root keys (2-of-3), 3 targets keys
+   (2-of-3), online snapshot/timestamp keys, and the Sigsum policy + submitter
+   public keys:
+
+   ```bash
+   allodium-release root init \
+     --repo ./staging-repo \
+     --root-key pub:r1.pub.pem --root-key pub:r2.pub.pem --root-key pub:r3.pub.pem \
+     --targets-key pub:t1.pub.pem --targets-key pub:t2.pub.pem --targets-key pub:t3.pub.pem \
+     --snapshot-key pub:snap.pub.pem \
+     --timestamp-key pub:ts.pub.pem \
+     --sigsum-policy ./sigsum.policy \
+     --sigsum-submit-key ./sigsum-submit.pub
+   ```
+
+   Both root holders confirm the printed SHA-256 of `1.root.json` on two
+   different machines, then each signs with their PIV token:
+
+   ```bash
+   allodium-release sign root --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
+   allodium-release sign root --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
+   ```
+
+5. Review a candidate release manifest and its CI provenance before signing:
+
+   ```bash
+   allodium-release diff \
+     --repo ./staging-repo \
+     --manifest ./release-1.4.2.json \
+     --chart-values /path/to/dataplane
+   ```
+
+6. Add the release (submits checksum to Sigsum, stores `.proof` beside the
+   target, and collects the first hardware targets signature):
+
+   ```bash
+   allodium-release add-release \
+     --repo ./staging-repo \
+     --manifest ./release-1.4.2.json \
+     --sigsum-submit-key ./sigsum-submit.key \
+     --sign-key "piv:serial=<T1_SERIAL>,slot=9c"
+   ```
+
+7. Second human signer reviews with `allodium-release diff --repo ./staging-repo`
+   and adds the second hardware signature:
+
+   ```bash
+   allodium-release sign targets \
+     --repo ./staging-repo \
+     --key "piv:serial=<T2_SERIAL>,slot=9c"
+   ```
+
+8. Sign the staging online roles (`snapshot`, then `timestamp`):
+
+   ```bash
+   allodium-release sign snapshot  --repo ./staging-repo --key file:./snap.key.pem
+   allodium-release sign timestamp --repo ./staging-repo --key file:./ts.key.pem
+   ```
+
+9. Verify the entire repository offline from the pinned `1.root.json`:
+
+   ```bash
+   allodium-release verify --repo ./staging-repo --pinned-root ./staging-repo/metadata/1.root.json
+   ```
+
+## Rotation, Revocation, and Holds
+
+- **Root / key rotation:**
+
+  ```bash
+  allodium-release root rotate \
+    --repo ./staging-repo \
+    --remove-key targets:<OLD_KEY_ID> \
+    --add-key targets:pub:t4.pub.pem
+  allodium-release sign root --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
+  allodium-release sign root --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
+  ```
+
+- **Release revocation (root-signed `revocations.json` using `contract/release.RevocationList`):**
+
+  ```bash
+  allodium-release root revoke \
+    --repo ./staging-repo \
+    --digest sha256:<MANIFEST_SHA256> \
+    --version 1.4.2 \
+    --sequence 37 \
+    --min-replacement-sequence 38 \
+    --reason "compromised build"
+  allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
+  allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
+  ```
+
+- **Soak hold (single root or targets key, writes `holds/<sha256>.json`):**
+
+  ```bash
+  allodium-release hold \
+    --repo ./staging-repo \
+    --digest sha256:<MANIFEST_SHA256> \
+    --reason "investigating regression in early ring" \
+    --key "piv:serial=<T1_SERIAL>,slot=9c"
+  ```
+
+## Repository Layout
+
+```text
+<repo>/
+  metadata/
+    1.root.json, 2.root.json, ..., root.json
+    1.targets.json, ..., targets.json
+    1.snapshot.json, ..., snapshot.json
+    timestamp.json
+  targets/
+    releases/<channel>/<version>.json
+    releases/<channel>/<sha256>.<version>.json
+    releases/<channel>/<version>.json.proof
+  revocations.json
+  holds/<sha256>.json
+```
+
+> **Note on provisional shapes:** The `holds/<sha256>.json` envelope shape
+> (`schema`, `digest`, `reason`, `issued_at`, `expires`, signed as canonical
+> JSON with a single root or targets key), the `revocations.json` signed
+> envelope wrapping `contract/release.RevocationList`, and the root-embedded
+> `x-allodium-sigsum` field are provisional until aligned with the verification
+> package.
