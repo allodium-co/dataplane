@@ -21,24 +21,29 @@ func RunCLI(ctx context.Context, args []string, getenv func(string) string) int 
 	return RunCLIWithIO(ctx, args, getenv, os.Stdout, os.Stderr)
 }
 
+var initSubcommands = map[string]func(context.Context, []string, func(string) string) int{
+	"init-service-accounts": InitServiceAccountsMain,
+	"init-signing-key":      InitSigningKeyMain,
+	"init-jwks-tls":         InitJWKSTLSMain,
+	"init-valkey-secrets":   InitValkeySecretsMain,
+}
+
 func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
 		return Main(ctx, getenv)
 	}
+	if fn, ok := initSubcommands[args[0]]; ok {
+		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
+		return fn(ctx, args[1:], getenv)
+	}
 	switch args[0] {
-	case "init-service-accounts":
-		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
-		return InitServiceAccountsMain(ctx, args[1:], getenv)
-	case "init-signing-key":
-		slog.SetDefault(slog.New(slog.NewJSONHandler(stdout, nil)))
-		return InitSigningKeyMain(ctx, args[1:], getenv)
 	case "rotate-key":
 		return RunRotateKeyCLI(ctx, args[1:], getenv, stdout, stderr)
 	case "break-glass":
 		return runBreakGlassSubcommand(ctx, args[1:], getenv, stdout, stderr)
 	default:
-		_, _ = fmt.Fprintf(stderr, "issuer: unknown command %q (usage: issuer [init-service-accounts | init-signing-key | rotate-key <status|publish|switch|retire|advance|run> | break-glass --operator <name> --reason <text>])\n", args[0])
+		_, _ = fmt.Fprintf(stderr, "issuer: unknown command %q (usage: issuer [init-service-accounts | init-signing-key | init-jwks-tls | init-valkey-secrets | rotate-key <status|publish|switch|retire|advance|run> | break-glass --operator <name> --reason <text>])\n", args[0])
 		return 2
 	}
 }

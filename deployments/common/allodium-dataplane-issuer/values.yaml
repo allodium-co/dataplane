@@ -99,6 +99,17 @@ idpMapping:
   catalog_admin_subjects: []
   service_accounts: {}
 
+# Internal HTTPS JWKS TLS certificate and private CA. A pre-install/pre-upgrade
+# hook Job (templates/jwks-tls-init-job.yaml) creates Secret/issuer-jwks-tls-cert
+# in-cluster when missing (adopting any legacy Secret/issuer-jwks-tls verbatim
+# on upgrade), discards the CA private key immediately, and keeps existing
+# Secrets untouched. With mirrorCaToVerifiers=true, the Job also mirrors only
+# the public ca.crt into networkPolicy.computeNamespace and
+# networkPolicy.storageNamespace as Secret/<caSecretName>.
+jwksTls:
+  caSecretName: "issuer-jwks-ca-cert"
+  mirrorCaToVerifiers: false
+
 # Dedicated single-replica TLS Valkey in issuer_namespace. Holds OIDC login
 # transactions, hashed single-use auth codes, hashed DPoP-bound rotating
 # refresh families, token-endpoint DPoP replay keys and the shared break-glass
@@ -110,8 +121,9 @@ valkey:
   # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
   image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
   # Name of an existing Secret in this namespace holding the Valkey password
-  # under key "password". Empty makes the chart generate a random one and keep
-  # it across upgrades.
+  # under key "password". Empty lets the pre-install/pre-upgrade hook Job
+  # generate Secret/issuer-valkey-password once in-cluster (or adopt legacy
+  # Secret/issuer-valkey verbatim) and keep it untouched across upgrades.
   existingSecret: ""
   persistence:
     enabled: true
@@ -204,7 +216,7 @@ networkPolicy:
       - 53
   # Kubernetes API server endpoints the issuer (for TokenReview on
   # /internal/machine-token and break-glass Warning Events in this namespace)
-  # and the pre-install/pre-upgrade service-accounts initializer Job may reach.
+  # and the pre-install/pre-upgrade initializer Jobs may reach.
   # Empty renders no API-server egress rule.
   apiServer:
     cidrs: []

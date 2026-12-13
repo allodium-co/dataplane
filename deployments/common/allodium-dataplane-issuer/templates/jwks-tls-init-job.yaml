@@ -1,0 +1,89 @@
+{{- $mirrorCfg := include "allodium-dataplane-issuer.jwksCAMirrorConfig" . | fromYaml -}}
+# Ensures Secret/issuer-jwks-tls-cert exists in-cluster before Deployment/issuer
+# rolls out. Adopts any legacy Secret/issuer-jwks-tls verbatim on upgrade,
+# keeps an existing Secret/issuer-jwks-tls-cert untouched, and generates a
+# fresh private CA + 10-year leaf certificate on first install (discarding the
+# CA private key immediately). When jwksTls.mirrorCaToVerifiers is true, also
+# mirrors only the public ca.crt into compute and storage verifier namespaces.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: issuer-jwks-tls-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: issuer-jwks-tls-init
+        app.kubernetes.io/component: jwks-tls-init
+    spec:
+      restartPolicy: Never
+      serviceAccountName: issuer-jwks-tls-init
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: init-jwks-tls
+          image: {{ include "allodium-dataplane-issuer.image" . | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy | default "IfNotPresent" }}
+          args:
+            - init-jwks-tls
+            - --namespace
+            - {{ .Release.Namespace | quote }}
+            - --secret
+            - issuer-jwks-tls-cert
+            - --adopt-secret
+            - issuer-jwks-tls
+            - --service
+            - issuer-jwks
+            {{- if $mirrorCfg.mirror }}
+            - --mirror-namespaces
+            - {{ join "," $mirrorCfg.namespaces | quote }}
+            - --ca-secret
+            - {{ $mirrorCfg.caSecretName | quote }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml (.Values.resources | default dict) | nindent 12 }}
+          volumeMounts:
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace

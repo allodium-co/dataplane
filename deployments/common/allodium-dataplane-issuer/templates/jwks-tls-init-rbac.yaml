@@ -1,0 +1,156 @@
+{{- $np := .Values.networkPolicy | default dict -}}
+{{- $api := $np.apiServer | default dict -}}
+{{- $apiCidrs := $api.cidrs | default list -}}
+{{- $apiPorts := $api.ports | default list -}}
+{{- if and $np.enabled $apiCidrs (not $apiPorts) -}}
+{{- fail "allodium-dataplane-issuer: networkPolicy.apiServer.ports must be non-empty when networkPolicy.apiServer.cidrs is set." -}}
+{{- end -}}
+{{- $mirrorCfg := include "allodium-dataplane-issuer.jwksCAMirrorConfig" . | fromYaml -}}
+# Narrowly-scoped identity, RBAC and temporary API-server egress for the
+# pre-install/pre-upgrade hook Job that ensures Secret/issuer-jwks-tls-cert
+# exists in-cluster (adopting any legacy Secret/issuer-jwks-tls verbatim on
+# upgrade, or generating a fresh private CA + 10-year leaf cert on fresh
+# install and discarding the CA private key immediately) and, when
+# jwksTls.mirrorCaToVerifiers is true, mirrors only the public ca.crt into the
+# verifier namespaces. Zero private key material ever leaves issuer_namespace
+# or enters Helm releases or Terraform state.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: issuer-jwks-tls-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: issuer-jwks-tls-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - "issuer-jwks-tls-cert"
+      - "issuer-jwks-tls"
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: issuer-jwks-tls-init
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: issuer-jwks-tls-init
+subjects:
+  - kind: ServiceAccount
+    name: issuer-jwks-tls-init
+    namespace: {{ .Release.Namespace }}
+{{- if $mirrorCfg.mirror }}
+{{- range $ns := $mirrorCfg.namespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: issuer-jwks-ca-mirror
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - {{ $mirrorCfg.caSecretName | quote }}
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: issuer-jwks-ca-mirror
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: issuer-jwks-ca-mirror
+subjects:
+  - kind: ServiceAccount
+    name: issuer-jwks-tls-init
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- if and $np.enabled $apiCidrs }}
+---
+# Temporary egress allowance for the pre-install/pre-upgrade JWKS TLS init Job
+# to reach the Kubernetes API server while default-deny-egress is active.
+# Deleted automatically once the hook succeeds.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-issuer-jwks-tls-init-api-server-egress
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: issuer-jwks-tls-init
+    app.kubernetes.io/component: jwks-tls-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-10"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: issuer-jwks-tls-init
+      app.kubernetes.io/component: jwks-tls-init
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        {{- range $apiCidrs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        {{- range $apiPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}

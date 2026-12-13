@@ -113,11 +113,12 @@ control-plane credential.
   agent's gRPC connection to the control plane. The agent reads it once at
   start, so after you change the bundle, restart the agent in the compute
   namespace.
-- A Secret `issuer-jwks-ca` (key `ca.crt`, public CA certificate only) in both
-  the compute and storage namespaces, mirrored from the issuer namespace's
-  private CA ConfigMap. Every token verifier (the gateway, Polaris, the Trino
-  warehouses, the Spark Connect drivers, and the query-log reader) trusts only
-  this private CA when fetching the issuer's key set.
+- A Secret `issuer-jwks-ca-cert` (key `ca.crt`, public CA certificate only)
+  mirrored in-cluster into both the compute and storage namespaces by the
+  issuer release's pre-install/pre-upgrade hook Job (Terraform never reads
+  the issuer's CA or Secrets). Every token verifier (the gateway, Polaris, the
+  Trino warehouses, the Spark Connect drivers, and the query-log reader)
+  trusts only this private CA when fetching the issuer's key set.
 - Only when `tool_gateway_ca_bundle` is set: a ConfigMap `tool-gateway-ca`
   (key `ca.crt`) in the compute namespace holding that CA bundle, mounted
   read-only into the tool containers only. A ConfigMap, not a Secret: it
@@ -408,7 +409,7 @@ Instead, the five token verifiers — the auth gateway, Polaris, Trino warehouse
 coordinators, Spark Connect drivers and the query-log reader — fetch the
 signing key set solely from the in-cluster issuer (`issuer-jwks` in
 `issuer_namespace` on TCP 8443), authenticated with the issuer's private CA
-(`issuer-jwks-ca`); tool session pods also reach it on TCP 8443 solely for
+(`issuer-jwks-ca-cert`); tool session pods also reach it on TCP 8443 solely for
 kernel `/oauth/token` exchanges and refreshes, while workers, executors and the
 agent stay blocked from it. Because the NetworkPolicy this module configures for the agent is
 CIDR-only, not FQDN-based, an incorrect or stale CIDR in `control_plane_cidrs`

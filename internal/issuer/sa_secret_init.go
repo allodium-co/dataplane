@@ -89,6 +89,7 @@ type SecretRecord struct {
 	Name            string
 	Namespace       string
 	ResourceVersion string
+	Type            string
 	Labels          map[string]string
 	Annotations     map[string]string
 	Data            map[string][]byte
@@ -302,18 +303,17 @@ func persistAccountsSecret(
 }
 
 func (c *KubeSecretsClient) getAccountsFile(ctx context.Context, namespace, name string) (ServiceAccountsFile, bool, error) {
-	resp, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
+	status, respBody, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
 	if err != nil {
 		return ServiceAccountsFile{}, false, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return ServiceAccountsFile{Accounts: map[string]StoredServiceAccount{}}, false, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return ServiceAccountsFile{}, false, fmt.Errorf("issuer: get secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return ServiceAccountsFile{}, false, fmt.Errorf("issuer: get secret %s/%s: HTTP %d", namespace, name, status)
 	}
-	doc, err := decodeAccountsSecret(resp.Body, namespace, name)
+	doc, err := decodeAccountsSecret(bytes.NewReader(respBody), namespace, name)
 	if err != nil {
 		return ServiceAccountsFile{}, false, err
 	}
@@ -364,18 +364,17 @@ func (c *KubeSecretsClient) createAccountsSecret(ctx context.Context, namespace,
 	if err != nil {
 		return false, fmt.Errorf("issuer: encode secret %s/%s: %w", namespace, name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(namespace), "application/json", body)
+	status, _, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(namespace), "application/json", body)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	switch resp.StatusCode {
+	switch status {
 	case http.StatusCreated, http.StatusOK:
 		return true, nil
 	case http.StatusConflict:
 		return false, nil
 	default:
-		return false, fmt.Errorf("issuer: create secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+		return false, fmt.Errorf("issuer: create secret %s/%s: HTTP %d", namespace, name, status)
 	}
 }
 
@@ -388,13 +387,12 @@ func (c *KubeSecretsClient) patchAccountsSecret(ctx context.Context, namespace, 
 	if err != nil {
 		return fmt.Errorf("issuer: encode secret patch %s/%s: %w", namespace, name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/strategic-merge-patch+json", body)
+	status, _, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/strategic-merge-patch+json", body)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("issuer: patch secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return fmt.Errorf("issuer: patch secret %s/%s: HTTP %d", namespace, name, status)
 	}
 	return nil
 }
@@ -425,18 +423,17 @@ func (c *KubeSecretsClient) createBootstrapSecret(ctx context.Context, namespace
 	if err != nil {
 		return fmt.Errorf("issuer: encode bootstrap secret %s/%s: %w", namespace, name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(namespace), "application/json", body)
+	status, _, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(namespace), "application/json", body)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	switch resp.StatusCode {
+	switch status {
 	case http.StatusCreated, http.StatusOK:
 		return nil
 	case http.StatusConflict:
 		return c.patchBootstrapSecret(ctx, namespace, name, clientID, plainSecret)
 	default:
-		return fmt.Errorf("issuer: create bootstrap secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+		return fmt.Errorf("issuer: create bootstrap secret %s/%s: HTTP %d", namespace, name, status)
 	}
 }
 
@@ -450,29 +447,45 @@ func (c *KubeSecretsClient) patchBootstrapSecret(ctx context.Context, namespace,
 	if err != nil {
 		return fmt.Errorf("issuer: encode bootstrap secret patch %s/%s: %w", namespace, name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/merge-patch+json", patchBody)
+	status, _, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/merge-patch+json", patchBody)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("issuer: patch bootstrap secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return fmt.Errorf("issuer: patch bootstrap secret %s/%s: HTTP %d", namespace, name, status)
 	}
 	return nil
 }
 
-func (c *KubeSecretsClient) do(ctx context.Context, method, endpoint, contentType string, body []byte) (*http.Response, error) {
+func (c *KubeSecretsClient) do(ctx context.Context, method, endpoint, contentType string, body []byte) (int, []byte, error) {
 	token, err := readTrimmedTokenFile(c.tokenFile)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, kubeRequestTimeout)
 	defer cancel()
+	req, err := buildKubeRequest(rctx, method, endpoint, contentType, token, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("issuer: Kubernetes API %s: %w", method, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxKubeResponseBytes))
+	if err != nil {
+		return 0, nil, fmt.Errorf("issuer: read Kubernetes API %s response: %w", method, err)
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+func buildKubeRequest(ctx context.Context, method, endpoint, contentType, token string, body []byte) (*http.Request, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(rctx, method, endpoint, reader)
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return nil, fmt.Errorf("issuer: build Kubernetes API request: %w", err)
 	}
@@ -481,26 +494,21 @@ func (c *KubeSecretsClient) do(ctx context.Context, method, endpoint, contentTyp
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("issuer: Kubernetes API %s: %w", method, err)
-	}
-	return resp, nil
+	return req, nil
 }
 
 func (c *KubeSecretsClient) GetSecret(ctx context.Context, namespace, name string) (SecretRecord, error) {
-	resp, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
+	status, respBody, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
 	if err != nil {
 		return SecretRecord{}, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return SecretRecord{}, ErrSecretNotFound
 	}
-	if resp.StatusCode != http.StatusOK {
-		return SecretRecord{}, fmt.Errorf("issuer: get secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return SecretRecord{}, fmt.Errorf("issuer: get secret %s/%s: HTTP %d", namespace, name, status)
 	}
-	return decodeSecretRecord(resp.Body, namespace, name)
+	return decodeSecretRecord(bytes.NewReader(respBody), namespace, name)
 }
 
 func decodeSecretRecord(r io.Reader, namespace, name string) (SecretRecord, error) {
@@ -520,6 +528,7 @@ func decodeSecretRecord(r io.Reader, namespace, name string) (SecretRecord, erro
 		Name:            sec.Metadata.Name,
 		Namespace:       sec.Metadata.Namespace,
 		ResourceVersion: sec.Metadata.ResourceVersion,
+		Type:            sec.Type,
 		Labels:          sec.Metadata.Labels,
 		Annotations:     sec.Metadata.Annotations,
 		Data:            data,
@@ -531,6 +540,10 @@ func encodeSecretObject(rec SecretRecord) ([]byte, error) {
 	for k, v := range rec.Data {
 		encoded[k] = base64.StdEncoding.EncodeToString(v)
 	}
+	secretType := rec.Type
+	if secretType == "" {
+		secretType = "Opaque"
+	}
 	return json.Marshal(k8sSecretObject{
 		APIVersion: "v1",
 		Kind:       "Secret",
@@ -541,7 +554,7 @@ func encodeSecretObject(rec SecretRecord) ([]byte, error) {
 			Labels:          rec.Labels,
 			Annotations:     rec.Annotations,
 		},
-		Type: "Opaque",
+		Type: secretType,
 		Data: encoded,
 	})
 }
@@ -551,18 +564,17 @@ func (c *KubeSecretsClient) CreateSecret(ctx context.Context, rec SecretRecord) 
 	if err != nil {
 		return SecretRecord{}, fmt.Errorf("issuer: encode secret %s/%s: %w", rec.Namespace, rec.Name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(rec.Namespace), "application/json", body)
+	status, respBody, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(rec.Namespace), "application/json", body)
 	if err != nil {
 		return SecretRecord{}, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	switch resp.StatusCode {
+	switch status {
 	case http.StatusCreated, http.StatusOK:
-		return decodeSecretRecord(resp.Body, rec.Namespace, rec.Name)
+		return decodeSecretRecord(bytes.NewReader(respBody), rec.Namespace, rec.Name)
 	case http.StatusConflict:
 		return SecretRecord{}, ErrSecretConflict
 	default:
-		return SecretRecord{}, fmt.Errorf("issuer: create secret %s/%s: HTTP %d", rec.Namespace, rec.Name, resp.StatusCode)
+		return SecretRecord{}, fmt.Errorf("issuer: create secret %s/%s: HTTP %d", rec.Namespace, rec.Name, status)
 	}
 }
 
@@ -571,21 +583,39 @@ func (c *KubeSecretsClient) UpdateSecret(ctx context.Context, rec SecretRecord) 
 	if err != nil {
 		return SecretRecord{}, fmt.Errorf("issuer: encode secret %s/%s: %w", rec.Namespace, rec.Name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPut, c.secretURL(rec.Namespace, rec.Name), "application/json", body)
+	status, respBody, err := c.do(ctx, http.MethodPut, c.secretURL(rec.Namespace, rec.Name), "application/json", body)
 	if err != nil {
 		return SecretRecord{}, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	switch resp.StatusCode {
+	switch status {
 	case http.StatusOK:
-		return decodeSecretRecord(resp.Body, rec.Namespace, rec.Name)
+		return decodeSecretRecord(bytes.NewReader(respBody), rec.Namespace, rec.Name)
 	case http.StatusConflict:
 		return SecretRecord{}, ErrSecretConflict
 	case http.StatusNotFound:
 		return SecretRecord{}, ErrSecretNotFound
 	default:
-		return SecretRecord{}, fmt.Errorf("issuer: update secret %s/%s: HTTP %d", rec.Namespace, rec.Name, resp.StatusCode)
+		return SecretRecord{}, fmt.Errorf("issuer: update secret %s/%s: HTTP %d", rec.Namespace, rec.Name, status)
 	}
+}
+
+func (c *KubeSecretsClient) PatchSecretData(ctx context.Context, namespace, name string, data map[string][]byte) error {
+	encoded := make(map[string]string, len(data))
+	for k, v := range data {
+		encoded[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	body, err := json.Marshal(map[string]any{"data": encoded})
+	if err != nil {
+		return fmt.Errorf("issuer: encode secret patch %s/%s: %w", namespace, name, err)
+	}
+	status, _, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/strategic-merge-patch+json", body)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("issuer: patch secret %s/%s: HTTP %d", namespace, name, status)
+	}
+	return nil
 }
 
 func (c *KubeSecretsClient) secretsCollectionURL(namespace string) string {
