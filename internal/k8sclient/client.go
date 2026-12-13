@@ -43,6 +43,10 @@ func New() (*Client, error) {
 	return newFromFiles("https://kubernetes.default.svc", serviceAccountTokenPath, serviceAccountCAPath)
 }
 
+func NewFromFiles(baseURL, tokenPath, caPath string) (*Client, error) {
+	return newFromFiles(baseURL, tokenPath, caPath)
+}
+
 // newFromFiles builds a Client from a base URL and the on-disk token/CA
 // paths. New() calls this with the real in-cluster mount paths; tests call it
 // with temp files so the service-account-reading behaviour stays covered
@@ -60,7 +64,7 @@ func newFromFiles(baseURL, tokenPath, caPath string) (*Client, error) {
 	pool.AppendCertsFromPEM(caBytes)
 
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{RootCAs: pool},
+		TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 	}
 	return &Client{
 		baseURL: baseURL,
@@ -119,6 +123,21 @@ func (c *Client) Post(ctx context.Context, path string, body []byte) (int, error
 		return 0, err
 	}
 	resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+func (c *Client) Put(ctx context.Context, path string, body []byte) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
 	return resp.StatusCode, nil
 }
 

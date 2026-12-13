@@ -2,6 +2,7 @@ package k8sclient
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -94,9 +95,12 @@ func TestNewFromFiles(t *testing.T) {
 			t.Fatalf("write ca: %v", err)
 		}
 
-		c, err := newFromFiles(srv.URL, tokenPath, caPath)
+		c, err := NewFromFiles(srv.URL, tokenPath, caPath)
 		if err != nil {
-			t.Fatalf("newFromFiles: %v", err)
+			t.Fatalf("NewFromFiles: %v", err)
+		}
+		if tr, ok := c.httpClient.Transport.(*http.Transport); !ok || tr.TLSClientConfig.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("TLS MinVersion = %v, want TLS 1.2", c.httpClient.Transport)
 		}
 		if c.httpClient.Timeout != 15*time.Second {
 			t.Errorf("httpClient.Timeout = %v, want 15s", c.httpClient.Timeout)
@@ -582,6 +586,46 @@ func TestClient_Watch(t *testing.T) {
 		err := c.Watch(context.Background(), "/\x7f", func(WatchEvent) error { return nil })
 		if err == nil {
 			t.Fatal("expected a request-construction error for a control character in the path, got nil")
+		}
+	})
+}
+
+func TestPut(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sends PUT with bearer token and json content type", func(t *testing.T) {
+		t.Parallel()
+		var gotMethod, gotAuth, gotCT, gotBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotAuth = r.Header.Get("Authorization")
+			gotCT = r.Header.Get("Content-Type")
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		st, err := c.Put(context.Background(), "/apis/test/v1/items/a/status", []byte(`{"status":{"ok":true}}`))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if st != http.StatusOK || gotMethod != http.MethodPut || gotAuth != "Bearer "+testToken || gotCT != "application/json" || gotBody != `{"status":{"ok":true}}` {
+			t.Fatalf("unexpected PUT: st=%d method=%s auth=%s ct=%s body=%s", st, gotMethod, gotAuth, gotCT, gotBody)
+		}
+	})
+
+	t.Run("transport and request construction errors", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+		c := newTestClient(srv)
+		if _, err := c.Put(context.Background(), "/x", []byte(`{}`)); err == nil {
+			t.Fatal("expected transport error")
+		}
+		if _, err := c.Put(context.Background(), "/\x7f", []byte(`{}`)); err == nil {
+			t.Fatal("expected request construction error")
 		}
 	})
 }

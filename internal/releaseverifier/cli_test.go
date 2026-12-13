@@ -1,0 +1,337 @@
+package releaseverifier
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func writeTLSClientCreds(t *testing.T, srv *httptest.Server) (tokenPath, caPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	tokenPath = filepath.Join(dir, "token")
+	caPath = filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(tokenPath, []byte("test-sa-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, caPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return tokenPath, caPath
+}
+
+func setupCLIFeed(t *testing.T) (feedDir, chartDir, rootPath string) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	feed := newTestFeedRepo(t, now)
+	chartRaw, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.0.0", standardChartFiles("allodium-agent", "1.0.0"))
+	feed.files["charts/allodium-agent-1.0.0.tgz"] = chartRaw
+	feed.publish(sampleManifest("1.0.0", 1, &chartMeta), true, feed.targetKeys[:2])
+
+	feedDir = t.TempDir()
+	feed.writeToDir(feedDir)
+
+	chartDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(chartDir, "allodium-agent-1.0.0.tgz"), chartRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rootPath = filepath.Join(feedDir, "metadata", "1.root.json")
+	return feedDir, chartDir, rootPath
+}
+
+func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[string]Release) {
+	t.Helper()
+	var mu sync.Mutex
+	releases := make(map[string]Release)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases":
+			items := make([]Release, 0, len(releases))
+			for _, rel := range releases {
+				items = append(items, rel)
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(ReleaseList{Items: items})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/"):
+			name := strings.TrimPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/")
+			rel, ok := releases[name]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(rel)
+		case r.Method == http.MethodPost && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases":
+			raw, _ := io.ReadAll(r.Body)
+			var rel Release
+			_ = json.Unmarshal(raw, &rel)
+			releases[rel.Metadata.Name] = rel
+			w.WriteHeader(http.StatusCreated)
+		case (r.Method == http.MethodPatch || r.Method == http.MethodPut) && strings.HasSuffix(r.URL.Path, "/status"):
+			trimmed := strings.TrimPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/")
+			name := strings.TrimSuffix(trimmed, "/status")
+			raw, _ := io.ReadAll(r.Body)
+			var patch releaseStatusPatch
+			_ = json.Unmarshal(raw, &patch)
+			rel := releases[name]
+			rel.Status = patch.Status
+			releases[name] = rel
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/"):
+			name := strings.TrimPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/")
+			delete(releases, name)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/allodium-updater/events":
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tenant-a/configmaps/agent-cfg":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "agent-cfg", "namespace": "tenant-a"},
+				"data":       map[string]any{"mode": "drifted", "extra": "base"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	return srv, &mu, releases
+}
+
+func mapEnv(values map[string]string) func(string) string {
+	return func(k string) string { return values[k] }
+}
+
+func TestCLI_UnknownAndUsageErrors(t *testing.T) {
+	t.Parallel()
+	var out, errBuf bytes.Buffer
+	if code := RunCLIWithIO(context.Background(), nil, nil, &out, &errBuf); code != 2 {
+		t.Errorf("no args code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"unknown"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("unknown cmd code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"verify", "--output", "xml"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("verify bad output code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"status", "--output", "xml"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("status bad output code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"diff", "--output", "xml"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("diff bad output code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"run", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("run bad flag code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"render", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("render bad flag code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"verify", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("verify bad flag code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"status", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("status bad flag code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"diff", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("diff bad flag code = %d, want 2", code)
+	}
+}
+
+func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
+	t.Parallel()
+
+	feedDir, chartDir, rootPath := setupCLIFeed(t)
+	srv, _, _ := newMockK8sTLSServer(t)
+	t.Cleanup(srv.Close)
+	tokenPath, caPath := writeTLSClientCreds(t, srv)
+
+	valuesDir := t.TempDir()
+	valuesFile := filepath.Join(valuesDir, "values.yaml")
+	if err := os.WriteFile(valuesFile, []byte("defaults:\n  replicas: 2\ncomponents:\n  agent:\n    config:\n      mode: prod\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flatValuesFile := filepath.Join(valuesDir, "flat.yaml")
+	if err := os.WriteFile(flatValuesFile, []byte("replicas: 3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("verify text and json", func(t *testing.T) {
+		t.Parallel()
+		var out, errBuf bytes.Buffer
+		code := RunCLIWithIO(context.Background(), []string{
+			"verify", "--feed-dir", feedDir, "--pinned-root", rootPath, "--channel", "stable",
+		}, mapEnv(nil), &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "verified channel=stable version=1.0.0") {
+			t.Fatalf("verify text code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), []string{
+			"verify", "--feed-dir", feedDir, "--pinned-root", rootPath, "--output", "json",
+		}, mapEnv(nil), &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), `"verified": true`) {
+			t.Fatalf("verify json code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), []string{
+			"verify", "--feed-dir", feedDir, "--pinned-root", rootPath, "--min-sequence", "99",
+		}, mapEnv(nil), &out, &errBuf)
+		if code != 1 || !strings.Contains(errBuf.String(), "refused") {
+			t.Fatalf("verify refused code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("render with chart-dir, values, and namespace-map", func(t *testing.T) {
+		t.Parallel()
+		var out, errBuf bytes.Buffer
+		code := RunCLIWithIO(context.Background(), []string{
+			"render",
+			"--feed-dir", feedDir,
+			"--pinned-root", rootPath,
+			"--chart-dir", chartDir,
+			"--values-file", valuesFile,
+			"--namespace-map", "allodium-platform=tenant-a",
+			"--kube-version", "1.30.0",
+		}, mapEnv(nil), &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "namespace: tenant-a") {
+			t.Fatalf("render code=%d err=%q out=%q", code, errBuf.String(), out.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), []string{
+			"render", "--feed-dir", feedDir, "--pinned-root", rootPath, "--values-file", flatValuesFile,
+		}, mapEnv(nil), &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "replicas: 3") {
+			t.Fatalf("render flat values code=%d err=%q", code, errBuf.String())
+		}
+	})
+
+	t.Run("diff text and json against TLS k8s mock", func(t *testing.T) {
+		t.Parallel()
+		var out, errBuf bytes.Buffer
+		args := []string{
+			"diff",
+			"--feed-dir", feedDir,
+			"--pinned-root", rootPath,
+			"--chart-dir", chartDir,
+			"--namespace-map", "allodium-platform=tenant-a",
+			"--k8s-api-server", srv.URL,
+			"--k8s-token-file", tokenPath,
+			"--k8s-ca-file", caPath,
+		}
+		code := RunCLIWithIO(context.Background(), args, mapEnv(nil), &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "drifted=1") || !strings.Contains(out.String(), "data.mode") {
+			t.Fatalf("diff text code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), append(args, "--output", "json"), mapEnv(nil), &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), `"driftedCount": 1`) {
+			t.Fatalf("diff json code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+	})
+
+	t.Run("run --once, status table & json, and continuous run", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		env := mapEnv(map[string]string{
+			"VERIFIER_PINNED_ROOT":     rootPath,
+			"VERIFIER_MIN_SEQUENCE":    "1",
+			"VERIFIER_CHANNEL":         "stable",
+			"VERIFIER_NAMESPACE":       "allodium-updater",
+			"VERIFIER_RUNNING_VERSION": "0.9.0",
+			"VERIFIER_POLL_INTERVAL":   "10ms",
+			"VERIFIER_METRICS_ADDR":    "127.0.0.1:0",
+			"VERIFIER_POD_NAME":        "verifier-0",
+			"VERIFIER_K8S_API_SERVER":  srv.URL,
+			"VERIFIER_K8S_TOKEN_FILE":  tokenPath,
+			"VERIFIER_K8S_CA_FILE":     caPath,
+		})
+		code := RunCLIWithIO(context.Background(), []string{
+			"run", "--feed-dir", feedDir, "--namespace-map", "allodium-platform=tenant-a", "--once",
+		}, env, &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), `"phase": "Available"`) {
+			t.Fatalf("run --once code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), []string{"status"}, env, &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), "release-1.0.0") || !strings.Contains(out.String(), "Available") {
+			t.Fatalf("status table code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), []string{"status", "--output", "json"}, env, &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), `"release-1.0.0"`) {
+			t.Fatalf("status json code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(ctx, []string{"run", "--feed-dir", feedDir, "--metrics-addr", ""}, env, &out, &errBuf)
+		if code != 0 && code != 1 {
+			t.Fatalf("continuous run code=%d err=%q", code, errBuf.String())
+		}
+	})
+}
+
+func TestCLI_ConfigErrorHelpers(t *testing.T) {
+	t.Parallel()
+
+	if _, err := parseNamespaceMap("bad-entry"); err == nil {
+		t.Error("expected namespace map parse error")
+	}
+	if _, _, err := loadValuesFile("/nonexistent/values.yaml"); err == nil {
+		t.Error("expected missing values file error")
+	}
+	badYAML := filepath.Join(t.TempDir(), "bad.yaml")
+	_ = os.WriteFile(badYAML, []byte("a: [unclosed"), 0o600)
+	if _, _, err := loadValuesFile(badYAML); err == nil {
+		t.Error("expected invalid YAML error")
+	}
+	if _, _, err := loadFeedConfig(feedFlags{}); err == nil {
+		t.Error("expected missing feed error")
+	}
+	if _, _, err := loadFeedConfig(feedFlags{feedURL: "https://example.com"}); err == nil {
+		t.Error("expected missing pinned root error")
+	}
+	if _, _, err := loadFeedConfig(feedFlags{feedURL: "https://example.com", pinnedRoot: "/no/such/root.json"}); err == nil {
+		t.Error("expected missing root file error")
+	}
+	if _, err := openChartSource(chartFlags{chartBaseURL: "https://charts.example.com", chartPrefix: "charts"}, nil); err != nil {
+		t.Errorf("openChartSource valid URL err = %v", err)
+	}
+	if _, err := openChartSource(chartFlags{chartBaseURL: "ftp://bad"}, nil); err == nil {
+		t.Error("expected invalid chart URL error")
+	}
+	if _, err := startMetricsServer(context.Background(), "127.0.0.1:999999", NewMetrics(), nil); err == nil {
+		t.Error("expected invalid listen address error")
+	}
+	if got := envInt64(mapEnv(map[string]string{"N": "bad"}), "N", 7); got != 7 {
+		t.Errorf("envInt64 fallback = %d, want 7", got)
+	}
+	if got := envDuration(mapEnv(map[string]string{"D": "bad"}), "D", time.Minute); got != time.Minute {
+		t.Errorf("envDuration fallback = %v, want 1m", got)
+	}
+}
