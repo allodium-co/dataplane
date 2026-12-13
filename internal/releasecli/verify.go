@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"github.com/theupdateframework/go-tuf/v2/metadata/trustedmetadata"
 )
@@ -24,12 +25,13 @@ type VerifyOptions struct {
 }
 
 type VerifiedRelease struct {
-	Path       string
-	Digest     release.Digest
-	Manifest   release.Manifest
-	ProofPath  string
-	Revoked    bool
-	ActiveHold *Hold
+	Path          string
+	Digest        release.Digest
+	Manifest      release.Manifest
+	ProofPath     string
+	SigsumWarning string
+	Revoked       bool
+	ActiveHold    *Hold
 }
 
 type VerifyResult struct {
@@ -55,7 +57,7 @@ func VerifyRepo(opts VerifyOptions) (VerifyResult, error) {
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	revList, err := verifyRevocationsIfPresent(opts.RepoDir, &tm.Root.Signed, now)
+	revList, err := verifyRevocations(opts.RepoDir, &tm.Root.Signed, now)
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -139,6 +141,9 @@ func verifyTimestampFile(repoDir string, tm *trustedmetadata.TrustedMetadata) er
 
 func verifySnapshotFile(repoDir string, tm *trustedmetadata.TrustedMetadata) error {
 	snapMeta := tm.Timestamp.Signed.Meta["snapshot.json"]
+	if snapMeta == nil {
+		return errors.New("timestamp metadata missing snapshot.json entry")
+	}
 	snapFile := filepath.Join(metadataDir(repoDir), fmt.Sprintf("%d.snapshot.json", snapMeta.Version))
 	snapBytes, err := os.ReadFile(snapFile)
 	if err != nil {
@@ -152,6 +157,9 @@ func verifySnapshotFile(repoDir string, tm *trustedmetadata.TrustedMetadata) err
 
 func verifyTargetsFile(repoDir string, tm *trustedmetadata.TrustedMetadata) error {
 	targetsMeta := tm.Snapshot.Signed.Meta["targets.json"]
+	if targetsMeta == nil {
+		return errors.New("snapshot metadata missing targets.json entry")
+	}
 	targetsFile := filepath.Join(metadataDir(repoDir), fmt.Sprintf("%d.targets.json", targetsMeta.Version))
 	targetsBytes, err := os.ReadFile(targetsFile)
 	if err != nil {
@@ -171,13 +179,13 @@ func classifyTUFError(role string, err error) error {
 	return fmt.Errorf("verify %s: %w", role, err)
 }
 
-func verifyRevocationsIfPresent(repoDir string, root *metadata.RootType, now time.Time) (*release.RevocationList, error) {
+func verifyRevocations(repoDir string, root *metadata.RootType, now time.Time) (*release.RevocationList, error) {
 	env, ok, err := loadRevocationsIfPresent(repoDir)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: revocations.json is missing", ErrInvalidRevocation)
 	}
 	if err := VerifyRevocationEnvelope(env, root, now); err != nil {
 		return nil, err
@@ -223,6 +231,10 @@ func verifyHoldFile(path string, root *metadata.RootType, now time.Time) (Hold, 
 	if err != nil {
 		return Hold{}, false, err
 	}
+	wantName := env.Signed.Digest.Hex() + ".json"
+	if filepath.Base(path) != wantName {
+		return Hold{}, false, fmt.Errorf("%w: hold filename %q does not match digest filename %q", ErrInvalidHold, filepath.Base(path), wantName)
+	}
 	if err := VerifyHoldEnvelope(env, root); err != nil {
 		return Hold{}, false, err
 	}
@@ -246,42 +258,62 @@ func verifyAllTargets(
 
 	out := make([]VerifiedRelease, 0, len(paths))
 	for _, path := range paths {
-		vr, err := verifySingleTarget(repoDir, path, targets[path], sigsumCfg, minSeq, revList, activeHolds)
+		vr, err := verifySingleTarget(repoDir, path, targets[path], sigsumCfg, revList, activeHolds)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, vr)
 	}
+	if err := checkMinSequenceFloor(out, minSeq); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+func checkMinSequenceFloor(releases []VerifiedRelease, minSeq int64) error {
+	if minSeq <= 0 {
+		return nil
+	}
+	var maxSeq int64
+	for _, r := range releases {
+		if r.Manifest.Sequence > maxSeq {
+			maxSeq = r.Manifest.Sequence
+		}
+	}
+	if maxSeq < minSeq {
+		return fmt.Errorf("%w: highest release sequence %d is below minimum %d", ErrSequenceRegression, maxSeq, minSeq)
+	}
+	return nil
 }
 
 func verifySingleTarget(
 	repoDir, path string,
 	tf *metadata.TargetFiles,
 	sigsumCfg SigsumRootConfig,
-	minSeq int64,
 	revList *release.RevocationList,
 	activeHolds []Hold,
 ) (VerifiedRelease, error) {
-	target, manifest, rawManifest, err := unwrapAndCheckTarget(repoDir, path, tf, minSeq)
+	target, manifest, rawManifest, err := unwrapTargetFromRepo(repoDir, path, tf)
 	if err != nil {
 		return VerifiedRelease{}, err
 	}
-	if err := verifyTargetSigsumProof(repoDir, target, rawManifest, sigsumCfg); err != nil {
+	sigsumWarning, err := verifyTargetSigsumProofWithMode(repoDir, target, rawManifest, sigsumCfg)
+	if err != nil {
 		return VerifiedRelease{}, fmt.Errorf("target %s: %w", path, err)
 	}
 	digest := target.Digest()
 	return VerifiedRelease{
-		Path:       path,
-		Digest:     digest,
-		Manifest:   manifest,
-		ProofPath:  target.Custom.SigsumProof,
-		Revoked:    revList != nil && revList.IsRevoked(digest),
-		ActiveHold: findActiveHold(activeHolds, digest),
+		Path:          path,
+		Digest:        digest,
+		Manifest:      manifest,
+		ProofPath:     target.Custom.SigsumProof,
+		SigsumWarning: sigsumWarning,
+		Revoked:       revList != nil && revList.IsRevoked(digest),
+		ActiveHold:    findActiveHold(activeHolds, digest),
 	}, nil
 }
 
-func unwrapAndCheckTarget(repoDir, path string, tf *metadata.TargetFiles, minSeq int64) (release.Target, release.Manifest, []byte, error) {
+func unwrapTargetFromRepo(repoDir, path string, tf *metadata.TargetFiles) (release.Target, release.Manifest, []byte, error) {
 	target, err := fromMetadataTargetFiles(path, tf)
 	if err != nil {
 		return release.Target{}, release.Manifest{}, nil, fmt.Errorf("target %s: %w", path, err)
@@ -293,9 +325,6 @@ func unwrapAndCheckTarget(repoDir, path string, tf *metadata.TargetFiles, minSeq
 	manifest, err := target.Unwrap(rawManifest)
 	if err != nil {
 		return release.Target{}, release.Manifest{}, nil, fmt.Errorf("target %s: %w", path, err)
-	}
-	if minSeq > 0 && manifest.Sequence < minSeq {
-		return release.Target{}, release.Manifest{}, nil, fmt.Errorf("%w: target %s sequence %d is below minimum %d", ErrSequenceRegression, path, manifest.Sequence, minSeq)
 	}
 	return target, manifest, rawManifest, nil
 }
@@ -349,6 +378,17 @@ func readAndCheckConsistentTarget(repoDir string, target release.Target) ([]byte
 		return nil, errors.New("consistent-snapshot target copy differs from plain target")
 	}
 	return raw, nil
+}
+
+func verifyTargetSigsumProofWithMode(repoDir string, target release.Target, rawManifest []byte, sigsumCfg SigsumRootConfig) (string, error) {
+	err := verifyTargetSigsumProof(repoDir, target, rawManifest, sigsumCfg)
+	if err == nil {
+		return "", nil
+	}
+	if sigsumCfg.Mode == releasetrust.LogProofWarn {
+		return err.Error(), nil
+	}
+	return "", err
 }
 
 func verifyTargetSigsumProof(repoDir string, target release.Target, rawManifest []byte, sigsumCfg SigsumRootConfig) error {

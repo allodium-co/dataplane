@@ -259,5 +259,8 @@ func loadTUFKeyFromPublicPEM(path string) (*metadata.Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err := signerOptsForPublic(pub); err != nil {
+		return nil, err
+	}
 	return metadata.KeyFromPublicKey(pub)
 }

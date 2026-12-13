@@ -1,6 +1,7 @@
 package releasecli
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
 type DiffOptions struct {
@@ -135,7 +137,11 @@ func loadCandidateAgainstRepo(repoDir, manifestPath string) (*release.Manifest, 
 	if repoDir == "" {
 		return nil, to, toRaw, nil
 	}
-	return findLatestChannelManifest(repoDir, to.Channel, to.Sequence), to, toRaw, nil
+	prev, err := findLatestChannelManifest(repoDir, to.Channel, to.Sequence)
+	if err != nil {
+		return nil, release.Manifest{}, nil, err
+	}
+	return prev, to, toRaw, nil
 }
 
 func loadLatestTwoFromRepo(repoDir string) (*release.Manifest, release.Manifest, []byte, error) {
@@ -147,11 +153,18 @@ func loadLatestTwoFromRepo(repoDir string) (*release.Manifest, release.Manifest,
 		return nil, release.Manifest{}, nil, fmt.Errorf("no releases found in %s", repoDir)
 	}
 	latest := manifests[len(manifests)-1]
-	if len(manifests) == 1 {
-		return nil, latest.manifest, rawByPath[latest.path], nil
+	prev := findPreviousOnChannel(manifests[:len(manifests)-1], latest.manifest.Channel)
+	return prev, latest.manifest, rawByPath[latest.path], nil
+}
+
+func findPreviousOnChannel(manifests []indexedManifest, channel release.Channel) *release.Manifest {
+	for i := len(manifests) - 1; i >= 0; i-- {
+		if manifests[i].manifest.Channel == channel {
+			cp := manifests[i].manifest
+			return &cp
+		}
 	}
-	prev := manifests[len(manifests)-2].manifest
-	return &prev, latest.manifest, rawByPath[latest.path], nil
+	return nil
 }
 
 type indexedManifest struct {
@@ -164,10 +177,14 @@ func loadRepoManifests(repoDir string) ([]indexedManifest, map[string][]byte, er
 	if err != nil {
 		return nil, nil, err
 	}
+	return unwrapTargetsList(repoDir, targets)
+}
+
+func unwrapTargetsList(repoDir string, targets *metadata.Metadata[metadata.TargetsType]) ([]indexedManifest, map[string][]byte, error) {
 	var list []indexedManifest
 	rawByPath := make(map[string][]byte)
-	for path := range targets.Signed.Targets {
-		raw, m, err := readAndParseManifest(filepath.Join(targetsDir(repoDir), filepath.FromSlash(path)))
+	for path, tf := range targets.Signed.Targets {
+		_, m, raw, err := unwrapTargetFromRepo(repoDir, path, tf)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -180,11 +197,25 @@ func loadRepoManifests(repoDir string) ([]indexedManifest, map[string][]byte, er
 	return list, rawByPath, nil
 }
 
-func findLatestChannelManifest(repoDir string, channel release.Channel, belowSeq int64) *release.Manifest {
-	list, _, err := loadRepoManifests(repoDir)
-	if err != nil {
-		return nil
+func findLatestChannelManifest(repoDir string, channel release.Channel, belowSeq int64) (*release.Manifest, error) {
+	if _, err := loadLatestRoot(repoDir); err != nil {
+		return nil, err
 	}
+	targets, err := loadLatestTargets(repoDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	list, _, err := unwrapTargetsList(repoDir, targets)
+	if err != nil {
+		return nil, err
+	}
+	return latestChannelManifestBelow(list, channel, belowSeq), nil
+}
+
+func latestChannelManifestBelow(list []indexedManifest, channel release.Channel, belowSeq int64) *release.Manifest {
 	var best *release.Manifest
 	for i := range list {
 		m := list[i].manifest
@@ -412,7 +443,7 @@ func inspectFirstPartyImage(comp string, img release.Image) (string, string) {
 func inspectThirdPartyImage(comp string, img release.Image, pinnedDigests map[release.Digest]struct{}) (string, string) {
 	pinStatus := "not-checked"
 	var warn string
-	if len(pinnedDigests) > 0 {
+	if pinnedDigests != nil {
 		if _, ok := pinnedDigests[img.Digest]; ok {
 			pinStatus = "matches-chart-values"
 		} else {
@@ -427,26 +458,40 @@ func collectChartPinnedDigests(rootDir string) (map[release.Digest]struct{}, err
 	if strings.TrimSpace(rootDir) == "" {
 		return nil, nil
 	}
+	if _, err := os.Stat(rootDir); err != nil {
+		return nil, fmt.Errorf("chart values directory %s: %w", rootDir, err)
+	}
 	found := make(map[release.Digest]struct{})
+	scanned := 0
 	for _, sub := range []string{"charts", filepath.Join("deployments", "common")} {
-		if err := scanYAMLDirDigests(filepath.Join(rootDir, sub), found); err != nil {
+		ok, err := scanYAMLDirDigests(filepath.Join(rootDir, sub), found)
+		if err != nil {
 			return nil, err
 		}
+		if ok {
+			scanned++
+		}
+	}
+	if scanned == 0 {
+		return nil, fmt.Errorf("chart values directory %s has neither charts/ nor deployments/common/", rootDir)
 	}
 	return found, nil
 }
 
-func scanYAMLDirDigests(dir string, found map[release.Digest]struct{}) error {
-	if _, err := os.Stat(dir); err != nil {
-		return nil
+func scanYAMLDirDigests(dir string, found map[release.Digest]struct{}) (bool, error) {
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
 	}
-	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 		return scanYAMLFileDigests(path, d, walkErr, found)
 	})
+	return true, err
 }
 
 func scanYAMLFileDigests(path string, d fs.DirEntry, walkErr error, found map[release.Digest]struct{}) error {
-	if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".yaml") {
+	if walkErr != nil || d.IsDir() || (!strings.HasSuffix(d.Name(), ".yaml") && !strings.HasSuffix(d.Name(), ".yml")) {
 		return walkErr
 	}
 	raw, err := os.ReadFile(path)

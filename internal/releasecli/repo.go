@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	sigsumcrypto "sigsum.org/sigsum-go/pkg/crypto"
 )
@@ -58,6 +59,7 @@ type RootRotateOptions struct {
 	RemoveKeys  map[string][]string
 	Thresholds  map[string]int
 	ExpiresDays int
+	SigsumMode  releasetrust.LogProofMode
 	Sigsum      *SigsumRootConfig
 	Signers     []Signer
 	Now         time.Time
@@ -149,7 +151,25 @@ func InitRoot(opts RootInitOptions) (RootInitResult, error) {
 	if err := ensureRepoDirs(opts.RepoDir); err != nil {
 		return RootInitResult{}, err
 	}
-	return signAndWriteRoot(opts.RepoDir, root, nil, opts.Signers)
+	res, err := signAndWriteRoot(opts.RepoDir, root, nil, opts.Signers)
+	if err != nil {
+		return RootInitResult{}, err
+	}
+	if err := writeInitialRevocations(opts.RepoDir, &root.Signed, opts.Signers, resolveNow(opts.Now)); err != nil {
+		return RootInitResult{}, err
+	}
+	return res, nil
+}
+
+func writeInitialRevocations(repoDir string, root *metadata.RootType, signers []Signer, now time.Time) error {
+	rl := release.RevocationList{
+		Schema:  release.CurrentSchemaVersion,
+		Version: 1,
+		Expires: now.AddDate(0, 0, DefaultRevocationExpiryDays).Format(time.RFC3339),
+		Revoked: []release.Revocation{},
+	}
+	_, err := signAndWriteRevocations(repoDir, rl, root, signers)
+	return err
 }
 
 func buildInitialRoot(opts RootInitOptions) (*metadata.Metadata[metadata.RootType], error) {
@@ -159,6 +179,9 @@ func buildInitialRoot(opts RootInitOptions) (*metadata.Metadata[metadata.RootTyp
 	root.Signed.ConsistentSnapshot = true
 	root.Signed.Version = 1
 	if err := populateInitialRootRoles(root.Signed, opts); err != nil {
+		return nil, err
+	}
+	if err := validateRootRoles(root.Signed); err != nil {
 		return nil, err
 	}
 	if err := checkDistinctRoleKeys(root.Signed); err != nil {
@@ -234,23 +257,67 @@ func prepareRotatedRoot(prev *metadata.Metadata[metadata.RootType], opts RootRot
 	if err := applyRootMutations(next.Signed, opts); err != nil {
 		return nil, err
 	}
-	if err := validateRotatedRoot(next, opts.Sigsum); err != nil {
+	if err := validateRotatedRoot(next, opts.Sigsum, opts.SigsumMode); err != nil {
 		return nil, err
 	}
 	return next, nil
 }
 
-func validateRotatedRoot(next *metadata.Metadata[metadata.RootType], sigsum *SigsumRootConfig) error {
+func validateRotatedRoot(next *metadata.Metadata[metadata.RootType], sigsum *SigsumRootConfig, modeOverride releasetrust.LogProofMode) error {
 	if err := validateRootRoles(next.Signed); err != nil {
 		return err
 	}
 	if err := checkDistinctRoleKeys(next.Signed); err != nil {
 		return err
 	}
+	return applyRotatedSigsumConfig(&next.Signed, sigsum, modeOverride)
+}
+
+func applyRotatedSigsumConfig(root *metadata.RootType, sigsum *SigsumRootConfig, modeOverride releasetrust.LogProofMode) error {
 	if sigsum != nil {
-		return SetRootSigsumConfig(&next.Signed, *sigsum)
+		merged := *sigsum
+		if merged.Mode == "" {
+			if existing, err := GetRootSigsumConfig(root); err == nil {
+				merged.Mode = existing.Mode
+			}
+		}
+		return SetRootSigsumConfig(root, merged)
 	}
-	return nil
+	if modeOverride == "" {
+		return nil
+	}
+	existing, err := GetRootSigsumConfig(root)
+	if err != nil && !errors.Is(err, ErrMissingSigsumPolicy) {
+		return err
+	}
+	existing.Mode = modeOverride
+	return SetRootSigsumConfig(root, existing)
+}
+
+func RefreshRevocations(repoDir string, expiresDays int, signers []Signer, now time.Time) (RevokeReleaseResult, error) {
+	root, err := loadLatestRoot(repoDir)
+	if err != nil {
+		return RevokeReleaseResult{}, err
+	}
+	prev, hasPrev, err := loadRevocationsIfPresent(repoDir)
+	if err != nil {
+		return RevokeReleaseResult{}, err
+	}
+	nextVersion, revoked := nextRevocationSeed(prev, hasPrev)
+	if revoked == nil {
+		revoked = []release.Revocation{}
+	}
+	now = resolveNow(now)
+	rl := release.RevocationList{
+		Schema:  release.CurrentSchemaVersion,
+		Version: nextVersion,
+		Expires: now.AddDate(0, 0, defaultPositive(expiresDays, DefaultRevocationExpiryDays)).Format(time.RFC3339),
+		Revoked: revoked,
+	}
+	if _, err := validateNextRevocationList(rl, prev, hasPrev); err != nil {
+		return RevokeReleaseResult{}, err
+	}
+	return signAndWriteRevocations(repoDir, rl, &root.Signed, signers)
 }
 
 func RevokeRelease(opts RevokeReleaseOptions) (RevokeReleaseResult, error) {
@@ -334,7 +401,7 @@ func AddRelease(ctx context.Context, opts AddReleaseOptions) (AddReleaseResult, 
 	if err != nil {
 		return AddReleaseResult{}, err
 	}
-	if err := requireHardwareSigners(opts.Signers); err != nil {
+	if err := validateTargetSigners(&root.Signed, opts.Signers); err != nil {
 		return AddReleaseResult{}, err
 	}
 	target, manifest, targets, err := prepareReleaseTargets(ctx, &root.Signed, opts)
@@ -342,6 +409,18 @@ func AddRelease(ctx context.Context, opts AddReleaseOptions) (AddReleaseResult, 
 		return AddReleaseResult{}, err
 	}
 	return finalizeAndWriteTargets(opts.RepoDir, &root.Signed, targets, target, manifest, opts.Signers)
+}
+
+func validateTargetSigners(root *metadata.RootType, signers []Signer) error {
+	if err := requireHardwareSigners(signers); err != nil {
+		return err
+	}
+	for _, s := range signers {
+		if err := checkKeyAuthorized(root, metadata.TARGETS, s); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func prepareReleaseTargets(ctx context.Context, root *metadata.RootType, opts AddReleaseOptions) (release.Target, release.Manifest, *metadata.Metadata[metadata.TargetsType], error) {
@@ -356,7 +435,7 @@ func prepareReleaseTargets(ctx context.Context, root *metadata.RootType, opts Ad
 	if err := checkReleaseMonotonicity(opts.RepoDir, targets, target, manifest); err != nil {
 		return release.Target{}, release.Manifest{}, nil, err
 	}
-	proofBytes, proofPath, err := submitAndEncodeSigsumProof(ctx, root, opts, target)
+	proofBytes, proofPath, err := maybeSubmitSigsumProof(ctx, root, opts, target)
 	if err != nil {
 		return release.Target{}, release.Manifest{}, nil, err
 	}
@@ -365,6 +444,17 @@ func prepareReleaseTargets(ctx context.Context, root *metadata.RootType, opts Ad
 		return release.Target{}, release.Manifest{}, nil, err
 	}
 	return target, manifest, targets, nil
+}
+
+func maybeSubmitSigsumProof(ctx context.Context, root *metadata.RootType, opts AddReleaseOptions, target release.Target) ([]byte, string, error) {
+	rootCfg, err := GetRootSigsumConfig(root)
+	if err != nil {
+		return nil, "", err
+	}
+	if rootCfg.Mode == releasetrust.LogProofWarn && opts.SigsumSigner == nil {
+		return nil, "", nil
+	}
+	return submitAndEncodeSigsumProof(ctx, rootCfg, opts, target)
 }
 
 func storeReleaseTarget(repoDir string, target release.Target, rawManifest []byte, proofPath string, proofBytes []byte) error {
@@ -715,7 +805,16 @@ func validateSingleRootRole(role *metadata.Role, name string) error {
 }
 
 func addRoleKeys(root metadata.RootType, role string, keys []*metadata.Key, threshold int) error {
+	seen := make(map[string]struct{}, len(keys))
 	for _, k := range keys {
+		id, err := k.ID()
+		if err != nil {
+			return fmt.Errorf("compute %s key ID: %w", role, err)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("duplicate key %s in role %s", id, role)
+		}
+		seen[id] = struct{}{}
 		if err := root.AddKey(k, role); err != nil {
 			return fmt.Errorf("add %s key: %w", role, err)
 		}
@@ -969,8 +1068,8 @@ func checkSecurityUpgradeAgainstTarget(repoDir, prevTarget string, nextManifest 
 	return nextManifest.CheckSecurityAgainst(prevManifest)
 }
 
-func submitAndEncodeSigsumProof(ctx context.Context, root *metadata.RootType, opts AddReleaseOptions, target release.Target) ([]byte, string, error) {
-	rootCfg, polText, err := resolveSigsumSubmitConfig(root, opts)
+func submitAndEncodeSigsumProof(ctx context.Context, rootCfg SigsumRootConfig, opts AddReleaseOptions, target release.Target) ([]byte, string, error) {
+	polText, err := resolveSigsumSubmitPolicy(rootCfg, opts)
 	if err != nil {
 		return nil, "", err
 	}
@@ -985,22 +1084,20 @@ func submitAndEncodeSigsumProof(ctx context.Context, root *metadata.RootType, op
 	return proofBytes, proofPath, nil
 }
 
-func resolveSigsumSubmitConfig(root *metadata.RootType, opts AddReleaseOptions) (SigsumRootConfig, string, error) {
+func resolveSigsumSubmitPolicy(rootCfg SigsumRootConfig, opts AddReleaseOptions) (string, error) {
 	if opts.SigsumSubmit == nil {
-		return SigsumRootConfig{}, "", errors.New("sigsum submitter is required")
+		return "", errors.New("sigsum submitter is required")
 	}
 	if opts.SigsumSigner == nil {
-		return SigsumRootConfig{}, "", errors.New("sigsum submit private key is required")
+		return "", errors.New("sigsum submit private key is required")
 	}
-	rootCfg, err := GetRootSigsumConfig(root)
-	if err != nil {
-		return SigsumRootConfig{}, "", err
-	}
-	polText := rootCfg.Policy
 	if strings.TrimSpace(opts.SigsumPolicy) != "" {
-		polText = opts.SigsumPolicy
+		return opts.SigsumPolicy, nil
 	}
-	return rootCfg, polText, nil
+	if strings.TrimSpace(rootCfg.Policy) == "" {
+		return "", ErrMissingSigsumPolicy
+	}
+	return rootCfg.Policy, nil
 }
 
 func submitManifestAndVerifyProof(ctx context.Context, opts AddReleaseOptions, rootCfg SigsumRootConfig, polText string) ([]byte, error) {
@@ -1035,6 +1132,9 @@ func writeReleaseArtifacts(repoDir string, target release.Target, rawManifest []
 	hashedTarget := filepath.Join(targetsDir(repoDir), filepath.FromSlash(consistentTargetPath(target.Path, target.Hashes[release.HashSHA256])))
 	if err := writeRepoFile(hashedTarget, rawManifest); err != nil {
 		return err
+	}
+	if proofPath == "" {
+		return nil
 	}
 	proofFile := filepath.Join(targetsDir(repoDir), filepath.FromSlash(proofPath))
 	return writeRepoFile(proofFile, proofBytes)

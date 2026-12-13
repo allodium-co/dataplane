@@ -50,22 +50,13 @@ func (c *pcscPIVCard) PublicKey(slot PIVSlot) (crypto.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.readCertOrAttestationPubKey(slot, s)
+	return c.readAttestedOrCertPubKey(slot, s)
 }
 
-func (c *pcscPIVCard) readCertOrAttestationPubKey(slot PIVSlot, s piv.Slot) (crypto.PublicKey, error) {
-	if cert, err := c.yk.Certificate(s); err == nil {
-		return cert.PublicKey, nil
-	}
-	return c.readAttestationPubKey(slot, s)
-}
-
-func (c *pcscPIVCard) readAttestationPubKey(slot PIVSlot, s piv.Slot) (crypto.PublicKey, error) {
-	att, err := c.yk.Attest(s)
-	if err != nil {
-		return nil, fmt.Errorf("read slot %s certificate or attestation: %w", slot, err)
-	}
-	return att.PublicKey, nil
+func (c *pcscPIVCard) readAttestedOrCertPubKey(slot PIVSlot, s piv.Slot) (crypto.PublicKey, error) {
+	att, attErr := c.yk.Attest(s)
+	cert, certErr := c.yk.Certificate(s)
+	return resolveSlotPublicKey(slot, att, attErr, cert, certErr)
 }
 
 func (c *pcscPIVCard) PrivateKey(slot PIVSlot, pub crypto.PublicKey, pin string, pinPrompt func() (string, error)) (crypto.Signer, error) {
