@@ -212,7 +212,9 @@ resource "kubernetes_config_map" "updater_allowlist" {
     namespace = kubernetes_namespace.pl_updater.metadata[0].name
   }
 
-  data = {}
+  data = {
+    "_initialized" = "true"
+  }
 
   lifecycle {
     ignore_changes = [data]
@@ -385,10 +387,13 @@ resource "kubernetes_manifest" "updater_image_digests_policy_binding" {
     spec = {
       policyName        = local.updater_image_digests_policy_name
       validationActions = ["Audit", "Warn"]
+      # Audit mode must never block pods if the allow-list ConfigMap is absent
+      # or the API server's parameter informer is still syncing; Deny arrives
+      # with enforcing admission in U2.
       paramRef = {
         name                    = kubernetes_config_map.updater_allowlist.metadata[0].name
         namespace               = kubernetes_namespace.pl_updater.metadata[0].name
-        parameterNotFoundAction = "Deny"
+        parameterNotFoundAction = "Allow"
       }
       matchResources = {
         namespaceSelector = {
