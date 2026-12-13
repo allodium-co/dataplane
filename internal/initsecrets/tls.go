@@ -330,10 +330,10 @@ func generateLeaf(cn string, dnsNames []string, notBefore, notAfter time.Time, c
 }
 
 func randomSerial() (*big.Int, error) {
-	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	limit := new(big.Int).Lsh(big.NewInt(1), 127)
 	n, err := rand.Int(rand.Reader, limit)
 	if err != nil {
 		return nil, fmt.Errorf("initsecrets: generate serial number: %w", err)
 	}
-	return n, nil
+	return n.Add(n, big.NewInt(1)), nil
 }

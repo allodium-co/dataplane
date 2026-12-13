@@ -120,19 +120,18 @@ func newHTTPClient(caFile string) (*http.Client, error) {
 }
 
 func (c *Client) GetSecret(ctx context.Context, namespace, name string) (*Secret, bool, error) {
-	resp, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
+	status, data, err := c.do(ctx, http.MethodGet, c.secretURL(namespace, name), "", nil)
 	if err != nil {
 		return nil, false, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return nil, false, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("initsecrets: get secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return nil, false, fmt.Errorf("initsecrets: get secret %s/%s: HTTP %d", namespace, name, status)
 	}
 	var sec Secret
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(&sec); err != nil {
+	if err := json.Unmarshal(data, &sec); err != nil {
 		return nil, false, fmt.Errorf("initsecrets: decode secret %s/%s: %w", namespace, name, err)
 	}
 	return &sec, true, nil
@@ -145,18 +144,17 @@ func (c *Client) CreateSecret(ctx context.Context, sec Secret) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("initsecrets: encode secret %s/%s: %w", sec.Metadata.Namespace, sec.Metadata.Name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(sec.Metadata.Namespace), "application/json", body)
+	status, _, err := c.do(ctx, http.MethodPost, c.secretsCollectionURL(sec.Metadata.Namespace), "application/json", body)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	switch resp.StatusCode {
+	switch status {
 	case http.StatusCreated, http.StatusOK:
 		return true, nil
 	case http.StatusConflict:
 		return false, nil
 	default:
-		return false, fmt.Errorf("initsecrets: create secret %s/%s: HTTP %d", sec.Metadata.Namespace, sec.Metadata.Name, resp.StatusCode)
+		return false, fmt.Errorf("initsecrets: create secret %s/%s: HTTP %d", sec.Metadata.Namespace, sec.Metadata.Name, status)
 	}
 }
 
@@ -165,13 +163,12 @@ func (c *Client) PatchSecret(ctx context.Context, namespace, name string, payloa
 	if err != nil {
 		return fmt.Errorf("initsecrets: encode secret patch %s/%s: %w", namespace, name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/strategic-merge-patch+json", body)
+	status, _, err := c.do(ctx, http.MethodPatch, c.secretURL(namespace, name), "application/strategic-merge-patch+json", body)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("initsecrets: patch secret %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return fmt.Errorf("initsecrets: patch secret %s/%s: HTTP %d", namespace, name, status)
 	}
 	return nil
 }
@@ -190,32 +187,48 @@ func (c *Client) PatchDeploymentAnnotations(ctx context.Context, namespace, name
 	if err != nil {
 		return false, fmt.Errorf("initsecrets: encode deployment patch %s/%s: %w", namespace, name, err)
 	}
-	resp, err := c.do(ctx, http.MethodPatch, c.deploymentURL(namespace, name), "application/strategic-merge-patch+json", body)
+	status, _, err := c.do(ctx, http.MethodPatch, c.deploymentURL(namespace, name), "application/strategic-merge-patch+json", body)
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return false, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("initsecrets: patch deployment %s/%s: HTTP %d", namespace, name, resp.StatusCode)
+	if status != http.StatusOK {
+		return false, fmt.Errorf("initsecrets: patch deployment %s/%s: HTTP %d", namespace, name, status)
 	}
 	return true, nil
 }
 
-func (c *Client) do(ctx context.Context, method, endpoint, contentType string, body []byte) (*http.Response, error) {
+func (c *Client) do(ctx context.Context, method, endpoint, contentType string, body []byte) (int, []byte, error) {
 	token, err := readToken(c.tokenFile)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	rctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
+	req, err := buildRequest(rctx, method, endpoint, token, contentType, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("initsecrets: Kubernetes API %s: %w", method, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return 0, nil, fmt.Errorf("initsecrets: read Kubernetes API %s response: %w", method, err)
+	}
+	return resp.StatusCode, respBody, nil
+}
+
+func buildRequest(ctx context.Context, method, endpoint, token, contentType string, body []byte) (*http.Request, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(rctx, method, endpoint, reader)
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
 	if err != nil {
 		return nil, fmt.Errorf("initsecrets: build Kubernetes API request: %w", err)
 	}
@@ -224,11 +237,7 @@ func (c *Client) do(ctx context.Context, method, endpoint, contentType string, b
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("initsecrets: Kubernetes API %s: %w", method, err)
-	}
-	return resp, nil
+	return req, nil
 }
 
 func readToken(path string) (string, error) {
