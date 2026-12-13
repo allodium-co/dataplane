@@ -1,0 +1,20 @@
+package releasecli
+
+import "errors"
+
+var (
+	ErrHardwareSignerRequired = errors.New("targets signing requires a hardware token (PIV); software keys are refused")
+	ErrUnauthorizedKey        = errors.New("signing key is not authorized for this role")
+	ErrInvalidThreshold       = errors.New("invalid role threshold")
+	ErrKeyReuseAcrossRoles    = errors.New("root, targets, and online roles must use distinct keys")
+	ErrMissingSigsumPolicy    = errors.New("root metadata does not contain a sigsum policy")
+	ErrMissingSigsumProof     = errors.New("manifest is missing a required sigsum proof")
+	ErrInvalidSigsumProof     = errors.New("sigsum proof verification failed")
+	ErrInvalidHold            = errors.New("invalid hold")
+	ErrInvalidRevocation      = errors.New("invalid revocation envelope")
+	ErrStaleMetadata          = errors.New("TUF metadata is expired (stale)")
+	ErrSequenceRegression     = errors.New("release sequence must be greater than existing releases")
+	ErrDuplicateRelease       = errors.New("release target already exists")
+	ErrPIVUnavailable         = errors.New("PIV hardware signing is unavailable")
+	ErrPIVKeyNotFound         = errors.New("no matching YubiKey PIV token found")
+)
