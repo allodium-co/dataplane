@@ -327,23 +327,33 @@ jobs:
             done
           done
 
-      - name: Check issuer chart renders deterministically without cluster access
+      - name: Check charts render deterministically without cluster access
         run: |
           set -euo pipefail
           rend="$(mktemp -d)"
-          issuer_dir=deployments/common/allodium-dataplane-issuer
-          echo "::group::deterministic helm template allodium-dataplane-issuer (defaults)"
-          helm template allodium-dataplane-issuer "$issuer_dir" >"$rend/a.yaml"
-          helm template allodium-dataplane-issuer "$issuer_dir" >"$rend/b.yaml"
-          cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::allodium-dataplane-issuer defaults render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
-          echo "::endgroup::"
-          for f in "$issuer_dir"/ci/*-values.yaml; do
-            [ -f "$f" ] || continue
-            echo "::group::deterministic helm template allodium-dataplane-issuer (ci/$(basename "$f"))"
-            helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$rend/a.yaml"
-            helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$rend/b.yaml"
-            cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::allodium-dataplane-issuer ci/$(basename "$f") render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
+          for c in charts/allodium-agent charts/polaris charts/allodium-dataplane-postgres; do
+            name="$(basename "$c")"
+            echo "::group::deterministic helm template ${name} (defaults)"
+            helm template "$name" "$c" >"$rend/a.yaml"
+            helm template "$name" "$c" >"$rend/b.yaml"
+            cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::${name} defaults render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
             echo "::endgroup::"
+          done
+          for u in deployments/common/*/; do
+            name="$(basename "$u")"
+            echo "::group::deterministic helm template ${name} (defaults)"
+            helm template "$name" "$u" >"$rend/a.yaml"
+            helm template "$name" "$u" >"$rend/b.yaml"
+            cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::${name} defaults render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
+            echo "::endgroup::"
+            for f in "${u}"ci/*-values.yaml; do
+              [ -f "$f" ] || continue
+              echo "::group::deterministic helm template ${name} (ci/$(basename "$f"))"
+              helm template "$name" "$u" -f "$f" >"$rend/a.yaml"
+              helm template "$name" "$u" -f "$f" >"$rend/b.yaml"
+              cmp -s "$rend/a.yaml" "$rend/b.yaml" || { echo "::error::${name} ci/$(basename "$f") render is not deterministic" >&2; diff -u "$rend/a.yaml" "$rend/b.yaml"; exit 1; }
+              echo "::endgroup::"
+            done
           done
 
       # The release smoke test's pullability check runs only on a tag; this

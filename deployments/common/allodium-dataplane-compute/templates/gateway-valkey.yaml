@@ -1,107 +1,225 @@
 {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- $valkey := .Values.gateway.valkey | default dict }}
-{{- if not $valkey.existingSecret }}
-{{- /*
-  A random password, generated once and then read back from the live Secret
-  on every upgrade: regenerating it would leave the running Valkey and the
-  gateway pods disagreeing until both restarted. Under `helm template` (no
-  cluster) lookup finds nothing, so each render shows a fresh value.
-*/}}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace "gateway-valkey" }}
-{{- $password := "" }}
-{{- if and $existing $existing.data (index $existing.data "password") }}
-{{- $password = index $existing.data "password" }}
-{{- else }}
-{{- $password = randAlphaNum 48 | b64enc }}
-{{- end }}
-# Password of the gateway's replay cache. Only the gateway pods and Valkey
-# read it.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: gateway-valkey
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
-type: Opaque
-data:
-  password: {{ $password }}
----
-{{- end }}
-{{- /*
-  Valkey serves TLS only, with a certificate from a CA the chart makes, so
-  the replay cache's password and proof IDs never cross the pod network in
-  the clear, and the gateway can tell the real Valkey from anything else
-  answering at its address. Generated once and then read back from the live
-  Secret on every upgrade, like the password. The CA's private key is never
-  kept: the CA exists only to sign this one leaf, and a regeneration makes a
-  fresh CA and leaf together. The gateway trusts whatever ca.crt the Secret
-  holds, re-reading it on every dial.
-
-  Regenerated when the live Secret is missing, lacks a key or the expiry
-  annotation, or when the leaf has less than a year left. Both certificates
-  last ten years, so any upgrade in the last year of one rotates it, and
-  deleting the Secret before an upgrade rotates it on demand. A garbled
-  annotation parses as the zero time, so it regenerates too. Under `helm
-  template` lookup finds nothing, so each render shows fresh material.
-*/}}
-{{- $tlsSecret := "gateway-valkey-tls" }}
-{{- $notAfterKey := "allodium.co/not-after" }}
-{{- $tlsDays := 3650 }}
-{{- $renewBeforeSeconds := mul 365 24 3600 }}
-{{- $rfc3339 := "2006-01-02T15:04:05Z07:00" }}
-{{- $live := lookup "v1" "Secret" .Release.Namespace $tlsSecret }}
-{{- $liveData := dig "data" dict $live }}
-{{- $liveNotAfter := dig "metadata" "annotations" $notAfterKey "" $live }}
-{{- $reuse := and (index $liveData "ca.crt") (index $liveData "tls.crt") (index $liveData "tls.key") $liveNotAfter }}
-{{- if $reuse }}
-{{- $secondsLeft := sub (toDate $rfc3339 $liveNotAfter | unixEpoch | atoi) (now | unixEpoch | atoi) }}
-{{- if lt $secondsLeft $renewBeforeSeconds }}
-{{- $reuse = false }}
-{{- end }}
-{{- end }}
-{{- $caCrt := "" }}
-{{- $tlsCrt := "" }}
-{{- $tlsKey := "" }}
-{{- $notAfter := "" }}
-{{- if $reuse }}
-{{- $caCrt = index $liveData "ca.crt" }}
-{{- $tlsCrt = index $liveData "tls.crt" }}
-{{- $tlsKey = index $liveData "tls.key" }}
-{{- $notAfter = $liveNotAfter }}
-{{- else }}
-{{- /*
-  Taken before generating, so the recorded expiry is never later than the
-  leaf's real one and a renewal never comes late.
-*/}}
-{{- $start := now }}
+{{- $pwSecret := include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
+{{- $legacyPwSecret := "gateway-valkey" }}
+{{- $tlsSecret := include "allodium-dataplane-compute.gateway.valkeyTlsSecretName" . }}
+{{- $legacyTlsSecret := "gateway-valkey-tls" }}
+{{- $jobName := "gateway-valkey-init" }}
 {{- $ns := .Release.Namespace }}
-{{- $names := list "gateway-valkey" (printf "gateway-valkey.%s" $ns) (printf "gateway-valkey.%s.svc" $ns) (printf "gateway-valkey.%s.svc.cluster.local" $ns) }}
-{{- $ca := genCA "gateway-valkey-ca" $tlsDays }}
-{{- $leaf := genSignedCert "gateway-valkey" nil $names $tlsDays $ca }}
-{{- $caCrt = $ca.Cert | b64enc }}
-{{- $tlsCrt = $leaf.Cert | b64enc }}
-{{- $tlsKey = $leaf.Key | b64enc }}
-{{- $notAfter = dateInZone $rfc3339 (dateModify (printf "+%dh" (mul $tlsDays 24)) $start) "UTC" }}
-{{- end }}
-# Valkey's TLS certificate and the CA that signed it. Valkey reads all three
-# keys; the gateway pods get ca.crt alone.
+{{- $dnsNames := printf "gateway-valkey,gateway-valkey.%s,gateway-valkey.%s.svc,gateway-valkey.%s.svc.cluster.local" $ns $ns $ns }}
+# Narrowly-scoped identity, RBAC and pre-install/pre-upgrade hook Job that
+# ensures Valkey's password Secret (when no existingSecret is supplied) and
+# private-CA TLS Secret exist in-cluster without cluster access at render time.
+#
+# Adopts any legacy Helm-managed gateway-valkey and gateway-valkey-tls Secrets
+# verbatim on upgrade, keeps existing Secrets untouched while the TLS leaf has
+# at least a year left on its 10-year lifetime, and rotates the TLS Secret (and
+# annotates Deployment/gateway-valkey so Valkey reloads it) within a year of
+# expiry or when deleted. The CA's private key is never persisted.
 apiVersion: v1
-kind: Secret
+kind: ServiceAccount
 metadata:
-  name: {{ $tlsSecret }}
-  namespace: {{ .Release.Namespace }}
+  name: {{ $jobName }}
+  namespace: {{ $ns }}
   labels:
-    {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
+    app.kubernetes.io/name: allodium-init-secrets
+    app.kubernetes.io/component: gateway-valkey-init
   annotations:
-    # The leaf's expiry, which the next upgrade compares against to decide
-    # whether to rotate: Helm cannot read it from the certificate.
-    {{ $notAfterKey }}: {{ $notAfter | quote }}
-type: kubernetes.io/tls
-data:
-  ca.crt: {{ $caCrt }}
-  tls.crt: {{ $tlsCrt }}
-  tls.key: {{ $tlsKey }}
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-delete-policy": before-hook-creation
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $jobName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: allodium-init-secrets
+    app.kubernetes.io/component: gateway-valkey-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-delete-policy": before-hook-creation
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      {{- if not $valkey.existingSecret }}
+      - {{ $pwSecret | quote }}
+      {{- end }}
+      - {{ $tlsSecret | quote }}
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      {{- if not $valkey.existingSecret }}
+      - {{ $legacyPwSecret | quote }}
+      {{- end }}
+      - {{ $legacyTlsSecret | quote }}
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames:
+      - "gateway-valkey"
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $jobName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: allodium-init-secrets
+    app.kubernetes.io/component: gateway-valkey-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-15"
+    "helm.sh/hook-delete-policy": before-hook-creation
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $jobName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $jobName }}
+    namespace: {{ $ns }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $jobName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: allodium-init-secrets
+    app.kubernetes.io/component: gateway-valkey-init
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: allodium-init-secrets
+        app.kubernetes.io/component: gateway-valkey-init
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ $jobName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if not $valkey.existingSecret }}
+      initContainers:
+        - name: init-password
+          image: {{ include "allodium-dataplane-compute.gateway.authzImage" . | quote }}
+          imagePullPolicy: {{ include "allodium-dataplane-compute.gateway.authzPullPolicy" . }}
+          command:
+            - /app/init-secrets
+          args:
+            - random
+            - --namespace
+            - {{ $ns | quote }}
+            - --secret
+            - {{ $pwSecret | quote }}
+            - --key
+            - password
+            - --length
+            - "48"
+            - --adopt-secret
+            - {{ $legacyPwSecret | quote }}
+            - --managed-by
+            - allodium-dataplane-compute
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      {{- end }}
+      containers:
+        - name: init-tls
+          image: {{ include "allodium-dataplane-compute.gateway.authzImage" . | quote }}
+          imagePullPolicy: {{ include "allodium-dataplane-compute.gateway.authzPullPolicy" . }}
+          command:
+            - /app/init-secrets
+          args:
+            - tls
+            - --namespace
+            - {{ $ns | quote }}
+            - --secret
+            - {{ $tlsSecret | quote }}
+            - --adopt-secret
+            - {{ $legacyTlsSecret | quote }}
+            - --ca-cn
+            - gateway-valkey-ca
+            - --leaf-cn
+            - gateway-valkey
+            - --dns-names
+            - {{ $dnsNames | quote }}
+            - --valid-days
+            - "3650"
+            - --renew-before-days
+            - "365"
+            - --restart-deployment
+            - gateway-valkey
+            - --managed-by
+            - allodium-dataplane-compute
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: kube-api-access
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      volumes:
+        - name: kube-api-access
+          projected:
+            defaultMode: 0444
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
 ---
 {{- /*
   The password reaches Valkey only through a config file the init container
@@ -125,7 +243,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: gateway-valkey
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ $ns }}
   labels:
     {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
 spec:
@@ -141,11 +259,6 @@ spec:
     metadata:
       labels:
         {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 8 }}
-      annotations:
-        # Valkey loads its certificate only at start, so a rotated one must
-        # restart it. Hashed from the value written to the Secret above, not
-        # from a second generation, which would differ on every render.
-        checksum/tls: {{ $tlsCrt | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -178,7 +291,7 @@ spec:
               umask 077
               src={{ printf "%s/password" $passwordDir }}
               conf={{ printf "%s/valkey.conf" $confDir }}
-              secret={{ include "allodium-dataplane-compute.gateway.valkeySecretName" . | squote }}
+              secret={{ $pwSecret | squote }}
               if [ ! -s "$src" ]; then
                 echo "refusing to configure Valkey: key password of Secret $secret is empty" >&2
                 exit 1
@@ -237,7 +350,7 @@ spec:
             - --protected-mode
             - "yes"
             # TLS only: no plaintext listener at all. Valkey proves itself
-            # with the chart's certificate; the gateway authenticates with
+            # with the in-cluster certificate; the gateway authenticates with
             # the password rather than a client certificate. TLS 1.3 alone,
             # since both ends are ours.
             - --port
@@ -296,7 +409,7 @@ spec:
         # it through the group bit.
         - name: password
           secret:
-            secretName: {{ include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
+            secretName: {{ $pwSecret }}
             defaultMode: 0440
             items:
               - key: password
@@ -325,7 +438,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: gateway-valkey
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ $ns }}
   labels:
     {{- include "allodium-dataplane-compute.gateway.valkeyLabels" . | nindent 4 }}
 spec:

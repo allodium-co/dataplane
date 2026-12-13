@@ -33,12 +33,21 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 
 {{- /*
 Name of the Secret holding Trino's internal shared secret: the operator's
-compute.trinoInternalSecret.existingSecret, or the one
-trino-internal-secret.yaml generates. The Secret template and the agent's
-TRINO_INTERNAL_SECRET_NAME both use it, so they cannot drift apart.
+compute.trinoInternalSecret.existingSecret, or the one the
+trino-internal-secret.yaml hook Job creates in-cluster. The hook Job and the
+agent's TRINO_INTERNAL_SECRET_NAME both use it, so they cannot drift apart.
 */ -}}
 {{- define "agent.trinoInternalSecretName" -}}
-{{- .Values.compute.trinoInternalSecret.existingSecret | default (printf "%s-trino-internal" (include "agent.fullname" .)) }}
+{{- .Values.compute.trinoInternalSecret.existingSecret | default (printf "%s-trino-internal-secret" (include "agent.fullname" . | trunc 41 | trimSuffix "-")) }}
+{{- end }}
+
+{{- /*
+Legacy Helm-managed Secret name from earlier releases. The hook Job adopts its
+value verbatim into agent.trinoInternalSecretName before Helm removes the
+legacy Secret on upgrade.
+*/ -}}
+{{- define "agent.trinoInternalLegacySecretName" -}}
+{{- printf "%s-trino-internal" (include "agent.fullname" . | trunc 48 | trimSuffix "-") }}
 {{- end }}
 
 {{- /*

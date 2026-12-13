@@ -281,7 +281,7 @@ tests:
             name: AUTHZ_VALKEY_PASSWORD
             valueFrom:
               secretKeyRef:
-                name: gateway-valkey
+                name: gateway-valkey-password
                 key: password
       # Empty proof windows leave the verifier's defaults.
       - notContains:
@@ -1240,7 +1240,7 @@ tests:
           content:
             name: mask-salt
             secret:
-              secretName: gateway-mask-salt
+              secretName: gateway-mask-salt-key
               defaultMode: 0444
               items:
                 - key: key
@@ -1865,47 +1865,151 @@ tests:
           content:
             name: password
             secret:
-              secretName: gateway-valkey
+              secretName: gateway-valkey-password
               # Group-readable: fsGroup gives uid 999 the file's group.
               defaultMode: 0440
               items:
                 - key: password
                   path: password
 
-  - it: generates a long random Valkey password
+  - it: renders a create-if-absent hook Job and RBAC for Valkey password and TLS instead of Secrets
     set: *base
+    release:
+      namespace: tenant-acme
     template: templates/gateway-valkey.yaml
-    # The password Secret is the Opaque one; the TLS Secret is typed.
-    documentSelector:
-      path: type
-      value: Opaque
     asserts:
+      - hasDocuments:
+          count: 6
       - isKind:
-          of: Secret
+          of: ServiceAccount
+        documentIndex: 0
       - equal:
           path: metadata.name
-          value: gateway-valkey
-      # 48 random characters, base64-encoded.
-      - matchRegex:
-          path: data.password
-          pattern: "^[A-Za-z0-9+/]{64}$"
+          value: gateway-valkey-init
+        documentIndex: 0
+      - isKind:
+          of: Role
+        documentIndex: 1
+      - equal:
+          path: rules
+          value:
+            - apiGroups: [""]
+              resources: ["secrets"]
+              verbs: ["create"]
+            - apiGroups: [""]
+              resources: ["secrets"]
+              resourceNames: ["gateway-valkey-password", "gateway-valkey-tls-cert"]
+              verbs: ["get", "patch"]
+            - apiGroups: [""]
+              resources: ["secrets"]
+              resourceNames: ["gateway-valkey", "gateway-valkey-tls"]
+              verbs: ["get"]
+            - apiGroups: ["apps"]
+              resources: ["deployments"]
+              resourceNames: ["gateway-valkey"]
+              verbs: ["get", "patch"]
+        documentIndex: 1
+      - isKind:
+          of: RoleBinding
+        documentIndex: 2
+      - isKind:
+          of: Job
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["helm.sh/hook"]
+          value: pre-install,pre-upgrade
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-5"
+        documentIndex: 3
+      - equal:
+          path: metadata.annotations["helm.sh/hook-delete-policy"]
+          value: before-hook-creation,hook-succeeded
+        documentIndex: 3
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: allodium-init-secrets
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.initContainers[0].command
+          value:
+            - /app/init-secrets
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.initContainers[0].args
+          value:
+            - random
+            - --namespace
+            - tenant-acme
+            - --secret
+            - gateway-valkey-password
+            - --key
+            - password
+            - --length
+            - "48"
+            - --adopt-secret
+            - gateway-valkey
+            - --managed-by
+            - allodium-dataplane-compute
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value:
+            - /app/init-secrets
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - tls
+            - --namespace
+            - tenant-acme
+            - --secret
+            - gateway-valkey-tls-cert
+            - --adopt-secret
+            - gateway-valkey-tls
+            - --ca-cn
+            - gateway-valkey-ca
+            - --leaf-cn
+            - gateway-valkey
+            - --dns-names
+            - gateway-valkey,gateway-valkey.tenant-acme,gateway-valkey.tenant-acme.svc,gateway-valkey.tenant-acme.svc.cluster.local
+            - --valid-days
+            - "3650"
+            - --renew-before-days
+            - "365"
+            - --restart-deployment
+            - gateway-valkey
+            - --managed-by
+            - allodium-dataplane-compute
+        documentIndex: 3
 
-  - it: uses an existing Valkey Secret instead of generating one
+  - it: uses an existing Valkey Secret and skips password init in the hook Job
     set:
       <<: *base
       gateway.valkey.existingSecret: my-valkey
     template: templates/gateway-valkey.yaml
     asserts:
-      # The TLS Secret, the Deployment and its Service; no password Secret.
+      # Hook SA, Role, RoleBinding, Job (TLS only), Deployment and Service.
       - hasDocuments:
-          count: 3
-      # The only Secret left is the TLS one, which the chart always makes.
-      - equal:
-          path: metadata.name
-          value: gateway-valkey-tls
+          count: 6
+      - notExists:
+          path: spec.template.spec.initContainers
         documentSelector:
           path: kind
-          value: Secret
+          value: Job
+      - equal:
+          path: rules[1].resourceNames
+          value: ["gateway-valkey-tls-cert"]
+        documentSelector:
+          path: kind
+          value: Role
+      - equal:
+          path: rules[2].resourceNames
+          value: ["gateway-valkey-tls"]
+        documentSelector:
+          path: kind
+          value: Role
       - contains:
           path: spec.template.spec.volumes
           content:
@@ -1946,10 +2050,8 @@ tests:
                 key: password
 
   # --- Valkey TLS ---------------------------------------------------------------
-  # Without a kubernetesProvider, lookup finds nothing and a case renders the
-  # first install: a fresh CA and leaf. The upgrade cases fake the live Secret.
 
-  - it: serves Valkey over TLS only, from the chart's certificate
+  - it: serves Valkey over TLS only, from the hook-managed certificate
     set: *base
     template: templates/gateway-valkey.yaml
     documentSelector:
@@ -1998,7 +2100,7 @@ tests:
           content:
             name: tls
             secret:
-              secretName: gateway-valkey-tls
+              secretName: gateway-valkey-tls-cert
               # Group-readable: fsGroup gives uid 999 the files' group.
               defaultMode: 0440
               items:
@@ -2014,267 +2116,10 @@ tests:
           content:
             name: tls
           any: true
-      - matchRegex:
-          path: spec.template.metadata.annotations["checksum/tls"]
-          pattern: "^[0-9a-f]{64}$"
-
-  - it: generates a TLS Secret for Valkey's service names, with its expiry recorded
-    set: *base
-    release:
-      namespace: tenant-acme
-    template: templates/gateway-valkey.yaml
-    documentSelector:
-      path: metadata.name
-      value: gateway-valkey-tls
-    asserts:
-      - isKind:
-          of: Secret
-      - equal:
-          path: metadata.namespace
-          value: tenant-acme
-      - equal:
-          path: type
-          value: kubernetes.io/tls
-      - equal:
-          path: metadata.labels
-          value:
-            app.kubernetes.io/name: allodium-gateway
-            app.kubernetes.io/component: valkey
-      - matchRegex:
-          path: data["ca.crt"]
-          pattern: "^[A-Za-z0-9+/]+=*$"
-      - matchRegex:
-          path: data["tls.crt"]
-          pattern: "^[A-Za-z0-9+/]+=*$"
-      - matchRegex:
-          path: data["tls.key"]
-          pattern: "^[A-Za-z0-9+/]+=*$"
-      # The CA's private key is never kept.
+      # No render-time checksum/tls annotation: the hook Job annotates the
+      # Deployment directly only when it rotates the certificate.
       - notExists:
-          path: data["ca.key"]
-      - matchRegex:
-          path: metadata.annotations["allodium.co/not-after"]
-          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
-
-  - it: keeps the live TLS Secret on upgrade while it has more than a year left
-    # Regenerating would restart Valkey and empty the cache for nothing.
-    set: *base
-    release:
-      namespace: tenant-acme
-    template: templates/gateway-valkey.yaml
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr:
-            version: "v1"
-            resource: "secrets"
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata:
-            name: gateway-valkey-tls
-            namespace: tenant-acme
-            annotations:
-              allodium.co/not-after: "2099-01-01T00:00:00Z"
-          type: kubernetes.io/tls
-          # Placeholders, not key material.
-          data:
-            ca.crt: bGl2ZS1jYQ==
-            tls.crt: bGl2ZS1sZWFm
-            tls.key: bGl2ZS1rZXk= # "live-key", a test value. gitleaks:allow
-    asserts:
-      - equal:
-          path: data
-          value:
-            ca.crt: bGl2ZS1jYQ==
-            tls.crt: bGl2ZS1sZWFm
-            tls.key: bGl2ZS1rZXk= # "live-key", a test value. gitleaks:allow
-        documentSelector:
-          path: metadata.name
-          value: gateway-valkey-tls
-      - equal:
-          path: metadata.annotations["allodium.co/not-after"]
-          value: "2099-01-01T00:00:00Z"
-        documentSelector:
-          path: metadata.name
-          value: gateway-valkey-tls
-      # Valkey restarts exactly when the certificate it serves changes: the
-      # checksum is of the Secret's tls.crt, sha256 of "bGl2ZS1sZWFm".
-      - equal:
           path: spec.template.metadata.annotations["checksum/tls"]
-          value: b76f2fa593d6f1912b7fd6e45052bc420caab6690d8846399b0e04960327168b
-        documentSelector:
-          path: kind
-          value: Deployment
-
-  - it: regenerates the TLS Secret within a year of its expiry
-    # An expiry already past is within the year too, and the case stays
-    # true whatever the date it runs on.
-    set: *base
-    release:
-      namespace: tenant-acme
-    template: templates/gateway-valkey.yaml
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr:
-            version: "v1"
-            resource: "secrets"
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata:
-            name: gateway-valkey-tls
-            namespace: tenant-acme
-            annotations:
-              allodium.co/not-after: "2020-01-01T00:00:00Z"
-          type: kubernetes.io/tls
-          # Placeholders, not key material.
-          data:
-            ca.crt: bGl2ZS1jYQ==
-            tls.crt: bGl2ZS1sZWFm
-            tls.key: bGl2ZS1rZXk= # "live-key", a test value. gitleaks:allow
-    documentSelector:
-      path: metadata.name
-      value: gateway-valkey-tls
-    asserts:
-      - notEqual:
-          path: data["ca.crt"]
-          value: bGl2ZS1jYQ==
-      - notEqual:
-          path: data["tls.crt"]
-          value: bGl2ZS1sZWFm
-      - notEqual:
-          path: data["tls.key"]
-          value: bGl2ZS1rZXk=
-      - notEqual:
-          path: metadata.annotations["allodium.co/not-after"]
-          value: "2020-01-01T00:00:00Z"
-
-  - it: regenerates the TLS Secret when the live one lacks its expiry
-    set: *base
-    release:
-      namespace: tenant-acme
-    template: templates/gateway-valkey.yaml
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr:
-            version: "v1"
-            resource: "secrets"
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata:
-            name: gateway-valkey-tls
-            namespace: tenant-acme
-          type: kubernetes.io/tls
-          # Placeholders, not key material.
-          data:
-            ca.crt: bGl2ZS1jYQ==
-            tls.crt: bGl2ZS1sZWFm
-            tls.key: bGl2ZS1rZXk= # "live-key", a test value. gitleaks:allow
-    documentSelector:
-      path: metadata.name
-      value: gateway-valkey-tls
-    asserts:
-      - notEqual:
-          path: data["tls.crt"]
-          value: bGl2ZS1sZWFm
-      - matchRegex:
-          path: metadata.annotations["allodium.co/not-after"]
-          pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
-
-  - it: regenerates the TLS Secret when the live one lacks a key
-    set: *base
-    release:
-      namespace: tenant-acme
-    template: templates/gateway-valkey.yaml
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr:
-            version: "v1"
-            resource: "secrets"
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata:
-            name: gateway-valkey-tls
-            namespace: tenant-acme
-            annotations:
-              allodium.co/not-after: "2099-01-01T00:00:00Z"
-          type: kubernetes.io/tls
-          # Placeholders, not key material.
-          data:
-            tls.crt: bGl2ZS1sZWFm
-            tls.key: bGl2ZS1rZXk= # "live-key", a test value. gitleaks:allow
-    documentSelector:
-      path: metadata.name
-      value: gateway-valkey-tls
-    asserts:
-      - exists:
-          path: data["ca.crt"]
-      - notEqual:
-          path: data["tls.crt"]
-          value: bGl2ZS1sZWFm
-      - notEqual:
-          path: metadata.annotations["allodium.co/not-after"]
-          value: "2099-01-01T00:00:00Z"
-
-  - it: regenerates the TLS Secret when its expiry does not parse
-    set: *base
-    release:
-      namespace: tenant-acme
-    template: templates/gateway-valkey.yaml
-    kubernetesProvider:
-      scheme:
-        "v1/Secret":
-          gvr:
-            version: "v1"
-            resource: "secrets"
-          namespaced: true
-      objects:
-        - kind: Secret
-          apiVersion: v1
-          metadata:
-            name: gateway-valkey-tls
-            namespace: tenant-acme
-            annotations:
-              allodium.co/not-after: "next year"
-          type: kubernetes.io/tls
-          # Placeholders, not key material.
-          data:
-            ca.crt: bGl2ZS1jYQ==
-            tls.crt: bGl2ZS1sZWFm
-            tls.key: bGl2ZS1rZXk= # "live-key", a test value. gitleaks:allow
-    documentSelector:
-      path: metadata.name
-      value: gateway-valkey-tls
-    asserts:
-      - notEqual:
-          path: data["tls.crt"]
-          value: bGl2ZS1sZWFm
-
-  - it: still makes the TLS Secret with an existing password Secret
-    set:
-      <<: *base
-      gateway.valkey.existingSecret: my-valkey
-    template: templates/gateway-valkey.yaml
-    documentSelector:
-      path: kind
-      value: Secret
-    asserts:
-      - equal:
-          path: metadata.name
-          value: gateway-valkey-tls
-      - equal:
-          path: type
-          value: kubernetes.io/tls
 
   - it: gives the verifier only Valkey's CA, as a directory mount
     set: *base
@@ -2289,7 +2134,7 @@ tests:
           content:
             name: valkey-ca
             secret:
-              secretName: gateway-valkey-tls
+              secretName: gateway-valkey-tls-cert
               items:
                 - key: ca.crt
                   path: ca.crt

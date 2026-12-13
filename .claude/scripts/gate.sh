@@ -171,25 +171,38 @@ run_helm() {
     done
   done
 
-  # The issuer chart must render byte-identically without cluster access (no
-  # lookup, random, or clock calls). Same check as the helm job in ci.yml.
-  local issuer_dir=deployments/common/allodium-dataplane-issuer
-  local det_a="$rend/issuer-det-a.yaml" det_b="$rend/issuer-det-b.yaml"
-  step "deterministic helm template allodium-dataplane-issuer"
-  if helm template allodium-dataplane-issuer "$issuer_dir" >"$det_a" \
-      && helm template allodium-dataplane-issuer "$issuer_dir" >"$det_b"; then
-    cmp -s "$det_a" "$det_b" || fail "deterministic allodium-dataplane-issuer (defaults)"
-  else
-    fail "deterministic helm template allodium-dataplane-issuer (defaults)"
-  fi
-  for f in "$issuer_dir"/ci/*-values.yaml; do
-    [ -f "$f" ] || continue
-    if helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$det_a" \
-        && helm template allodium-dataplane-issuer "$issuer_dir" -f "$f" >"$det_b"; then
-      cmp -s "$det_a" "$det_b" || fail "deterministic allodium-dataplane-issuer (ci/$(basename "$f"))"
+  # Every published standalone chart and umbrella must render byte-identically
+  # without cluster access (no lookup, random, or clock calls). Same check as
+  # the helm job in ci.yml.
+  local det_a="$rend/det-a.yaml" det_b="$rend/det-b.yaml"
+  for c in charts/allodium-agent charts/polaris charts/allodium-dataplane-postgres; do
+    name="$(basename "$c")"
+    step "deterministic helm template $name"
+    if helm template "$name" "$c" >"$det_a" \
+        && helm template "$name" "$c" >"$det_b"; then
+      cmp -s "$det_a" "$det_b" || fail "deterministic $name (defaults)"
     else
-      fail "deterministic helm template allodium-dataplane-issuer (ci/$(basename "$f"))"
+      fail "deterministic helm template $name (defaults)"
     fi
+  done
+  for u in deployments/common/*/; do
+    name="$(basename "$u")"
+    step "deterministic helm template $name"
+    if helm template "$name" "$u" >"$det_a" \
+        && helm template "$name" "$u" >"$det_b"; then
+      cmp -s "$det_a" "$det_b" || fail "deterministic $name (defaults)"
+    else
+      fail "deterministic helm template $name (defaults)"
+    fi
+    for f in "$u"ci/*-values.yaml; do
+      [ -f "$f" ] || continue
+      if helm template "$name" "$u" -f "$f" >"$det_a" \
+          && helm template "$name" "$u" -f "$f" >"$det_b"; then
+        cmp -s "$det_a" "$det_b" || fail "deterministic $name (ci/$(basename "$f"))"
+      else
+        fail "deterministic helm template $name (ci/$(basename "$f"))"
+      fi
+    done
   done
 
   # Each override must render; a render error is not the check refusing it.

@@ -410,11 +410,28 @@ app.kubernetes.io/component: netpol-canary
 
 {{- /*
 The Secret holding the Valkey password under the key "password": the
-caller's existing Secret, or the one this chart generates.
+caller's existing Secret, or the one the gateway-valkey-init hook Job creates
+in-cluster.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.valkeySecretName" -}}
 {{- $valkey := (.Values.gateway | default dict).valkey | default dict -}}
-{{- $valkey.existingSecret | default "gateway-valkey" -}}
+{{- $valkey.existingSecret | default "gateway-valkey-password" -}}
+{{- end -}}
+
+{{- /*
+The Secret holding Valkey's TLS certificate, key and private CA, created and
+renewed in-cluster by the gateway-valkey-init hook Job.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.valkeyTlsSecretName" -}}
+{{- "gateway-valkey-tls-cert" -}}
+{{- end -}}
+
+{{- /*
+The Secret holding the mask-salt derivation key, created in-cluster by the
+gateway-mask-salt-init hook Job.
+*/ -}}
+{{- define "allodium-dataplane-compute.gateway.maskSaltSecretName" -}}
+{{- "gateway-mask-salt-key" -}}
 {{- end -}}
 
 {{- /*

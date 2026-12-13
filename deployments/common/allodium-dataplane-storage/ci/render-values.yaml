@@ -6,6 +6,9 @@
 # every render check covers the role-secrets hook, the reader Deployment,
 # Postgres, the setup Job and the retention CronJob. Placeholder values.
 allodium-dataplane-postgres:
+  database:
+    adminPasswordSecret: postgres-admin-password
+    createSecret: false
   roleSecrets:
     create: true
     mirrorToClientNamespace: true
