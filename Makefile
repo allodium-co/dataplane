@@ -455,10 +455,11 @@ arch-test-integration:
 # ---------------------------------------------------------------------------
 LINT_BASE ?= main
 NOCOMMENTS_BASE ?= origin/main
+GOLANGCI_LINT_VERSION ?= v2.16.0
 
 lint:
 	@go vet ./...
-	@golangci-lint run --new-from-rev=$(LINT_BASE) ./...
+	@go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --new-from-rev=$(LINT_BASE) ./...
 	@go tool nocomments -since $(NOCOMMENTS_BASE)
 
 precommit:
