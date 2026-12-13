@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	"golang.org/x/term"
 	sigsumcrypto "sigsum.org/sigsum-go/pkg/crypto"
@@ -155,6 +156,7 @@ func runRootInit(args []string, deps CLIDeps) int {
 	fs.Var(&timestampSpecs, "timestamp-key", "timestamp key spec (repeatable)")
 	timestampThreshold := fs.Int("timestamp-threshold", 1, "signature threshold for timestamp")
 	expiresDays := fs.Int("expires-days", DefaultRootExpiryDays, "days until root expires")
+	sigsumMode := fs.String("sigsum-mode", string(releasetrust.LogProofRequired), "Sigsum proof mode embedded in root (required or warn)")
 	sigsumPolicyFile := fs.String("sigsum-policy", "", "path to Sigsum policy file to embed in root")
 	sigsumSubmitKeyFile := fs.String("sigsum-submit-key", "", "path to OpenSSH Ed25519 submitter public keys file")
 	fs.Var(&signSpecs, "sign-key", "key spec to sign 1.root.json immediately (repeatable)")
@@ -168,7 +170,7 @@ func runRootInit(args []string, deps CLIDeps) int {
 		root: rootSpecs, targets: targetsSpecs, snapshot: snapshotSpecs, timestamp: timestampSpecs,
 	}, roleInitThresholds{
 		root: *rootThreshold, targets: *targetsThreshold, snapshot: *snapshotThreshold, timestamp: *timestampThreshold,
-	}, *expiresDays, *sigsumPolicyFile, *sigsumSubmitKeyFile, signSpecs)
+	}, *expiresDays, *sigsumMode, *sigsumPolicyFile, *sigsumSubmitKeyFile, signSpecs)
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
@@ -201,7 +203,7 @@ func buildRootInitOptions(
 	specs roleInitSpecGroups,
 	thresholds roleInitThresholds,
 	expiresDays int,
-	sigsumPolicyFile, sigsumSubmitKeyFile string,
+	sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile string,
 	signSpecs []string,
 ) (RootInitOptions, func(), error) {
 	noop := func() {}
@@ -209,7 +211,7 @@ func buildRootInitOptions(
 	if err != nil {
 		return RootInitOptions{}, noop, err
 	}
-	sigsumCfg, err := loadOptionalSigsumRootConfig(sigsumPolicyFile, sigsumSubmitKeyFile)
+	sigsumCfg, err := loadInitSigsumConfig(sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile)
 	if err != nil {
 		return RootInitOptions{}, noop, err
 	}
@@ -263,6 +265,7 @@ func runRootRotate(args []string, deps CLIDeps) int {
 	fs.Var(&removeSpecs, "remove-key", "remove key as <role>:<key-id> (repeatable)")
 	fs.Var(&thresholdSpecs, "threshold", "set role threshold as <role>:<n> (repeatable)")
 	expiresDays := fs.Int("expires-days", DefaultRootExpiryDays, "days until new root expires")
+	sigsumMode := fs.String("sigsum-mode", "", "updated Sigsum proof mode (required or warn)")
 	sigsumPolicyFile := fs.String("sigsum-policy", "", "updated Sigsum policy file")
 	sigsumSubmitKeyFile := fs.String("sigsum-submit-key", "", "updated Sigsum submitter public keys file")
 	fs.Var(&signSpecs, "sign-key", "key spec to sign the new root immediately (repeatable)")
@@ -272,7 +275,7 @@ func runRootRotate(args []string, deps CLIDeps) int {
 	if strings.TrimSpace(*repoDir) == "" {
 		return failUsage(deps.Stderr, "--repo is required")
 	}
-	opts, closeSigners, err := buildRootRotateOptions(deps, *repoDir, addSpecs, removeSpecs, thresholdSpecs, *expiresDays, *sigsumPolicyFile, *sigsumSubmitKeyFile, signSpecs)
+	opts, closeSigners, err := buildRootRotateOptions(deps, *repoDir, addSpecs, removeSpecs, thresholdSpecs, *expiresDays, *sigsumMode, *sigsumPolicyFile, *sigsumSubmitKeyFile, signSpecs)
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
@@ -290,7 +293,7 @@ func buildRootRotateOptions(
 	repoDir string,
 	addSpecs, removeSpecs, thresholdSpecs []string,
 	expiresDays int,
-	sigsumPolicyFile, sigsumSubmitKeyFile string,
+	sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile string,
 	signSpecs []string,
 ) (RootRotateOptions, func(), error) {
 	noop := func() {}
@@ -306,7 +309,7 @@ func buildRootRotateOptions(
 	if err != nil {
 		return RootRotateOptions{}, noop, err
 	}
-	sigsumCfg, err := loadOptionalSigsumRootConfig(sigsumPolicyFile, sigsumSubmitKeyFile)
+	sigsumCfg, modeOverride, err := loadRotateSigsumConfig(sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile)
 	if err != nil {
 		return RootRotateOptions{}, noop, err
 	}
@@ -320,6 +323,7 @@ func buildRootRotateOptions(
 		RemoveKeys:  removeMap,
 		Thresholds:  threshMap,
 		ExpiresDays: expiresDays,
+		SigsumMode:  modeOverride,
 		Sigsum:      sigsumCfg,
 		Signers:     signers,
 		Now:         deps.Now(),
@@ -327,16 +331,17 @@ func buildRootRotateOptions(
 }
 
 func runRootRevoke(args []string, deps CLIDeps) int {
-	fs := newFlagSet("root revoke", "Revoke a release manifest (revocations.json) or revoke a key from a role.", deps.Stderr)
+	fs := newFlagSet("root revoke", "Revoke a release manifest (revocations.json), refresh revocations expiry, or revoke a key from a role.", deps.Stderr)
 	repoDir := fs.String("repo", "", "path to the TUF repository directory")
 	digestStr := fs.String("digest", "", "manifest digest to revoke (sha256:...)")
 	version := fs.String("version", "", "optional manifest semver for the revocation entry")
 	sequence := fs.Int64("sequence", 0, "optional manifest sequence for the revocation entry")
 	minReplacement := fs.Int64("min-replacement-sequence", 0, "minimum replacement sequence allowed after revocation")
 	reason := fs.String("reason", "", "human-readable revocation reason")
+	refresh := fs.Bool("refresh", false, "bump revocations.json version and expiry without adding an entry")
 	role := fs.String("role", "", "role to revoke a key from (when revoking a key)")
 	keyID := fs.String("key-id", "", "TUF key ID to revoke from --role")
-	expiresDays := fs.Int("expires-days", DefaultRevocationExpiryDays, "days until revocation metadata expires")
+	expiresDays := fs.Int("expires-days", 0, "override expiry in days (defaults to 30 for revocations, 365 for root key revocation)")
 	var signSpecs stringSliceFlag
 	fs.Var(&signSpecs, "sign-key", "root key spec to sign immediately (repeatable)")
 	if code, done := parseFlags(fs, args); done {
@@ -345,13 +350,46 @@ func runRootRevoke(args []string, deps CLIDeps) int {
 	if strings.TrimSpace(*repoDir) == "" {
 		return failUsage(deps.Stderr, "--repo is required")
 	}
-	if *keyID != "" {
-		return revokeRoleKey(deps, *repoDir, *role, *keyID, *expiresDays, signSpecs)
+	return dispatchRootRevoke(deps, *repoDir, *digestStr, *version, *sequence, *minReplacement, *reason, *refresh, *role, *keyID, *expiresDays, signSpecs)
+}
+
+func dispatchRootRevoke(deps CLIDeps, repoDir, digestStr, version string, sequence, minReplacement int64, reason string, refresh bool, role, keyID string, expiresDays int, signSpecs []string) int {
+	modes := countTrue(keyID != "", digestStr != "", refresh)
+	if modes != 1 {
+		return failUsage(deps.Stderr, "specify exactly one of --digest, --refresh, or --key-id with --role")
 	}
-	if *digestStr == "" {
-		return failUsage(deps.Stderr, "either --digest (release revocation) or --key-id with --role (key revocation) is required")
+	switch {
+	case keyID != "":
+		return revokeRoleKey(deps, repoDir, role, keyID, expiresDays, signSpecs)
+	case refresh:
+		return refreshRevocationsCmd(deps, repoDir, expiresDays, signSpecs)
+	default:
+		return revokeManifestDigest(deps, repoDir, digestStr, version, sequence, minReplacement, reason, expiresDays, signSpecs)
 	}
-	return revokeManifestDigest(deps, *repoDir, *digestStr, *version, *sequence, *minReplacement, *reason, *expiresDays, signSpecs)
+}
+
+func countTrue(vals ...bool) int {
+	n := 0
+	for _, v := range vals {
+		if v {
+			n++
+		}
+	}
+	return n
+}
+
+func refreshRevocationsCmd(deps CLIDeps, repoDir string, expiresDays int, signSpecs []string) int {
+	signers, closeFn, err := openSigners(deps.SignerOpener, signSpecs)
+	if err != nil {
+		return failCommand(deps.Stderr, err)
+	}
+	defer closeFn()
+	res, err := RefreshRevocations(repoDir, expiresDays, signers, deps.Now())
+	if err != nil {
+		return failCommand(deps.Stderr, err)
+	}
+	_, _ = fmt.Fprintf(deps.Stdout, "Refreshed %s (v%d)\nSignatures: %d/%d\n", res.Path, res.Version, res.Signatures, res.Threshold)
+	return exitOK
 }
 
 func revokeRoleKey(deps CLIDeps, repoDir, role, keyID string, expiresDays int, signSpecs []string) int {
@@ -418,8 +456,8 @@ func runAddReleaseCommand(ctx context.Context, args []string, deps CLIDeps) int 
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	if strings.TrimSpace(*repoDir) == "" || strings.TrimSpace(*manifestPath) == "" || strings.TrimSpace(*sigsumKeyPath) == "" {
-		return failUsage(deps.Stderr, "--repo, --manifest, and --sigsum-submit-key are required")
+	if strings.TrimSpace(*repoDir) == "" || strings.TrimSpace(*manifestPath) == "" {
+		return failUsage(deps.Stderr, "--repo and --manifest are required")
 	}
 	return executeAddRelease(ctx, deps, *repoDir, *manifestPath, *sigsumKeyPath, *sigsumDomain, *sigsumPolicyFile, *expiresDays, signSpecs)
 }
@@ -458,9 +496,12 @@ func loadAddReleaseFiles(manifestPath, sigsumKeyPath, sigsumPolicyFile string) (
 	if err != nil {
 		return nil, nil, "", err
 	}
-	sigsumSigner, err := LoadSigsumPrivateKey(sigsumKeyPath)
-	if err != nil {
-		return nil, nil, "", err
+	var sigsumSigner sigsumcrypto.Signer
+	if strings.TrimSpace(sigsumKeyPath) != "" {
+		sigsumSigner, err = LoadSigsumPrivateKey(sigsumKeyPath)
+		if err != nil {
+			return nil, nil, "", err
+		}
 	}
 	if sigsumPolicyFile == "" {
 		return rawManifest, sigsumSigner, "", nil
@@ -474,7 +515,7 @@ func loadAddReleaseFiles(manifestPath, sigsumKeyPath, sigsumPolicyFile string) (
 
 func runSignCommand(args []string, deps CLIDeps) int {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		return signHelpExit(args, deps.Stderr)
+		return signHelpExit(args, deps.Stdout, deps.Stderr)
 	}
 	role := args[0]
 	fs := newFlagSet("sign "+role, "Sign "+role+" metadata.", deps.Stderr)
@@ -490,11 +531,13 @@ func runSignCommand(args []string, deps CLIDeps) int {
 	return executeSignRole(deps, role, *repoDir, *keySpec, *expiresDays)
 }
 
-func signHelpExit(args []string, stderr io.Writer) int {
-	_, _ = io.WriteString(stderr, "usage: allodium-release sign <root|targets|snapshot|timestamp|revocations> --repo <dir> --key <spec> [--expires-days <n>]\n")
+func signHelpExit(args []string, stdout, stderr io.Writer) int {
+	const msg = "usage: allodium-release sign <root|targets|snapshot|timestamp|revocations> --repo <dir> --key <spec> [--expires-days <n>]\n"
 	if len(args) > 0 && isHelpArg(args[0]) {
+		_, _ = io.WriteString(stdout, msg)
 		return exitOK
 	}
+	_, _ = io.WriteString(stderr, msg)
 	return exitUsage
 }
 
@@ -603,14 +646,22 @@ func writeVerifySummary(w io.Writer, res VerifyResult) {
 	_, _ = fmt.Fprintf(w, "Verified repository: root v%d, targets v%d, snapshot v%d, timestamp v%d\n",
 		res.RootVersion, res.TargetsVersion, res.SnapshotVersion, res.TimestampVersion)
 	for _, r := range res.Releases {
-		status := "ok"
-		if r.Revoked {
-			status = "REVOKED"
-		} else if r.ActiveHold != nil {
-			status = "HELD (" + r.ActiveHold.Reason + ")"
-		}
+		status := formatReleaseVerifyStatus(r)
 		_, _ = fmt.Fprintf(w, "  %s seq=%d kind=%s digest=%s sigsum=%s status=%s\n",
 			r.Manifest.Version, r.Manifest.Sequence, r.Manifest.Kind, r.Digest, r.ProofPath, status)
+	}
+}
+
+func formatReleaseVerifyStatus(r VerifiedRelease) string {
+	switch {
+	case r.Revoked:
+		return "REVOKED"
+	case r.ActiveHold != nil:
+		return "HELD (" + r.ActiveHold.Reason + ")"
+	case r.SigsumWarning != "":
+		return "WARN (" + r.SigsumWarning + ")"
+	default:
+		return "ok"
 	}
 }
 
@@ -721,10 +772,42 @@ func openSigners(opener SignerOpener, specs []string) ([]Signer, func(), error) 
 	return signers, closeAll, nil
 }
 
-func loadOptionalSigsumRootConfig(policyFile, submitKeyFile string) (*SigsumRootConfig, error) {
+func loadRotateSigsumConfig(modeRaw, policyFile, submitKeyFile string) (*SigsumRootConfig, releasetrust.LogProofMode, error) {
+	hasFiles := policyFile != "" || submitKeyFile != ""
+	modeSet := strings.TrimSpace(modeRaw) != ""
+	if !hasFiles && !modeSet {
+		return nil, "", nil
+	}
+	var mode releasetrust.LogProofMode
+	if modeSet {
+		var err error
+		mode, err = ParseSigsumMode(modeRaw)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	if !hasFiles {
+		return nil, mode, nil
+	}
+	cfg, err := loadSigsumFilesConfig(mode, policyFile, submitKeyFile)
+	return cfg, "", err
+}
+
+func loadInitSigsumConfig(modeRaw, policyFile, submitKeyFile string) (*SigsumRootConfig, error) {
+	mode, err := ParseSigsumMode(modeRaw)
+	if err != nil {
+		return nil, err
+	}
 	if policyFile == "" && submitKeyFile == "" {
+		if mode == releasetrust.LogProofWarn {
+			return &SigsumRootConfig{Mode: mode}, nil
+		}
 		return nil, nil
 	}
+	return loadSigsumFilesConfig(mode, policyFile, submitKeyFile)
+}
+
+func loadSigsumFilesConfig(mode releasetrust.LogProofMode, policyFile, submitKeyFile string) (*SigsumRootConfig, error) {
 	if policyFile == "" || submitKeyFile == "" {
 		return nil, errors.New("--sigsum-policy and --sigsum-submit-key must be provided together")
 	}
@@ -737,6 +820,7 @@ func loadOptionalSigsumRootConfig(policyFile, submitKeyFile string) (*SigsumRoot
 		return nil, err
 	}
 	return &SigsumRootConfig{
+		Mode:       mode,
 		Policy:     string(rawPolicy),
 		SubmitKeys: keyLines,
 	}, nil

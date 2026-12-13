@@ -1,9 +1,12 @@
 package releasecli
 
 import (
+	"bytes"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 )
 
@@ -87,7 +90,10 @@ func runKeyGeneratePIV(args []string, deps CLIDeps) int {
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
-	return executeGeneratePIV(deps, *slotStr, uint32(*serial), *reader, *mgmtKey, *outPub, *outAttest) //nolint:gosec // G115: YubiKey serial numbers are 32-bit unsigned
+	if *serial > math.MaxUint32 {
+		return failUsage(deps.Stderr, "--serial exceeds 32-bit unsigned integer range")
+	}
+	return executeGeneratePIV(deps, *slotStr, uint32(*serial), *reader, *mgmtKey, *outPub, *outAttest)
 }
 
 func executeGeneratePIV(deps CLIDeps, slotStr string, serial uint32, reader, mgmtKey, outPub, outAttest string) int {
@@ -116,11 +122,22 @@ func writePIVKeyOutputs(gen *PIVGeneratedKey, outPub, outAttest string) error {
 			return err
 		}
 	}
-	if outAttest != "" && gen.SlotCert != nil {
-		certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gen.SlotCert.Raw})
-		return writeRepoFile(outAttest, certPEM)
+	if outAttest == "" {
+		return nil
 	}
-	return nil
+	return writePIVAttestationBundle(outAttest, gen)
+}
+
+func writePIVAttestationBundle(outAttest string, gen *PIVGeneratedKey) error {
+	if gen.SlotCert == nil {
+		return errors.New("PIV device did not return a slot attestation certificate")
+	}
+	var buf bytes.Buffer
+	buf.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gen.SlotCert.Raw}))
+	if gen.AttestationCert != nil {
+		buf.Write(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: gen.AttestationCert.Raw}))
+	}
+	return writeRepoFile(outAttest, buf.Bytes())
 }
 
 func runKeyGenerateSoftware(args []string, deps CLIDeps) int {

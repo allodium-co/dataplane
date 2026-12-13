@@ -268,12 +268,25 @@ func selectPIVCard(backend PIVBackend, wantReader string, wantSerial uint32) (PI
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("enumerate smart cards: %w", err)
 	}
+	var matchedCard PIVCard
+	var matchedReader string
+	var matchedSerial uint32
 	for _, name := range cards {
-		if card, serial, ok := trySelectPIVCard(backend, name, wantReader, wantSerial); ok {
-			return card, name, serial, nil
+		card, serial, ok := trySelectPIVCard(backend, name, wantReader, wantSerial)
+		if !ok {
+			continue
 		}
+		if matchedCard != nil {
+			_ = matchedCard.Close()
+			_ = card.Close()
+			return nil, "", 0, fmt.Errorf("multiple YubiKeys matched (serials %d and %d); specify serial=<n> in piv: key spec", matchedSerial, serial)
+		}
+		matchedCard, matchedReader, matchedSerial = card, name, serial
 	}
-	return nil, "", 0, fmt.Errorf("%w (reader=%q serial=%d)", ErrPIVKeyNotFound, wantReader, wantSerial)
+	if matchedCard == nil {
+		return nil, "", 0, fmt.Errorf("%w (reader=%q serial=%d)", ErrPIVKeyNotFound, wantReader, wantSerial)
+	}
+	return matchedCard, matchedReader, matchedSerial, nil
 }
 
 func trySelectPIVCard(backend PIVBackend, name, wantReader string, wantSerial uint32) (PIVCard, uint32, bool) {
@@ -368,4 +381,28 @@ func (s *PIVSigner) Close() error {
 		return nil
 	}
 	return s.card.Close()
+}
+
+func resolveSlotPublicKey(slot PIVSlot, att *x509.Certificate, attErr error, cert *x509.Certificate, certErr error) (crypto.PublicKey, error) {
+	if attErr == nil && att != nil {
+		if err := checkCertMatchesAttestation(slot, att, cert, certErr); err != nil {
+			return nil, err
+		}
+		return att.PublicKey, nil
+	}
+	if certErr == nil && cert != nil {
+		return cert.PublicKey, nil
+	}
+	return nil, fmt.Errorf("read slot %s attestation (%v) or certificate (%v)", slot, attErr, certErr)
+}
+
+func checkCertMatchesAttestation(slot PIVSlot, att *x509.Certificate, cert *x509.Certificate, certErr error) error {
+	if certErr != nil || cert == nil {
+		return nil
+	}
+	attEq, ok := att.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if ok && !attEq.Equal(cert.PublicKey) {
+		return fmt.Errorf("PIV slot %s certificate public key does not match attested hardware key (stale certificate in slot)", slot)
+	}
+	return nil
 }

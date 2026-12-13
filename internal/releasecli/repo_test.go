@@ -56,9 +56,14 @@ func initSignedStagingRepo(t *testing.T, f *stagingFixture) {
 			t.Fatalf("open root signer: %v", err)
 		}
 		_, err = SignRole(SignRoleOptions{RepoDir: f.repoDir, Role: metadata.ROOT, Signer: s, Now: f.now})
+		if err != nil {
+			_ = s.Close()
+			t.Fatalf("SignRole root: %v", err)
+		}
+		_, err = SignRole(SignRoleOptions{RepoDir: f.repoDir, Role: "revocations", Signer: s, Now: f.now})
 		_ = s.Close()
 		if err != nil {
-			t.Fatalf("SignRole root: %v", err)
+			t.Fatalf("SignRole revocations: %v", err)
 		}
 	}
 }

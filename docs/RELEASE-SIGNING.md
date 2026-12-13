@@ -20,12 +20,15 @@ repository and submits every release manifest checksum to Sigsum.
 - **Holds (1-of-N):** any single authorized `root` or `targets` key may sign a
   hold on a manifest digest to delay rollout during its soak window. A hold can
   only delay, never approve or ship a release.
-- **Sigsum transparency log (required):** every release manifest's SHA-256
-  checksum is submitted to Sigsum and the ASCII v2 proof is stored next to the
-  target (`releases/<channel>/<version>.json.proof`, referenced by
-  `custom.sigsum_proof`). The Sigsum policy and trusted Ed25519 submitter keys
-  are embedded under the root metadata (`x-allodium-sigsum`). Without a valid
-  Sigsum proof, verification refuses the manifest.
+- **Sigsum transparency log (required by default):** every release manifest's
+  SHA-256 checksum is submitted to Sigsum and the ASCII v2 proof is stored next
+  to the target (`releases/<channel>/<version>.json.proof`, referenced by
+  `custom.sigsum_proof`). The Sigsum mode (`required` by default, or `warn`),
+  policy, and trusted Ed25519 submitter keys are embedded under the root
+  metadata (`x-allodium-sigsum`). In `required` mode, verification refuses any
+  manifest without a valid Sigsum proof; in `warn` mode (for staging/bootstrap
+  before a live log is configured), a missing or invalid proof is reported as a
+  warning.
 
 ### Two-Token Separation (Signing Token vs GitHub Sign-In Token)
 
@@ -87,16 +90,21 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
      --targets-key pub:t1.pub.pem --targets-key pub:t2.pub.pem --targets-key pub:t3.pub.pem \
      --snapshot-key pub:snap.pub.pem \
      --timestamp-key pub:ts.pub.pem \
+     --sigsum-mode required \
      --sigsum-policy ./sigsum.policy \
      --sigsum-submit-key ./sigsum-submit.pub
    ```
 
-   Both root holders confirm the printed SHA-256 of `1.root.json` on two
-   different machines, then each signs with their PIV token:
+   `root init` writes `metadata/1.root.json` and an initial empty
+   `revocations.json` (version 1). Both root holders confirm the printed
+   SHA-256 of `1.root.json` on two different machines, then each signs root and
+   the initial revocation list with their PIV token:
 
    ```bash
-   allodium-release sign root --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
-   allodium-release sign root --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
+   allodium-release sign root        --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
+   allodium-release sign root        --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
+   allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R1_SERIAL>,slot=9c"
+   allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
    ```
 
 5. Review a candidate release manifest and its CI provenance before signing:
@@ -195,9 +203,6 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   holds/<sha256>.json
 ```
 
-> **Note on provisional shapes:** The `holds/<sha256>.json` envelope shape
-> (`schema`, `digest`, `reason`, `issued_at`, `expires`, signed as canonical
-> JSON with a single root or targets key), the `revocations.json` signed
-> envelope wrapping `contract/release.RevocationList`, and the root-embedded
-> `x-allodium-sigsum` field are provisional until aligned with the verification
-> package.
+`holds/<sha256>.json`, `revocations.json`, and the root `x-allodium-sigsum`
+extension (`{mode, policy, submit_keys}`) match the verification package in
+`internal/releasetrust`.

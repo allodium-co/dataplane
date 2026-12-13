@@ -239,7 +239,7 @@ func (l *fakeSigsumLog) Submit(_ context.Context, req SigsumSubmitRequest) (proo
 	leaf := types.Leaf{
 		Checksum:  checksum,
 		Signature: sig,
-		KeyHash:   sigsumcrypto.HashBytes(pub[:]),
+		KeyHash:   pub.Hash(),
 	}
 	leafHash := leaf.ToHash()
 	l.tree.AddLeafHash(&leafHash)
@@ -263,12 +263,12 @@ func (l *fakeSigsumLog) Submit(_ context.Context, req SigsumSubmitRequest) (proo
 		return proof.SigsumProof{}, err
 	}
 	return proof.SigsumProof{
-		LogKeyHash: sigsumcrypto.HashBytes(l.logPub[:]),
+		LogKeyHash: l.logPub.Hash(),
 		Leaf:       proof.NewShortLeaf(&leaf),
 		TreeHead: types.CosignedTreeHead{
 			SignedTreeHead: sth,
 			Cosignatures: map[sigsumcrypto.Hash]types.Cosignature{
-				sigsumcrypto.HashBytes(l.witnessPub[:]): cosig,
+				l.witnessPub.Hash(): cosig,
 			},
 		},
 		Inclusion: types.InclusionProof{

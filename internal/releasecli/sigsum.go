@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 	sigsumcrypto "sigsum.org/sigsum-go/pkg/crypto"
 	sigsumkey "sigsum.org/sigsum-go/pkg/key"
@@ -19,7 +20,7 @@ import (
 	"sigsum.org/sigsum-go/pkg/submit"
 )
 
-const rootSigsumField = "x-allodium-sigsum"
+const rootSigsumField = releasetrust.RootSigsumExtensionKey
 
 type SigsumSubmitRequest struct {
 	Message    sigsumcrypto.Hash
@@ -59,22 +60,36 @@ func (l LiveSigsumSubmitter) Submit(ctx context.Context, req SigsumSubmitRequest
 	return submit.SubmitMessage(ctx, cfg, req.Signer, &req.Message)
 }
 
-type SigsumRootConfig struct {
-	Policy     string   `json:"policy"`
-	SubmitKeys []string `json:"submit_keys"`
+type SigsumRootConfig = releasetrust.SigsumConfig
+
+func ParseSigsumMode(raw string) (releasetrust.LogProofMode, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return releasetrust.LogProofRequired, nil
+	}
+	mode := releasetrust.LogProofMode(trimmed)
+	if !mode.Valid() {
+		return "", fmt.Errorf("invalid --sigsum-mode %q (want %q or %q)", raw, releasetrust.LogProofRequired, releasetrust.LogProofWarn)
+	}
+	return mode, nil
 }
 
 func SetRootSigsumConfig(root *metadata.RootType, cfg SigsumRootConfig) error {
-	if err := validateSigsumRootConfig(cfg); err != nil {
+	normalized, err := normalizeSigsumRootConfig(cfg)
+	if err != nil {
 		return err
 	}
 	if root.UnrecognizedFields == nil {
 		root.UnrecognizedFields = make(map[string]any)
 	}
-	root.UnrecognizedFields[rootSigsumField] = map[string]any{
-		"policy":      cfg.Policy,
-		"submit_keys": cfg.SubmitKeys,
+	ext := map[string]any{"mode": string(normalized.Mode)}
+	if strings.TrimSpace(normalized.Policy) != "" {
+		ext["policy"] = normalized.Policy
 	}
+	if len(normalized.SubmitKeys) > 0 {
+		ext["submit_keys"] = normalized.SubmitKeys
+	}
+	root.UnrecognizedFields[rootSigsumField] = ext
 	return nil
 }
 
@@ -98,20 +113,34 @@ func decodeRootSigsumConfig(rawVal any) (SigsumRootConfig, error) {
 	if err := json.Unmarshal(encoded, &cfg); err != nil {
 		return SigsumRootConfig{}, fmt.Errorf("decode root sigsum config: %w", err)
 	}
-	if err := validateSigsumRootConfig(cfg); err != nil {
+	return normalizeSigsumRootConfig(cfg)
+}
+
+func normalizeSigsumRootConfig(cfg SigsumRootConfig) (SigsumRootConfig, error) {
+	mode, err := cfg.EffectiveMode()
+	if err != nil {
+		return SigsumRootConfig{}, err
+	}
+	cfg.Mode = mode
+	hasPolicy := strings.TrimSpace(cfg.Policy) != ""
+	hasKeys := len(cfg.SubmitKeys) > 0
+	if mode == releasetrust.LogProofWarn && !hasPolicy && !hasKeys {
+		return cfg, nil
+	}
+	if err := validateSigsumPolicyAndKeys(cfg.Policy, cfg.SubmitKeys); err != nil {
 		return SigsumRootConfig{}, err
 	}
 	return cfg, nil
 }
 
-func validateSigsumRootConfig(cfg SigsumRootConfig) error {
-	if strings.TrimSpace(cfg.Policy) == "" {
+func validateSigsumPolicyAndKeys(policyText string, submitKeys []string) error {
+	if strings.TrimSpace(policyText) == "" {
 		return ErrMissingSigsumPolicy
 	}
-	if _, err := policy.ParseConfig(strings.NewReader(cfg.Policy)); err != nil {
+	if _, err := policy.ParseConfig(strings.NewReader(policyText)); err != nil {
 		return fmt.Errorf("parse sigsum policy: %w", err)
 	}
-	if _, err := ParseSigsumSubmitKeys(cfg.SubmitKeys); err != nil {
+	if _, err := ParseSigsumSubmitKeys(submitKeys); err != nil {
 		return fmt.Errorf("parse sigsum submit keys: %w", err)
 	}
 	return nil
@@ -130,6 +159,9 @@ func ParseSigsumSubmitKeys(lines []string) (map[sigsumcrypto.Hash]sigsumcrypto.P
 	keys, err := sigsumkey.ParsePublicKeys(strings.NewReader(joined))
 	if err != nil {
 		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("at least one sigsum submit key is required")
 	}
 	return keys, nil
 }

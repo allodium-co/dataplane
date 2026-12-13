@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -169,12 +170,41 @@ func verifyPublicSignature(pub crypto.PublicKey, payload, sig []byte) bool {
 	}
 }
 
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("trailing data after JSON object")
+	}
+	return nil
+}
+
+func checkUniqueEnvelopeKeyIDs(sigs []metadata.Signature) error {
+	seen := make(map[string]struct{}, len(sigs))
+	for _, s := range sigs {
+		if s.KeyID == "" {
+			return fmt.Errorf("signature keyid is required")
+		}
+		if _, dup := seen[s.KeyID]; dup {
+			return fmt.Errorf("duplicate signature keyid %q", s.KeyID)
+		}
+		seen[s.KeyID] = struct{}{}
+	}
+	return nil
+}
+
 func ParseRevocationEnvelope(raw []byte) (RevocationEnvelope, error) {
 	var rawEnv struct {
 		Signed     json.RawMessage      `json:"signed"`
 		Signatures []metadata.Signature `json:"signatures"`
 	}
-	if err := json.Unmarshal(raw, &rawEnv); err != nil {
+	if err := decodeStrictJSON(raw, &rawEnv); err != nil {
+		return RevocationEnvelope{}, fmt.Errorf("%w: %w", ErrInvalidRevocation, err)
+	}
+	if err := checkUniqueEnvelopeKeyIDs(rawEnv.Signatures); err != nil {
 		return RevocationEnvelope{}, fmt.Errorf("%w: %w", ErrInvalidRevocation, err)
 	}
 	rl, err := release.ParseRevocationList(rawEnv.Signed)
@@ -200,9 +230,10 @@ func VerifyRevocationEnvelope(env RevocationEnvelope, root *metadata.RootType, n
 
 func ParseHoldEnvelope(raw []byte) (HoldEnvelope, error) {
 	var env HoldEnvelope
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&env); err != nil {
+	if err := decodeStrictJSON(raw, &env); err != nil {
+		return HoldEnvelope{}, fmt.Errorf("%w: %w", ErrInvalidHold, err)
+	}
+	if err := checkUniqueEnvelopeKeyIDs(env.Signatures); err != nil {
 		return HoldEnvelope{}, fmt.Errorf("%w: %w", ErrInvalidHold, err)
 	}
 	if err := env.Signed.Validate(); err != nil {
