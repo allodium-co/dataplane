@@ -19,6 +19,8 @@ import (
 	"github.com/theupdateframework/go-tuf/v2/metadata/updater"
 )
 
+const RevocationsPath = "revocations.json"
+
 type State struct {
 	Root              []byte                  `json:"root,omitempty"`
 	Timestamp         []byte                  `json:"timestamp,omitempty"`
@@ -273,7 +275,7 @@ func loadRevocationList(
 	prev *release.RevocationList,
 	now time.Time,
 ) (release.RevocationList, error) {
-	raw, err := repo.Fetch(ctx, "metadata/revocations.json", maxRevocationBytes)
+	raw, err := repo.Fetch(ctx, RevocationsPath, maxRevocationBytes)
 	if err != nil {
 		return release.RevocationList{}, classifyRevocationFetchError(err)
 	}

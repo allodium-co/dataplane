@@ -275,7 +275,7 @@ func (r *unitRepo) writeRevocations(rl release.RevocationList, signers []unitKey
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	r.files["metadata/revocations.json"] = raw
+	r.files[RevocationsPath] = raw
 }
 
 func unitManifest(ch release.Channel, version string, seq int64, kind release.Kind) release.Manifest {
@@ -584,11 +584,11 @@ func TestHoldValidationSigningAndVerification(t *testing.T) {
 	}
 
 	valid := Hold{
-		Schema:    release.CurrentSchemaVersion,
-		Digest:    validDigest,
-		Reason:    "soak pause",
-		CreatedAt: now.Add(-time.Hour).Format(time.RFC3339),
-		Expires:   now.Add(time.Hour).Format(time.RFC3339),
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "soak pause",
+		IssuedAt: now.Add(-time.Hour).Format(time.RFC3339),
+		Expires:  now.Add(time.Hour).Format(time.RFC3339),
 	}
 	if active, err := valid.IsActive(now); err != nil || !active {
 		t.Fatalf("expected active hold, got (%v, %v)", active, err)
@@ -598,12 +598,12 @@ func TestHoldValidationSigningAndVerification(t *testing.T) {
 	}
 
 	badHolds := []Hold{
-		{Schema: 99, Digest: validDigest, Reason: "x", CreatedAt: valid.CreatedAt, Expires: valid.Expires},
-		{Schema: 1, Digest: "bad", Reason: "x", CreatedAt: valid.CreatedAt, Expires: valid.Expires},
-		{Schema: 1, Digest: validDigest, Reason: "  ", CreatedAt: valid.CreatedAt, Expires: valid.Expires},
-		{Schema: 1, Digest: validDigest, Reason: "x", CreatedAt: "bad", Expires: valid.Expires},
-		{Schema: 1, Digest: validDigest, Reason: "x", CreatedAt: valid.CreatedAt, Expires: "bad"},
-		{Schema: 1, Digest: validDigest, Reason: "x", CreatedAt: valid.Expires, Expires: valid.CreatedAt},
+		{Schema: 99, Digest: validDigest, Reason: "x", IssuedAt: valid.IssuedAt, Expires: valid.Expires},
+		{Schema: 1, Digest: "bad", Reason: "x", IssuedAt: valid.IssuedAt, Expires: valid.Expires},
+		{Schema: 1, Digest: validDigest, Reason: "  ", IssuedAt: valid.IssuedAt, Expires: valid.Expires},
+		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: "bad", Expires: valid.Expires},
+		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: valid.IssuedAt, Expires: "bad"},
+		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: valid.Expires, Expires: valid.IssuedAt},
 	}
 	for i, bh := range badHolds {
 		if err := bh.Validate(); err == nil {
@@ -934,7 +934,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		for k, v := range repo.files {
 			noRev.files[k] = append([]byte(nil), v...)
 		}
-		delete(noRev.files, "metadata/revocations.json")
+		delete(noRev.files, RevocationsPath)
 		_, err := Verify(context.Background(), noRev.fsRepo(), Request{
 			PinnedRoot: noRev.pinnedRoot,
 			Channel:    release.ChannelStable,
@@ -1066,11 +1066,11 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		holdDoc, err := SignHold(Hold{
-			Schema:    release.CurrentSchemaVersion,
-			Digest:    t1.Digest(),
-			Reason:    "pause",
-			CreatedAt: now.Add(-time.Hour).Format(time.RFC3339),
-			Expires:   now.Add(time.Hour).Format(time.RFC3339),
+			Schema:   release.CurrentSchemaVersion,
+			Digest:   t1.Digest(),
+			Reason:   "pause",
+			IssuedAt: now.Add(-time.Hour).Format(time.RFC3339),
+			Expires:  now.Add(time.Hour).Format(time.RFC3339),
 		}, repo.targetKeys[0].signer)
 		if err != nil {
 			t.Fatal(err)

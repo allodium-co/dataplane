@@ -13,11 +13,11 @@ import (
 )
 
 type Hold struct {
-	Schema    int            `json:"schema"`
-	Digest    release.Digest `json:"digest"`
-	Reason    string         `json:"reason"`
-	CreatedAt string         `json:"created_at"`
-	Expires   string         `json:"expires"`
+	Schema   int            `json:"schema"`
+	Digest   release.Digest `json:"digest"`
+	Reason   string         `json:"reason"`
+	IssuedAt string         `json:"issued_at"`
+	Expires  string         `json:"expires"`
 }
 
 func HoldPath(d release.Digest) (string, error) {
@@ -48,16 +48,16 @@ func (h Hold) Validate() error {
 	if strings.TrimSpace(h.Reason) == "" {
 		return errors.New("hold reason is required")
 	}
-	createdAt, err := time.Parse(time.RFC3339, h.CreatedAt)
+	issuedAt, err := time.Parse(time.RFC3339, h.IssuedAt)
 	if err != nil {
-		return fmt.Errorf("hold created_at %q must be RFC 3339: %w", h.CreatedAt, err)
+		return fmt.Errorf("hold issued_at %q must be RFC 3339: %w", h.IssuedAt, err)
 	}
 	expiresAt, err := time.Parse(time.RFC3339, h.Expires)
 	if err != nil {
 		return fmt.Errorf("hold expires %q must be RFC 3339: %w", h.Expires, err)
 	}
-	if !expiresAt.After(createdAt) {
-		return errors.New("hold expires must be after created_at")
+	if !expiresAt.After(issuedAt) {
+		return errors.New("hold expires must be after issued_at")
 	}
 	return nil
 }

@@ -272,7 +272,7 @@ func (r *testReleaseRepo) writeRevocations(rl release.RevocationList, signers []
 		r.t.Fatalf("sign revocation list: %v", err)
 	}
 	r.revocations = rl
-	r.files["metadata/revocations.json"] = raw
+	r.files[releasetrust.RevocationsPath] = raw
 }
 
 func sampleManifest(version string, seq int64, kind release.Kind, updaterVer int) release.Manifest {
@@ -593,11 +593,11 @@ func TestReleaseTrustAcceptsValidRepositoryAndRefusesEachViolationWithDistinctRe
 
 	t.Run("release under a hold from targets or root key", func(t *testing.T) {
 		hold := releasetrust.Hold{
-			Schema:    release.CurrentSchemaVersion,
-			Digest:    target.Digest(),
-			Reason:    "investigating elevated latency in early ring",
-			CreatedAt: now.Add(-time.Hour).Format(time.RFC3339),
-			Expires:   now.Add(24 * time.Hour).Format(time.RFC3339),
+			Schema:   release.CurrentSchemaVersion,
+			Digest:   target.Digest(),
+			Reason:   "investigating elevated latency in early ring",
+			IssuedAt: now.Add(-time.Hour).Format(time.RFC3339),
+			Expires:  now.Add(24 * time.Hour).Format(time.RFC3339),
 		}
 		holdPath, err := releasetrust.HoldPath(target.Digest())
 		if err != nil {
