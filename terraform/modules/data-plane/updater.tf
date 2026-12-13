@@ -330,7 +330,7 @@ resource "kubernetes_network_policy" "updater_apiserver_egress" {
 }
 
 resource "kubernetes_network_policy" "updater_feed_egress" {
-  count = length(var.updater_feed_cidrs) > 0 ? 1 : 0
+  count = var.updater_feed_url != "" && length(var.updater_feed_cidrs) > 0 ? 1 : 0
 
   metadata {
     name      = "allow-updater-feed-egress"
@@ -475,6 +475,9 @@ resource "kubernetes_deployment" "updater" {
     template {
       metadata {
         labels = local.updater_pod_labels
+        annotations = {
+          "checksum/pinned-root" = sha256(local.updater_pinned_root_json)
+        }
       }
 
       spec {

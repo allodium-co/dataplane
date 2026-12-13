@@ -912,7 +912,7 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	}
 
 	cur1 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
-	if cur1.Status.Phase != releaseverifier.PhaseCurrent || cur1.Status.Version != "1.1.0" {
+	if cur1.Status.Phase != releaseverifier.PhaseCurrent || cur1.Status.Verified || cur1.Status.Version != "1.1.0" {
 		t.Fatalf("Release/current before rogue pod = %+v", cur1.Status)
 	}
 	if cur1.Status.Drift == nil || cur1.Status.Drift.Drifted || cur1.Status.Drift.DriftedCount != 0 {

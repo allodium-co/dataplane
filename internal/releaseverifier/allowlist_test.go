@@ -578,7 +578,7 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if err != nil {
 		t.Fatalf("PollOnce 1: %v", err)
 	}
-	if rel1.Metadata.Name != CurrentReleaseObjectName || rel1.Status.Phase != PhaseCurrent || rel1.Status.Drift == nil || rel1.Status.Drift.Drifted {
+	if rel1.Metadata.Name != CurrentReleaseObjectName || rel1.Status.Phase != PhaseCurrent || rel1.Status.Verified || rel1.Status.Drift == nil || rel1.Status.Drift.Drifted {
 		t.Fatalf("poll 1 release = %+v", rel1)
 	}
 	if allowStore.data[allowListBaselineVersionKey] != "1.0.0" || allowStore.data["issuer__valkey"] != dValkey || allowStore.data["issuer__allodium-issuer"] != dIssuer {

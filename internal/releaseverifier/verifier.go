@@ -243,7 +243,7 @@ func (v *Verifier) buildCurrentRelease(podDrifts []ObjectDiff, now time.Time) Re
 		},
 		Status: ReleaseStatus{
 			Phase:           PhaseCurrent,
-			Verified:        true,
+			Verified:        false,
 			Stale:           false,
 			Version:         v.cfg.RunningVersion,
 			Channel:         string(v.cfg.Channel),
