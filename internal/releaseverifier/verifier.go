@@ -169,15 +169,18 @@ func (v *Verifier) seedStateOnce(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("seed release state: %w", err)
 		}
-		seedFromStoredReleases(&v.state, items)
+		seedFromStoredReleases(&v.state, v.cfg.Channel, items)
 	}
 	v.seeded = true
 	return nil
 }
 
-func seedFromStoredReleases(state *releasetrust.State, items []Release) {
+func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, items []Release) {
 	for _, item := range items {
 		if !item.Status.Verified || item.Status.Digest == "" {
+			continue
+		}
+		if item.Spec.Channel != "" && item.Spec.Channel != string(channel) {
 			continue
 		}
 		if item.Status.Sequence > state.LastSeenSequence {
@@ -320,9 +323,12 @@ func hasAnyChart(manifest release.Manifest) bool {
 }
 
 func wrapChartRefusal(err error) error {
-	reason := releasetrust.ReasonRepositoryUnavailable
-	if errors.Is(err, ErrChartDigestMismatch) {
+	reason := releasetrust.ReasonInvalidManifest
+	switch {
+	case errors.Is(err, ErrChartDigestMismatch):
 		reason = releasetrust.ReasonTampered
+	case errors.Is(err, ErrChartFetch):
+		reason = releasetrust.ReasonRepositoryUnavailable
 	}
 	return &releasetrust.RefusalError{
 		Reason: reason,
@@ -350,7 +356,7 @@ func (v *Verifier) buildVerifiedRelease(
 	now time.Time,
 ) Release {
 	ts := now.Format(time.RFC3339)
-	effKind := effectiveReleaseKind(res.Manifest, v.cfg.InstalledManifest)
+	effKind := effectiveReleaseKind(res.Manifest, v.cfg.InstalledManifest, v.cfg.RunningVersion)
 	reqs := evaluateRequirements(res.Manifest.Requires, v.cfg)
 	phase, reason, msg := verifiedPhaseSummary(res.Manifest.Version, reqs)
 	return Release{
@@ -374,7 +380,7 @@ func (v *Verifier) buildVerifiedRelease(
 			DeclaredKind:       string(res.Manifest.Kind),
 			Digest:             string(res.Digest),
 			RootVersion:        res.RootVersion,
-			RootFingerprint:    string(release.DigestBytes(v.cfg.PinnedRoot)),
+			RootFingerprint:    rootFingerprint(res.State.Root, v.cfg.PinnedRoot),
 			Reason:             reason,
 			Message:            msg,
 			FirstVerifiedAt:    ts,
@@ -506,11 +512,22 @@ func convertWarnings(warnings []releasetrust.Warning) []VerificationWarning {
 	return out
 }
 
-func effectiveReleaseKind(manifest release.Manifest, installed *release.Manifest) release.Kind {
+func rootFingerprint(activeRoot, pinnedRoot []byte) string {
+	if len(activeRoot) > 0 {
+		return string(release.DigestBytes(activeRoot))
+	}
+	return string(release.DigestBytes(pinnedRoot))
+}
+
+func effectiveReleaseKind(manifest release.Manifest, installed *release.Manifest, runningVersion string) release.Kind {
 	if manifest.Kind != release.KindSecurity || len(manifest.Migrations) > 0 {
 		return release.KindFeature
 	}
-	if installed != nil && !sameMajorMinor(manifest.Version, installed.Version) {
+	baseline := runningVersion
+	if installed != nil {
+		baseline = installed.Version
+	}
+	if baseline != "" && !sameMajorMinor(manifest.Version, baseline) {
 		return release.KindFeature
 	}
 	return release.KindSecurity

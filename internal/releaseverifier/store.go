@@ -144,15 +144,33 @@ func (s *K8sReleaseStore) createRelease(ctx context.Context, rel Release) (Relea
 
 func (s *K8sReleaseStore) updateRelease(ctx context.Context, existing, rel Release) (Release, error) {
 	rel.Status.FirstVerifiedAt = preserveFirstVerifiedAt(existing.Status, rel.Status)
+	rv := existing.Metadata.ResourceVersion
 	if existing.Spec != rel.Spec {
-		if err := s.patchSpec(ctx, rel.Metadata.Name, rel.Spec); err != nil {
+		updatedRV, err := s.updateSpecAndRefreshRV(ctx, rel.Metadata.Name, rel.Spec)
+		if err != nil {
 			return Release{}, err
 		}
+		rv = updatedRV
 	}
-	if err := s.patchStatus(ctx, rel.Metadata.Name, rel.Status); err != nil {
+	rel.Metadata.ResourceVersion = rv
+	if err := s.replaceStatus(ctx, rel); err != nil {
 		return Release{}, err
 	}
 	return rel, nil
+}
+
+func (s *K8sReleaseStore) updateSpecAndRefreshRV(ctx context.Context, name string, spec ReleaseSpec) (string, error) {
+	if err := s.patchSpec(ctx, name, spec); err != nil {
+		return "", err
+	}
+	latest, found, err := s.Get(ctx, name)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf("release %s disappeared after spec patch", name)
+	}
+	return latest.Metadata.ResourceVersion, nil
 }
 
 func preserveFirstVerifiedAt(existing, desired ReleaseStatus) string {
@@ -191,6 +209,21 @@ func (s *K8sReleaseStore) patchStatus(ctx context.Context, name string, status R
 	}
 	if err := s.client.Patch(ctx, s.statusPath(name), raw); err != nil {
 		return fmt.Errorf("patch release status %s: %w", name, err)
+	}
+	return nil
+}
+
+func (s *K8sReleaseStore) replaceStatus(ctx context.Context, rel Release) error {
+	raw, err := json.Marshal(rel)
+	if err != nil {
+		return fmt.Errorf("marshal release status %s: %w", rel.Metadata.Name, err)
+	}
+	status, err := s.client.Put(ctx, s.statusPath(rel.Metadata.Name), raw)
+	if err != nil {
+		return fmt.Errorf("replace release status %s: %w", rel.Metadata.Name, err)
+	}
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		return fmt.Errorf("replace release status %s: HTTP %d", rel.Metadata.Name, status)
 	}
 	return nil
 }

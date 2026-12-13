@@ -80,7 +80,7 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 			_ = json.Unmarshal(raw, &rel)
 			releases[rel.Metadata.Name] = rel
 			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/status"):
+		case (r.Method == http.MethodPatch || r.Method == http.MethodPut) && strings.HasSuffix(r.URL.Path, "/status"):
 			trimmed := strings.TrimPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/")
 			name := strings.TrimSuffix(trimmed, "/status")
 			raw, _ := io.ReadAll(r.Body)

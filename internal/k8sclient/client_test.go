@@ -589,3 +589,43 @@ func TestClient_Watch(t *testing.T) {
 		}
 	})
 }
+
+func TestPut(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sends PUT with bearer token and json content type", func(t *testing.T) {
+		t.Parallel()
+		var gotMethod, gotAuth, gotCT, gotBody string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotAuth = r.Header.Get("Authorization")
+			gotCT = r.Header.Get("Content-Type")
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		st, err := c.Put(context.Background(), "/apis/test/v1/items/a/status", []byte(`{"status":{"ok":true}}`))
+		if err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+		if st != http.StatusOK || gotMethod != http.MethodPut || gotAuth != "Bearer "+testToken || gotCT != "application/json" || gotBody != `{"status":{"ok":true}}` {
+			t.Fatalf("unexpected PUT: st=%d method=%s auth=%s ct=%s body=%s", st, gotMethod, gotAuth, gotCT, gotBody)
+		}
+	})
+
+	t.Run("transport and request construction errors", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+		c := newTestClient(srv)
+		if _, err := c.Put(context.Background(), "/x", []byte(`{}`)); err == nil {
+			t.Fatal("expected transport error")
+		}
+		if _, err := c.Put(context.Background(), "/\x7f", []byte(`{}`)); err == nil {
+			t.Fatal("expected request construction error")
+		}
+	})
+}

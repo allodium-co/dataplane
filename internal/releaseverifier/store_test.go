@@ -344,22 +344,23 @@ func TestK8sReleaseStore_UpsertCreate(t *testing.T) {
 func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 	t.Parallel()
 
-	t.Run("preserves FirstVerifiedAt on same digest and skips unchanged spec patch", func(t *testing.T) {
+	t.Run("preserves FirstVerifiedAt on same digest and replaces status with PUT", func(t *testing.T) {
 		t.Parallel()
 		existing := Release{
 			APIVersion: APIVersion,
 			Kind:       ReleaseKind,
-			Metadata:   ObjectMeta{Name: "release-1.0.0", Namespace: "allodium-updater"},
+			Metadata:   ObjectMeta{Name: "release-1.0.0", Namespace: "allodium-updater", ResourceVersion: "42"},
 			Spec:       ReleaseSpec{Channel: "stable", Version: "1.0.0", Sequence: 1, Digest: "sha256:aaa"},
 			Status: ReleaseStatus{
 				Phase:           PhaseAvailable,
 				Verified:        true,
 				Digest:          "sha256:aaa",
 				FirstVerifiedAt: "2026-12-01T00:00:00Z",
+				Hold:            &HoldInfo{Digest: "sha256:aaa", Reason: "old"},
 			},
 		}
 		var calls []string
-		var patched releaseStatusPatch
+		var replaced Release
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls = append(calls, r.Method+" "+r.URL.Path)
 			if r.Method == http.MethodGet {
@@ -368,7 +369,7 @@ func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 				return
 			}
 			raw, _ := io.ReadAll(r.Body)
-			_ = json.Unmarshal(raw, &patched)
+			_ = json.Unmarshal(raw, &replaced)
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
@@ -377,28 +378,33 @@ func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 		desired := existing
 		desired.Status.FirstVerifiedAt = "2026-12-13T10:00:00Z"
 		desired.Status.LastCheckedAt = "2026-12-13T10:00:00Z"
+		desired.Status.Hold = nil
 
 		saved, err := store.Upsert(context.Background(), desired)
 		if err != nil {
 			t.Fatalf("Upsert: %v", err)
 		}
-		if len(calls) != 2 {
-			t.Fatalf("calls = %v, want GET and status PATCH only", calls)
+		wantCalls := []string{
+			"GET /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/release-1.0.0",
+			"PUT /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/release-1.0.0/status",
+		}
+		if !slices.Equal(calls, wantCalls) {
+			t.Fatalf("calls = %v, want %v", calls, wantCalls)
 		}
 		if saved.Status.FirstVerifiedAt != "2026-12-01T00:00:00Z" {
 			t.Errorf("FirstVerifiedAt = %q, want earlier timestamp", saved.Status.FirstVerifiedAt)
 		}
-		if patched.Status.FirstVerifiedAt != "2026-12-01T00:00:00Z" {
-			t.Errorf("patched FirstVerifiedAt = %q, want earlier timestamp", patched.Status.FirstVerifiedAt)
+		if replaced.Metadata.ResourceVersion != "42" || replaced.Status.Hold != nil || replaced.Status.FirstVerifiedAt != "2026-12-01T00:00:00Z" {
+			t.Errorf("replaced = %+v", replaced)
 		}
 	})
 
-	t.Run("patches spec when changed and updates FirstVerifiedAt on new digest", func(t *testing.T) {
+	t.Run("patches spec, refreshes resourceVersion, and replaces status on changed spec", func(t *testing.T) {
 		t.Parallel()
 		existing := Release{
 			APIVersion: APIVersion,
 			Kind:       ReleaseKind,
-			Metadata:   ObjectMeta{Name: "feed-stable", Namespace: "allodium-updater"},
+			Metadata:   ObjectMeta{Name: "feed-stable", Namespace: "allodium-updater", ResourceVersion: "10"},
 			Spec:       ReleaseSpec{Channel: "stable", Version: "1.0.0", Sequence: 1, Digest: "sha256:aaa"},
 			Status: ReleaseStatus{
 				Phase:           PhaseAvailable,
@@ -408,14 +414,26 @@ func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 			},
 		}
 		var calls []string
+		var getCount int
+		var replaced Release
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			calls = append(calls, r.Method+" "+r.URL.Path)
-			if r.Method == http.MethodGet {
+			switch r.Method {
+			case http.MethodGet:
+				getCount++
+				cur := existing
+				if getCount > 1 {
+					cur.Metadata.ResourceVersion = "11"
+				}
 				w.WriteHeader(http.StatusOK)
-				_ = json.NewEncoder(w).Encode(existing)
-				return
+				_ = json.NewEncoder(w).Encode(cur)
+			case http.MethodPut:
+				raw, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(raw, &replaced)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusOK)
 			}
-			w.WriteHeader(http.StatusOK)
 		}))
 		defer srv.Close()
 
@@ -437,17 +455,21 @@ func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 		wantCalls := []string{
 			"GET /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/feed-stable",
 			"PATCH /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/feed-stable",
-			"PATCH /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/feed-stable/status",
+			"GET /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/feed-stable",
+			"PUT /apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/feed-stable/status",
 		}
 		if !slices.Equal(calls, wantCalls) {
 			t.Errorf("calls = %v, want %v", calls, wantCalls)
+		}
+		if replaced.Metadata.ResourceVersion != "11" {
+			t.Errorf("replaced ResourceVersion = %q, want 11", replaced.Metadata.ResourceVersion)
 		}
 		if saved.Status.FirstVerifiedAt != "2026-12-13T10:00:00Z" {
 			t.Errorf("FirstVerifiedAt = %q, want new digest timestamp", saved.Status.FirstVerifiedAt)
 		}
 	})
 
-	t.Run("spec patch failure stops before status patch", func(t *testing.T) {
+	t.Run("spec patch failure or disappearance stops before status replace", func(t *testing.T) {
 		t.Parallel()
 		existing := Release{
 			Metadata: ObjectMeta{Name: "feed-stable"},
@@ -471,9 +493,49 @@ func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 		if _, err := store.Upsert(context.Background(), desired); err == nil {
 			t.Fatal("expected error on spec PATCH 403, got nil")
 		}
+
+		var gets int
+		srvMissing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				gets++
+				if gets == 1 {
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(existing)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srvMissing.Close()
+		storeMissing := NewK8sReleaseStore(newTestK8sClient(srvMissing), "allodium-updater")
+		if _, err := storeMissing.Upsert(context.Background(), desired); err == nil {
+			t.Fatal("expected error when release disappears after spec patch")
+		}
+
+		var getsErr int
+		srvGetErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				getsErr++
+				if getsErr == 1 {
+					w.WriteHeader(http.StatusOK)
+					_ = json.NewEncoder(w).Encode(existing)
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srvGetErr.Close()
+		storeGetErr := NewK8sReleaseStore(newTestK8sClient(srvGetErr), "allodium-updater")
+		if _, err := storeGetErr.Upsert(context.Background(), desired); err == nil {
+			t.Fatal("expected error when refresh GET returns 500")
+		}
 	})
 
-	t.Run("status patch failure returns error", func(t *testing.T) {
+	t.Run("status replace failure returns error", func(t *testing.T) {
 		t.Parallel()
 		existing := Release{
 			Metadata: ObjectMeta{Name: "feed-stable"},
@@ -491,7 +553,24 @@ func TestK8sReleaseStore_UpsertUpdate(t *testing.T) {
 
 		store := NewK8sReleaseStore(newTestK8sClient(srv), "allodium-updater")
 		if _, err := store.Upsert(context.Background(), existing); err == nil {
-			t.Fatal("expected error on status PATCH 500, got nil")
+			t.Fatal("expected error on status PUT 500, got nil")
+		}
+
+		srvDrop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(existing)
+				return
+			}
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, _ := hj.Hijack()
+				_ = conn.Close()
+			}
+		}))
+		defer srvDrop.Close()
+		storeDrop := NewK8sReleaseStore(newTestK8sClient(srvDrop), "allodium-updater")
+		if _, err := storeDrop.Upsert(context.Background(), existing); err == nil {
+			t.Fatal("expected transport error on status PUT, got nil")
 		}
 	})
 }

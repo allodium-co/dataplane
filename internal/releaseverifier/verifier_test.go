@@ -846,14 +846,37 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 	}
 
 	installed := &release.Manifest{Version: "1.2.0"}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity}, installed); got != release.KindSecurity {
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity}, installed, ""); got != release.KindSecurity {
 		t.Errorf("same minor security = %s, want security", got)
 	}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.3.0", Kind: release.KindSecurity}, installed); got != release.KindFeature {
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.3.0", Kind: release.KindSecurity}, installed, ""); got != release.KindFeature {
 		t.Errorf("minor bump security = %s, want feature", got)
 	}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity, Migrations: []release.Migration{{ID: "m1"}}}, installed); got != release.KindFeature {
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.3.0", Kind: release.KindSecurity}, nil, "1.2.0"); got != release.KindFeature {
+		t.Errorf("runningVersion minor bump security = %s, want feature", got)
+	}
+	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity, Migrations: []release.Migration{{ID: "m1"}}}, installed, ""); got != release.KindFeature {
 		t.Errorf("security with migrations = %s, want feature", got)
+	}
+	if rootFingerprint(nil, []byte("pinned")) != string(release.DigestBytes([]byte("pinned"))) {
+		t.Error("rootFingerprint fallback failed")
+	}
+	if rootFingerprint([]byte("rotated"), []byte("pinned")) != string(release.DigestBytes([]byte("rotated"))) {
+		t.Error("rootFingerprint rotated root failed")
+	}
+	var seeded releasetrust.State
+	seedFromStoredReleases(&seeded, release.ChannelStable, []Release{
+		{Spec: ReleaseSpec{Channel: "beta"}, Status: ReleaseStatus{Verified: true, Digest: "sha256:1", Sequence: 99}},
+		{Spec: ReleaseSpec{Channel: "stable"}, Status: ReleaseStatus{Verified: true, Digest: "sha256:2", Sequence: 5}},
+	})
+	if seeded.LastSeenSequence != 5 {
+		t.Errorf("seeded sequence = %d, want 5 (filtered by channel)", seeded.LastSeenSequence)
+	}
+	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(errors.New("bad template"))); !ok || r != releasetrust.ReasonInvalidManifest {
+		t.Errorf("wrapChartRefusal(template) = %s, want invalid_manifest", r)
+	}
+	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(fmt.Errorf("%w: net", ErrChartFetch))); !ok || r != releasetrust.ReasonRepositoryUnavailable {
+		t.Errorf("wrapChartRefusal(fetch) = %s, want repository_unavailable", r)
 	}
 	if compareSemver("1.30", ">=1.29.0") <= 0 || compareSemver("1.29.1-rc.1", "1.29.1") != 0 || compareSemver("abc", "def") >= 0 {
 		t.Error("compareSemver failed")

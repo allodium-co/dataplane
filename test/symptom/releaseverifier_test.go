@@ -529,6 +529,9 @@ func TestReleaseVerifierRefusesInvalidAndStaleReleasesWithReasons(t *testing.T) 
 	if staleGot.Status.Phase != releaseverifier.PhaseStale || staleGot.Status.Verified || !staleGot.Status.Stale || staleGot.Status.Reason != string(releasetrust.ReasonStale) || staleGot.Status.Reason == string(releasetrust.ReasonTampered) {
 		t.Errorf("stale status = %+v", staleGot.Status)
 	}
+	if staleGot.Status.Hold != nil {
+		t.Errorf("stale status retained prior hold metadata: %+v", staleGot.Status.Hold)
+	}
 	if !strings.Contains(scrapeMetricsText(t, staleMetrics, nil), "allodium_release_verifier_feed_stale 1") {
 		t.Error("expected allodium_release_verifier_feed_stale 1")
 	}
@@ -694,6 +697,21 @@ func TestReleaseVerifierReportsHelmAdoptionAndHandEditDrift(t *testing.T) {
 	}
 	if !strings.Contains(scrapeMetricsText(t, metrics, v.Ready), "allodium_release_verifier_drifted_objects 2") {
 		t.Error("expected allodium_release_verifier_drifted_objects 2")
+	}
+
+	if err := admin.Patch(timeout(t, 15*time.Second), "/apis/apps/v1/namespaces/"+computeNS+"/deployments/agent-web", []byte(`{"spec":{"replicas":1}}`)); err != nil {
+		t.Fatalf("remediate Deployment: %v", err)
+	}
+	if err := admin.Patch(timeout(t, 15*time.Second), "/api/v1/namespaces/"+computeNS+"/configmaps/agent-config", []byte(`{"data":{"mode":"prod"}}`)); err != nil {
+		t.Fatalf("remediate ConfigMap: %v", err)
+	}
+	currentTime = now.Add(10 * time.Minute)
+	if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("third PollOnce: %v", err)
+	}
+	remediated := getReleaseFromEnvtest(t, updaterNS, "release-1.2.0")
+	if remediated.Status.Drift == nil || remediated.Status.Drift.Drifted || remediated.Status.Drift.DriftedCount != 0 || len(remediated.Status.Drift.Objects) != 0 {
+		t.Fatalf("remediated drift retained stale objects: %+v", remediated.Status.Drift)
 	}
 }
 
