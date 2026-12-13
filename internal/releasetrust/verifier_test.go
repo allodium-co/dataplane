@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -545,6 +546,30 @@ func TestEnvelopeSigningVerificationAndKeyTypes(t *testing.T) {
 	if _, err := SignRevocationList(release.RevocationList{}, p256.signer); err == nil {
 		t.Fatal("expected validation error for empty revocation list")
 	}
+
+	aliasKey := &metadata.Key{
+		Type:   metadata.KeyTypeECDSA_SHA2_P256_COMPAT,
+		Scheme: p256.tufKey.Scheme,
+		Value:  p256.tufKey.Value,
+	}
+	aliasID, err := aliasKey.ID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aliasID == p256.keyID {
+		t.Fatal("expected distinct key IDs for ecdsa vs ecdsa-sha2-nistp256 alias")
+	}
+	aliasKeys := map[string]*metadata.Key{
+		p256.keyID: p256.tufKey,
+		aliasID:    aliasKey,
+	}
+	aliasSigs := []EnvelopeSignature{
+		env.Signatures[0],
+		{KeyID: aliasID, Signature: env.Signatures[0].Signature},
+	}
+	if err := VerifyEnvelopeSignatures(env.Signed, aliasSigs, aliasKeys, []string{p256.keyID, aliasID}, 2); err == nil {
+		t.Fatal("aliased key IDs for the same underlying public key must not satisfy threshold 2")
+	}
 }
 
 func TestHoldValidationSigningAndVerification(t *testing.T) {
@@ -689,6 +714,12 @@ func TestRepositoryHTTPFSAndHelpers(t *testing.T) {
 	if _, err := NewHTTPRepository("https://", nil); err == nil {
 		t.Fatal("expected empty host error")
 	}
+	if _, err := NewHTTPRepository("https://example.com?q=1", nil); err == nil {
+		t.Fatal("expected query rejection in base URL")
+	}
+	if _, err := NewHTTPRepository("https://example.com#frag", nil); err == nil {
+		t.Fatal("expected fragment rejection in base URL")
+	}
 	if _, err := NewHTTPRepository("https://example.com", nil); err != nil {
 		t.Fatalf("valid URL failed: %v", err)
 	}
@@ -724,6 +755,11 @@ func TestRepositoryHTTPFSAndHelpers(t *testing.T) {
 	if _, err := httpRepo.Fetch(context.Background(), "../escape", 10); err == nil {
 		t.Fatal("expected traversal rejection")
 	}
+	for _, bad := range []string{"a?q=1", "a#frag", "%2e%2e/x", "a\x00b"} {
+		if _, err := httpRepo.Fetch(context.Background(), bad, 10); err == nil {
+			t.Errorf("expected path smuggling rejection for %q", bad)
+		}
+	}
 
 	fsRepo := NewFSRepository(fstest.MapFS{"a/b.txt": {Data: []byte("abc")}})
 	if data, err := fsRepo.Fetch(context.Background(), "a/b.txt", 10); err != nil || string(data) != "abc" {
@@ -739,6 +775,9 @@ func TestRepositoryHTTPFSAndHelpers(t *testing.T) {
 	}
 	if _, err := readBounded(strings.NewReader("x"), 0); err == nil {
 		t.Fatal("expected positive maxBytes check")
+	}
+	if _, err := readBounded(strings.NewReader("x"), math.MaxInt64); err == nil {
+		t.Fatal("expected MaxInt64 overflow check")
 	}
 
 	store := newMemoryMetadataStore()
@@ -1117,6 +1156,17 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		}
 		if _, err := unwrapManifest(t1, rawMismatch, vreq, false); !errors.Is(err, release.ErrTargetMismatch) {
 			t.Fatalf("expected ErrTargetMismatch from unwrapManifest, got %v", err)
+		}
+
+		oversizedCand := targetCandidate{
+			path:   t1.Path,
+			target: t1,
+			tuf:    &metadata.TargetFiles{Length: maxManifestBytes + 1},
+		}
+		if _, _, err := fetchAndVerifyManifest(context.Background(), repo.fsRepo(), rootMeta, oversizedCand, vreq, false); err == nil {
+			t.Fatal("expected refusal when signed target length exceeds maxManifestBytes")
+		} else if r, _ := ReasonOf(err); r != ReasonInvalidManifest {
+			t.Fatalf("expected ReasonInvalidManifest for oversized target length, got %q", r)
 		}
 	})
 

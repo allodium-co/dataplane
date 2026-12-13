@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -22,6 +23,7 @@ const (
 	tufTargetsURL       = tufBaseURL + "/targets"
 	defaultHTTPTimeout  = 30 * time.Second
 	maxRevocationBytes  = 1 << 20
+	maxManifestBytes    = 4 << 20
 	maxHoldBytes        = 64 << 10
 	maxSigsumProofBytes = 64 << 10
 )
@@ -41,9 +43,9 @@ type httpRepository struct {
 }
 
 func NewHTTPRepository(baseURL string, client *http.Client) (Repository, error) {
-	u, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid repository base URL %q", baseURL)
+	u, err := parseRepoBaseURL(baseURL)
+	if err != nil {
+		return nil, err
 	}
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
@@ -54,12 +56,23 @@ func NewHTTPRepository(baseURL string, client *http.Client) (Repository, error) 
 	}, nil
 }
 
+func parseRepoBaseURL(baseURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid repository base URL %q", baseURL)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("repository base URL %q must not include query or fragment", baseURL)
+	}
+	return u, nil
+}
+
 func (r *httpRepository) Fetch(ctx context.Context, relPath string, maxBytes int64) ([]byte, error) {
 	cleaned, err := cleanRelPath(relPath)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+"/"+cleaned, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.baseURL+"/"+escapeRelPath(cleaned), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRepositoryFetch, err)
 	}
@@ -102,8 +115,8 @@ func (r *fsRepository) Fetch(ctx context.Context, relPath string, maxBytes int64
 }
 
 func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
-	if maxBytes < 1 {
-		return nil, errors.New("maxBytes must be positive")
+	if maxBytes < 1 || maxBytes == math.MaxInt64 {
+		return nil, errors.New("maxBytes out of range")
 	}
 	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
@@ -116,17 +129,31 @@ func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
 }
 
 func cleanRelPath(p string) (string, error) {
-	if hasInvalidPathForm(p) || hasInvalidPathSegment(p) {
+	if hasInvalidPathForm(p) || hasInvalidPathChars(p) || hasInvalidPathSegment(p) {
 		return "", fmt.Errorf("invalid repository path %q", p)
 	}
 	return p, nil
 }
 
 func hasInvalidPathForm(p string) bool {
-	if p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") {
+	return p == "" || strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/")
+}
+
+func hasInvalidPathChars(p string) bool {
+	if strings.ContainsAny(p, "\\?#%") {
 		return true
 	}
-	return strings.Contains(p, "\\") || strings.IndexFunc(p, unicode.IsSpace) >= 0
+	return strings.IndexFunc(p, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	}) >= 0
+}
+
+func escapeRelPath(p string) string {
+	segs := strings.Split(p, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
 }
 
 func hasInvalidPathSegment(p string) bool {

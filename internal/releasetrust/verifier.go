@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -377,7 +378,7 @@ func parseChannelTargets(
 	seenSeq := make(map[int64]string)
 	var out []targetCandidate
 	for p, tf := range targets {
-		if !strings.HasPrefix(p, prefix) || tf == nil {
+		if !isChannelManifestPath(p, prefix) || tf == nil {
 			continue
 		}
 		parsed, err := parseTUFTarget(p, tf, runningUpdater)
@@ -391,6 +392,10 @@ func parseChannelTargets(
 		out = append(out, targetCandidate{path: p, target: parsed, tuf: tf})
 	}
 	return out, nil
+}
+
+func isChannelManifestPath(p, prefix string) bool {
+	return strings.HasPrefix(p, prefix) && strings.HasSuffix(p, ".json")
 }
 
 func pickCandidate(
@@ -504,8 +509,11 @@ func fetchAndVerifyManifest(
 	vreq validatedRequest,
 	installedRevoked bool,
 ) ([]byte, release.Manifest, error) {
+	if cand.tuf.Length > maxManifestBytes {
+		return nil, release.Manifest{}, refuse(ReasonInvalidManifest, fmt.Sprintf("manifest length %d exceeds limit %d", cand.tuf.Length, maxManifestBytes), nil)
+	}
 	remotePath := targetRemotePath(cand.path, cand.tuf, root.Signed.ConsistentSnapshot)
-	raw, err := repo.Fetch(ctx, "targets/"+remotePath, cand.tuf.Length+1)
+	raw, err := repo.Fetch(ctx, "targets/"+remotePath, cand.tuf.Length)
 	if err != nil {
 		return nil, release.Manifest{}, classifyTargetFetchError(err)
 	}
@@ -691,6 +699,7 @@ func buildResult(
 	prev State,
 ) Result {
 	rlCopy := revocations
+	rlCopy.Revoked = slices.Clone(revocations.Revoked)
 	nextState := State{
 		Root:              store.get(metadata.ROOT),
 		Timestamp:         store.get(metadata.TIMESTAMP),
