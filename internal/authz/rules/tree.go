@@ -125,7 +125,7 @@ func parseJSON(data []byte) (node, error) {
 func readJSON(dec *json.Decoder, depth int) (node, error) {
 	tok, err := dec.Token()
 	if err != nil {
-		return node{}, syntaxError("JSON")
+		return node{}, jsonTokenError(err)
 	}
 	switch t := tok.(type) {
 	case json.Delim:
@@ -138,6 +138,13 @@ func readJSON(dec *json.Decoder, depth int) (node, error) {
 		return node{kind: nodeBool, b: t}, nil
 	}
 	return node{kind: nodeNull}, nil
+}
+
+func jsonTokenError(err error) error {
+	if strings.Contains(err.Error(), "max depth") {
+		return tooDeep()
+	}
+	return syntaxError("JSON")
 }
 
 // readJSONContainer reads the array or object open began. The decoder

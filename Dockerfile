@@ -1,4 +1,4 @@
-FROM golang:1.26.12-alpine AS build
+FROM golang:1.27.5-alpine AS build
 WORKDIR /app
 # Manifests first for layer caching; contract is fetched from the module proxy.
 COPY go.mod go.sum ./
