@@ -155,7 +155,7 @@ func TestRun(t *testing.T) {
 				writeFile(t, filepath.Join(casesDir, name), body)
 			}
 			var out bytes.Buffer
-			if got := run(policyPath, casesDir, &out); got != tt.wantCode {
+			if got := run(policyPath, "", casesDir, &out); got != tt.wantCode {
 				t.Errorf("exit code = %d, want %d\n%s", got, tt.wantCode, out.String())
 			}
 			for _, w := range tt.wantOut {
@@ -416,6 +416,421 @@ spec:
 		t.Run(tt.name, func(t *testing.T) {
 			if got := p.evaluate(&tt.c).String(); got != tt.want {
 				t.Errorf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunWithLib(t *testing.T) {
+	basePolicy := `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: lib-test
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        resources: ["deployments"]
+        operations: ["CREATE"]
+  variables:
+    - name: labels
+      expression: "has(object.metadata) && has(object.metadata.labels) ? object.metadata.labels : {}"
+  validations:
+    - expression: "'app' in variables.labels"
+      message: needs app label
+`
+	validLib := `variables:
+  - name: hasTeam
+    expression: "'team' in variables.labels"
+validations:
+  - expression: "variables.hasTeam"
+    message: needs team label
+`
+	goodCase := `apiGroup: apps
+apiVersion: v1
+resource: deployments
+operation: CREATE
+username: deploy-bot
+object:
+  kind: Deployment
+  metadata:
+    labels:
+      app: web
+      team: core
+expect:
+  admitted: true
+`
+	missingTeamCase := `apiGroup: apps
+apiVersion: v1
+resource: deployments
+operation: CREATE
+username: deploy-bot
+object:
+  kind: Deployment
+  metadata:
+    labels:
+      app: web
+expect:
+  denied: [needs team label]
+`
+	t.Run("merges lib variables and validations", func(t *testing.T) {
+		dir := t.TempDir()
+		policyPath := filepath.Join(dir, "policy.yaml")
+		libPath := filepath.Join(dir, "lib.yaml")
+		casesDir := filepath.Join(dir, "cases")
+		if err := os.Mkdir(casesDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, policyPath, basePolicy)
+		writeFile(t, libPath, validLib)
+		writeFile(t, filepath.Join(casesDir, "good.yaml"), goodCase)
+		writeFile(t, filepath.Join(casesDir, "missing-team.yaml"), missingTeamCase)
+		var out bytes.Buffer
+		if got := run(policyPath, libPath, casesDir, &out); got != 0 {
+			t.Fatalf("exit code = %d, want 0\n%s", got, out.String())
+		}
+		for _, w := range []string{
+			"PASS  good.yaml: admitted",
+			`PASS  missing-team.yaml: denied ["needs team label"]`,
+			"vapcheck lib-test: 2 cases, 2 passed, 0 failed",
+		} {
+			if !strings.Contains(out.String(), w) {
+				t.Errorf("output lacks %q:\n%s", w, out.String())
+			}
+		}
+	})
+
+	errTests := []struct {
+		name    string
+		libBody *string
+		wantOut string
+	}{
+		{
+			name:    "missing lib file",
+			libBody: nil,
+			wantOut: "no such file",
+		},
+		{
+			name:    "malformed lib yaml",
+			libBody: new("variables: [\n"),
+			wantOut: "yaml",
+		},
+		{
+			name:    "unknown lib field",
+			libBody: new("variablez:\n  - name: x\n    expression: 'true'\n"),
+			wantOut: "field variablez not found",
+		},
+		{
+			name:    "invalid cel in lib",
+			libBody: new("validations:\n  - expression: '1 +'\n"),
+			wantOut: "validations[1]",
+		},
+	}
+	for _, tt := range errTests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			policyPath := filepath.Join(dir, "policy.yaml")
+			libPath := filepath.Join(dir, "lib.yaml")
+			casesDir := filepath.Join(dir, "cases")
+			if err := os.Mkdir(casesDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, policyPath, basePolicy)
+			writeFile(t, filepath.Join(casesDir, "good.yaml"), goodCase)
+			if tt.libBody != nil {
+				writeFile(t, libPath, *tt.libBody)
+			}
+			var out bytes.Buffer
+			if got := run(policyPath, libPath, casesDir, &out); got != 2 {
+				t.Errorf("exit code = %d, want 2\n%s", got, out.String())
+			}
+			if !strings.Contains(out.String(), tt.wantOut) {
+				t.Errorf("output lacks %q:\n%s", tt.wantOut, out.String())
+			}
+		})
+	}
+}
+
+func TestEvaluateMultiResource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "multi.yaml")
+	writeFile(t, path, `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: multi
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        resources: ["deployments"]
+        operations: ["CREATE", "UPDATE"]
+      - apiGroups: ["batch"]
+        resources: ["cronjobs"]
+        operations: ["CREATE"]
+      - apiGroups: [""]
+        resources: ["services"]
+        operations: ["CREATE"]
+      - apiGroups: ["*"]
+        resources: ["configmaps"]
+        operations: ["*"]
+      - apiGroups: ["networking.k8s.io"]
+        resources: ["*"]
+        operations: ["CREATE"]
+  validations:
+    - expression: "request.kind.kind != 'Forbidden' && request.resource.resource != 'blocked'"
+      message: blocked kind or resource
+`)
+	p, err := loadPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		c    testCase
+		want string
+	}{
+		{
+			name: "matches apps deployments",
+			c: testCase{
+				APIGroup:   "apps",
+				APIVersion: "v1",
+				Resource:   "deployments",
+				Operation:  "CREATE",
+				Username:   "u",
+				Object:     map[string]any{"kind": "Deployment"},
+			},
+			want: "admitted",
+		},
+		{
+			name: "matches batch cronjobs",
+			c: testCase{
+				APIGroup:   "batch",
+				APIVersion: "v1",
+				Resource:   "cronjobs",
+				Operation:  "CREATE",
+				Username:   "u",
+				Object:     map[string]any{"kind": "CronJob"},
+			},
+			want: "admitted",
+		},
+		{
+			name: "matches core services",
+			c: testCase{
+				APIGroup:   "",
+				APIVersion: "v1",
+				Resource:   "services",
+				Operation:  "CREATE",
+				Username:   "u",
+				Object:     map[string]any{"kind": "Service"},
+			},
+			want: "admitted",
+		},
+		{
+			name: "matches wildcard apiGroup and operation",
+			c: testCase{
+				APIGroup:   "custom.io",
+				APIVersion: "v1alpha1",
+				Resource:   "configmaps",
+				Operation:  "DELETE",
+				Username:   "u",
+				OldObject:  map[string]any{"kind": "Forbidden"},
+			},
+			want: `denied ["blocked kind or resource"]`,
+		},
+		{
+			name: "matches wildcard resource",
+			c: testCase{
+				APIGroup:   "networking.k8s.io",
+				APIVersion: "v1",
+				Resource:   "blocked",
+				Operation:  "CREATE",
+				Username:   "u",
+				Object:     map[string]any{"kind": "NetworkPolicy"},
+			},
+			want: `denied ["blocked kind or resource"]`,
+		},
+		{
+			name: "non-matching apiGroup",
+			c: testCase{
+				APIGroup:  "",
+				Resource:  "deployments",
+				Operation: "CREATE",
+				Username:  "u",
+			},
+			want: "admitted (not matched)",
+		},
+		{
+			name: "non-matching resource",
+			c: testCase{
+				APIGroup:  "apps",
+				Resource:  "statefulsets",
+				Operation: "CREATE",
+				Username:  "u",
+			},
+			want: "admitted (not matched)",
+		},
+		{
+			name: "non-matching subresource on deployment",
+			c: testCase{
+				APIGroup:    "apps",
+				Resource:    "deployments",
+				SubResource: "scale",
+				Operation:   "UPDATE",
+				Username:    "u",
+			},
+			want: "admitted (not matched)",
+		},
+		{
+			name: "default pod does not match non-pod rules",
+			c: testCase{
+				Operation: "CREATE",
+				Username:  "u",
+			},
+			want: "admitted (not matched)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := p.evaluate(&tt.c).String(); got != tt.want {
+				t.Errorf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRequestResourceAndKind(t *testing.T) {
+	tests := []struct {
+		name         string
+		c            testCase
+		wantResource map[string]any
+		wantKind     map[string]any
+	}{
+		{
+			name: "defaults to core v1 pods and empty kind",
+			c:    testCase{Operation: "CREATE", Username: "u"},
+			wantResource: map[string]any{
+				"group":    "",
+				"version":  "v1",
+				"resource": "pods",
+			},
+			wantKind: map[string]any{
+				"group":   "",
+				"version": "v1",
+				"kind":    "",
+			},
+		},
+		{
+			name: "explicit kind overrides object kind",
+			c: testCase{
+				APIGroup:   "apps",
+				APIVersion: "v1",
+				Resource:   "deployments",
+				Kind:       "ExplicitKind",
+				Operation:  "CREATE",
+				Username:   "u",
+				Object:     map[string]any{"kind": "Deployment"},
+			},
+			wantResource: map[string]any{
+				"group":    "apps",
+				"version":  "v1",
+				"resource": "deployments",
+			},
+			wantKind: map[string]any{
+				"group":   "apps",
+				"version": "v1",
+				"kind":    "ExplicitKind",
+			},
+		},
+		{
+			name: "infers kind from object",
+			c: testCase{
+				APIGroup:   "batch",
+				APIVersion: "v1",
+				Resource:   "cronjobs",
+				Operation:  "CREATE",
+				Username:   "u",
+				Object:     map[string]any{"kind": "CronJob"},
+			},
+			wantResource: map[string]any{
+				"group":    "batch",
+				"version":  "v1",
+				"resource": "cronjobs",
+			},
+			wantKind: map[string]any{
+				"group":   "batch",
+				"version": "v1",
+				"kind":    "CronJob",
+			},
+		},
+		{
+			name: "infers kind from oldObject on delete",
+			c: testCase{
+				APIGroup:   "apps",
+				APIVersion: "v1",
+				Resource:   "deployments",
+				Operation:  "DELETE",
+				Username:   "u",
+				OldObject:  map[string]any{"kind": "Deployment"},
+			},
+			wantResource: map[string]any{
+				"group":    "apps",
+				"version":  "v1",
+				"resource": "deployments",
+			},
+			wantKind: map[string]any{
+				"group":   "apps",
+				"version": "v1",
+				"kind":    "Deployment",
+			},
+		},
+		{
+			name: "falls back to oldObject when object kind is non-string",
+			c: testCase{
+				Operation: "UPDATE",
+				Username:  "u",
+				Object:    map[string]any{"kind": 42},
+				OldObject: map[string]any{"kind": "Pod"},
+			},
+			wantResource: map[string]any{
+				"group":    "",
+				"version":  "v1",
+				"resource": "pods",
+			},
+			wantKind: map[string]any{
+				"group":   "",
+				"version": "v1",
+				"kind":    "Pod",
+			},
+		},
+		{
+			name: "non-map objects yield empty kind",
+			c: testCase{
+				Operation: "CREATE",
+				Username:  "u",
+				Object:    "not-a-map",
+				OldObject: []string{"also-not-a-map"},
+			},
+			wantResource: map[string]any{
+				"group":    "",
+				"version":  "v1",
+				"resource": "pods",
+			},
+			wantKind: map[string]any{
+				"group":   "",
+				"version": "v1",
+				"kind":    "",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := tt.c.request()
+			if !reflect.DeepEqual(req["resource"], tt.wantResource) {
+				t.Errorf("request.resource = %#v, want %#v", req["resource"], tt.wantResource)
+			}
+			if !reflect.DeepEqual(req["kind"], tt.wantKind) {
+				t.Errorf("request.kind = %#v, want %#v", req["kind"], tt.wantKind)
 			}
 		})
 	}

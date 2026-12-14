@@ -298,6 +298,30 @@ jobs:
           go run ./scripts/vapcheck -policy "$vap/self-digest.yaml" \
             -cases scripts/vapcheck/testdata/updater-self-digest
           echo "::endgroup::"
+          echo "::group::vapcheck updater-applier-fence"
+          sed \
+            -e 's|[$]{policy_name}|allodium-updater-applier-fence.tenant-a-updater|g' \
+            -e 's|[$]{applier_username}|system:serviceaccount:tenant-a-updater:release-applier|g' \
+            -e 's|[$]{issuer_namespace}|tenant-a-issuer|g' \
+            -e 's|[$]{storage_namespace}|tenant-a-storage|g' \
+            -e 's|[$]{compute_namespace}|tenant-a-compute|g' \
+            -e 's|[$]{issuer_release_name}|allodium-dataplane-issuer|g' \
+            -e 's|[$]{storage_release_name}|allodium-dataplane-storage|g' \
+            -e 's|[$]{compute_release_name}|allodium-dataplane-compute|g' \
+            terraform/modules/data-plane/files/updater-applier-fence-policy.yaml.tftpl \
+            >"$vap/applier-fence.yaml"
+          sed \
+            -e 's|[$]{issuer_namespace}|tenant-a-issuer|g' \
+            -e 's|[$]{signing_key_secrets_cel}|["issuer-signing-keys","issuer-signing-key"]|g' \
+            -e 's|[$]{privileged_sa_cel_map}|{"tenant-a-issuer/allodium-issuer":"tenant-a-issuer__issuer","tenant-a-issuer/allodium-issuer-key-rotator":"tenant-a-issuer__signing-key-rotate","tenant-a-issuer/allodium-issuer-key-init":"tenant-a-issuer__signing-key-init","tenant-a-compute/allodium-gateway":"tenant-a-compute__gateway","tenant-a-compute/allodium-agent":"tenant-a-compute__allodium-agent"}|g' \
+            -e 's|[$]{allowed_token_audiences_cel}|["allodium-issuer-machine","allodium-rule-bundle"]|g' \
+            terraform/modules/data-plane/files/pod-spec-fence-cel.yaml.tftpl \
+            >"$vap/pod-spec-fence-cel.yaml"
+          go run ./scripts/vapcheck \
+            -policy "$vap/applier-fence.yaml" \
+            -lib "$vap/pod-spec-fence-cel.yaml" \
+            -cases scripts/vapcheck/testdata/updater-applier-fence
+          echo "::endgroup::"
 
       # The release's anonymous-pull job reads the published chart list from
       # this flag. It only runs on a tag, so a script change that breaks the

@@ -1,0 +1,26 @@
+apiGroup: apps
+resource: deployments
+operation: CREATE
+namespace: tenant-a-issuer
+username: system:serviceaccount:tenant-a-updater:release-applier
+object:
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: issuer
+    namespace: tenant-a-issuer
+    labels:
+      allodium.io/owner: updater
+  spec:
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/component: issuer
+      spec:
+        serviceAccountName: allodium-issuer
+        containers:
+          - name: issuer
+            image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
+expect:
+  denied:
+    - "parameter object not found"

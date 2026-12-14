@@ -1,0 +1,44 @@
+apiGroup: apps
+resource: deployments
+operation: CREATE
+namespace: tenant-a-issuer
+username: system:serviceaccount:tenant-a-updater:release-applier
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    components:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__valkey:
+        - sha256:2222222222222222222222222222222222222222222222222222222222222222
+      tenant-a-compute__gateway:
+        - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      tenant-a-storage__postgres:
+        - sha256:4444444444444444444444444444444444444444444444444444444444444444
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: apps/v1
+  kind: Deployment
+  metadata:
+    name: valkey
+    namespace: tenant-a-issuer
+    labels:
+      allodium.io/owner: updater
+  spec:
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/component: valkey
+      spec:
+        containers:
+          - name: valkey
+            image: ghcr.io/allodium-co/dataplane/valkey@sha256:9999999999999999999999999999999999999999999999999999999999999999
+expect:
+  denied:
+    - "not in the release verifier allow-list"

@@ -55,6 +55,11 @@ type validation struct {
 	Message    string `yaml:"message"`
 }
 
+type policyLib struct {
+	Variables   []namedExpr  `yaml:"variables"`
+	Validations []validation `yaml:"validations"`
+}
+
 type namedProgram struct {
 	name string
 	prg  cel.Program
@@ -93,15 +98,41 @@ func (o outcome) String() string {
 }
 
 func loadPolicy(path string) (*policy, error) {
-	raw, err := os.ReadFile(filepath.Clean(path))
+	return loadPolicyWithLib(path, "")
+}
+
+func loadPolicyWithLib(policyPath, libPath string) (*policy, error) {
+	raw, err := os.ReadFile(filepath.Clean(policyPath))
 	if err != nil {
 		return nil, err
 	}
 	doc, err := findPolicy(yaml.NewDecoder(bytes.NewReader(raw)))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", policyPath, err)
+	}
+	if libPath != "" {
+		lib, err := loadPolicyLib(libPath)
+		if err != nil {
+			return nil, err
+		}
+		doc.Spec.Variables = append(doc.Spec.Variables, lib.Variables...)
+		doc.Spec.Validations = append(doc.Spec.Validations, lib.Validations...)
 	}
 	return compilePolicy(doc)
+}
+
+func loadPolicyLib(path string) (*policyLib, error) {
+	raw, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return nil, err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	var lib policyLib
+	if err := dec.Decode(&lib); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &lib, nil
 }
 
 // findPolicy returns the one ValidatingAdmissionPolicy in a multi-document
@@ -225,21 +256,27 @@ func compile(env *cel.Env, expr string, wantBool bool) (cel.Program, error) {
 	return env.Program(ast)
 }
 
-// coversRequest reports whether resourceRules select this pod request. Rules
-// for other groups or resources never match: every case is a core pod
-// request.
 func (p *policy) coversRequest(c *testCase) bool {
-	resource := "pods"
+	resource := c.resourceName()
 	if c.SubResource != "" {
 		resource += "/" + c.SubResource
 	}
 	for _, r := range p.rules {
-		if slices.Contains(r.APIGroups, "") && slices.Contains(r.Resources, resource) &&
-			slices.Contains(r.Operations, c.Operation) {
+		if ruleMatches(r, c.APIGroup, resource, c.Operation) {
 			return true
 		}
 	}
 	return false
+}
+
+func ruleMatches(r resourceRule, apiGroup, resource, operation string) bool {
+	return matchesRuleValue(r.APIGroups, apiGroup) &&
+		matchesRuleValue(r.Resources, resource) &&
+		matchesRuleValue(r.Operations, operation)
+}
+
+func matchesRuleValue(allowed []string, target string) bool {
+	return slices.Contains(allowed, "*") || slices.Contains(allowed, target)
 }
 
 func (p *policy) evaluate(c *testCase) outcome {

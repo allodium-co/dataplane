@@ -39,15 +39,16 @@ import (
 
 func main() {
 	policyPath := flag.String("policy", "", "rendered multi-document YAML holding one ValidatingAdmissionPolicy")
+	libPath := flag.String("lib", "", "optional YAML file holding shared variables and validations")
 	casesDir := flag.String("cases", "", "directory of *.yaml case files")
 	flag.Parse()
-	os.Exit(run(*policyPath, *casesDir, os.Stdout))
+	os.Exit(run(*policyPath, *libPath, *casesDir, os.Stdout))
 }
 
 // run returns the process exit code: 0 when every case gets the expected
 // result, 1 when one doesn't, 2 when the policy or a case can't be loaded.
-func run(policyPath, casesDir string, out io.Writer) int {
-	policy, err := loadPolicy(policyPath)
+func run(policyPath, libPath, casesDir string, out io.Writer) int {
+	policy, err := loadPolicyWithLib(policyPath, libPath)
 	if err != nil {
 		fmt.Fprintf(out, "vapcheck: %v\n", err)
 		return 2
