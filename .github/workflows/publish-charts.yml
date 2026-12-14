@@ -6,6 +6,8 @@ name: Publish data-plane release
 # subcharts) to GHCR on every semver tag. Control-plane charts are never
 # published — see scripts/publish-charts.sh for the exact chart list.
 #
+# The release-manifest-preflight job runs first; see its comment.
+#
 # Every image is built locally and scanned with Trivy (failing on any fixable
 # HIGH or CRITICAL OS or language-package vulnerability) BEFORE it is pushed,
 # then signed keyless with cosign via GitHub Actions OIDC and attested with an
@@ -54,7 +56,49 @@ env:
   SYFT_VERSION: v1.57.2
 
 jobs:
+  # Runs every release-manifest check that needs no built image (the Polaris
+  # schema isolation, the security label, the ring delays, the component set,
+  # and every image the charts render being nameable) on charts packaged with
+  # stand-in first-party digests. Every image job waits for it, so a refused
+  # release pushes no image and moves no tag. The publish job checks again
+  # with the real digests before pushing the charts.
+  release-manifest-preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: "v3.19.0"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Check the release manifest with stand-in image digests
+        env:
+          SOURCE_TAG: ${{ github.ref_name }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          FIRST_PARTY_REGISTRY: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          export VERSION="${GITHUB_REF_NAME#v}"
+          stand_in="sha256:$(printf '0%.0s' $(seq 64))"
+          AGENT_IMAGE="${AGENT_REPOSITORY}@${stand_in}" \
+            SPARK_IMAGE="${SPARK_REPOSITORY}@${stand_in}" \
+            MARIMO_IMAGE="${MARIMO_REPOSITORY}@${stand_in}" \
+            QUERY_LOG_IMAGE="${QUERY_LOG_REPOSITORY}@${stand_in}" \
+            ISSUER_IMAGE="${ISSUER_REPOSITORY}@${stand_in}" \
+            scripts/publish-charts.sh --package-only "${RUNNER_TEMP}/charts"
+          scripts/release-manifest.sh "${RUNNER_TEMP}/charts" "${RUNNER_TEMP}/release"
+
   agent-image:
+    needs: release-manifest-preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -141,6 +185,7 @@ jobs:
         run: scripts/sign-image.sh
 
   spark-connect-image:
+    needs: release-manifest-preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -237,6 +282,7 @@ jobs:
         run: scripts/sign-image.sh
 
   marimo-image:
+    needs: release-manifest-preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -321,6 +367,7 @@ jobs:
         run: scripts/sign-image.sh
 
   query-log-image:
+    needs: release-manifest-preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -407,6 +454,7 @@ jobs:
         run: scripts/sign-image.sh
 
   issuer-image:
+    needs: release-manifest-preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -491,6 +539,7 @@ jobs:
         run: scripts/sign-image.sh
 
   release-verifier-image:
+    needs: release-manifest-preflight
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -630,9 +679,9 @@ jobs:
           ISSUER_IMAGE: ${{ env.ISSUER_REPOSITORY }}@${{ needs.issuer-image.outputs.digest }}
         run: scripts/publish-charts.sh --package-only "${RUNNER_TEMP}/charts"
 
-      # Before anything is pushed: a manifest that misses a rendered image,
-      # ships a Polaris schema change with other changes, or labels a release
-      # security that is not a plain patch fails the release here.
+      # Again with the digests the image jobs pushed, before any chart is
+      # pushed: the charts on GHCR and in the artifact are the archives this
+      # manifest digests.
       - name: Write and check the release manifest
         env:
           VERSION: ${{ steps.version.outputs.version }}

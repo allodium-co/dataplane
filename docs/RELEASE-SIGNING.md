@@ -117,7 +117,10 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
    charts render, ships a Polaris schema change with other changes, or labels
    a release `security` that is not a patch without migrations and job steps.
    A release is `security` only when its annotated tag carries the trailer
-   `Release-Kind: security`. To write one without a tag, see
+   `Release-Kind: security`. A previous release whose compute
+   `release-steps.json` records no `polaris_schema_version` (every tag up to
+   v0.3.0) fails the run unless the new tag carries
+   `Previous-Polaris-Schema: <n>`, the schema that release runs. To write one without a tag, see
    `scripts/release-manifest.sh`.
 
 

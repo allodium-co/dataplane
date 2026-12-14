@@ -15,7 +15,9 @@
 # The release packages first, writes and checks the release manifest from
 # those archives (scripts/release-manifest.sh), and only then pushes them with
 # --push, so GHCR and the manifest carry byte-identical charts and a refused
-# manifest publishes nothing.
+# manifest pushes no chart. publish-charts.yml runs the same checks with
+# stand-in digests before any image job, so a refused release pushes no image
+# either.
 #
 # Env vars:
 #   VERSION       semver, no leading 'v' (required)

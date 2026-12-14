@@ -25,7 +25,7 @@ var (
 
 var releaseInputPrefixes = []string{"charts/", "deployments/common/", "images/", "cmd/", "internal/"}
 
-var releaseInputFiles = []string{"go.mod", "go.sum"}
+var releaseInputFiles = []string{"go.mod", "go.sum", "scripts/publish-charts.sh"}
 
 var polarisOwnedPrefixes = []string{
 	"charts/polaris/",

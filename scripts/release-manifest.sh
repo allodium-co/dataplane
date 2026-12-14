@@ -30,9 +30,19 @@
 #                         release always has a higher sequence
 #   PREVIOUS_TAG          the release before this one, which the Polaris schema
 #                         check compares against. Default: the newest v*.*.*
-#                         tag reachable from SOURCE_COMMIT's parent. "none"
-#                         means there is no previous release. A shallow clone
-#                         refuses to guess: set it, or fetch full history.
+#                         tag reachable from SOURCE_COMMIT's parent, skipping
+#                         prerelease tags when VERSION is not a prerelease.
+#                         "none" means there is no previous release; it is
+#                         never guessed: a shallow clone, or a repo with
+#                         release tags of which none is reachable, fails.
+#   PREVIOUS_POLARIS_SCHEMA
+#                         the previous release's Polaris schema version. Default:
+#                         polaris_schema_version in its compute
+#                         release-steps.json, else the Previous-Polaris-Schema
+#                         trailer of the annotated SOURCE_TAG. A previous
+#                         release that records neither fails the run: guessing
+#                         0 would skip the check and declare a migration that
+#                         may already have run.
 #   FIRST_PARTY_REGISTRY  default ghcr.io/allodium-co/dataplane
 #
 # The images are discovered by rendering each umbrella with its defaults and
@@ -63,10 +73,7 @@ fi
 
 tag_ref="refs/tags/$SOURCE_TAG"
 if [ -z "${KIND:-}" ]; then
-  KIND=""
-  if git rev-parse -q --verify "$tag_ref" >/dev/null; then
-    KIND="$(git for-each-ref --format='%(contents:trailers:key=Release-Kind,valueonly)' "$tag_ref" | tr -d '[:space:]')"
-  fi
+  KIND="$(git for-each-ref --format='%(contents:trailers:key=Release-Kind,valueonly)' "$tag_ref" 2>/dev/null | tr -d '[:space:]')"
   KIND="${KIND:-feature}"
 fi
 
@@ -78,12 +85,29 @@ if [ -z "${SEQUENCE:-}" ]; then
   SEQUENCE="${SEQUENCE:-$(git log -1 --format=%ct "$SOURCE_COMMIT")}"
 fi
 
+tag_trailer() {
+  if git rev-parse -q --verify "$tag_ref" >/dev/null; then
+    git for-each-ref --format="%(contents:trailers:key=$1,valueonly)" "$tag_ref" | tr -d '[:space:]'
+  fi
+}
+
 if [ -z "${PREVIOUS_TAG:-}" ]; then
   if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
     echo "error: shallow clone: cannot find the previous release. Fetch full history, or set PREVIOUS_TAG (\"none\" if there is none)." >&2
     exit 1
   fi
-  PREVIOUS_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${SOURCE_COMMIT}^" 2>/dev/null || echo none)"
+  describe=(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*')
+  case "$VERSION" in
+    *-*) ;;
+    *) describe+=(--exclude 'v*-*') ;;
+  esac
+  if ! PREVIOUS_TAG="$("${describe[@]}" "${SOURCE_COMMIT}^" 2>/dev/null)"; then
+    if [ -n "$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*')" ]; then
+      echo "error: no previous release tag is reachable from ${SOURCE_COMMIT}^ although release tags exist. Set PREVIOUS_TAG (\"none\" if this really is the first release)." >&2
+      exit 1
+    fi
+    PREVIOUS_TAG=none
+  fi
 fi
 
 STEPS_JSON="deployments/common/allodium-dataplane-compute/release-steps.json"
@@ -95,8 +119,14 @@ if [ "$PREVIOUS_TAG" = "none" ]; then
   : >"$changed"
 else
   git diff --name-only "$PREVIOUS_TAG" "$SOURCE_COMMIT" >"$changed"
-  if prev_steps="$(git show "$PREVIOUS_TAG:$STEPS_JSON" 2>/dev/null)"; then
-    previous_polaris="$(jq -r '.polaris_schema_version // 0' <<<"$prev_steps")"
+  previous_polaris="${PREVIOUS_POLARIS_SCHEMA:-}"
+  if [ -z "$previous_polaris" ] && prev_steps="$(git show "$PREVIOUS_TAG:$STEPS_JSON" 2>/dev/null)"; then
+    previous_polaris="$(jq -r '.polaris_schema_version // empty' <<<"$prev_steps")"
+  fi
+  previous_polaris="${previous_polaris:-$(tag_trailer Previous-Polaris-Schema)}"
+  if ! [[ "$previous_polaris" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: $PREVIOUS_TAG records no Polaris schema version ($STEPS_JSON has no polaris_schema_version). Tag with the trailer \"Previous-Polaris-Schema: <n>\", or set PREVIOUS_POLARIS_SCHEMA." >&2
+    exit 1
   fi
 fi
 
