@@ -1,23 +1,29 @@
 name: Publish data-plane release
 
 # Builds, signs, attests, and publishes every data-plane container image
-# (allodium-agent, spark-connect, marimo, query-log) and the public data-plane
-# Helm charts (compute + storage umbrellas and their subcharts) to GHCR on
-# every semver tag. Control-plane charts are never published — see
-# scripts/publish-charts.sh for the exact chart list.
+# (allodium-agent, spark-connect, marimo, query-log, issuer, release-verifier)
+# and the public data-plane Helm charts (compute + storage umbrellas and their
+# subcharts) to GHCR on every semver tag. Control-plane charts are never
+# published — see scripts/publish-charts.sh for the exact chart list.
 #
 # Every image is built locally and scanned with Trivy (failing on any fixable
 # HIGH or CRITICAL OS or language-package vulnerability) BEFORE it is pushed,
 # then signed keyless with cosign via GitHub Actions OIDC and attested with an
 # SPDX JSON SBOM (syft) and SLSA v1.0 build provenance (scripts/sign-image.sh).
-# Keeping all four image jobs in this single workflow gives every image of a
+# Keeping all six image jobs in this single workflow gives every image of a
 # release the exact same OIDC signing identity:
 #   https://github.com/allodium-co/dataplane/.github/workflows/publish-charts.yml@refs/tags/v<VERSION>
 #
-# The publish job waits for all four image jobs and stamps their pushed digests
-# into the charts via scripts/publish-charts.sh, so every published chart
-# references every first-party and third-party image by sha256 digest (enforced
-# by scripts/check-digest-pins.sh in the smoke tests and on every PR).
+# release-verifier-image runs independently of the Terraform digest pin check so
+# a first release tag can push the image and emit its real digest. The
+# updater-image-pin job then verifies via scripts/check-updater-image-pin.sh
+# that terraform/modules/data-plane/variables.tf pins updater_image to a real
+# sha256 digest (not the all-zeros placeholder) before publish runs.
+#
+# The publish job waits for all six image jobs and updater-image-pin, and stamps
+# the chart image digests via scripts/publish-charts.sh, so every published
+# chart references every first-party and third-party image by sha256 digest
+# (enforced by scripts/check-digest-pins.sh in the smoke tests and on every PR).
 #
 # The public-pull jobs verify anonymous pulls and cosign signatures +
 # attestations on a fresh runner with no credentials, so a package that is
@@ -40,6 +46,7 @@ env:
   MARIMO_REPOSITORY: ghcr.io/${{ github.repository }}/marimo
   QUERY_LOG_REPOSITORY: ghcr.io/${{ github.repository }}/query-log
   ISSUER_REPOSITORY: ghcr.io/${{ github.repository }}/issuer
+  RELEASE_VERIFIER_REPOSITORY: ghcr.io/${{ github.repository }}/release-verifier
   COSIGN_VERSION: v3.1.6
   SYFT_VERSION: v1.57.2
 
@@ -480,8 +487,106 @@ jobs:
           SYFT_CMD: ${{ steps.syft.outputs.cmd }}
         run: scripts/sign-image.sh
 
+  release-verifier-image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Derive version from tag
+        id: version
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build for vulnerability scan
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/release-verifier/Dockerfile
+          push: false
+          load: true
+          platforms: linux/amd64
+          tags: allodium-release-verifier:scan
+          cache-from: type=gha,scope=release-verifier
+          cache-to: type=gha,mode=max,scope=release-verifier
+
+      - name: Scan release-verifier image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: allodium-release-verifier:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+          version: v0.77.0
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: images/release-verifier/Dockerfile
+          push: true
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.RELEASE_VERIFIER_REPOSITORY }}:${{ steps.version.outputs.version }}
+            ${{ env.RELEASE_VERIFIER_REPOSITORY }}:latest
+          cache-from: type=gha,scope=release-verifier
+          cache-to: type=gha,mode=max,scope=release-verifier
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Install syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+
+      - name: Sign and attest image
+        env:
+          IMAGE_REF: ${{ env.RELEASE_VERIFIER_REPOSITORY }}@${{ steps.build.outputs.digest }}
+          DOCKERFILE: images/release-verifier/Dockerfile
+          CONTEXT: .
+          SYFT_CMD: ${{ steps.syft.outputs.cmd }}
+        run: scripts/sign-image.sh
+
+  updater-image-pin:
+    name: verify updater_image digest pin
+    needs: release-verifier-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Verify updater_image default is not the placeholder digest
+        env:
+          BUILT_IMAGE: ${{ env.RELEASE_VERIFIER_REPOSITORY }}@${{ needs.release-verifier-image.outputs.digest }}
+        run: scripts/check-updater-image-pin.sh
+
   publish:
-    needs: [agent-image, spark-connect-image, marimo-image, query-log-image, issuer-image]
+    needs: [agent-image, spark-connect-image, marimo-image, query-log-image, issuer-image, release-verifier-image, updater-image-pin]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -818,6 +923,46 @@ jobs:
           identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}"
           if ! docker pull "$ref"; then
             pkg="${GITHUB_REPOSITORY#*/}%2Fissuer"
+            echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
+            exit 1
+          fi
+          cosign verify \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type spdxjson \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+          cosign verify-attestation \
+            --type slsaprovenance1 \
+            --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+            --certificate-identity="$identity" \
+            "$digest_ref" >/dev/null
+
+  release-verifier-public-pull:
+    name: anonymous pull + verify (release-verifier image)
+    needs: release-verifier-image
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      - name: Pull and verify with no credentials
+        env:
+          DIGEST: ${{ needs.release-verifier-image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker logout ghcr.io
+          ref="${RELEASE_VERIFIER_REPOSITORY}:${GITHUB_REF_NAME#v}"
+          digest_ref="${RELEASE_VERIFIER_REPOSITORY}@${DIGEST}"
+          identity="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/publish-charts.yml@${GITHUB_REF}"
+          if ! docker pull "$ref"; then
+            pkg="${GITHUB_REPOSITORY#*/}%2Frelease-verifier"
             echo "::error::anonymous pull of $ref failed. If the package is still private, make it public at https://github.com/orgs/${GITHUB_REPOSITORY_OWNER}/packages/container/${pkg}/settings (the org must allow public packages first), then re-run this job." >&2
             exit 1
           fi

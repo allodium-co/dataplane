@@ -11,15 +11,15 @@ name: CI
 # CRD copies in the chart and the module match, pytest on the marimo image's
 # kernel identity package, opa fmt/check/test on the Trino warehouses' access
 # policy, a push-less docker build and Trivy vulnerability scan of every
-# published image (agent, spark-connect, marimo, query-log, issuer) in a
-# parallel matrix (filtered to affected images on PRs, all five on pushes to
-# main), actionlint on this directory, and shellcheck on scripts/ and the
-# images' entrypoint scripts. One job per area, so a failure points at the
-# right place.
+# published image (agent, spark-connect, marimo, query-log, issuer,
+# release-verifier) in a parallel matrix (filtered to affected images on PRs,
+# all six on pushes to main), actionlint on this directory, and shellcheck on
+# scripts/ and the images' entrypoint scripts. One job per area, so a failure
+# points at the right place.
 #
 # This workflow never pushes anything — no registry login, no `helm push`,
 # no `docker push`, no `terraform apply`. Publishing only happens from
-# publish-charts.yml (which builds, scans, signs, and attests all four images
+# publish-charts.yml (which builds, scans, signs, and attests all six images
 # and publishes the digest-pinned charts), triggered by a v*.*.* tag.
 #
 # `.claude/scripts/gate.sh` is the fast local mirror of this file (minus the
@@ -562,6 +562,12 @@ jobs:
         env:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-idp-mapping-validation.sh
+
+      # The release workflow uses check-updater-image-pin.sh to refuse
+      # publishing while updater_image still defaults to the all-zeros
+      # placeholder digest. Same check as the tf section of gate.sh.
+      - name: Check updater_image release pin guard
+        run: bash scripts/check-updater-image-pin.sh --self-test
   python:
     name: python
     runs-on: ubuntu-latest
@@ -613,7 +619,7 @@ jobs:
         run: opa test --coverage --threshold 100 internal/executor/opa >/dev/null
 
   # Resolves which published images to build and scan in parallel: only images
-  # affected by the PR diff on pull_request, and all five on pushes to main so
+  # affected by the PR diff on pull_request, and all six on pushes to main so
   # main always verifies every image and keeps its GHA caches warm.
   docker-plan:
     name: docker-plan
