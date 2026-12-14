@@ -17,10 +17,10 @@ locals {
     "app.kubernetes.io/component" = "issuer"
   }
 
-  idp_egress_cidrs = var.idp != null ? var.idp.egress_cidrs : []
-  idp_egress_ports = var.idp != null ? var.idp.egress_ports : []
-  idp_proxy_cidrs  = var.idp != null && var.idp.egress_proxy != null ? var.idp.egress_proxy.cidrs : []
-  idp_proxy_ports  = var.idp != null && var.idp.egress_proxy != null ? var.idp.egress_proxy.ports : []
+  idp_egress_cidrs = var.idp != null ? (var.idp.egress_cidrs != null ? var.idp.egress_cidrs : []) : []
+  idp_egress_ports = var.idp != null ? (var.idp.egress_ports != null ? var.idp.egress_ports : []) : []
+  idp_proxy_cidrs  = var.idp != null ? (var.idp.egress_proxy != null ? var.idp.egress_proxy.cidrs : []) : []
+  idp_proxy_ports  = var.idp != null ? (var.idp.egress_proxy != null ? var.idp.egress_proxy.ports : []) : []
 
   issuer_host = "login.${var.dataplane_domain}"
   issuer_ingress_annotations = (
