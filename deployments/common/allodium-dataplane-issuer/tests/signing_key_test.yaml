@@ -7,7 +7,7 @@ release:
   name: issuer
   namespace: tenant-a-issuer
 tests:
-  - it: renders pre-install/pre-upgrade signing-key init Job adopting legacy issuer-signing-key
+  - it: renders versioned signing-key init Job adopting legacy issuer-signing-key
     template: templates/signing-key-init-job.yaml
     asserts:
       - hasDocuments:
@@ -16,10 +16,12 @@ tests:
           of: Job
       - equal:
           path: metadata.name
-          value: issuer-signing-key-init
-      - equal:
+          value: issuer-signing-key-init-0-1-0
+      - isNull:
           path: metadata.annotations["helm.sh/hook"]
-          value: pre-install,pre-upgrade
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
       - equal:
           path: spec.template.spec.serviceAccountName
           value: allodium-issuer-key-init

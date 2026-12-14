@@ -405,6 +405,9 @@ resource "helm_release" "pl_issuer" {
   version    = var.chart_version
   namespace  = kubernetes_namespace.pl_issuer.metadata[0].name
   timeout    = 300
+  # The issuer's init Jobs are release resources whose mirrored CA Secret
+  # downstream storage and compute releases depend on before starting.
+  wait_for_jobs = true
 
   values = [
     yamlencode(merge({
@@ -574,10 +577,13 @@ resource "helm_release" "pl_storage" {
   chart      = "allodium-dataplane-storage"
   version    = var.chart_version
   namespace  = kubernetes_namespace.pl_storage.metadata[0].name
-  # The setup hook waits up to five minutes for Postgres to accept
+  # The setup Job waits up to five minutes for Postgres to accept
   # connections on a first install before it creates the roles and
   # databases, and the release must outlast that wait.
   timeout = 900
+  # The role-secrets and setup Jobs are release resources that must finish
+  # before compute starts.
+  wait_for_jobs = true
 
   values = [
     yamlencode({

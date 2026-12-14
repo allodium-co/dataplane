@@ -1,4 +1,4 @@
-suite: allodium-dataplane-issuer JWKS TLS and Valkey init hooks
+suite: allodium-dataplane-issuer JWKS TLS and Valkey init jobs
 templates:
   - templates/jwks-tls-init-job.yaml
   - templates/valkey-init-job.yaml
@@ -44,7 +44,7 @@ tests:
       - failedTemplate:
           errorPattern: "computeNamespace or networkPolicy.storageNamespace must be set"
 
-  - it: renders pre-install/pre-upgrade JWKS TLS init Job with mirror flags when mirrorCaToVerifiers is true
+  - it: renders versioned JWKS TLS init Job with mirror flags when mirrorCaToVerifiers is true
     template: templates/jwks-tls-init-job.yaml
     set:
       jwksTls:
@@ -60,16 +60,16 @@ tests:
           of: Job
       - equal:
           path: metadata.name
-          value: issuer-jwks-tls-init
-      - equal:
+          value: issuer-jwks-tls-init-0-1-0
+      - isNull:
           path: metadata.annotations["helm.sh/hook"]
-          value: pre-install,pre-upgrade
-      - equal:
+      - isNull:
           path: metadata.annotations["helm.sh/hook-weight"]
-          value: "-5"
-      - equal:
+      - isNull:
           path: metadata.annotations["helm.sh/hook-delete-policy"]
-          value: before-hook-creation,hook-succeeded
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
       - equal:
           path: spec.template.spec.serviceAccountName
           value: allodium-issuer-jwks-tls-init
@@ -124,7 +124,7 @@ tests:
             - --service
             - issuer-jwks
 
-  - it: renders pre-install/pre-upgrade Valkey secrets init Job adopting legacy password and TLS Secrets
+  - it: renders versioned Valkey secrets init Job adopting legacy password and TLS Secrets
     template: templates/valkey-init-job.yaml
     asserts:
       - hasDocuments:
@@ -133,10 +133,12 @@ tests:
           of: Job
       - equal:
           path: metadata.name
-          value: issuer-valkey-init
-      - equal:
+          value: issuer-valkey-init-0-1-0
+      - isNull:
           path: metadata.annotations["helm.sh/hook"]
-          value: pre-install,pre-upgrade
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
       - equal:
           path: spec.template.spec.serviceAccountName
           value: allodium-issuer-valkey-init
@@ -222,3 +224,15 @@ tests:
           path: metadata.annotations["allodium.co/not-after"]
       - isNull:
           path: spec.template.metadata.annotations["checksum/tls"]
+
+  - it: sanitizes custom chart version into Job metadata.name
+    chart:
+      version: 1.2.3-RC.1+local.42
+    template: templates/jwks-tls-init-job.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: issuer-jwks-tls-init-1-2-3-rc-1-local-42
+      - matchRegex:
+          path: metadata.name
+          pattern: "^[a-z][a-z0-9-]*$"

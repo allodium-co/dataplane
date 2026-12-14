@@ -105,3 +105,35 @@ imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}
+{{/*
+Sanitized chart version suffix for immutable Job names (lowercase a-z, 0-9,
+and hyphens only).
+*/}}
+{{- define "allodium-dataplane-issuer.jobVersionSuffix" -}}
+{{- regexReplaceAll "[^a-z0-9-]+" (.Chart.Version | lower) "-" | trimAll "-" -}}
+{{- end -}}
+
+{{/*
+DNS-1123 versioned Job name (<= 63 chars). Uses <base>-<version> on initial
+install and offline render (.Release.Revision <= 1) so the name matches
+release-steps.json, and appends -r<revision> on Helm upgrades so same-version
+re-applies create a fresh Job instead of colliding with an immutable completed
+Job within its TTL window.
+*/}}
+{{- define "allodium-dataplane-issuer.versionedJobName" -}}
+{{- $base := index . 0 -}}
+{{- $root := index . 1 -}}
+{{- $ver := include "allodium-dataplane-issuer.jobVersionSuffix" $root -}}
+{{- $rev := int ($root.Release.Revision | default 1) -}}
+{{- $revSuffix := "" -}}
+{{- if gt $rev 1 -}}
+{{- $revSuffix = printf "-r%d" $rev -}}
+{{- end -}}
+{{- $suffix := printf "-%s%s" $ver $revSuffix -}}
+{{- $maxBase := sub 63 (len $suffix) -}}
+{{- if lt (int $maxBase) 1 -}}
+{{- printf "%s%s" ($base | trunc 1 | trimSuffix "-") $suffix | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s%s" ($base | trunc (int $maxBase) | trimSuffix "-") $suffix -}}
+{{- end -}}
+{{- end -}}

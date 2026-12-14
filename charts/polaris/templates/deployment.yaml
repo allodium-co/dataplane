@@ -91,11 +91,47 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.waitForPostgres.enabled }}
+      {{- if or .Values.waitForPostgres.enabled (eq .Values.persistence.type "relational-jdbc") }}
       initContainers:
+        {{- if .Values.waitForPostgres.enabled }}
         - name: wait-for-postgres
           image: {{ .Values.waitForPostgres.image | quote }}
           command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
+        {{- end }}
+        {{- if eq .Values.persistence.type "relational-jdbc" }}
+        - name: wait-for-schema
+          image: {{ include "polaris.postgresClientImage" . | quote }}
+          imagePullPolicy: {{ .Values.persistence.postgres.clientImage.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until printf '%s\n' "SELECT 1 FROM polaris_schema.version v JOIN polaris_schema.principal_authentication_data p ON true WHERE v.version_key = 'version' AND v.version_value = {{ include "polaris.schemaVersion" . }} AND p.realm_id = :'realm' LIMIT 1;" | psql -X -v realm="$POLARIS_REALM" -tA 2>/dev/null | grep -q '^1$'; do
+                echo "waiting for polaris schema version {{ include "polaris.schemaVersion" . }}..."
+                sleep 2
+              done
+          env:
+            - name: PGHOST
+              value: {{ .Values.persistence.postgres.host | quote }}
+            - name: PGPORT
+              value: {{ .Values.persistence.postgres.port | quote }}
+            - name: PGDATABASE
+              value: {{ .Values.persistence.postgres.database | quote }}
+            - name: PGUSER
+              value: {{ .Values.persistence.postgres.username | quote }}
+            {{- if .Values.persistence.postgres.passwordSecret }}
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  key: password
+            {{- else }}
+            - name: PGPASSWORD
+              value: {{ .Values.persistence.postgres.password | quote }}
+            {{- end }}
+            - name: POLARIS_REALM
+              value: {{ .Values.realm | quote }}
+        {{- end }}
       {{- end }}
       containers:
         - name: polaris

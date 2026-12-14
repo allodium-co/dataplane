@@ -5,19 +5,19 @@ templates:
 chart:
   appVersion: 1.2.3
 tests:
-  - it: runs setup as a post-install and post-upgrade hook that replaces its last run
+  - it: runs setup as a versioned Job without hook annotations
     template: templates/setup-job.yaml
     asserts:
       - isKind:
           of: Job
       - equal:
           path: metadata.name
-          value: postgres-setup
-      - equal:
+          value: postgres-setup-0-1-0
+      - notExists:
           path: metadata.annotations
-          value:
-            helm.sh/hook: post-install,post-upgrade
-            helm.sh/hook-delete-policy: before-hook-creation
+      - equal:
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
       - equal:
           path: spec.template.metadata.labels
           value:
@@ -314,3 +314,16 @@ tests:
       - notExists:
           path: spec.jobTemplate.spec.template.metadata.annotations
         template: templates/retention-cronjob.yaml
+
+  - it: appends a revision suffix on same-version upgrades to avoid immutable Job collisions
+    template: templates/setup-job.yaml
+    chart:
+      version: 0.3.0
+    release:
+      revision: 3
+    asserts:
+      - isKind:
+          of: Job
+      - equal:
+          path: metadata.name
+          value: postgres-setup-0-3-0-r3

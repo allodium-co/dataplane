@@ -1,10 +1,10 @@
 {{- if eq .Values.persistence.type "relational-jdbc" }}
-# Prepares Polaris's database on install and on every upgrade, before the
-# Polaris Deployment is created or rolled (pre-install and pre-upgrade hook):
+# Prepares Polaris's database on install and on every chart version upgrade:
 #   1. psql creates polaris_schema and migrates its tables to the schema
 #      version this Polaris needs (polaris.schemaSQL). Polaris never migrates
-#      them itself and refuses to serve a realm on any other version, so this
-#      must finish before the new Polaris starts.
+#      them itself and refuses to serve a realm on any other version, so the
+#      Polaris Deployment's wait-for-schema initContainer waits until the
+#      target schema version and realm bootstrap are present.
 #   2. polaris-admin-tool bootstrap creates the tables on a fresh database and
 #      registers the realm and its root principal. On a realm that already
 #      exists it changes nothing.
@@ -13,22 +13,19 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "polaris.fullname" . }}-schema-bootstrap
+  name: {{ include "polaris.versionedJobName" (list (printf "%s-schema-bootstrap" (include "polaris.fullname" .)) .) }}
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
-  ttlSecondsAfterFinished: 300
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400
   template:
     metadata:
       labels:
         {{- include "polaris.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: schema-bootstrap
     spec:
-      restartPolicy: OnFailure
+      restartPolicy: Never
       initContainers:
         {{- if .Values.waitForPostgres.enabled }}
         - name: wait-for-postgres
