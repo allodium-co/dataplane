@@ -1,6 +1,12 @@
 {{- if include "allodium-dataplane-compute.queryLog.enabled" . }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- $collector := .Values.queryLog.collector | default dict }}
 {{- $queue := $collector.queue | default dict }}
+{{- $queueSC := ternary (dig "queryLog" "collector" "storageClassName" "" $install | default (dig "storage" "className" "" $install)) ($queue.storageClassName | default "") $hasInstall }}
+{{- $queueSize := ternary (dig "queryLog" "collector" "queueSize" "" $install | default "2Gi") ($queue.size | default "2Gi") $hasInstall }}
+{{- $collectorImage := (index $images "otel-collector" | default dict).ref | default (required "queryLog.collector.image is required" $collector.image) }}
 {{- $config := include "allodium-dataplane-compute.queryLog.config" . }}
 # The query-log Collector's configuration: one pipeline, logs/audit, from
 # the warehouses' query-completed events to the exporters.
@@ -28,12 +34,12 @@ spec:
   accessModes:
     - ReadWriteOnce
   {{- /* Empty uses the cluster's default StorageClass. */}}
-  {{- with $queue.storageClassName }}
+  {{- with $queueSC }}
   storageClassName: {{ . | quote }}
   {{- end }}
   resources:
     requests:
-      storage: {{ $queue.size | default "2Gi" | quote }}
+      storage: {{ $queueSize | quote }}
 ---
 # Receives every finished query's event from the warehouse coordinators and
 # exports it as a log record.
@@ -77,13 +83,26 @@ spec:
           type: RuntimeDefault
       containers:
         - name: collector
-          image: {{ required "queryLog.collector.image is required" $collector.image | quote }}
+          image: {{ $collectorImage | quote }}
           imagePullPolicy: IfNotPresent
           args:
             - --config=/etc/otelcol/config.yaml
+          {{- if $hasInstall }}
+          {{- with (dig "queryLog" "collector" "extraEnv" (list) $install) }}
+          env:
+            {{- range . }}
+            - name: {{ .name | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .secretName | quote }}
+                  key: {{ .secretKey | quote }}
+            {{- end }}
+          {{- end }}
+          {{- else }}
           {{- with $collector.extraEnv }}
           env:
             {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- end }}
           ports:
             - name: trino-events

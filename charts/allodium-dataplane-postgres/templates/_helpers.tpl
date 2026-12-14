@@ -1,10 +1,47 @@
+{{- define "allodium-dataplane-postgres.imageRef" -}}
+{{- $root := index . 0 -}}
+{{- $key := index . 1 -}}
+{{- $imgs := $root.Values.images | default (($root.Values.global | default dict).images | default dict) -}}
+{{- $spec := index $imgs $key | default dict -}}
+{{- if $spec.ref -}}
+{{- $spec.ref -}}
+{{- else if and $spec.repository $spec.tag -}}
+{{- printf "%s:%s" $spec.repository (toString $spec.tag) -}}
+{{- else if and $spec.repository $spec.digest -}}
+{{- printf "%s@%s" $spec.repository $spec.digest -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "allodium-dataplane-postgres.imagePullSecrets" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if gt (len $install) 0 -}}
+{{- $names := ((($install.secrets | default dict).imagePull | default dict).storage) | default list -}}
+{{- if gt (len $names) 0 }}
+imagePullSecrets:
+{{- range $names }}
+  - name: {{ . | quote }}
+{{- end }}
+{{- end }}
+{{- else -}}
+{{- with .Values.setup.imagePullSecrets }}
+imagePullSecrets:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Full image reference of the query-log binary the setup and retention Jobs
 run. A release pins setup.image by digest; without it the chart runs the
 image published with the same version as the chart.
 */}}
 {{- define "allodium-dataplane-postgres.queryLogImage" -}}
+{{- $fromManifest := include "allodium-dataplane-postgres.imageRef" (list . "query-log") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
 {{- .Values.setup.image | default (printf "ghcr.io/allodium-co/dataplane/query-log:%s" .Chart.AppVersion) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -13,6 +50,10 @@ otherwise image.digest (which must be sha256:<64 hex>), otherwise
 database.postgresVersion.
 */}}
 {{- define "allodium-dataplane-postgres.postgresImage" -}}
+{{- $fromManifest := include "allodium-dataplane-postgres.imageRef" (list . "postgres") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
 {{- $img := .Values.image | default dict -}}
 {{- $repo := $img.repository | default "postgres" -}}
 {{- if $img.tag -}}
@@ -26,6 +67,7 @@ database.postgresVersion.
 {{- printf "%s:%s" $repo .Values.database.postgresVersion -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
 
 {{/*
 queryHistory.retentionMonths, checked and printed as an integer. Retention
@@ -33,7 +75,14 @@ drops whole monthly partitions, so a fraction has no meaning; the upper bound
 keeps a typo from silently keeping data for centuries.
 */}}
 {{- define "allodium-dataplane-postgres.retentionMonths" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
 {{- $v := .Values.queryHistory.retentionMonths -}}
+{{- if gt (len $install) 0 -}}
+{{- $iv := ($install.storage | default dict).queryHistoryRetentionMonths -}}
+{{- if and (not (kindIs "invalid" $iv)) (gt (int64 $iv) 0) -}}
+{{- $v = $iv -}}
+{{- end -}}
+{{- end -}}
 {{- $msg := printf "queryHistory.retentionMonths must be a whole number of months from 1 to 120, got %v" $v -}}
 {{- if not (or (kindIs "int" $v) (kindIs "int64" $v) (kindIs "float64" $v)) -}}
 {{- fail $msg -}}
@@ -88,10 +137,13 @@ plain HTTP could be swapped in transit; failing the render says so at
 install time instead of as a reader that never answers.
 */}}
 {{- define "allodium-dataplane-postgres.readerSettings" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $r := .Values.queryHistory.reader | default dict -}}
-{{- $issuer := $r.issuer | default "" | toString | trim -}}
-{{- $audience := $r.audience | default "" | toString | trim -}}
-{{- $jwksUri := $r.jwksUri | default "" | toString | trim -}}
+{{- $auth := $install.auth | default dict -}}
+{{- $issuer := ternary ($auth.issuerUrl | default "") ($r.issuer | default "") $hasInstall | toString | trim -}}
+{{- $audience := ternary ($auth.audience | default "") ($r.audience | default "") $hasInstall | toString | trim -}}
+{{- $jwksUri := ternary ($auth.jwksUri | default "") ($r.jwksUri | default "") $hasInstall | toString | trim -}}
 {{- if not $issuer -}}
 {{- fail "allodium-dataplane-postgres: queryHistory.reader.enabled is true but queryHistory.reader.issuer is empty. The query-log reader verifies every request's access token, so it needs the tenant identity: set it to the token issuer the gateway verifies against (allodium-agent.compute.jwt.issuer in the compute install)." -}}
 {{- end -}}
@@ -105,11 +157,13 @@ install time instead of as a reader that never answers.
 {{- fail (printf "allodium-dataplane-postgres: queryHistory.reader.jwksUri %q must be an https:// URL. The reader trusts whatever keys it fetches there, so over plain HTTP anyone on the path could sign tokens it accepts. Set it to the tenant's https JWKS endpoint." $jwksUri) -}}
 {{- end -}}
 {{- $ca := $r.caSecretRef | default dict -}}
+{{- $caName := ternary ($auth.jwksCaSecretName | default "") ($ca.name | default "") $hasInstall -}}
+{{- $caKey := ternary ($auth.jwksCaSecretKey | default "ca.crt") ($ca.key | default "ca.crt") $hasInstall -}}
 issuer: {{ $issuer | quote }}
 audience: {{ $audience | quote }}
 jwksUri: {{ $jwksUri | quote }}
-caName: {{ $ca.name | default "" | quote }}
-caKey: {{ $ca.key | default "ca.crt" | quote }}
+caName: {{ $caName | quote }}
+caKey: {{ $caKey | quote }}
 {{- end -}}
 
 {{/*
@@ -119,11 +173,18 @@ networkPolicy.issuerNamespace. The query-log reader fetches public signing keys
 there and has no egress to the control plane.
 */}}
 {{- define "allodium-dataplane-postgres.issuerJwksEgress" -}}
-{{- $ns := required "allodium-dataplane-postgres: networkPolicy.issuerNamespace is required" .Values.networkPolicy.issuerNamespace -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $ns := "" -}}
+{{- if $hasInstall -}}
+{{- $ns = required "allodium-dataplane-postgres: install.namespaces.issuer is required" ($install.namespaces | default dict).issuer -}}
+{{- else -}}
+{{- $ns = required "allodium-dataplane-postgres: networkPolicy.issuerNamespace is required" .Values.networkPolicy.issuerNamespace -}}
+{{- end -}}
 - to:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: {{ $ns }}
+          kubernetes.io/metadata.name: {{ $ns | quote }}
       podSelector:
         matchLabels:
           app.kubernetes.io/name: allodium-issuer
@@ -139,24 +200,27 @@ and access-rule verifier), mirror (bool) and clientNamespace. Refuses empty or
 duplicate Secret names, or mirroring into the release namespace itself.
 */}}
 {{- define "allodium-dataplane-postgres.roleSecretsConfig" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $sec := $install.secrets | default dict -}}
 {{- $rs := .Values.roleSecrets | default dict -}}
-{{- $polaris := required "polaris.passwordSecret is required" (.Values.polaris | default dict).passwordSecret | toString | trim -}}
-{{- $writer := required "queryHistory.writerPasswordSecret is required" (.Values.queryHistory | default dict).writerPasswordSecret | toString | trim -}}
-{{- $reader := required "queryHistory.readerPasswordSecret is required" (.Values.queryHistory | default dict).readerPasswordSecret | toString | trim -}}
-{{- $maintainer := required "queryHistory.maintainerPasswordSecret is required" (.Values.queryHistory | default dict).maintainerPasswordSecret | toString | trim -}}
-{{- $verifier := required "accessRules.verifierPasswordSecret is required" (.Values.accessRules | default dict).verifierPasswordSecret | toString | trim -}}
+{{- $polaris := required "polaris.passwordSecret is required" (ternary ($sec.polarisDb | default "") ((.Values.polaris | default dict).passwordSecret | default "") $hasInstall) | toString | trim -}}
+{{- $writer := required "queryHistory.writerPasswordSecret is required" (ternary ($sec.queryLogWriter | default "") ((.Values.queryHistory | default dict).writerPasswordSecret | default "") $hasInstall) | toString | trim -}}
+{{- $reader := required "queryHistory.readerPasswordSecret is required" (ternary ($sec.queryLogReader | default "") ((.Values.queryHistory | default dict).readerPasswordSecret | default "") $hasInstall) | toString | trim -}}
+{{- $maintainer := required "queryHistory.maintainerPasswordSecret is required" (ternary ($sec.queryLogMaintainer | default "") ((.Values.queryHistory | default dict).maintainerPasswordSecret | default "") $hasInstall) | toString | trim -}}
+{{- $verifier := required "accessRules.verifierPasswordSecret is required" (ternary ($sec.accessRulesVerifier | default "") ((.Values.accessRules | default dict).verifierPasswordSecret | default "") $hasInstall) | toString | trim -}}
 {{- $all := list $polaris $writer $reader $maintainer $verifier -}}
 {{- if ne (len ($all | uniq)) (len $all) -}}
 {{- fail "allodium-dataplane-postgres: every Postgres role passwordSecret must have a distinct Secret name so roles do not share passwords." -}}
 {{- end -}}
-{{- $admin := (.Values.database | default dict).adminPasswordSecret | default "" | toString | trim -}}
+{{- $admin := ternary ($sec.postgresAdmin | default "") ((.Values.database | default dict).adminPasswordSecret | default "") $hasInstall | toString | trim -}}
 {{- if and $admin (has $admin $all) -}}
 {{- fail (printf "allodium-dataplane-postgres: role passwordSecret must not reuse database.adminPasswordSecret (%q)." $admin) -}}
 {{- end -}}
-{{- $mirror := and (kindIs "bool" $rs.mirrorToClientNamespace) $rs.mirrorToClientNamespace -}}
+{{- $mirror := ternary true (and (kindIs "bool" $rs.mirrorToClientNamespace) $rs.mirrorToClientNamespace) $hasInstall -}}
 {{- $clientNs := "" -}}
 {{- if $mirror -}}
-{{- $clientNs = required "networkPolicy.clientNamespace is required when roleSecrets.mirrorToClientNamespace is true" (.Values.networkPolicy | default dict).clientNamespace | toString | trim -}}
+{{- $clientNs = required "networkPolicy.clientNamespace is required when roleSecrets.mirrorToClientNamespace is true" (ternary (($install.namespaces | default dict).compute | default "") ((.Values.networkPolicy | default dict).clientNamespace | default "") $hasInstall) | toString | trim -}}
 {{- if eq $clientNs .Release.Namespace -}}
 {{- fail "allodium-dataplane-postgres: networkPolicy.clientNamespace must differ from the storage release namespace when roleSecrets.mirrorToClientNamespace is true." -}}
 {{- end -}}

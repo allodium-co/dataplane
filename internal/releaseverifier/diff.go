@@ -274,7 +274,7 @@ func diffValue(path string, desired, live any) []FieldDiff {
 	case []any:
 		return diffSlice(path, d, live)
 	default:
-		if valuesEqual(desired, live) {
+		if valuesEqual(desired, live) || isOmittedEnvVarValue(path, desired, live) {
 			return nil
 		}
 		return []FieldDiff{{
@@ -283,6 +283,25 @@ func diffValue(path string, desired, live any) []FieldDiff {
 			Desired: formatDiffValue(desired),
 		}}
 	}
+}
+
+func isOmittedEnvVarValue(path string, desired, live any) bool {
+	if !isEnvVarValuePath(path) {
+		return false
+	}
+	s, ok := desired.(string)
+	return ok && s == "" && live == nil
+}
+
+func isEnvVarValuePath(path string) bool {
+	if !strings.HasSuffix(path, "].value") {
+		return false
+	}
+	idx := strings.LastIndex(path, ".env[name=")
+	if idx <= 0 || path[idx-1] != ']' {
+		return false
+	}
+	return strings.Count(path[idx:], "[") == 1
 }
 
 func diffMap(path string, desired map[string]any, live any) []FieldDiff {

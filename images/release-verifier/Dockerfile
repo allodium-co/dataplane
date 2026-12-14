@@ -22,6 +22,7 @@ ARG TARGETOS TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd/release-verifier ./cmd/release-verifier
+COPY internal/installconfig ./internal/installconfig
 COPY internal/k8sclient ./internal/k8sclient
 COPY internal/releasetrust ./internal/releasetrust
 COPY internal/releaseverifier ./internal/releaseverifier

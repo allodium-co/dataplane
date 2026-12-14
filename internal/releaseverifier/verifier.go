@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
@@ -34,6 +35,7 @@ type Config struct {
 	CurrentSequence      int64
 	Sigsum               *releasetrust.SigsumConfig
 	Render               RenderOptions
+	InstallConfig        installconfig.Reader
 	Diff                 DiffOptions
 	UpdatePolicy         UpdatePolicy
 	ReleaseVersion       string
@@ -502,33 +504,30 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
-	rendered, err := v.validateAndRenderCandidates(ctx, res.Candidates)
+	if err := v.validateCandidateNamespaces(res.Candidates); err != nil {
+		return v.handleRefusal(ctx, wrapNamespaceRefusal(err))
+	}
+	pollCfg, err := v.resolvePollConfig(ctx)
 	if err != nil {
-		return v.handleRefusal(ctx, err)
+		return Release{}, err
+	}
+	rendered, chartErr := v.renderCandidates(ctx, res.Candidates, pollCfg)
+	if chartErr != nil {
+		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
 	}
 	v.state = res.State
-	return v.commitVerifiedResult(ctx, res, rendered, podDriftCount)
-}
-
-func (v *Verifier) validateAndRenderCandidates(ctx context.Context, candidates []releasetrust.Candidate) ([][]RenderedObject, error) {
-	if err := v.validateCandidateNamespaces(candidates); err != nil {
-		return nil, wrapNamespaceRefusal(err)
-	}
-	rendered, err := v.renderCandidates(ctx, candidates)
-	if err != nil {
-		return nil, wrapChartRefusal(err)
-	}
-	return rendered, nil
+	return v.commitVerifiedResult(ctx, res, rendered, pollCfg, podDriftCount)
 }
 
 func (v *Verifier) commitVerifiedResult(
 	ctx context.Context,
 	res releasetrust.Result,
 	rendered [][]RenderedObject,
+	pollCfg Config,
 	podDriftCount int,
 ) (Release, error) {
 	now := v.cfg.Now().UTC()
-	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, res, rendered, now)
+	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, res, rendered, pollCfg, now)
 	if err != nil {
 		return Release{}, err
 	}
@@ -559,6 +558,20 @@ func (v *Verifier) persistVerifiedAndRefusals(
 	return savedReleases, nil
 }
 
+func (v *Verifier) resolvePollConfig(ctx context.Context) (Config, error) {
+	pollCfg := v.cfg
+	if v.cfg.InstallConfig == nil {
+		return pollCfg, nil
+	}
+	ic, err := v.cfg.InstallConfig.Read(ctx)
+	if err != nil {
+		return Config{}, fmt.Errorf("read install config: %w", err)
+	}
+	pollCfg.CurrentConfigSchema = ic.SchemaVersion
+	pollCfg.Render.InstallConfig = &ic
+	return pollCfg, nil
+}
+
 func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candidate) error {
 	for _, cand := range candidates {
 		if err := ValidateManifestNamespaces(cand.Manifest, v.cfg.Render.NamespaceMap); err != nil {
@@ -577,10 +590,13 @@ func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, 
 	return currentRel, nil
 }
 
-func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetrust.Candidate) ([][]RenderedObject, error) {
+func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetrust.Candidate, pollCfg Config) ([][]RenderedObject, error) {
 	rendered := make([][]RenderedObject, len(candidates))
 	for i, cand := range candidates {
-		objs, err := v.renderIfNeeded(ctx, cand.Manifest)
+		if exceedsPositive(cand.Manifest.Requires.ConfigSchema, pollCfg.CurrentConfigSchema) {
+			continue
+		}
+		objs, err := v.renderIfNeeded(ctx, cand.Manifest, pollCfg.Render)
 		if err != nil {
 			return nil, err
 		}
@@ -602,12 +618,13 @@ func (v *Verifier) prepareVerifiedCandidates(
 	ctx context.Context,
 	res releasetrust.Result,
 	rendered [][]RenderedObject,
+	pollCfg Config,
 	now time.Time,
 ) ([]Release, []verifiedReleasePromotion, error) {
 	prepared := make([]Release, 0, len(res.Candidates))
 	promotions := make([]verifiedReleasePromotion, 0, len(res.Candidates))
 	for i, cand := range res.Candidates {
-		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, rendered[i], now)
+		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, rendered[i], pollCfg, now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -622,6 +639,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	res releasetrust.Result,
 	cand releasetrust.Candidate,
 	rendered []RenderedObject,
+	pollCfg Config,
 	now time.Time,
 ) (Release, verifiedReleasePromotion, error) {
 	diffStatus, driftStatus, err := v.diffIfNeeded(ctx, cand.Manifest.Version, rendered)
@@ -631,7 +649,7 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	existingFirst, hasExistingFirst := v.existingFirstVerifiedAt(ctx, cand)
 	serverTime, serverSkewed := v.observeServerClock(ctx, now)
 	evalFirst := selectEvaluationFirstVerifiedAt(existingFirst, hasExistingFirst, serverTime, serverSkewed, now)
-	reqs := evaluateRequirements(cand.Manifest.Requires, v.cfg)
+	reqs := evaluateRequirements(cand.Manifest.Requires, pollCfg)
 	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, cand.Manifest, cand.Digest, evalFirst, now)
 	decision = applyObservedClockSkew(decision, serverSkewed)
 	firstVerifiedAt := v.recordFirstVerifiedAt(cand.Digest, existingFirst, hasExistingFirst, evalFirst, decision.ClockSkewed)
@@ -889,11 +907,11 @@ func (v *Verifier) promoteVerifiedAllowList(
 	return len(podDrifts), nil
 }
 
-func (v *Verifier) renderIfNeeded(ctx context.Context, manifest release.Manifest) ([]RenderedObject, error) {
+func (v *Verifier) renderIfNeeded(ctx context.Context, manifest release.Manifest, renderOpts RenderOptions) ([]RenderedObject, error) {
 	if v.charts == nil || !hasAnyChart(manifest) {
 		return nil, nil
 	}
-	return RenderManifest(ctx, manifest, v.charts, v.cfg.Render)
+	return RenderManifest(ctx, manifest, v.charts, renderOpts)
 }
 
 func hasAnyChart(manifest release.Manifest) bool {
@@ -1142,7 +1160,7 @@ func evaluateRequirements(req release.Requirements, cfg Config) RequirementsStat
 	var blocked []string
 	blocked = appendIfBlocked(blocked, "updater", req.Updater > cfg.RunningUpdater)
 	blocked = appendIfBlocked(blocked, "crd_revision", exceedsPositive(req.CRDRevision, cfg.CurrentCRDRevision))
-	blocked = appendIfBlocked(blocked, "config_schema", differsPositive(req.ConfigSchema, cfg.CurrentConfigSchema))
+	blocked = appendIfBlocked(blocked, "config_schema", exceedsPositive(req.ConfigSchema, cfg.CurrentConfigSchema))
 	blocked = appendIfBlocked(blocked, "upgrade_from_sequence", belowMinSeq(cfg.CurrentSequence, req.UpgradeFromSequence))
 	blocked = appendIfBlocked(blocked, "module", belowMinSemver(cfg.CurrentModuleVersion, req.Module))
 	blocked = appendIfBlocked(blocked, "kubernetes", belowMinSemver(cfg.CurrentKubeVersion, req.Kubernetes))
@@ -1167,10 +1185,6 @@ func appendIfBlocked(blocked []string, name string, fail bool) []string {
 
 func exceedsPositive(required, current int) bool {
 	return required > 0 && current > 0 && required > current
-}
-
-func differsPositive(required, current int) bool {
-	return required > 0 && current > 0 && required != current
 }
 
 func belowMinSeq(current, required int64) bool {

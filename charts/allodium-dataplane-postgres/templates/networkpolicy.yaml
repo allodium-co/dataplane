@@ -1,4 +1,8 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- $reader := .Values.queryHistory.reader | default dict }}
+{{- $readerEnabled := ternary true ($reader.enabled | default false) $hasInstall }}
+{{- $clientNs := required "networkPolicy.clientNamespace is required" (ternary (($install.namespaces | default dict).compute | default "") (.Values.networkPolicy.clientNamespace | default "") $hasInstall) }}
 {{- $gatewayLabels := .Values.networkPolicy.gatewayPodLabels | default dict }}
 {{- /* An empty podSelector matches every pod in the namespace, which would
        admit all of the compute namespace, users' code included, to
@@ -46,7 +50,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.clientNamespace is required" .Values.networkPolicy.clientNamespace }}
+              kubernetes.io/metadata.name: {{ $clientNs | quote }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: {{ required "networkPolicy.clientName is required" .Values.networkPolicy.clientName }}
@@ -59,7 +63,7 @@ spec:
         {{- with .Values.networkPolicy.queryLogClientName }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $.Values.networkPolicy.clientNamespace }}
+              kubernetes.io/metadata.name: {{ $clientNs | quote }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: {{ . }}
@@ -70,21 +74,21 @@ spec:
             matchLabels:
               app.kubernetes.io/name: postgres-admin
         {{- end }}
-        {{- if $reader.enabled }}
+        {{- if $readerEnabled }}
         - podSelector:
             matchLabels:
               {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 14 }}
         {{- end }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ .Values.networkPolicy.clientNamespace }}
+              kubernetes.io/metadata.name: {{ $clientNs | quote }}
           podSelector:
             matchLabels:
               {{- toYaml $gatewayLabels | nindent 14 }}
       ports:
         - protocol: TCP
           port: 5432
-{{- if $reader.enabled }}
+{{- if $readerEnabled }}
 ---
 # Admit only the compute namespace's auth gateway to the reader, on its HTTP
 # port. The gateway checks every request's token and its DPoP proof before
@@ -111,7 +115,7 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.clientNamespace is required" .Values.networkPolicy.clientNamespace }}
+              kubernetes.io/metadata.name: {{ $clientNs | quote }}
           podSelector:
             matchLabels:
               {{- toYaml $gatewayLabels | nindent 14 }}

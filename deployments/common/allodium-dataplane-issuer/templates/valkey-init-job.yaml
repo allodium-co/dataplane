@@ -1,4 +1,7 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $valkey := .Values.valkey | default dict -}}
+{{- $initSA := ternary (($install.serviceAccounts | default dict).issuerValkeyInit | default "") ($valkey.initServiceAccount | default "") $hasInstall | default "allodium-issuer-valkey-init" -}}
 {{- $existingSecret := ($valkey.existingSecret | default "" | toString | trim) -}}
 # Ensures Secret/issuer-valkey-tls-cert and (when valkey.existingSecret is
 # empty) Secret/issuer-valkey-password exist in-cluster before Valkey and
@@ -24,7 +27,7 @@ spec:
         app.kubernetes.io/component: valkey-init
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ $valkey.initServiceAccount | default "allodium-issuer-valkey-init" }}
+      serviceAccountName: {{ $initSA | quote }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}

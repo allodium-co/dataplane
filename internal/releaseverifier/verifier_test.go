@@ -629,22 +629,22 @@ func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
 	metrics := NewMetrics()
 	cluster := &fakeClusterReader{
 		objects: map[string]map[string]any{
-			"apps/v1|Deployment|tenant-compute|agent-web": {
+			"apps/v1|Deployment|tenant-compute|allodium-agent-web": {
 				"apiVersion": "apps/v1",
 				"kind":       "Deployment",
-				"metadata":   map[string]any{"name": "agent-web", "labels": map[string]any{"app.kubernetes.io/name": "agent"}, "annotations": map[string]any{"lookup-present": "no"}},
+				"metadata":   map[string]any{"name": "allodium-agent-web", "labels": map[string]any{"app.kubernetes.io/name": "allodium-agent"}, "annotations": map[string]any{"lookup-present": "no"}},
 				"spec": map[string]any{
 					"replicas": float64(9),
 					"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "ghcr.io/allodium/app:1.0.0", "args": []any{"--serve"}}}}},
 				},
 			},
-			"v1|ConfigMap|tenant-compute|agent-cfg": {
+			"v1|ConfigMap|tenant-compute|allodium-agent-cfg": {
 				"apiVersion": "v1",
 				"kind":       "ConfigMap",
 				"metadata": map[string]any{
-					"name":        "agent-cfg",
+					"name":        "allodium-agent-cfg",
 					"labels":      map[string]any{"app.kubernetes.io/managed-by": "Helm"},
-					"annotations": map[string]any{"meta.helm.sh/release-name": "pl-agent"},
+					"annotations": map[string]any{"meta.helm.sh/release-name": "allodium-agent"},
 				},
 				"data": map[string]any{"mode": "prod", "extra": "base"},
 			},

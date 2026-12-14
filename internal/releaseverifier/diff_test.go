@@ -510,3 +510,97 @@ func TestDiffObjects_ErrorsAndEdgeCases(t *testing.T) {
 		t.Error("unmarshalable value should fall back to fmt formatting")
 	}
 }
+
+func TestDiffOmittedEmptyStringInSpecVsConfigMap(t *testing.T) {
+	t.Parallel()
+
+	desiredDeploy := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "agent"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{
+							"name":  "agent",
+							"image": "agent:1",
+							"env": []any{
+								map[string]any{"name": "EMPTY_VAR", "value": ""},
+								map[string]any{"name": "SET_VAR", "value": "ok"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	liveDeploy := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "agent"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"containers": []any{
+						map[string]any{
+							"name":  "agent",
+							"image": "agent:1",
+							"env": []any{
+								map[string]any{"name": "EMPTY_VAR"},
+								map[string]any{"name": "SET_VAR", "value": "ok"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if diffs := DiffObjectFields(desiredDeploy, liveDeploy); len(diffs) != 0 {
+		t.Fatalf("expected omitted empty EnvVar value to match empty desired string, got %+v", diffs)
+	}
+
+	desiredCM := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "cfg"},
+		"data":       map[string]any{"k": ""},
+	}
+	liveCM := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "cfg"},
+		"data":       map[string]any{},
+	}
+	if diffs := DiffObjectFields(desiredCM, liveCM); len(diffs) != 1 || diffs[0].Path != "data.k" {
+		t.Fatalf("expected missing ConfigMap key to still diff against empty desired value, got %+v", diffs)
+	}
+
+	desiredWithEmptyAnn := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "agent"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{"allodium.io/marker": ""},
+				},
+			},
+		},
+	}
+	liveWithoutAnn := map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "agent"},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{
+					"annotations": map[string]any{},
+				},
+			},
+		},
+	}
+	if diffs := DiffObjectFields(desiredWithEmptyAnn, liveWithoutAnn); len(diffs) != 1 || diffs[0].Path != "spec.template.metadata.annotations.allodium.io/marker" {
+		t.Fatalf("expected missing pod-template annotation to diff against empty desired value, got %+v", diffs)
+	}
+}

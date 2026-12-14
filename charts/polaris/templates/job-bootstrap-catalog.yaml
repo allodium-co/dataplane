@@ -1,9 +1,20 @@
 {{- if .Values.catalog.enabled }}
-{{- $ext := .Values.s3.endpointExternal | default .Values.s3.endpoint }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $obj := $install.objectStore | default dict }}
+{{- $cat := $install.catalog | default dict }}
+{{- $s3Endpoint := ternary ($obj.endpoint | default "") (.Values.s3.endpoint | default "") $hasInstall }}
+{{- $s3Region := ternary ($obj.region | default "us-east-1") (.Values.s3.region | default "us-east-1") $hasInstall }}
+{{- $warehouse := ternary ($obj.warehouse | default "s3://lakehouse") (.Values.catalog.warehouse | default "s3://lakehouse") $hasInstall }}
+{{- $adminGroup := ternary ($cat.adminGroup | default "") (.Values.catalog.adminGroup | default "") $hasInstall }}
+{{- $sparkEnabled := ternary ((($install.spark | default dict).enabled) | default false) .Values.spark.principal.enabled $hasInstall }}
+{{- $identitySyncEnabled := ternary true .Values.identitySync.principal.enabled $hasInstall }}
+{{- $bootstrapSA := ternary (($install.serviceAccounts | default dict).polarisBootstrap | default "") (.Values.bootstrap.serviceAccount | default "") $hasInstall | default "allodium-polaris-bootstrap" }}
+{{- $ext := .Values.s3.endpointExternal | default $s3Endpoint }}
 {{- /* Any principal whose generated credential the job writes back into the
        Secret; those need the pre-provisioned bootstrap ServiceAccount. */}}
-{{- $capture := or .Values.trino.principal.enabled .Values.spark.principal.enabled .Values.identitySync.principal.enabled }}
-{{- with .Values.catalog.adminGroup }}
+{{- $capture := or .Values.trino.principal.enabled $sparkEnabled $identitySyncEnabled }}
+{{- with $adminGroup }}
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" .) }}
 {{- fail (printf "catalog.adminGroup %q must be 1-64 characters of letters, digits, '.', '_' and '-', starting with a letter or digit" .) }}
 {{- end }}
@@ -20,13 +31,15 @@
        refused rather than read: a string "false" would otherwise switch
        credential vending on. */}}
 {{- $vending := true }}
-{{- if kindIs "bool" .Values.s3.credentialVending }}
+{{- if $hasInstall }}
+{{- $vending = ne ($obj.credentialMode | default "vended") "catalog_only" }}
+{{- else if kindIs "bool" .Values.s3.credentialVending }}
 {{- $vending = .Values.s3.credentialVending }}
 {{- else if not (kindIs "invalid" .Values.s3.credentialVending) }}
 {{- fail (printf "polaris: s3.credentialVending must be true or false, not %q." (toString .Values.s3.credentialVending)) }}
 {{- end }}
-{{- $sts := .Values.s3.stsEndpoint | default "" }}
-{{- $roleArn := .Values.s3.roleArn | default "" }}
+{{- $sts := ternary ($obj.stsEndpoint | default "") (.Values.s3.stsEndpoint | default "") $hasInstall }}
+{{- $roleArn := ternary ($obj.roleArn | default "") (.Values.s3.roleArn | default "") $hasInstall }}
 {{- if and (not $vending) (or $sts $roleArn) }}
 {{- fail "polaris: s3.stsEndpoint and s3.roleArn are only used when credentialVending is true. In catalog-only mode Polaris never calls STS; unset them, or set s3.credentialVending to true." }}
 {{- end }}
@@ -43,11 +56,11 @@
        default-base-location, and Polaris refuses to create the catalog. */}}
 {{- $storage := dict
       "storageType" "S3"
-      "allowedLocations" (list .Values.catalog.warehouse)
+      "allowedLocations" (list $warehouse)
       "endpoint" $ext
-      "endpointInternal" .Values.s3.endpoint
+      "endpointInternal" $s3Endpoint
       "pathStyleAccess" .Values.s3.pathStyleAccess
-      "region" .Values.s3.region
+      "region" $s3Region
       "stsUnavailable" (not $vending) }}
 {{- if $vending }}
 {{- with $sts }}{{- $_ := set $storage "stsEndpoint" . }}{{- end }}
@@ -95,7 +108,7 @@ spec:
     spec:
       restartPolicy: Never
       {{- if $capture }}
-      serviceAccountName: {{ .Values.bootstrap.serviceAccount | default "allodium-polaris-bootstrap" }}
+      serviceAccountName: {{ $bootstrapSA | quote }}
       automountServiceAccountToken: true
       {{- else }}
       automountServiceAccountToken: false
@@ -123,12 +136,12 @@ spec:
             # JSON-encoded here rather than spliced into the script, so no
             # value can break out of the shell quoting or the JSON.
             - name: CATALOG_CREATE_JSON
-              value: {{ dict "catalog" (dict "name" .Values.catalog.name "type" "INTERNAL" "properties" (dict "default-base-location" .Values.catalog.warehouse) "storageConfigInfo" $storage) | toJson | quote }}
+              value: {{ dict "catalog" (dict "name" .Values.catalog.name "type" "INTERNAL" "properties" (dict "default-base-location" $warehouse) "storageConfigInfo" $storage) | toJson | quote }}
             - name: STORAGE_CONFIG_JSON
               value: {{ $storage | toJson | quote }}
             - name: PLATFORM_ROLE_JSON
               value: {{ dict "principalRole" (dict "name" "catalog:admin" "properties" (dict "allodium.platform-role" "catalog:admin")) | toJson | quote }}
-            {{- with .Values.catalog.adminGroup }}
+            {{- with $adminGroup }}
             - name: CATALOG_ADMIN_GROUP
               value: {{ . | quote }}
             - name: CATALOG_ADMIN_ROLE_JSON
@@ -149,14 +162,14 @@ spec:
             # the principal of this name instead of provisioning it.
             - name: SPARK_CLIENT_ID
               value: {{ .Values.spark.principal.clientId | quote }}
-            {{- if .Values.spark.principal.enabled }}
+            {{- if $sparkEnabled }}
             - name: SPARK_CURRENT_CREDENTIAL
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.catalogCredentials.secretName }}
                   key: spark-credential
             {{- end }}
-            {{- if .Values.identitySync.principal.enabled }}
+            {{- if $identitySyncEnabled }}
             - name: IDENTITY_SYNC_CLIENT_ID
               value: {{ .Values.identitySync.principal.clientId | quote }}
             # Optional, unlike the Trino and Spark keys: an existing Secret
@@ -499,7 +512,7 @@ spec:
               echo "Trino principal $TRINO_CLIENT_ID holds no grants."
               {{- end }}
 
-              {{- if .Values.spark.principal.enabled }}
+              {{- if $sparkEnabled }}
               # ---------------------------------------------------------------
               # Dedicated Spark service principal (non-root). Spark WRITES to the
               # catalog, so its role gets CATALOG_MANAGE_CONTENT (create/write/
@@ -563,7 +576,7 @@ spec:
               echo "Spark principal $SPARK_CLIENT_ID and its roles are absent."
               {{- end }}
 
-              {{- if .Values.identitySync.principal.enabled }}
+              {{- if $identitySyncEnabled }}
               # ---------------------------------------------------------------
               # Identity-sync principal for the browser gateway's verifier, which
               # creates each signed-in user's Polaris principal and sets its
@@ -650,7 +663,7 @@ spec:
               STAGE="assigning catalog_admin on $CATALOG to principal role catalog:admin"
               ensure_catalog_role "catalog:admin" catalog_admin
 
-              {{- if .Values.catalog.adminGroup }}
+              {{- if $adminGroup }}
               # ---------------------------------------------------------------
               # The customer's catalog admin group: the legacy way to name
               # the catalog's administrators, still honoured beside

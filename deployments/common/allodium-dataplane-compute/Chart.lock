@@ -5,5 +5,5 @@ dependencies:
 - name: allodium-agent
   repository: file://../../../charts/allodium-agent
   version: 0.1.2
-digest: sha256:f0aeba90ba59e9c0ec93ac277f348648fc0245aacd712a109c3d05f7bfb2bcde
-generated: "2026-11-13T19:29:13.181362+01:00"
+digest: sha256:4ad8adaafbd3d5c70ece2070d6da625724fd55bfdb78cdb1bda0e8daf9e57910
+generated: "2026-12-14T21:37:41.752497+01:00"

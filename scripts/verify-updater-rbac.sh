@@ -101,6 +101,19 @@ for verb in get list watch; do
   check_allowed "$verb" "releaseapprovals.lakehouse.allodium.dev" "$UPDATER_NS"
 done
 
+check_allowed get "configmaps/install-config" "$UPDATER_NS"
+
+# ── Live: install-config immutability for both verifier and applier ──────────
+section "Live: install-config read-only/immutability in $UPDATER_NS"
+
+for verb in create update patch delete list watch; do
+  check_denied "$verb" "configmaps/install-config" "$UPDATER_NS"
+done
+
+for verb in get list watch create update patch delete; do
+  check_denied_as "$APPLIER_IMPERSONATE" "$verb" "configmaps/install-config" "$UPDATER_NS"
+done
+
 # ── Live: ReleaseApproval immutability and applier read-only access ──────────
 section "Live: ReleaseApproval read-only access in $UPDATER_NS"
 

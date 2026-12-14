@@ -1,5 +1,9 @@
-{{- if (.Values.queryHistory.reader | default dict).enabled }}
-{{- $reader := .Values.queryHistory.reader }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $readerEnabled := ternary true ((.Values.queryHistory.reader | default dict).enabled | default false) $hasInstall }}
+{{- if $readerEnabled }}
+{{- $reader := .Values.queryHistory.reader | default dict }}
+{{- $readerSecret := required "queryHistory.readerPasswordSecret is required" (ternary (($install.secrets | default dict).queryLogReader | default "") (.Values.queryHistory.readerPasswordSecret | default "") $hasInstall) }}
 {{- $s := include "allodium-dataplane-postgres.readerSettings" . | fromYaml }}
 {{- /* Where the reader finds the projected issuer private CA certificate. */}}
 {{- $caDir := "/etc/query-log/issuer-jwks-ca" }}
@@ -52,10 +56,7 @@ spec:
       # Kubernetes API: no ServiceAccount of its own, no token.
       automountServiceAccountToken: false
       enableServiceLinks: false
-      {{- with .Values.setup.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "allodium-dataplane-postgres.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 8 }}
       containers:
@@ -79,7 +80,7 @@ spec:
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "queryHistory.readerPasswordSecret is required" .Values.queryHistory.readerPasswordSecret }}
+                  name: {{ $readerSecret | quote }}
                   key: password
             - name: QUERY_LOG_ISSUER
               value: {{ $s.issuer | quote }}

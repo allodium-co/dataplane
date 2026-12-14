@@ -1,4 +1,7 @@
 {{- if .Values.setup.enabled }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $maintainerSecret := required "queryHistory.maintainerPasswordSecret is required" (ternary (($install.secrets | default dict).queryLogMaintainer | default "") (.Values.queryHistory.maintainerPasswordSecret | default "") $hasInstall) }}
 # Creates the partitions for this month and the next two, and drops monthly
 # partitions older than queryHistory.retentionMonths. It connects as the
 # maintainer, which owns query_log.records, so nothing scheduled ever holds
@@ -34,10 +37,7 @@ spec:
           restartPolicy: Never
           # Talks only to Postgres, never to the Kubernetes API.
           automountServiceAccountToken: false
-          {{- with .Values.setup.imagePullSecrets }}
-          imagePullSecrets:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+          {{- include "allodium-dataplane-postgres.imagePullSecrets" . | nindent 10 }}
           securityContext:
             {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 12 }}
           containers:
@@ -60,7 +60,7 @@ spec:
                 - name: PGPASSWORD
                   valueFrom:
                     secretKeyRef:
-                      name: {{ required "queryHistory.maintainerPasswordSecret is required" .Values.queryHistory.maintainerPasswordSecret }}
+                      name: {{ $maintainerSecret | quote }}
                       key: password
               securityContext:
                 {{- include "allodium-dataplane-postgres.jobContainerSecurityContext" . | nindent 16 }}

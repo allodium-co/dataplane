@@ -1,11 +1,14 @@
-{{- $sk := .Values.signingKey | default dict -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $sk := ternary (($install.issuer | default dict).signingKey | default dict) (.Values.signingKey | default dict) $hasInstall -}}
+{{- $rotatorSA := ternary (($install.serviceAccounts | default dict).issuerKeyRotator | default "") ($sk.rotatorServiceAccount | default "") $hasInstall | default "allodium-issuer-key-rotator" -}}
 {{- $rot := $sk.rotation | default dict -}}
 {{- $rotEnabled := true -}}
 {{- if hasKey $rot "enabled" -}}
 {{- $rotEnabled = $rot.enabled -}}
 {{- end -}}
 {{- if and (not ($sk.existingSecret | default "" | toString | trim)) $rotEnabled -}}
-{{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" | toString | trim -}}
+{{- $activeKeyFile := (.Values.signingKey | default dict).activeKeyFile | default "active.pem" | toString | trim -}}
 {{- $schedule := $rot.schedule | default "*/10 * * * *" | toString | trim -}}
 {{- $maxKeyAge := $rot.maxKeyAge | default "2160h" | toString | trim -}}
 {{- $publishWait := $rot.publishWait | default "20m" | toString | trim -}}
@@ -52,7 +55,7 @@ spec:
             app.kubernetes.io/component: signing-key-rotate
         spec:
           restartPolicy: Never
-          serviceAccountName: {{ $sk.rotatorServiceAccount | default "allodium-issuer-key-rotator" }}
+          serviceAccountName: {{ $rotatorSA | quote }}
           automountServiceAccountToken: false
           enableServiceLinks: false
           {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 10 }}

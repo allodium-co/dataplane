@@ -31,10 +31,23 @@ identity sync keeps its principals current; see checkCatalogIdentitySync.
 The agent's values are read defensively: a disabled subchart contributes no
 defaults, so any level of compute.jwt may be absent or null.
 */ -}}
-{{- define "allodium-dataplane-compute.gateway.enabled" -}}
-{{- $gw := .Values.gateway | default dict -}}
+{{- define "allodium-dataplane-compute.agentEnabled" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
-{{- if and $gw.domain $agent.enabled -}}
+{{- if gt (len $install) 0 -}}
+{{- if $install.enabled }}true{{ end -}}
+{{- else if $agent.enabled -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "allodium-dataplane-compute.gateway.enabled" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $gw := .Values.gateway | default dict -}}
+{{- $domain := ternary ($install.domain | default "") ($gw.domain | default "") $hasInstall -}}
+{{- $agentEnabled := include "allodium-dataplane-compute.agentEnabled" . -}}
+{{- if and $domain $agentEnabled -}}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
 {{- if not $jwt.issuer -}}
 {{- fail "allodium-dataplane-compute: gateway.domain is set but allodium-agent.compute.jwt.issuer is empty. The gateway verifies every browser request's access token, so it needs the tenant identity: set allodium-agent.compute.jwt.issuer to the token issuer." -}}
@@ -45,6 +58,8 @@ defaults, so any level of compute.jwt may be absent or null.
 {{- if not (or $jwt.jwksUri $jwt.jwksJson) -}}
 {{- fail "allodium-dataplane-compute: gateway.domain is set but no token signing keys are configured. The gateway verifies every browser request's access token, so it needs a key source: set allodium-agent.compute.jwt.jwksUri to the tenant's live JWKS endpoint. A static jwksJson may accompany it but not replace it, since Polaris can only fetch keys from a URL." -}}
 {{- end -}}
+{{- if not $hasInstall -}}
+{{- $agent := index .Values "allodium-agent" | default dict -}}
 {{- $agentDomain := $agent.gatewayDomain | default "" -}}
 {{- if ne $agentDomain $gw.domain -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayDomain %q must equal gateway.domain %q. The Ingress serves *.<gateway.domain>, but the agent serves the gateway's routes only for names under allodium-agent.gatewayDomain, so a mismatch leaves every browser request unrouted. Set both to the same domain." $agentDomain $gw.domain) -}}
@@ -53,6 +68,7 @@ defaults, so any level of compute.jwt may be absent or null.
 {{- $gwOrigin := $gw.workspaceOrigin | default "" -}}
 {{- if ne $agentOrigin $gwOrigin -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayWorkspaceOrigin %q must equal gateway.workspaceOrigin %q. The agent's value becomes the CORS origin on every route while the verifier admits only gateway.workspaceOrigin, so a mismatch makes the browser's requests fail. Set both to the same origin." $agentOrigin $gwOrigin) -}}
+{{- end -}}
 {{- end -}}
 {{- include "allodium-dataplane-compute.gateway.checkPolarisOIDC" . -}}
 {{- include "allodium-dataplane-compute.gateway.checkCatalogIdentitySync" . -}}
@@ -86,10 +102,14 @@ gateway uses them; Polaris's verbatim, as Polaris uses them.
 The Polaris values are read defensively, like the agent's.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.checkPolarisOIDC" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
 {{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
 {{- if not $jwt.jwksUri -}}
 {{- fail "allodium-dataplane-compute: allodium-agent.compute.jwt.jwksUri is empty, but the gateway serves warehouses and the catalog to browsers. Warehouses read the catalog as each querying user, so Polaris must verify that user's token, and Polaris can only fetch keys from a URL. Set allodium-agent.compute.jwt.jwksUri (jwksJson may stay alongside it) and point polaris.oidc at the same identity." -}}
+{{- else if $hasInstall -}}
+{{- /* With install config, Polaris OIDC and the gateway read the same install.auth values by construction. */ -}}
 {{- else if not $oidc.enabled -}}
 {{- fail "allodium-dataplane-compute: allodium-agent.compute.jwt.jwksUri is set but polaris.oidc.enabled is false. The gateway forwards each user's access token to Polaris, directly for catalog requests and through Trino for warehouse SQL, and the warehouses' own Polaris principal holds no grants, so without OIDC every user's catalog request and every lakehouse query fails. Set polaris.oidc.enabled to true, with polaris.oidc.issuer, audience and jwksUri equal to allodium-agent.compute.jwt's." -}}
 {{- else -}}
@@ -134,8 +154,9 @@ group has no assignment for that group's role, so their SQL and catalog
 requests are refused.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.checkCatalogIdentitySync" -}}
-{{- $oidc := (.Values.polaris | default dict).oidc | default dict -}}
-{{- if and $oidc.enabled (not (include "allodium-dataplane-compute.gateway.identitySync" .)) -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $oidcEnabled := ternary true (((.Values.polaris | default dict).oidc | default dict).enabled | default false) (gt (len $install) 0) -}}
+{{- if and $oidcEnabled (not (include "allodium-dataplane-compute.gateway.identitySync" .)) -}}
 {{- fail "allodium-dataplane-compute: polaris.oidc.enabled is true but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false; the principal is off unless set). Polaris would accept browser tokens while their users' principal-role assignments stay as an earlier sync left them, and it refuses a token that requests a role the principal is not assigned, so a new user, or one the IdP has put in a new group, would be refused. Set all three to true so the sync keeps the assignments current: warehouses read the catalog as each user, so the gateway cannot run without it." -}}
 {{- end -}}
 {{- end -}}
@@ -160,8 +181,10 @@ rendering. The Polaris values are read defensively, defaulting to the
 subchart's own defaults.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.checkIdentitySyncPrincipal" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
 {{- $polaris := .Values.polaris | default dict -}}
-{{- if and (dig "identitySync" "principal" "enabled" false $polaris) (dig "catalog" "enabled" true $polaris) -}}
+{{- $principalEnabled := ternary true (dig "identitySync" "principal" "enabled" false $polaris) (gt (len $install) 0) -}}
+{{- if and $principalEnabled (dig "catalog" "enabled" true $polaris) -}}
 {{- /* The sync first: with it off, the gateway would fail on checkCatalogIdentitySync and hide this message. */ -}}
 {{- if not (and (include "allodium-dataplane-compute.gateway.identitySync" .) (include "allodium-dataplane-compute.gateway.enabled" .)) -}}
 {{- fail "allodium-dataplane-compute: polaris.identitySync.principal.enabled is true but the gateway's identity sync does not render (gateway.domain is empty, allodium-agent is disabled, or gateway.identitySync.enabled is false). The Polaris bootstrap job would mint a service_admin principal, full Polaris administration, whose credential nothing uses. Set polaris.identitySync.principal.enabled to false, or configure the gateway so its identity sync renders." -}}
@@ -184,12 +207,17 @@ in a template, so it would admit drivers to Polaris while the agent ran no
 Spark. Read defensively: a disabled agent contributes no defaults.
 */ -}}
 {{- define "allodium-dataplane-compute.sparkEnabled" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if gt (len $install) 0 -}}
+{{- if dig "spark" "enabled" false $install }}true{{ end -}}
+{{- else -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
 {{- $enabled := dig "compute" "spark" "enabled" nil $agent -}}
 {{- if kindIs "bool" $enabled -}}
 {{- if $enabled }}true{{ end -}}
 {{- else if not (kindIs "invalid" $enabled) -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.spark.enabled must be true or false, not %q." (toString $enabled)) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -215,7 +243,10 @@ The Polaris value is read defensively and must be a bool, like the agent's;
 unset is off, as the subchart then reads it.
 */ -}}
 {{- define "allodium-dataplane-compute.checkSparkSwitch" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $spark := include "allodium-dataplane-compute.sparkEnabled" . -}}
+{{- if not $hasInstall -}}
 {{- $principal := dig "spark" "principal" "enabled" nil (.Values.polaris | default dict) -}}
 {{- if not (or (kindIs "bool" $principal) (kindIs "invalid" $principal)) -}}
 {{- fail (printf "allodium-dataplane-compute: polaris.spark.principal.enabled must be true or false, not %q." (toString $principal)) -}}
@@ -226,7 +257,8 @@ unset is off, as the subchart then reads it.
 {{- else if and (not $spark) $principalOn -}}
 {{- fail "allodium-dataplane-compute: polaris.spark.principal.enabled is true but allodium-agent.compute.spark.enabled is false. The Polaris bootstrap job would keep the Spark principal, which manages all catalog content, with no Spark cluster to use it, and the rules API refuses every rule while it exists. Set both to false for row and column rules, or both to true to run Spark." -}}
 {{- end -}}
-{{- $retired := dig "retiredSparkKey" "secretName" "" (.Values.gateway | default dict) -}}
+{{- end -}}
+{{- $retired := ternary (dig "spark" "retiredKeySecret" "" $install) (dig "retiredSparkKey" "secretName" "" (.Values.gateway | default dict)) $hasInstall -}}
 {{- if and $spark $retired -}}
 {{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but allodium-agent.compute.spark.enabled is true. The retired key is Spark's old object-store key, which the gateway proves dead before it accepts row and column rules; with Spark on, Spark's key is live and nothing is retired. Set gateway.retiredSparkKey.secretName to empty, or switch Spark off." $retired) -}}
 {{- end -}}
@@ -251,18 +283,20 @@ some. The values are read defensively, defaulting to the subcharts' own
 defaults.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.retiredSparkKey" -}}
-{{- $secretName := dig "retiredSparkKey" "secretName" "" (.Values.gateway | default dict) | toString | trim -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $secretName := ternary (dig "spark" "retiredKeySecret" "" $install) (dig "retiredSparkKey" "secretName" "" (.Values.gateway | default dict)) $hasInstall | toString | trim -}}
 {{- if and $secretName (not (include "allodium-dataplane-compute.sparkEnabled" .)) (include "allodium-dataplane-compute.gateway.enabled" .) -}}
 {{- $compute := (index .Values "allodium-agent" | default dict).compute | default dict -}}
-{{- $endpoint := $compute.s3Endpoint | default "" | toString | trim -}}
+{{- $endpoint := ternary (dig "objectStore" "endpoint" "" $install) ($compute.s3Endpoint | default "") $hasInstall | toString | trim -}}
 {{- if not $endpoint -}}
 {{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but allodium-agent.compute.s3Endpoint is empty. The gateway proves the retired Spark key dead by signing one request with it at the object store, so it needs the store's endpoint. Set allodium-agent.compute.s3Endpoint to the S3 endpoint the warehouses use." $secretName) -}}
 {{- end -}}
-{{- $region := $compute.s3Region | default "" | toString | trim -}}
+{{- $region := ternary (dig "objectStore" "region" "" $install) ($compute.s3Region | default "") $hasInstall | toString | trim -}}
 {{- if not $region -}}
 {{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but allodium-agent.compute.s3Region is empty. The gateway signs its request with the retired Spark key for the store's region. Set allodium-agent.compute.s3Region (the agent chart defaults it to us-east-1)." $secretName) -}}
 {{- end -}}
-{{- $warehouse := dig "catalog" "warehouse" "s3://lakehouse" (.Values.polaris | default dict) | toString | trim -}}
+{{- $warehouse := ternary (dig "objectStore" "warehouse" "s3://lakehouse" $install) (dig "catalog" "warehouse" "s3://lakehouse" (.Values.polaris | default dict)) $hasInstall | toString | trim -}}
 {{- $bucketPattern := "^s3://([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])(/.*)?$" -}}
 {{- if not (regexMatch $bucketPattern $warehouse) -}}
 {{- fail (printf "allodium-dataplane-compute: gateway.retiredSparkKey.secretName %q is set but polaris.catalog.warehouse %q is not of the form s3://<bucket>[/<path>]. The gateway proves the retired Spark key dead by listing the catalog's bucket with it, so it needs the bucket name. Set polaris.catalog.warehouse to s3://<bucket>, with a lowercase S3 bucket name." $secretName $warehouse) -}}
@@ -280,12 +314,21 @@ The same values the agent hands its warehouses, so the gateway and Trino
 always agree on which tokens are valid.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.jwt" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if gt (len $install) 0 -}}
+{{- $auth := $install.auth | default dict -}}
+issuer: {{ $auth.issuerUrl | default "" | trim | quote }}
+audience: {{ $auth.audience | default "" | trim | quote }}
+jwksUri: {{ $auth.jwksUri | default "" | trim | quote }}
+jwksJson: ""
+{{- else -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
 {{- $jwt := ($agent.compute | default dict).jwt | default dict -}}
 issuer: {{ $jwt.issuer | default "" | trim | quote }}
 audience: {{ $jwt.audience | default "" | trim | quote }}
 jwksUri: {{ $jwt.jwksUri | default "" | trim | quote }}
 jwksJson: {{ $jwt.jwksJson | default "" | trim | quote }}
+{{- end -}}
 {{- end -}}
 
 {{- /*
@@ -296,12 +339,21 @@ Only in jwksUri mode: a static JWKS fetches nothing. The key defaults to
 ca.crt, the agent chart's default.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.jwksCA" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml -}}
+{{- if gt (len $install) 0 -}}
+{{- $auth := $install.auth | default dict -}}
+{{- if and $jwt.jwksUri $auth.jwksCaSecretName -}}
+name: {{ $auth.jwksCaSecretName | quote }}
+key: {{ $auth.jwksCaSecretKey | default "ca.crt" | quote }}
+{{- end -}}
+{{- else -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
 {{- $ref := (($agent.compute | default dict).jwt | default dict).jwksCaSecretRef | default dict -}}
 {{- if and $jwt.jwksUri $ref.name -}}
 name: {{ $ref.name | quote }}
 key: {{ $ref.key | default "ca.crt" | quote }}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -327,11 +379,15 @@ allodium-dataplane-compute.polaris.url (_polaris.tpl), the same address the
 agent's catalog URL is checked against.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.identitySync" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $gw := .Values.gateway | default dict -}}
 {{- $sync := $gw.identitySync | default dict -}}
 {{- $polaris := .Values.polaris | default dict -}}
-{{- if and (dig "enabled" true $sync) (dig "catalog" "enabled" true $polaris) (dig "identitySync" "principal" "enabled" false $polaris) -}}
-catalogHost: {{ printf "catalog.%s" $gw.domain | quote }}
+{{- $domain := ternary ($install.domain | default "") ($gw.domain | default "") $hasInstall -}}
+{{- $principalEnabled := ternary true (dig "identitySync" "principal" "enabled" false $polaris) $hasInstall -}}
+{{- if and (dig "enabled" true $sync) (dig "catalog" "enabled" true $polaris) $principalEnabled -}}
+catalogHost: {{ printf "catalog.%s" $domain | quote }}
 polarisUrl: {{ include "allodium-dataplane-compute.polaris.url" . | quote }}
 secretName: {{ dig "catalogCredentials" "secretName" "polaris-catalog-credentials" $polaris | quote }}
 {{- end -}}
@@ -361,16 +417,23 @@ work only while k8sNamespace is this release's namespace, as on a module
 install. The agent's values are read defensively, as in gateway.enabled.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.rules" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $rules := (.Values.gateway | default dict).rules | default dict -}}
-{{- if and $rules.passwordSecret (include "allodium-dataplane-compute.gateway.enabled" .) -}}
+{{- $secretName := ternary (dig "secrets" "accessRulesVerifier" "" $install) ($rules.passwordSecret | default "") $hasInstall -}}
+{{- if and $secretName (include "allodium-dataplane-compute.gateway.enabled" .) -}}
 {{- if not (include "allodium-dataplane-compute.gateway.identitySync" .) -}}
 {{- fail "allodium-dataplane-compute: gateway.rules.passwordSecret is set but the gateway's Polaris identity sync is off (one of gateway.identitySync.enabled, polaris.catalog.enabled and polaris.identitySync.principal.enabled is false; the principal is off unless set). The rules API is served on the identity sync's listener and asks Polaris through its client, so the verifier refuses to start with the rules API alone and the gateway would never become ready. Turn the identity sync on, or set gateway.rules.passwordSecret to empty." -}}
 {{- end -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
-{{- $namespace := $agent.k8sNamespace | default "" | toString | trim -}}
+{{- $namespace := ternary (dig "namespaces" "compute" "" $install) ($agent.k8sNamespace | default "") $hasInstall | toString | trim -}}
 {{- $catalog := ($agent.compute | default dict).catalogName | default "" | toString | trim -}}
-dbHost: {{ include "allodium-dataplane-compute.postgresHost" (list . ($rules.postgresHost | default "")) | quote }}
-secretName: {{ $rules.passwordSecret | quote }}
+{{- if and $hasInstall (not $catalog) -}}
+{{- $catalog = "lakehouse" -}}
+{{- end -}}
+{{- $overrideHost := ternary (dig "storage" "postgresHost" "" $install) ($rules.postgresHost | default "") $hasInstall -}}
+dbHost: {{ include "allodium-dataplane-compute.postgresHost" (list . $overrideHost) | quote }}
+secretName: {{ $secretName | quote }}
 {{- if and $namespace $catalog }}
 warehouseNamespace: {{ $namespace | quote }}
 warehouseCatalog: {{ $catalog | quote }}
@@ -439,34 +502,28 @@ The Secret holding the *.<domain> certificate: the caller's own, or the one
 cert-manager writes for the issuer.
 */ -}}
 {{- define "allodium-dataplane-compute.gateway.tlsSecretName" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
 {{- $tls := (.Values.gateway | default dict).tls | default dict -}}
-{{- $tls.secretName | default "allodium-gateway-tls" -}}
+{{- dig "gateway" "tls" "secretName" "" $install | default ($tls.secretName | default "allodium-gateway-tls") -}}
 {{- end -}}
 
-{{- /*
-The verifier image: the agent image, whose tag defaults to this chart's
-appVersion. The release stamps that to the release version, so a published
-umbrella runs the verifier built from the same tag.
-*/ -}}
-{{- /*
-  The verifier runs from the agent image, so each part of its reference
-  falls back to the agent's own image setting before the chart default. A
-  customer who mirrors the agent image into a private registry, or local kind
-  with its locally built image, then runs the verifier from the same place
-  without configuring it twice. An explicit gateway.authz.image value wins.
-*/ -}}
 {{- define "allodium-dataplane-compute.gateway.authzImageSettings" -}}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) -}}
+{{- $manifestImg := index $images "allodium-agent" | default dict -}}
 {{- $img := ((.Values.gateway | default dict).authz | default dict).image | default dict -}}
 {{- $agent := ((index .Values "allodium-agent") | default dict).image | default dict -}}
-repository: {{ $img.repository | default $agent.repository | default "ghcr.io/allodium-co/dataplane/allodium-agent" | quote }}
-tag: {{ $img.tag | default $agent.tag | default "" | quote }}
-digest: {{ $img.digest | default $agent.digest | default "" | quote }}
+ref: {{ $manifestImg.ref | default "" | quote }}
+repository: {{ $manifestImg.repository | default $img.repository | default $agent.repository | default "ghcr.io/allodium-co/dataplane/allodium-agent" | quote }}
+tag: {{ $manifestImg.tag | default $img.tag | default $agent.tag | default "" | quote }}
+digest: {{ $manifestImg.digest | default $img.digest | default $agent.digest | default "" | quote }}
 pullPolicy: {{ $img.pullPolicy | default $agent.pullPolicy | default "IfNotPresent" | quote }}
 {{- end -}}
 
 {{- define "allodium-dataplane-compute.gateway.authzImage" -}}
 {{- $s := include "allodium-dataplane-compute.gateway.authzImageSettings" . | fromYaml -}}
-{{- if $s.tag -}}
+{{- if $s.ref -}}
+{{- $s.ref -}}
+{{- else if $s.tag -}}
 {{- printf "%s:%s" $s.repository (toString $s.tag) -}}
 {{- else if $s.digest -}}
 {{- if not (regexMatch `^sha256:[a-f0-9]{64}$` $s.digest) -}}
@@ -478,21 +535,23 @@ pullPolicy: {{ $img.pullPolicy | default $agent.pullPolicy | default "IfNotPrese
 {{- end -}}
 {{- end -}}
 
-{{- /*
-  Pull secrets for the gateway and Valkey pods. The verifier follows the
-  agent's image, so a private mirror configured on the agent must come with
-  the agent's pull secret too, or the gateway cannot pull. gateway.imagePullSecrets
-  is added to it, not swapped in: the verifier still pulls the agent image
-  when the Envoy and Valkey images need other credentials, and the kubelet
-  tries every listed secret. Renders nothing when neither is set.
-*/ -}}
 {{- define "allodium-dataplane-compute.gateway.imagePullSecrets" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if gt (len $install) 0 -}}
+{{- with (dig "secrets" "imagePull" "compute" (list) $install) }}
+imagePullSecrets:
+  {{- range . }}
+  - name: {{ . | quote }}
+  {{- end }}
+{{- end }}
+{{- else -}}
 {{- $own := (.Values.gateway | default dict).imagePullSecrets | default list -}}
 {{- $agent := ((index .Values "allodium-agent") | default dict).imagePullSecrets | default list -}}
 {{- with (concat $agent $own | uniq) }}
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
+{{- end -}}
 {{- end -}}
 
 {{- define "allodium-dataplane-compute.gateway.authzPullPolicy" -}}

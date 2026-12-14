@@ -40,7 +40,7 @@ With the agent disabled there are no engines and nothing to agree on.
 */ -}}
 {{- define "allodium-dataplane-compute.polaris.checkCatalogUrl" -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
-{{- if $agent.enabled -}}
+{{- if include "allodium-dataplane-compute.agentEnabled" . -}}
 {{- $got := ($agent.compute | default dict).icebergRestUrl | default "" | toString -}}
 {{- $want := printf "%s/api/catalog" (include "allodium-dataplane-compute.polaris.url" .) -}}
 {{- if ne $got $want -}}

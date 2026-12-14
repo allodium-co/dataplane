@@ -42,6 +42,8 @@ warehouses. A disabled agent contributes no defaults, so its values are read
 defensively.
 */ -}}
 {{- define "allodium-dataplane-compute.storage.checkCredentialMode" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if eq (len $install) 0 -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
 {{- if $agent.enabled -}}
 {{- $polaris := .Values.polaris | default dict -}}
@@ -49,6 +51,7 @@ defensively.
 {{- $agentVended := include "allodium-dataplane-compute.storage.flag" (list $agent.compute "vendedCredentials") -}}
 {{- if ne $polarisVended $agentVended -}}
 {{- fail (printf "allodium-dataplane-compute: polaris.s3.credentialVending (%s) must equal allodium-agent.compute.vendedCredentials (%s). With Polaris in catalog-only mode and warehouses expecting vended credentials, every query fails with \"no credentials are available\"; with Polaris vending and warehouses holding the bucket-wide key, the warehouses silently read files with that key instead of credentials scoped to each table. Set both true (vended, the default; needs STS on the object store) or both false (catalog-only, for stores without STS)." $polarisVended $agentVended) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

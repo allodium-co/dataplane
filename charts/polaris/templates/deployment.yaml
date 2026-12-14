@@ -1,23 +1,43 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $auth := $install.auth | default dict }}
+{{- $obj := $install.objectStore | default dict }}
+{{- $instStorage := $install.storage | default dict }}
+{{- $instSec := $install.secrets | default dict }}
 {{- $oidc := .Values.oidc | default dict }}
+{{- $oidcEnabled := ternary true ($oidc.enabled | default false) $hasInstall }}
+{{- $oidcIssuer := ternary ($auth.issuerUrl | default "") ($oidc.issuer | default "") $hasInstall }}
+{{- $oidcAudience := ternary ($auth.audience | default "") ($oidc.audience | default "") $hasInstall }}
+{{- $oidcJwksUri := ternary ($auth.jwksUri | default "") ($oidc.jwksUri | default "") $hasInstall }}
 {{- $oidcCA := $oidc.caSecretRef | default dict }}
+{{- $oidcCAName := ternary ($auth.jwksCaSecretName | default "") ($oidcCA.name | default "") $hasInstall }}
+{{- $oidcCAKey := ternary ($auth.jwksCaSecretKey | default "ca.crt") ($oidcCA.key | default "ca.crt") $hasInstall }}
+{{- $s3Region := ternary ($obj.region | default "us-east-1") (.Values.s3.region | default "us-east-1") $hasInstall }}
+{{- $s3CredSecret := ternary ($obj.credentialsSecret | default "") (.Values.s3.credentialsSecret.name | default "") $hasInstall }}
+{{- $s3Checksum := toString (ternary ($obj.credentialsChecksum | default "") ((.Values.s3 | default dict).credentialsChecksum | default "") $hasInstall) }}
+{{- $persistType := ternary "relational-jdbc" .Values.persistence.type $hasInstall }}
+{{- $pgHost := ternary ($instStorage.postgresHost | default "") (.Values.persistence.postgres.host | default "") $hasInstall }}
+{{- $pgSecret := ternary ($instSec.polarisDb | default "") (.Values.persistence.postgres.passwordSecret | default "") $hasInstall }}
+{{- $waitPgEnabled := ternary true .Values.waitForPostgres.enabled $hasInstall }}
+{{- $waitPgHost := ternary ($instStorage.postgresHost | default "") (.Values.waitForPostgres.host | default "") $hasInstall }}
 {{- /* Where the jwksUri CA bundle is mounted; a directory, see the volume. */}}
 {{- $oidcCADir := "/etc/polaris/oidc-ca" }}
-{{- if $oidc.enabled }}
+{{- if $oidcEnabled }}
 {{- /*
   Fail the render, not the pod: with any of these missing Polaris either
   refuses to start or accepts tokens it should not.
 */}}
-{{- if not $oidc.issuer }}
+{{- if not $oidcIssuer }}
 {{- fail "polaris: oidc.enabled is true but oidc.issuer is empty. Set it to the exact iss claim of the tenant's access tokens." }}
 {{- end }}
-{{- $issuerURL := urlParse $oidc.issuer }}
+{{- $issuerURL := urlParse $oidcIssuer }}
 {{- if or (not $issuerURL.scheme) (not $issuerURL.host) }}
-{{- fail (printf "polaris: oidc.issuer %q is not an absolute URL. Polaris uses the issuer as its OIDC server URL, so it must look like https://idp.example.com/realms/acme." $oidc.issuer) }}
+{{- fail (printf "polaris: oidc.issuer %q is not an absolute URL. Polaris uses the issuer as its OIDC server URL, so it must look like https://idp.example.com/realms/acme." $oidcIssuer) }}
 {{- end }}
-{{- if not $oidc.audience }}
+{{- if not $oidcAudience }}
 {{- fail "polaris: oidc.enabled is true but oidc.audience is empty. Set it to the data-plane audience the tenant's access tokens carry; without it Polaris would accept tokens minted for any service." }}
 {{- end }}
-{{- if not $oidc.jwksUri }}
+{{- if not $oidcJwksUri }}
 {{- fail "polaris: oidc.enabled is true but oidc.jwksUri is empty. Set it to the https URL of the issuer's key set." }}
 {{- end }}
 {{- /*
@@ -25,8 +45,8 @@
   start with "http" as relative to the issuer, so HTTPS:// would silently
   point somewhere else.
 */}}
-{{- if or (not (hasPrefix "https://" $oidc.jwksUri)) (not (urlParse $oidc.jwksUri).host) }}
-{{- fail (printf "polaris: oidc.jwksUri %q must be an https:// URL with a host. The key set decides which tokens Polaris trusts, so it is never fetched over plaintext." $oidc.jwksUri) }}
+{{- if or (not (hasPrefix "https://" $oidcJwksUri)) (not (urlParse $oidcJwksUri).host) }}
+{{- fail (printf "polaris: oidc.jwksUri %q must be an https:// URL with a host. The key set decides which tokens Polaris trusts, so it is never fetched over plaintext." $oidcJwksUri) }}
 {{- end }}
 {{- end }}
 {{- /*
@@ -47,7 +67,6 @@
   generates it, rolls Polaris onto a rotated key. Never the key itself, and
   the message does not echo what it rejected.
 */}}
-{{- $s3Checksum := toString ((.Values.s3 | default dict).credentialsChecksum | default "") }}
 {{- if and $s3Checksum (not (regexMatch "^[0-9a-f]{64}$" $s3Checksum)) }}
 {{- fail "polaris: s3.credentialsChecksum must be the lowercase hex SHA-256 of the object-store credentials (64 characters 0-9a-f), never a credential itself." }}
 {{- end }}
@@ -91,14 +110,14 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or .Values.waitForPostgres.enabled (eq .Values.persistence.type "relational-jdbc") }}
+      {{- if or $waitPgEnabled (eq $persistType "relational-jdbc") }}
       initContainers:
-        {{- if .Values.waitForPostgres.enabled }}
+        {{- if $waitPgEnabled }}
         - name: wait-for-postgres
-          image: {{ .Values.waitForPostgres.image | quote }}
-          command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
+          image: {{ include "polaris.waitForPostgresImage" . | quote }}
+          command: ['sh', '-c', 'until nc -z {{ $waitPgHost }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
         {{- end }}
-        {{- if eq .Values.persistence.type "relational-jdbc" }}
+        {{- if eq $persistType "relational-jdbc" }}
         - name: wait-for-schema
           image: {{ include "polaris.postgresClientImage" . | quote }}
           imagePullPolicy: {{ .Values.persistence.postgres.clientImage.pullPolicy }}
@@ -112,18 +131,18 @@ spec:
               done
           env:
             - name: PGHOST
-              value: {{ .Values.persistence.postgres.host | quote }}
+              value: {{ $pgHost | quote }}
             - name: PGPORT
               value: {{ .Values.persistence.postgres.port | quote }}
             - name: PGDATABASE
               value: {{ .Values.persistence.postgres.database | quote }}
             - name: PGUSER
               value: {{ .Values.persistence.postgres.username | quote }}
-            {{- if .Values.persistence.postgres.passwordSecret }}
+            {{- if $pgSecret }}
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  name: {{ $pgSecret }}
                   key: password
             {{- else }}
             - name: PGPASSWORD
@@ -161,40 +180,40 @@ spec:
               value: "true"
             # Object-store credentials used for credential vending.
             - name: AWS_REGION
-              value: {{ .Values.s3.region | quote }}
+              value: {{ $s3Region | quote }}
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "s3.credentialsSecret.name must name the object-store credentials Secret" .Values.s3.credentialsSecret.name }}
+                  name: {{ required "s3.credentialsSecret.name must name the object-store credentials Secret" $s3CredSecret }}
                   key: {{ .Values.s3.credentialsSecret.accessKeyKey }}
             - name: AWS_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.s3.credentialsSecret.name }}
+                  name: {{ $s3CredSecret }}
                   key: {{ .Values.s3.credentialsSecret.secretKeyKey }}
             - name: AWS_EC2_METADATA_DISABLED
               value: "true"
-            {{- if eq .Values.persistence.type "relational-jdbc" }}
+            {{- if eq $persistType "relational-jdbc" }}
             - name: POLARIS_PERSISTENCE_TYPE
               value: "relational-jdbc"
             - name: QUARKUS_DATASOURCE_DB_KIND
               value: "postgresql"
             - name: QUARKUS_DATASOURCE_JDBC_URL
-              value: {{ printf "jdbc:postgresql://%s:%v/%s" .Values.persistence.postgres.host .Values.persistence.postgres.port .Values.persistence.postgres.database | quote }}
+              value: {{ printf "jdbc:postgresql://%s:%v/%s" $pgHost .Values.persistence.postgres.port .Values.persistence.postgres.database | quote }}
             - name: QUARKUS_DATASOURCE_USERNAME
               value: {{ .Values.persistence.postgres.username | quote }}
-            {{- if .Values.persistence.postgres.passwordSecret }}
+            {{- if $pgSecret }}
             - name: QUARKUS_DATASOURCE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  name: {{ $pgSecret }}
                   key: password
             {{- else }}
             - name: QUARKUS_DATASOURCE_PASSWORD
               value: {{ .Values.persistence.postgres.password | quote }}
             {{- end }}
             {{- end }}
-            {{- if $oidc.enabled }}
+            {{- if $oidcEnabled }}
             # Mixed authentication: a Polaris-issued token (Trino, Spark, the
             # bootstrap jobs) is verified first; a bearer token Polaris did not
             # issue falls through to Quarkus OIDC below. Set as the global
@@ -213,17 +232,17 @@ spec:
             # follows a jwks_uri published in the issuer's metadata. Quarkus
             # still requires a base URL; nothing is fetched from it.
             - name: QUARKUS_OIDC_AUTH_SERVER_URL
-              value: {{ $oidc.issuer | quote }}
+              value: {{ $oidcIssuer | quote }}
             - name: QUARKUS_OIDC_DISCOVERY_ENABLED
               value: "false"
             - name: QUARKUS_OIDC_JWKS_PATH
-              value: {{ $oidc.jwksUri | quote }}
+              value: {{ $oidcJwksUri | quote }}
             # Without discovery there is no metadata issuer, so iss is only
             # checked because it is pinned here.
             - name: QUARKUS_OIDC_TOKEN_ISSUER
-              value: {{ $oidc.issuer | quote }}
+              value: {{ $oidcIssuer | quote }}
             - name: QUARKUS_OIDC_TOKEN_AUDIENCE
-              value: {{ $oidc.audience | quote }}
+              value: {{ $oidcAudience | quote }}
             # The gateway has already checked the DPoP proof and forwards the
             # token as Bearer, so the authorization scheme stays at its Bearer
             # default and token.token-type stays unset: either would reject
@@ -288,7 +307,7 @@ spec:
               value: "^.*$"
             - name: POLARIS_OIDC_PRINCIPAL_ROLES_MAPPER_MAPPINGS_0__REPLACEMENT
               value: "PRINCIPAL_ROLE:$0"
-            {{- if $oidcCA.name }}
+            {{- if $oidcCAName }}
             # A named Quarkus TLS configuration used only by the OIDC client,
             # trusting exclusively the mounted private CA for the in-cluster
             # issuer's jwksUri fetch with no system-CA fallback. Hostname
@@ -296,7 +315,7 @@ spec:
             - name: QUARKUS_OIDC_TLS_TLS_CONFIGURATION_NAME
               value: "oidc"
             - name: QUARKUS_TLS_OIDC_TRUST_STORE_PEM_CERTS
-              value: {{ printf "%s/%s" $oidcCADir ($oidcCA.key | default "ca.crt") | quote }}
+              value: {{ printf "%s/%s" $oidcCADir $oidcCAKey | quote }}
             - name: QUARKUS_TLS_OIDC_HOSTNAME_VERIFICATION_ALGORITHM
               value: "HTTPS"
             {{- end }}
@@ -329,7 +348,7 @@ spec:
             - name: config
               mountPath: /deployments/config
               readOnly: true
-          {{- if and $oidc.enabled $oidcCA.name }}
+          {{- if and $oidcEnabled $oidcCAName }}
             - name: oidc-ca
               mountPath: {{ $oidcCADir }}
               readOnly: true
@@ -338,15 +357,15 @@ spec:
         - name: config
           configMap:
             name: {{ include "polaris.fullname" . }}-config
-      {{- if and $oidc.enabled $oidcCA.name }}
+      {{- if and $oidcEnabled $oidcCAName }}
         # Only the configured key is projected, so nothing else in that
         # Secret reaches the pod. A directory mount with items rather than
         # subPath, so the file on disk follows a rotated CA (Polaris reads
         # it at start-up; the next restart picks it up).
         - name: oidc-ca
           secret:
-            secretName: {{ $oidcCA.name }}
+            secretName: {{ $oidcCAName }}
             items:
-              - key: {{ $oidcCA.key | default "ca.crt" }}
-                path: {{ $oidcCA.key | default "ca.crt" }}
+              - key: {{ $oidcCAKey }}
+                path: {{ $oidcCAKey }}
       {{- end }}

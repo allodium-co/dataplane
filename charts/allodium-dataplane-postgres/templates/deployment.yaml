@@ -1,3 +1,8 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $adminSecret := ternary (($install.secrets | default dict).postgresAdmin | default "") (.Values.database.adminPasswordSecret | default "") $hasInstall }}
+{{- $storageClass := ternary (($install.storage | default dict).className | default "") (.Values.persistence.storageClassName | default "") $hasInstall }}
+{{- $storageSize := ternary (($install.storage | default dict).postgresSize | default .Values.persistence.size) .Values.persistence.size $hasInstall }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -31,7 +36,7 @@ spec:
         - name: POSTGRES_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: {{ .Values.database.adminPasswordSecret }}
+              name: {{ $adminSecret | quote }}
               key: password
         ports:
         - containerPort: 5432
@@ -58,9 +63,9 @@ spec:
       name: postgres-storage
     spec:
       accessModes: ["ReadWriteOnce"]
-      {{- if .Values.persistence.storageClassName }}
-      storageClassName: {{ .Values.persistence.storageClassName }}
+      {{- if $storageClass }}
+      storageClassName: {{ $storageClass | quote }}
       {{- end }}
       resources:
         requests:
-          storage: {{ .Values.persistence.size }}
+          storage: {{ $storageSize | quote }}

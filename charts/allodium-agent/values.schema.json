@@ -1,0 +1,481 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "install": { "$ref": "#/definitions/installConfig" },
+    "images": { "$ref": "#/definitions/imagesConfig" },
+    "global": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "install": { "$ref": "#/definitions/installConfig" },
+        "images": { "$ref": "#/definitions/imagesConfig" }
+      }
+    }
+  },
+  "definitions": {
+    "k8sName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)$"
+    },
+    "requiredK8sName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "k8sLabel": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^(|[a-z0-9]([-a-z0-9]*[a-z0-9])?)$"
+    },
+    "requiredK8sLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "dnsDomain": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^(|[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+)$"
+    },
+    "origin": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^(|https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?)$"
+    },
+    "httpUrl": {
+      "type": "string",
+      "maxLength": 2048,
+      "pattern": "^(|https?://[^\\s\"'{}\\r\\n$;|`\\\\<>()]+)$"
+    },
+    "hostPort": {
+      "type": "string",
+      "maxLength": 512,
+      "pattern": "^(|(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?)(:[0-9]{1,5})?)$"
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^(|[0-9a-f]{64})$"
+    },
+    "secretKey": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^(|[A-Za-z0-9._-]+)$"
+    },
+    "envName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+    },
+    "quantity": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^(|[0-9]+(\\.[0-9]+)?(m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?)$"
+    },
+    "secretKeyRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/definitions/k8sName" },
+        "key": { "$ref": "#/definitions/secretKey" }
+      }
+    },
+    "imageSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ref": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^(|[^\\s\"'{}\\r\\n]+)$"
+        },
+        "repository": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^(|[^\\s\"'{}\\r\\n]+)$"
+        },
+        "tag": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^(|[^\\s\"'{}\\r\\n]+)$"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^(|sha256:[0-9a-f]{64})$"
+        }
+      }
+    },
+    "imagesConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "issuer": { "$ref": "#/definitions/imageSpec" },
+        "valkey": { "$ref": "#/definitions/imageSpec" },
+        "postgres": { "$ref": "#/definitions/imageSpec" },
+        "query-log": { "$ref": "#/definitions/imageSpec" },
+        "allodium-agent": { "$ref": "#/definitions/imageSpec" },
+        "spark-connect": { "$ref": "#/definitions/imageSpec" },
+        "marimo": { "$ref": "#/definitions/imageSpec" },
+        "trino": { "$ref": "#/definitions/imageSpec" },
+        "trino-opa": { "$ref": "#/definitions/imageSpec" },
+        "polaris": { "$ref": "#/definitions/imageSpec" },
+        "polaris-admin-tool": { "$ref": "#/definitions/imageSpec" },
+        "envoy": { "$ref": "#/definitions/imageSpec" },
+        "otel-collector": { "$ref": "#/definitions/imageSpec" },
+        "busybox": { "$ref": "#/definitions/imageSpec" },
+        "alpine-curl": { "$ref": "#/definitions/imageSpec" }
+      }
+    },
+    "installConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "namespaces", "serviceAccounts"],
+      "properties": {
+        "schemaVersion": { "type": "integer", "minimum": 1 },
+        "enabled": { "type": "boolean" },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]*$"
+        },
+        "agentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]*$"
+        },
+        "domain": { "$ref": "#/definitions/dnsDomain" },
+        "toolsDomain": { "$ref": "#/definitions/dnsDomain" },
+        "workspaceOrigin": { "$ref": "#/definitions/origin" },
+        "controlPlane": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "$ref": "#/definitions/hostPort" },
+            "tls": { "type": "boolean" },
+            "caSecretRef": { "$ref": "#/definitions/secretKeyRef" }
+          }
+        },
+        "namespaces": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["issuer", "storage", "compute", "ingressController"],
+          "properties": {
+            "issuer": { "$ref": "#/definitions/requiredK8sLabel" },
+            "storage": { "$ref": "#/definitions/requiredK8sLabel" },
+            "compute": { "$ref": "#/definitions/requiredK8sLabel" },
+            "ingressController": { "$ref": "#/definitions/requiredK8sLabel" }
+          }
+        },
+        "storage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "className": { "$ref": "#/definitions/k8sName" },
+            "postgresSize": { "$ref": "#/definitions/quantity" },
+            "postgresHost": { "$ref": "#/definitions/dnsDomain" },
+            "queryHistoryRetentionMonths": { "type": "integer", "minimum": 0, "maximum": 120 }
+          }
+        },
+        "objectStore": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "endpoint": { "$ref": "#/definitions/httpUrl" },
+            "region": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9._-]*$"
+            },
+            "warehouse": {
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^(|s3://[^\\s\"'{}\\r\\n]+)$"
+            },
+            "credentialMode": { "type": "string", "enum": ["", "vended", "catalog_only"] },
+            "stsEndpoint": { "$ref": "#/definitions/httpUrl" },
+            "roleArn": {
+              "type": "string",
+              "maxLength": 512,
+              "pattern": "^(|[^\\s\"'{}\\r\\n]+)$"
+            },
+            "credentialsSecret": { "$ref": "#/definitions/k8sName" },
+            "credentialsChecksum": { "$ref": "#/definitions/sha256Hex" }
+          }
+        },
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "issuerUrl": { "$ref": "#/definitions/httpUrl" },
+            "jwksUri": { "$ref": "#/definitions/httpUrl" },
+            "tokenUrl": { "$ref": "#/definitions/httpUrl" },
+            "audience": {
+              "type": "string",
+              "maxLength": 256,
+              "pattern": "^(|[^\\s\"'{}\\r\\n]+)$"
+            },
+            "requireAuth": { "type": "boolean" },
+            "jwksCaSecretName": { "$ref": "#/definitions/k8sName" },
+            "jwksCaSecretKey": { "$ref": "#/definitions/secretKey" }
+          }
+        },
+        "catalog": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "adminGroup": {
+              "type": "string",
+              "maxLength": 64,
+              "pattern": "^(|[A-Za-z0-9][A-Za-z0-9._-]{0,63})$"
+            },
+            "dropWithPurge": { "type": "boolean" }
+          }
+        },
+        "spark": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "credentialsSecret": { "$ref": "#/definitions/k8sName" },
+            "retiredKeySecret": { "$ref": "#/definitions/k8sName" },
+            "executorPriorityClass": { "$ref": "#/definitions/k8sName" },
+            "executorQuota": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pods": { "type": "integer", "minimum": 0 },
+                "cpu": { "$ref": "#/definitions/quantity" },
+                "memory": { "$ref": "#/definitions/quantity" }
+              }
+            }
+          }
+        },
+        "issuer": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "idpMappingConfigMap": { "$ref": "#/definitions/k8sName" },
+            "idpMappingHash": { "$ref": "#/definitions/sha256Hex" },
+            "serviceAccounts": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "patternProperties": {
+                "^svc-[a-z0-9][a-z0-9-]{0,60}$": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "expiresAt": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^(|[^\\s\"'{}\\r\\n]+)$"
+                    }
+                  }
+                }
+              }
+            },
+            "signingKey": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "existingSecret": { "$ref": "#/definitions/k8sName" },
+                "rotation": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "enabled": { "type": "boolean" },
+                    "schedule": {
+                      "type": "string",
+                      "maxLength": 64,
+                      "pattern": "^[^\"'{}\\r\\n]*$"
+                    },
+                    "maxKeyAge": {
+                      "type": "string",
+                      "maxLength": 32,
+                      "pattern": "^(|([0-9]+(h|m|s))+)$"
+                    },
+                    "publishWait": {
+                      "type": "string",
+                      "maxLength": 32,
+                      "pattern": "^(|([0-9]+(h|m|s))+)$"
+                    },
+                    "retireWait": {
+                      "type": "string",
+                      "maxLength": 32,
+                      "pattern": "^(|([0-9]+(h|m|s))+)$"
+                    }
+                  }
+                }
+              }
+            },
+            "idp": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "properties": {
+                "issuer": { "$ref": "#/definitions/httpUrl" },
+                "clientId": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "pattern": "^[^\\r\\n\"'{}]*$"
+                },
+                "clientSecretRef": { "$ref": "#/definitions/secretKeyRef" },
+                "caBundle": { "type": "string" },
+                "preset": { "type": "string", "enum": ["", "generic", "entra", "okta", "google"] },
+                "hostedDomain": { "$ref": "#/definitions/dnsDomain" },
+                "subjectClaim": {
+                  "type": "string",
+                  "maxLength": 128,
+                  "pattern": "^[^\\s\"'{}\\r\\n]*$"
+                },
+                "usernameClaim": {
+                  "type": "string",
+                  "maxLength": 128,
+                  "pattern": "^[^\\s\"'{}\\r\\n]*$"
+                },
+                "groupsClaim": {
+                  "type": "string",
+                  "maxLength": 128,
+                  "pattern": "^[^\\s\"'{}\\r\\n]*$"
+                },
+                "scopes": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^[^\"'{}\\r\\n]*$"
+                },
+                "egressProxyUrl": { "$ref": "#/definitions/httpUrl" }
+              }
+            }
+          }
+        },
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "trustedProxyHops": { "type": "integer", "minimum": 0, "maximum": 10 },
+            "allowUnenforcedNetworkPolicy": { "type": "boolean" },
+            "tls": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "secretName": { "$ref": "#/definitions/k8sName" },
+                "toolsSecretName": { "$ref": "#/definitions/k8sName" },
+                "certManager": {
+                  "type": ["object", "null"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "issuerKind": { "type": "string", "enum": ["", "Issuer", "ClusterIssuer"] },
+                    "issuerName": { "$ref": "#/definitions/k8sName" }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tools": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "gatewayAddress": { "$ref": "#/definitions/hostPort" },
+            "gatewayCAConfigMap": { "$ref": "#/definitions/k8sName" }
+          }
+        },
+        "queryLog": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "collector": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "extraExporters": { "type": ["object", "null"] },
+                "extraEnv": {
+                  "type": ["array", "null"],
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "secretName", "secretKey"],
+                    "properties": {
+                      "name": { "$ref": "#/definitions/envName" },
+                      "secretName": { "$ref": "#/definitions/k8sName" },
+                      "secretKey": { "$ref": "#/definitions/secretKey" }
+                    }
+                  }
+                },
+                "queueSize": { "$ref": "#/definitions/quantity" },
+                "queueMaxBytes": { "type": "integer", "minimum": 0 },
+                "storageClassName": { "$ref": "#/definitions/k8sName" }
+              }
+            }
+          }
+        },
+        "secrets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "postgresAdmin": { "$ref": "#/definitions/k8sName" },
+            "polarisDb": { "$ref": "#/definitions/k8sName" },
+            "queryLogWriter": { "$ref": "#/definitions/k8sName" },
+            "queryLogReader": { "$ref": "#/definitions/k8sName" },
+            "queryLogMaintainer": { "$ref": "#/definitions/k8sName" },
+            "accessRulesVerifier": { "$ref": "#/definitions/k8sName" },
+            "imagePull": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "issuer": { "type": ["array", "null"], "items": { "$ref": "#/definitions/k8sName" } },
+                "storage": { "type": ["array", "null"], "items": { "$ref": "#/definitions/k8sName" } },
+                "compute": { "type": ["array", "null"], "items": { "$ref": "#/definitions/k8sName" } }
+              }
+            }
+          }
+        },
+        "serviceAccounts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "issuer",
+            "issuerKeyInit",
+            "issuerKeyRotator",
+            "issuerJwksTlsInit",
+            "issuerValkeyInit",
+            "issuerServiceAccountsInit",
+            "postgresRoleSecrets",
+            "agent",
+            "gateway",
+            "gatewayMaskSaltInit",
+            "gatewayValkeyInit",
+            "polarisBootstrap",
+            "polarisCredsInit",
+            "trinoInternalInit",
+            "trinoWarehouse",
+            "sparkDriver",
+            "sparkExecutor"
+          ],
+          "properties": {
+            "issuer": { "$ref": "#/definitions/requiredK8sName" },
+            "issuerKeyInit": { "$ref": "#/definitions/k8sName" },
+            "issuerKeyRotator": { "$ref": "#/definitions/k8sName" },
+            "issuerJwksTlsInit": { "$ref": "#/definitions/requiredK8sName" },
+            "issuerValkeyInit": { "$ref": "#/definitions/requiredK8sName" },
+            "issuerServiceAccountsInit": { "$ref": "#/definitions/requiredK8sName" },
+            "postgresRoleSecrets": { "$ref": "#/definitions/requiredK8sName" },
+            "agent": { "$ref": "#/definitions/requiredK8sName" },
+            "gateway": { "$ref": "#/definitions/requiredK8sName" },
+            "gatewayMaskSaltInit": { "$ref": "#/definitions/requiredK8sName" },
+            "gatewayValkeyInit": { "$ref": "#/definitions/requiredK8sName" },
+            "polarisBootstrap": { "$ref": "#/definitions/requiredK8sName" },
+            "polarisCredsInit": { "$ref": "#/definitions/requiredK8sName" },
+            "trinoInternalInit": { "$ref": "#/definitions/requiredK8sName" },
+            "trinoWarehouse": { "$ref": "#/definitions/requiredK8sName" },
+            "sparkDriver": { "$ref": "#/definitions/requiredK8sName" },
+            "sparkExecutor": { "$ref": "#/definitions/requiredK8sName" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"go.yaml.in/yaml/v3"
@@ -93,13 +94,17 @@ func (f *chartFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 }
 
 type renderFlags struct {
-	valuesFile   string
-	namespaceMap string
-	kubeVersion  string
+	valuesFile        string
+	installConfigFile string
+	imageRegistry     string
+	namespaceMap      string
+	kubeVersion       string
 }
 
 func (f *renderFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
-	fs.StringVar(&f.valuesFile, "values-file", getenv("VERIFIER_VALUES_FILE"), "path to YAML values file")
+	fs.StringVar(&f.valuesFile, "values-file", "", "path to YAML values file")
+	fs.StringVar(&f.installConfigFile, "install-config-file", "", "path to install.json file")
+	fs.StringVar(&f.imageRegistry, "image-registry", getenv("VERIFIER_IMAGE_REGISTRY"), "first-party image registry override")
 	fs.StringVar(&f.namespaceMap, "namespace-map", getenv("VERIFIER_NAMESPACE_MAP"), "comma-separated src=dst namespace mappings")
 	fs.StringVar(&f.kubeVersion, "kube-version", "", "static Kubernetes version for chart rendering")
 }
@@ -158,6 +163,7 @@ type daemonFlags struct {
 	updatePolicy        string
 	platformNamespaces  string
 	allowListName       string
+	installConfigName   string
 	extraAllowedDigests string
 	pollInterval        time.Duration
 	metricsAddr         string
@@ -179,6 +185,7 @@ func parseDaemonFlags(args []string, getenv func(string) string, stderr io.Write
 	fs.StringVar(&f.updatePolicy, "update-policy", envOr(getenv, "VERIFIER_UPDATE_POLICY", string(UpdatePolicyManual)), "release update policy (manual|approve|security-auto|auto)")
 	fs.StringVar(&f.platformNamespaces, "platform-namespaces", getenv("VERIFIER_PLATFORM_NAMESPACES"), "comma-separated platform namespaces for pod drift scanning")
 	fs.StringVar(&f.allowListName, "allowlist-name", getenv("VERIFIER_ALLOWLIST_NAME"), "ImageAllowList resource name in verifier namespace holding the image digest allow-list")
+	fs.StringVar(&f.installConfigName, "install-config-name", envOr(getenv, "VERIFIER_INSTALL_CONFIG_NAME", installconfig.ConfigMapName), "ConfigMap name in verifier namespace holding install facts")
 	fs.StringVar(&f.extraAllowedDigests, "extra-allowed-digests", getenv("VERIFIER_EXTRA_ALLOWED_DIGESTS"), "comma-separated extra allowed sha256 image digests")
 	fs.DurationVar(&f.pollInterval, "poll-interval", envDuration(getenv, "VERIFIER_POLL_INTERVAL", defaultPollInterval), "feed poll interval")
 	fs.StringVar(&f.metricsAddr, "metrics-addr", envOr(getenv, "VERIFIER_METRICS_ADDR", defaultMetricsAddr), "HTTP listen address for /metrics, /healthz, /readyz")
@@ -244,6 +251,9 @@ func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 		return nil, err
 	}
 	wireDaemonConfig(&cfg, k8sClient, f, policy, platformNS, extraDigests, gateCfg)
+	if err := wireDaemonInstallConfig(&cfg, k8sClient, f.namespace, f.installConfigName); err != nil {
+		return nil, err
+	}
 	store := NewK8sReleaseStore(k8sClient, f.namespace)
 	cluster := NewK8sClusterReader(k8sClient)
 	events := NewK8sEventRecorder(k8sClient, f.namespace, f.podName, nil)
@@ -410,6 +420,15 @@ func openOptionalChartSource(f chartFlags, feedRepo releasetrust.Repository) (Ch
 		return nil, nil
 	}
 	return openChartSource(f, feedRepo)
+}
+
+func wireDaemonInstallConfig(cfg *Config, k8sClient *k8sclient.Client, namespace, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("install-config-name must not be empty")
+	}
+	cfg.InstallConfig = installconfig.NewK8sReader(k8sClient, namespace, name)
+	return nil
 }
 
 func wireDaemonAllowList(
@@ -619,13 +638,15 @@ func runDiffCommand(ctx context.Context, args []string, getenv func(string) stri
 	var cf chartFlags
 	var rf renderFlags
 	var kf k8sFlags
-	var output string
+	var namespace, installConfigName, output string
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ff.bind(fs, getenv)
 	cf.bind(fs, getenv)
 	rf.bind(fs, getenv)
 	kf.bind(fs, getenv)
+	fs.StringVar(&namespace, "namespace", envOr(getenv, "VERIFIER_NAMESPACE", defaultNamespace), "namespace containing install-config ConfigMap")
+	fs.StringVar(&installConfigName, "install-config-name", envOr(getenv, "VERIFIER_INSTALL_CONFIG_NAME", installconfig.ConfigMapName), "ConfigMap name in namespace holding install facts")
 	fs.StringVar(&output, "output", "text", "output format (text|json)")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -634,19 +655,51 @@ func runDiffCommand(ctx context.Context, args []string, getenv func(string) stri
 		_, _ = fmt.Fprintf(stderr, "release-verifier diff: unsupported output %q\n", output)
 		return 2
 	}
-	objects, code := verifyAndRenderForCLI(ctx, "diff", ff, cf, rf, stderr)
-	if code != 0 {
-		return code
-	}
-	return executeDiff(ctx, kf, objects, output, stdout, stderr)
+	return executeDiffCommand(ctx, ff, cf, rf, kf, namespace, installConfigName, output, stdout, stderr)
 }
 
-func executeDiff(ctx context.Context, kf k8sFlags, objects []RenderedObject, output string, stdout, stderr io.Writer) int {
+func executeDiffCommand(
+	ctx context.Context,
+	ff feedFlags,
+	cf chartFlags,
+	rf renderFlags,
+	kf k8sFlags,
+	namespace, installConfigName, output string,
+	stdout, stderr io.Writer,
+) int {
 	client, err := buildK8sClient(kf)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "release-verifier diff: %v\n", err)
 		return 1
 	}
+	ic, err := loadDiffInstallConfig(ctx, client, namespace, installConfigName, rf.installConfigFile)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "release-verifier diff: %v\n", err)
+		return 1
+	}
+	objects, code := verifyAndRenderWithConfig(ctx, "diff", ff, cf, rf, ic, stderr)
+	if code != 0 {
+		return code
+	}
+	return runDiffWithClient(ctx, client, objects, output, stdout, stderr)
+}
+
+func loadDiffInstallConfig(ctx context.Context, client *k8sclient.Client, namespace, cmName, filePath string) (*installconfig.Config, error) {
+	if strings.TrimSpace(filePath) != "" {
+		return nil, nil
+	}
+	cmName = strings.TrimSpace(cmName)
+	if cmName == "" {
+		return nil, errors.New("install-config-name or install-config-file is required")
+	}
+	ic, err := installconfig.NewK8sReader(client, namespace, cmName).Read(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &ic, nil
+}
+
+func runDiffWithClient(ctx context.Context, client *k8sclient.Client, objects []RenderedObject, output string, stdout, stderr io.Writer) int {
 	diff, err := DiffObjects(ctx, NewK8sClusterReader(client), objects, DiffOptions{})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "release-verifier diff: %v\n", err)
@@ -882,6 +935,18 @@ func verifyAndRenderForCLI(
 	rf renderFlags,
 	stderr io.Writer,
 ) ([]RenderedObject, int) {
+	return verifyAndRenderWithConfig(ctx, cmd, ff, cf, rf, nil, stderr)
+}
+
+func verifyAndRenderWithConfig(
+	ctx context.Context,
+	cmd string,
+	ff feedFlags,
+	cf chartFlags,
+	rf renderFlags,
+	overrideConfig *installconfig.Config,
+	stderr io.Writer,
+) ([]RenderedObject, int) {
 	repo, cfg, err := loadFeedConfig(ff)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "release-verifier %s: %v\n", cmd, err)
@@ -891,6 +956,9 @@ func verifyAndRenderForCLI(
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "release-verifier %s: %v\n", cmd, err)
 		return nil, 2
+	}
+	if overrideConfig != nil {
+		renderOpts.InstallConfig = overrideConfig
 	}
 	charts, err := openChartSource(cf, repo)
 	if err != nil {
@@ -998,6 +1066,10 @@ func buildRenderOptions(f renderFlags) (RenderOptions, error) {
 	if err != nil {
 		return RenderOptions{}, err
 	}
+	ic, err := loadOptionalInstallConfigFile(f.installConfigFile)
+	if err != nil {
+		return RenderOptions{}, err
+	}
 	nsMap, err := parseNamespaceMap(f.namespaceMap)
 	if err != nil {
 		return RenderOptions{}, err
@@ -1008,9 +1080,22 @@ func buildRenderOptions(f renderFlags) (RenderOptions, error) {
 	return RenderOptions{
 		DefaultValues:   defaults,
 		ComponentValues: compVals,
+		InstallConfig:   ic,
+		ImageRegistry:   f.imageRegistry,
 		NamespaceMap:    nsMap,
 		KubeVersion:     f.kubeVersion,
 	}, nil
+}
+
+func loadOptionalInstallConfigFile(path string) (*installconfig.Config, error) {
+	if path == "" {
+		return nil, nil
+	}
+	ic, err := installconfig.LoadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return &ic, nil
 }
 
 func loadValuesFile(path string) (map[string]any, map[string]map[string]any, error) {

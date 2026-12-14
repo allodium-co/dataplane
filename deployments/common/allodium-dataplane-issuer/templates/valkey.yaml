@@ -1,9 +1,13 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- $valkey := .Values.valkey | default dict }}
+{{- $valkeyImage := include "allodium-dataplane-issuer.valkeyImage" . }}
 {{- $tlsSecret := "issuer-valkey-tls-cert" }}
 {{- $passwordDir := "/etc/valkey-password" }}
 {{- $confDir := "/run/valkey" }}
 {{- $tlsDir := "/etc/valkey-tls" }}
 {{- $persistence := $valkey.persistence | default dict }}
+{{- $storageClass := ternary (($install.storage | default dict).className | default "") ($persistence.storageClassName | default "") $hasInstall | toString | trim }}
 {{- $persistEnabled := true }}
 {{- if hasKey $persistence "enabled" }}
 {{- $persistEnabled = $persistence.enabled }}
@@ -22,7 +26,7 @@ metadata:
 spec:
   accessModes:
     - ReadWriteOnce
-  {{- with ($persistence.storageClassName | default "" | toString | trim) }}
+  {{- with $storageClass }}
   storageClassName: {{ . | quote }}
   {{- end }}
   resources:
@@ -69,7 +73,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: valkey-config
-          image: {{ $valkey.image | quote }}
+          image: {{ $valkeyImage | quote }}
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -111,7 +115,7 @@ spec:
               mountPath: {{ $confDir }}
       containers:
         - name: valkey
-          image: {{ $valkey.image | quote }}
+          image: {{ $valkeyImage | quote }}
           imagePullPolicy: IfNotPresent
           command: ["valkey-server", {{ printf "%s/valkey.conf" $confDir | quote }}]
           args:

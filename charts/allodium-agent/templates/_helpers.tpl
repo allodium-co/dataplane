@@ -54,7 +54,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{- define "agent.serviceAccountName" -}}
-{{- ((.Values.serviceAccount | default dict).name | default "allodium-agent") }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- dig "serviceAccounts" "agent" "" $install | default ((.Values.serviceAccount | default dict).name | default "allodium-agent") }}
 {{- end }}
 
 {{- /*
@@ -87,8 +88,43 @@ rather than every session that asks for the tool.
 Renders nothing; deployment.yaml includes it so every render of the agent
 runs it.
 */ -}}
+{{- define "agent.toolsJson" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $tools := deepCopy (.Values.tools | default dict) -}}
+{{- if $hasInstall -}}
+{{- $storageClass := dig "storage" "className" "" $install -}}
+{{- if $storageClass -}}
+{{- $_ := set $tools "storageClassName" $storageClass -}}
+{{- end -}}
+{{- $kernel := deepCopy ($tools.kernel | default dict) -}}
+{{- with (dig "auth" "tokenUrl" "" $install) -}}
+{{- $_ := set $kernel "tokenURL" . -}}
+{{- end -}}
+{{- $installTools := $install.tools | default dict -}}
+{{- if hasKey $installTools "gatewayAddress" -}}
+{{- $_ := set $kernel "gatewayAddress" ($installTools.gatewayAddress | default "") -}}
+{{- end -}}
+{{- with ($installTools.gatewayCAConfigMap | default "") -}}
+{{- $_ := set $kernel "gatewayCAConfigMap" . -}}
+{{- end -}}
+{{- $_ := set $tools "kernel" $kernel -}}
+{{- end -}}
+{{- $marimoImg := (index $images "marimo" | default dict).ref | default "" -}}
+{{- if $marimoImg -}}
+{{- $catalog := deepCopy ($tools.catalog | default dict) -}}
+{{- $marimo := deepCopy ($catalog.marimo | default dict) -}}
+{{- $_ := set $marimo "image" $marimoImg -}}
+{{- $_ := set $catalog "marimo" $marimo -}}
+{{- $_ := set $tools "catalog" $catalog -}}
+{{- end -}}
+{{- toJson $tools -}}
+{{- end }}
+
 {{- define "agent.validateTools" -}}
-{{- $catalog := (.Values.tools | default dict).catalog | default dict }}
+{{- $tools := fromJson (include "agent.toolsJson" .) -}}
+{{- $catalog := $tools.catalog | default dict }}
 {{- range $key, $tool := $catalog }}
 {{- $tool = $tool | default dict }}
 {{- with $tool.image }}
@@ -108,7 +144,7 @@ runs it.
 {{- include "agent.validateToolIdentity" (dict "key" $key "tool" $tool "identity" .) }}
 {{- end }}
 {{- end }}
-{{- include "agent.validateToolKernel" ((.Values.tools | default dict).kernel | default dict) }}
+{{- include "agent.validateToolKernel" ($tools.kernel | default dict) }}
 {{- end }}
 
 {{- /*
@@ -233,7 +269,8 @@ agent puts it on the executor pod template (SPARK_EXECUTOR_PRIORITY_CLASS) so
 it matches the cluster's executor ResourceQuota and ValidatingAdmissionPolicy.
 */ -}}
 {{- define "agent.sparkExecutorPriorityClass" -}}
-{{- .Values.compute.sparkExecutorPriorityClass | default (printf "allodium-spark-executors.%s" .Release.Namespace) }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- dig "spark" "executorPriorityClass" "" $install | default .Values.compute.sparkExecutorPriorityClass | default (printf "allodium-spark-executors.%s" .Release.Namespace) }}
 {{- end }}
 
 {{- /*
@@ -246,12 +283,13 @@ Renders nothing; deployment.yaml includes it so every render of the agent
 runs it.
 */ -}}
 {{- define "agent.validateServiceAccounts" -}}
-{{- $sa := required "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount" .Values.compute.sparkServiceAccount }}
-{{- $execSa := required "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount" .Values.compute.sparkExecutorServiceAccount }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $sa := required "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount" (dig "serviceAccounts" "sparkDriver" "" $install | default .Values.compute.sparkServiceAccount) }}
+{{- $execSa := required "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount" (dig "serviceAccounts" "sparkExecutor" "" $install | default .Values.compute.sparkExecutorServiceAccount) }}
 {{- if eq ($sa | toString) ($execSa | toString) }}
 {{- fail "compute.sparkExecutorServiceAccount must differ from compute.sparkServiceAccount: executors run tenant code and must not hold the driver's pod rights" }}
 {{- end }}
-{{- $whSa := (.Values.compute.trinoRuleBundle | default dict).serviceAccount | default "" | toString | trim }}
+{{- $whSa := dig "serviceAccounts" "trinoWarehouse" "" $install | default ((.Values.compute.trinoRuleBundle | default dict).serviceAccount | default "") | toString | trim }}
 {{- if $whSa }}
 {{- if or (eq $whSa ($sa | toString)) (eq $whSa ($execSa | toString)) }}
 {{- fail "compute.trinoRuleBundle.serviceAccount must differ from compute.sparkServiceAccount and compute.sparkExecutorServiceAccount: Spark pods run tenant code, and the gateway serves the access rules to whatever holds a token of this ServiceAccount" }}
@@ -270,38 +308,67 @@ Renders nothing; deployment.yaml includes it so every render of the agent
 runs it.
 */ -}}
 {{- define "agent.validateSparkExecutorQuota" -}}
-{{- $quota := .Values.compute.sparkExecutorQuota | default dict }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $installQuota := dig "spark" "executorQuota" dict $install -}}
+{{- $quota := ternary $installQuota (.Values.compute.sparkExecutorQuota | default dict) (gt (len $installQuota) 0) }}
 {{- $_ := required "compute.sparkExecutorQuota.pods must be set: the most Spark executor pods the tenant may run at once, across all its Spark clusters" $quota.pods }}
 {{- $_ := required "compute.sparkExecutorQuota.cpu must be set: the most CPU all the tenant's Spark executors together may request and be limited to" $quota.cpu }}
 {{- $_ := required "compute.sparkExecutorQuota.memory must be set: the most memory all the tenant's Spark executors together may request and be limited to" $quota.memory }}
 {{- end }}
 
 {{- /*
-Full image reference for the agent container: an explicit image.tag wins,
-otherwise image.digest (stamped at release by scripts/publish-charts.sh),
-otherwise this chart's appVersion. A non-empty digest must be sha256:<64 hex>.
+Full image reference for the agent container: manifest images["allodium-agent"]
+wins when set, otherwise an explicit image.tag, image.digest, or this chart's
+appVersion. A non-empty digest must be sha256:<64 hex>.
 */ -}}
 {{- define "agent.image" -}}
-{{- if .Values.image.tag -}}
-{{- printf "%s:%s" .Values.image.repository (toString .Values.image.tag) -}}
-{{- else if .Values.image.digest -}}
-{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` .Values.image.digest) -}}
-{{- fail (printf "image.digest %q must be sha256:<64 lowercase hex>" .Values.image.digest) -}}
-{{- end -}}
-{{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) -}}
+{{- $img := index $images "allodium-agent" | default dict -}}
+{{- if $img.ref -}}
+{{- $img.ref -}}
 {{- else -}}
-{{- printf "%s:%s" .Values.image.repository .Chart.AppVersion -}}
+{{- $repo := $img.repository | default .Values.image.repository -}}
+{{- $tag := $img.tag | default .Values.image.tag -}}
+{{- $digest := $img.digest | default .Values.image.digest -}}
+{{- if $tag -}}
+{{- printf "%s:%s" $repo (toString $tag) -}}
+{{- else if $digest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` $digest) -}}
+{{- fail (printf "image.digest %q must be sha256:<64 lowercase hex>" $digest) -}}
+{{- end -}}
+{{- printf "%s@%s" $repo $digest -}}
+{{- else -}}
+{{- printf "%s:%s" $repo .Chart.AppVersion -}}
+{{- end -}}
 {{- end -}}
 {{- end }}
 
 {{- /*
-Full image reference for agent-spawned Spark Connect clusters: an explicit
-compute.sparkImage wins, then compute.sparkImageTag, then
-compute.sparkImageDigest (stamped at release by scripts/publish-charts.sh),
-then this chart's appVersion.
+Full image reference for agent-spawned Spark Connect clusters: manifest
+images["spark-connect"] wins when set, otherwise compute.sparkImage, then
+compute.sparkImageTag, then compute.sparkImageDigest, then this chart's
+appVersion.
 */ -}}
 {{- define "agent.sparkImage" -}}
-{{- if .Values.compute.sparkImage -}}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) -}}
+{{- $img := index $images "spark-connect" | default dict -}}
+{{- if $img.ref -}}
+{{- $img.ref -}}
+{{- else if or $img.repository $img.tag $img.digest -}}
+{{- $repo := $img.repository | default .Values.compute.sparkImageRepository -}}
+{{- $tag := $img.tag | default .Values.compute.sparkImageTag -}}
+{{- $digest := $img.digest | default .Values.compute.sparkImageDigest -}}
+{{- if $tag -}}
+{{- printf "%s:%s" $repo (toString $tag) -}}
+{{- else if $digest -}}
+{{- if not (regexMatch `^sha256:[a-f0-9]{64}$` $digest) -}}
+{{- fail (printf "compute.sparkImageDigest %q must be sha256:<64 lowercase hex>" $digest) -}}
+{{- end -}}
+{{- printf "%s@%s" $repo $digest -}}
+{{- else -}}
+{{- printf "%s:%s" $repo .Chart.AppVersion -}}
+{{- end -}}
+{{- else if .Values.compute.sparkImage -}}
 {{- .Values.compute.sparkImage -}}
 {{- else if .Values.compute.sparkImageTag -}}
 {{- printf "%s:%s" .Values.compute.sparkImageRepository (toString .Values.compute.sparkImageTag) -}}

@@ -1,0 +1,354 @@
+suite: install config rendering and schema guards
+templates:
+  - charts/allodium-agent/templates/deployment.yaml
+  - charts/polaris/templates/deployment.yaml
+  - templates/gateway-deployment.yaml
+  - templates/gateway-envoy-config.yaml
+  - templates/query-log-collector.yaml
+  - templates/query-log-service.yaml
+  - templates/networkpolicies.yaml
+tests:
+  - it: renders compute umbrella from typed install facts and manifest images
+    set:
+      install: &install
+        schemaVersion: 1
+        enabled: true
+        workspaceId: ws-acme123456
+        agentId: ws-acme123456
+        domain: lakehouse.acme.internal
+        toolsDomain: tools.acme.internal
+        workspaceOrigin: https://acme.app.allodium.io
+        controlPlane:
+          url: agent-gateway.example.com:443
+          tls: true
+          caSecretRef:
+            name: control-plane-ca
+            key: ca.crt
+        namespaces:
+          issuer: tenant-acme-issuer
+          storage: tenant-acme-storage
+          compute: tenant-acme-compute
+          ingressController: ingress-nginx
+        storage:
+          className: standard
+          postgresSize: 20Gi
+          postgresHost: postgres.tenant-acme-storage.svc.cluster.local
+          queryHistoryRetentionMonths: 12
+        objectStore:
+          endpoint: https://s3.us-east-1.amazonaws.com
+          region: us-east-1
+          warehouse: s3://acme-lakehouse
+          credentialMode: vended
+          stsEndpoint: https://sts.us-east-1.amazonaws.com
+          roleArn: arn:aws:iam::123456789012:role/polaris
+          credentialsSecret: object-store-credentials
+          credentialsChecksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        auth:
+          issuerUrl: https://login.lakehouse.acme.internal
+          jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+          tokenUrl: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token
+          audience: allodium-dp
+          requireAuth: true
+          jwksCaSecretName: issuer-jwks-ca-cert
+          jwksCaSecretKey: ca.crt
+        catalog:
+          adminGroup: data-admins
+          dropWithPurge: true
+        spark:
+          enabled: false
+          credentialsSecret: spark-object-store-credentials
+          retiredKeySecret: ""
+          executorPriorityClass: allodium-spark-executors.tenant-acme-compute
+          executorQuota:
+            pods: 20
+            cpu: "40"
+            memory: "160Gi"
+        gateway:
+          trustedProxyHops: 1
+          allowUnenforcedNetworkPolicy: false
+          tls:
+            secretName: wildcard-tls
+            toolsSecretName: ""
+        tools:
+          gatewayAddress: ingress-nginx-controller.ingress-nginx.svc.cluster.local:443
+          gatewayCAConfigMap: ""
+        queryLog:
+          collector:
+            extraExporters: {}
+            extraEnv:
+              - name: SPLUNK_TOKEN
+                secretName: splunk-secret
+                secretKey: token
+            queueSize: 2Gi
+            queueMaxBytes: 805306368
+            storageClassName: standard
+        secrets:
+          postgresAdmin: postgres-admin-password
+          polarisDb: polaris-db-password
+          queryLogWriter: query-log-writer-password
+          queryLogReader: query-log-reader-password
+          queryLogMaintainer: query-log-maintainer-password
+          accessRulesVerifier: access-rules-verifier-password
+          imagePull:
+            compute:
+              - image-pull
+        serviceAccounts:
+          issuer: allodium-issuer
+          issuerKeyInit: allodium-issuer-key-init
+          issuerKeyRotator: allodium-issuer-key-rotator
+          issuerJwksTlsInit: allodium-issuer-jwks-tls-init
+          issuerValkeyInit: allodium-issuer-valkey-init
+          issuerServiceAccountsInit: allodium-issuer-sa-init
+          postgresRoleSecrets: allodium-postgres-role-secrets
+          agent: allodium-agent
+          gateway: allodium-gateway
+          gatewayMaskSaltInit: allodium-gateway-mask-salt-init
+          gatewayValkeyInit: allodium-gateway-valkey-init
+          polarisBootstrap: allodium-polaris-bootstrap
+          polarisCredsInit: allodium-polaris-creds-init
+          trinoInternalInit: allodium-trino-internal-init
+          trinoWarehouse: allodium-trino-warehouse
+          sparkDriver: allodium-spark-driver
+          sparkExecutor: allodium-spark-executor
+      images: &images
+        allodium-agent:
+          ref: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        spark-connect:
+          ref: "ghcr.io/allodium-co/dataplane/spark-connect@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        marimo:
+          ref: "ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+        query-log:
+          ref: "ghcr.io/allodium-co/dataplane/query-log@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+        polaris:
+          ref: "apache/polaris@sha256:5555555555555555555555555555555555555555555555555555555555555555"
+        envoy:
+          ref: "envoyproxy/envoy@sha256:6666666666666666666666666666666666666666666666666666666666666666"
+      global:
+        install: *install
+        images: *images
+    asserts:
+      - template: charts/allodium-agent/templates/deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      - template: charts/allodium-agent/templates/deployment.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_IMAGE
+            value: "ghcr.io/allodium-co/dataplane/spark-connect@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      - template: charts/polaris/templates/deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "apache/polaris@sha256:5555555555555555555555555555555555555555555555555555555555555555"
+      - template: templates/gateway-deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "envoyproxy/envoy@sha256:6666666666666666666666666666666666666666666666666666666666666666"
+      - template: templates/gateway-deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[1].image
+          value: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      - template: templates/query-log-service.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/query-log@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+      - template: templates/query-log-collector.yaml
+        documentIndex: 2
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPLUNK_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: splunk-secret
+                key: token
+
+  - it: keeps newline, quote, and template delimiters literal in free-text facts
+    set:
+      install: &injected
+        schemaVersion: 1
+        enabled: true
+        workspaceId: ws-acme123456
+        agentId: ws-acme123456
+        domain: lakehouse.acme.internal
+        toolsDomain: tools.acme.internal
+        workspaceOrigin: https://acme.app.allodium.io
+        controlPlane:
+          url: agent-gateway.example.com:443
+          tls: true
+          caSecretRef:
+            name: ""
+            key: ca.crt
+        namespaces:
+          issuer: tenant-acme-issuer
+          storage: tenant-acme-storage
+          compute: tenant-acme-compute
+          ingressController: ingress-nginx
+        storage:
+          className: standard
+          postgresSize: 20Gi
+          postgresHost: postgres.tenant-acme-storage.svc.cluster.local
+          queryHistoryRetentionMonths: 12
+        objectStore:
+          endpoint: https://s3.us-east-1.amazonaws.com
+          region: us-east-1
+          warehouse: s3://acme-lakehouse
+          credentialMode: vended
+          stsEndpoint: ""
+          roleArn: ""
+          credentialsSecret: object-store-credentials
+          credentialsChecksum: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        auth:
+          issuerUrl: https://login.lakehouse.acme.internal
+          jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+          tokenUrl: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token
+          audience: allodium-dp
+          requireAuth: true
+          jwksCaSecretName: issuer-jwks-ca-cert
+          jwksCaSecretKey: ca.crt
+        catalog:
+          adminGroup: data-admins
+          dropWithPurge: false
+        spark:
+          enabled: false
+          credentialsSecret: spark-object-store-credentials
+          retiredKeySecret: ""
+          executorPriorityClass: allodium-spark-executors.tenant-acme-compute
+          executorQuota:
+            pods: 20
+            cpu: "40"
+            memory: "160Gi"
+        gateway:
+          trustedProxyHops: 1
+          allowUnenforcedNetworkPolicy: false
+          tls:
+            secretName: wildcard-tls
+            toolsSecretName: ""
+        tools:
+          gatewayAddress: ingress-nginx-controller.ingress-nginx.svc.cluster.local:443
+          gatewayCAConfigMap: ""
+        queryLog:
+          collector:
+            extraExporters:
+              otlp_http/custom:
+                endpoint: "https://sink.example.com"
+                headers:
+                  X-Note: "line1\"\nimage: evil.example/hack:latest\n{{ .Values.images }}"
+            extraEnv: []
+            queueSize: 2Gi
+            queueMaxBytes: 805306368
+            storageClassName: standard
+        secrets:
+          postgresAdmin: postgres-admin-password
+          polarisDb: polaris-db-password
+          queryLogWriter: query-log-writer-password
+          queryLogReader: query-log-reader-password
+          queryLogMaintainer: query-log-maintainer-password
+          accessRulesVerifier: access-rules-verifier-password
+          imagePull:
+            compute: []
+        serviceAccounts:
+          issuer: allodium-issuer
+          issuerKeyInit: allodium-issuer-key-init
+          issuerKeyRotator: allodium-issuer-key-rotator
+          issuerJwksTlsInit: allodium-issuer-jwks-tls-init
+          issuerValkeyInit: allodium-issuer-valkey-init
+          issuerServiceAccountsInit: allodium-issuer-sa-init
+          postgresRoleSecrets: allodium-postgres-role-secrets
+          agent: allodium-agent
+          gateway: allodium-gateway
+          gatewayMaskSaltInit: allodium-gateway-mask-salt-init
+          gatewayValkeyInit: allodium-gateway-valkey-init
+          polarisBootstrap: allodium-polaris-bootstrap
+          polarisCredsInit: allodium-polaris-creds-init
+          trinoInternalInit: allodium-trino-internal-init
+          trinoWarehouse: allodium-trino-warehouse
+          sparkDriver: allodium-spark-driver
+          sparkExecutor: allodium-spark-executor
+      images: &manifestImages
+        allodium-agent:
+          ref: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      global:
+        install: *injected
+        images: *manifestImages
+    asserts:
+      - template: templates/query-log-collector.yaml
+        documentIndex: 0
+        matchRegex:
+          path: data["config.yaml"]
+          pattern: '\{\{ \.Values\.images \}\}'
+      - template: templates/query-log-collector.yaml
+        documentIndex: 2
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "otel/opentelemetry-collector-contrib@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea"
+      - template: templates/gateway-deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[1].image
+          value: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      - template: charts/allodium-agent/templates/deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+  - it: rejects newline or template delimiters in typed catalog.adminGroup via schema
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        catalog:
+          adminGroup: "admins\"\n{{ .Values.images }}"
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects an image field smuggled under install
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        agentImage: "evil.example/agent:latest"
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects shell metacharacters in httpUrl and hostPort
+    set:
+      install:
+        schemaVersion: 1
+        controlPlane:
+          url: "cp.example.com:443;id"
+        objectStore:
+          endpoint: "https://s3.example.com/$(whoami)"
+        namespaces:
+          issuer: tenant-acme-issuer
+          storage: tenant-acme-storage
+          compute: tenant-acme-compute
+          ingressController: ingress-nginx
+        serviceAccounts:
+          issuer: allodium-issuer
+          issuerKeyInit: ""
+          issuerKeyRotator: ""
+          issuerJwksTlsInit: allodium-issuer-jwks-tls-init
+          issuerValkeyInit: allodium-issuer-valkey-init
+          issuerServiceAccountsInit: allodium-issuer-sa-init
+          postgresRoleSecrets: allodium-postgres-role-secrets
+          agent: allodium-agent
+          gateway: allodium-gateway
+          gatewayMaskSaltInit: allodium-gateway-mask-salt-init
+          gatewayValkeyInit: allodium-gateway-valkey-init
+          polarisBootstrap: allodium-polaris-bootstrap
+          polarisCredsInit: allodium-polaris-creds-init
+          trinoInternalInit: allodium-trino-internal-init
+          trinoWarehouse: allodium-trino-warehouse
+          sparkDriver: allodium-spark-driver
+          sparkExecutor: allodium-spark-executor
+    asserts:
+      - failedTemplate: {}

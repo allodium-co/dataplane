@@ -5,7 +5,8 @@ internal HTTPS JWKS endpoint (app.kubernetes.io/name: allodium-issuer, TCP
 compute verifier reaches the issuer and none reaches the control plane.
 */ -}}
 {{- define "allodium-dataplane-compute.issuerJwksEgress" -}}
-{{- $ns := required "allodium-dataplane-compute: networkPolicy.issuerNamespace is required" .Values.networkPolicy.issuerNamespace -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $ns := dig "namespaces" "issuer" "" $install | default (required "allodium-dataplane-compute: networkPolicy.issuerNamespace is required" .Values.networkPolicy.issuerNamespace) -}}
 - to:
     - namespaceSelector:
         matchLabels:
@@ -17,6 +18,8 @@ compute verifier reaches the issuer and none reaches the control plane.
     - protocol: TCP
       port: 8443
 {{- end }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #2d,
        #2e, #6b, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
@@ -36,7 +39,7 @@ compute verifier reaches the issuer and none reaches the control plane.
   pod's identity port to the gateway and allows narrow egress from tool pods
   to the in-cluster data-plane issuer on TCP 8443 for /oauth/token.
 */}}
-{{- $kernelIdentity := and $gateway ((index .Values "allodium-agent" | default dict).workspaceId | default "" | toString | trim) }}
+{{- $kernelIdentity := and $gateway (ternary ($install.workspaceId | default "") ((index .Values "allodium-agent" | default dict).workspaceId | default "") $hasInstall | toString | trim) }}
 {{- /*
   The verifier's tool session activity, always served with the gateway. The
   port must equal $activityPort in gateway-deployment.yaml. #6b opens it to
@@ -143,7 +146,7 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}
+              kubernetes.io/metadata.name: {{ include "allodium-dataplane-compute.storageNamespace" . }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: postgres
@@ -175,7 +178,7 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}
+              kubernetes.io/metadata.name: {{ include "allodium-dataplane-compute.storageNamespace" . }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: postgres
@@ -213,7 +216,7 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}
+              kubernetes.io/metadata.name: {{ include "allodium-dataplane-compute.storageNamespace" . }}
           podSelector:
             matchLabels:
               {{- include "allodium-dataplane-compute.queryLog.readerLabels" . | nindent 14 }}
@@ -253,7 +256,7 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}
+              kubernetes.io/metadata.name: {{ include "allodium-dataplane-compute.storageNamespace" . }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: postgres
@@ -320,8 +323,7 @@ spec:
 {{- /* Read the subchart value defensively: a disabled allodium-agent
        contributes no defaults, so any level of compute.jwt may be absent or
        null. */}}
-{{- $agent := index .Values "allodium-agent" | default dict }}
-{{- $jwt := ($agent.compute | default dict).jwt | default dict }}
+{{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml }}
 {{- if $jwt.jwksUri }}
 ---
 # 9. Allow Trino warehouse COORDINATORS (and their OPA sidecars) to fetch the
@@ -403,7 +405,8 @@ spec:
   egress:
     {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
 {{- end }}
-{{- if ((.Values.polaris | default dict).oidc | default dict).enabled }}
+{{- $polarisOidcEnabled := ternary true (((.Values.polaris | default dict).oidc | default dict).enabled | default false) $hasInstall }}
+{{- if $polarisOidcEnabled }}
 ---
 # 9d. Allow the Polaris SERVER to fetch the same in-cluster issuer JWKS live on
 #     TCP 8443. Polaris validates a user's access token itself (polaris.oidc)

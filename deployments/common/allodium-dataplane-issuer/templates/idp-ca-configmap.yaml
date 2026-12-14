@@ -1,4 +1,5 @@
-{{- $idp := .Values.idp | default dict -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $idp := ternary (($install.issuer | default dict).idp | default dict) (.Values.idp | default dict) (gt (len $install) 0) -}}
 {{- $caBundle := $idp.caBundle | default "" | toString | trim -}}
 {{- if $caBundle -}}
 {{- if contains "PRIVATE KEY" $caBundle -}}

@@ -1,4 +1,11 @@
-{{- if eq .Values.persistence.type "relational-jdbc" }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $persistType := ternary "relational-jdbc" .Values.persistence.type $hasInstall }}
+{{- $pgHost := ternary (($install.storage | default dict).postgresHost | default "") (.Values.persistence.postgres.host | default "") $hasInstall }}
+{{- $pgSecret := ternary (($install.secrets | default dict).polarisDb | default "") (.Values.persistence.postgres.passwordSecret | default "") $hasInstall }}
+{{- $waitPgEnabled := ternary true .Values.waitForPostgres.enabled $hasInstall }}
+{{- $waitPgHost := ternary (($install.storage | default dict).postgresHost | default "") (.Values.waitForPostgres.host | default "") $hasInstall }}
+{{- if eq $persistType "relational-jdbc" }}
 # Prepares Polaris's database on install and on every chart version upgrade:
 #   1. psql creates polaris_schema and migrates its tables to the schema
 #      version this Polaris needs (polaris.schemaSQL). Polaris never migrates
@@ -27,10 +34,10 @@ spec:
     spec:
       restartPolicy: Never
       initContainers:
-        {{- if .Values.waitForPostgres.enabled }}
+        {{- if $waitPgEnabled }}
         - name: wait-for-postgres
-          image: {{ .Values.waitForPostgres.image | quote }}
-          command: ['sh', '-c', 'until nc -z {{ .Values.waitForPostgres.host }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
+          image: {{ include "polaris.waitForPostgresImage" . | quote }}
+          command: ['sh', '-c', 'until nc -z {{ $waitPgHost }} {{ .Values.waitForPostgres.port }}; do echo "waiting for postgres..."; sleep 2; done']
         {{- end }}
         # Runs before the admin tool, whose bootstrap creates tables only
         # inside an existing polaris_schema. Same database, role and password
@@ -49,18 +56,18 @@ spec:
               {{- include "polaris.schemaSQL" . | nindent 14 }}
           env:
             - name: PGHOST
-              value: {{ .Values.persistence.postgres.host | quote }}
+              value: {{ $pgHost | quote }}
             - name: PGPORT
               value: {{ .Values.persistence.postgres.port | quote }}
             - name: PGDATABASE
               value: {{ .Values.persistence.postgres.database | quote }}
             - name: PGUSER
               value: {{ .Values.persistence.postgres.username | quote }}
-            {{- if .Values.persistence.postgres.passwordSecret }}
+            {{- if $pgSecret }}
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  name: {{ $pgSecret }}
                   key: password
             {{- else }}
             - name: PGPASSWORD
@@ -98,14 +105,14 @@ spec:
             - name: QUARKUS_DATASOURCE_DB_KIND
               value: "postgresql"
             - name: QUARKUS_DATASOURCE_JDBC_URL
-              value: {{ printf "jdbc:postgresql://%s:%v/%s" .Values.persistence.postgres.host .Values.persistence.postgres.port .Values.persistence.postgres.database | quote }}
+              value: {{ printf "jdbc:postgresql://%s:%v/%s" $pgHost .Values.persistence.postgres.port .Values.persistence.postgres.database | quote }}
             - name: QUARKUS_DATASOURCE_USERNAME
               value: {{ .Values.persistence.postgres.username | quote }}
-            {{- if .Values.persistence.postgres.passwordSecret }}
+            {{- if $pgSecret }}
             - name: QUARKUS_DATASOURCE_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.persistence.postgres.passwordSecret }}
+                  name: {{ $pgSecret }}
                   key: password
             {{- else }}
             - name: QUARKUS_DATASOURCE_PASSWORD

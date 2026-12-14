@@ -1,18 +1,27 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $instIssuer := $install.issuer | default dict -}}
+{{- $instNS := $install.namespaces | default dict -}}
+{{- $instSA := $install.serviceAccounts | default dict -}}
 {{- $signingKeyDir := "/etc/issuer/signing-key" -}}
 {{- $jwksTLSDir := "/etc/issuer/jwks-tls" -}}
 {{- $mappingDir := "/etc/issuer/mapping" -}}
 {{- $serviceAccountsDir := "/etc/issuer/service-accounts" -}}
 {{- $valkeyCADir := "/etc/issuer/valkey-ca" -}}
 {{- $idpCADir := "/etc/issuer/idp-ca" -}}
-{{- $sk := .Values.signingKey | default dict -}}
-{{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" -}}
+{{- $sk := ternary ($instIssuer.signingKey | default dict) (.Values.signingKey | default dict) $hasInstall -}}
+{{- $activeKeyFile := (.Values.signingKey | default dict).activeKeyFile | default "active.pem" -}}
 {{- $replicas := .Values.replicas | default 2 | int -}}
 {{- $shutdownDelay := .Values.shutdownDelay | default "10s" | toString | trim -}}
-{{- $workspaceId := .Values.workspaceId | default "" | toString | trim -}}
-{{- $computeNs := (.Values.networkPolicy | default dict).computeNamespace | default "allodium-dataplane-compute" | toString | trim -}}
+{{- $workspaceId := ternary ($install.workspaceId | default "") (.Values.workspaceId | default "") $hasInstall | toString | trim -}}
+{{- $computeNs := ternary ($instNS.compute | default "allodium-dataplane-compute") ((.Values.networkPolicy | default dict).computeNamespace | default "allodium-dataplane-compute") $hasInstall | toString | trim -}}
 {{- $machineAudience := "allodium-issuer-machine" -}}
-{{- $domain := .Values.domain | default "" | toString | trim -}}
-{{- $rawToolsDomain := .Values.toolsDomain | default "" | toString | trim -}}
+{{- $domain := ternary ($install.domain | default "") (.Values.domain | default "") $hasInstall | toString | trim -}}
+{{- $rawToolsDomain := ternary ($install.toolsDomain | default "") (.Values.toolsDomain | default "") $hasInstall | toString | trim -}}
+{{- $workspaceOrigin := ternary ($install.workspaceOrigin | default "") (.Values.workspaceOrigin | default "") $hasInstall | toString | trim -}}
+{{- $issuerSA := ternary ($instSA.issuer | default "") (.Values.serviceAccount | default "") $hasInstall | toString | trim | default "allodium-issuer" -}}
+{{- $gatewaySA := ternary ($instSA.gateway | default "") (.Values.gatewayServiceAccount | default "") $hasInstall | toString | trim | default "allodium-gateway" -}}
+{{- $mappingCM := ternary ($instIssuer.idpMappingConfigMap | default "") (.Values.idpMappingConfigMap | default "") $hasInstall | toString | trim | default "allodium-issuer-idp-mapping" -}}
 {{- if $rawToolsDomain -}}
 {{- if or (gt (len $rawToolsDomain) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $rawToolsDomain)) -}}
 {{- fail (printf "allodium-dataplane-issuer: toolsDomain %q is not a valid lowercase DNS domain." $rawToolsDomain) -}}
@@ -22,7 +31,7 @@
 {{- end -}}
 {{- end -}}
 {{- $toolsDomain := $rawToolsDomain | default $domain -}}
-{{- $idp := .Values.idp | default dict -}}
+{{- $idp := ternary ($instIssuer.idp | default dict) (.Values.idp | default dict) $hasInstall -}}
 {{- $idpIssuer := $idp.issuer | default "" | toString | trim -}}
 {{- $idpClientId := $idp.clientId | default "" | toString | trim -}}
 {{- $idpSecretRef := $idp.clientSecretRef | default dict -}}
@@ -32,7 +41,7 @@
 {{- $idpPreset := $idp.preset | default "generic" | toString | trim -}}
 {{- $idpHostedDomain := $idp.hostedDomain | default "" | toString | trim -}}
 {{- $idpProxy := $idp.egressProxy | default dict -}}
-{{- $idpProxyURL := $idpProxy.url | default "" | toString | trim -}}
+{{- $idpProxyURL := ternary ($idp.egressProxyUrl | default "") ($idpProxy.url | default "") $hasInstall | toString | trim -}}
 {{- if $idpIssuer -}}
 {{- if not $workspaceId -}}
 {{- fail "allodium-dataplane-issuer: workspaceId is required when idp.issuer is set." -}}
@@ -80,7 +89,7 @@ spec:
         checksum/idp-ca: {{ $idpCABundle | sha256sum }}
       {{- end }}
     spec:
-      serviceAccountName: {{ .Values.serviceAccount | default "allodium-issuer" }}
+      serviceAccountName: {{ $issuerSA | quote }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
@@ -108,7 +117,7 @@ spec:
             - name: ISSUER_URL
               value: {{ include "allodium-dataplane-issuer.issuerURL" . | quote }}
             - name: ISSUER_WORKSPACE_ORIGIN
-              value: {{ .Values.workspaceOrigin | default "https://localhost" | quote }}
+              value: {{ $workspaceOrigin | default "https://localhost" | quote }}
             {{- if $workspaceId }}
             - name: ISSUER_WORKSPACE_ID
               value: {{ $workspaceId | quote }}
@@ -137,7 +146,7 @@ spec:
             - name: ISSUER_MACHINE_AUDIENCE
               value: {{ $machineAudience | quote }}
             - name: ISSUER_MACHINE_SERVICE_ACCOUNT
-              value: {{ printf "system:serviceaccount:%s:%s" $computeNs (.Values.gatewayServiceAccount | default "allodium-gateway") | quote }}
+              value: {{ printf "system:serviceaccount:%s:%s" $computeNs $gatewaySA | quote }}
             {{- end }}
             - name: ISSUER_PUBLIC_ADDR
               value: ":8080"
@@ -287,7 +296,7 @@ spec:
         # running pods for live reload by the issuer's FileMappingStore.
         - name: idp-mapping
           configMap:
-            name: {{ .Values.idpMappingConfigMap | default "allodium-issuer-idp-mapping" }}
+            name: {{ $mappingCM | quote }}
             defaultMode: 0444
         # Directory mount without subPath so Secret updates from the
         # pre-install/pre-upgrade initializer propagate to running pods for

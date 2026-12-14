@@ -15,16 +15,19 @@ import (
 	"unicode"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"go.yaml.in/yaml/v3"
+	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chart/loader"
 	"helm.sh/helm/v3/pkg/chartutil"
 	"helm.sh/helm/v3/pkg/engine"
 )
 
 const (
-	defaultChartPrefix = "charts"
-	maxChartBytes      = 16 << 20
+	defaultChartPrefix        = "charts"
+	defaultFirstPartyRegistry = "ghcr.io/allodium-co/dataplane"
+	maxChartBytes             = 16 << 20
 )
 
 var (
@@ -165,6 +168,8 @@ type RenderedObject struct {
 type RenderOptions struct {
 	DefaultValues   map[string]any
 	ComponentValues map[string]map[string]any
+	InstallConfig   *installconfig.Config
+	ImageRegistry   string
 	NamespaceMap    map[string]string
 	KubeVersion     string
 }
@@ -204,9 +209,9 @@ func renderArchiveFiles(
 	if err != nil {
 		return nil, fmt.Errorf("load chart archive: %w", err)
 	}
-	coalesced, err := chartutil.CoalesceValues(ch, mergeMaps(nil, vals))
+	coalesced, err := prepareChartValues(ch, vals)
 	if err != nil {
-		return nil, fmt.Errorf("coalesce chart values: %w", err)
+		return nil, err
 	}
 	caps, err := staticCapabilities(kubeVersion)
 	if err != nil {
@@ -226,6 +231,21 @@ func renderArchiveFiles(
 		return nil, fmt.Errorf("render chart templates: %w", err)
 	}
 	return files, nil
+}
+
+func prepareChartValues(ch *chart.Chart, vals map[string]any) (chartutil.Values, error) {
+	inputVals := mergeMaps(nil, vals)
+	if err := chartutil.ProcessDependenciesWithMerge(ch, inputVals); err != nil {
+		return nil, fmt.Errorf("process chart dependencies: %w", err)
+	}
+	coalesced, err := chartutil.CoalesceValues(ch, inputVals)
+	if err != nil {
+		return nil, fmt.Errorf("coalesce chart values: %w", err)
+	}
+	if err := chartutil.ValidateAgainstSchema(ch, coalesced); err != nil {
+		return nil, fmt.Errorf("validate chart values: %w", err)
+	}
+	return coalesced, nil
 }
 
 func staticCapabilities(kubeVersion string) (*chartutil.Capabilities, error) {
@@ -383,12 +403,13 @@ func RenderManifest(
 	if err := ValidateManifestNamespaces(manifest, opts.NamespaceMap); err != nil {
 		return nil, err
 	}
+	manifestImages := BuildManifestImages(manifest, opts.ImageRegistry)
 	var all []RenderedObject
 	for _, comp := range manifest.Components {
 		if comp.Chart == nil {
 			continue
 		}
-		objs, err := renderManifestComponent(ctx, comp, source, opts)
+		objs, err := renderManifestComponent(ctx, comp, manifestImages, source, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -398,9 +419,48 @@ func RenderManifest(
 	return all, nil
 }
 
+func BuildManifestImages(manifest release.Manifest, firstPartyRegistry string) map[string]any {
+	registry := strings.TrimRight(strings.TrimSpace(firstPartyRegistry), "/")
+	if registry == "" {
+		registry = defaultFirstPartyRegistry
+	}
+	out := make(map[string]any)
+	for _, comp := range manifest.Components {
+		for _, img := range comp.Images {
+			repo := manifestImageRepo(img, registry)
+			digest := string(img.Digest)
+			out[img.Name] = map[string]any{
+				"ref":        repo + "@" + digest,
+				"repository": repo,
+				"digest":     digest,
+			}
+		}
+	}
+	return out
+}
+
+func manifestImageRepo(img release.Image, firstPartyRegistry string) string {
+	if img.Origin == release.OriginThirdParty && img.Upstream != "" {
+		return stripImageTag(img.Upstream)
+	}
+	return firstPartyRegistry + "/" + img.Name
+}
+
+func stripImageTag(ref string) string {
+	if idx := strings.Index(ref, "@"); idx >= 0 {
+		ref = ref[:idx]
+	}
+	lastSlash := strings.LastIndex(ref, "/")
+	if colon := strings.LastIndex(ref, ":"); colon > lastSlash {
+		return ref[:colon]
+	}
+	return ref
+}
+
 func renderManifestComponent(
 	ctx context.Context,
 	comp release.Component,
+	manifestImages map[string]any,
 	source ChartSource,
 	opts RenderOptions,
 ) ([]RenderedObject, error) {
@@ -412,12 +472,44 @@ func renderManifestComponent(
 	if err != nil {
 		return nil, fmt.Errorf("component %s: %w", comp.Name, err)
 	}
-	vals := mergeMaps(opts.DefaultValues, opts.ComponentValues[comp.Name])
-	objs, err := RenderChartArchive(comp.Name, comp.Name, ns, *comp.Chart, raw, vals, opts.KubeVersion)
+	vals, err := buildComponentRenderValues(comp.Name, manifestImages, opts)
+	if err != nil {
+		return nil, fmt.Errorf("component %s: %w", comp.Name, err)
+	}
+	releaseName := cmp.Or(comp.Chart.Name, comp.Name)
+	objs, err := RenderChartArchive(comp.Name, releaseName, ns, *comp.Chart, raw, vals, opts.KubeVersion)
 	if err != nil {
 		return nil, fmt.Errorf("component %s: %w", comp.Name, err)
 	}
 	return objs, nil
+}
+
+func buildComponentRenderValues(
+	componentName string,
+	manifestImages map[string]any,
+	opts RenderOptions,
+) (map[string]any, error) {
+	vals := mergeMaps(opts.DefaultValues, opts.ComponentValues[componentName])
+	if opts.InstallConfig != nil {
+		installVals, err := opts.InstallConfig.ToRenderValues()
+		if err != nil {
+			return nil, err
+		}
+		vals = mergeMaps(vals, installVals)
+	}
+	if len(manifestImages) > 0 {
+		vals = applyManifestImages(vals, manifestImages)
+	}
+	return vals, nil
+}
+
+func applyManifestImages(vals, manifestImages map[string]any) map[string]any {
+	out := mergeMaps(vals, nil)
+	out["images"] = mergeMaps(manifestImages, nil)
+	global := mergeMaps(mapValue(out, "global"), nil)
+	global["images"] = mergeMaps(manifestImages, nil)
+	out["global"] = global
+	return out
 }
 
 func mergeMaps(base, override map[string]any) map[string]any {
