@@ -1,0 +1,110 @@
+# Enforcing admission fence for NetworkPolicies managed by the release applier
+# ServiceAccount across this install's platform namespaces. Written as an
+# allowed shape rather than a deny-list:
+# - Every CREATE, UPDATE, and DELETE must touch only updater-owned policies
+#   (allodium.io/owner=updater), checking object on CREATE, oldObject on DELETE,
+#   and both objects on UPDATE.
+# - Every ingress rule must specify at least one from peer and every egress
+#   rule must specify at least one to peer (never allow-all rules).
+# - ipBlock peers are never allowed.
+# - Every peer must specify a podSelector; empty podSelector: {} is allowed
+#   only on same-namespace peers (no namespaceSelector) and refused on every
+#   cross-namespace peer. Cross-namespace podSelector matchExpressions may use
+#   only positive operators (In, Exists), never DoesNotExist or NotIn.
+# - Any namespaceSelector must be an exact kubernetes.io/metadata.name match
+#   against this install's three platform namespaces (issuer, storage, compute);
+#   kube-system and the ingress controller's namespace are never allowed.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ${policy_name}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        resources: ["networkpolicies"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+  matchConditions:
+    - name: release-applier-service-account
+      expression: request.userInfo.username == '${applier_username}'
+  variables:
+    - name: checkNew
+      expression: request.operation in ['CREATE', 'UPDATE']
+    - name: checkOld
+      expression: request.operation in ['UPDATE', 'DELETE']
+    - name: allowedNamespaces
+      expression: >-
+        ${allowed_namespaces_cel}
+    - name: newHasOwnerLabel
+      expression: >-
+        has(object.metadata) &&
+        has(object.metadata.labels) &&
+        'allodium.io/owner' in object.metadata.labels &&
+        object.metadata.labels['allodium.io/owner'] == 'updater'
+    - name: oldHasOwnerLabel
+      expression: >-
+        has(oldObject.metadata) &&
+        has(oldObject.metadata.labels) &&
+        'allodium.io/owner' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['allodium.io/owner'] == 'updater'
+    - name: ingressRules
+      expression: >-
+        (variables.checkNew && has(object.spec) && has(object.spec.ingress) ? object.spec.ingress : []) +
+        (variables.checkOld && has(oldObject.spec) && has(oldObject.spec.ingress) ? oldObject.spec.ingress : [])
+    - name: egressRules
+      expression: >-
+        (variables.checkNew && has(object.spec) && has(object.spec.egress) ? object.spec.egress : []) +
+        (variables.checkOld && has(oldObject.spec) && has(oldObject.spec.egress) ? oldObject.spec.egress : [])
+  validations:
+    - expression: >-
+        !variables.checkNew || variables.newHasOwnerLabel
+      message: NetworkPolicies written by the release applier must carry the label allodium.io/owner=updater.
+    - expression: >-
+        !variables.checkOld || variables.oldHasOwnerLabel
+      message: The release applier may modify or delete only updater-owned NetworkPolicies (allodium.io/owner=updater).
+    - expression: >-
+        variables.ingressRules.all(r, has(r.from) && size(r.from) > 0) &&
+        variables.egressRules.all(r, has(r.to) && size(r.to) > 0)
+      message: Every NetworkPolicy ingress rule must specify at least one from peer and every egress rule must specify at least one to peer.
+    - expression: >-
+        variables.ingressRules.all(r, !has(r.from) || r.from.all(p, !has(p.ipBlock))) &&
+        variables.egressRules.all(r, !has(r.to) || r.to.all(p, !has(p.ipBlock)))
+      message: NetworkPolicies managed by the release applier may not use ipBlock peers.
+    - expression: >-
+        variables.ingressRules.all(r, !has(r.from) || r.from.all(p,
+          has(p.podSelector) &&
+          (!has(p.namespaceSelector) || (
+            ((has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) > 0) ||
+             (has(p.podSelector.matchExpressions) && size(p.podSelector.matchExpressions) > 0)) &&
+            (!has(p.podSelector.matchExpressions) ||
+             p.podSelector.matchExpressions.all(e, has(e.operator) && e.operator in ['In', 'Exists']))
+          )))) &&
+        variables.egressRules.all(r, !has(r.to) || r.to.all(p,
+          has(p.podSelector) &&
+          (!has(p.namespaceSelector) || (
+            ((has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) > 0) ||
+             (has(p.podSelector.matchExpressions) && size(p.podSelector.matchExpressions) > 0)) &&
+            (!has(p.podSelector.matchExpressions) ||
+             p.podSelector.matchExpressions.all(e, has(e.operator) && e.operator in ['In', 'Exists']))
+          ))))
+      message: Every NetworkPolicy peer must specify a podSelector, and cross-namespace peers must specify a non-empty podSelector using only matchLabels or positive matchExpressions (In, Exists).
+    - expression: >-
+        variables.ingressRules.all(r, !has(r.from) || r.from.all(p,
+          !has(p.namespaceSelector) || (
+            has(p.namespaceSelector.matchLabels) &&
+            size(p.namespaceSelector.matchLabels) == 1 &&
+            'kubernetes.io/metadata.name' in p.namespaceSelector.matchLabels &&
+            p.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] in variables.allowedNamespaces &&
+            (!has(p.namespaceSelector.matchExpressions) || size(p.namespaceSelector.matchExpressions) == 0)
+          ))) &&
+        variables.egressRules.all(r, !has(r.to) || r.to.all(p,
+          !has(p.namespaceSelector) || (
+            has(p.namespaceSelector.matchLabels) &&
+            size(p.namespaceSelector.matchLabels) == 1 &&
+            'kubernetes.io/metadata.name' in p.namespaceSelector.matchLabels &&
+            p.namespaceSelector.matchLabels['kubernetes.io/metadata.name'] in variables.allowedNamespaces &&
+            (!has(p.namespaceSelector.matchExpressions) || size(p.namespaceSelector.matchExpressions) == 0)
+          )))
+      message: NetworkPolicy namespaceSelector peers must match kubernetes.io/metadata.name exactly against this install's platform namespaces (issuer, storage, compute).

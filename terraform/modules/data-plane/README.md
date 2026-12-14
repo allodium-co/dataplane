@@ -410,6 +410,7 @@ default, or an empty one, and is marked sensitive.
 | `updater_allowlist_name` | Name of the `ImageAllowList` resource in `updater_namespace` holding the verified image-digest allow-list. |
 | `updater_admission_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install. |
 | `updater_applier_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy fencing mutations by the release applier for this install. |
+| `updater_networkpolicy_fence_policy_name` | Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape. |
 
 No secret or credential value is exposed as an output.
 

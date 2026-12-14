@@ -53,6 +53,11 @@ output "updater_applier_fence_policy_name" {
   value       = local.updater_applier_fence_policy_name
 }
 
+output "updater_networkpolicy_fence_policy_name" {
+  description = "Name of the cluster-scoped enforcing ValidatingAdmissionPolicy restricting the release applier to pod-to-pod NetworkPolicies of an allowed shape."
+  value       = local.updater_networkpolicy_fence_policy_name
+}
+
 output "privileged_service_accounts" {
   description = "Map of privileged ServiceAccounts created for this install, keyed by <namespace>/<service_account>, with namespace, service_account, and component."
   value       = local.privileged_service_accounts

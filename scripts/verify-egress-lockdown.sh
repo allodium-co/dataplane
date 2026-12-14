@@ -174,6 +174,9 @@ cleanup() {
   if [ -n "${UPDATER_NS:-}" ]; then
     kubectl delete pod -n "$UPDATER_NS" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
   fi
+  if [ -n "${INGRESS_NS:-}" ]; then
+    kubectl delete pod -n "$INGRESS_NS" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -532,10 +535,36 @@ OTHER_STORAGE_NS=$(kubectl get ns -o name 2>/dev/null \
 # /oauth/token) may reach issuer-jwks.<ISSUER_NS>.svc.cluster.local:8443.
 ISSUER=0
 ISSUER_HOST=""
+ISSUER_PUBLIC_HOST=""
 if [ -n "$ISSUER_NS" ] && kubectl get service issuer-jwks -n "$ISSUER_NS" >/dev/null 2>&1; then
   ISSUER=1
   ISSUER_HOST="issuer-jwks.${ISSUER_NS}.svc.cluster.local"
+  if kubectl get service issuer -n "$ISSUER_NS" >/dev/null 2>&1; then
+    ISSUER_PUBLIC_HOST="issuer.${ISSUER_NS}.svc.cluster.local"
+  fi
   pass "in-cluster issuer found in $ISSUER_NS (${ISSUER_HOST}:8443)"
+fi
+
+GATEWAY_PUBLIC_HOST=""
+if [ "$GATEWAY" = 1 ] && kubectl get service gateway -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  GATEWAY_PUBLIC_HOST="gateway.${COMPUTE_NS}.svc.cluster.local"
+fi
+
+INGRESS_NS=""
+if kubectl get networkpolicy allow-gateway-public-ingress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  INGRESS_NS=$(kubectl get networkpolicy allow-gateway-public-ingress-perimeter -n "$COMPUTE_NS" \
+    -o jsonpath='{.spec.ingress[0].from[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name}' 2>/dev/null || true)
+fi
+if [ -z "$INGRESS_NS" ] && kubectl get namespace ingress-nginx >/dev/null 2>&1; then
+  INGRESS_NS="ingress-nginx"
+fi
+if [ -n "$INGRESS_NS" ] && ! kubectl get namespace "$INGRESS_NS" >/dev/null 2>&1; then
+  INGRESS_NS=""
+fi
+INGRESS_SVC_HOST=""
+if [ -n "$INGRESS_NS" ] && kubectl get service ingress-nginx-controller -n "$INGRESS_NS" >/dev/null 2>&1; then
+  INGRESS_SVC_HOST="ingress-nginx-controller.${INGRESS_NS}.svc.cluster.local"
+  pass "ingress controller found in $INGRESS_NS (${INGRESS_SVC_HOST}:443)"
 fi
 
 UPDATER=0
@@ -589,6 +618,20 @@ issuer_tool="" issuer_storage_any="" issuer_reader=""
 cp_any="" cp_agent="" cp_gateway="" cp_polaris=""
 cp_coordinator="" cp_worker="" cp_driver="" cp_executor=""
 cp_tool="" cp_reader=""
+ingress_any="" ingress_tool=""
+issuer_pub_any="" gateway_pub_any=""
+if [ -n "$ISSUER_PUBLIC_HOST" ]; then
+  issuer_pub_any="nc -w3 ${ISSUER_PUBLIC_HOST} 80 >/dev/null 2>&1; echo \"issuer_pub_any=\$?\""
+fi
+if [ -n "$GATEWAY_PUBLIC_HOST" ]; then
+  gateway_pub_any="nc -w3 ${GATEWAY_PUBLIC_HOST} 80 >/dev/null 2>&1; echo \"gateway_pub_any=\$?\""
+fi
+if [ -n "$INGRESS_SVC_HOST" ]; then
+  ingress_any="nc -w3 ${INGRESS_SVC_HOST} 443 >/dev/null 2>&1; echo \"ingress_any=\$?\""
+  if [ "$GATEWAY" = 1 ]; then
+    ingress_tool="nc -w3 ${INGRESS_SVC_HOST} 443 >/dev/null 2>&1; echo \"ingress_tool=\$?\""
+  fi
+fi
 if [ "$QUERY_LOG" = 1 ]; then
   ql_any="
     nc -w3 ${QL_HOST} 4318 >/dev/null 2>&1; echo \"ql_service_any=\$?\"
@@ -639,6 +682,9 @@ probe "$COMPUTE_NS" any "" "
   ${reader_any}
   ${issuer_any}
   ${cp_any}
+  ${issuer_pub_any}
+  ${gateway_pub_any}
+  ${ingress_any}
 "
 
 # From the container's first instant: an attempt every 0.25 s for 10 s, each
@@ -776,6 +822,7 @@ probe "$COMPUTE_NS" tool "app=tool-session" "
   nslookup ${EXTERNAL_DNS_NAME} >/dev/null 2>&1; echo \"dns_ext_tool=\$?\"
   ${issuer_tool}
   ${cp_tool}
+  ${ingress_tool}
 "
 if [ "$GATEWAY" = 1 ]; then
   probe "$COMPUTE_NS" polaris-gateway "app.kubernetes.io/name=allodium-gateway,app.kubernetes.io/component=gateway" "
@@ -860,6 +907,22 @@ if [ "$UPDATER" = 1 ]; then
     nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_updater_verifier=\$?\"
     nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_updater_verifier=\$?\"
     nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_updater_verifier=\$?\"
+  "
+fi
+
+# ── Ingress-controller namespace probes ──────────────────────────────────────
+if [ -n "$INGRESS_NS" ] && { [ -n "$ISSUER_PUBLIC_HOST" ] || [ -n "$GATEWAY_PUBLIC_HOST" ]; }; then
+  section "Running probe pod in $INGRESS_NS"
+  ingress_probe_issuer="" ingress_probe_gateway=""
+  [ -z "$ISSUER_PUBLIC_HOST" ] \
+    || ingress_probe_issuer="nc -w3 ${ISSUER_PUBLIC_HOST} 80 >/dev/null 2>&1; echo \"issuer_pub_ingress=\$?\""
+  [ -z "$GATEWAY_PUBLIC_HOST" ] \
+    || ingress_probe_gateway="nc -w3 ${GATEWAY_PUBLIC_HOST} 80 >/dev/null 2>&1; echo \"gateway_pub_ingress=\$?\""
+  probe "$INGRESS_NS" ingress-ctrl "" "
+    ${ingress_probe_issuer}
+    ${ingress_probe_gateway}
+    nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_ingress=\$?\"
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_ingress=\$?\"
   "
 fi
 
@@ -1048,6 +1111,30 @@ if [ "$UPDATER" = 1 ]; then
   check_blocked pg_updater_verifier "Postgres (${PG_HOST}:5432) from release-verifier pod in $UPDATER_NS"
   check_blocked polaris_updater_verifier "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from release-verifier pod in $UPDATER_NS"
   check_blocked s3_updater_verifier "Object store (${S3_HOST}:${S3_PORT}) from release-verifier pod in $UPDATER_NS"
+fi
+
+# ── Ingress-controller perimeter ─────────────────────────────────────────────
+if [ -n "$INGRESS_NS" ] && { [ -n "$ISSUER_PUBLIC_HOST" ] || [ -n "$GATEWAY_PUBLIC_HOST" ] || [ -n "$INGRESS_SVC_HOST" ]; }; then
+  section "Ingress-controller perimeter ALLOWED (expect: zero exit)"
+  [ -z "$ISSUER_PUBLIC_HOST" ] \
+    || check_allowed issuer_pub_ingress "Issuer public HTTP (${ISSUER_PUBLIC_HOST}:80) from $INGRESS_NS"
+  [ -z "$GATEWAY_PUBLIC_HOST" ] \
+    || check_allowed gateway_pub_ingress "Gateway public HTTP (${GATEWAY_PUBLIC_HOST}:80) from $INGRESS_NS"
+  if [ -n "$INGRESS_SVC_HOST" ] && [ "$GATEWAY" = 1 ]; then
+    check_allowed ingress_tool "Ingress controller (${INGRESS_SVC_HOST}:443) from tool session pod"
+  fi
+
+  section "Ingress-controller perimeter BLOCKED (expect: non-zero exit)"
+  [ -z "$ISSUER_PUBLIC_HOST" ] \
+    || check_blocked issuer_pub_any "Issuer public HTTP (${ISSUER_PUBLIC_HOST}:80) from unlabelled compute pod"
+  [ -z "$GATEWAY_PUBLIC_HOST" ] \
+    || check_blocked gateway_pub_any "Gateway public HTTP (${GATEWAY_PUBLIC_HOST}:80) from unlabelled compute pod"
+  [ -z "$INGRESS_SVC_HOST" ] \
+    || check_blocked ingress_any "Ingress controller (${INGRESS_SVC_HOST}:443) from unlabelled compute pod"
+  if [ -n "$ISSUER_PUBLIC_HOST" ] || [ -n "$GATEWAY_PUBLIC_HOST" ]; then
+    check_blocked polaris_ingress "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from $INGRESS_NS"
+    check_blocked pg_ingress "Postgres (${PG_HOST}:5432) from $INGRESS_NS"
+  fi
 fi
 
 # ── Cross-tenant isolation ────────────────────────────────────────────────────

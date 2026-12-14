@@ -376,7 +376,7 @@ tests:
           value: issuer-valkey-tls-cert
         documentIndex: 1
 
-  - it: renders only updater-owned pod-to-pod public, Valkey and verifier JWKS NetworkPolicies
+  - it: renders only updater-owned pod-to-pod Valkey and verifier JWKS NetworkPolicies
     template: templates/networkpolicies.yaml
     set:
       networkPolicy.computeNamespace: tenant-a-compute
@@ -395,38 +395,34 @@ tests:
         - 10.0.0.12/32
     asserts:
       - hasDocuments:
-          count: 4
+          count: 3
       - equal:
           path: metadata.labels["allodium.io/owner"]
           value: updater
       - equal:
           path: metadata.name
-          value: allow-issuer-public-ingress
-        documentIndex: 0
-      - equal:
-          path: metadata.name
           value: allow-issuer-valkey-egress
-        documentIndex: 1
+        documentIndex: 0
       - equal:
           path: spec.egress[0].ports[0].port
           value: 6379
-        documentIndex: 1
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: allow-issuer-valkey-ingress
-        documentIndex: 2
+        documentIndex: 1
       - equal:
           path: spec.ingress[0].ports[0].port
           value: 6379
-        documentIndex: 2
+        documentIndex: 1
       - equal:
           path: metadata.name
           value: allow-issuer-jwks-ingress
-        documentIndex: 3
+        documentIndex: 2
       - equal:
           path: spec.ingress[0].ports[0].port
           value: 8443
-        documentIndex: 3
+        documentIndex: 2
 
   - it: wires ISSUER_TOOLS_DOMAIN and ISSUER_INTERNAL_TOKEN_URL on the issuer deployment
     template: templates/deployment.yaml

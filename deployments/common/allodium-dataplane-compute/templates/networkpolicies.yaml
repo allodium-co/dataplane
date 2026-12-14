@@ -30,12 +30,6 @@ compute verifier reaches the issuer and none reaches the control plane.
        the gateway rendering with gateway.rules.passwordSecret set. #2e and
        #19 depend on it. */}}
 {{- $rules := include "allodium-dataplane-compute.gateway.rules" . | fromYaml }}
-{{- /* Where the ingress controller runs: the gateway's browser traffic's
-       only source (#6b) and a tool pod's only pod-to-pod egress destination
-       besides the issuer (#16). */}}
-{{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
-{{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
-{{- $gatewayPort := 8080 }}
 {{- /*
   Kernel identity on tool pods: served when the gateway renders and the agent
   has a workspaceId, read defensively as in _gateway.tpl. #16 opens the tool
@@ -269,50 +263,30 @@ spec:
 {{- end }}
 {{- if $gateway }}
 ---
-# 6b. Allow ingress from the ingress controller's namespace to the auth
-#     gateway, on Envoy's request port only. The wildcard Ingress for
-#     *.<gateway.domain> routes every browser request here. Envoy's health
-#     port (8081) is for the kubelet and the verifier's ports are on
-#     loopback, for the kubelet or for the one client each below, so none
-#     of them is opened to the ingress controller.
-#     The agent (app.kubernetes.io/name: allodium-agent) may reach the
-#     gateway on the verifier's tool session activity port only, always
-#     served: per tool session ID, the last time a request to the session's
-#     hosts was let through, which the agent reads from every replica to
-#     stop a session left idle. It carries session IDs and times, no
-#     subject, and the endpoint has no authentication of its own, so this
-#     rule is its only gate. The agent is admitted to no other gateway port,
-#     and neither the ingress controller nor tool pods to this one. The
-#     agent's egress to it is intra-namespace (#2).
-#     Warehouse coordinators (app: trino-warehouse, role: coordinator) may
-#     reach the gateway on the verifier's rule bundle port only, always
-#     served: each coordinator's OPA sidecar polls the access rules there.
-#     The endpoint also requires a projected token of the warehouse
-#     ServiceAccount, which only coordinators' OPA sidecars mount and the
-#     verifier checks by TokenReview, and this rule keeps every other
-#     pod from even trying it. Workers enforce no rules and are not admitted,
-#     coordinators are admitted to no other gateway port, and no other
-#     source to this one. Coordinators' egress to it is intra-namespace (#2).
-#     The gateway is the only pod the ingress controller may reach; nothing
-#     else in this release sits behind an Ingress. Polaris and the Trino
-#     coordinators accept a DPoP-bound token without its proof, so browser
-#     traffic reaches them only through the gateway, which checks the proof
-#     (#11, #14). Selecting more pods here would open them to ingress-nginx,
-#     and policies are additive, so no other policy could take that back.
-#     This rule is also what makes the client address and scheme the gateway
-#     passes its verifier trustworthy: Envoy takes both from the
-#     X-Forwarded-For and X-Forwarded-Proto of whoever connects to its
-#     request port, which only the ingress controller's namespace may, so
-#     admitting another source there lets that source set them.
+# 6b. Allow intra-namespace pod-to-pod ingress to the auth gateway's internal
+#     verifier ports:
+#     - The agent (app.kubernetes.io/name: allodium-agent) may reach the
+#       gateway on the verifier's tool session activity port only, always
+#       served: per tool session ID, the last time a request to the session's
+#       hosts was let through, which the agent reads from every replica to
+#       stop a session left idle. It carries session IDs and times, no
+#       subject, and the endpoint has no authentication of its own, so this
+#       rule is its only gate. The agent is admitted to no other gateway port,
+#       and neither the ingress controller nor tool pods to this one. The
+#       agent's egress to it is intra-namespace (#2).
+#     - Warehouse coordinators (app: trino-warehouse, role: coordinator) may
+#       reach the gateway on the verifier's rule bundle port only, always
+#       served: each coordinator's OPA sidecar polls the access rules there.
+#       The endpoint also requires a projected token of the warehouse
+#       ServiceAccount, which only coordinators' OPA sidecars mount and the
+#       verifier checks by TokenReview, and this rule keeps every other
+#       pod from even trying it. Workers enforce no rules and are not admitted,
+#       coordinators are admitted to no other gateway port, and no other
+#       source to this one. Coordinators' egress to it is intra-namespace (#2).
+#     Ingress-controller access to Envoy's request port (8080) is owned by
+#     Terraform as a perimeter NetworkPolicy alongside the gateway Ingress.
 #     Rendered inside networkPolicy.enabled because it only compensates for
-#     default-deny-ingress. With the lockdown off nothing in this chart
-#     selects the gateway, and it needs no allow: every request Envoy takes
-#     is authenticated by the verifier anyway, the activity port
-#     tells any pod only which tool sessions exist and when each was last
-#     used, never whose they are or what was done in them, and the rule
-#     bundle answers only a caller holding a warehouse's token. The client
-#     address and scheme the verifier sees are then not trustworthy, though:
-#     any pod that reaches Envoy's request port can set them.
+#     default-deny-ingress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -327,13 +301,6 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ $ingressNs }}
-      ports:
-        - protocol: TCP
-          port: {{ $gatewayPort }}
     - from:
         - podSelector:
             matchLabels:
@@ -844,15 +811,13 @@ spec:
 #         host, k-<id>.<gateway.toolsDomain>, to the pod's identity sidecar
 #         for the kernel's sign-in. #16b adds the agent, on the port named
 #         activity alone.
-#       - Egress: only to the ingress controller's namespace
-#         (networkPolicy.ingressController.namespace) on 443, the gateway's
-#         public address, and, when kernel identity is configured, narrowly to
-#         the in-cluster data-plane issuer in networkPolicy.issuerNamespace
+#       - Egress: when kernel identity is configured, narrowly to the
+#         in-cluster data-plane issuer in networkPolicy.issuerNamespace
 #         (app.kubernetes.io/name: allodium-issuer, TCP 8443) for /oauth/token
 #         only, with no route to the control plane's realm and no direct path
 #         to the gateway, Polaris, coordinators, Valkey, xDS or other tool
-#         pods. Cluster DNS egress is granted by the Terraform-owned perimeter
-#         policy.
+#         pods. Egress to the ingress controller on 443 and to cluster DNS is
+#         granted by Terraform-owned perimeter policies.
 #     Intra-tenant egress (#2) excludes tool pods.
 #     Rendered whenever the gateway renders, regardless of
 #     networkPolicy.enabled, the same reasoning as #13 and #15: a tool pod
@@ -888,17 +853,10 @@ spec:
         - protocol: TCP
           port: identity
         {{- end }}
+  {{- if $kernelIdentity }}
   egress:
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ $ingressNs }}
-      ports:
-        - protocol: TCP
-          port: 443
-    {{- if $kernelIdentity }}
     {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
-    {{- end }}
+  {{- end }}
 ---
 # 16b. Admit the agent to tool session pods, on the container port named
 #      activity only. The agent stops a tool session left idle, and a

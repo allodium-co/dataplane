@@ -1,0 +1,56 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: UPDATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - must specify a podSelector, and cross-namespace peers must specify a non-empty
+    podSelector
+oldObject:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-polaris-postgres-egress
+    namespace: tenant-a-compute
+    labels: &id001
+      allodium.io/owner: updater
+  spec:
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: polaris
+    policyTypes:
+    - Egress
+    egress:
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: tenant-a-storage
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: postgres
+      ports:
+      - protocol: TCP
+        port: 5432
+object:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-polaris-postgres-egress
+    namespace: tenant-a-compute
+    labels: *id001
+  spec:
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: polaris
+    policyTypes:
+    - Egress
+    egress:
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: tenant-a-storage
+        podSelector:
+          matchExpressions:
+          - key: nonexistent
+            operator: DoesNotExist

@@ -41,7 +41,12 @@ func main() {
 	policyPath := flag.String("policy", "", "rendered multi-document YAML holding one ValidatingAdmissionPolicy")
 	libPath := flag.String("lib", "", "optional YAML file holding shared variables and validations")
 	casesDir := flag.String("cases", "", "directory of *.yaml case files")
+	admitManifests := flag.String("admit-manifests", "", "rendered multi-document YAML stream whose matching resources must be admitted for CREATE, UPDATE, and DELETE")
+	username := flag.String("username", "", "request username for -admit-manifests")
 	flag.Parse()
+	if *admitManifests != "" {
+		os.Exit(runAdmitManifests(*policyPath, *libPath, *admitManifests, *username, os.Stdout))
+	}
 	os.Exit(run(*policyPath, *libPath, *casesDir, os.Stdout))
 }
 

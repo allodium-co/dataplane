@@ -443,6 +443,36 @@ resource "kubernetes_network_policy" "issuer_signing_key_rotate_apiserver_egress
   }
 }
 
+resource "kubernetes_network_policy" "issuer_public_ingress" {
+  metadata {
+    name      = "allow-issuer-public-ingress-perimeter"
+    namespace = kubernetes_namespace.pl_issuer.metadata[0].name
+  }
+
+  spec {
+    pod_selector {
+      match_labels = local.issuer_pod_labels
+    }
+
+    policy_types = ["Ingress"]
+
+    ingress {
+      from {
+        namespace_selector {
+          match_labels = {
+            "kubernetes.io/metadata.name" = var.ingress_controller_namespace
+          }
+        }
+      }
+
+      ports {
+        protocol = "TCP"
+        port     = 8080
+      }
+    }
+  }
+}
+
 resource "kubernetes_ingress_v1" "issuer" {
   metadata {
     name        = "issuer"
@@ -1177,6 +1207,68 @@ resource "kubernetes_network_policy" "compute_query_log_collector_metrics_ingres
       ports {
         protocol = "TCP"
         port     = 8888
+      }
+    }
+  }
+}
+
+resource "kubernetes_network_policy" "compute_gateway_public_ingress" {
+  metadata {
+    name      = "allow-gateway-public-ingress-perimeter"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  spec {
+    pod_selector {
+      match_labels = local.gateway_pod_labels
+    }
+
+    policy_types = ["Ingress"]
+
+    ingress {
+      from {
+        namespace_selector {
+          match_labels = {
+            "kubernetes.io/metadata.name" = var.ingress_controller_namespace
+          }
+        }
+      }
+
+      ports {
+        protocol = "TCP"
+        port     = 8080
+      }
+    }
+  }
+}
+
+resource "kubernetes_network_policy" "compute_tool_session_ingress_controller_egress" {
+  metadata {
+    name      = "allow-tool-session-ingress-controller-egress-perimeter"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  spec {
+    pod_selector {
+      match_labels = {
+        app = "tool-session"
+      }
+    }
+
+    policy_types = ["Egress"]
+
+    egress {
+      to {
+        namespace_selector {
+          match_labels = {
+            "kubernetes.io/metadata.name" = var.ingress_controller_namespace
+          }
+        }
+      }
+
+      ports {
+        protocol = "TCP"
+        port     = 443
       }
     }
   }

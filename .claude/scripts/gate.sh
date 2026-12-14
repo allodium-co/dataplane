@@ -159,7 +159,17 @@ run_helm() {
       -lib "$vap/pod-spec-fence-cel.yaml" \
       -cases scripts/vapcheck/testdata/updater-applier-fence; } \
     || fail "vapcheck updater-applier-fence"
-  rm -rf "$vap"
+  step "vapcheck updater-networkpolicy-fence"
+  { sed \
+      -e 's|[$]{policy_name}|allodium-updater-networkpolicy-fence.tenant-a-updater|g' \
+      -e 's|[$]{applier_username}|system:serviceaccount:tenant-a-updater:release-applier|g' \
+      -e 's|[$]{allowed_namespaces_cel}|["tenant-a-issuer","tenant-a-storage","tenant-a-compute"]|g' \
+      terraform/modules/data-plane/files/updater-networkpolicy-fence-policy.yaml.tftpl \
+      >"$vap/netpol-fence.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/netpol-fence.yaml" \
+      -cases scripts/vapcheck/testdata/updater-networkpolicy-fence; } \
+    || fail "vapcheck updater-networkpolicy-fence"
 
   # The release's anonymous-pull job reads the published chart list from this
   # flag. It only runs on a tag, so a script change that breaks the flag would
@@ -211,6 +221,52 @@ run_helm() {
       fi
     done
   done
+
+  step "vapcheck updater-networkpolicy-fence admits all chart NetworkPolicies"
+  { { helm template allodium-dataplane-issuer deployments/common/allodium-dataplane-issuer \
+        -n tenant-a-issuer \
+        -f deployments/common/allodium-dataplane-issuer/ci/render-values.yaml \
+        --set networkPolicy.computeNamespace=tenant-a-compute \
+        --set networkPolicy.storageNamespace=tenant-a-storage \
+      && printf '\n---\n' \
+      && helm template allodium-dataplane-storage deployments/common/allodium-dataplane-storage \
+        -n tenant-a-storage \
+        -f deployments/common/allodium-dataplane-storage/ci/render-values.yaml \
+        --set allodium-dataplane-postgres.networkPolicy.clientNamespace=tenant-a-compute \
+        --set allodium-dataplane-postgres.networkPolicy.issuerNamespace=tenant-a-issuer \
+      && printf '\n---\n' \
+      && helm template allodium-dataplane-compute deployments/common/allodium-dataplane-compute \
+        -n tenant-a-compute \
+        -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml \
+        --set networkPolicy.storageNamespace=tenant-a-storage \
+        --set networkPolicy.issuerNamespace=tenant-a-issuer \
+        --set allodium-agent.gatewayQueryLogUrl=http://query-log-reader.tenant-a-storage.svc.cluster.local:8080 \
+      && printf '\n---\n' \
+      && helm template allodium-dataplane-compute deployments/common/allodium-dataplane-compute \
+        -n tenant-a-compute \
+        -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml \
+        --set networkPolicy.storageNamespace=tenant-a-storage \
+        --set networkPolicy.issuerNamespace=tenant-a-issuer \
+        --set allodium-agent.gatewayQueryLogUrl=http://query-log-reader.tenant-a-storage.svc.cluster.local:8080 \
+        --set allodium-agent.compute.spark.enabled=true \
+        --set polaris.spark.principal.enabled=true \
+        --set gateway.rules.passwordSecret= \
+      && printf '\n---\n' \
+      && helm template allodium-dataplane-compute deployments/common/allodium-dataplane-compute \
+        -n tenant-a-compute \
+        -f deployments/common/allodium-dataplane-compute/ci/render-values.yaml \
+        --set networkPolicy.storageNamespace=tenant-a-storage \
+        --set networkPolicy.issuerNamespace=tenant-a-issuer \
+        --set allodium-agent.gatewayQueryLogUrl=http://query-log-reader.tenant-a-storage.svc.cluster.local:8080 \
+        --set networkPolicy.enabled=false \
+      && printf '\n---\n' \
+      && helm template polaris charts/polaris -n tenant-a-compute; } >"$vap/chart-netpols.yaml" \
+    && go run ./scripts/vapcheck \
+      -policy "$vap/netpol-fence.yaml" \
+      -admit-manifests "$vap/chart-netpols.yaml" \
+      -username system:serviceaccount:tenant-a-updater:release-applier; } \
+    || fail "vapcheck updater-networkpolicy-fence chart manifests"
+  rm -rf "$vap"
 
   # Every published standalone chart and umbrella must render byte-identically
   # without cluster access (no lookup, random, or clock calls). Same check as

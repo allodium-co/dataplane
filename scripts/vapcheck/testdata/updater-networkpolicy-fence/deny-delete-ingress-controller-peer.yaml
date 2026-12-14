@@ -1,0 +1,30 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: DELETE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - match kubernetes.io/metadata.name exactly against this install's platform namespaces
+oldObject:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-ingress-ns
+    namespace: tenant-a-compute
+    labels:
+      allodium.io/owner: updater
+  spec:
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: polaris
+    policyTypes:
+    - Ingress
+    ingress:
+    - from:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: ingress-nginx

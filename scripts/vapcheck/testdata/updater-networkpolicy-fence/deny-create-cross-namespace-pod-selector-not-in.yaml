@@ -1,0 +1,34 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: CREATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - must specify a podSelector, and cross-namespace peers must specify a non-empty
+    podSelector
+object:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-storage-not-in
+    namespace: tenant-a-compute
+    labels:
+      allodium.io/owner: updater
+  spec:
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: polaris
+    policyTypes:
+    - Egress
+    egress:
+    - to:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: tenant-a-storage
+        podSelector:
+          matchExpressions:
+          - key: nonexistent
+            operator: NotIn
+            values:
+            - unused
