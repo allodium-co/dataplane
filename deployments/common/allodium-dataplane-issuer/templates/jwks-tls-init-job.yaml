@@ -1,23 +1,21 @@
 {{- $mirrorCfg := include "allodium-dataplane-issuer.jwksCAMirrorConfig" . | fromYaml -}}
-# Ensures Secret/issuer-jwks-tls-cert exists in-cluster before Deployment/issuer
-# rolls out. Adopts any legacy Secret/issuer-jwks-tls verbatim on upgrade,
-# keeps an existing Secret/issuer-jwks-tls-cert untouched, and generates a
-# fresh private CA + 10-year leaf certificate on first install (discarding the
-# CA private key immediately). When jwksTls.mirrorCaToVerifiers is true, also
-# mirrors only the public ca.crt into compute and storage verifier namespaces.
+# Versioned Job that ensures Secret/issuer-jwks-tls-cert exists in-cluster
+# before Deployment/issuer rolls out. Adopts any legacy Secret/issuer-jwks-tls
+# verbatim on upgrade, keeps an existing Secret/issuer-jwks-tls-cert untouched,
+# and generates a fresh private CA + 10-year leaf certificate on first install
+# (discarding the CA private key immediately). When jwksTls.mirrorCaToVerifiers
+# is true, also mirrors only the public ca.crt into compute and storage
+# verifier namespaces.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: issuer-jwks-tls-init
+  name: {{ include "allodium-dataplane-issuer.versionedJobName" (list "issuer-jwks-tls-init" .) }}
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: issuer-jwks-tls-init
     app.kubernetes.io/component: jwks-tls-init
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 spec:
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 2
   activeDeadlineSeconds: 120
   template:

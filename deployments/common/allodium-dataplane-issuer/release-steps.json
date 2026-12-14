@@ -1,0 +1,46 @@
+{
+  "component": "issuer",
+  "steps": [
+    {
+      "name": "issuer-jwks-tls-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-jwks-tls-init-0-1-0",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-service-accounts-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-service-accounts-init-0-1-0",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-signing-key-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-signing-key-init-0-1-0",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-valkey-init",
+      "kind": "job",
+      "component": "issuer",
+      "job": "issuer-valkey-init-0-1-0",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "issuer-apply",
+      "kind": "apply",
+      "component": "issuer",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "issuer-wait",
+      "kind": "wait",
+      "component": "issuer",
+      "timeout_seconds": 300
+    }
+  ],
+  "migrations": []
+}

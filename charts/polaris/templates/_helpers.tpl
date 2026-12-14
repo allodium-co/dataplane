@@ -28,6 +28,32 @@ Chart label used in helm.sh/chart.
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{- define "polaris.jobVersionSuffix" -}}
+{{- regexReplaceAll "[^a-z0-9-]+" (lower .Chart.Version) "-" | trimAll "-" -}}
+{{- end }}
+
+{{- define "polaris.versionedJobName" -}}
+{{- $base := index . 0 -}}
+{{- $root := index . 1 -}}
+{{- $ver := include "polaris.jobVersionSuffix" $root -}}
+{{- $rev := int ($root.Release.Revision | default 1) -}}
+{{- $revSuffix := "" -}}
+{{- if gt $rev 1 -}}
+{{- $revSuffix = printf "-r%d" $rev -}}
+{{- end -}}
+{{- $suffix := printf "-%s%s" $ver $revSuffix -}}
+{{- $maxBase := sub 63 (len $suffix) -}}
+{{- if lt (int $maxBase) 1 -}}
+{{- printf "%s%s" ($base | trunc 1 | trimSuffix "-") $suffix | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s%s" ($base | trunc (int $maxBase) | trimSuffix "-") $suffix -}}
+{{- end -}}
+{{- end }}
+
+{{- define "polaris.schemaVersion" -}}
+6
+{{- end }}
+
 {{/*
 Common labels applied to every resource.
 */}}

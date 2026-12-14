@@ -1663,7 +1663,7 @@ tests:
                 - key: password
                   path: password
 
-  - it: renders a create-if-absent hook Job for Valkey password and TLS referencing the pre-existing ServiceAccount
+  - it: renders a versioned create-if-absent Job for Valkey password and TLS referencing the pre-existing ServiceAccount
     set: *base
     release:
       namespace: tenant-acme
@@ -1675,16 +1675,15 @@ tests:
           of: Job
         documentIndex: 0
       - equal:
-          path: metadata.annotations["helm.sh/hook"]
-          value: pre-install,pre-upgrade
+          path: metadata.name
+          value: gateway-valkey-init-0-1-7
+        documentIndex: 0
+      - notExists:
+          path: metadata.annotations
         documentIndex: 0
       - equal:
-          path: metadata.annotations["helm.sh/hook-weight"]
-          value: "-5"
-        documentIndex: 0
-      - equal:
-          path: metadata.annotations["helm.sh/hook-delete-policy"]
-          value: before-hook-creation,hook-succeeded
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
         documentIndex: 0
       - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/name"]
@@ -1747,7 +1746,7 @@ tests:
             - allodium-dataplane-compute
         documentIndex: 0
 
-  - it: uses an overridden gateway.valkey.initServiceAccount on the hook Job
+  - it: uses an overridden gateway.valkey.initServiceAccount on the init Job
     set:
       <<: *base
       gateway.valkey.initServiceAccount: custom-valkey-init
@@ -1760,13 +1759,13 @@ tests:
           path: spec.template.spec.serviceAccountName
           value: custom-valkey-init
 
-  - it: uses an existing Valkey Secret and skips password init in the hook Job
+  - it: uses an existing Valkey Secret and skips password init in the init Job
     set:
       <<: *base
       gateway.valkey.existingSecret: my-valkey
     template: templates/gateway-valkey.yaml
     asserts:
-      # Hook Job (TLS only), Deployment and Service.
+      # Init Job (TLS only), Deployment and Service.
       - hasDocuments:
           count: 3
       - notExists:

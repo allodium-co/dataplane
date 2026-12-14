@@ -1,0 +1,71 @@
+suite: deployment schema wait
+templates:
+  - templates/deployment.yaml
+tests:
+  - it: waits for the target schema version and realm bootstrap with relational-jdbc
+    set:
+      persistence.type: relational-jdbc
+      persistence.postgres.host: postgres.example.svc.cluster.local
+      persistence.postgres.passwordSecret: polaris-db-secret
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: wait-for-schema
+      - equal:
+          path: spec.template.spec.initContainers[0].image
+          value: postgres@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059
+      - equal:
+          path: spec.template.spec.initContainers[0].imagePullPolicy
+          value: IfNotPresent
+      - equal:
+          path: spec.template.spec.initContainers[0].env
+          value:
+            - name: PGHOST
+              value: postgres.example.svc.cluster.local
+            - name: PGPORT
+              value: "5432"
+            - name: PGDATABASE
+              value: polaris_db
+            - name: PGUSER
+              value: polaris
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: polaris-db-secret
+                  key: password
+            - name: POLARIS_REALM
+              value: POLARIS
+      - matchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: 'v\.version_value = 6 AND p\.realm_id = :''realm'''
+      - notMatchRegex:
+          path: spec.template.spec.initContainers[0].command[2]
+          pattern: '\$\$|\$\('
+
+  - it: runs wait-for-schema after wait-for-postgres when both are enabled
+    set:
+      persistence.type: relational-jdbc
+      persistence.postgres.host: postgres.example.svc.cluster.local
+      persistence.postgres.passwordSecret: polaris-db-secret
+      waitForPostgres.enabled: true
+      waitForPostgres.host: postgres.example.svc.cluster.local
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 2
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: wait-for-postgres
+      - equal:
+          path: spec.template.spec.initContainers[1].name
+          value: wait-for-schema
+
+  - it: omits wait-for-schema with the in-memory metastore
+    set:
+      persistence.type: in-memory
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers

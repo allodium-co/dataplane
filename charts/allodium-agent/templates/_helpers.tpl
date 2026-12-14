@@ -19,6 +19,28 @@
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
+{{- define "agent.jobVersionSuffix" -}}
+{{- regexReplaceAll "[^a-z0-9-]+" (lower .Chart.Version) "-" | trimAll "-" -}}
+{{- end }}
+
+{{- define "agent.versionedJobName" -}}
+{{- $base := index . 0 -}}
+{{- $root := index . 1 -}}
+{{- $ver := include "agent.jobVersionSuffix" $root -}}
+{{- $rev := int ($root.Release.Revision | default 1) -}}
+{{- $revSuffix := "" -}}
+{{- if gt $rev 1 -}}
+{{- $revSuffix = printf "-r%d" $rev -}}
+{{- end -}}
+{{- $suffix := printf "-%s%s" $ver $revSuffix -}}
+{{- $maxBase := sub 63 (len $suffix) -}}
+{{- if lt (int $maxBase) 1 -}}
+{{- printf "%s%s" ($base | trunc 1 | trimSuffix "-") $suffix | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s%s" ($base | trunc (int $maxBase) | trimSuffix "-") $suffix -}}
+{{- end -}}
+{{- end }}
+
 {{- define "agent.labels" -}}
 helm.sh/chart: {{ include "agent.chart" . }}
 {{ include "agent.selectorLabels" . }}

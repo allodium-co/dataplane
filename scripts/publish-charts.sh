@@ -234,9 +234,21 @@ else
 fi
 
 echo "==> Bumping umbrella chart versions + their dependency pins to $VERSION"
+SAFE_VERSION="$(printf '%s' "$VERSION" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')"
 for u in "${UMBRELLAS[@]}"; do
   yq -i ".version = \"$VERSION\"" "$COPY_ROOT/$u/Chart.yaml"
   yq -i '(.dependencies[]? | .version) = "'"$VERSION"'"' "$COPY_ROOT/$u/Chart.yaml"
+  if [ -f "$COPY_ROOT/$u/release-steps.json" ]; then
+    SAFE_VERSION="$SAFE_VERSION" yq -i -p=json -o=json \
+      '(.steps[]? | select(.job != null and .job != "") | .job) |= sub("-[0-9]+-[0-9]+-[0-9]+.*$", "-" + strenv(SAFE_VERSION)) | (.migrations[]? | select(.job != null and .job != "") | .job) |= sub("-[0-9]+-[0-9]+-[0-9]+.*$", "-" + strenv(SAFE_VERSION))' \
+      "$COPY_ROOT/$u/release-steps.json"
+    overlong="$(yq -p=json -r '((.steps[]? | select(.job != null and .job != "") | .job), (.migrations[]? | select(.job != null and .job != "") | .job)) | select(length > 63)' "$COPY_ROOT/$u/release-steps.json")"
+    if [ -n "$overlong" ]; then
+      echo "ERROR: $u/release-steps.json has Job name(s) over 63 chars for VERSION=$VERSION:" >&2
+      printf '  %s\n' "$overlong" >&2
+      exit 1
+    fi
+  fi
 done
 
 echo "==> Linting + packaging standalone charts"

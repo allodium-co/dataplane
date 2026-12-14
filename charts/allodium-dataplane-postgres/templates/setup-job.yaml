@@ -3,23 +3,21 @@
 # databases and grants, the query_log.records table and its first
 # partitions, and the access_rules tables with the trigger that records
 # every rule change. It is the only workload that connects as
-# database.adminUser. A post-install/post-upgrade
-# hook, so it runs after Postgres and the NetworkPolicy admitting it exist,
-# and again on every upgrade so a rotated password Secret takes effect.
+# database.adminUser. Runs as a versioned Job after Postgres and the
+# NetworkPolicy admitting it exist, so each chart version reconciles schema
+# and rotated password Secrets cleanly.
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: postgres-setup
+  name: {{ include "allodium-dataplane-postgres.versionedJobName" (list "postgres-setup" .) }}
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: postgres-admin
     app.kubernetes.io/component: setup
-  annotations:
-    "helm.sh/hook": post-install,post-upgrade
-    "helm.sh/hook-delete-policy": before-hook-creation
 spec:
   # setup waits up to 5 minutes for Postgres on its own; a retry covers a
   # pod lost to its node, and the deadline bounds how long an install hangs.
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 2
   activeDeadlineSeconds: 900
   template:

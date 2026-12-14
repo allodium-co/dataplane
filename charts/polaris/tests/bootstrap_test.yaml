@@ -485,7 +485,7 @@ tests:
             name: CREDENTIAL_SECRET_NAME
           any: true
 
-  - it: renders a create-if-absent hook Job using the pre-provisioned ServiceAccount for catalog-credentials
+  - it: renders a versioned create-if-absent Job using the pre-provisioned ServiceAccount for catalog-credentials
     # Empty placeholders on first install; the bootstrap job writes service
     # principal credentials, and upgrades preserve existing Secret values
     # in-cluster without rendering a Secret.
@@ -496,14 +496,13 @@ tests:
       - isKind:
           of: Job
       - equal:
-          path: metadata.annotations["helm.sh/hook"]
-          value: pre-install,pre-upgrade
+          path: metadata.name
+          value: RELEASE-NAME-polaris-catalog-credentials-init-0-1-0
+      - notExists:
+          path: metadata.annotations
       - equal:
-          path: metadata.annotations["helm.sh/hook-weight"]
-          value: "-10"
-      - equal:
-          path: metadata.annotations["helm.sh/hook-delete-policy"]
-          value: before-hook-creation,hook-succeeded
+          path: spec.ttlSecondsAfterFinished
+          value: 86400
       - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/name"]
           value: allodium-init-secrets
@@ -534,7 +533,24 @@ tests:
           path: spec.template.spec.serviceAccountName
           value: custom-polaris-creds-init
 
-  - it: renders no catalog-credentials hook Job when catalogCredentials.create is false
+  - it: keeps the catalog-credentials Job name within 63 DNS-label characters for long local chart versions
+    template: templates/catalog-credentials-secret.yaml
+    chart:
+      version: 0.0.0-local.1797261024
+    set:
+      fullnameOverride: a-very-long-polaris-release-name-that-fills-the-dns-label
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: '^[a-z][a-z0-9-]{0,62}$'
+      - matchRegex:
+          path: metadata.name
+          pattern: '-0-0-0-local-1797261024$'
+
+  - it: renders no catalog-credentials Job when catalogCredentials.create is false
     template: templates/catalog-credentials-secret.yaml
     set:
       catalogCredentials.create: false

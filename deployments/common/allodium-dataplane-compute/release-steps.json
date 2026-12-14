@@ -1,0 +1,62 @@
+{
+  "component": "compute",
+  "polaris_schema_version": 6,
+  "steps": [
+    {
+      "name": "polaris-catalog-credentials-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "polaris-catalog-credentials-init-0-1-0",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "agent-trino-internal-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "agent-trino-internal-init-0-1-2",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "gateway-mask-salt-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "gateway-mask-salt-init-0-1-7",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "gateway-valkey-init",
+      "kind": "job",
+      "component": "compute",
+      "job": "gateway-valkey-init-0-1-7",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "polaris-schema-bootstrap",
+      "kind": "job",
+      "component": "compute",
+      "job": "polaris-schema-bootstrap-0-1-0",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "compute-apply",
+      "kind": "apply",
+      "component": "compute",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "compute-wait",
+      "kind": "wait",
+      "component": "compute",
+      "timeout_seconds": 600
+    }
+  ],
+  "migrations": [
+    {
+      "id": "polaris-schema-v6",
+      "component": "compute",
+      "database": "polaris",
+      "job": "polaris-schema-bootstrap-0-1-0",
+      "class": "irreversible"
+    }
+  ]
+}

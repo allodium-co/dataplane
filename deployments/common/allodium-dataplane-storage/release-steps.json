@@ -1,0 +1,40 @@
+{
+  "component": "storage",
+  "steps": [
+    {
+      "name": "postgres-role-secrets",
+      "kind": "job",
+      "component": "storage",
+      "job": "postgres-role-secrets-0-1-0",
+      "timeout_seconds": 120
+    },
+    {
+      "name": "storage-apply",
+      "kind": "apply",
+      "component": "storage",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "storage-wait",
+      "kind": "wait",
+      "component": "storage",
+      "timeout_seconds": 300
+    },
+    {
+      "name": "postgres-setup",
+      "kind": "job",
+      "component": "storage",
+      "job": "postgres-setup-0-1-0",
+      "timeout_seconds": 900
+    }
+  ],
+  "migrations": [
+    {
+      "id": "postgres-setup",
+      "component": "storage",
+      "database": "postgres",
+      "job": "postgres-setup-0-1-0",
+      "class": "expand"
+    }
+  ]
+}
