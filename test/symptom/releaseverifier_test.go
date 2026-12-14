@@ -1361,3 +1361,212 @@ func TestUpdaterModuleSetsLogicalRoleNamespaceMap(t *testing.T) {
 		t.Fatalf("CLI render with VERIFIER_NAMESPACE_MAP=%q code=%d out=%q err=%q", renderedEnv, code, out.String(), errBuf.String())
 	}
 }
+
+type symptomVersionPolicyGate struct {
+	allowVersion string
+}
+
+func (g symptomVersionPolicyGate) Evaluate(
+	_ context.Context,
+	_ releaseverifier.UpdatePolicy,
+	manifest release.Manifest,
+	_ release.Digest,
+	_, _ time.Time,
+) releaseverifier.PolicyGateDecision {
+	if manifest.Version == g.allowVersion {
+		return releaseverifier.PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}
+	}
+	return releaseverifier.PolicyGateDecision{}
+}
+
+func twoMinorVerifierManifest(version string, seq int64, kind release.Kind, crdRev int, imageDigest string) release.Manifest {
+	m := sampleManifest(version, seq, kind, 1)
+	m.Requires.CRDRevision = crdRev
+	m.Components[0].Chart = nil
+	m.Components[0].Images = []release.Image{{
+		Name:   "allodium-agent",
+		Digest: release.Digest(imageDigest),
+		Origin: release.OriginFirstParty,
+	}}
+	return m
+}
+
+func listEnvtestReleases(t *testing.T, store releaseverifier.ReleaseStore) map[string]releaseverifier.Release {
+	t.Helper()
+	items, err := store.List(timeout(t, 15*time.Second))
+	if err != nil {
+		t.Fatalf("list releases: %v", err)
+	}
+	byName := make(map[string]releaseverifier.Release, len(items))
+	for _, item := range items {
+		byName[item.Metadata.Name] = item
+	}
+	return byName
+}
+
+func newSymptomTwoMinorVerifier(
+	t *testing.T,
+	h *cliFeedHarness,
+	cfg releaseverifier.Config,
+	store releaseverifier.ReleaseStore,
+) *releaseverifier.Verifier {
+	t.Helper()
+	cfg.PinnedRoot = h.pinnedRoot
+	cfg.Channel = release.ChannelStable
+	cfg.Now = func() time.Time { return h.now }
+	v, err := releaseverifier.NewVerifier(cfg, h.fsRepo(), nil, store, nil, nil, releaseverifier.NewMetrics())
+	if err != nil {
+		t.Fatalf("NewVerifier(%s): %v", cfg.RunningVersion, err)
+	}
+	return v
+}
+
+func assertEnvtestReleaseAbsent(t *testing.T, label string, items map[string]releaseverifier.Release, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		if rel, exists := items[name]; exists {
+			t.Fatalf("%s: unexpected Release %q present: %+v", label, name, rel.Status)
+		}
+	}
+}
+
+func assertEnvtestReleaseAvailable(t *testing.T, updaterNS, name, wantKind, wantDeclaredKind string) {
+	t.Helper()
+	rel := getReleaseFromEnvtest(t, updaterNS, name)
+	if rel.Status.Phase != releaseverifier.PhaseAvailable || !rel.Status.Verified {
+		t.Fatalf("%s/%s status = %+v, want Available verified", updaterNS, name, rel.Status)
+	}
+	if rel.Status.Kind != wantKind {
+		t.Fatalf("%s/%s kind = %q, want %q", updaterNS, name, rel.Status.Kind, wantKind)
+	}
+	if wantDeclaredKind != "" && rel.Status.DeclaredKind != wantDeclaredKind {
+		t.Fatalf("%s/%s declaredKind = %q, want %q", updaterNS, name, rel.Status.DeclaredKind, wantDeclaredKind)
+	}
+}
+
+func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	h := newCLIFeedHarness(t, now)
+
+	img142 := "sha256:" + strings.Repeat("a", 64)
+	img151 := "sha256:" + strings.Repeat("b", 64)
+	img143 := "sha256:" + strings.Repeat("c", 64)
+	img152 := "sha256:" + strings.Repeat("d", 64)
+
+	m142 := twoMinorVerifierManifest("1.4.2", 8, release.KindFeature, 1, img142)
+	m151 := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 2, img151)
+	m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+	m152 := twoMinorVerifierManifest("1.5.2", 12, release.KindSecurity, 2, img152)
+
+	d142 := h.publish(m142)
+	h.publish(m151)
+	h.publish(m143)
+	h.verifyRepo()
+
+	ns151 := k8stest.Namespace(t)
+	comp151 := k8stest.Namespace(t)
+	sa151, _, _, _ := setupVerifierRBAC(t, ns151, comp151)
+	store151 := releaseverifier.NewK8sReleaseStore(sa151, ns151)
+	v151 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
+		RunningVersion:    "1.5.1",
+		InstalledManifest: &m151,
+	}, store151)
+	if _, err := v151.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("1.5.1 PollOnce: %v", err)
+	}
+	assertEnvtestReleaseAbsent(t, "1.5.1 before 1.5.2", listEnvtestReleases(t, store151), "feed-stable", "release-1.4.3")
+
+	ns142 := k8stest.Namespace(t)
+	comp142 := k8stest.Namespace(t)
+	sa142, _, _, _ := setupVerifierRBAC(t, ns142, comp142)
+	createEnvtestConfigMap(t, ns142, releaseverifier.AllowListConfigMapName, map[string]string{})
+	createEnvtestPod(t, comp142, "agent-142-0", "agent", "agent", "ghcr.io/allodium/agent@"+img142)
+	store142 := releaseverifier.NewK8sReleaseStore(sa142, ns142)
+	v142 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
+		RunningVersion:     "1.4.2",
+		InstalledManifest:  &m142,
+		PlatformNamespaces: []string{comp142},
+		Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": comp142}},
+		PolicyGate:         symptomVersionPolicyGate{allowVersion: "1.4.3"},
+		AllowList:          releaseverifier.NewK8sAllowListStore(sa142, ns142, releaseverifier.AllowListConfigMapName),
+		Pods:               releaseverifier.NewK8sPodReader(sa142),
+	}, store142)
+	if _, err := v142.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("1.4.2 PollOnce: %v", err)
+	}
+	assertEnvtestReleaseAvailable(t, ns142, "release-1.4.3", string(release.KindSecurity), string(release.KindSecurity))
+	assertEnvtestReleaseAvailable(t, ns142, "release-1.5.1", string(release.KindFeature), string(release.KindFeature))
+	assertEnvtestReleaseAbsent(t, "1.4.2 dual candidates", listEnvtestReleases(t, store142), "feed-stable")
+
+	allowKey := releaseverifier.AllowListKey(comp142, "agent")
+	cmData := getEnvtestConfigMapData(t, ns142, releaseverifier.AllowListConfigMapName)
+	if !strings.Contains(cmData[allowKey], img143) {
+		t.Fatalf("allowlist[%s] = %q, want promoted 1.4.3 digest %s", allowKey, cmData[allowKey], img143)
+	}
+	if strings.Contains(cmData[allowKey], img151) {
+		t.Fatalf("allowlist[%s] = %q, must not contain withheld 1.5.1 digest %s", allowKey, cmData[allowKey], img151)
+	}
+
+	ns143 := k8stest.Namespace(t)
+	comp143 := k8stest.Namespace(t)
+	sa143, _, _, _ := setupVerifierRBAC(t, ns143, comp143)
+	store143 := releaseverifier.NewK8sReleaseStore(sa143, ns143)
+	v143 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
+		RunningVersion:    "1.4.3",
+		InstalledManifest: &m143,
+	}, store143)
+	if _, err := v143.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("1.4.3 initial PollOnce: %v", err)
+	}
+	assertEnvtestReleaseAbsent(t, "1.4.3 before 1.5.2", listEnvtestReleases(t, store143), "feed-stable", "release-1.5.1")
+
+	h.publish(m152)
+	h.verifyRepo()
+
+	if _, err := v143.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("1.4.3 PollOnce after 1.5.2: %v", err)
+	}
+	assertEnvtestReleaseAvailable(t, ns143, "release-1.5.2", string(release.KindFeature), string(release.KindSecurity))
+
+	if _, err := v151.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("1.5.1 PollOnce after 1.5.2: %v", err)
+	}
+	assertEnvtestReleaseAvailable(t, ns151, "release-1.5.2", string(release.KindSecurity), string(release.KindSecurity))
+
+	h.revoke(d142, "1.4.2", 8, 11, "critical security defect in 1.4.2")
+	nsRec := k8stest.Namespace(t)
+	compRec := k8stest.Namespace(t)
+	saRec, _, _, _ := setupVerifierRBAC(t, nsRec, compRec)
+	storeRec := releaseverifier.NewK8sReleaseStore(saRec, nsRec)
+	if _, err := storeRec.Upsert(timeout(t, 15*time.Second), releaseverifier.Release{
+		APIVersion: releaseverifier.APIVersion,
+		Kind:       releaseverifier.ReleaseKind,
+		Metadata:   releaseverifier.ObjectMeta{Name: "release-1.4.2"},
+		Spec: releaseverifier.ReleaseSpec{
+			Channel:  string(release.ChannelStable),
+			Version:  "1.4.2",
+			Sequence: 8,
+			Digest:   string(d142),
+		},
+		Status: releaseverifier.ReleaseStatus{
+			Phase:    releaseverifier.PhaseAvailable,
+			Verified: true,
+			Version:  "1.4.2",
+			Sequence: 8,
+			Channel:  string(release.ChannelStable),
+			Digest:   string(d142),
+		},
+	}); err != nil {
+		t.Fatalf("seed revoked release-1.4.2: %v", err)
+	}
+	vRec := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
+		RunningVersion:    "1.4.2",
+		InstalledManifest: &m142,
+	}, storeRec)
+	if _, err := vRec.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("revoked 1.4.2 recovery PollOnce: %v", err)
+	}
+	assertEnvtestReleaseAvailable(t, nsRec, "release-1.4.3", string(release.KindSecurity), string(release.KindSecurity))
+	assertEnvtestReleaseAvailable(t, nsRec, "release-1.5.2", string(release.KindFeature), string(release.KindSecurity))
+	assertEnvtestReleaseAbsent(t, "revoked 1.4.2 recovery", listEnvtestReleases(t, storeRec), "feed-stable", "release-1.5.1")
+}

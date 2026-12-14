@@ -401,10 +401,11 @@ func sampleManifest(version string, seq int64, chart *release.Chart) release.Man
 }
 
 type memReleaseStore struct {
-	mu        sync.Mutex
-	items     map[string]Release
-	listErr   error
-	upsertErr error
+	mu         sync.Mutex
+	items      map[string]Release
+	listErr    error
+	upsertErr  error
+	failOnName string
 }
 
 func newMemReleaseStore() *memReleaseStore {
@@ -434,7 +435,7 @@ func (s *memReleaseStore) List(_ context.Context) ([]Release, error) {
 func (s *memReleaseStore) Upsert(_ context.Context, rel Release) (Release, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.upsertErr != nil {
+	if s.upsertErr != nil && (s.failOnName == "" || s.failOnName == rel.Metadata.Name) {
 		return Release{}, s.upsertErr
 	}
 	if existing, ok := s.items[rel.Metadata.Name]; ok {
@@ -966,6 +967,8 @@ func TestMetricsAndHTTPHandler(t *testing.T) {
 	m.ObserveVerified(ReleaseStatus{Version: "1.0.0", Sequence: 3}, now)
 	m.ObserveCurrentDrift("0.9.0", 1)
 	m.AddDriftedObjects(2)
+	m.ObserveFeedFresh(now.Add(2*time.Hour).Format(time.RFC3339), now)
+	m.ObserveFeedFresh("invalid-timestamp", now)
 	m.ObserveRefused("", false)
 
 	ready := false
@@ -995,5 +998,386 @@ func TestMetricsAndHTTPHandler(t *testing.T) {
 	raw, _ := io.ReadAll(recMetrics.Body)
 	if recMetrics.Code != http.StatusOK || !strings.Contains(string(raw), `reason="unknown"`) {
 		t.Errorf("/metrics = %d, body missing unknown refusal counter", recMetrics.Code)
+	}
+}
+
+type versionAllowPolicyGate struct {
+	allowVersion string
+}
+
+func (g versionAllowPolicyGate) Evaluate(
+	_ context.Context,
+	_ UpdatePolicy,
+	manifest release.Manifest,
+	_ release.Digest,
+	_, _ time.Time,
+) PolicyGateDecision {
+	if manifest.Version == g.allowVersion {
+		return PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}
+	}
+	return PolicyGateDecision{}
+}
+
+type stubAllowListStore struct {
+	data map[string]string
+}
+
+func (s *stubAllowListStore) Get(context.Context) (map[string]string, bool, error) {
+	cp := make(map[string]string, len(s.data))
+	for k, v := range s.data {
+		cp[k] = v
+	}
+	return cp, true, nil
+}
+
+func (s *stubAllowListStore) Update(_ context.Context, data map[string]string) error {
+	cp := make(map[string]string, len(data))
+	for k, v := range data {
+		cp[k] = v
+	}
+	s.data = cp
+	return nil
+}
+
+type stubPodReader struct {
+	pods []PodSummary
+}
+
+func (r *stubPodReader) ListPods(context.Context, string) ([]PodSummary, error) {
+	return r.pods, nil
+}
+
+func twoMinorTestManifest(version string, seq int64, kind release.Kind, crdRev int, digestChar string) release.Manifest {
+	m := sampleManifest(version, seq, nil)
+	m.Kind = kind
+	m.Requires.CRDRevision = crdRev
+	m.Components[0].Images[0].Digest = release.Digest("sha256:" + strings.Repeat(digestChar, 64))
+	return m
+}
+
+func scrapeMetricsBody(t *testing.T, m *Metrics, ready func() bool) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	NewHTTPHandler(m, ready).ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/metrics = %d, want 200", rec.Code)
+	}
+	return rec.Body.String()
+}
+
+func TestVerifier_TwoSupportedMinorsUpToDateOn151(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	feed.publish(m142, true, feed.targetKeys[:2])
+	feed.publish(m151, true, feed.targetKeys[:2])
+	feed.publish(m143, true, feed.targetKeys[:2])
+
+	store := newMemReleaseStore()
+	_, _ = store.Upsert(context.Background(), Release{
+		Metadata: ObjectMeta{Name: "feed-stable"},
+		Status:   ReleaseStatus{Phase: PhaseStale, Stale: true, Reason: string(releasetrust.ReasonStale)},
+	})
+	metrics := NewMetrics()
+	metrics.ObserveRefused(releasetrust.ReasonStale, true)
+
+	cfg := Config{
+		PinnedRoot:        feed.pinnedRoot,
+		Channel:           release.ChannelStable,
+		RunningVersion:    "1.5.1",
+		InstalledManifest: &m151,
+		CurrentSequence:   10,
+		Now:               func() time.Time { return now },
+	}
+	v, err := NewVerifier(cfg, feed.fsRepo(), nil, store, nil, nil, metrics)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	if _, err := v.PollOnce(context.Background()); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if !v.Ready() {
+		t.Fatal("verifier should be ready when up to date")
+	}
+	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
+		t.Error("prior feed-stable refusal should be cleared")
+	}
+	if _, exists, _ := store.Get(context.Background(), "release-1.4.3"); exists {
+		t.Error("release-1.4.3 must not be written for install on 1.5.1")
+	}
+	body := scrapeMetricsBody(t, metrics, v.Ready)
+	if !strings.Contains(body, "allodium_release_verifier_feed_stale 0") {
+		t.Errorf("/metrics missing feed_stale 0:\n%s", body)
+	}
+
+	feedRes, err := VerifyFeed(context.Background(), feed.fsRepo(), cfg)
+	if err != nil {
+		t.Fatalf("VerifyFeed: %v", err)
+	}
+	if len(feedRes.Candidates) != 0 {
+		t.Errorf("VerifyFeed candidates = %d, want 0", len(feedRes.Candidates))
+	}
+}
+
+func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	m152 := twoMinorTestManifest("1.5.2", 12, release.KindSecurity, 2, "d")
+	feed.publish(m142, true, feed.targetKeys[:2])
+	feed.publish(m151, true, feed.targetKeys[:2])
+	feed.publish(m143, true, feed.targetKeys[:2])
+
+	d142 := string(m142.Components[0].Images[0].Digest)
+	d151 := string(m151.Components[0].Images[0].Digest)
+	d143 := string(m143.Components[0].Images[0].Digest)
+
+	store := newMemReleaseStore()
+	allowStore := &stubAllowListStore{data: map[string]string{}}
+	pods := &stubPodReader{pods: []PodSummary{{
+		Namespace: "allodium-platform",
+		Name:      "agent-0",
+		Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
+		Containers: []PodContainerSummary{{
+			Kind:  "containers",
+			Name:  "agent",
+			Image: "ghcr.io/allodium/agent@" + d142,
+		}},
+	}}}
+	metrics := NewMetrics()
+	dynRepo := &mutableRepo{feed: feed}
+	v, err := NewVerifier(Config{
+		PinnedRoot:         feed.pinnedRoot,
+		Channel:            release.ChannelStable,
+		RunningVersion:     "1.4.2",
+		InstalledManifest:  &m142,
+		CurrentSequence:    8,
+		PlatformNamespaces: []string{"allodium-platform"},
+		PolicyGate:         versionAllowPolicyGate{allowVersion: "1.4.3"},
+		AllowList:          allowStore,
+		Pods:               pods,
+		Now:                func() time.Time { return now },
+	}, dynRepo, nil, store, nil, nil, metrics)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	got, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got.Metadata.Name != "release-1.4.3" {
+		t.Fatalf("PollOnce returned %q, want release-1.4.3 (SameMinor first)", got.Metadata.Name)
+	}
+	rel143, ok143, _ := store.Get(context.Background(), "release-1.4.3")
+	if !ok143 || rel143.Status.Phase != PhaseAvailable || rel143.Status.Kind != string(release.KindSecurity) {
+		t.Fatalf("release-1.4.3 = (%+v, %v), want Available security", rel143.Status, ok143)
+	}
+	rel151, ok151, _ := store.Get(context.Background(), "release-1.5.1")
+	if !ok151 || rel151.Status.Phase != PhaseAvailable || rel151.Status.Kind != string(release.KindFeature) {
+		t.Fatalf("release-1.5.1 = (%+v, %v), want Available feature", rel151.Status, ok151)
+	}
+	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
+		t.Error("unexpected feed-stable refusal")
+	}
+
+	key := AllowListKey("allodium-platform", "agent")
+	allowed := allowStore.data[key]
+	if !strings.Contains(allowed, d142) || !strings.Contains(allowed, d143) {
+		t.Errorf("allowlist[%s] = %q, want baseline %s and promoted %s", key, allowed, d142, d143)
+	}
+	if strings.Contains(allowed, d151) {
+		t.Errorf("allowlist[%s] = %q must not contain unpromoted 1.5.1 digest %s", key, allowed, d151)
+	}
+
+	feed.publish(m152, true, feed.targetKeys[:2])
+	got2, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+	if got2.Metadata.Name != "release-1.4.3" {
+		t.Fatalf("second PollOnce returned %q, want release-1.4.3", got2.Metadata.Name)
+	}
+	rel152, ok152, _ := store.Get(context.Background(), "release-1.5.2")
+	if !ok152 || rel152.Status.Kind != string(release.KindFeature) || rel152.Status.DeclaredKind != string(release.KindSecurity) {
+		t.Fatalf("release-1.5.2 = (%+v, %v), want feature/security", rel152.Status, ok152)
+	}
+	body := scrapeMetricsBody(t, metrics, v.Ready)
+	if !strings.Contains(body, "allodium_release_verifier_newest_verified_sequence 12") {
+		t.Errorf("/metrics missing newest_verified_sequence 12:\n%s", body)
+	}
+}
+
+func TestVerifier_TwoSupportedMinorsInstallOn143Then152Published(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	m152 := twoMinorTestManifest("1.5.2", 12, release.KindSecurity, 2, "d")
+	feed.publish(m142, true, feed.targetKeys[:2])
+	feed.publish(m151, true, feed.targetKeys[:2])
+	feed.publish(m143, true, feed.targetKeys[:2])
+
+	store := newMemReleaseStore()
+	dynRepo := &mutableRepo{feed: feed}
+	v, err := NewVerifier(Config{
+		PinnedRoot:        feed.pinnedRoot,
+		Channel:           release.ChannelStable,
+		RunningVersion:    "1.4.3",
+		InstalledManifest: &m143,
+		CurrentSequence:   11,
+		Now:               func() time.Time { return now },
+	}, dynRepo, nil, store, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	if _, err := v.PollOnce(context.Background()); err != nil {
+		t.Fatalf("first PollOnce: %v", err)
+	}
+	if _, exists, _ := store.Get(context.Background(), "release-1.5.1"); exists {
+		t.Error("1.4.3 must not write older-sequence release-1.5.1")
+	}
+	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
+		t.Error("1.4.3 must not write feed-stable")
+	}
+
+	feed.publish(m152, true, feed.targetKeys[:2])
+	got, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+	if got.Metadata.Name != "release-1.5.2" || got.Status.Phase != PhaseAvailable {
+		t.Fatalf("got = %+v, want Available release-1.5.2", got)
+	}
+	if got.Status.Kind != string(release.KindFeature) || got.Status.DeclaredKind != string(release.KindSecurity) {
+		t.Fatalf("kind=%s declaredKind=%s, want feature/security", got.Status.Kind, got.Status.DeclaredKind)
+	}
+}
+
+func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	feed.publish(m142, true, feed.targetKeys[:2])
+	tgt151 := feed.publish(m151, true, feed.targetKeys[:2])
+	feed.publish(m143, true, feed.targetKeys[:2])
+	feed.writeHold(tgt151.Digest(), "next minor soak regression")
+
+	store := newMemReleaseStore()
+	_, _ = store.Upsert(context.Background(), Release{Metadata: ObjectMeta{Name: "feed-stable"}})
+	events := &memEventRecorder{}
+	metrics := NewMetrics()
+	v, err := NewVerifier(Config{
+		PinnedRoot:        feed.pinnedRoot,
+		Channel:           release.ChannelStable,
+		RunningVersion:    "1.4.2",
+		InstalledManifest: &m142,
+		CurrentSequence:   8,
+		Now:               func() time.Time { return now },
+	}, feed.fsRepo(), nil, store, nil, events, metrics)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	got, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got.Metadata.Name != "release-1.4.3" || got.Status.Phase != PhaseAvailable {
+		t.Fatalf("PollOnce = %+v, want Available release-1.4.3", got)
+	}
+	rel143, ok143, _ := store.Get(context.Background(), "release-1.4.3")
+	if !ok143 || rel143.Status.Phase != PhaseAvailable || !rel143.Status.Verified {
+		t.Fatalf("release-1.4.3 = (%+v, %v)", rel143.Status, ok143)
+	}
+	rel151, ok151, _ := store.Get(context.Background(), "release-1.5.1")
+	if !ok151 || rel151.Status.Phase != PhaseRefused || rel151.Status.Verified {
+		t.Fatalf("release-1.5.1 = (%+v, %v), want Refused", rel151.Status, ok151)
+	}
+	if rel151.Status.Reason != string(releasetrust.ReasonHeld) || rel151.Status.Hold == nil || rel151.Status.Hold.Reason != "next minor soak regression" {
+		t.Fatalf("release-1.5.1 hold = %+v, reason=%q", rel151.Status.Hold, rel151.Status.Reason)
+	}
+	if rel151.Spec.Version != "1.5.1" || rel151.Spec.Sequence != 10 || rel151.Spec.Digest != string(tgt151.Digest()) {
+		t.Fatalf("release-1.5.1 spec = %+v", rel151.Spec)
+	}
+	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
+		t.Error("feed-stable must not exist when one candidate verifies")
+	}
+	if len(events.events) != 2 || events.events[0].reason != "ReleaseVerified" || events.events[1].reason != "ReleaseRefused" || events.events[1].releaseName != "release-1.5.1" {
+		t.Errorf("events = %+v", events.events)
+	}
+	body := scrapeMetricsBody(t, metrics, v.Ready)
+	if !strings.Contains(body, `allodium_release_verifier_verification_failures_total{reason="held"} 1`) {
+		t.Errorf("/metrics missing held refusal counter:\n%s", body)
+	}
+
+	failStore := newMemReleaseStore()
+	failStore.failOnName = "release-1.5.1"
+	failStore.upsertErr = errors.New("refusal upsert failed")
+	vFail, err := NewVerifier(Config{
+		PinnedRoot:        feed.pinnedRoot,
+		Channel:           release.ChannelStable,
+		RunningVersion:    "1.4.2",
+		InstalledManifest: &m142,
+		Now:               func() time.Time { return now },
+	}, feed.fsRepo(), nil, failStore, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewVerifier failStore: %v", err)
+	}
+	if _, err := vFail.PollOnce(context.Background()); err == nil {
+		t.Error("expected error when saving candidate refusal fails")
+	}
+}
+
+func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	_, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.5.1", standardChartFiles("allodium-agent", "1.5.1"))
+	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
+	m151.Components[0].Chart = &chartMeta
+	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	feed.publish(m142, true, feed.targetKeys[:2])
+	feed.publish(m151, true, feed.targetKeys[:2])
+	feed.publish(m143, true, feed.targetKeys[:2])
+
+	v, err := NewVerifier(Config{
+		PinnedRoot:        feed.pinnedRoot,
+		Channel:           release.ChannelStable,
+		RunningVersion:    "1.4.2",
+		InstalledManifest: &m142,
+		Now:               func() time.Time { return now },
+	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	got, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if got.Metadata.Name != "feed-stable" || got.Status.Reason != string(releasetrust.ReasonRepositoryUnavailable) {
+		t.Fatalf("got = %+v, want feed-stable repository_unavailable", got)
+	}
+	if v.state.LastSeenSequence != 0 {
+		t.Errorf("state.LastSeenSequence = %d, want 0 after chart render refusal", v.state.LastSeenSequence)
 	}
 }

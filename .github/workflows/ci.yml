@@ -197,6 +197,9 @@ jobs:
           restore-keys: |
             go-build-${{ runner.os }}-
 
+      - name: Install PC/SC headers for PIV
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcsclite-dev pkg-config
+
       # The symptom tests boot a real kube-apiserver and etcd
       # (internal/k8stest) fetched by setup-envtest. KUBEBUILDER_ASSETS pins
       # them to the Makefile's ENVTEST_K8S_VERSION, and ENVTEST_REQUIRED=1

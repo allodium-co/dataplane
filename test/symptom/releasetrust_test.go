@@ -8,12 +8,15 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -27,6 +30,7 @@ import (
 	"sigsum.org/sigsum-go/pkg/proof"
 	sigsumtypes "sigsum.org/sigsum-go/pkg/types"
 
+	"github.com/allodium-co/dataplane/internal/releasecli"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
@@ -785,7 +789,8 @@ func TestReleaseTrustEnforcesUpdaterVersionSecurityRulesAndRevocationFreshness(t
 
 	t.Run("invalid security release transition refused", func(t *testing.T) {
 		badSec := repo.clone()
-		m := sampleManifest("1.5.1", 11, release.KindSecurity, 1)
+		m := sampleManifest("1.4.3", 11, release.KindSecurity, 1)
+		m.Requires.CRDRevision = 1
 		badSec.publishRelease(m, badSec.targetKeys[:2], true)
 		secReq := req
 		secReq.State = installed.State
@@ -994,4 +999,348 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 func mustVerifyErr(repo releasetrust.Repository, req releasetrust.Request) error {
 	_, err := releasetrust.Verify(context.Background(), repo, req)
 	return err
+}
+
+type testPIVSigner struct {
+	*releasecli.SoftwareSigner
+}
+
+func (s *testPIVSigner) Hardware() bool {
+	return true
+}
+
+func newTestPIVSigner(t *testing.T, desc string) *testPIVSigner {
+	t.Helper()
+	priv, err := releasecli.GenerateSoftwareP256Key()
+	if err != nil {
+		t.Fatalf("generate p256 key: %v", err)
+	}
+	sw, err := releasecli.NewSoftwareSigner(priv, desc)
+	if err != nil {
+		t.Fatalf("new software signer: %v", err)
+	}
+	return &testPIVSigner{SoftwareSigner: sw}
+}
+
+func newTestSoftwareSigner(t *testing.T, desc string) *releasecli.SoftwareSigner {
+	t.Helper()
+	priv, err := releasecli.GenerateSoftwareP256Key()
+	if err != nil {
+		t.Fatalf("generate p256 key: %v", err)
+	}
+	sw, err := releasecli.NewSoftwareSigner(priv, desc)
+	if err != nil {
+		t.Fatalf("new software signer: %v", err)
+	}
+	return sw
+}
+
+func (s testSigsum) Submit(_ context.Context, req releasecli.SigsumSubmitRequest) (proof.SigsumProof, error) {
+	checksum := sigsumcrypto.HashBytes(req.Message[:])
+	sig, err := sigsumtypes.SignLeafChecksum(req.Signer, &checksum)
+	if err != nil {
+		return proof.SigsumProof{}, err
+	}
+	pub := req.Signer.Public()
+	leaf := sigsumtypes.Leaf{
+		Checksum:  checksum,
+		Signature: sig,
+		KeyHash:   pub.Hash(),
+	}
+	otherLeafHash := sigsumcrypto.HashBytes([]byte("earlier-log-entry"))
+	leafHash := leaf.ToHash()
+	rootHash := merkle.HashInteriorNode(&otherLeafHash, &leafHash)
+	th := sigsumtypes.TreeHead{Size: 2, RootHash: rootHash}
+	sth, err := th.Sign(s.logSigner)
+	if err != nil {
+		return proof.SigsumProof{}, err
+	}
+	origin := sigsumtypes.SigsumCheckpointOrigin(&s.logPub)
+	cs, err := th.Cosign(s.witnessSign, origin, 1797163200)
+	if err != nil {
+		return proof.SigsumProof{}, err
+	}
+	return proof.SigsumProof{
+		LogKeyHash: s.logPub.Hash(),
+		Leaf:       proof.NewShortLeaf(&leaf),
+		TreeHead: sigsumtypes.CosignedTreeHead{
+			SignedTreeHead: sth,
+			Cosignatures: map[sigsumcrypto.Hash]sigsumtypes.Cosignature{
+				s.witnessPub.Hash(): cs,
+			},
+		},
+		Inclusion: sigsumtypes.InclusionProof{
+			LeafIndex: 1,
+			Path:      []sigsumcrypto.Hash{otherLeafHash},
+		},
+	}, nil
+}
+
+type cliFeedHarness struct {
+	t           *testing.T
+	repoDir     string
+	now         time.Time
+	rootSigners []releasecli.Signer
+	targSigners []releasecli.Signer
+	snapSigner  releasecli.Signer
+	tsSigner    releasecli.Signer
+	sigsum      testSigsum
+	pinnedRoot  []byte
+}
+
+func newCLIFeedHarness(t *testing.T, now time.Time) *cliFeedHarness {
+	t.Helper()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	rootSigners := []releasecli.Signer{
+		newTestPIVSigner(t, "root-1"),
+		newTestPIVSigner(t, "root-2"),
+		newTestPIVSigner(t, "root-3"),
+	}
+	targSigners := []releasecli.Signer{
+		newTestPIVSigner(t, "targets-1"),
+		newTestPIVSigner(t, "targets-2"),
+		newTestPIVSigner(t, "targets-3"),
+	}
+	snapSigner := newTestSoftwareSigner(t, "snapshot")
+	tsSigner := newTestSoftwareSigner(t, "timestamp")
+	sigsum := newTestSigsum(t)
+	sigsumCfg := sigsum.config()
+	sigsumCfg.SubmitKeys = []string{formatOpenSSHEd25519Pub(sigsum.submitPub)}
+	sigsumCfg.Mode = releasetrust.LogProofRequired
+
+	_, err := releasecli.InitRoot(releasecli.RootInitOptions{
+		RepoDir:            repoDir,
+		RootKeys:           tufKeysForSigners(t, rootSigners),
+		RootThreshold:      2,
+		TargetsKeys:        tufKeysForSigners(t, targSigners),
+		TargetsThreshold:   2,
+		SnapshotKeys:       tufKeysForSigners(t, []releasecli.Signer{snapSigner}),
+		SnapshotThreshold:  1,
+		TimestampKeys:      tufKeysForSigners(t, []releasecli.Signer{tsSigner}),
+		TimestampThreshold: 1,
+		Sigsum:             &sigsumCfg,
+		Signers:            rootSigners[:2],
+		Now:                now,
+	})
+	if err != nil {
+		t.Fatalf("InitRoot: %v", err)
+	}
+	pinnedRoot, err := os.ReadFile(filepath.Join(repoDir, "metadata", "1.root.json"))
+	if err != nil {
+		t.Fatalf("read pinned root: %v", err)
+	}
+	return &cliFeedHarness{
+		t:           t,
+		repoDir:     repoDir,
+		now:         now,
+		rootSigners: rootSigners,
+		targSigners: targSigners,
+		snapSigner:  snapSigner,
+		tsSigner:    tsSigner,
+		sigsum:      sigsum,
+		pinnedRoot:  pinnedRoot,
+	}
+}
+
+func formatOpenSSHEd25519Pub(pub sigsumcrypto.PublicKey) string {
+	var buf bytes.Buffer
+	buf.Write([]byte{0, 0, 0, 11})
+	buf.WriteString("ssh-ed25519")
+	buf.Write([]byte{0, 0, 0, 32})
+	buf.Write(pub[:])
+	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(buf.Bytes()) + " test-submitter"
+}
+
+func tufKeysForSigners(t *testing.T, signers []releasecli.Signer) []*metadata.Key {
+	t.Helper()
+	keys := make([]*metadata.Key, 0, len(signers))
+	for _, s := range signers {
+		k, err := s.TUFKey()
+		if err != nil {
+			t.Fatalf("TUFKey: %v", err)
+		}
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+func (h *cliFeedHarness) publish(m release.Manifest) release.Digest {
+	h.t.Helper()
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		h.t.Fatalf("marshal manifest %s: %v", m.Version, err)
+	}
+	res, err := releasecli.AddRelease(context.Background(), releasecli.AddReleaseOptions{
+		RepoDir:      h.repoDir,
+		RawManifest:  raw,
+		SigsumSubmit: h.sigsum,
+		SigsumSigner: h.sigsum.submitSigner,
+		Signers:      h.targSigners[:2],
+		Now:          h.now,
+	})
+	if err != nil {
+		h.t.Fatalf("AddRelease %s: %v", m.Version, err)
+	}
+	if _, err := releasecli.SignRole(releasecli.SignRoleOptions{
+		RepoDir: h.repoDir,
+		Role:    metadata.SNAPSHOT,
+		Signer:  h.snapSigner,
+		Now:     h.now,
+	}); err != nil {
+		h.t.Fatalf("SignRole snapshot: %v", err)
+	}
+	if _, err := releasecli.SignRole(releasecli.SignRoleOptions{
+		RepoDir: h.repoDir,
+		Role:    metadata.TIMESTAMP,
+		Signer:  h.tsSigner,
+		Now:     h.now,
+	}); err != nil {
+		h.t.Fatalf("SignRole timestamp: %v", err)
+	}
+	return res.ManifestDigest
+}
+
+func (h *cliFeedHarness) revoke(digest release.Digest, version string, seq, minReplacement int64, reason string) {
+	h.t.Helper()
+	if _, err := releasecli.RevokeRelease(releasecli.RevokeReleaseOptions{
+		RepoDir:                h.repoDir,
+		Digest:                 digest,
+		Version:                version,
+		Sequence:               seq,
+		MinReplacementSequence: minReplacement,
+		Reason:                 reason,
+		Signers:                h.rootSigners[:2],
+		Now:                    h.now,
+	}); err != nil {
+		h.t.Fatalf("RevokeRelease %s: %v", version, err)
+	}
+}
+
+func (h *cliFeedHarness) verifyRepo() {
+	h.t.Helper()
+	if _, err := releasecli.VerifyRepo(releasecli.VerifyOptions{
+		RepoDir: h.repoDir,
+		Now:     h.now,
+	}); err != nil {
+		h.t.Fatalf("VerifyRepo: %v", err)
+	}
+}
+
+func (h *cliFeedHarness) fsRepo() releasetrust.Repository {
+	return releasetrust.NewFSRepository(os.DirFS(h.repoDir))
+}
+
+func (h *cliFeedHarness) requestFor(runningVersion string, installed *release.Manifest, state releasetrust.State) releasetrust.Request {
+	state.InstalledManifest = installed
+	return releasetrust.Request{
+		PinnedRoot:     h.pinnedRoot,
+		MinSequence:    1,
+		Channel:        release.ChannelStable,
+		RunningUpdater: 1,
+		RunningVersion: runningVersion,
+		State:          state,
+		Now:            func() time.Time { return h.now },
+	}
+}
+
+func (h *cliFeedHarness) verifyOK(req releasetrust.Request) releasetrust.Result {
+	h.t.Helper()
+	res, err := releasetrust.Verify(context.Background(), h.fsRepo(), req)
+	if err != nil {
+		h.t.Fatalf("releasetrust.Verify(%s): %v", req.RunningVersion, err)
+	}
+	return res
+}
+
+func assertNoCandidates(t *testing.T, label string, res releasetrust.Result) {
+	t.Helper()
+	if len(res.Candidates) != 0 || res.SameMinor != nil || res.NextMinor != nil || len(res.Refusals) != 0 {
+		t.Fatalf("%s: expected 0 candidates and 0 refusals, got candidates=%d same=%v next=%v refusals=%d",
+			label, len(res.Candidates), res.SameMinor, res.NextMinor, len(res.Refusals))
+	}
+}
+
+func assertCandidateSlot(t *testing.T, label string, cand *releasetrust.Candidate, wantVer string, wantSeq int64) {
+	t.Helper()
+	if cand == nil {
+		t.Fatalf("%s: expected candidate %s (seq %d), got nil", label, wantVer, wantSeq)
+	}
+	if cand.Manifest.Version != wantVer || cand.Manifest.Sequence != wantSeq {
+		t.Fatalf("%s: got %s (seq %d), want %s (seq %d)",
+			label, cand.Manifest.Version, cand.Manifest.Sequence, wantVer, wantSeq)
+	}
+}
+
+func TestReleaseTrustTwoSupportedMinorsBackportAndRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	h := newCLIFeedHarness(t, now)
+
+	m142 := sampleManifest("1.4.2", 8, release.KindFeature, 1)
+	m142.Requires.CRDRevision = 1
+	m151 := sampleManifest("1.5.1", 10, release.KindFeature, 1)
+	m151.Requires.CRDRevision = 2
+	m143 := sampleManifest("1.4.3", 11, release.KindSecurity, 1)
+	m143.Requires.CRDRevision = 1
+	m152 := sampleManifest("1.5.2", 12, release.KindSecurity, 1)
+	m152.Requires.CRDRevision = 2
+
+	d142 := h.publish(m142)
+	d151 := h.publish(m151)
+	h.publish(m143)
+	h.verifyRepo()
+
+	assertNoCandidates(t, "1.5.1 before 1.5.2", h.verifyOK(h.requestFor("1.5.1", &m151, releasetrust.State{})))
+
+	poll142 := h.verifyOK(h.requestFor("1.4.2", &m142, releasetrust.State{}))
+	if len(poll142.Candidates) != 2 {
+		t.Fatalf("1.4.2 first poll: got %d candidates, want 2", len(poll142.Candidates))
+	}
+	assertCandidateSlot(t, "1.4.2 first poll same-minor", poll142.SameMinor, "1.4.3", 11)
+	assertCandidateSlot(t, "1.4.2 first poll next-minor", poll142.NextMinor, "1.5.1", 10)
+
+	poll142Again := h.verifyOK(h.requestFor("1.4.2", &m142, poll142.State))
+	if len(poll142Again.Candidates) != 2 {
+		t.Fatalf("1.4.2 second poll: got %d candidates, want 2", len(poll142Again.Candidates))
+	}
+	assertCandidateSlot(t, "1.4.2 second poll same-minor", poll142Again.SameMinor, "1.4.3", 11)
+	assertCandidateSlot(t, "1.4.2 second poll next-minor", poll142Again.NextMinor, "1.5.1", 10)
+
+	assertNoCandidates(t, "1.4.3 before 1.5.2", h.verifyOK(h.requestFor("1.4.3", &m143, releasetrust.State{})))
+
+	h.publish(m152)
+	h.verifyRepo()
+
+	poll143After152 := h.verifyOK(h.requestFor("1.4.3", &m143, releasetrust.State{}))
+	if len(poll143After152.Candidates) != 1 || poll143After152.SameMinor != nil {
+		t.Fatalf("1.4.3 after 1.5.2: expected 1 next-minor candidate, got len=%d same=%v", len(poll143After152.Candidates), poll143After152.SameMinor)
+	}
+	assertCandidateSlot(t, "1.4.3 after 1.5.2 next-minor", poll143After152.NextMinor, "1.5.2", 12)
+
+	poll151After152 := h.verifyOK(h.requestFor("1.5.1", &m151, releasetrust.State{}))
+	if len(poll151After152.Candidates) != 1 || poll151After152.NextMinor != nil {
+		t.Fatalf("1.5.1 after 1.5.2: expected 1 same-minor candidate, got len=%d next=%v", len(poll151After152.Candidates), poll151After152.NextMinor)
+	}
+	assertCandidateSlot(t, "1.5.1 after 1.5.2 same-minor", poll151After152.SameMinor, "1.5.2", 12)
+
+	h.revoke(d142, "1.4.2", 8, 11, "critical security defect in 1.4.2")
+	revoked142State := releasetrust.State{LastSeenDigest: d142, LastSeenSequence: 8}
+	rec142 := h.verifyOK(h.requestFor("1.4.2", &m142, revoked142State))
+	if len(rec142.Candidates) != 2 {
+		t.Fatalf("revoked 1.4.2 recovery: got %d candidates, want 2", len(rec142.Candidates))
+	}
+	assertCandidateSlot(t, "revoked 1.4.2 same-minor", rec142.SameMinor, "1.4.3", 11)
+	assertCandidateSlot(t, "revoked 1.4.2 next-minor", rec142.NextMinor, "1.5.2", 12)
+
+	explicit151 := h.requestFor("1.4.2", &m142, revoked142State)
+	explicit151.TargetPath = "releases/stable/1.5.1.json"
+	assertRefusal(t, mustVerifyErr(h.fsRepo(), explicit151), releasetrust.ReasonRollback)
+
+	h.revoke(d151, "1.5.1", 10, 12, "critical security defect in 1.5.1")
+	revoked151State := releasetrust.State{LastSeenDigest: d151, LastSeenSequence: 10}
+	rec151 := h.verifyOK(h.requestFor("1.5.1", &m151, revoked151State))
+	if len(rec151.Candidates) != 1 || rec151.NextMinor != nil {
+		t.Fatalf("revoked 1.5.1 recovery: expected 1 same-minor candidate, got len=%d next=%v", len(rec151.Candidates), rec151.NextMinor)
+	}
+	assertCandidateSlot(t, "revoked 1.5.1 same-minor", rec151.SameMinor, "1.5.2", 12)
+	h.verifyRepo()
 }

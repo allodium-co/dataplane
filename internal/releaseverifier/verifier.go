@@ -160,12 +160,15 @@ func (v *Verifier) Metrics() *Metrics {
 func VerifyFeed(ctx context.Context, repo releasetrust.Repository, cfg Config) (releasetrust.Result, error) {
 	cfg = applyConfigDefaults(cfg)
 	return releasetrust.Verify(ctx, repo, releasetrust.Request{
-		PinnedRoot:     cfg.PinnedRoot,
-		MinSequence:    cfg.MinSequence,
-		Channel:        cfg.Channel,
-		RunningUpdater: cfg.RunningUpdater,
-		Sigsum:         cfg.Sigsum,
-		Now:            cfg.Now,
+		PinnedRoot:      cfg.PinnedRoot,
+		MinSequence:     cfg.MinSequence,
+		Channel:         cfg.Channel,
+		RunningUpdater:  cfg.RunningUpdater,
+		RunningVersion:  cfg.RunningVersion,
+		RunningSequence: cfg.CurrentSequence,
+		Sigsum:          cfg.Sigsum,
+		State:           releasetrust.State{InstalledManifest: cfg.InstalledManifest},
+		Now:             cfg.Now,
 	})
 }
 
@@ -201,7 +204,7 @@ func (v *Verifier) PollOnce(ctx context.Context) (Release, error) {
 	if err != nil {
 		return v.handleRefusal(ctx, err)
 	}
-	return v.handleVerified(ctx, res, podDriftCount)
+	return v.handleVerified(ctx, res, currentRel, podDriftCount)
 }
 
 func (v *Verifier) allowListEnabled() bool {
@@ -309,24 +312,29 @@ func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, 
 
 func (v *Verifier) buildTrustRequest() releasetrust.Request {
 	return releasetrust.Request{
-		PinnedRoot:     v.cfg.PinnedRoot,
-		MinSequence:    v.cfg.MinSequence,
-		Channel:        v.cfg.Channel,
-		RunningUpdater: v.cfg.RunningUpdater,
-		Sigsum:         v.cfg.Sigsum,
-		State:          v.state,
-		Now:            v.cfg.Now,
+		PinnedRoot:      v.cfg.PinnedRoot,
+		MinSequence:     v.cfg.MinSequence,
+		Channel:         v.cfg.Channel,
+		RunningUpdater:  v.cfg.RunningUpdater,
+		RunningVersion:  v.cfg.RunningVersion,
+		RunningSequence: v.cfg.CurrentSequence,
+		Sigsum:          v.cfg.Sigsum,
+		State:           v.state,
+		Now:             v.cfg.Now,
 	}
+}
+
+func classifyRefusalError(err error) (releasetrust.Reason, bool, *HoldInfo) {
+	reason, ok := releasetrust.ReasonOf(err)
+	if !ok {
+		reason = releasetrust.ReasonRepositoryUnavailable
+	}
+	return reason, releasetrust.IsStale(err), extractHoldInfo(err)
 }
 
 func (v *Verifier) handleRefusal(ctx context.Context, verifyErr error) (Release, error) {
 	now := v.cfg.Now().UTC()
-	reason, ok := releasetrust.ReasonOf(verifyErr)
-	if !ok {
-		reason = releasetrust.ReasonRepositoryUnavailable
-	}
-	stale := releasetrust.IsStale(verifyErr)
-	holdInfo := extractHoldInfo(verifyErr)
+	reason, stale, holdInfo := classifyRefusalError(verifyErr)
 	rel := v.buildRefusedRelease(reason, stale, verifyErr.Error(), holdInfo, now)
 
 	saved, err := v.saveRelease(ctx, rel)
@@ -397,33 +405,170 @@ func (v *Verifier) markHeldReleases(ctx context.Context, holdInfo *HoldInfo, msg
 	}
 }
 
-func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, podDriftCount int) (Release, error) {
-	rendered, chartErr := v.renderIfNeeded(ctx, res.Manifest)
+func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, currentRel Release, podDriftCount int) (Release, error) {
+	if len(res.Candidates) == 0 {
+		return v.handleUpToDate(ctx, res, currentRel)
+	}
+	rendered, chartErr := v.renderCandidates(ctx, res.Candidates)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
 	}
 	v.state = res.State
-
-	diffStatus, driftStatus, err := v.diffIfNeeded(ctx, res.Manifest.Version, rendered)
+	now := v.cfg.Now().UTC()
+	savedReleases, promotions, err := v.saveVerifiedCandidates(ctx, res, rendered, now)
 	if err != nil {
 		return Release{}, err
 	}
+	if err := v.saveCandidateRefusals(ctx, res.Refusals, now); err != nil {
+		return Release{}, err
+	}
+	return v.finalizeVerified(ctx, savedReleases, promotions, now, podDriftCount)
+}
+
+func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, currentRel Release) (Release, error) {
 	now := v.cfg.Now().UTC()
-	rel := v.buildVerifiedRelease(res, diffStatus, driftStatus, now)
+	v.state = res.State
+	v.clearFeedStatus(ctx)
+	v.metrics.ObserveFeedFresh(timestampExpiry(res.State.Timestamp), now)
+	v.ready.Store(true)
+	return currentRel, nil
+}
+
+func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetrust.Candidate) ([][]RenderedObject, error) {
+	rendered := make([][]RenderedObject, len(candidates))
+	for i, cand := range candidates {
+		objs, err := v.renderIfNeeded(ctx, cand.Manifest)
+		if err != nil {
+			return nil, err
+		}
+		rendered[i] = objs
+	}
+	return rendered, nil
+}
+
+func (v *Verifier) saveVerifiedCandidates(
+	ctx context.Context,
+	res releasetrust.Result,
+	rendered [][]RenderedObject,
+	now time.Time,
+) ([]Release, []verifiedReleasePromotion, error) {
+	savedReleases := make([]Release, 0, len(res.Candidates))
+	promotions := make([]verifiedReleasePromotion, 0, len(res.Candidates))
+	for i, cand := range res.Candidates {
+		saved, err := v.saveVerifiedCandidate(ctx, res, cand, rendered[i], now)
+		if err != nil {
+			return nil, nil, err
+		}
+		savedReleases = append(savedReleases, saved)
+		promotions = append(promotions, verifiedReleasePromotion{
+			manifest:        cand.Manifest,
+			digest:          cand.Digest,
+			firstVerifiedAt: parseTimestampOr(saved.Status.FirstVerifiedAt, now),
+			now:             now,
+		})
+	}
+	return savedReleases, promotions, nil
+}
+
+func (v *Verifier) saveVerifiedCandidate(
+	ctx context.Context,
+	res releasetrust.Result,
+	cand releasetrust.Candidate,
+	rendered []RenderedObject,
+	now time.Time,
+) (Release, error) {
+	diffStatus, driftStatus, err := v.diffIfNeeded(ctx, cand.Manifest.Version, rendered)
+	if err != nil {
+		return Release{}, err
+	}
+	rel := v.buildVerifiedRelease(res, cand, diffStatus, driftStatus, now)
 	saved, err := v.saveRelease(ctx, rel)
 	if err != nil {
 		return Release{}, err
 	}
+	v.emitVerifiedEvents(ctx, saved)
+	return saved, nil
+}
+
+func (v *Verifier) saveCandidateRefusals(ctx context.Context, refusals []releasetrust.CandidateRefusal, now time.Time) error {
+	for _, cr := range refusals {
+		reason, stale, holdInfo := classifyRefusalError(cr.Err)
+		rel := v.buildCandidateRefusedRelease(cr, reason, stale, holdInfo, now)
+		saved, err := v.saveRelease(ctx, rel)
+		if err != nil {
+			return err
+		}
+		v.metrics.ObserveRefused(reason, stale)
+		v.emitRefusalEvent(ctx, stale, saved.Metadata.Name, cr.Err.Error())
+	}
+	return nil
+}
+
+func (v *Verifier) buildCandidateRefusedRelease(
+	cr releasetrust.CandidateRefusal,
+	reason releasetrust.Reason,
+	stale bool,
+	holdInfo *HoldInfo,
+	now time.Time,
+) Release {
+	channel := cmp.Or(string(cr.Target.Custom.Channel), string(v.cfg.Channel))
+	digest := string(cr.Target.Digest())
+	msg := cr.Err.Error()
+	return Release{
+		APIVersion: APIVersion,
+		Kind:       ReleaseKind,
+		Metadata:   ObjectMeta{Name: ReleaseObjectName(cr.Target.Custom.Version)},
+		Spec: ReleaseSpec{
+			Channel:  channel,
+			Version:  cr.Target.Custom.Version,
+			Sequence: cr.Target.Custom.Sequence,
+			Digest:   digest,
+		},
+		Status: ReleaseStatus{
+			Phase:           PhaseRefused,
+			Verified:        false,
+			Stale:           stale,
+			Version:         cr.Target.Custom.Version,
+			Sequence:        cr.Target.Custom.Sequence,
+			Channel:         channel,
+			Digest:          digest,
+			RootFingerprint: rootFingerprint(v.state.Root, v.cfg.PinnedRoot),
+			Reason:          string(reason),
+			Message:         msg,
+			LastCheckedAt:   now.Format(time.RFC3339),
+			Hold:            holdInfo,
+			Checks:          buildRefusalChecks(reason, msg),
+		},
+	}
+}
+
+func (v *Verifier) finalizeVerified(
+	ctx context.Context,
+	savedReleases []Release,
+	promotions []verifiedReleasePromotion,
+	now time.Time,
+	podDriftCount int,
+) (Release, error) {
 	v.clearFeedStatus(ctx)
-	podDriftCount, err = v.promoteVerifiedAllowList(ctx, res, saved.Status.FirstVerifiedAt, now, podDriftCount)
+	podDriftCount, err := v.promoteVerifiedAllowList(ctx, promotions, podDriftCount)
 	if err != nil {
 		return Release{}, err
 	}
-	v.metrics.ObserveVerified(saved.Status, now)
+	best := highestSequenceRelease(savedReleases)
+	v.metrics.ObserveVerified(best.Status, now)
 	v.metrics.AddDriftedObjects(podDriftCount)
-	v.emitVerifiedEvents(ctx, saved)
 	v.ready.Store(true)
-	return saved, nil
+	return savedReleases[0], nil
+}
+
+func highestSequenceRelease(releases []Release) Release {
+	best := releases[0]
+	for _, rel := range releases[1:] {
+		if rel.Status.Sequence > best.Status.Sequence {
+			best = rel
+		}
+	}
+	return best
 }
 
 func (v *Verifier) clearFeedStatus(ctx context.Context) {
@@ -434,20 +579,13 @@ func (v *Verifier) clearFeedStatus(ctx context.Context) {
 
 func (v *Verifier) promoteVerifiedAllowList(
 	ctx context.Context,
-	res releasetrust.Result,
-	firstVerifiedRaw string,
-	now time.Time,
+	promotions []verifiedReleasePromotion,
 	podDriftCount int,
 ) (int, error) {
 	if !v.allowListEnabled() {
 		return podDriftCount, nil
 	}
-	podDrifts, err := v.syncAllowListAndDrift(ctx, &verifiedReleasePromotion{
-		manifest:        res.Manifest,
-		digest:          res.Digest,
-		firstVerifiedAt: parseTimestampOr(firstVerifiedRaw, now),
-		now:             now,
-	})
+	podDrifts, err := v.syncAllowListAndDrift(ctx, promotions)
 	if err != nil {
 		return 0, err
 	}
@@ -506,34 +644,35 @@ func (v *Verifier) diffIfNeeded(ctx context.Context, version string, rendered []
 
 func (v *Verifier) buildVerifiedRelease(
 	res releasetrust.Result,
+	cand releasetrust.Candidate,
 	diffStatus *DiffStatus,
 	driftStatus *DriftStatus,
 	now time.Time,
 ) Release {
 	ts := now.Format(time.RFC3339)
-	effKind := effectiveReleaseKind(res.Manifest, v.cfg.InstalledManifest, v.cfg.RunningVersion)
-	reqs := evaluateRequirements(res.Manifest.Requires, v.cfg)
-	phase, reason, msg := verifiedPhaseSummary(res.Manifest.Version, reqs)
+	effKind := effectiveReleaseKind(cand.Manifest, v.cfg.InstalledManifest, v.cfg.RunningVersion)
+	reqs := evaluateRequirements(cand.Manifest.Requires, v.cfg)
+	phase, reason, msg := verifiedPhaseSummary(cand.Manifest.Version, reqs)
 	return Release{
 		APIVersion: APIVersion,
 		Kind:       ReleaseKind,
-		Metadata:   ObjectMeta{Name: ReleaseObjectName(res.Manifest.Version)},
+		Metadata:   ObjectMeta{Name: ReleaseObjectName(cand.Manifest.Version)},
 		Spec: ReleaseSpec{
-			Channel:  string(res.Manifest.Channel),
-			Version:  res.Manifest.Version,
-			Sequence: res.Manifest.Sequence,
-			Digest:   string(res.Digest),
+			Channel:  string(cand.Manifest.Channel),
+			Version:  cand.Manifest.Version,
+			Sequence: cand.Manifest.Sequence,
+			Digest:   string(cand.Digest),
 		},
 		Status: ReleaseStatus{
 			Phase:              phase,
 			Verified:           true,
 			Stale:              false,
-			Version:            res.Manifest.Version,
-			Sequence:           res.Manifest.Sequence,
-			Channel:            string(res.Manifest.Channel),
+			Version:            cand.Manifest.Version,
+			Sequence:           cand.Manifest.Sequence,
+			Channel:            string(cand.Manifest.Channel),
 			Kind:               string(effKind),
-			DeclaredKind:       string(res.Manifest.Kind),
-			Digest:             string(res.Digest),
+			DeclaredKind:       string(cand.Manifest.Kind),
+			Digest:             string(cand.Digest),
 			RootVersion:        res.RootVersion,
 			RootFingerprint:    rootFingerprint(res.State.Root, v.cfg.PinnedRoot),
 			Reason:             reason,
@@ -541,10 +680,10 @@ func (v *Verifier) buildVerifiedRelease(
 			FirstVerifiedAt:    ts,
 			LastCheckedAt:      ts,
 			TimestampExpiresAt: timestampExpiry(res.State.Timestamp),
-			Warnings:           convertWarnings(res.Warnings),
-			Checks:             buildVerifiedChecks(res.Warnings, hasAnyChart(res.Manifest), reqs.Met),
+			Warnings:           convertWarnings(cand.Warnings),
+			Checks:             buildVerifiedChecks(cand.Warnings, hasAnyChart(cand.Manifest), reqs.Met),
 			Requirements:       &reqs,
-			Plan:               buildPlanStatus(res.Manifest),
+			Plan:               buildPlanStatus(cand.Manifest),
 			Diff:               diffStatus,
 			Drift:              driftStatus,
 		},

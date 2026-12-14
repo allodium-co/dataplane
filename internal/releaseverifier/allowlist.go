@@ -386,7 +386,7 @@ type verifiedReleasePromotion struct {
 	now             time.Time
 }
 
-func (v *Verifier) syncAllowListAndDrift(ctx context.Context, verified *verifiedReleasePromotion) ([]ObjectDiff, error) {
+func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verifiedReleasePromotion) ([]ObjectDiff, error) {
 	pods, err := v.listActivePods(ctx)
 	if err != nil {
 		return nil, err
@@ -398,7 +398,7 @@ func (v *Verifier) syncAllowListAndDrift(ctx context.Context, verified *verified
 	if !found {
 		return nil, fmt.Errorf("allowlist configmap %q not found", AllowListConfigMapName)
 	}
-	desiredData := v.computeDesiredAllowList(ctx, currentData, pods, verified)
+	desiredData := v.computeDesiredAllowList(ctx, currentData, pods, promotions)
 	if !maps.Equal(currentData, desiredData) {
 		if err := v.cfg.AllowList.Update(ctx, desiredData); err != nil {
 			return nil, err
@@ -432,21 +432,21 @@ func (v *Verifier) computeDesiredAllowList(
 	ctx context.Context,
 	currentData map[string]string,
 	pods []PodSummary,
-	verified *verifiedReleasePromotion,
+	promotions []verifiedReleasePromotion,
 ) map[string]string {
 	baselineVersion := cmp.Or(v.cfg.RunningVersion, "running")
 	allow, completeBaseline := v.buildBaseAllowMap(currentData, pods, baselineVersion)
-	if verified != nil {
+	for _, p := range promotions {
 		decision := v.cfg.PolicyGate.Evaluate(
 			ctx,
 			v.cfg.UpdatePolicy,
-			verified.manifest,
-			verified.digest,
-			verified.firstVerifiedAt,
-			verified.now,
+			p.manifest,
+			p.digest,
+			p.firstVerifiedAt,
+			p.now,
 		)
 		if decision.Satisfied() {
-			MergeManifestDigests(allow, verified.manifest, v.cfg.Render.NamespaceMap)
+			MergeManifestDigests(allow, p.manifest, v.cfg.Render.NamespaceMap)
 		}
 	}
 	return serializeAllowListData(allow, baselineVersion, completeBaseline, currentData[allowListBaselineVersionKey], v.cfg.ExtraAllowedDigests)
