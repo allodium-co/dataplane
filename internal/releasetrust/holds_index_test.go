@@ -199,6 +199,9 @@ func TestCheckHoldHonoursIndexListingAndSignedHoldFiles(t *testing.T) {
 			if tc.wantReason == ReasonHeld && asRefusal(err, &ref) && (ref.Hold != nil) != tc.wantHold {
 				t.Fatalf("hold populated = %v, want %v", ref.Hold != nil, tc.wantHold)
 			}
+			if tc.wantReason == ReasonHeld && ref.Digest != f.digest {
+				t.Fatalf("held refusal digest = %q, want %q", ref.Digest, f.digest)
+			}
 		})
 	}
 }

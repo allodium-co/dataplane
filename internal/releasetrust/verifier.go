@@ -1227,7 +1227,16 @@ func classifyListedHoldFetchError(digest release.Digest, err error) error {
 }
 
 func unverifiableListedHold(digest release.Digest, why string, cause error) error {
-	return refuse(ReasonHeld, fmt.Sprintf("holds index lists a hold for release %s that could not be verified: %s", digest, why), cause)
+	return heldWithoutVerifiedHold(digest, fmt.Sprintf("holds index lists a hold for release %s that could not be verified: %s", digest, why), cause)
+}
+
+func heldWithoutVerifiedHold(digest release.Digest, detail string, cause error) error {
+	return &RefusalError{
+		Reason: ReasonHeld,
+		Detail: detail,
+		Digest: digest,
+		Cause:  cause,
+	}
 }
 
 func checkUnlistedHold(
@@ -1252,7 +1261,7 @@ func classifyUnlistedHoldFetchError(digest release.Digest, err error) error {
 		return nil
 	}
 	if errors.Is(err, errResponseTooLarge) {
-		return refuse(ReasonHeld, fmt.Sprintf("hold file for release %s exceeds the size limit and cannot be verified", digest), err)
+		return heldWithoutVerifiedHold(digest, fmt.Sprintf("hold file for release %s exceeds the size limit and cannot be verified", digest), err)
 	}
 	return refuse(ReasonRepositoryUnavailable, "fetch hold status", err)
 }
@@ -1262,6 +1271,7 @@ func heldRefusal(digest release.Digest, hold Hold) error {
 		Reason: ReasonHeld,
 		Detail: fmt.Sprintf("release %s is held until %s: %s", digest, hold.Expires, hold.Reason),
 		Hold:   &hold,
+		Digest: digest,
 	}
 }
 

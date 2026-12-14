@@ -3,6 +3,7 @@ package symptom
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,8 +260,13 @@ func TestReleaseVerifierShowsUnboundHoldsIndexAndStrippedHoldOnReleaseStatus(t *
 		}
 	})
 
-	t.Run("indexed hold stripped from the feed is refused as held", func(t *testing.T) {
+	t.Run("indexed hold stripped from the feed refuses the feed and the verified release", func(t *testing.T) {
 		repo, target := newFeed(t)
+		pollFeed(t, repo)
+		before := getReleaseFromEnvtest(t, updaterNS, "release-1.2.1")
+		if before.Status.Phase != releaseverifier.PhaseAvailable || !before.Status.Verified {
+			t.Fatalf("release-1.2.1 before the hold = %+v, want Available", before.Status)
+		}
 		holdRaw, err := releasetrust.SignHold(releasetrust.Hold{
 			Schema:   release.CurrentSchemaVersion,
 			Digest:   target.Digest(),
@@ -281,6 +287,18 @@ func TestReleaseVerifierShowsUnboundHoldsIndexAndStrippedHoldOnReleaseStatus(t *
 		got := getReleaseFromEnvtest(t, updaterNS, "feed-stable")
 		if got.Status.Phase != releaseverifier.PhaseRefused || got.Status.Verified || got.Status.Reason != string(releasetrust.ReasonHeld) {
 			t.Fatalf("feed-stable status = %+v, want Refused/held", got.Status)
+		}
+		held := getReleaseFromEnvtest(t, updaterNS, "release-1.2.1")
+		if held.Status.Phase != releaseverifier.PhaseRefused || held.Status.Verified || held.Status.Reason != string(releasetrust.ReasonHeld) {
+			t.Fatalf("release-1.2.1 after its indexed hold was stripped = %+v, want Refused/held and not verified", held.Status)
+		}
+		_, approveErr := releaseverifier.ApproveRelease(timeout(t, 15*time.Second), store, releaseverifier.NewK8sReleaseApprovalStore(saClient, updaterNS), releaseverifier.ApproveOptions{
+			Version: "1.2.1",
+			Reason:  "approve a release whose hold was stripped",
+			Now:     func() time.Time { return now },
+		})
+		if approveErr == nil || !strings.Contains(approveErr.Error(), "not verified") {
+			t.Fatalf("approval of release-1.2.1 under a stripped hold = %v, want refused as not verified", approveErr)
 		}
 	})
 }

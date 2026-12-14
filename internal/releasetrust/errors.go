@@ -3,6 +3,8 @@ package releasetrust
 import (
 	"errors"
 	"fmt"
+
+	"github.com/allodium-co/contract/release"
 )
 
 type Reason string
@@ -30,6 +32,7 @@ type RefusalError struct {
 	Reason Reason
 	Detail string
 	Hold   *Hold
+	Digest release.Digest
 	Cause  error
 }
 

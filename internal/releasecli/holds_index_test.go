@@ -559,12 +559,14 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 	if v1 != 1 {
 		t.Fatalf("expected legacy snapshot v1, got v%d", v1)
 	}
-	_, legacyErr := verifyWithClientErr(releasetrust.State{})
+	persistedAtLegacySnapshot := stateVerifierPersistedAtLegacySnapshot(t, f.repoDir, v1)
+	_, legacyErr := verifyWithClientErr(persistedAtLegacySnapshot)
 	assertRefusalReason(t, legacyErr, releasetrust.ReasonInvalidHoldsIndex)
 
 	signOnlineRoles(t, f, f.now)
 	assertSnapshotHoldsIndexMeta(t, f.repoDir, 2, []byte(`{"schema":1,"holds":{}}`))
-	v2Res := verifyWithClient(releasetrust.State{})
+	v2Res := verifyWithClient(persistedAtLegacySnapshot)
+	_ = verifyWithClient(releasetrust.State{})
 
 	signHoldForTest(t, f, r1.ManifestDigest, "hold old release only", 7, f.now)
 	signOnlineRoles(t, f, f.now)
@@ -577,4 +579,26 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 	}
 	_ = verifyWithClient(v2Res.State)
 	_ = verifyWithClient(releasetrust.State{})
+}
+
+func stateVerifierPersistedAtLegacySnapshot(t *testing.T, repoDir string, snapshotVersion int64) releasetrust.State {
+	t.Helper()
+	read := func(name string) []byte {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(metadataDir(repoDir), name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return raw
+	}
+	_, targetsBytes, err := loadLatestTargetsWithBytes(repoDir)
+	if err != nil {
+		t.Fatalf("load targets: %v", err)
+	}
+	return releasetrust.State{
+		Root:      read("1.root.json"),
+		Timestamp: read("timestamp.json"),
+		Snapshot:  read(fmt.Sprintf("%d.snapshot.json", snapshotVersion)),
+		Targets:   targetsBytes,
+	}
 }
