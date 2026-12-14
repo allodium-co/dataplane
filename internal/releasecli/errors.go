@@ -11,6 +11,7 @@ var (
 	ErrMissingSigsumProof     = errors.New("manifest is missing a required sigsum proof")
 	ErrInvalidSigsumProof     = errors.New("sigsum proof verification failed")
 	ErrInvalidHold            = errors.New("invalid hold")
+	ErrInvalidHoldsIndex      = errors.New("invalid holds index")
 	ErrInvalidRevocation      = errors.New("invalid revocation envelope")
 	ErrStaleMetadata          = errors.New("TUF metadata is expired (stale)")
 	ErrSequenceRegression     = errors.New("release sequence must be greater than existing releases")

@@ -643,12 +643,35 @@ func signSnapshotRole(opts SignRoleOptions) (SignRoleResult, error) {
 	if err := checkKeyAuthorized(&root.Signed, metadata.SNAPSHOT, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
-	targets, targetsBytes, err := loadLatestTargetsWithBytes(opts.RepoDir)
+	snap, indexBytes, err := prepareNextSnapshot(opts, &root.Signed)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	snap := buildNextSnapshot(opts, targets.Signed.Version, targetsBytes)
+	return signAndWriteSnapshot(opts, &root.Signed, snap, indexBytes)
+}
+
+func prepareNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (*metadata.Metadata[metadata.SnapshotType], []byte, error) {
+	targets, targetsBytes, err := loadLatestTargetsWithBytes(opts.RepoDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	now := resolveNow(opts.Now)
+	activeHolds, err := collectActiveHoldEntries(opts.RepoDir, root, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	indexBytes, err := EncodeHoldsIndex(buildHoldsIndex(activeHolds))
+	if err != nil {
+		return nil, nil, err
+	}
+	return buildNextSnapshot(opts, now, targets.Signed.Version, targetsBytes, indexBytes), indexBytes, nil
+}
+
+func signAndWriteSnapshot(opts SignRoleOptions, root *metadata.RootType, snap *metadata.Metadata[metadata.SnapshotType], indexBytes []byte) (SignRoleResult, error) {
 	if err := signMetadataWith(snap, opts.Signer); err != nil {
+		return SignRoleResult{}, err
+	}
+	if err := writeRepoFile(holdsIndexPath(opts.RepoDir, snap.Signed.Version), indexBytes); err != nil {
 		return SignRoleResult{}, err
 	}
 	path, _, err := writeVersionedMetadata(opts.RepoDir, metadata.SNAPSHOT, snap.Signed.Version, snap)
@@ -662,21 +685,25 @@ func signSnapshotRole(opts SignRoleOptions) (SignRoleResult, error) {
 		Path:       path,
 		KeyID:      keyID,
 		Signatures: len(snap.Signatures),
-		Threshold:  root.Signed.Roles[metadata.SNAPSHOT].Threshold,
+		Threshold:  root.Roles[metadata.SNAPSHOT].Threshold,
 	}, nil
 }
 
-func buildNextSnapshot(opts SignRoleOptions, targetsVer int64, targetsBytes []byte) *metadata.Metadata[metadata.SnapshotType] {
-	now := resolveNow(opts.Now)
+func buildNextSnapshot(opts SignRoleOptions, now time.Time, targetsVer int64, targetsBytes, indexBytes []byte) *metadata.Metadata[metadata.SnapshotType] {
 	snap := metadata.Snapshot(now.AddDate(0, 0, defaultPositive(opts.ExpiresDays, DefaultSnapshotExpiryDays)))
 	snap.Signed.Version = latestMetadataVersion(opts.RepoDir, metadata.SNAPSHOT) + 1
-	sum := sha256.Sum256(targetsBytes)
-	snap.Signed.Meta["targets.json"] = &metadata.MetaFiles{
-		Version: targetsVer,
-		Length:  int64(len(targetsBytes)),
+	snap.Signed.Meta["targets.json"] = metaFilesForBytes(targetsVer, targetsBytes)
+	snap.Signed.Meta[HoldsIndexMetaKey] = metaFilesForBytes(snap.Signed.Version, indexBytes)
+	return snap
+}
+
+func metaFilesForBytes(version int64, raw []byte) *metadata.MetaFiles {
+	sum := sha256.Sum256(raw)
+	return &metadata.MetaFiles{
+		Version: version,
+		Length:  int64(len(raw)),
 		Hashes:  metadata.Hashes{"sha256": metadata.HexBytes(sum[:])},
 	}
-	return snap
 }
 
 func signTimestampRole(opts SignRoleOptions) (SignRoleResult, error) {
