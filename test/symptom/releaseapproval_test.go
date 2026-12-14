@@ -444,7 +444,7 @@ func TestReleaseApprovalCLIBindsDigestAndEnforcesImmutabilityAndRBAC(t *testing.
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
 			RunningVersion: "1.1.0",
-			Render:         releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			Render:         releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 			Now:            func() time.Time { return verifiedAt },
 		},
 		httpRepo,
