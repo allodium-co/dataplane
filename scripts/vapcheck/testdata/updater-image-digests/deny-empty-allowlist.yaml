@@ -2,11 +2,11 @@ operation: CREATE
 namespace: tenant-acme-compute
 username: system:serviceaccount:kube-system:replicaset-controller
 params:
-  apiVersion: v1
-  kind: ConfigMap
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
   metadata:
     name: image-digest-allowlist
-  data: {}
+  spec: {}
 object:
   apiVersion: v1
   kind: Pod

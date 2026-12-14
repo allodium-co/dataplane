@@ -40,6 +40,7 @@ func setupVerifierRBAC(t *testing.T, updaterNS, computeNS string) (*k8sclient.Cl
 		t.Fatalf("k8sclient.NewFromFiles: %v", err)
 	}
 	waitReleaseCRDReady(t, saClient, updaterNS)
+	waitImageAllowListCRDReady(t, updaterNS)
 	return saClient, apiServer, caFile, tokenFile
 }
 
@@ -54,6 +55,23 @@ func waitReleaseCRDReady(t *testing.T, saClient *k8sclient.Client, updaterNS str
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("wait Release CRD ready at %s: HTTP %d, %v", path, st, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func waitImageAllowListCRDReady(t *testing.T, updaterNS string) {
+	t.Helper()
+	admin := k8stest.Client(t)
+	path := "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/" + updaterNS + "/" + releaseverifier.ImageAllowListResource
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, st, err := admin.Get(timeout(t, 5*time.Second), path)
+		if err == nil && st == http.StatusOK {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wait ImageAllowList CRD ready at %s: HTTP %d, %v", path, st, err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
@@ -808,20 +826,37 @@ func createEnvtestConfigMap(t *testing.T, ns, name string, data map[string]strin
 	}
 }
 
-func getEnvtestConfigMapData(t *testing.T, ns, name string) map[string]string {
+func createEnvtestImageAllowList(t *testing.T, ns, name string, spec releaseverifier.ImageAllowListSpec) {
 	t.Helper()
 	admin := k8stest.Client(t)
-	raw, st, err := admin.Get(timeout(t, 15*time.Second), "/api/v1/namespaces/"+ns+"/configmaps/"+name)
+	body, err := json.Marshal(releaseverifier.ImageAllowList{
+		APIVersion: releaseverifier.APIVersion,
+		Kind:       releaseverifier.ImageAllowListKind,
+		Metadata:   releaseverifier.ObjectMeta{Name: name, Namespace: ns},
+		Spec:       spec,
+	})
+	if err != nil {
+		t.Fatalf("marshal ImageAllowList %s/%s: %v", ns, name, err)
+	}
+	path := "/apis/" + releaseverifier.APIVersion + "/namespaces/" + ns + "/" + releaseverifier.ImageAllowListResource
+	if st, err := admin.Post(timeout(t, 15*time.Second), path, body); err != nil || st != http.StatusCreated {
+		t.Fatalf("create ImageAllowList %s/%s: HTTP %d, %v", ns, name, st, err)
+	}
+}
+
+func getEnvtestImageAllowListSpec(t *testing.T, ns, name string) releaseverifier.ImageAllowListSpec {
+	t.Helper()
+	admin := k8stest.Client(t)
+	path := "/apis/" + releaseverifier.APIVersion + "/namespaces/" + ns + "/" + releaseverifier.ImageAllowListResource + "/" + name
+	raw, st, err := admin.Get(timeout(t, 15*time.Second), path)
 	if err != nil || st != http.StatusOK {
-		t.Fatalf("GET ConfigMap %s/%s: HTTP %d, %v", ns, name, st, err)
+		t.Fatalf("GET ImageAllowList %s/%s: HTTP %d, %v", ns, name, st, err)
 	}
-	var cm struct {
-		Data map[string]string `json:"data"`
+	var obj releaseverifier.ImageAllowList
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("unmarshal ImageAllowList %s/%s: %v", ns, name, err)
 	}
-	if err := json.Unmarshal(raw, &cm); err != nil {
-		t.Fatalf("unmarshal ConfigMap %s/%s: %v", ns, name, err)
-	}
-	return cm.Data
+	return obj.Spec
 }
 
 func createEnvtestPod(t *testing.T, ns, name, component, containerName, image string) {
@@ -859,7 +894,7 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	newerDigest := "sha256:" + strings.Repeat("b", 64)
 	rogueDigest := "sha256:" + strings.Repeat("c", 64)
 
-	createEnvtestConfigMap(t, updaterNS, releaseverifier.AllowListConfigMapName, map[string]string{})
+	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
 	createEnvtestConfigMap(t, updaterNS, "updater-pinned-root", map[string]string{"root.json": "{}"})
 	createEnvtestPod(t, computeNS, "agent-baseline-0", "agent", "agent", "ghcr.io/allodium/agent@"+baselineDigest)
 
@@ -883,7 +918,7 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 			RunningVersion:     "1.1.0",
 			PlatformNamespaces: []string{computeNS},
 			Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
-			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListConfigMapName),
+			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(saClient),
 			Now:                func() time.Time { return now },
 		},
@@ -904,12 +939,12 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	}
 
 	key := releaseverifier.AllowListKey(computeNS, "agent")
-	cmData1 := getEnvtestConfigMapData(t, updaterNS, releaseverifier.AllowListConfigMapName)
-	if cmData1[key] != baselineDigest {
-		t.Fatalf("allowlist[%s] = %q, want ONLY baseline digest %q (newer feed digest %q must not be promoted in U1)", key, cmData1[key], baselineDigest, newerDigest)
+	spec1 := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
+	if !slices.Equal(spec1.Components[key], []string{baselineDigest}) {
+		t.Fatalf("allowlist.spec.components[%s] = %v, want ONLY baseline digest %q (newer feed digest %q must not be promoted in U1)", key, spec1.Components[key], baselineDigest, newerDigest)
 	}
-	if cmData1["_baseline_version"] != "1.1.0" {
-		t.Fatalf("allowlist _baseline_version = %q, want 1.1.0", cmData1["_baseline_version"])
+	if spec1.BaselineVersion != "1.1.0" {
+		t.Fatalf("allowlist.spec.baselineVersion = %q, want 1.1.0", spec1.BaselineVersion)
 	}
 
 	cur1 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
@@ -926,9 +961,9 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 		t.Fatalf("second PollOnce: %v", err)
 	}
 
-	cmData2 := getEnvtestConfigMapData(t, updaterNS, releaseverifier.AllowListConfigMapName)
-	if cmData2[key] != baselineDigest {
-		t.Fatalf("allowlist[%s] after rogue pod = %q, want ONLY baseline digest %q", key, cmData2[key], baselineDigest)
+	spec2 := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
+	if !slices.Equal(spec2.Components[key], []string{baselineDigest}) {
+		t.Fatalf("allowlist.spec.components[%s] after rogue pod = %v, want ONLY baseline digest %q", key, spec2.Components[key], baselineDigest)
 	}
 
 	cur2 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
@@ -976,6 +1011,39 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 	}
 	if err := saClient.Patch(ctx, "/api/v1/namespaces/"+updaterNS+"/configmaps/updater-pinned-root", []byte(`{"data":{"root.json":"tampered"}}`)); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Errorf("PATCH updater-pinned-root ConfigMap = %v; want 403 error", err)
+	}
+
+	cmAllowListPath := "/api/v1/namespaces/" + updaterNS + "/configmaps/" + releaseverifier.AllowListObjectName
+	if _, st, err := saClient.Get(ctx, cmAllowListPath); err != nil || st != http.StatusForbidden {
+		t.Errorf("GET %s = HTTP %d, err %v; want 403", cmAllowListPath, st, err)
+	}
+	cmAllowListPayload, _ := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": releaseverifier.AllowListObjectName, "namespace": updaterNS},
+		"data":       map[string]string{},
+	})
+	if st, err := saClient.Put(ctx, cmAllowListPath, cmAllowListPayload); err != nil || st != http.StatusForbidden {
+		t.Errorf("PUT %s = HTTP %d, err %v; want 403", cmAllowListPath, st, err)
+	}
+
+	ialBasePath := "/apis/" + releaseverifier.APIVersion + "/namespaces/" + updaterNS + "/" + releaseverifier.ImageAllowListResource
+	otherAllowListPayload, _ := json.Marshal(releaseverifier.ImageAllowList{
+		APIVersion: releaseverifier.APIVersion,
+		Kind:       releaseverifier.ImageAllowListKind,
+		Metadata:   releaseverifier.ObjectMeta{Name: "other-allowlist", Namespace: updaterNS},
+	})
+	if st, err := saClient.Post(ctx, ialBasePath, otherAllowListPayload); err != nil || st != http.StatusForbidden {
+		t.Errorf("POST %s = HTTP %d, err %v; want 403", ialBasePath, st, err)
+	}
+	if err := saClient.Delete(ctx, ialBasePath+"/"+releaseverifier.AllowListObjectName); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("DELETE %s/%s = %v; want 403 error", ialBasePath, releaseverifier.AllowListObjectName, err)
+	}
+	if _, st, err := saClient.Get(ctx, ialBasePath+"/other-allowlist"); err != nil || st != http.StatusForbidden {
+		t.Errorf("GET %s/other-allowlist = HTTP %d, err %v; want 403", ialBasePath, st, err)
+	}
+	if st, err := saClient.Put(ctx, ialBasePath+"/other-allowlist", otherAllowListPayload); err != nil || st != http.StatusForbidden {
+		t.Errorf("PUT %s/other-allowlist = HTTP %d, err %v; want 403", ialBasePath, st, err)
 	}
 }
 
@@ -1122,6 +1190,13 @@ func installUpdaterDigestVAP(t *testing.T, policyName, bindingName, updaterNS, c
 		_ = admin.Delete(cleanCtx, policyPath+"/"+policyName)
 	})
 
+	createUpdaterDigestVAPBinding(t, policyName, bindingName, updaterNS, computeNS)
+}
+
+func createUpdaterDigestVAPBinding(t *testing.T, policyName, bindingName, updaterNS, computeNS string) {
+	t.Helper()
+	admin := k8stest.Client(t)
+	ctx := timeout(t, 15*time.Second)
 	bindingBody, err := json.Marshal(map[string]any{
 		"apiVersion": "admissionregistration.k8s.io/v1",
 		"kind":       "ValidatingAdmissionPolicyBinding",
@@ -1130,7 +1205,7 @@ func installUpdaterDigestVAP(t *testing.T, policyName, bindingName, updaterNS, c
 			"policyName":        policyName,
 			"validationActions": []string{"Audit", "Warn"},
 			"paramRef": map[string]any{
-				"name":                    releaseverifier.AllowListConfigMapName,
+				"name":                    releaseverifier.AllowListObjectName,
 				"namespace":               updaterNS,
 				"parameterNotFoundAction": "Deny",
 			},
@@ -1157,6 +1232,26 @@ func installUpdaterDigestVAP(t *testing.T, policyName, bindingName, updaterNS, c
 	})
 }
 
+func deleteUpdaterDigestVAPBindingAndWait(t *testing.T, bindingName string) {
+	t.Helper()
+	admin := k8stest.Client(t)
+	bindingPath := "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings/" + bindingName
+	if err := admin.Delete(timeout(t, 15*time.Second), bindingPath); err != nil {
+		t.Fatalf("DELETE ValidatingAdmissionPolicyBinding %s: %v", bindingName, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, st, err := admin.Get(timeout(t, 5*time.Second), bindingPath)
+		if err == nil && st == http.StatusNotFound {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ValidatingAdmissionPolicyBinding %s still present after delete: HTTP %d, %v", bindingName, st, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func waitVAPActive(t *testing.T, client *http.Client, apiServer, token, ns string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -1181,7 +1276,7 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 	digestA := "sha256:" + strings.Repeat("a", 64)
 	digestB := "sha256:" + strings.Repeat("b", 64)
 
-	createEnvtestConfigMap(t, updaterNS, releaseverifier.AllowListConfigMapName, map[string]string{})
+	createEnvtestImageAllowList(t, updaterNS, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
 	createEnvtestPod(t, computeNS, "gateway-baseline-0", "gateway", "gateway", "ghcr.io/allodium/gateway@"+digestA)
 
 	now := time.Now().UTC().Truncate(time.Second)
@@ -1198,7 +1293,7 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 			RunningVersion:     "1.1.0",
 			PlatformNamespaces: []string{computeNS},
 			Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
-			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListConfigMapName),
+			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(saClient),
 			Now:                func() time.Time { return now },
 		},
@@ -1249,6 +1344,40 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 	}
 	if cur.Status.Drift.Objects[0].Name != "gateway-unlisted-2" {
 		t.Fatalf("drifted object name = %q, want gateway-unlisted-2", cur.Status.Drift.Objects[0].Name)
+	}
+
+	deleteUpdaterDigestVAPBindingAndWait(t, policyName)
+	createUpdaterDigestVAPBinding(t, policyName, policyName, updaterNS, computeNS)
+	waitVAPActive(t, podClient, apiServer, podToken, computeNS)
+
+	stReboundListed, warnReboundListed, bodyReboundListed := postPodWithWarnings(
+		t, podClient, apiServer, podToken, computeNS, "gateway-listed-3", "gateway", "mirror.internal/allodium/gateway@"+digestA, false,
+	)
+	if stReboundListed != http.StatusCreated {
+		t.Fatalf("rebound listed Pod CREATE = HTTP %d (%s), want 201", stReboundListed, bodyReboundListed)
+	}
+	if len(warnReboundListed) != 0 {
+		t.Errorf("rebound listed Pod CREATE returned unexpected Warning headers: %v", warnReboundListed)
+	}
+
+	stReboundUnlisted, warnReboundUnlisted, bodyReboundUnlisted := postPodWithWarnings(
+		t, podClient, apiServer, podToken, computeNS, "gateway-unlisted-4", "gateway", "ghcr.io/allodium/gateway@"+digestB, false,
+	)
+	if stReboundUnlisted != http.StatusCreated {
+		t.Fatalf("rebound unlisted Pod CREATE = HTTP %d (%s), want 201", stReboundUnlisted, bodyReboundUnlisted)
+	}
+	if !strings.Contains(strings.Join(warnReboundUnlisted, "\n"), "not in the release verifier allow-list") {
+		t.Errorf("rebound unlisted Pod CREATE Warning headers = %v, want substring %q", warnReboundUnlisted, "not in the release verifier allow-list")
+	}
+
+	stOtherComp, warnOtherComp, bodyOtherComp := postPodWithWarnings(
+		t, podClient, apiServer, podToken, computeNS, "other-component-probe", "other", "ghcr.io/allodium/gateway@"+digestA, true,
+	)
+	if stOtherComp != http.StatusCreated {
+		t.Fatalf("other-component Pod dry-run = HTTP %d (%s), want 201", stOtherComp, bodyOtherComp)
+	}
+	if !strings.Contains(strings.Join(warnOtherComp, "\n"), "not in the release verifier allow-list") {
+		t.Errorf("other-component Pod Warning headers = %v, want substring %q", warnOtherComp, "not in the release verifier allow-list")
 	}
 }
 
@@ -1479,7 +1608,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	ns142 := k8stest.Namespace(t)
 	comp142 := k8stest.Namespace(t)
 	sa142, _, _, _ := setupVerifierRBAC(t, ns142, comp142)
-	createEnvtestConfigMap(t, ns142, releaseverifier.AllowListConfigMapName, map[string]string{})
+	createEnvtestImageAllowList(t, ns142, releaseverifier.AllowListObjectName, releaseverifier.ImageAllowListSpec{})
 	createEnvtestPod(t, comp142, "agent-142-0", "agent", "agent", "ghcr.io/allodium/agent@"+img142)
 	store142 := releaseverifier.NewK8sReleaseStore(sa142, ns142)
 	v142 := newSymptomTwoMinorVerifier(t, h, releaseverifier.Config{
@@ -1488,7 +1617,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 		PlatformNamespaces: []string{comp142},
 		Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": comp142}},
 		PolicyGate:         symptomVersionPolicyGate{allowVersion: "1.4.3"},
-		AllowList:          releaseverifier.NewK8sAllowListStore(sa142, ns142, releaseverifier.AllowListConfigMapName),
+		AllowList:          releaseverifier.NewK8sAllowListStore(sa142, ns142, releaseverifier.AllowListObjectName),
 		Pods:               releaseverifier.NewK8sPodReader(sa142),
 	}, store142)
 	if _, err := v142.PollOnce(timeout(t, 15*time.Second)); err != nil {
@@ -1499,12 +1628,12 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	assertEnvtestReleaseAbsent(t, "1.4.2 dual candidates", listEnvtestReleases(t, store142), "feed-stable")
 
 	allowKey := releaseverifier.AllowListKey(comp142, "agent")
-	cmData := getEnvtestConfigMapData(t, ns142, releaseverifier.AllowListConfigMapName)
-	if !strings.Contains(cmData[allowKey], img143) {
-		t.Fatalf("allowlist[%s] = %q, want promoted 1.4.3 digest %s", allowKey, cmData[allowKey], img143)
+	ialSpec := getEnvtestImageAllowListSpec(t, ns142, releaseverifier.AllowListObjectName)
+	if !slices.Contains(ialSpec.Components[allowKey], img143) {
+		t.Fatalf("allowlist[%s] = %v, want promoted 1.4.3 digest %s", allowKey, ialSpec.Components[allowKey], img143)
 	}
-	if strings.Contains(cmData[allowKey], img151) {
-		t.Fatalf("allowlist[%s] = %q, must not contain withheld 1.5.1 digest %s", allowKey, cmData[allowKey], img151)
+	if slices.Contains(ialSpec.Components[allowKey], img151) {
+		t.Fatalf("allowlist[%s] = %v, must not contain withheld 1.5.1 digest %s", allowKey, ialSpec.Components[allowKey], img151)
 	}
 
 	ns143 := k8stest.Namespace(t)

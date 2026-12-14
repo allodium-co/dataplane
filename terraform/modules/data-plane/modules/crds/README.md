@@ -1,9 +1,11 @@
 # Allodium data plane — cluster CRDs
 
 Applies the CustomResourceDefinitions the Allodium data plane needs:
-`clusterspecs.lakehouse.allodium.dev` and `tenantspecs.lakehouse.allodium.dev`.
+`clusterspecs.lakehouse.allodium.dev`, `tenantspecs.lakehouse.allodium.dev`,
+`releases.lakehouse.allodium.dev`, and `imageallowlists.lakehouse.allodium.dev`.
 The reconciler agent stores the warehouses and Spark Connect clusters your
-users create as these resources.
+users create as ClusterSpecs and TenantSpecs, while the release verifier stores
+verified releases and its admission allow-list as Releases and ImageAllowLists.
 
 The CRDs are cluster-scoped and shared by every tenant on the cluster, so
 they are not part of a tenant's install. Apply this module **once per

@@ -2,13 +2,16 @@ operation: CREATE
 namespace: tenant-acme-issuer
 username: system:serviceaccount:kube-system:replicaset-controller
 params:
-  apiVersion: v1
-  kind: ConfigMap
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
   metadata:
     name: image-digest-allowlist
-  data:
-    tenant-acme-issuer__valkey: "sha256:7777777777777777777777777777777777777777777777777777777777777777"
-    tenant-acme-issuer__issuer: "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+  spec:
+    components:
+      tenant-acme-issuer__valkey:
+        - "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+      tenant-acme-issuer__issuer:
+        - "sha256:8888888888888888888888888888888888888888888888888888888888888888"
 object:
   apiVersion: v1
   kind: Pod

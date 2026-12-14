@@ -38,9 +38,9 @@ output "updater_namespace" {
   value       = kubernetes_namespace.pl_updater.metadata[0].name
 }
 
-output "updater_allowlist_configmap" {
-  description = "Name of the ConfigMap in updater_namespace holding the verified image-digest allow-list."
-  value       = kubernetes_config_map.updater_allowlist.metadata[0].name
+output "updater_allowlist_name" {
+  description = "Name of the ImageAllowList resource in updater_namespace holding the verified image-digest allow-list."
+  value       = local.updater_allowlist_name
 }
 
 output "updater_admission_policy_name" {

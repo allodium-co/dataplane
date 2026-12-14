@@ -363,9 +363,9 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Verbs:     []string{"create", "patch"},
 		},
 		{
-			APIGroups:     []string{""},
-			Resources:     []string{"configmaps"},
-			ResourceNames: []string{AllowListConfigMapName},
+			APIGroups:     []string{APIGroup},
+			Resources:     []string{ImageAllowListResource},
+			ResourceNames: []string{AllowListObjectName},
 			Verbs:         []string{"get", "update", "patch"},
 		},
 	}

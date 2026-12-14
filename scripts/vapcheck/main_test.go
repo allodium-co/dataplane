@@ -358,6 +358,51 @@ spec:
 			want: `denied ["parameter object not found"]`,
 		},
 		{
+			name: "admits matching paramKind",
+			c: testCase{
+				Operation: "CREATE",
+				Namespace: "ns-a",
+				Username:  "u",
+				Params: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "ConfigMap",
+					"data":       map[string]any{"ns-a": "sha256:abc"},
+				},
+				Object: map[string]any{"image": "repo/img@sha256:abc"},
+			},
+			want: "admitted",
+		},
+		{
+			name: "denies apiVersion mismatch",
+			c: testCase{
+				Operation: "CREATE",
+				Namespace: "ns-a",
+				Username:  "u",
+				Params: map[string]any{
+					"apiVersion": "lakehouse.allodium.dev/v1alpha1",
+					"kind":       "ConfigMap",
+					"data":       map[string]any{"ns-a": "sha256:abc"},
+				},
+				Object: map[string]any{"image": "repo/img@sha256:abc"},
+			},
+			want: `denied ["parameter kind mismatch: got lakehouse.allodium.dev/v1alpha1/ConfigMap, want v1/ConfigMap"]`,
+		},
+		{
+			name: "denies kind mismatch",
+			c: testCase{
+				Operation: "CREATE",
+				Namespace: "ns-a",
+				Username:  "u",
+				Params: map[string]any{
+					"apiVersion": "v1",
+					"kind":       "ImageAllowList",
+					"data":       map[string]any{"ns-a": "sha256:abc"},
+				},
+				Object: map[string]any{"image": "repo/img@sha256:abc"},
+			},
+			want: `denied ["parameter kind mismatch: got v1/ImageAllowList, want v1/ConfigMap"]`,
+		},
+		{
 			name: "unmatched operation skips missing params",
 			c: testCase{
 				Operation: "DELETE",

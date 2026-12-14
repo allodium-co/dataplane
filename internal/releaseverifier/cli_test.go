@@ -54,11 +54,11 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 	t.Helper()
 	var mu sync.Mutex
 	releases := make(map[string]Release)
-	allowListCM := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata":   map[string]any{"name": AllowListConfigMapName, "namespace": "allodium-updater", "resourceVersion": "1"},
-		"data":       map[string]string{},
+	allowListObj := map[string]any{
+		"apiVersion": APIVersion,
+		"kind":       ImageAllowListKind,
+		"metadata":   map[string]any{"name": AllowListObjectName, "namespace": "allodium-updater", "resourceVersion": "1"},
+		"spec":       map[string]any{},
 	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -102,14 +102,14 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/allodium-updater/events":
 			w.WriteHeader(http.StatusCreated)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/allodium-updater/configmaps/"+AllowListConfigMapName:
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/imageallowlists/"+AllowListObjectName:
 			w.WriteHeader(http.StatusOK)
-			_ = json.NewEncoder(w).Encode(allowListCM)
-		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/namespaces/allodium-updater/configmaps/"+AllowListConfigMapName:
+			_ = json.NewEncoder(w).Encode(allowListObj)
+		case r.Method == http.MethodPut && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/imageallowlists/"+AllowListObjectName:
 			raw, _ := io.ReadAll(r.Body)
 			var updated map[string]any
 			_ = json.Unmarshal(raw, &updated)
-			allowListCM = updated
+			allowListObj = updated
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tenant-a/pods":
 			w.WriteHeader(http.StatusOK)
@@ -331,7 +331,7 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 			"VERIFIER_NAMESPACE":             "allodium-updater",
 			"VERIFIER_RUNNING_VERSION":       "0.9.0",
 			"VERIFIER_UPDATE_POLICY":         "manual",
-			"VERIFIER_ALLOWLIST_CONFIGMAP":   AllowListConfigMapName,
+			"VERIFIER_ALLOWLIST_NAME":        AllowListObjectName,
 			"VERIFIER_PLATFORM_NAMESPACES":   "tenant-a, , tenant-a",
 			"VERIFIER_EXTRA_ALLOWED_DIGESTS": testDigest("b"),
 			"VERIFIER_PINNED_ROOT":           rootPath,

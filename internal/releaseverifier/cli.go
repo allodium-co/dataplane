@@ -121,7 +121,7 @@ type daemonFlags struct {
 	runningVersion      string
 	updatePolicy        string
 	platformNamespaces  string
-	allowListConfigMap  string
+	allowListName       string
 	extraAllowedDigests string
 	pollInterval        time.Duration
 	metricsAddr         string
@@ -141,7 +141,7 @@ func parseDaemonFlags(args []string, getenv func(string) string, stderr io.Write
 	fs.StringVar(&f.runningVersion, "running-version", getenv("VERIFIER_RUNNING_VERSION"), "currently installed platform release version")
 	fs.StringVar(&f.updatePolicy, "update-policy", envOr(getenv, "VERIFIER_UPDATE_POLICY", string(UpdatePolicyManual)), "release update policy (manual|approve|security-auto|auto)")
 	fs.StringVar(&f.platformNamespaces, "platform-namespaces", getenv("VERIFIER_PLATFORM_NAMESPACES"), "comma-separated platform namespaces for pod drift scanning")
-	fs.StringVar(&f.allowListConfigMap, "allowlist-configmap", getenv("VERIFIER_ALLOWLIST_CONFIGMAP"), "ConfigMap name in verifier namespace holding the image digest allow-list")
+	fs.StringVar(&f.allowListName, "allowlist-name", getenv("VERIFIER_ALLOWLIST_NAME"), "ImageAllowList resource name in verifier namespace holding the image digest allow-list")
 	fs.StringVar(&f.extraAllowedDigests, "extra-allowed-digests", getenv("VERIFIER_EXTRA_ALLOWED_DIGESTS"), "comma-separated extra allowed sha256 image digests")
 	fs.DurationVar(&f.pollInterval, "poll-interval", envDuration(getenv, "VERIFIER_POLL_INTERVAL", defaultPollInterval), "feed poll interval")
 	fs.StringVar(&f.metricsAddr, "metrics-addr", envOr(getenv, "VERIFIER_METRICS_ADDR", defaultMetricsAddr), "HTTP listen address for /metrics, /healthz, /readyz")
@@ -217,7 +217,7 @@ func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	wireDaemonAllowList(&cfg, k8sClient, f.namespace, f.allowListConfigMap, policy, platformNS, extraDigests)
+	wireDaemonAllowList(&cfg, k8sClient, f.namespace, f.allowListName, policy, platformNS, extraDigests)
 	store := NewK8sReleaseStore(k8sClient, f.namespace)
 	cluster := NewK8sClusterReader(k8sClient)
 	events := NewK8sEventRecorder(k8sClient, f.namespace, f.podName, nil)
@@ -240,7 +240,7 @@ func loadDaemonFeedOrOffline(f daemonFlags, platformNS []string) (releasetrust.R
 	if f.feed.feedURL != "" || f.feed.feedDir != "" {
 		return loadFeedConfig(f.feed)
 	}
-	if f.allowListConfigMap != "" && len(platformNS) > 0 {
+	if f.allowListName != "" && len(platformNS) > 0 {
 		cfg, err := loadOfflineConfig(f.feed)
 		return nil, cfg, err
 	}
@@ -277,15 +277,15 @@ func openOptionalChartSource(f chartFlags, feedRepo releasetrust.Repository) (Ch
 func wireDaemonAllowList(
 	cfg *Config,
 	k8sClient *k8sclient.Client,
-	namespace, configMapName string,
+	namespace, allowListName string,
 	policy UpdatePolicy,
 	platformNS, extraDigests []string,
 ) {
 	cfg.UpdatePolicy = policy
 	cfg.PlatformNamespaces = platformNS
 	cfg.ExtraAllowedDigests = extraDigests
-	if configMapName != "" {
-		cfg.AllowList = NewK8sAllowListStore(k8sClient, namespace, configMapName)
+	if allowListName != "" {
+		cfg.AllowList = NewK8sAllowListStore(k8sClient, namespace, allowListName)
 		cfg.Pods = NewK8sPodReader(k8sClient)
 	}
 }

@@ -1160,7 +1160,7 @@ variable "image_registry_credentials" {
 # Read-only release verifier and audit-mode image-digest admission policies.
 
 variable "updater_namespace" {
-  description = "Namespace the module creates for the read-only release verifier (its Release CRs, pinned TUF root, and image-digest allow-list ConfigMap). Must differ from compute_namespace, storage_namespace, and issuer_namespace. A DNS-1123 label, e.g. allodium-dataplane-updater."
+  description = "Namespace the module creates for the read-only release verifier (its Release CRs, pinned TUF root, and ImageAllowList resource). Must differ from compute_namespace, storage_namespace, and issuer_namespace. A DNS-1123 label, e.g. allodium-dataplane-updater."
   type        = string
   default     = "allodium-dataplane-updater"
   nullable    = false
@@ -1268,7 +1268,7 @@ variable "updater_poll_interval" {
 }
 
 variable "updater_extra_allowed_digests" {
-  description = "Optional list of extra sha256 image digests (sha256:<64 lowercase hex>) written into the image-digest allow-list ConfigMap under the extra key."
+  description = "Optional list of extra sha256 image digests (sha256:<64 lowercase hex>) written into the ImageAllowList resource under spec.extra."
   type        = list(string)
   default     = []
   nullable    = false

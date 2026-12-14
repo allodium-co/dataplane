@@ -2,15 +2,16 @@ operation: CREATE
 namespace: tenant-acme-compute
 username: system:serviceaccount:kube-system:replicaset-controller
 params:
-  apiVersion: v1
-  kind: ConfigMap
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
   metadata:
     name: image-digest-allowlist
-  data:
-    tenant-acme-compute__gateway: |-
-      sha256:1111111111111111111111111111111111111111111111111111111111111111
-      sha256:2222222222222222222222222222222222222222222222222222222222222222
-      sha256:3333333333333333333333333333333333333333333333333333333333333333
+  spec:
+    components:
+      tenant-acme-compute__gateway:
+        - "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        - "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+        - "sha256:3333333333333333333333333333333333333333333333333333333333333333"
 object:
   apiVersion: v1
   kind: Pod

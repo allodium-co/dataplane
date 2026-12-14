@@ -68,6 +68,7 @@ type validationProgram struct {
 type policy struct {
 	name        string
 	hasParams   bool
+	paramKind   *paramKind
 	rules       []resourceRule
 	matches     []namedProgram
 	variables   []namedProgram
@@ -163,7 +164,12 @@ func compilePolicy(doc *policyDoc) (*policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &policy{name: doc.Metadata.Name, hasParams: hasParams, rules: doc.Spec.MatchConstraints.ResourceRules}
+	p := &policy{
+		name:      doc.Metadata.Name,
+		hasParams: hasParams,
+		paramKind: doc.Spec.ParamKind,
+		rules:     doc.Spec.MatchConstraints.ResourceRules,
+	}
 	if p.matches, err = compileNamed(env, "matchConditions", doc.Spec.MatchConditions, true); err != nil {
 		return nil, err
 	}
@@ -240,9 +246,9 @@ func (p *policy) evaluate(c *testCase) outcome {
 	if !p.coversRequest(c) {
 		return outcome{}
 	}
-	act, ok := p.buildActivation(c)
-	if !ok {
-		return outcome{covered: true, denials: []string{"parameter object not found"}}
+	act, denial := p.buildActivation(c)
+	if denial != "" {
+		return outcome{covered: true, denials: []string{denial}}
 	}
 	matched, err := allTrue(p.matches, act)
 	if err != nil {
@@ -255,15 +261,36 @@ func (p *policy) evaluate(c *testCase) outcome {
 	return p.evalValidations(act)
 }
 
-func (p *policy) buildActivation(c *testCase) (map[string]any, bool) {
+func (p *policy) buildActivation(c *testCase) (map[string]any, string) {
 	if p.hasParams && c.Params == nil {
-		return nil, false
+		return nil, "parameter object not found"
+	}
+	if denial := p.checkParamKind(c.Params); denial != "" {
+		return nil, denial
 	}
 	act := map[string]any{"request": c.request(), "object": c.Object, "oldObject": c.OldObject}
 	if p.hasParams {
 		act["params"] = c.Params
 	}
-	return act, true
+	return act, ""
+}
+
+func (p *policy) checkParamKind(params any) string {
+	m, ok := params.(map[string]any)
+	if p.paramKind == nil || !ok {
+		return ""
+	}
+	av, badAV := paramFieldMismatch(m, "apiVersion", p.paramKind.APIVersion)
+	k, badK := paramFieldMismatch(m, "kind", p.paramKind.Kind)
+	if badAV || badK {
+		return fmt.Sprintf("parameter kind mismatch: got %s/%s, want %s/%s", av, k, p.paramKind.APIVersion, p.paramKind.Kind)
+	}
+	return ""
+}
+
+func paramFieldMismatch(m map[string]any, key, want string) (string, bool) {
+	got, ok := m[key].(string)
+	return got, ok && got != want
 }
 
 func (p *policy) evalValidations(act map[string]any) outcome {

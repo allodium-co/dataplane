@@ -2,12 +2,14 @@ operation: CREATE
 namespace: tenant-acme-storage
 username: system:serviceaccount:kube-system:statefulset-controller
 params:
-  apiVersion: v1
-  kind: ConfigMap
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
   metadata:
     name: image-digest-allowlist
-  data:
-    tenant-acme-storage__postgres: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  spec:
+    components:
+      tenant-acme-storage__postgres:
+        - "sha256:4444444444444444444444444444444444444444444444444444444444444444"
 object:
   apiVersion: v1
   kind: Pod
