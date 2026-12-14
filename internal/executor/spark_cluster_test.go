@@ -734,3 +734,16 @@ func TestSparkRedactionRegex(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildScDeployment_AutomountsDriverTokenWhileExecutorsDisableIt(t *testing.T) {
+	e := isolationTestExecutor()
+	c := domain.SparkClusterSpec{ID: "abc12345"}
+	driverPodSpec := scPodSpec(t, e.buildScDeployment(c, scShortName(c.ID), scShortName(c.ID)+"-conf", sparkClusterAuth{}))
+	if v, ok := driverPodSpec["automountServiceAccountToken"].(bool); !ok || !v {
+		t.Errorf("driver spec.automountServiceAccountToken must be true, got %v", driverPodSpec["automountServiceAccountToken"])
+	}
+	executorPodSpec := executorPodTemplateSpec(t, e)
+	if v, ok := executorPodSpec["automountServiceAccountToken"].(bool); !ok || v {
+		t.Errorf("executor spec.automountServiceAccountToken must be false, got %v", executorPodSpec["automountServiceAccountToken"])
+	}
+}

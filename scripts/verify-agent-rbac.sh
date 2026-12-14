@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # verify-agent-rbac.sh — static + live RBAC checks for the agent ServiceAccount.
 #
-# Static check: helm template output contains no ClusterRole or ClusterRoleBinding.
+# Static check: helm template output for charts/allodium-agent contains no RBAC,
+#               ServiceAccount, or cluster-scoped/quota manifests (all owned by
+#               terraform/modules/data-plane).
 # Live checks:  kubectl auth can-i probes against the deployed agent SA confirm
 #               in-namespace ops are allowed and cluster/cross-namespace ops are denied.
 #
@@ -18,7 +20,7 @@ TENANT="${1:-}"
 [ -n "$TENANT" ] || { echo "usage: $0 <tenant-name>" >&2; exit 1; }
 
 NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
-SA="agent"   # fullnameOverride: agent in allodium-dataplane-compute values
+SA="allodium-agent"
 
 pass() { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
 fail() { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1)); }
@@ -26,32 +28,32 @@ section() { echo "" && echo "── $* ──"; }
 
 FAILURES=0
 
-# ── Static: no ClusterRole in the rendered chart ────────────────────────────
+# ── Static: no RBAC, ServiceAccount, or cluster-scoped manifests in chart ────
 section "Static manifest check (helm template — agent chart only)"
 
-# Render the agent chart directly (not the umbrella) to isolate agent RBAC.
+# Render the agent chart directly (not the umbrella) to verify it emits no
+# privilege-granting, identity, quota, or cluster-scoped resources.
 AGENT_CHART="$(dirname "$0")/../charts/allodium-agent"
 RENDERED=$(helm template agent-check "$AGENT_CHART" \
   --namespace "$NS" \
   --set controlPlaneUrl=x --set agentId=x --set tenantId=x 2>/dev/null)
 
-if echo "$RENDERED" | grep -q "kind: ClusterRole"; then
-  fail "ClusterRole found in agent chart — must be namespace Role only"
-else
-  pass "No ClusterRole in agent chart"
-fi
-
-if echo "$RENDERED" | grep -q "kind: ClusterRoleBinding"; then
-  fail "ClusterRoleBinding found in agent chart — must be namespace RoleBinding only"
-else
-  pass "No ClusterRoleBinding in agent chart"
-fi
-
-if echo "$RENDERED" | grep -q "kind: Role$"; then
-  pass "Namespace-scoped Role present"
-else
-  fail "No Role found in agent chart"
-fi
+for kind in \
+  Role \
+  RoleBinding \
+  ClusterRole \
+  ClusterRoleBinding \
+  ServiceAccount \
+  PriorityClass \
+  ResourceQuota \
+  ValidatingAdmissionPolicy \
+  ValidatingAdmissionPolicyBinding; do
+  if echo "$RENDERED" | grep -qE "^kind:[[:space:]]*${kind}[[:space:]]*$"; then
+    fail "${kind} found in agent chart — must be managed by Terraform only"
+  else
+    pass "No ${kind} in agent chart"
+  fi
+done
 
 # ── Live: ops that SHOULD be allowed (in own namespace) ─────────────────────
 section "Live: allowed in-namespace ops (expect: yes)"

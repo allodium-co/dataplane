@@ -102,18 +102,21 @@ run_helm() {
     fi
   done
 
-  # helm unittest only sees the Spark admission policy's YAML. This evaluates
-  # its CEL, rendered with the defaults, against fixed admission requests. The
-  # cases name namespace tenant-a (and so the executor PriorityClass
-  # allodium-spark-executor.tenant-a) and the spark / spark-executor
-  # ServiceAccounts, so the render pins them.
+  # Evaluate the ValidatingAdmissionPolicies' CEL expressions against fixed
+  # admission requests. The spark-admission cases name namespace tenant-a
+  # (and PriorityClass allodium-spark-executor.tenant-a) and the spark /
+  # spark-executor ServiceAccounts, so the render substitutes them.
   # Same commands as the helm job in ci.yml.
   local vap
   vap="$(mktemp -d)"
   step "vapcheck spark-admission (default)"
-  { helm template vapcheck charts/allodium-agent --namespace tenant-a \
-      --show-only templates/spark-admission.yaml \
-      --set compute.sparkServiceAccount=spark,compute.sparkExecutorServiceAccount=spark-executor \
+  { sed \
+      -e 's/[$]{policy_name}/allodium-spark-driver-pods.tenant-a/g' \
+      -e 's/[$]{compute_namespace}/tenant-a/g' \
+      -e 's/[$]{spark_driver_sa}/spark/g' \
+      -e 's/[$]{spark_executor_sa}/spark-executor/g' \
+      -e 's/[$]{spark_executor_priority_class}/allodium-spark-executor.tenant-a/g' \
+      terraform/modules/data-plane/files/spark-admission-policy.yaml.tftpl \
       >"$vap/default.yaml" \
     && go run ./scripts/vapcheck -policy "$vap/default.yaml" \
       -cases scripts/vapcheck/testdata/default; } \

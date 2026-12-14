@@ -80,7 +80,7 @@ spec:
         checksum/idp-ca: {{ $idpCABundle | sha256sum }}
       {{- end }}
     spec:
-      serviceAccountName: issuer
+      serviceAccountName: {{ .Values.serviceAccount | default "allodium-issuer" }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}
@@ -137,7 +137,7 @@ spec:
             - name: ISSUER_MACHINE_AUDIENCE
               value: {{ $machineAudience | quote }}
             - name: ISSUER_MACHINE_SERVICE_ACCOUNT
-              value: {{ printf "system:serviceaccount:%s:gateway" $computeNs | quote }}
+              value: {{ printf "system:serviceaccount:%s:%s" $computeNs (.Values.gatewayServiceAccount | default "allodium-gateway") | quote }}
             {{- end }}
             - name: ISSUER_PUBLIC_ADDR
               value: ":8080"
@@ -287,7 +287,7 @@ spec:
         # running pods for live reload by the issuer's FileMappingStore.
         - name: idp-mapping
           configMap:
-            name: issuer-idp-mapping
+            name: {{ .Values.idpMappingConfigMap | default "allodium-issuer-idp-mapping" }}
             defaultMode: 0444
         # Directory mount without subPath so Secret updates from the
         # pre-install/pre-upgrade initializer propagate to running pods for

@@ -75,6 +75,71 @@ trap cleanup EXIT
 
 section "Deploy compute umbrella with RANDOM catalog credentials (no dev pin) — $MODE"
 kubectl create ns "$NS" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# Platform charts do not create RBAC or ServiceAccounts (Terraform owns them on
+# a real tenant install). Pre-provision the least-privilege Polaris init and
+# bootstrap identities that terraform/modules/data-plane/rbac.tf creates.
+kubectl apply -n "$NS" -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: allodium-polaris-creds-init
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: allodium-polaris-creds-init
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["$SECRET"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: allodium-polaris-creds-init
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: allodium-polaris-creds-init
+subjects:
+  - kind: ServiceAccount
+    name: allodium-polaris-creds-init
+    namespace: "$NS"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: allodium-polaris-bootstrap
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: allodium-polaris-bootstrap
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["$SECRET"]
+    verbs: ["get", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: allodium-polaris-bootstrap
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: allodium-polaris-bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: allodium-polaris-bootstrap
+    namespace: "$NS"
+EOF
 # Polaris reads the object store's keys from this Secret. In-memory persistence
 # never touches the object store, so placeholder keys are enough.
 kubectl create secret generic object-store-credentials -n "$NS" \
@@ -82,8 +147,12 @@ kubectl create secret generic object-store-credentials -n "$NS" \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 helm dependency build "$CHART" >/dev/null 2>&1 || true
 # catalogCredentials are forced empty (random) so we exercise the production path.
+# Spark is enabled on both sides of the umbrella guard so the Spark principal
+# provisioning and least-privilege checks below run against a real principal.
 helm upgrade --install "$REL" "$CHART" -n "$NS" \
   --set allodium-agent.enabled=false \
+  --set allodium-agent.compute.spark.enabled=true \
+  --set polaris.spark.principal.enabled=true \
   --set polaris.persistence.type=in-memory \
   --set polaris.waitForPostgres.enabled=false \
   --set polaris.catalogCredentials.rootSecret= \

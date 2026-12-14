@@ -37,6 +37,17 @@ imagePullPolicy: IfNotPresent
 # Pull secrets for private image mirrors.
 imagePullSecrets: []
 
+# Pre-existing ServiceAccount in this namespace for the issuer Deployment.
+serviceAccount: "allodium-issuer"
+
+# Gateway ServiceAccount name in networkPolicy.computeNamespace accepted by the
+# issuer's /internal/machine-token TokenReview check.
+gatewayServiceAccount: "allodium-gateway"
+
+# Pre-existing ConfigMap in this namespace holding mapping.json (mounted
+# read-only into the issuer Deployment and live-reloaded).
+idpMappingConfigMap: "allodium-issuer-idp-mapping"
+
 # ES256 (P-256) signing key custody and rotation.
 #
 # When existingSecret is empty, the issuer manages Secret/issuer-signing-keys
@@ -47,10 +58,14 @@ imagePullSecrets: []
 #
 # Supply existingSecret to manage the Secret externally (e.g. External Secrets
 # Operator or manual key rotation with active.pem plus *.pub.pem overlap keys);
-# the chart then skips key initialization, rotation RBAC and the CronJob.
+# the chart then skips key initialization and the rotation CronJob.
 signingKey:
   existingSecret: ""
   activeKeyFile: "active.pem"
+  # Pre-existing ServiceAccount in this namespace for the signing-key init Job.
+  initServiceAccount: "allodium-issuer-key-init"
+  # Pre-existing ServiceAccount in this namespace for the signing-key rotation CronJob.
+  rotatorServiceAccount: "allodium-issuer-key-rotator"
   rotation:
     # Automatic in-cluster key rotation via CronJob calling
     # `issuer rotate-key advance`. Set enabled: false to turn off scheduled
@@ -80,17 +95,15 @@ signingKey:
 # ConfigMap for updates.
 keyReloadInterval: "15s"
 
-# Customer-held mapping from upstream IdP groups and subjects to Allodium
-# Polaris principal roles (groups), data-plane roles (allodium_roles), catalog
-# admin subjects, and explicit service-account bindings (svc-*). Each
-# service_accounts entry may also set enabled (bool, default true) and
-# expires_at (optional RFC3339 UTC timestamp; empty means never expires); the
-# pre-install/pre-upgrade hook generates each new account's secret in-cluster,
-# stores only its salted hash in Secret/issuer-service-accounts, and creates a
-# one-time Secret/issuer-sa-secret-<client_id> to read once and delete.
-# Rendered into ConfigMap issuer-idp-mapping in this namespace and mounted
-# read-only into the issuer. Empty by default (fail closed: unmapped groups
-# grant nothing and unmapped service accounts are refused).
+# Customer-held mapping input for the service-accounts initializer Job
+# (idpMapping.service_accounts). Each service_accounts entry may set enabled
+# (bool, default true) and expires_at (optional RFC3339 UTC timestamp; empty
+# means never expires); the pre-install/pre-upgrade hook generates each new
+# account's secret in-cluster, stores only its salted hash in
+# Secret/issuer-service-accounts, and creates a one-time
+# Secret/issuer-sa-secret-<client_id> to read once and delete. The full
+# mapping.json ConfigMap itself is provisioned outside this chart and mounted
+# via idpMappingConfigMap above.
 idpMapping:
   groups: {}
   role_bindings:
@@ -98,6 +111,11 @@ idpMapping:
     by_subject: {}
   catalog_admin_subjects: []
   service_accounts: {}
+
+# Service-accounts initializer hook Job settings.
+serviceAccountsInit:
+  # Pre-existing ServiceAccount in this namespace for the service-accounts init Job.
+  serviceAccount: "allodium-issuer-sa-init"
 
 # Internal HTTPS JWKS TLS certificate and private CA. A pre-install/pre-upgrade
 # hook Job (templates/jwks-tls-init-job.yaml) creates Secret/issuer-jwks-tls-cert
@@ -109,6 +127,8 @@ idpMapping:
 jwksTls:
   caSecretName: "issuer-jwks-ca-cert"
   mirrorCaToVerifiers: false
+  # Pre-existing ServiceAccount in this namespace for the JWKS TLS init Job.
+  initServiceAccount: "allodium-issuer-jwks-tls-init"
 
 # Dedicated single-replica TLS Valkey in issuer_namespace. Holds OIDC login
 # transactions, hashed single-use auth codes, hashed DPoP-bound rotating
@@ -118,6 +138,8 @@ jwksTls:
 # and DPoP replay keys all survive restarts without reopening replay; a wiped
 # PVC still fails closed via the replay store's warming window.
 valkey:
+  # Pre-existing ServiceAccount in this namespace for the Valkey secrets init Job.
+  initServiceAccount: "allodium-issuer-valkey-init"
   # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
   image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
   # Name of an existing Secret in this namespace holding the Valkey password

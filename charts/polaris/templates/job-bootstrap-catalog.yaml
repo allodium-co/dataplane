@@ -1,7 +1,7 @@
 {{- if .Values.catalog.enabled }}
 {{- $ext := .Values.s3.endpointExternal | default .Values.s3.endpoint }}
 {{- /* Any principal whose generated credential the job writes back into the
-       Secret; those need the bootstrap ServiceAccount (bootstrap-rbac.yaml). */}}
+       Secret; those need the pre-provisioned bootstrap ServiceAccount. */}}
 {{- $capture := or .Values.trino.principal.enabled .Values.spark.principal.enabled .Values.identitySync.principal.enabled }}
 {{- with .Values.catalog.adminGroup }}
 {{- if not (regexMatch "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" .) }}
@@ -95,7 +95,10 @@ spec:
     spec:
       restartPolicy: Never
       {{- if $capture }}
-      serviceAccountName: {{ include "polaris.fullname" . }}-bootstrap
+      serviceAccountName: {{ .Values.bootstrap.serviceAccount | default "allodium-polaris-bootstrap" }}
+      automountServiceAccountToken: true
+      {{- else }}
+      automountServiceAccountToken: false
       {{- end }}
       containers:
         - name: bootstrap

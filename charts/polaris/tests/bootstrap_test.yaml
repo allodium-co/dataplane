@@ -1,7 +1,6 @@
 suite: bootstrap
 templates:
   - templates/job-bootstrap-catalog.yaml
-  - templates/bootstrap-rbac.yaml
   - templates/catalog-credentials-secret.yaml
 tests:
   # --- Catalog bootstrap Job lifecycle --------------------------------------------
@@ -418,9 +417,10 @@ tests:
           path: spec.template.spec.containers[0].command[2]
           pattern: '(?m)^\s*write_credential identity-sync identity-sync-credential "\$IGEN_ID:\$IGEN_SEC"$'
 
-  - it: needs the bootstrap ServiceAccount for the identity-sync principal alone
+  - it: uses the pre-provisioned bootstrap ServiceAccount with token automounted for the identity-sync principal alone
     # The job writes the captured credential back into the Secret, so it
-    # needs the RBAC even when neither engine principal is enabled.
+    # needs the bootstrap ServiceAccount even when neither engine principal is enabled.
+    template: templates/job-bootstrap-catalog.yaml
     set:
       trino.principal.enabled: false
       spark.principal.enabled: false
@@ -428,17 +428,27 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: RELEASE-NAME-polaris-bootstrap
-        template: templates/job-bootstrap-catalog.yaml
+          value: allodium-polaris-bootstrap
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
       - contains:
           path: spec.template.spec.containers[0].env
           content:
             name: CREDENTIAL_SECRET_NAME
             value: polaris-catalog-credentials
-        template: templates/job-bootstrap-catalog.yaml
-      - hasDocuments:
-          count: 3
-        template: templates/bootstrap-rbac.yaml
+
+  - it: uses an overridden bootstrap.serviceAccount when capturing credentials
+    template: templates/job-bootstrap-catalog.yaml
+    set:
+      bootstrap.serviceAccount: custom-polaris-bootstrap
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-polaris-bootstrap
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
 
   - it: skips the identity-sync principal by default
     # It holds service_admin, and only the compute umbrella's gateway
@@ -457,88 +467,72 @@ tests:
           path: spec.template.spec.containers[0].command[2]
           pattern: service_admin
 
-  - it: renders no bootstrap RBAC when no principal needs capturing
+  - it: omits serviceAccountName and disables token automount when no principal needs capturing
+    template: templates/job-bootstrap-catalog.yaml
     set:
       trino.principal.enabled: false
       spark.principal.enabled: false
       identitySync.principal.enabled: false
     asserts:
-      - hasDocuments:
-          count: 0
-        template: templates/bootstrap-rbac.yaml
       - notExists:
           path: spec.template.spec.serviceAccountName
-        template: templates/job-bootstrap-catalog.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
       - notContains:
           path: spec.template.spec.containers[0].env
           content:
             name: CREDENTIAL_SECRET_NAME
           any: true
-        template: templates/job-bootstrap-catalog.yaml
 
-  - it: renders a create-if-absent hook Job and RBAC for catalog-credentials instead of a Secret
+  - it: renders a create-if-absent hook Job using the pre-provisioned ServiceAccount for catalog-credentials
     # Empty placeholders on first install; the bootstrap job writes service
     # principal credentials, and upgrades preserve existing Secret values
     # in-cluster without rendering a Secret.
     template: templates/catalog-credentials-secret.yaml
     asserts:
       - hasDocuments:
-          count: 4
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: automountServiceAccountToken
-          value: false
-        documentIndex: 0
-      - isKind:
-          of: Role
-        documentIndex: 1
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames: ["polaris-catalog-credentials"]
-              verbs: ["get", "patch"]
-        documentIndex: 1
-      - isKind:
-          of: RoleBinding
-        documentIndex: 2
+          count: 1
       - isKind:
           of: Job
-        documentIndex: 3
       - equal:
           path: metadata.annotations["helm.sh/hook"]
           value: pre-install,pre-upgrade
-        documentIndex: 3
       - equal:
           path: metadata.annotations["helm.sh/hook-weight"]
           value: "-10"
-        documentIndex: 3
       - equal:
           path: metadata.annotations["helm.sh/hook-delete-policy"]
           value: before-hook-creation,hook-succeeded
-        documentIndex: 3
       - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/name"]
           value: allodium-init-secrets
-        documentIndex: 3
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: allodium-polaris-creds-init
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'identity-sync-credential'
-        documentIndex: 3
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: '\$SEC_URL\?pretty=false'
-        documentIndex: 3
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'refusing to overwrite'
-        documentIndex: 3
+
+  - it: uses an overridden catalogCredentials.serviceAccount on the init Job
+    template: templates/catalog-credentials-secret.yaml
+    set:
+      catalogCredentials.serviceAccount: custom-polaris-creds-init
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-polaris-creds-init
 
   - it: renders no catalog-credentials hook Job when catalogCredentials.create is false
     template: templates/catalog-credentials-secret.yaml
@@ -901,21 +895,20 @@ tests:
   - it: gives the job no Secret access for the Spark removal alone
     # The removal writes nothing back, so with every capturing principal off
     # the job still runs, without the bootstrap ServiceAccount.
+    template: templates/job-bootstrap-catalog.yaml
     set:
       trino.principal.enabled: false
       spark.principal.enabled: false
       identitySync.principal.enabled: false
     asserts:
-      - hasDocuments:
-          count: 0
-        template: templates/bootstrap-rbac.yaml
       - notExists:
           path: spec.template.spec.serviceAccountName
-        template: templates/job-bootstrap-catalog.yaml
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
       - matchRegex:
           path: spec.template.spec.containers[0].command[2]
           pattern: 'api DELETE "\$API/api/management/v1/principals/\$SPARK_CLIENT_ID" "" 404 >/dev/null'
-        template: templates/job-bootstrap-catalog.yaml
 
   # The init Job reconciles spark-credential according to SPARK_ENABLED:
   # blanking it when Spark is off and keeping it when Spark is on.

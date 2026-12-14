@@ -4,7 +4,6 @@ templates:
   - templates/gateway-deployment.yaml
   - templates/gateway-ingress.yaml
   - templates/gateway-mask-salt-secret.yaml
-  - templates/gateway-rbac.yaml
   - templates/gateway-rules-service.yaml
   - templates/gateway-valkey.yaml
 # A complete, valid gateway configuration with a live JWKS, Polaris trusting
@@ -193,7 +192,7 @@ tests:
           value: ["/app/authz"]
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: gateway
+          value: allodium-gateway
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -1119,12 +1118,12 @@ tests:
             name: AUTHZ_RULE_BUNDLE_AUDIENCE
             value: allodium-rule-bundle
       # The agent chart's default compute.trinoRuleBundle.serviceAccount, in
-      # this release's namespace, where the agent chart creates it.
+      # this release's namespace.
       - contains:
           path: spec.template.spec.containers[1].env
           content:
             name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
-            value: system:serviceaccount:tenant-compute:allodium-warehouse
+            value: system:serviceaccount:tenant-compute:allodium-trino-warehouse
       # No shared bearer token any more.
       - notContains:
           path: spec.template.spec.containers[1].env
@@ -1203,7 +1202,7 @@ tests:
           path: spec.template.spec.containers[1].env
           content:
             name: AUTHZ_RULE_BUNDLE_SERVICE_ACCOUNT
-            value: system:serviceaccount:tenant-compute:allodium-warehouse
+            value: system:serviceaccount:tenant-compute:allodium-trino-warehouse
 
   - it: fails without a catalog name, since the verifier would serve no rules
     set:
@@ -1334,6 +1333,19 @@ tests:
             name: AUTHZ_CLUSTER_SPEC_NAME
           any: true
 
+  - it: uses an overridden gateway.serviceAccount on the gateway Deployment
+    set:
+      <<: *base
+      gateway.serviceAccount: custom-gateway-sa
+    template: templates/gateway-deployment.yaml
+    documentSelector:
+      path: kind
+      value: Deployment
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-gateway-sa
+
   - it: gives the verifier alone an API server token of the gateway ServiceAccount
     # The verifier reviews warehouses' tokens with it. Nothing is mounted
     # into every container, so Envoy, which faces the browser, holds no API
@@ -1346,7 +1358,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: gateway
+          value: allodium-gateway
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -1872,70 +1884,42 @@ tests:
                 - key: password
                   path: password
 
-  - it: renders a create-if-absent hook Job and RBAC for Valkey password and TLS instead of Secrets
+  - it: renders a create-if-absent hook Job for Valkey password and TLS referencing the pre-existing ServiceAccount
     set: *base
     release:
       namespace: tenant-acme
     template: templates/gateway-valkey.yaml
     asserts:
       - hasDocuments:
-          count: 6
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: gateway-valkey-init
-        documentIndex: 0
-      - isKind:
-          of: Role
-        documentIndex: 1
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames: ["gateway-valkey-password", "gateway-valkey-tls-cert"]
-              verbs: ["get", "patch"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames: ["gateway-valkey", "gateway-valkey-tls"]
-              verbs: ["get"]
-            - apiGroups: ["apps"]
-              resources: ["deployments"]
-              resourceNames: ["gateway-valkey"]
-              verbs: ["get", "patch"]
-        documentIndex: 1
-      - isKind:
-          of: RoleBinding
-        documentIndex: 2
+          count: 3
       - isKind:
           of: Job
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.annotations["helm.sh/hook"]
           value: pre-install,pre-upgrade
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.annotations["helm.sh/hook-weight"]
           value: "-5"
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.annotations["helm.sh/hook-delete-policy"]
           value: before-hook-creation,hook-succeeded
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/name"]
           value: allodium-init-secrets
-        documentIndex: 3
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: allodium-gateway-valkey-init
+        documentIndex: 0
       - equal:
           path: spec.template.spec.initContainers[0].command
           value:
             - /app/init-secrets
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: spec.template.spec.initContainers[0].args
           value:
@@ -1952,12 +1936,12 @@ tests:
             - gateway-valkey
             - --managed-by
             - allodium-dataplane-compute
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].command
           value:
             - /app/init-secrets
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: spec.template.spec.containers[0].args
           value:
@@ -1982,7 +1966,20 @@ tests:
             - gateway-valkey
             - --managed-by
             - allodium-dataplane-compute
-        documentIndex: 3
+        documentIndex: 0
+
+  - it: uses an overridden gateway.valkey.initServiceAccount on the hook Job
+    set:
+      <<: *base
+      gateway.valkey.initServiceAccount: custom-valkey-init
+    template: templates/gateway-valkey.yaml
+    documentSelector:
+      path: kind
+      value: Job
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-valkey-init
 
   - it: uses an existing Valkey Secret and skips password init in the hook Job
     set:
@@ -1990,26 +1987,14 @@ tests:
       gateway.valkey.existingSecret: my-valkey
     template: templates/gateway-valkey.yaml
     asserts:
-      # Hook SA, Role, RoleBinding, Job (TLS only), Deployment and Service.
+      # Hook Job (TLS only), Deployment and Service.
       - hasDocuments:
-          count: 6
+          count: 3
       - notExists:
           path: spec.template.spec.initContainers
         documentSelector:
           path: kind
           value: Job
-      - equal:
-          path: rules[1].resourceNames
-          value: ["gateway-valkey-tls-cert"]
-        documentSelector:
-          path: kind
-          value: Role
-      - equal:
-          path: rules[2].resourceNames
-          value: ["gateway-valkey-tls"]
-        documentSelector:
-          path: kind
-          value: Role
       - contains:
           path: spec.template.spec.volumes
           content:

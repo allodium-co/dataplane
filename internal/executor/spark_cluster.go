@@ -694,9 +694,10 @@ func (e *Executor) buildScDeployment(c domain.SparkClusterSpec, pre, cmName stri
 			"template": map[string]any{
 				"metadata": map[string]any{"labels": labels},
 				"spec": domain.WithImagePullSecrets(map[string]any{
-					"serviceAccountName": e.cfg.SparkServiceAccount,
-					"containers":         containers,
-					"volumes":            volumes,
+					"serviceAccountName":           e.cfg.SparkServiceAccount,
+					"automountServiceAccountToken": true,
+					"containers":                   containers,
+					"volumes":                      volumes,
 				}, e.cfg.ImagePullSecrets),
 			},
 		},

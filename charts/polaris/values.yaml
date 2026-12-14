@@ -43,6 +43,7 @@ service:
 realm: POLARIS
 bootstrap:
   clientId: root
+  serviceAccount: "allodium-polaris-bootstrap"
 
 # -----------------------------------------------------------------------
 # Catalog OAuth2 credentials (root principal + Trino service principal),
@@ -66,6 +67,7 @@ catalogCredentials:
   create: true
   secretName: polaris-catalog-credentials
   rootSecret: ""     # root principal clientSecret; "" = auto-generate
+  serviceAccount: "allodium-polaris-creds-init"
   # NOTE: the Trino principal's secret is NOT set here — Polaris generates it
   # server-side. The bootstrap-catalog job captures the generated credential and
   # writes it into this Secret's trino-credential key for Trino to consume.

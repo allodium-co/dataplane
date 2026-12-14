@@ -47,3 +47,13 @@ output "updater_admission_policy_name" {
   description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install."
   value       = local.updater_image_digests_policy_name
 }
+
+output "privileged_service_accounts" {
+  description = "Map of privileged ServiceAccounts created for this install, keyed by <namespace>/<service_account>, with namespace, service_account, and component."
+  value       = local.privileged_service_accounts
+}
+
+output "issuer_idp_mapping_configmap" {
+  description = "Name of the ConfigMap in issuer_namespace holding the IdP group/subject mapping."
+  value       = kubernetes_config_map.issuer_idp_mapping.metadata[0].name
+}

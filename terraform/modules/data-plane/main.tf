@@ -408,12 +408,17 @@ resource "helm_release" "pl_issuer" {
 
   values = [
     yamlencode(merge({
-      domain          = var.dataplane_domain
-      toolsDomain     = var.tools_domain
-      workspaceOrigin = var.workspace_origin
-      workspaceId     = var.workspace_id
+      domain                = var.dataplane_domain
+      toolsDomain           = var.tools_domain
+      workspaceOrigin       = var.workspace_origin
+      workspaceId           = var.workspace_id
+      serviceAccount        = kubernetes_service_account.issuer.metadata[0].name
+      gatewayServiceAccount = kubernetes_service_account.gateway.metadata[0].name
+      idpMappingConfigMap   = kubernetes_config_map.issuer_idp_mapping.metadata[0].name
       signingKey = {
-        existingSecret = var.issuer_signing_key_secret_name
+        existingSecret        = var.issuer_signing_key_secret_name
+        initServiceAccount    = var.issuer_signing_key_secret_name == "" ? kubernetes_service_account.issuer_key_init[0].metadata[0].name : ""
+        rotatorServiceAccount = (var.issuer_signing_key_secret_name == "" && var.issuer_signing_key_rotation.enabled) ? kubernetes_service_account.issuer_key_rotator[0].metadata[0].name : ""
         rotation = {
           enabled     = var.issuer_signing_key_rotation.enabled
           schedule    = var.issuer_signing_key_rotation.schedule
@@ -425,11 +430,16 @@ resource "helm_release" "pl_issuer" {
       jwksTls = {
         caSecretName        = local.issuer_jwks_ca_secret_name
         mirrorCaToVerifiers = true
+        initServiceAccount  = kubernetes_service_account.issuer_jwks_tls_init.metadata[0].name
       }
       valkey = {
+        initServiceAccount = kubernetes_service_account.issuer_valkey_init.metadata[0].name
         persistence = {
           storageClassName = var.storage_class
         }
+      }
+      serviceAccountsInit = {
+        serviceAccount = kubernetes_service_account.issuer_sa_init.metadata[0].name
       }
       idpMapping = var.idp_mapping
       ingress = {
@@ -488,6 +498,31 @@ resource "helm_release" "pl_issuer" {
     kubernetes_namespace.pl_compute,
     kubernetes_namespace.pl_storage,
     kubernetes_secret.issuer_image_pull,
+    kubernetes_service_account.issuer,
+    kubernetes_service_account.issuer_key_rotator,
+    kubernetes_service_account.issuer_key_init,
+    kubernetes_service_account.issuer_jwks_tls_init,
+    kubernetes_service_account.issuer_sa_init,
+    kubernetes_service_account.issuer_valkey_init,
+    kubernetes_service_account.gateway,
+    kubernetes_cluster_role.issuer_tokenreview,
+    kubernetes_cluster_role_binding.issuer_tokenreview,
+    kubernetes_role.issuer_event_writer,
+    kubernetes_role_binding.issuer_event_writer,
+    kubernetes_role.issuer_key_rotator,
+    kubernetes_role_binding.issuer_key_rotator,
+    kubernetes_role_binding.issuer_key_rotator_cron,
+    kubernetes_role.issuer_jwks_tls_init,
+    kubernetes_role_binding.issuer_jwks_tls_init,
+    kubernetes_role.issuer_jwks_ca_mirror,
+    kubernetes_role_binding.issuer_jwks_ca_mirror,
+    kubernetes_role.issuer_sa_init,
+    kubernetes_role_binding.issuer_sa_init,
+    kubernetes_role.issuer_key_init,
+    kubernetes_role_binding.issuer_key_init,
+    kubernetes_role.issuer_valkey_init,
+    kubernetes_role_binding.issuer_valkey_init,
+    kubernetes_config_map.issuer_idp_mapping,
   ]
 }
 
@@ -554,6 +589,7 @@ resource "helm_release" "pl_storage" {
         roleSecrets = {
           create                  = true
           mirrorToClientNamespace = true
+          serviceAccount          = kubernetes_service_account.postgres_role_secrets.metadata[0].name
         }
         polaris = {
           passwordSecret = local.role_secret_names.polaris
@@ -610,6 +646,11 @@ resource "helm_release" "pl_storage" {
     kubernetes_namespace.pl_compute,
     kubernetes_secret.postgres_admin,
     kubernetes_secret.storage_image_pull,
+    kubernetes_service_account.postgres_role_secrets,
+    kubernetes_role.postgres_role_secrets,
+    kubernetes_role_binding.postgres_role_secrets,
+    kubernetes_role.postgres_role_secrets_mirror,
+    kubernetes_role_binding.postgres_role_secrets_mirror,
   ]
 }
 
@@ -676,6 +717,12 @@ resource "helm_release" "pl_compute" {
   values = [
     yamlencode({
       polaris = {
+        bootstrap = {
+          serviceAccount = kubernetes_service_account.polaris_bootstrap.metadata[0].name
+        }
+        catalogCredentials = {
+          serviceAccount = kubernetes_service_account.polaris_creds_init.metadata[0].name
+        }
         # In vended mode Polaris uses the key in credentialsSecret to request
         # credentials scoped to each query's tables, from stsEndpoint (empty:
         # STS at endpoint; see local.sts_endpoint for AWS) by assuming roleArn
@@ -755,6 +802,9 @@ resource "helm_release" "pl_compute" {
         agentId         = local.agent_id
         workspaceId     = var.workspace_id
         k8sNamespace    = kubernetes_namespace.pl_compute.metadata[0].name
+        serviceAccount = {
+          name = kubernetes_service_account.agent.metadata[0].name
+        }
         # The control-plane CA for the agent's gRPC dial only (decoupled from
         # compute.jwt.jwksCaSecretRef, which carries the issuer's private CA).
         controlPlaneTlsCaBundleSecretRef = local.control_plane_ca_ref
@@ -804,7 +854,16 @@ resource "helm_release" "pl_compute" {
           s3CredentialsSecret = {
             name = kubernetes_secret.object_store_credentials.metadata[0].name
           }
-          vendedCredentials = local.vended
+          vendedCredentials           = local.vended
+          sparkServiceAccount         = kubernetes_service_account.spark_driver.metadata[0].name
+          sparkExecutorServiceAccount = kubernetes_service_account.spark_executor.metadata[0].name
+          sparkExecutorPriorityClass  = kubernetes_priority_class.spark_executor.metadata[0].name
+          trinoInternalSecret = {
+            serviceAccount = kubernetes_service_account.trino_internal_init.metadata[0].name
+          }
+          trinoRuleBundle = {
+            serviceAccount = kubernetes_service_account.trino_warehouse.metadata[0].name
+          }
           jwt = {
             issuer          = local.issuer_url
             audience        = trimspace(var.jwt_audience)
@@ -888,9 +947,14 @@ resource "helm_release" "pl_compute" {
       # ingress-nginx's whatever the class, so another controller needs
       # equivalents of its own.
       gateway = {
-        domain          = var.dataplane_domain
-        toolsDomain     = var.tools_domain
-        workspaceOrigin = var.workspace_origin
+        domain                     = var.dataplane_domain
+        toolsDomain                = var.tools_domain
+        workspaceOrigin            = var.workspace_origin
+        serviceAccount             = kubernetes_service_account.gateway.metadata[0].name
+        maskSaltInitServiceAccount = kubernetes_service_account.gateway_mask_salt_init.metadata[0].name
+        valkey = {
+          initServiceAccount = kubernetes_service_account.gateway_valkey_init.metadata[0].name
+        }
         ingress = {
           className        = var.ingress_class_name
           trustedProxyHops = var.ingress_trusted_proxy_hops
@@ -1031,5 +1095,35 @@ resource "helm_release" "pl_compute" {
     kubernetes_secret.control_plane_ca,
     kubernetes_config_map.tool_gateway_ca,
     kubernetes_secret.image_pull,
+    kubernetes_service_account.agent,
+    kubernetes_service_account.gateway,
+    kubernetes_service_account.trino_warehouse,
+    kubernetes_service_account.spark_driver,
+    kubernetes_service_account.spark_executor,
+    kubernetes_service_account.polaris_bootstrap,
+    kubernetes_service_account.polaris_creds_init,
+    kubernetes_service_account.trino_internal_init,
+    kubernetes_service_account.gateway_mask_salt_init,
+    kubernetes_service_account.gateway_valkey_init,
+    kubernetes_role.agent_compute_manager,
+    kubernetes_role_binding.agent_compute_manager,
+    kubernetes_role.spark_driver,
+    kubernetes_role_binding.spark_driver,
+    kubernetes_role.trino_internal_init,
+    kubernetes_role_binding.trino_internal_init,
+    kubernetes_role.polaris_bootstrap,
+    kubernetes_role_binding.polaris_bootstrap,
+    kubernetes_role.polaris_creds_init,
+    kubernetes_role_binding.polaris_creds_init,
+    kubernetes_cluster_role.gateway_tokenreview,
+    kubernetes_cluster_role_binding.gateway_tokenreview,
+    kubernetes_role.gateway_mask_salt_init,
+    kubernetes_role_binding.gateway_mask_salt_init,
+    kubernetes_role.gateway_valkey_init,
+    kubernetes_role_binding.gateway_valkey_init,
+    kubernetes_priority_class.spark_executor,
+    kubernetes_resource_quota.spark_executors,
+    kubernetes_manifest.spark_admission_policy,
+    kubernetes_manifest.spark_admission_policy_binding,
   ]
 }

@@ -30,36 +30,8 @@
 # Scheduled in-cluster signing key rotation. Runs `issuer rotate-key advance`
 # on a short tick (default every 10 minutes), advancing the state persisted in
 # Secret/issuer-signing-keys through publish -> wait -> switch -> wait -> retire
-# once the active key reaches signingKey.rotation.maxKeyAge. Dedicated
-# ServiceAccount bound solely to Role/issuer-signing-key-rotator (get/update on
-# Secret/issuer-signing-keys only) with API-server-only egress.
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: issuer-signing-key-rotator
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/name: issuer-signing-key-rotate
-    app.kubernetes.io/component: signing-key-rotate
-automountServiceAccountToken: false
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: issuer-signing-key-rotator-cron
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/name: issuer-signing-key-rotate
-    app.kubernetes.io/component: signing-key-rotate
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: issuer-signing-key-rotator
-subjects:
-  - kind: ServiceAccount
-    name: issuer-signing-key-rotator
-    namespace: {{ .Release.Namespace }}
----
+# once the active key reaches signingKey.rotation.maxKeyAge. Its ServiceAccount
+# and RoleBinding are provisioned outside this chart.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -84,7 +56,7 @@ spec:
             app.kubernetes.io/component: signing-key-rotate
         spec:
           restartPolicy: Never
-          serviceAccountName: issuer-signing-key-rotator
+          serviceAccountName: {{ $sk.rotatorServiceAccount | default "allodium-issuer-key-rotator" }}
           automountServiceAccountToken: false
           enableServiceLinks: false
           {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 10 }}

@@ -1,5 +1,7 @@
 {{- include "agent.validateTools" . }}
 {{- include "agent.validateJwksJson" . }}
+{{- include "agent.validateServiceAccounts" . }}
+{{- include "agent.validateSparkExecutorQuota" . }}
 {{- /* Unset (null) keeps Spark off, the default. Anything but a bool is
        refused rather than read: a string "false" is truthy in a template, so
        it would hand the agent Spark's key and catalog credential while
@@ -34,7 +36,8 @@ spec:
       labels:
         {{- include "agent.selectorLabels" . | nindent 8 }}
     spec:
-      serviceAccountName: {{ include "agent.fullname" . }}
+      serviceAccountName: {{ include "agent.serviceAccountName" . }}
+      automountServiceAccountToken: true
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -182,23 +185,19 @@ spec:
             - name: SPARK_SERVICE_ACCOUNT
               value: {{ .Values.compute.sparkServiceAccount | quote }}
             # Executors run as their own ServiceAccount, with no RBAC, so tenant
-            # code on them has no Kubernetes API access. spark-rbac.yaml creates
-            # it, and spark-admission.yaml admits driver-created pods only under
-            # it, from the same value.
+            # code on them has no Kubernetes API access. The cluster's admission
+            # policy admits driver-created pods only under this same account.
             - name: SPARK_EXECUTOR_SERVICE_ACCOUNT
               value: {{ .Values.compute.sparkExecutorServiceAccount | quote }}
-            # The agent puts this class on the executor pod template:
-            # spark-admission.yaml admits driver-created pods only with it, and
-            # spark-executor-quota.yaml counts the pods that carry it.
+            # The agent puts this class on the executor pod template so it
+            # matches the cluster's executor admission policy and ResourceQuota.
             - name: SPARK_EXECUTOR_PRIORITY_CLASS
               value: {{ include "agent.sparkExecutorPriorityClass" . | quote }}
-            # The hard limits of that executor quota, rendered from the same
-            # values as spark-executor-quota.yaml, so the agent and the quota
-            # always agree. A quota refusal leaves no Pod and no Event, so the
-            # agent compares a cluster's executor size with these to report a
-            # cluster the quota starves, without reading the ResourceQuota
-            # itself. A changed quota changes this env, which restarts the
-            # agent with the new limits.
+            # The hard limits of the tenant's executor ResourceQuota. A quota
+            # refusal leaves no Pod and no Event, so the agent compares a
+            # cluster's executor size with these to report a cluster the quota
+            # starves, without reading the ResourceQuota itself. A changed quota
+            # changes this env, which restarts the agent with the new limits.
             {{- $executorQuota := .Values.compute.sparkExecutorQuota | default dict }}
             - name: SPARK_EXECUTOR_QUOTA_PODS
               value: {{ $executorQuota.pods | quote }}
