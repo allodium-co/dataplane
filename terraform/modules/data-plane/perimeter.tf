@@ -445,7 +445,7 @@ resource "kubernetes_network_policy" "issuer_signing_key_rotate_apiserver_egress
 
 resource "kubernetes_ingress_v1" "issuer" {
   metadata {
-    name        = "issuer-ingress"
+    name        = "issuer"
     namespace   = kubernetes_namespace.pl_issuer.metadata[0].name
     labels      = local.issuer_pod_labels
     annotations = local.issuer_ingress_annotations
@@ -480,6 +480,10 @@ resource "kubernetes_ingress_v1" "issuer" {
       }
     }
   }
+
+  depends_on = [
+    helm_release.pl_issuer,
+  ]
 }
 
 # ── Storage namespace perimeter ──────────────────────────────────────────────
@@ -1180,7 +1184,7 @@ resource "kubernetes_network_policy" "compute_query_log_collector_metrics_ingres
 
 resource "kubernetes_ingress_v1" "gateway" {
   metadata {
-    name        = "gateway-ingress"
+    name        = "gateway"
     namespace   = kubernetes_namespace.pl_compute.metadata[0].name
     labels      = local.gateway_pod_labels
     annotations = local.gateway_ingress_annotations
@@ -1250,4 +1254,8 @@ resource "kubernetes_ingress_v1" "gateway" {
       }
     }
   }
+
+  depends_on = [
+    helm_release.pl_compute,
+  ]
 }
