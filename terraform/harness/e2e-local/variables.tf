@@ -106,6 +106,12 @@ variable "issuer_namespace" {
   type        = string
 }
 
+variable "updater_namespace" {
+  description = "Namespace for the read-only release verifier, e.g. tenant-acme-updater; must differ from compute_namespace, storage_namespace, and issuer_namespace"
+  type        = string
+  default     = "allodium-dataplane-updater"
+}
+
 # Images (empty = the images published with chart_version) -------------------
 
 variable "agent_image" {
@@ -139,6 +145,62 @@ variable "issuer_image" {
   description = "Issuer image override as one full reference, e.g. \"localhost/allodium-issuer:<tag>\" for a kind-loaded build. Empty keeps the published image."
   type        = string
   default     = ""
+  nullable    = false
+}
+
+variable "updater_image" {
+  description = "Digest-pinned image for the read-only release verifier (repository@sha256:<64 hex>). scripts/tenant-tf.sh resolves local kind builds to their digest ref."
+  type        = string
+  default     = "ghcr.io/allodium-co/dataplane/release-verifier@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  nullable    = false
+}
+
+variable "updater_pinned_root" {
+  description = "Optional TUF root.json override for the release verifier; empty uses the module's bundled staging root."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "updater_min_sequence" {
+  description = "Minimum acceptable release sequence number for the release verifier."
+  type        = number
+  default     = 1
+  nullable    = false
+}
+
+variable "update_policy" {
+  description = "Release update policy mode passed through to the data-plane module."
+  type        = string
+  default     = "manual"
+  nullable    = false
+}
+
+variable "updater_feed_url" {
+  description = "Optional signed TUF feed URL for the release verifier; empty runs in offline mode."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "updater_feed_cidrs" {
+  description = "Optional egress CIDRs for updater_feed_url."
+  type        = list(string)
+  default     = []
+  nullable    = false
+}
+
+variable "updater_poll_interval" {
+  description = "Poll and drift-scan interval for the release verifier (short in the local harness so drift surfaces quickly)."
+  type        = string
+  default     = "15s"
+  nullable    = false
+}
+
+variable "updater_extra_allowed_digests" {
+  description = "Optional extra allowed sha256 image digests for the release verifier allow-list."
+  type        = list(string)
+  default     = []
   nullable    = false
 }
 

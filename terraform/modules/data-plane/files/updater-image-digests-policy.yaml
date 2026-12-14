@@ -1,0 +1,65 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: allodium-updater-image-digests
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods"]
+        operations: ["CREATE", "UPDATE"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["pods/ephemeralcontainers"]
+        operations: ["UPDATE"]
+  variables:
+    - name: allContainers
+      expression: >-
+        object.spec.containers +
+        (has(object.spec.initContainers) ? object.spec.initContainers : []) +
+        (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+    - name: podNamespace
+      expression: >-
+        has(object.metadata.namespace) && object.metadata.namespace != ''
+          ? object.metadata.namespace
+          : (has(request.namespace) ? request.namespace : '')
+    - name: podComponent
+      expression: >-
+        has(object.metadata.labels)
+          ? ('app.kubernetes.io/component' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/component'] != ''
+              ? object.metadata.labels['app.kubernetes.io/component']
+              : ('app.kubernetes.io/name' in object.metadata.labels && object.metadata.labels['app.kubernetes.io/name'] != ''
+                  ? object.metadata.labels['app.kubernetes.io/name']
+                  : ('spark-role' in object.metadata.labels && object.metadata.labels['spark-role'] != ''
+                      ? object.metadata.labels['spark-role']
+                      : 'default')))
+          : 'default'
+    - name: allowKey
+      expression: variables.podNamespace + '__' + variables.podComponent
+    - name: componentAllowList
+      expression: >-
+        has(params.data) && variables.allowKey in params.data
+          ? '\n' + params.data[variables.allowKey] + '\n'
+          : ''
+    - name: extraAllowList
+      expression: >-
+        has(params.data) && 'extra' in params.data
+          ? '\n' + params.data['extra'] + '\n'
+          : ''
+  validations:
+    - expression: >-
+        variables.allContainers.all(c,
+          has(c.image) && c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$'))
+      message: All container, initContainer, and ephemeralContainer images must be pinned by a lowercase sha256 digest (@sha256:<64 hex>).
+    - expression: >-
+        variables.allContainers.all(c,
+          has(c.image) &&
+          c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
+          (variables.componentAllowList.contains('\n' + c.image.split('@')[1] + '\n') ||
+           variables.extraAllowList.contains('\n' + c.image.split('@')[1] + '\n')))
+      message: Container image digest is not in the release verifier allow-list for this namespace and component.

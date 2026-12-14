@@ -33,6 +33,12 @@ type Config struct {
 	Sigsum               *releasetrust.SigsumConfig
 	Render               RenderOptions
 	Diff                 DiffOptions
+	UpdatePolicy         UpdatePolicy
+	PlatformNamespaces   []string
+	ExtraAllowedDigests  []string
+	PolicyGate           PolicyGate
+	AllowList            AllowListStore
+	Pods                 PodReader
 	PollInterval         time.Duration
 	Now                  func() time.Time
 }
@@ -68,7 +74,7 @@ func NewVerifier(
 	if metrics == nil {
 		metrics = NewMetrics()
 	}
-	if charts == nil {
+	if charts == nil && repo != nil {
 		charts = NewRepoChartSource(repo, defaultChartPrefix)
 	}
 	if cfg.RunningVersion != "" {
@@ -86,19 +92,38 @@ func NewVerifier(
 }
 
 func validateVerifierConfig(cfg Config, repo releasetrust.Repository) error {
-	if repo == nil {
+	if repo == nil && cfg.AllowList == nil {
 		return errors.New("repository is required")
 	}
-	if len(cfg.PinnedRoot) == 0 {
+	if repo != nil && len(cfg.PinnedRoot) == 0 {
 		return errors.New("pinned root metadata is required")
 	}
-	if !cfg.Channel.Valid() {
-		return fmt.Errorf("%w: %q", release.ErrUnknownChannel, cfg.Channel)
+	if err := validateChannel(cfg.Channel, repo != nil); err != nil {
+		return err
+	}
+	return validateUpdatePolicy(cfg.UpdatePolicy)
+}
+
+func validateChannel(ch release.Channel, required bool) error {
+	if ch == "" && !required {
+		return nil
+	}
+	if !ch.Valid() {
+		return fmt.Errorf("%w: %q", release.ErrUnknownChannel, ch)
 	}
 	return nil
 }
 
+func validateUpdatePolicy(policy UpdatePolicy) error {
+	if policy == "" {
+		return nil
+	}
+	_, err := ParseUpdatePolicy(string(policy))
+	return err
+}
+
 func applyConfigDefaults(cfg Config) Config {
+	cfg = applyPolicyDefaults(cfg)
 	if cfg.RunningUpdater <= 0 {
 		cfg.RunningUpdater = release.CurrentSchemaVersion
 	}
@@ -107,6 +132,19 @@ func applyConfigDefaults(cfg Config) Config {
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
+	}
+	return cfg
+}
+
+func applyPolicyDefaults(cfg Config) Config {
+	if cfg.Channel == "" {
+		cfg.Channel = release.ChannelStable
+	}
+	if cfg.UpdatePolicy == "" {
+		cfg.UpdatePolicy = UpdatePolicyManual
+	}
+	if cfg.PolicyGate == nil {
+		cfg.PolicyGate = U1PolicyGate{}
 	}
 	return cfg
 }
@@ -152,11 +190,90 @@ func (v *Verifier) PollOnce(ctx context.Context) (Release, error) {
 	if err := v.seedStateOnce(ctx); err != nil {
 		return Release{}, err
 	}
+	currentRel, podDriftCount, err := v.reconcileCurrentState(ctx)
+	if err != nil {
+		return Release{}, err
+	}
+	if v.repo == nil {
+		return currentRel, nil
+	}
 	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest())
 	if err != nil {
 		return v.handleRefusal(ctx, err)
 	}
-	return v.handleVerified(ctx, res)
+	return v.handleVerified(ctx, res, podDriftCount)
+}
+
+func (v *Verifier) allowListEnabled() bool {
+	return v.cfg.AllowList != nil && v.cfg.Pods != nil && len(v.cfg.PlatformNamespaces) > 0
+}
+
+func (v *Verifier) reconcileCurrentState(ctx context.Context) (Release, int, error) {
+	if !v.allowListEnabled() {
+		return Release{}, 0, nil
+	}
+	podDrifts, err := v.syncAllowListAndDrift(ctx, nil)
+	if err != nil {
+		return Release{}, 0, err
+	}
+	return v.recordCurrentRelease(ctx, podDrifts)
+}
+
+func (v *Verifier) recordCurrentRelease(ctx context.Context, podDrifts []ObjectDiff) (Release, int, error) {
+	now := v.cfg.Now().UTC()
+	rel := v.buildCurrentRelease(podDrifts, now)
+	saved, err := v.saveRelease(ctx, rel)
+	if err != nil {
+		return Release{}, 0, err
+	}
+	v.metrics.ObserveCurrentDrift(v.cfg.RunningVersion, len(podDrifts))
+	v.emitCurrentDriftEvent(ctx, saved)
+	v.ready.Store(true)
+	return saved, len(podDrifts), nil
+}
+
+func (v *Verifier) buildCurrentRelease(podDrifts []ObjectDiff, now time.Time) Release {
+	return Release{
+		APIVersion: APIVersion,
+		Kind:       ReleaseKind,
+		Metadata:   ObjectMeta{Name: CurrentReleaseObjectName},
+		Spec: ReleaseSpec{
+			Channel: string(v.cfg.Channel),
+			Version: v.cfg.RunningVersion,
+		},
+		Status: ReleaseStatus{
+			Phase:           PhaseCurrent,
+			Verified:        false,
+			Stale:           false,
+			Version:         v.cfg.RunningVersion,
+			Channel:         string(v.cfg.Channel),
+			RootFingerprint: rootFingerprint(v.state.Root, v.cfg.PinnedRoot),
+			Message:         currentReleaseMessage(v.cfg.RunningVersion, len(podDrifts)),
+			LastCheckedAt:   now.Format(time.RFC3339),
+			Drift: &DriftStatus{
+				Drifted:        len(podDrifts) > 0,
+				DriftedCount:   len(podDrifts),
+				AdoptableCount: 0,
+				CheckedVersion: v.cfg.RunningVersion,
+				Objects:        podDrifts,
+			},
+		},
+	}
+}
+
+func currentReleaseMessage(version string, driftedCount int) string {
+	label := cmp.Or(version, "running")
+	if driftedCount == 0 {
+		return fmt.Sprintf("running release %s matches image allow-list", label)
+	}
+	return fmt.Sprintf("%d pod(s) drifted from running release %s image allow-list", driftedCount, label)
+}
+
+func (v *Verifier) emitCurrentDriftEvent(ctx context.Context, rel Release) {
+	if v.events == nil || rel.Status.Drift == nil || !rel.Status.Drift.Drifted {
+		return
+	}
+	_ = v.events.Record(ctx, "Warning", "ReleaseDrifted", rel.Metadata.Name, rel.Status.Message)
 }
 
 func (v *Verifier) seedStateOnce(ctx context.Context) error {
@@ -246,7 +363,7 @@ func (v *Verifier) buildRefusedRelease(
 			Verified:        false,
 			Stale:           stale,
 			Channel:         string(v.cfg.Channel),
-			RootFingerprint: string(release.DigestBytes(v.cfg.PinnedRoot)),
+			RootFingerprint: rootFingerprint(v.state.Root, v.cfg.PinnedRoot),
 			Reason:          string(reason),
 			Message:         msg,
 			LastCheckedAt:   now.Format(time.RFC3339),
@@ -280,7 +397,7 @@ func (v *Verifier) markHeldReleases(ctx context.Context, holdInfo *HoldInfo, msg
 	}
 }
 
-func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result) (Release, error) {
+func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, podDriftCount int) (Release, error) {
 	rendered, chartErr := v.renderIfNeeded(ctx, res.Manifest)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
@@ -297,13 +414,51 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result) 
 	if err != nil {
 		return Release{}, err
 	}
-	if v.store != nil {
-		_ = v.store.Delete(ctx, FeedStatusObjectName(string(v.cfg.Channel)))
+	v.clearFeedStatus(ctx)
+	podDriftCount, err = v.promoteVerifiedAllowList(ctx, res, saved.Status.FirstVerifiedAt, now, podDriftCount)
+	if err != nil {
+		return Release{}, err
 	}
 	v.metrics.ObserveVerified(saved.Status, now)
+	v.metrics.AddDriftedObjects(podDriftCount)
 	v.emitVerifiedEvents(ctx, saved)
 	v.ready.Store(true)
 	return saved, nil
+}
+
+func (v *Verifier) clearFeedStatus(ctx context.Context) {
+	if v.store != nil {
+		_ = v.store.Delete(ctx, FeedStatusObjectName(string(v.cfg.Channel)))
+	}
+}
+
+func (v *Verifier) promoteVerifiedAllowList(
+	ctx context.Context,
+	res releasetrust.Result,
+	firstVerifiedRaw string,
+	now time.Time,
+	podDriftCount int,
+) (int, error) {
+	if !v.allowListEnabled() {
+		return podDriftCount, nil
+	}
+	podDrifts, err := v.syncAllowListAndDrift(ctx, &verifiedReleasePromotion{
+		manifest:        res.Manifest,
+		digest:          res.Digest,
+		firstVerifiedAt: parseTimestampOr(firstVerifiedRaw, now),
+		now:             now,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(podDrifts), nil
+}
+
+func parseTimestampOr(raw string, fallback time.Time) time.Time {
+	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		return parsed
+	}
+	return fallback
 }
 
 func (v *Verifier) renderIfNeeded(ctx context.Context, manifest release.Manifest) ([]RenderedObject, error) {
@@ -515,6 +670,9 @@ func convertWarnings(warnings []releasetrust.Warning) []VerificationWarning {
 func rootFingerprint(activeRoot, pinnedRoot []byte) string {
 	if len(activeRoot) > 0 {
 		return string(release.DigestBytes(activeRoot))
+	}
+	if len(pinnedRoot) == 0 {
+		return ""
 	}
 	return string(release.DigestBytes(pinnedRoot))
 }

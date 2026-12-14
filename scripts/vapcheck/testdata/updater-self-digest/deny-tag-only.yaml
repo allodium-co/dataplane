@@ -1,0 +1,16 @@
+operation: CREATE
+namespace: tenant-a-updater
+username: system:serviceaccount:kube-system:replicaset-controller
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: release-verifier-tag-0
+    namespace: tenant-a-updater
+  spec:
+    containers:
+      - name: release-verifier
+        image: ghcr.io/allodium-co/dataplane/release-verifier:v1.0.0
+expect:
+  denied:
+    - "Terraform-pinned updater image digest"

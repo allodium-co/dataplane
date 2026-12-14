@@ -1,0 +1,24 @@
+operation: CREATE
+namespace: tenant-acme-storage
+username: system:serviceaccount:kube-system:statefulset-controller
+params:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: image-digest-allowlist
+  data:
+    tenant-acme-storage__postgres: "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: postgres-0
+    namespace: tenant-acme-storage
+    labels:
+      app.kubernetes.io/name: postgres
+  spec:
+    containers:
+      - name: postgres
+        image: postgres@sha256:4444444444444444444444444444444444444444444444444444444444444444
+expect:
+  admitted: true

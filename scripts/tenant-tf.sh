@@ -79,6 +79,7 @@ TLS_SECRET_NAME="dataplane-tls"
 storage_ns="tenant-$TENANT-storage"
 compute_ns="tenant-$TENANT-compute"
 issuer_ns="tenant-$TENANT-issuer"
+updater_ns="tenant-$TENANT-updater"
 saved_tfvars="$REPO_ROOT/.local-tenants/$TENANT.auto.tfvars"
 
 if [ "$action" = apply ]; then
@@ -219,6 +220,39 @@ if [ "$action" = apply ]; then
       awk -v r="$repo" -v t="$tag" '$1 == r && $2 == t { f = 1 } END { exit !f }' <<<"$node_images" \
         || die "$image is not in the image store of kind node $KIND_NODE: run make build-dataplane-images in the checkout whose tag it is, or pass the IMAGE_TAG that was built"
     done
+
+    if [ -z "${UPDATER_IMAGE:-}" ] && [[ "${AGENT_IMAGE:-}" == localhost/allodium-agent:* ]]; then
+      updater_tag="${AGENT_IMAGE##*:}"
+      UPDATER_IMAGE="localhost/allodium-release-verifier:${updater_tag}"
+      updater_listing="$(podman exec "$KIND_NODE" ctr -n k8s.io images ls "name==$UPDATER_IMAGE" </dev/null 2>/dev/null || true)"
+      updater_digest="$(awk 'NR > 1 { print $3 }' <<<"$updater_listing")"
+      if [ -z "$updater_digest" ]; then
+        if ! podman image exists "$UPDATER_IMAGE" >/dev/null 2>&1; then
+          echo "==> Building $UPDATER_IMAGE"
+          podman build -f "$REPO_ROOT/images/release-verifier/Dockerfile" -t "$UPDATER_IMAGE" "$REPO_ROOT"
+        fi
+        podman save "$UPDATER_IMAGE" \
+          | KIND_EXPERIMENTAL_PROVIDER="${KIND_EXPERIMENTAL_PROVIDER:-podman}" \
+            kind load image-archive /dev/stdin --name "${KIND_NODE%-control-plane}"
+        updater_listing="$(podman exec "$KIND_NODE" ctr -n k8s.io images ls "name==$UPDATER_IMAGE" </dev/null)"
+        updater_digest="$(awk 'NR > 1 { print $3 }' <<<"$updater_listing")"
+        [ -n "$updater_digest" ] \
+          || die "failed to resolve digest for $UPDATER_IMAGE on kind node $KIND_NODE"
+        podman exec "$KIND_NODE" ctr -n k8s.io images tag --force "$UPDATER_IMAGE" "${UPDATER_IMAGE%:*}@$updater_digest" </dev/null >/dev/null
+      fi
+    fi
+
+    if [ -n "${UPDATER_IMAGE:-}" ] && [[ "$UPDATER_IMAGE" != *@sha256:* ]]; then
+      updater_listing="$(podman exec "$KIND_NODE" ctr -n k8s.io images ls "name==$UPDATER_IMAGE" </dev/null)" \
+        || die "cannot list images in kind node $KIND_NODE"
+      updater_digest="$(awk 'NR > 1 { print $3 }' <<<"$updater_listing")"
+      [ -n "$updater_digest" ] \
+        || die "$UPDATER_IMAGE is not in the image store of kind node $KIND_NODE: run make build-dataplane-images in the checkout whose tag it is, or pass the IMAGE_TAG that was built"
+      if ! podman exec "$KIND_NODE" crictl inspecti "${UPDATER_IMAGE%:*}@$updater_digest" </dev/null >/dev/null 2>&1; then
+        podman exec "$KIND_NODE" ctr -n k8s.io images tag --force "$UPDATER_IMAGE" "${UPDATER_IMAGE%:*}@$updater_digest" </dev/null >/dev/null
+      fi
+      UPDATER_IMAGE="$(bash "$REPO_ROOT/scripts/kind-image-digest.sh" "$KIND_NODE" "$UPDATER_IMAGE")"
+    fi
   fi
 fi
 
@@ -232,6 +266,7 @@ args=(
   -var "storage_namespace=$storage_ns"
   -var "compute_namespace=$compute_ns"
   -var "issuer_namespace=$issuer_ns"
+  -var "updater_namespace=$updater_ns"
   -var "control_plane_cidrs=[]"
   -var "api_server_cidrs=$(hcl_list "$api_server_cidrs")"
   -var "object_store_cidrs=$(hcl_list "$object_store_cidrs")"
@@ -251,6 +286,9 @@ if [ -n "${QUERY_LOG_IMAGE:-}" ]; then
 fi
 if [ -n "${ISSUER_IMAGE:-}" ]; then
   args+=(-var "issuer_image=$ISSUER_IMAGE")
+fi
+if [ -n "${UPDATER_IMAGE:-}" ]; then
+  args+=(-var "updater_image=$UPDATER_IMAGE")
 fi
 
 tf() { terraform -chdir="$TF_ROOT" "$@"; }
@@ -341,7 +379,7 @@ case "$action" in
       kubectl --context "$KUBE_CONTEXT" -n "$issuer_ns" rollout restart deployment/issuer
       kubectl --context "$KUBE_CONTEXT" -n "$issuer_ns" rollout status deployment/issuer --timeout=5m
     fi
-    echo "==> Tenant $TENANT is up. Namespaces: $storage_ns, $compute_ns, $issuer_ns"
+    echo "==> Tenant $TENANT is up. Namespaces: $storage_ns, $compute_ns, $issuer_ns, $updater_ns"
     ;;
   destroy)
     # Never the CRDs: deleting them deletes every tenant's ClusterSpecs.

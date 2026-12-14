@@ -1,0 +1,19 @@
+operation: CREATE
+namespace: tenant-a-updater
+username: system:serviceaccount:kube-system:replicaset-controller
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: release-verifier-bad-init-0
+    namespace: tenant-a-updater
+  spec:
+    initContainers:
+      - name: sneak
+        image: busybox@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+    containers:
+      - name: release-verifier
+        image: ghcr.io/allodium-co/dataplane/release-verifier@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+expect:
+  denied:
+    - "Terraform-pinned updater image digest"

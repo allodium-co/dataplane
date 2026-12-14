@@ -344,9 +344,10 @@ func truncateEventMessage(msg string) string {
 }
 
 type PolicyRule struct {
-	APIGroups []string `json:"apiGroups" yaml:"apiGroups"`
-	Resources []string `json:"resources" yaml:"resources"`
-	Verbs     []string `json:"verbs" yaml:"verbs"`
+	APIGroups     []string `json:"apiGroups" yaml:"apiGroups"`
+	Resources     []string `json:"resources" yaml:"resources"`
+	ResourceNames []string `json:"resourceNames,omitempty" yaml:"resourceNames,omitempty"`
+	Verbs         []string `json:"verbs" yaml:"verbs"`
 }
 
 func UpdaterNamespaceRBACRules() []PolicyRule {
@@ -361,6 +362,12 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Resources: []string{"events"},
 			Verbs:     []string{"create", "patch"},
 		},
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"configmaps"},
+			ResourceNames: []string{AllowListConfigMapName},
+			Verbs:         []string{"get", "update", "patch"},
+		},
 	}
 }
 
@@ -373,7 +380,7 @@ func PlatformReadOnlyRBACRules() []PolicyRule {
 		},
 		{
 			APIGroups: []string{""},
-			Resources: []string{"services", "configmaps", "persistentvolumeclaims"},
+			Resources: []string{"pods", "services", "configmaps", "persistentvolumeclaims"},
 			Verbs:     []string{"get", "list"},
 		},
 		{

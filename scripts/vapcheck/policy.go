@@ -12,6 +12,7 @@ import (
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
+	"github.com/google/cel-go/ext"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -22,7 +23,8 @@ type policyDoc struct {
 		Name string `yaml:"name"`
 	} `yaml:"metadata"`
 	Spec struct {
-		FailurePolicy    string `yaml:"failurePolicy"`
+		FailurePolicy    string     `yaml:"failurePolicy"`
+		ParamKind        *paramKind `yaml:"paramKind"`
 		MatchConstraints struct {
 			ResourceRules []resourceRule `yaml:"resourceRules"`
 		} `yaml:"matchConstraints"`
@@ -30,6 +32,11 @@ type policyDoc struct {
 		Variables       []namedExpr  `yaml:"variables"`
 		Validations     []validation `yaml:"validations"`
 	} `yaml:"spec"`
+}
+
+type paramKind struct {
+	APIVersion string `yaml:"apiVersion"`
+	Kind       string `yaml:"kind"`
 }
 
 type resourceRule struct {
@@ -60,6 +67,7 @@ type validationProgram struct {
 
 type policy struct {
 	name        string
+	hasParams   bool
 	rules       []resourceRule
 	matches     []namedProgram
 	variables   []namedProgram
@@ -125,18 +133,23 @@ func findPolicy(dec *yaml.Decoder) (*policyDoc, error) {
 // newEnv declares what a validating admission policy expression can see,
 // with the options the Kubernetes base CEL environment sets. Every input is
 // dyn: see the package comment for what that loses.
-func newEnv() (*cel.Env, error) {
-	return cel.NewEnv(
+func newEnv(hasParams bool) (*cel.Env, error) {
+	opts := []cel.EnvOption{
 		cel.Variable("request", cel.DynType),
 		cel.Variable("object", cel.DynType),
 		cel.Variable("oldObject", cel.DynType),
 		cel.Variable("variables", cel.MapType(cel.StringType, cel.DynType)),
+		ext.Strings(ext.StringsVersion(2)),
 		cel.HomogeneousAggregateLiterals(),
 		cel.EagerlyValidateDeclarations(true),
 		cel.DefaultUTCTimeZone(true),
 		cel.CrossTypeNumericComparisons(true),
 		cel.OptionalTypes(),
-	)
+	}
+	if hasParams {
+		opts = append(opts, cel.Variable("params", cel.DynType))
+	}
+	return cel.NewEnv(opts...)
 }
 
 func compilePolicy(doc *policyDoc) (*policy, error) {
@@ -145,11 +158,12 @@ func compilePolicy(doc *policyDoc) (*policy, error) {
 	if doc.Spec.FailurePolicy != "" && doc.Spec.FailurePolicy != "Fail" {
 		return nil, fmt.Errorf("failurePolicy %q: only Fail is modelled", doc.Spec.FailurePolicy)
 	}
-	env, err := newEnv()
+	hasParams := doc.Spec.ParamKind != nil
+	env, err := newEnv(hasParams)
 	if err != nil {
 		return nil, err
 	}
-	p := &policy{name: doc.Metadata.Name, rules: doc.Spec.MatchConstraints.ResourceRules}
+	p := &policy{name: doc.Metadata.Name, hasParams: hasParams, rules: doc.Spec.MatchConstraints.ResourceRules}
 	if p.matches, err = compileNamed(env, "matchConditions", doc.Spec.MatchConditions, true); err != nil {
 		return nil, err
 	}
@@ -226,7 +240,10 @@ func (p *policy) evaluate(c *testCase) outcome {
 	if !p.coversRequest(c) {
 		return outcome{}
 	}
-	act := map[string]any{"request": c.request(), "object": c.Object, "oldObject": c.OldObject}
+	act, ok := p.buildActivation(c)
+	if !ok {
+		return outcome{covered: true, denials: []string{"parameter object not found"}}
+	}
 	matched, err := allTrue(p.matches, act)
 	if err != nil {
 		return outcome{covered: true, denials: []string{err.Error()}}
@@ -235,6 +252,21 @@ func (p *policy) evaluate(c *testCase) outcome {
 		return outcome{}
 	}
 	act["variables"] = p.bindVariables(act)
+	return p.evalValidations(act)
+}
+
+func (p *policy) buildActivation(c *testCase) (map[string]any, bool) {
+	if p.hasParams && c.Params == nil {
+		return nil, false
+	}
+	act := map[string]any{"request": c.request(), "object": c.Object, "oldObject": c.OldObject}
+	if p.hasParams {
+		act["params"] = c.Params
+	}
+	return act, true
+}
+
+func (p *policy) evalValidations(act map[string]any) outcome {
 	o := outcome{covered: true}
 	for _, v := range p.validations {
 		ok, err := evalBool(v.prg, act)

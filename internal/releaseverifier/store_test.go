@@ -752,8 +752,8 @@ func TestRBACRulesInvariants(t *testing.T) {
 	t.Parallel()
 
 	updaterRules := UpdaterNamespaceRBACRules()
-	if len(updaterRules) != 2 {
-		t.Fatalf("UpdaterNamespaceRBACRules len = %d, want 2", len(updaterRules))
+	if len(updaterRules) != 3 {
+		t.Fatalf("UpdaterNamespaceRBACRules len = %d, want 3", len(updaterRules))
 	}
 	if !slices.Equal(updaterRules[0].APIGroups, []string{APIGroup}) ||
 		!slices.Equal(updaterRules[0].Resources, []string{"releases", "releases/status"}) ||
@@ -765,10 +765,19 @@ func TestRBACRulesInvariants(t *testing.T) {
 		!slices.Equal(updaterRules[1].Verbs, []string{"create", "patch"}) {
 		t.Errorf("unexpected events RBAC rule: %+v", updaterRules[1])
 	}
+	if !slices.Equal(updaterRules[2].APIGroups, []string{""}) ||
+		!slices.Equal(updaterRules[2].Resources, []string{"configmaps"}) ||
+		!slices.Equal(updaterRules[2].ResourceNames, []string{AllowListConfigMapName}) ||
+		!slices.Equal(updaterRules[2].Verbs, []string{"get", "update", "patch"}) {
+		t.Errorf("unexpected allowlist configmap RBAC rule: %+v", updaterRules[2])
+	}
 
 	platformRules := PlatformReadOnlyRBACRules()
 	if len(platformRules) != 5 {
 		t.Fatalf("PlatformReadOnlyRBACRules len = %d, want 5", len(platformRules))
+	}
+	if !slices.Contains(platformRules[1].Resources, "pods") {
+		t.Errorf("core platform rule %+v missing pods", platformRules[1])
 	}
 	forbiddenVerbs := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
 	for _, rule := range platformRules {

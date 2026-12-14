@@ -1,0 +1,26 @@
+operation: CREATE
+namespace: tenant-acme-issuer
+username: system:serviceaccount:kube-system:replicaset-controller
+params:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: image-digest-allowlist
+  data:
+    tenant-acme-issuer__valkey: "sha256:7777777777777777777777777777777777777777777777777777777777777777"
+    tenant-acme-issuer__issuer: "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: issuer-wrong-comp-0
+    namespace: tenant-acme-issuer
+    labels:
+      app.kubernetes.io/component: issuer
+  spec:
+    containers:
+      - name: issuer
+        image: valkey/valkey@sha256:7777777777777777777777777777777777777777777777777777777777777777
+expect:
+  denied:
+    - "not in the release verifier allow-list"

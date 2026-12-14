@@ -98,6 +98,19 @@ func (m *Metrics) SetRunningVersion(version string) {
 	}
 }
 
+func (m *Metrics) ObserveCurrentDrift(runningVersion string, driftedCount int) {
+	if runningVersion != "" {
+		m.SetRunningVersion(runningVersion)
+	}
+	m.driftedObjects.Set(float64(driftedCount))
+}
+
+func (m *Metrics) AddDriftedObjects(delta int) {
+	if delta > 0 {
+		m.driftedObjects.Add(float64(delta))
+	}
+}
+
 func (m *Metrics) ObserveVerified(status ReleaseStatus, now time.Time) {
 	m.newestVerifiedSequence.Set(float64(status.Sequence))
 	m.newestVerifiedInfo.Reset()

@@ -284,3 +284,94 @@ func TestCoversAll(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestNamespace(t *testing.T) {
+	c := testCase{Operation: "CREATE", Username: "u"}
+	if _, ok := c.request()["namespace"]; ok {
+		t.Error("namespace is present when unset")
+	}
+	c.Namespace = "tenant-a-compute"
+	if got := c.request()["namespace"]; got != "tenant-a-compute" {
+		t.Errorf("namespace = %v, want tenant-a-compute", got)
+	}
+}
+
+func TestEvaluateParamsNamespaceAndStringsSplit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "params-policy.yaml")
+	writeFile(t, path, `apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: params-test
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        resources: ["pods"]
+        operations: ["CREATE"]
+  validations:
+    - expression: "has(params.data) && request.namespace in params.data && params.data[request.namespace] == object.image.split('@')[1]"
+      message: digest not allowed
+`)
+	p, err := loadPolicy(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name string
+		c    testCase
+		want string
+	}{
+		{
+			name: "admits matching param and split",
+			c: testCase{
+				Operation: "CREATE",
+				Namespace: "ns-a",
+				Username:  "u",
+				Params:    map[string]any{"data": map[string]any{"ns-a": "sha256:abc"}},
+				Object:    map[string]any{"image": "repo/img@sha256:abc"},
+			},
+			want: "admitted",
+		},
+		{
+			name: "denies mismatched split digest",
+			c: testCase{
+				Operation: "CREATE",
+				Namespace: "ns-a",
+				Username:  "u",
+				Params:    map[string]any{"data": map[string]any{"ns-a": "sha256:abc"}},
+				Object:    map[string]any{"image": "repo/img@sha256:def"},
+			},
+			want: `denied ["digest not allowed"]`,
+		},
+		{
+			name: "denies missing params",
+			c: testCase{
+				Operation: "CREATE",
+				Namespace: "ns-a",
+				Username:  "u",
+				Object:    map[string]any{"image": "repo/img@sha256:abc"},
+			},
+			want: `denied ["parameter object not found"]`,
+		},
+		{
+			name: "unmatched operation skips missing params",
+			c: testCase{
+				Operation: "DELETE",
+				Namespace: "ns-a",
+				Username:  "u",
+			},
+			want: "admitted (not matched)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := p.evaluate(&tt.c).String(); got != tt.want {
+				t.Errorf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+}

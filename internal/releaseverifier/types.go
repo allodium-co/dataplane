@@ -3,10 +3,11 @@ package releaseverifier
 import "strings"
 
 const (
-	APIGroup        = "lakehouse.allodium.dev"
-	APIVersion      = "lakehouse.allodium.dev/v1alpha1"
-	ReleaseKind     = "Release"
-	ReleaseResource = "releases"
+	APIGroup                 = "lakehouse.allodium.dev"
+	APIVersion               = "lakehouse.allodium.dev/v1alpha1"
+	ReleaseKind              = "Release"
+	ReleaseResource          = "releases"
+	CurrentReleaseObjectName = "current"
 
 	maxDNS1123SubdomainLen = 253
 )
@@ -14,6 +15,7 @@ const (
 type Phase string
 
 const (
+	PhaseCurrent   Phase = "Current"
 	PhaseAvailable Phase = "Available"
 	PhaseRefused   Phase = "Refused"
 	PhaseStale     Phase = "Stale"

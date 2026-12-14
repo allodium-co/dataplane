@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +25,8 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8stest"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
+	"github.com/theupdateframework/go-tuf/v2/metadata"
+	"go.yaml.in/yaml/v3"
 )
 
 func setupVerifierRBAC(t *testing.T, updaterNS, computeNS string) (*k8sclient.Client, string, string, string) {
@@ -782,5 +787,484 @@ func TestReleaseVerifierCannotCreateWorkloadsOrReadSecrets(t *testing.T) {
 	}
 	if _, st, err := saClient.Get(ctx, "/api/v1/namespaces/"+updaterNS+"/secrets"); err != nil || st != http.StatusForbidden {
 		t.Errorf("GET Secrets in updaterNS = HTTP %d, err %v; want 403", st, err)
+	}
+}
+
+func createEnvtestConfigMap(t *testing.T, ns, name string, data map[string]string) {
+	t.Helper()
+	admin := k8stest.Client(t)
+	body, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": name, "namespace": ns},
+		"data":       data,
+	})
+	if err != nil {
+		t.Fatalf("marshal ConfigMap %s/%s: %v", ns, name, err)
+	}
+	if st, err := admin.Post(timeout(t, 15*time.Second), "/api/v1/namespaces/"+ns+"/configmaps", body); err != nil || st != http.StatusCreated {
+		t.Fatalf("create ConfigMap %s/%s: HTTP %d, %v", ns, name, st, err)
+	}
+}
+
+func getEnvtestConfigMapData(t *testing.T, ns, name string) map[string]string {
+	t.Helper()
+	admin := k8stest.Client(t)
+	raw, st, err := admin.Get(timeout(t, 15*time.Second), "/api/v1/namespaces/"+ns+"/configmaps/"+name)
+	if err != nil || st != http.StatusOK {
+		t.Fatalf("GET ConfigMap %s/%s: HTTP %d, %v", ns, name, st, err)
+	}
+	var cm struct {
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &cm); err != nil {
+		t.Fatalf("unmarshal ConfigMap %s/%s: %v", ns, name, err)
+	}
+	return cm.Data
+}
+
+func createEnvtestPod(t *testing.T, ns, name, component, containerName, image string) {
+	t.Helper()
+	admin := k8stest.Client(t)
+	body, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": ns,
+			"labels":    map[string]string{"app.kubernetes.io/component": component},
+		},
+		"spec": map[string]any{
+			"containers": []map[string]any{{
+				"name":  containerName,
+				"image": image,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal Pod %s/%s: %v", ns, name, err)
+	}
+	if st, err := admin.Post(timeout(t, 15*time.Second), "/api/v1/namespaces/"+ns+"/pods", body); err != nil || st != http.StatusCreated {
+		t.Fatalf("create Pod %s/%s: HTTP %d, %v", ns, name, st, err)
+	}
+}
+
+func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
+	updaterNS := k8stest.Namespace(t)
+	computeNS := k8stest.Namespace(t)
+	saClient, _, _, _ := setupVerifierRBAC(t, updaterNS, computeNS)
+
+	baselineDigest := "sha256:" + strings.Repeat("a", 64)
+	newerDigest := "sha256:" + strings.Repeat("b", 64)
+	rogueDigest := "sha256:" + strings.Repeat("c", 64)
+
+	createEnvtestConfigMap(t, updaterNS, releaseverifier.AllowListConfigMapName, map[string]string{})
+	createEnvtestConfigMap(t, updaterNS, "updater-pinned-root", map[string]string{"root.json": "{}"})
+	createEnvtestPod(t, computeNS, "agent-baseline-0", "agent", "agent", "ghcr.io/allodium/agent@"+baselineDigest)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	repo := newTestReleaseRepo(t, now)
+	chartRaw, chartMeta := buildVerifierChartTGZ(t)
+	repo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = chartRaw
+	newerManifest := verifierManifest("1.2.0", 10, chartMeta)
+	newerManifest.Components[0].Images = []release.Image{{
+		Name:   "allodium-agent",
+		Digest: release.Digest(newerDigest),
+		Origin: release.OriginFirstParty,
+	}}
+	repo.publishRelease(newerManifest, repo.targetKeys[:2], true)
+
+	_, httpRepo := newLiveFeedServer(t, repo)
+	v, err := releaseverifier.NewVerifier(
+		releaseverifier.Config{
+			PinnedRoot:         repo.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.1.0",
+			PlatformNamespaces: []string{computeNS},
+			Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListConfigMapName),
+			Pods:               releaseverifier.NewK8sPodReader(saClient),
+			Now:                func() time.Time { return now },
+		},
+		httpRepo,
+		releaseverifier.NewRepoChartSource(httpRepo, "charts"),
+		releaseverifier.NewK8sReleaseStore(saClient, updaterNS),
+		releaseverifier.NewK8sClusterReader(saClient),
+		releaseverifier.NewK8sEventRecorder(saClient, updaterNS, "verifier-0", func() time.Time { return now }),
+		releaseverifier.NewMetrics(),
+	)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	rel1, err := v.PollOnce(timeout(t, 15*time.Second))
+	if err != nil || rel1.Status.Phase != releaseverifier.PhaseAvailable {
+		t.Fatalf("first PollOnce = (%+v, %v), want Available", rel1.Status, err)
+	}
+
+	key := releaseverifier.AllowListKey(computeNS, "agent")
+	cmData1 := getEnvtestConfigMapData(t, updaterNS, releaseverifier.AllowListConfigMapName)
+	if cmData1[key] != baselineDigest {
+		t.Fatalf("allowlist[%s] = %q, want ONLY baseline digest %q (newer feed digest %q must not be promoted in U1)", key, cmData1[key], baselineDigest, newerDigest)
+	}
+	if cmData1["_baseline_version"] != "1.1.0" {
+		t.Fatalf("allowlist _baseline_version = %q, want 1.1.0", cmData1["_baseline_version"])
+	}
+
+	cur1 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
+	if cur1.Status.Phase != releaseverifier.PhaseCurrent || cur1.Status.Verified || cur1.Status.Version != "1.1.0" {
+		t.Fatalf("Release/current before rogue pod = %+v", cur1.Status)
+	}
+	if cur1.Status.Drift == nil || cur1.Status.Drift.Drifted || cur1.Status.Drift.DriftedCount != 0 {
+		t.Fatalf("Release/current drift before rogue pod = %+v, want driftedCount=0", cur1.Status.Drift)
+	}
+
+	createEnvtestPod(t, computeNS, "agent-rogue-0", "agent", "agent", "ghcr.io/allodium/evil@"+rogueDigest)
+
+	if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+
+	cmData2 := getEnvtestConfigMapData(t, updaterNS, releaseverifier.AllowListConfigMapName)
+	if cmData2[key] != baselineDigest {
+		t.Fatalf("allowlist[%s] after rogue pod = %q, want ONLY baseline digest %q", key, cmData2[key], baselineDigest)
+	}
+
+	cur2 := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
+	if cur2.Status.Drift == nil || !cur2.Status.Drift.Drifted || cur2.Status.Drift.DriftedCount != 1 || len(cur2.Status.Drift.Objects) != 1 {
+		t.Fatalf("Release/current drift after rogue pod = %+v, want driftedCount=1", cur2.Status.Drift)
+	}
+	driftedObj := cur2.Status.Drift.Objects[0]
+	if driftedObj.Kind != "Pod" || driftedObj.Namespace != computeNS || driftedObj.Name != "agent-rogue-0" || len(driftedObj.Changes) != 1 || driftedObj.Changes[0].Path != "spec.containers[name=agent].image" {
+		t.Fatalf("unexpected drifted pod entry: %+v", driftedObj)
+	}
+	if !hasNamespaceEvent(t, updaterNS, "Warning", "ReleaseDrifted", releaseverifier.CurrentReleaseObjectName) {
+		t.Error("expected Warning/ReleaseDrifted event referencing current")
+	}
+
+	ctx := timeout(t, 15*time.Second)
+	if _, st, err := saClient.Get(ctx, "/api/v1/namespaces/"+computeNS+"/secrets"); err != nil || st != http.StatusForbidden {
+		t.Errorf("GET Secrets in computeNS = HTTP %d, err %v; want 403", st, err)
+	}
+	if _, st, err := saClient.Get(ctx, "/api/v1/namespaces/"+updaterNS+"/secrets"); err != nil || st != http.StatusForbidden {
+		t.Errorf("GET Secrets in updaterNS = HTTP %d, err %v; want 403", st, err)
+	}
+	deployPayload, _ := json.Marshal(map[string]any{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   map[string]any{"name": "blocked-deploy"},
+		"spec": map[string]any{
+			"selector": map[string]any{"matchLabels": map[string]any{"app": "blocked"}},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": map[string]any{"app": "blocked"}},
+				"spec":     map[string]any{"containers": []map[string]any{{"name": "c", "image": "busybox"}}},
+			},
+		},
+	})
+	if st, err := saClient.Post(ctx, "/apis/apps/v1/namespaces/"+computeNS+"/deployments", deployPayload); err != nil || st != http.StatusForbidden {
+		t.Errorf("POST Deployment in computeNS = HTTP %d, err %v; want 403", st, err)
+	}
+	pinnedRootPayload, _ := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": "updater-pinned-root", "namespace": updaterNS},
+		"data":       map[string]string{"root.json": "tampered"},
+	})
+	if st, err := saClient.Put(ctx, "/api/v1/namespaces/"+updaterNS+"/configmaps/updater-pinned-root", pinnedRootPayload); err != nil || st != http.StatusForbidden {
+		t.Errorf("PUT updater-pinned-root ConfigMap = HTTP %d, err %v; want 403", st, err)
+	}
+	if err := saClient.Patch(ctx, "/api/v1/namespaces/"+updaterNS+"/configmaps/updater-pinned-root", []byte(`{"data":{"root.json":"tampered"}}`)); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Errorf("PATCH updater-pinned-root ConfigMap = %v; want 403 error", err)
+	}
+}
+
+func newTokenHTTPClient(t *testing.T, caFile, tokenFile string) (*http.Client, string) {
+	t.Helper()
+	caBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		t.Fatalf("read CA file: %v", err)
+	}
+	tokenBytes, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatalf("read token file: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caBytes) {
+		t.Fatal("append CA cert to pool failed")
+	}
+	return &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+	}, strings.TrimSpace(string(tokenBytes))
+}
+
+func grantPodCreateAccess(t *testing.T, ns, saName string) (*http.Client, string, string) {
+	t.Helper()
+	apiServer, caFile, tokenFile := k8stest.ServiceAccountAccess(t, ns, saName)
+	admin := k8stest.Client(t)
+	ctx := timeout(t, 15*time.Second)
+
+	roleName := saName + "-role"
+	roleBody, err := json.Marshal(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "Role",
+		"metadata":   map[string]any{"name": roleName, "namespace": ns},
+		"rules": []map[string]any{{
+			"apiGroups": []string{""},
+			"resources": []string{"pods"},
+			"verbs":     []string{"create", "get", "list"},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal pod-creator Role: %v", err)
+	}
+	if st, err := admin.Post(ctx, "/apis/rbac.authorization.k8s.io/v1/namespaces/"+ns+"/roles", roleBody); err != nil || st != http.StatusCreated {
+		t.Fatalf("create pod-creator Role: HTTP %d, %v", st, err)
+	}
+
+	rbBody, err := json.Marshal(map[string]any{
+		"apiVersion": "rbac.authorization.k8s.io/v1",
+		"kind":       "RoleBinding",
+		"metadata":   map[string]any{"name": roleName, "namespace": ns},
+		"roleRef": map[string]any{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "Role",
+			"name":     roleName,
+		},
+		"subjects": []map[string]any{{
+			"kind":      "ServiceAccount",
+			"name":      saName,
+			"namespace": ns,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal pod-creator RoleBinding: %v", err)
+	}
+	if st, err := admin.Post(ctx, "/apis/rbac.authorization.k8s.io/v1/namespaces/"+ns+"/rolebindings", rbBody); err != nil || st != http.StatusCreated {
+		t.Fatalf("create pod-creator RoleBinding: HTTP %d, %v", st, err)
+	}
+
+	httpClient, token := newTokenHTTPClient(t, caFile, tokenFile)
+	return httpClient, apiServer, token
+}
+
+func postPodWithWarnings(t *testing.T, client *http.Client, apiServer, token, ns, name, component, image string, dryRun bool) (int, []string, string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": ns,
+			"labels":    map[string]string{"app.kubernetes.io/component": component},
+		},
+		"spec": map[string]any{
+			"containers": []map[string]any{{
+				"name":  "app",
+				"image": image,
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal Pod %s/%s: %v", ns, name, err)
+	}
+	endpoint := apiServer + "/api/v1/namespaces/" + ns + "/pods"
+	if dryRun {
+		endpoint += "?dryRun=All"
+	}
+	req, err := http.NewRequestWithContext(timeout(t, 15*time.Second), http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("new Pod request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("POST Pod %s/%s: %v", ns, name, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, resp.Header.Values("Warning"), string(body)
+}
+
+func installUpdaterDigestVAP(t *testing.T, policyName, bindingName, updaterNS, computeNS string) {
+	t.Helper()
+	rawYAML, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "updater-image-digests-policy.yaml"))
+	if err != nil {
+		t.Fatalf("read updater-image-digests-policy.yaml: %v", err)
+	}
+	var doc map[string]any
+	if err := yaml.Unmarshal(rawYAML, &doc); err != nil {
+		t.Fatalf("unmarshal policy YAML: %v", err)
+	}
+	meta, ok := doc["metadata"].(map[string]any)
+	if !ok {
+		t.Fatalf("policy metadata missing or wrong type: %T", doc["metadata"])
+	}
+	meta["name"] = policyName
+	policyBody, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatalf("marshal VAP JSON: %v", err)
+	}
+
+	admin := k8stest.Client(t)
+	ctx := timeout(t, 15*time.Second)
+	policyPath := "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies"
+	if st, err := admin.Post(ctx, policyPath, policyBody); err != nil || st != http.StatusCreated {
+		t.Fatalf("POST ValidatingAdmissionPolicy %s: HTTP %d, %v", policyName, st, err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = admin.Delete(cleanCtx, policyPath+"/"+policyName)
+	})
+
+	bindingBody, err := json.Marshal(map[string]any{
+		"apiVersion": "admissionregistration.k8s.io/v1",
+		"kind":       "ValidatingAdmissionPolicyBinding",
+		"metadata":   map[string]any{"name": bindingName},
+		"spec": map[string]any{
+			"policyName":        policyName,
+			"validationActions": []string{"Audit", "Warn"},
+			"paramRef": map[string]any{
+				"name":                    releaseverifier.AllowListConfigMapName,
+				"namespace":               updaterNS,
+				"parameterNotFoundAction": "Deny",
+			},
+			"matchResources": map[string]any{
+				"namespaceSelector": map[string]any{
+					"matchLabels": map[string]string{
+						"kubernetes.io/metadata.name": computeNS,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal VAPBinding JSON: %v", err)
+	}
+	bindingPath := "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicybindings"
+	if st, err := admin.Post(ctx, bindingPath, bindingBody); err != nil || st != http.StatusCreated {
+		t.Fatalf("POST ValidatingAdmissionPolicyBinding %s: HTTP %d, %v", bindingName, st, err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = admin.Delete(cleanCtx, bindingPath+"/"+bindingName)
+	})
+}
+
+func waitVAPActive(t *testing.T, client *http.Client, apiServer, token, ns string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, warnings, body := postPodWithWarnings(t, client, apiServer, token, ns, "vap-probe", "gateway", "ghcr.io/allodium/gateway:unpinned", true)
+		if st == http.StatusCreated && len(warnings) > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("VAP did not activate in time: last HTTP %d warnings=%v body=%s", st, warnings, body)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T) {
+	updaterNS := k8stest.Namespace(t)
+	computeNS := k8stest.Namespace(t)
+	saClient, _, _, _ := setupVerifierRBAC(t, updaterNS, computeNS)
+	podClient, apiServer, podToken := grantPodCreateAccess(t, computeNS, "pod-creator")
+
+	digestA := "sha256:" + strings.Repeat("a", 64)
+	digestB := "sha256:" + strings.Repeat("b", 64)
+
+	createEnvtestConfigMap(t, updaterNS, releaseverifier.AllowListConfigMapName, map[string]string{})
+	createEnvtestPod(t, computeNS, "gateway-baseline-0", "gateway", "gateway", "ghcr.io/allodium/gateway@"+digestA)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	repo := newTestReleaseRepo(t, now)
+	chartRaw, chartMeta := buildVerifierChartTGZ(t)
+	repo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = chartRaw
+	repo.publishRelease(verifierManifest("1.2.0", 10, chartMeta), repo.targetKeys[:2], true)
+
+	_, httpRepo := newLiveFeedServer(t, repo)
+	v, err := releaseverifier.NewVerifier(
+		releaseverifier.Config{
+			PinnedRoot:         repo.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.1.0",
+			PlatformNamespaces: []string{computeNS},
+			Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListConfigMapName),
+			Pods:               releaseverifier.NewK8sPodReader(saClient),
+			Now:                func() time.Time { return now },
+		},
+		httpRepo,
+		releaseverifier.NewRepoChartSource(httpRepo, "charts"),
+		releaseverifier.NewK8sReleaseStore(saClient, updaterNS),
+		releaseverifier.NewK8sClusterReader(saClient),
+		releaseverifier.NewK8sEventRecorder(saClient, updaterNS, "verifier-0", func() time.Time { return now }),
+		releaseverifier.NewMetrics(),
+	)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+	if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("initial PollOnce: %v", err)
+	}
+
+	policyName := "allodium-updater-image-digests." + updaterNS
+	installUpdaterDigestVAP(t, policyName, policyName, updaterNS, computeNS)
+	waitVAPActive(t, podClient, apiServer, podToken, computeNS)
+
+	stListed, warnListed, bodyListed := postPodWithWarnings(
+		t, podClient, apiServer, podToken, computeNS, "gateway-listed-1", "gateway", "mirror.internal/allodium/gateway@"+digestA, false,
+	)
+	if stListed != http.StatusCreated {
+		t.Fatalf("listed Pod CREATE = HTTP %d (%s), want 201", stListed, bodyListed)
+	}
+	if len(warnListed) != 0 {
+		t.Errorf("listed Pod CREATE returned unexpected Warning headers: %v", warnListed)
+	}
+
+	stUnlisted, warnUnlisted, bodyUnlisted := postPodWithWarnings(
+		t, podClient, apiServer, podToken, computeNS, "gateway-unlisted-2", "gateway", "ghcr.io/allodium/gateway@"+digestB, false,
+	)
+	if stUnlisted != http.StatusCreated {
+		t.Fatalf("unlisted Pod CREATE in audit mode = HTTP %d (%s), want 201", stUnlisted, bodyUnlisted)
+	}
+	if !strings.Contains(strings.Join(warnUnlisted, "\n"), "not in the release verifier allow-list") {
+		t.Errorf("unlisted Pod CREATE Warning headers = %v, want substring %q", warnUnlisted, "not in the release verifier allow-list")
+	}
+
+	if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+	cur := getReleaseFromEnvtest(t, updaterNS, releaseverifier.CurrentReleaseObjectName)
+	if cur.Status.Drift == nil || !cur.Status.Drift.Drifted || cur.Status.Drift.DriftedCount != 1 || len(cur.Status.Drift.Objects) != 1 {
+		t.Fatalf("Release/current drift = %+v, want driftedCount=1", cur.Status.Drift)
+	}
+	if cur.Status.Drift.Objects[0].Name != "gateway-unlisted-2" {
+		t.Fatalf("drifted object name = %q, want gateway-unlisted-2", cur.Status.Drift.Objects[0].Name)
+	}
+}
+
+func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "staging-root.json"))
+	if err != nil {
+		t.Fatalf("read staging-root.json: %v", err)
+	}
+	root, err := metadata.Root().FromBytes(raw)
+	if err != nil {
+		t.Fatalf("parse staging-root.json: %v", err)
+	}
+	if err := root.VerifyDelegate(metadata.ROOT, root); err != nil {
+		t.Fatalf("verify staging-root.json self-signatures: %v", err)
+	}
+	sigsumCfg, found, err := releasetrust.ExtractRootSigsumConfig(root)
+	if err != nil || !found || sigsumCfg.Mode != releasetrust.LogProofWarn {
+		t.Fatalf("staging root sigsum config = (%+v, %v, %v), want warn mode", sigsumCfg, found, err)
 	}
 }

@@ -72,6 +72,16 @@ module "data_plane" {
   storage_namespace = var.storage_namespace
   compute_namespace = var.compute_namespace
   issuer_namespace  = var.issuer_namespace
+  updater_namespace = var.updater_namespace
+
+  updater_image                 = var.updater_image
+  updater_pinned_root           = var.updater_pinned_root
+  updater_min_sequence          = var.updater_min_sequence
+  update_policy                 = var.update_policy
+  updater_feed_url              = var.updater_feed_url
+  updater_feed_cidrs            = var.updater_feed_cidrs
+  updater_poll_interval         = var.updater_poll_interval
+  updater_extra_allowed_digests = var.updater_extra_allowed_digests
 
   control_plane_endpoint = var.control_plane_endpoint
   # The control plane runs in the same kind cluster: an empty list makes the

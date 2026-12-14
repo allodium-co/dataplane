@@ -54,6 +54,12 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 	t.Helper()
 	var mu sync.Mutex
 	releases := make(map[string]Release)
+	allowListCM := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": AllowListConfigMapName, "namespace": "allodium-updater", "resourceVersion": "1"},
+		"data":       map[string]string{},
+	}
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -96,6 +102,30 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/allodium-updater/events":
 			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/allodium-updater/configmaps/"+AllowListConfigMapName:
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(allowListCM)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/namespaces/allodium-updater/configmaps/"+AllowListConfigMapName:
+			raw, _ := io.ReadAll(r.Body)
+			var updated map[string]any
+			_ = json.Unmarshal(raw, &updated)
+			allowListCM = updated
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tenant-a/pods":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{
+						"name":      "agent-0",
+						"namespace": "tenant-a",
+						"labels":    map[string]string{"app.kubernetes.io/component": "agent"},
+					},
+					"spec": map[string]any{
+						"containers": []map[string]any{{"name": "agent", "image": "ghcr.io/allodium/agent@" + testDigest("a")}},
+					},
+					"status": map[string]any{"phase": "Running"},
+				}},
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tenant-a/configmaps/agent-cfg":
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -294,6 +324,27 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 			t.Fatalf("continuous run code=%d err=%q", code, errBuf.String())
 		}
 	})
+
+	t.Run("run --once offline with allowlist flags reports current release", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		env := mapEnv(map[string]string{
+			"VERIFIER_NAMESPACE":             "allodium-updater",
+			"VERIFIER_RUNNING_VERSION":       "0.9.0",
+			"VERIFIER_UPDATE_POLICY":         "manual",
+			"VERIFIER_ALLOWLIST_CONFIGMAP":   AllowListConfigMapName,
+			"VERIFIER_PLATFORM_NAMESPACES":   "tenant-a, , tenant-a",
+			"VERIFIER_EXTRA_ALLOWED_DIGESTS": testDigest("b"),
+			"VERIFIER_PINNED_ROOT":           rootPath,
+			"VERIFIER_METRICS_ADDR":          "",
+			"VERIFIER_K8S_API_SERVER":        srv.URL,
+			"VERIFIER_K8S_TOKEN_FILE":        tokenPath,
+			"VERIFIER_K8S_CA_FILE":           caPath,
+		})
+		code := RunCLIWithIO(context.Background(), []string{"run", "--once"}, env, &out, &errBuf)
+		if code != 0 || !strings.Contains(out.String(), `"name": "current"`) || !strings.Contains(out.String(), `"phase": "Current"`) {
+			t.Fatalf("offline run --once code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+	})
 }
 
 func TestCLI_ConfigErrorHelpers(t *testing.T) {
@@ -333,5 +384,23 @@ func TestCLI_ConfigErrorHelpers(t *testing.T) {
 	}
 	if got := envDuration(mapEnv(map[string]string{"D": "bad"}), "D", time.Minute); got != time.Minute {
 		t.Errorf("envDuration fallback = %v, want 1m", got)
+	}
+	if _, _, err := parseDaemonPolicyFlags("bogus", ""); err == nil {
+		t.Error("expected invalid update policy error")
+	}
+	if _, _, err := parseDaemonPolicyFlags("manual", "not-a-digest"); err == nil {
+		t.Error("expected invalid extra digest error")
+	}
+	if _, err := loadOfflineConfig(feedFlags{pinnedRoot: "/no/such/root.json", channel: "stable"}); err == nil {
+		t.Error("expected offline missing pinned root error")
+	}
+	if _, err := loadOfflineConfig(feedFlags{channel: "bad-channel"}); err == nil {
+		t.Error("expected offline invalid channel error")
+	}
+	if _, _, err := loadDaemonFeedOrOffline(daemonFlags{}, nil); err == nil {
+		t.Error("expected error when neither feed nor allowlist is configured")
+	}
+	if got := parseCommaList(""); got != nil {
+		t.Errorf("parseCommaList empty = %v, want nil", got)
 	}
 }

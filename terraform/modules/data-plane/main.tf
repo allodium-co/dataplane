@@ -1,5 +1,8 @@
 locals {
-  namespace_labels = { "allodium.io/data-plane" = "true" }
+  namespace_labels = {
+    "allodium.io/data-plane" = "true"
+    "allodium.io/updater"    = var.updater_namespace
+  }
   # Single-agent-per-workspace is the common case; agent_id only needs to
   # diverge from workspace_id when running multiple agent instances against
   # one workspace.

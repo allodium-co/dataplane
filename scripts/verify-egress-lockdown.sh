@@ -120,6 +120,7 @@ esac
 STORAGE_NS="${STORAGE_NS:-tenant-${TENANT}-storage}"
 COMPUTE_NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
 ISSUER_NS="${ISSUER_NS:-${TENANT:+tenant-${TENANT}-issuer}}"
+UPDATER_NS="${UPDATER_NS:-${TENANT:+tenant-${TENANT}-updater}}"
 
 if [ -z "${S3_ENDPOINT:-}" ]; then
   echo "S3_ENDPOINT is not set. Load the object store settings first:" >&2
@@ -170,6 +171,9 @@ cleanup() {
   for ns in "$COMPUTE_NS" "$STORAGE_NS"; do
     kubectl delete pod -n "$ns" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
   done
+  if [ -n "${UPDATER_NS:-}" ]; then
+    kubectl delete pod -n "$UPDATER_NS" -l "egress-probe=$$" --ignore-not-found --grace-period=0 >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
@@ -527,6 +531,12 @@ if [ -n "$ISSUER_NS" ] && kubectl get service issuer-jwks -n "$ISSUER_NS" >/dev/
   pass "in-cluster issuer found in $ISSUER_NS (${ISSUER_HOST}:8443)"
 fi
 
+UPDATER=0
+if [ -n "$UPDATER_NS" ] && kubectl get namespace "$UPDATER_NS" >/dev/null 2>&1; then
+  UPDATER=1
+  pass "updater namespace found: $UPDATER_NS"
+fi
+
 # Control-plane egress target from allow-agent-gateway-egress: only the agent
 # may reach it; no compute pod and not the query-log reader may.
 CP_HOST=""
@@ -814,6 +824,32 @@ if [ -n "$READER_INSTANCE" ]; then
   "
 fi
 
+# ── Updater namespace probes ─────────────────────────────────────────────────
+if [ "$UPDATER" = 1 ]; then
+  section "Running probe pods in $UPDATER_NS"
+
+  probe "$UPDATER_NS" updater-any "" "
+    nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_updater_any=\$?\"
+    nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core_updater_any=\$?\"
+    nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_updater_any=\$?\"
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_updater_any=\$?\"
+    nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_updater_any=\$?\"
+    nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_updater_any=\$?\"
+  "
+
+  probe "$UPDATER_NS" updater-verifier \
+    "app.kubernetes.io/name=allodium-release-verifier,app.kubernetes.io/component=release-verifier" "
+    nslookup kubernetes.default.svc.cluster.local >/dev/null 2>&1; echo \"dns_updater_verifier=\$?\"
+    nc -w3 kubernetes.default.svc.cluster.local 443 >/dev/null 2>&1; echo \"apiserver_updater_verifier=\$?\"
+    nc -w3 1.1.1.1 80 >/dev/null 2>&1; echo \"external_ip_updater_verifier=\$?\"
+    nc -w3 postgres.allodium-controlplane.svc.cluster.local 5432 >/dev/null 2>&1; echo \"pg_core_updater_verifier=\$?\"
+    nc -w3 allodium-workspace.allodium-controlplane.svc.cluster.local 50051 >/dev/null 2>&1; echo \"gw_updater_verifier=\$?\"
+    nc -w3 ${PG_HOST} 5432 >/dev/null 2>&1; echo \"pg_updater_verifier=\$?\"
+    nc -w3 ${POLARIS_HOST} ${POLARIS_PORT} >/dev/null 2>&1; echo \"polaris_updater_verifier=\$?\"
+    nc -w3 ${S3_HOST} ${S3_PORT} >/dev/null 2>&1; echo \"s3_updater_verifier=\$?\"
+  "
+fi
+
 # ── Evaluate results ─────────────────────────────────────────────────────────
 section "Egress BLOCKED (expect: non-zero exit)"
 
@@ -978,6 +1014,27 @@ if [ -n "$CP_HOST" ]; then
   if [ "$CP_IS_CIDR" = 1 ]; then
     check_blocked cp_tool "Control-plane endpoint (${CP_HOST}:${CP_PORT}) from tool session pod"
   fi
+fi
+
+# ── Updater namespace lockdown ───────────────────────────────────────────────
+if [ "$UPDATER" = 1 ]; then
+  section "Updater namespace ($UPDATER_NS) ALLOWED (expect: zero exit)"
+  check_allowed dns_updater_verifier "kube-dns (nslookup kubernetes.default) from release-verifier pod in $UPDATER_NS"
+  check_allowed apiserver_updater_verifier "Kubernetes API server (kubernetes.default:443) from release-verifier pod in $UPDATER_NS"
+
+  section "Updater namespace ($UPDATER_NS) BLOCKED (expect: non-zero exit)"
+  check_blocked external_ip_updater_any "External internet (1.1.1.1:80) from unlabelled pod in $UPDATER_NS"
+  check_blocked pg_core_updater_any "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from unlabelled pod in $UPDATER_NS"
+  check_blocked gw_updater_any "allodium-controlplane Agent Gateway (allodium-workspace:50051) from unlabelled pod in $UPDATER_NS"
+  check_blocked pg_updater_any "Postgres (${PG_HOST}:5432) from unlabelled pod in $UPDATER_NS"
+  check_blocked polaris_updater_any "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from unlabelled pod in $UPDATER_NS"
+  check_blocked apiserver_updater_any "Kubernetes API server (kubernetes.default:443) from unlabelled pod in $UPDATER_NS"
+  check_blocked external_ip_updater_verifier "External internet (1.1.1.1:80) from release-verifier pod in $UPDATER_NS"
+  check_blocked pg_core_updater_verifier "allodium-controlplane Postgres (postgres.allodium-controlplane:5432) from release-verifier pod in $UPDATER_NS"
+  check_blocked gw_updater_verifier "allodium-controlplane Agent Gateway (allodium-workspace:50051) from release-verifier pod in $UPDATER_NS"
+  check_blocked pg_updater_verifier "Postgres (${PG_HOST}:5432) from release-verifier pod in $UPDATER_NS"
+  check_blocked polaris_updater_verifier "Polaris (${POLARIS_HOST}:${POLARIS_PORT}) from release-verifier pod in $UPDATER_NS"
+  check_blocked s3_updater_verifier "Object store (${S3_HOST}:${S3_PORT}) from release-verifier pod in $UPDATER_NS"
 fi
 
 # ── Cross-tenant isolation ────────────────────────────────────────────────────

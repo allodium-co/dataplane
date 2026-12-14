@@ -1,0 +1,11 @@
+operation: DELETE
+namespace: tenant-a-updater
+username: system:serviceaccount:kube-system:replicaset-controller
+oldObject:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: release-verifier-0
+    namespace: tenant-a-updater
+expect:
+  admitted: true

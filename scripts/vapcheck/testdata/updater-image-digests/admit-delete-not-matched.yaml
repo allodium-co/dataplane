@@ -1,0 +1,11 @@
+operation: DELETE
+namespace: tenant-acme-compute
+username: system:serviceaccount:kube-system:replicaset-controller
+oldObject:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: gateway-0
+    namespace: tenant-acme-compute
+expect:
+  admitted: true
