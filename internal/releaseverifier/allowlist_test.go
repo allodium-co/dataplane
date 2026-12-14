@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -21,44 +20,54 @@ func testDigest(ch string) string {
 	return "sha256:" + strings.Repeat(ch, 64)
 }
 
+func cloneAllowListSpec(spec ImageAllowListSpec) ImageAllowListSpec {
+	out := ImageAllowListSpec{
+		BaselineVersion: spec.BaselineVersion,
+	}
+	if spec.Components != nil {
+		out.Components = make(map[string][]string, len(spec.Components))
+		for k, v := range spec.Components {
+			out.Components[k] = append([]string(nil), v...)
+		}
+	}
+	if spec.Extra != nil {
+		out.Extra = append([]string(nil), spec.Extra...)
+	}
+	return out
+}
+
 type memAllowListStore struct {
 	mu        sync.Mutex
 	found     bool
-	data      map[string]string
+	spec      ImageAllowListSpec
 	getErr    error
 	updateErr error
 	updates   int
 }
 
-func newMemAllowListStore(initial map[string]string) *memAllowListStore {
-	cp := make(map[string]string, len(initial))
-	maps.Copy(cp, initial)
-	return &memAllowListStore{found: true, data: cp}
+func newMemAllowListStore(initial ImageAllowListSpec) *memAllowListStore {
+	return &memAllowListStore{found: true, spec: cloneAllowListSpec(initial)}
 }
 
-func (s *memAllowListStore) Get(context.Context) (map[string]string, bool, error) {
+func (s *memAllowListStore) Get(context.Context) (ImageAllowListSpec, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.getErr != nil {
-		return nil, false, s.getErr
+		return ImageAllowListSpec{}, false, s.getErr
 	}
 	if !s.found {
-		return nil, false, nil
+		return ImageAllowListSpec{}, false, nil
 	}
-	cp := make(map[string]string, len(s.data))
-	maps.Copy(cp, s.data)
-	return cp, true, nil
+	return cloneAllowListSpec(s.spec), true, nil
 }
 
-func (s *memAllowListStore) Update(_ context.Context, data map[string]string) error {
+func (s *memAllowListStore) Update(_ context.Context, spec ImageAllowListSpec) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.updateErr != nil {
 		return s.updateErr
 	}
-	cp := make(map[string]string, len(data))
-	maps.Copy(cp, data)
-	s.data = cp
+	s.spec = cloneAllowListSpec(spec)
 	s.updates++
 	return nil
 }
@@ -264,12 +273,15 @@ func TestMergeManifestDigests(t *testing.T) {
 func TestK8sAllowListStore(t *testing.T) {
 	t.Parallel()
 
-	t.Run("get found, nil data, 404, 500, invalid json, transport error", func(t *testing.T) {
+	dA := testDigest("a")
+	dB := testDigest("b")
+
+	t.Run("get found, empty spec, 404, 500, invalid json, transport error", func(t *testing.T) {
 		t.Parallel()
 		var status int
 		var body string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/v1/namespaces/allodium-updater/configmaps/image-digest-allowlist" {
+			if r.URL.Path != "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/imageallowlists/image-digest-allowlist" {
 				t.Errorf("unexpected path %q", r.URL.Path)
 			}
 			w.WriteHeader(status)
@@ -279,16 +291,16 @@ func TestK8sAllowListStore(t *testing.T) {
 
 		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", "")
 
-		status, body = http.StatusOK, `{"apiVersion":"v1","kind":"ConfigMap","data":{"k":"v"}}`
+		status, body = http.StatusOK, `{"apiVersion":"lakehouse.allodium.dev/v1alpha1","kind":"ImageAllowList","spec":{"baselineVersion":"1.0.0","components":{"compute__agent":["`+dA+`"]},"extra":["`+dB+`"]}}`
 		got, found, err := store.Get(context.Background())
-		if err != nil || !found || got["k"] != "v" {
-			t.Fatalf("Get found = (%v, %v, %v)", got, found, err)
+		if err != nil || !found || got.BaselineVersion != "1.0.0" || !slices.Equal(got.Components["compute__agent"], []string{dA}) || !slices.Equal(got.Extra, []string{dB}) {
+			t.Fatalf("Get found = (%+v, %v, %v)", got, found, err)
 		}
 
-		status, body = http.StatusOK, `{"apiVersion":"v1","kind":"ConfigMap"}`
+		status, body = http.StatusOK, `{"apiVersion":"lakehouse.allodium.dev/v1alpha1","kind":"ImageAllowList","spec":{}}`
 		got, found, err = store.Get(context.Background())
-		if err != nil || !found || got == nil || len(got) != 0 {
-			t.Fatalf("Get nil data = (%v, %v, %v)", got, found, err)
+		if err != nil || !found || got.BaselineVersion != "" || len(got.Components) != 0 || len(got.Extra) != 0 {
+			t.Fatalf("Get empty spec = (%+v, %v, %v)", got, found, err)
 		}
 
 		status, body = http.StatusNotFound, ""
@@ -312,15 +324,15 @@ func TestK8sAllowListStore(t *testing.T) {
 		}
 	})
 
-	t.Run("update replaces data via GET then PUT", func(t *testing.T) {
+	t.Run("update replaces spec via GET then PUT", func(t *testing.T) {
 		t.Parallel()
 		stored := map[string]any{
-			"apiVersion": "v1",
-			"kind":       "ConfigMap",
-			"metadata":   map[string]any{"name": AllowListConfigMapName, "namespace": "allodium-updater", "resourceVersion": "9"},
-			"data":       map[string]any{"stale": "old"},
+			"apiVersion": APIVersion,
+			"kind":       ImageAllowListKind,
+			"metadata":   map[string]any{"name": AllowListObjectName, "namespace": "allodium-updater", "resourceVersion": "9"},
+			"spec":       map[string]any{"baselineVersion": "0.9.0", "components": map[string]any{"stale__comp": []string{dB}}},
 		}
-		var putPayload map[string]any
+		var putPayload ImageAllowList
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.Method {
 			case http.MethodGet:
@@ -328,27 +340,31 @@ func TestK8sAllowListStore(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(stored)
 			case http.MethodPut:
 				raw, _ := io.ReadAll(r.Body)
+				putPayload = ImageAllowList{}
 				_ = json.Unmarshal(raw, &putPayload)
 				w.WriteHeader(http.StatusOK)
 			}
 		}))
 		defer srv.Close()
 
-		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", AllowListConfigMapName)
-		if err := store.Update(context.Background(), map[string]string{"fresh": "val"}); err != nil {
+		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", AllowListObjectName)
+		wantSpec := ImageAllowListSpec{
+			BaselineVersion: "1.0.0",
+			Components:      map[string][]string{"compute__agent": {dA}},
+			Extra:           []string{dB},
+		}
+		if err := store.Update(context.Background(), wantSpec); err != nil {
 			t.Fatalf("Update: %v", err)
 		}
-		data, _ := putPayload["data"].(map[string]any)
-		if data["fresh"] != "val" || data["stale"] != nil {
-			t.Errorf("PUT data = %v, want only fresh=val", data)
+		if putPayload.Metadata.ResourceVersion != "9" || !equalAllowListSpec(putPayload.Spec, wantSpec) {
+			t.Errorf("PUT payload = %+v, want spec %+v", putPayload, wantSpec)
 		}
 
-		if err := store.Update(context.Background(), nil); err != nil {
-			t.Fatalf("Update nil: %v", err)
+		if err := store.Update(context.Background(), ImageAllowListSpec{}); err != nil {
+			t.Fatalf("Update empty: %v", err)
 		}
-		data, _ = putPayload["data"].(map[string]any)
-		if len(data) != 0 {
-			t.Errorf("PUT nil data = %v, want empty map", data)
+		if !equalAllowListSpec(putPayload.Spec, ImageAllowListSpec{}) {
+			t.Errorf("PUT empty spec = %+v, want empty", putPayload.Spec)
 		}
 	})
 
@@ -374,30 +390,30 @@ func TestK8sAllowListStore(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", AllowListConfigMapName)
+		store := NewK8sAllowListStore(newTestK8sClient(srv), "allodium-updater", AllowListObjectName)
 
 		getStatus, getBody = http.StatusNotFound, ""
-		if err := store.Update(context.Background(), map[string]string{}); err == nil {
+		if err := store.Update(context.Background(), ImageAllowListSpec{}); err == nil {
 			t.Error("expected error when GET returns 404")
 		}
 
 		getStatus, getBody = http.StatusOK, "{bad"
-		if err := store.Update(context.Background(), map[string]string{}); err == nil {
+		if err := store.Update(context.Background(), ImageAllowListSpec{}); err == nil {
 			t.Error("expected error when GET returns invalid JSON")
 		}
 
-		getStatus, getBody, putStatus = http.StatusOK, `{"apiVersion":"v1","kind":"ConfigMap"}`, http.StatusForbidden
-		if err := store.Update(context.Background(), map[string]string{}); err == nil {
+		getStatus, getBody, putStatus = http.StatusOK, `{"apiVersion":"lakehouse.allodium.dev/v1alpha1","kind":"ImageAllowList","spec":{}}`, http.StatusForbidden
+		if err := store.Update(context.Background(), ImageAllowListSpec{}); err == nil {
 			t.Error("expected error when PUT returns 403")
 		}
 
 		dropPut = true
-		if err := store.Update(context.Background(), map[string]string{}); err == nil {
+		if err := store.Update(context.Background(), ImageAllowListSpec{}); err == nil {
 			t.Error("expected transport error on PUT")
 		}
 
 		srv.Close()
-		if err := store.Update(context.Background(), map[string]string{}); err == nil {
+		if err := store.Update(context.Background(), ImageAllowListSpec{}); err == nil {
 			t.Error("expected transport error on GET")
 		}
 	})
@@ -508,7 +524,7 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	dExtra := testDigest("4")
 	dNext := testDigest("5")
 
-	allowStore := newMemAllowListStore(nil)
+	allowStore := newMemAllowListStore(ImageAllowListSpec{})
 	podReader := &memPodReader{
 		pods: map[string][]PodSummary{
 			"issuer": {
@@ -581,8 +597,10 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if rel1.Metadata.Name != CurrentReleaseObjectName || rel1.Status.Phase != PhaseCurrent || rel1.Status.Verified || rel1.Status.Drift == nil || rel1.Status.Drift.Drifted {
 		t.Fatalf("poll 1 release = %+v", rel1)
 	}
-	if allowStore.data[allowListBaselineVersionKey] != "1.0.0" || allowStore.data["issuer__valkey"] != dValkey || allowStore.data["issuer__allodium-issuer"] != dIssuer {
-		t.Fatalf("baseline allowlist = %v", allowStore.data)
+	if allowStore.spec.BaselineVersion != "1.0.0" ||
+		!slices.Equal(allowStore.spec.Components["issuer__valkey"], []string{dValkey}) ||
+		!slices.Equal(allowStore.spec.Components["issuer__allodium-issuer"], []string{dIssuer}) {
+		t.Fatalf("baseline allowlist = %+v", allowStore.spec)
 	}
 
 	podReader.pods["issuer"] = append(podReader.pods["issuer"],
@@ -617,8 +635,8 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if rel2.Status.Drift == nil || !rel2.Status.Drift.Drifted || rel2.Status.Drift.DriftedCount != 2 {
 		t.Fatalf("poll 2 drift = %+v, want 2 drifted pods (component isolation + unlisted)", rel2.Status.Drift)
 	}
-	if strings.Contains(allowStore.data["issuer__valkey"], dRogue) {
-		t.Fatalf("rogue digest must never be absorbed into allowlist: %v", allowStore.data)
+	if slices.Contains(allowStore.spec.Components["issuer__valkey"], dRogue) {
+		t.Fatalf("rogue digest must never be absorbed into allowlist: %+v", allowStore.spec)
 	}
 	if len(events.events) != 1 || events.events[0].reason != "ReleaseDrifted" || events.events[0].releaseName != CurrentReleaseObjectName {
 		t.Errorf("events = %+v, want ReleaseDrifted on current", events.events)
@@ -649,8 +667,8 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if err != nil {
 		t.Fatalf("PollOnce 4: %v", err)
 	}
-	if rel4.Status.Drift.Drifted || allowStore.data[allowListExtraKey] != dExtra {
-		t.Fatalf("extra digest not honored: drift=%+v data=%v", rel4.Status.Drift, allowStore.data)
+	if rel4.Status.Drift.Drifted || !slices.Equal(allowStore.spec.Extra, []string{dExtra}) {
+		t.Fatalf("extra digest not honored: drift=%+v spec=%+v", rel4.Status.Drift, allowStore.spec)
 	}
 
 	v.cfg.ExtraAllowedDigests = nil
@@ -661,8 +679,8 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if !rel5.Status.Drift.Drifted || rel5.Status.Drift.DriftedCount != 1 {
 		t.Fatalf("removing extra digest should flag drift: %+v", rel5.Status.Drift)
 	}
-	if _, exists := allowStore.data[allowListExtraKey]; exists {
-		t.Errorf("extra key should be removed when ExtraAllowedDigests is empty: %v", allowStore.data)
+	if len(allowStore.spec.Extra) != 0 {
+		t.Errorf("extra should be empty when ExtraAllowedDigests is empty: %+v", allowStore.spec)
 	}
 
 	podReader.pods["issuer"] = []PodSummary{{
@@ -681,11 +699,11 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	if err != nil {
 		t.Fatalf("PollOnce 6: %v", err)
 	}
-	if rel6.Status.Drift.Drifted || allowStore.data[allowListBaselineVersionKey] != "1.1.0" || allowStore.data["issuer__valkey"] != dNext {
-		t.Fatalf("version change should refresh baseline: drift=%+v data=%v", rel6.Status.Drift, allowStore.data)
+	if rel6.Status.Drift.Drifted || allowStore.spec.BaselineVersion != "1.1.0" || !slices.Equal(allowStore.spec.Components["issuer__valkey"], []string{dNext}) {
+		t.Fatalf("version change should refresh baseline: drift=%+v spec=%+v", rel6.Status.Drift, allowStore.spec)
 	}
-	if _, hasOldIssuer := allowStore.data["issuer__allodium-issuer"]; hasOldIssuer {
-		t.Errorf("old baseline entry should be replaced on RunningVersion change: %v", allowStore.data)
+	if _, hasOldIssuer := allowStore.spec.Components["issuer__allodium-issuer"]; hasOldIssuer {
+		t.Errorf("old baseline entry should be replaced on RunningVersion change: %+v", allowStore.spec)
 	}
 }
 
@@ -702,7 +720,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 	t.Run("U1PolicyGate never promotes verified feed digests", func(t *testing.T) {
 		t.Parallel()
-		allowStore := newMemAllowListStore(nil)
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
 		podReader := &memPodReader{
 			pods: map[string][]PodSummary{
 				"tenant-platform": {{
@@ -735,14 +753,14 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil || rel.Status.Phase != PhaseAvailable {
 			t.Fatalf("PollOnce = %+v, %v", rel, err)
 		}
-		if allowStore.data["tenant-platform__agent"] != dBase {
-			t.Errorf("allowlist = %v, want only baseline %s (no verified feed digest %s)", allowStore.data, dBase, dNew)
+		if !slices.Equal(allowStore.spec.Components["tenant-platform__agent"], []string{dBase}) {
+			t.Errorf("allowlist = %+v, want only baseline %s (no verified feed digest %s)", allowStore.spec, dBase, dNew)
 		}
 	})
 
 	t.Run("satisfied mock PolicyGate promotes manifest digests", func(t *testing.T) {
 		t.Parallel()
-		allowStore := newMemAllowListStore(nil)
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
 		podReader := &memPodReader{
 			pods: map[string][]PodSummary{
 				"tenant-platform": {{
@@ -779,15 +797,15 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if gate.calls != 1 {
 			t.Errorf("gate calls = %d, want 1", gate.calls)
 		}
-		want := dNew + "\n" + dBase
-		if allowStore.data["tenant-platform__agent"] != want {
-			t.Errorf("promoted allowlist = %q, want %q", allowStore.data["tenant-platform__agent"], want)
+		want := []string{dNew, dBase}
+		if !slices.Equal(allowStore.spec.Components["tenant-platform__agent"], want) {
+			t.Errorf("promoted allowlist = %v, want %v", allowStore.spec.Components["tenant-platform__agent"], want)
 		}
 	})
 
 	t.Run("unresolved pod defers baseline version stamp and empty cluster stamps immediately", func(t *testing.T) {
 		t.Parallel()
-		allowStore := newMemAllowListStore(map[string]string{allowListBaselineVersionKey: "0.9.0"})
+		allowStore := newMemAllowListStore(ImageAllowListSpec{BaselineVersion: "0.9.0"})
 		podReader := &memPodReader{
 			pods: map[string][]PodSummary{
 				"compute": {{
@@ -820,8 +838,8 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if allowStore.data[allowListBaselineVersionKey] != "0.9.0" {
-			t.Errorf("expected previous baseline version preserved while unresolved, got %q", allowStore.data[allowListBaselineVersionKey])
+		if allowStore.spec.BaselineVersion != "0.9.0" {
+			t.Errorf("expected previous baseline version preserved while unresolved, got %q", allowStore.spec.BaselineVersion)
 		}
 		if !rel1.Status.Drift.Drifted {
 			t.Error("unresolved pod should be reported as drift until digest resolves")
@@ -832,11 +850,11 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if allowStore.data[allowListBaselineVersionKey] != "1.0.0" || rel2.Status.Drift.Drifted {
-			t.Fatalf("once resolved, baseline should lock and clear drift: data=%v drift=%+v", allowStore.data, rel2.Status.Drift)
+		if allowStore.spec.BaselineVersion != "1.0.0" || rel2.Status.Drift.Drifted {
+			t.Fatalf("once resolved, baseline should lock and clear drift: spec=%+v drift=%+v", allowStore.spec, rel2.Status.Drift)
 		}
 
-		emptyStore := newMemAllowListStore(nil)
+		emptyStore := newMemAllowListStore(ImageAllowListSpec{})
 		vEmpty, err := NewVerifier(Config{
 			PlatformNamespaces: []string{"empty-ns"},
 			AllowList:          emptyStore,
@@ -847,8 +865,14 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		relEmpty, err := vEmpty.PollOnce(context.Background())
-		if err != nil || relEmpty.Status.Drift.Drifted || emptyStore.data[allowListBaselineVersionKey] != "running" {
-			t.Fatalf("empty cluster = (%+v, %v, %v)", relEmpty.Status, err, emptyStore.data)
+		if err != nil || relEmpty.Status.Drift.Drifted || emptyStore.spec.BaselineVersion != "running" {
+			t.Fatalf("empty cluster = (%+v, %v, %+v)", relEmpty.Status, err, emptyStore.spec)
+		}
+		if !equalAllowListSpec(
+			ImageAllowListSpec{BaselineVersion: "running"},
+			ImageAllowListSpec{BaselineVersion: "running", Components: map[string][]string{}, Extra: []string{}},
+		) {
+			t.Error("expected nil and empty Components/Extra to compare equal")
 		}
 	})
 
@@ -856,7 +880,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		t.Parallel()
 		vPodErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
-			AllowList:          newMemAllowListStore(nil),
+			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
 			Pods:               &memPodReader{err: errors.New("pods fail")},
 		}, nil, nil, nil, nil, nil, nil)
 		if _, err := vPodErr.PollOnce(context.Background()); err == nil {
@@ -865,7 +889,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 		vGetErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
-			AllowList:          &memAllowListStore{getErr: errors.New("cm get fail")},
+			AllowList:          &memAllowListStore{getErr: errors.New("ial get fail")},
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
 		if _, err := vGetErr.PollOnce(context.Background()); err == nil {
@@ -883,7 +907,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 		vUpdErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
-			AllowList:          &memAllowListStore{found: true, data: map[string]string{}, updateErr: errors.New("cm put fail")},
+			AllowList:          &memAllowListStore{found: true, updateErr: errors.New("ial put fail")},
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
 		if _, err := vUpdErr.PollOnce(context.Background()); err == nil {
@@ -894,14 +918,14 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		errRelStore.upsertErr = errors.New("save current fail")
 		vSaveErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
-			AllowList:          newMemAllowListStore(nil),
+			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
 			Pods:               &memPodReader{},
 		}, nil, nil, errRelStore, nil, nil, nil)
 		if _, err := vSaveErr.PollOnce(context.Background()); err == nil {
 			t.Error("expected release store save error")
 		}
 
-		promoteErrStore := newMemAllowListStore(nil)
+		promoteErrStore := newMemAllowListStore(ImageAllowListSpec{})
 		vPromoteErr, _ := NewVerifier(Config{
 			PinnedRoot:         feed.pinnedRoot,
 			Channel:            release.ChannelStable,
@@ -918,9 +942,8 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		}
 		promoteErrStore.updateErr = errors.New("promote fail")
 		vPromoteErr.cfg.RunningVersion = "1.0.0"
-		promoteErrStore.data = map[string]string{
-			allowListBaselineVersionKey: "1.0.0",
-			allowListExtraHashKey:       string(release.DigestBytes(nil)),
+		promoteErrStore.spec = ImageAllowListSpec{
+			BaselineVersion: "1.0.0",
 		}
 		if _, err := vPromoteErr.PollOnce(context.Background()); err == nil {
 			t.Error("expected promote allowlist update error")

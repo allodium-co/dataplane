@@ -32,6 +32,7 @@ locals {
   updater_image_digests_policy_base = yamldecode(file("${path.module}/files/updater-image-digests-policy.yaml"))
   updater_image_digests_policy_name = "allodium-updater-image-digests.${kubernetes_namespace.pl_updater.metadata[0].name}"
   updater_self_digest_policy_name   = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
+  updater_allowlist_name            = "image-digest-allowlist"
 }
 
 resource "kubernetes_namespace" "pl_updater" {
@@ -104,9 +105,9 @@ resource "kubernetes_role" "updater_own" {
   }
 
   rule {
-    api_groups     = [""]
-    resources      = ["configmaps"]
-    resource_names = ["image-digest-allowlist"]
+    api_groups     = ["lakehouse.allodium.dev"]
+    resources      = ["imageallowlists"]
+    resource_names = [local.updater_allowlist_name]
     verbs          = ["get", "update", "patch"]
   }
 }
@@ -206,18 +207,26 @@ resource "kubernetes_config_map" "updater_pinned_root" {
 
 # Initialised empty by Terraform and populated continuously by the release
 # verifier with verified image digests per namespace and component.
-resource "kubernetes_config_map" "updater_allowlist" {
-  metadata {
-    name      = "image-digest-allowlist"
-    namespace = kubernetes_namespace.pl_updater.metadata[0].name
+resource "kubernetes_manifest" "updater_allowlist" {
+  manifest = {
+    apiVersion = "lakehouse.allodium.dev/v1alpha1"
+    kind       = "ImageAllowList"
+    metadata = {
+      name      = local.updater_allowlist_name
+      namespace = kubernetes_namespace.pl_updater.metadata[0].name
+    }
+    spec = {}
   }
 
-  data = {
-    "_initialized" = "true"
+  computed_fields = ["spec"]
+
+  field_manager {
+    name            = "allodium-dataplane-updater"
+    force_conflicts = true
   }
 
   lifecycle {
-    ignore_changes = [data]
+    ignore_changes = [manifest]
   }
 }
 
@@ -387,11 +396,11 @@ resource "kubernetes_manifest" "updater_image_digests_policy_binding" {
     spec = {
       policyName        = local.updater_image_digests_policy_name
       validationActions = ["Audit", "Warn"]
-      # Audit mode must never block pods if the allow-list ConfigMap is absent
+      # Audit mode must never block pods if the ImageAllowList resource is absent
       # or the API server's parameter informer is still syncing; Deny arrives
       # with enforcing admission in U2.
       paramRef = {
-        name                    = kubernetes_config_map.updater_allowlist.metadata[0].name
+        name                    = local.updater_allowlist_name
         namespace               = kubernetes_namespace.pl_updater.metadata[0].name
         parameterNotFoundAction = "Allow"
       }
@@ -413,7 +422,7 @@ resource "kubernetes_manifest" "updater_image_digests_policy_binding" {
 
   depends_on = [
     kubernetes_manifest.updater_image_digests_policy,
-    kubernetes_config_map.updater_allowlist,
+    kubernetes_manifest.updater_allowlist,
   ]
 }
 
@@ -577,8 +586,8 @@ resource "kubernetes_deployment" "updater" {
           }
 
           env {
-            name  = "VERIFIER_ALLOWLIST_CONFIGMAP"
-            value = kubernetes_config_map.updater_allowlist.metadata[0].name
+            name  = "VERIFIER_ALLOWLIST_NAME"
+            value = local.updater_allowlist_name
           }
 
           env {
@@ -669,7 +678,7 @@ resource "kubernetes_deployment" "updater" {
     kubernetes_role_binding.updater_own,
     kubernetes_role_binding.updater_readonly,
     kubernetes_config_map.updater_pinned_root,
-    kubernetes_config_map.updater_allowlist,
+    kubernetes_manifest.updater_allowlist,
     kubernetes_secret.updater_image_pull,
     kubernetes_network_policy.updater_default_deny_egress,
     kubernetes_network_policy.updater_default_deny_ingress,

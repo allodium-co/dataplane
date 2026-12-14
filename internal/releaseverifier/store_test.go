@@ -765,11 +765,11 @@ func TestRBACRulesInvariants(t *testing.T) {
 		!slices.Equal(updaterRules[1].Verbs, []string{"create", "patch"}) {
 		t.Errorf("unexpected events RBAC rule: %+v", updaterRules[1])
 	}
-	if !slices.Equal(updaterRules[2].APIGroups, []string{""}) ||
-		!slices.Equal(updaterRules[2].Resources, []string{"configmaps"}) ||
-		!slices.Equal(updaterRules[2].ResourceNames, []string{AllowListConfigMapName}) ||
+	if !slices.Equal(updaterRules[2].APIGroups, []string{APIGroup}) ||
+		!slices.Equal(updaterRules[2].Resources, []string{ImageAllowListResource}) ||
+		!slices.Equal(updaterRules[2].ResourceNames, []string{AllowListObjectName}) ||
 		!slices.Equal(updaterRules[2].Verbs, []string{"get", "update", "patch"}) {
-		t.Errorf("unexpected allowlist configmap RBAC rule: %+v", updaterRules[2])
+		t.Errorf("unexpected allowlist RBAC rule: %+v", updaterRules[2])
 	}
 
 	platformRules := PlatformReadOnlyRBACRules()

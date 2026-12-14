@@ -14,16 +14,20 @@ import (
 )
 
 const (
-	chartCRDPath = "../../charts/allodium-agent/crds/release.yaml"
-	tfCRDPath    = "../../terraform/modules/data-plane/modules/crds/crds/release.yaml"
+	chartCRDPath          = "../../charts/allodium-agent/crds/release.yaml"
+	tfCRDPath             = "../../terraform/modules/data-plane/modules/crds/crds/release.yaml"
+	chartAllowListCRDPath = "../../charts/allodium-agent/crds/imageallowlist.yaml"
+	tfAllowListCRDPath    = "../../terraform/modules/data-plane/modules/crds/crds/imageallowlist.yaml"
 )
 
 type crdSchema struct {
-	Type       string                `yaml:"type"`
-	Enum       []string              `yaml:"enum"`
-	Required   []string              `yaml:"required"`
-	Properties map[string]*crdSchema `yaml:"properties"`
-	Items      *crdSchema            `yaml:"items"`
+	Type                 string                `yaml:"type"`
+	Enum                 []string              `yaml:"enum"`
+	Pattern              string                `yaml:"pattern"`
+	Required             []string              `yaml:"required"`
+	Properties           map[string]*crdSchema `yaml:"properties"`
+	AdditionalProperties *crdSchema            `yaml:"additionalProperties"`
+	Items                *crdSchema            `yaml:"items"`
 }
 
 type crdPrinterColumn struct {
@@ -69,20 +73,30 @@ type objectSchema struct {
 	path   string
 }
 
-func loadReleaseCRD(t *testing.T) ([]byte, crdDocument) {
+func loadCRD(t *testing.T, path string) ([]byte, crdDocument) {
 	t.Helper()
-	raw, err := os.ReadFile(chartCRDPath)
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read %s: %v", chartCRDPath, err)
+		t.Fatalf("read %s: %v", path, err)
 	}
 	var doc crdDocument
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		t.Fatalf("unmarshal %s: %v", chartCRDPath, err)
+		t.Fatalf("unmarshal %s: %v", path, err)
 	}
 	if len(doc.Spec.Versions) != 1 {
-		t.Fatalf("versions len = %d, want 1", len(doc.Spec.Versions))
+		t.Fatalf("%s versions len = %d, want 1", path, len(doc.Spec.Versions))
 	}
 	return raw, doc
+}
+
+func loadReleaseCRD(t *testing.T) ([]byte, crdDocument) {
+	t.Helper()
+	return loadCRD(t, chartCRDPath)
+}
+
+func loadImageAllowListCRD(t *testing.T) ([]byte, crdDocument) {
+	t.Helper()
+	return loadCRD(t, chartAllowListCRDPath)
 }
 
 func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
@@ -139,6 +153,94 @@ func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
 	}
 	if !slices.Equal(v.AdditionalPrinterColumns, wantCols) {
 		t.Errorf("additionalPrinterColumns = %+v, want %+v", v.AdditionalPrinterColumns, wantCols)
+	}
+}
+
+func TestImageAllowListCRDByteIdenticalAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	chartBytes, doc := loadImageAllowListCRD(t)
+	tfBytes, err := os.ReadFile(tfAllowListCRDPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", tfAllowListCRDPath, err)
+	}
+	if !bytes.Equal(chartBytes, tfBytes) {
+		t.Fatalf("%s and %s are not byte-identical", chartAllowListCRDPath, tfAllowListCRDPath)
+	}
+	if bytes.Contains(chartBytes, []byte("x-kubernetes-preserve-unknown-fields")) {
+		t.Fatal("imageallowlist CRD must not use x-kubernetes-preserve-unknown-fields")
+	}
+
+	if doc.APIVersion != "apiextensions.k8s.io/v1" || doc.Kind != "CustomResourceDefinition" {
+		t.Errorf("GVK = %s %s, want apiextensions.k8s.io/v1 CustomResourceDefinition", doc.APIVersion, doc.Kind)
+	}
+	if doc.Metadata.Name != "imageallowlists.lakehouse.allodium.dev" {
+		t.Errorf("metadata.name = %q, want imageallowlists.lakehouse.allodium.dev", doc.Metadata.Name)
+	}
+	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
+		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
+	}
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "1" {
+		t.Errorf("schema-revision = %q, want 1", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	}
+	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
+		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
+	}
+	if doc.Spec.Names.Plural != ImageAllowListResource || doc.Spec.Names.Singular != "imageallowlist" || doc.Spec.Names.Kind != ImageAllowListKind {
+		t.Errorf("names = %+v", doc.Spec.Names)
+	}
+	if !slices.Equal(doc.Spec.Names.ShortNames, []string{"ial"}) {
+		t.Errorf("shortNames = %v, want [ial]", doc.Spec.Names.ShortNames)
+	}
+
+	v := doc.Spec.Versions[0]
+	if v.Name != "v1alpha1" || !v.Served || !v.Storage {
+		t.Errorf("version = %s served=%v storage=%v", v.Name, v.Served, v.Storage)
+	}
+	if len(v.Subresources) != 0 {
+		t.Errorf("subresources = %v, want none", v.Subresources)
+	}
+	wantCols := []crdPrinterColumn{
+		{Name: "Baseline", Type: "string", JSONPath: ".spec.baselineVersion"},
+		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
+	}
+	if !slices.Equal(v.AdditionalPrinterColumns, wantCols) {
+		t.Errorf("additionalPrinterColumns = %+v, want %+v", v.AdditionalPrinterColumns, wantCols)
+	}
+}
+
+func TestImageAllowListCRDSchemaMatchesGoTypes(t *testing.T) {
+	t.Parallel()
+
+	const wantDigestPattern = "^sha256:[0-9a-f]{64}$"
+
+	_, doc := loadImageAllowListCRD(t)
+	root := doc.Spec.Versions[0].Schema.OpenAPIV3Schema
+	if !slices.Equal(root.Required, []string{"spec"}) {
+		t.Errorf("root required = %v, want [spec]", root.Required)
+	}
+	specSchema := root.Properties["spec"]
+	if specSchema == nil {
+		t.Fatal("CRD root schema missing spec")
+	}
+
+	for _, o := range walkObjectSchemas(objectSchema{goType: reflect.TypeFor[ImageAllowListSpec](), schema: specSchema, path: ".spec"}) {
+		for _, e := range diffObjectSchema(o) {
+			t.Error(e)
+		}
+	}
+
+	comp := specSchema.Properties["components"]
+	if comp == nil || comp.Type != "object" || comp.AdditionalProperties == nil ||
+		comp.AdditionalProperties.Type != "array" || comp.AdditionalProperties.Items == nil ||
+		comp.AdditionalProperties.Items.Type != "string" || comp.AdditionalProperties.Items.Pattern != wantDigestPattern {
+		t.Errorf(".spec.components schema = %+v, want map[string][]string with pattern %q", comp, wantDigestPattern)
+	}
+
+	extra := specSchema.Properties["extra"]
+	if extra == nil || extra.Type != "array" || extra.Items == nil ||
+		extra.Items.Type != "string" || extra.Items.Pattern != wantDigestPattern {
+		t.Errorf(".spec.extra schema = %+v, want []string with pattern %q", extra, wantDigestPattern)
 	}
 }
 

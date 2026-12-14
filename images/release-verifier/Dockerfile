@@ -1,6 +1,6 @@
 # release-verifier image — the data plane's read-only release verifier: one
 # static binary that verifies signed TUF release metadata, writes the verified
-# image-digest allow-list ConfigMap, scans platform namespaces for image drift,
+# ImageAllowList resource, scans platform namespaces for image drift,
 # and exposes /metrics, /healthz and /readyz on :9090.
 #
 # Runs as uid/gid 65532 with a read-only root filesystem: the binary writes

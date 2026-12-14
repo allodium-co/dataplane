@@ -3,7 +3,7 @@
 #
 # Live checks: kubectl auth can-i probes against the deployed release-verifier
 # ServiceAccount confirm:
-#   - release CR, event, and image-digest-allowlist ConfigMap ops in its own namespace;
+#   - release CR, event, and image-digest-allowlist ImageAllowList ops in its own namespace;
 #   - strictly read-only non-Secret inventory ops in the issuer, storage, and compute
 #     namespaces;
 #   - denial of all mutations, Secrets, pod exec/log, pinned-root ConfigMap access,
@@ -83,7 +83,7 @@ for verb in create patch; do
 done
 
 for verb in get update patch; do
-  check_allowed "$verb" "configmaps/image-digest-allowlist" "$UPDATER_NS"
+  check_allowed "$verb" "imageallowlists.lakehouse.allodium.dev/image-digest-allowlist" "$UPDATER_NS"
 done
 
 # ── Live: allowed read-only ops in platform namespaces ───────────────────────
@@ -129,6 +129,12 @@ done
 
 for verb in get update patch delete; do
   check_denied "$verb" "configmaps/updater-pinned-root" "$UPDATER_NS"
+  check_denied "$verb" "configmaps/image-digest-allowlist" "$UPDATER_NS"
+  check_denied "$verb" "imageallowlists.lakehouse.allodium.dev/other-allowlist" "$UPDATER_NS"
+done
+
+for verb in create delete list watch; do
+  check_denied "$verb" "imageallowlists.lakehouse.allodium.dev" "$UPDATER_NS"
 done
 
 # ── Live: denied cluster-scoped ops ──────────────────────────────────────────

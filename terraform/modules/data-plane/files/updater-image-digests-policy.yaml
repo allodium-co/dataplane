@@ -5,8 +5,8 @@ metadata:
 spec:
   failurePolicy: Fail
   paramKind:
-    apiVersion: v1
-    kind: ConfigMap
+    apiVersion: lakehouse.allodium.dev/v1alpha1
+    kind: ImageAllowList
   matchConstraints:
     resourceRules:
       - apiGroups: [""]
@@ -43,14 +43,14 @@ spec:
       expression: variables.podNamespace + '__' + variables.podComponent
     - name: componentAllowList
       expression: >-
-        has(params.data) && variables.allowKey in params.data
-          ? '\n' + params.data[variables.allowKey] + '\n'
-          : ''
+        has(params.spec) && has(params.spec.components) && variables.allowKey in params.spec.components
+          ? params.spec.components[variables.allowKey]
+          : []
     - name: extraAllowList
       expression: >-
-        has(params.data) && 'extra' in params.data
-          ? '\n' + params.data['extra'] + '\n'
-          : ''
+        has(params.spec) && has(params.spec.extra)
+          ? params.spec.extra
+          : []
   validations:
     - expression: >-
         variables.allContainers.all(c,
@@ -60,6 +60,6 @@ spec:
         variables.allContainers.all(c,
           has(c.image) &&
           c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
-          (variables.componentAllowList.contains('\n' + c.image.split('@')[1] + '\n') ||
-           variables.extraAllowList.contains('\n' + c.image.split('@')[1] + '\n')))
+          (c.image.split('@')[1] in variables.componentAllowList ||
+           c.image.split('@')[1] in variables.extraAllowList))
       message: Container image digest is not in the release verifier allow-list for this namespace and component.

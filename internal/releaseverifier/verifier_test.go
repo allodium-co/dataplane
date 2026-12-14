@@ -1018,27 +1018,6 @@ func (g versionAllowPolicyGate) Evaluate(
 	return PolicyGateDecision{}
 }
 
-type stubAllowListStore struct {
-	data map[string]string
-}
-
-func (s *stubAllowListStore) Get(context.Context) (map[string]string, bool, error) {
-	cp := make(map[string]string, len(s.data))
-	for k, v := range s.data {
-		cp[k] = v
-	}
-	return cp, true, nil
-}
-
-func (s *stubAllowListStore) Update(_ context.Context, data map[string]string) error {
-	cp := make(map[string]string, len(data))
-	for k, v := range data {
-		cp[k] = v
-	}
-	s.data = cp
-	return nil
-}
-
 type stubPodReader struct {
 	pods []PodSummary
 }
@@ -1141,7 +1120,7 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 	d143 := string(m143.Components[0].Images[0].Digest)
 
 	store := newMemReleaseStore()
-	allowStore := &stubAllowListStore{data: map[string]string{}}
+	allowStore := newMemAllowListStore(ImageAllowListSpec{})
 	pods := &stubPodReader{pods: []PodSummary{{
 		Namespace: "allodium-platform",
 		Name:      "agent-0",
@@ -1190,12 +1169,12 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 	}
 
 	key := AllowListKey("allodium-platform", "agent")
-	allowed := allowStore.data[key]
-	if !strings.Contains(allowed, d142) || !strings.Contains(allowed, d143) {
-		t.Errorf("allowlist[%s] = %q, want baseline %s and promoted %s", key, allowed, d142, d143)
+	allowed := allowStore.spec.Components[key]
+	if !slices.Contains(allowed, d142) || !slices.Contains(allowed, d143) {
+		t.Errorf("allowlist[%s] = %v, want baseline %s and promoted %s", key, allowed, d142, d143)
 	}
-	if strings.Contains(allowed, d151) {
-		t.Errorf("allowlist[%s] = %q must not contain unpromoted 1.5.1 digest %s", key, allowed, d151)
+	if slices.Contains(allowed, d151) {
+		t.Errorf("allowlist[%s] = %v must not contain unpromoted 1.5.1 digest %s", key, allowed, d151)
 	}
 
 	feed.publish(m152, true, feed.targetKeys[:2])

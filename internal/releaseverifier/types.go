@@ -8,6 +8,9 @@ const (
 	ReleaseKind              = "Release"
 	ReleaseResource          = "releases"
 	CurrentReleaseObjectName = "current"
+	ImageAllowListKind       = "ImageAllowList"
+	ImageAllowListResource   = "imageallowlists"
+	AllowListObjectName      = "image-digest-allowlist"
 
 	maxDNS1123SubdomainLen = 253
 )
@@ -72,6 +75,19 @@ type ReleaseSpec struct {
 	Version  string `json:"version,omitempty"`
 	Sequence int64  `json:"sequence,omitempty"`
 	Digest   string `json:"digest,omitempty"`
+}
+
+type ImageAllowList struct {
+	APIVersion string             `json:"apiVersion"`
+	Kind       string             `json:"kind"`
+	Metadata   ObjectMeta         `json:"metadata"`
+	Spec       ImageAllowListSpec `json:"spec"`
+}
+
+type ImageAllowListSpec struct {
+	BaselineVersion string              `json:"baselineVersion,omitempty"`
+	Components      map[string][]string `json:"components,omitempty"`
+	Extra           []string            `json:"extra,omitempty"`
 }
 
 type ReleaseStatus struct {

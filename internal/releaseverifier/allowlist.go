@@ -18,13 +18,6 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
-const (
-	AllowListConfigMapName      = "image-digest-allowlist"
-	allowListBaselineVersionKey = "_baseline_version"
-	allowListExtraHashKey       = "_extra_hash"
-	allowListExtraKey           = "extra"
-)
-
 type UpdatePolicy string
 
 const (
@@ -155,8 +148,8 @@ func addUniqueDigest(list []string, digest string) []string {
 }
 
 type AllowListStore interface {
-	Get(ctx context.Context) (map[string]string, bool, error)
-	Update(ctx context.Context, data map[string]string) error
+	Get(ctx context.Context) (ImageAllowListSpec, bool, error)
+	Update(ctx context.Context, spec ImageAllowListSpec) error
 }
 
 type K8sAllowListStore struct {
@@ -167,7 +160,7 @@ type K8sAllowListStore struct {
 
 func NewK8sAllowListStore(client *k8sclient.Client, namespace, name string) *K8sAllowListStore {
 	if name == "" {
-		name = AllowListConfigMapName
+		name = AllowListObjectName
 	}
 	return &K8sAllowListStore{
 		client:    client,
@@ -177,55 +170,47 @@ func NewK8sAllowListStore(client *k8sclient.Client, namespace, name string) *K8s
 }
 
 func (s *K8sAllowListStore) path() string {
-	return "/api/v1/namespaces/" + url.PathEscape(s.namespace) + "/configmaps/" + url.PathEscape(s.name)
+	return "/apis/" + APIVersion + "/namespaces/" + url.PathEscape(s.namespace) + "/" + ImageAllowListResource + "/" + url.PathEscape(s.name)
 }
 
-func (s *K8sAllowListStore) Get(ctx context.Context) (map[string]string, bool, error) {
+func (s *K8sAllowListStore) Get(ctx context.Context) (ImageAllowListSpec, bool, error) {
 	body, status, err := s.client.Get(ctx, s.path())
 	if err != nil {
-		return nil, false, fmt.Errorf("get allowlist configmap %s/%s: %w", s.namespace, s.name, err)
+		return ImageAllowListSpec{}, false, fmt.Errorf("get allowlist imageallowlist %s/%s: %w", s.namespace, s.name, err)
 	}
 	if status == http.StatusNotFound {
-		return nil, false, nil
+		return ImageAllowListSpec{}, false, nil
 	}
 	if status != http.StatusOK {
-		return nil, false, fmt.Errorf("get allowlist configmap %s/%s: HTTP %d", s.namespace, s.name, status)
+		return ImageAllowListSpec{}, false, fmt.Errorf("get allowlist imageallowlist %s/%s: HTTP %d", s.namespace, s.name, status)
 	}
-	return decodeConfigMapData(s.namespace, s.name, body)
+	return decodeImageAllowListSpec(s.namespace, s.name, body)
 }
 
-func decodeConfigMapData(namespace, name string, body []byte) (map[string]string, bool, error) {
-	var cm struct {
-		Data map[string]string `json:"data"`
+func decodeImageAllowListSpec(namespace, name string, body []byte) (ImageAllowListSpec, bool, error) {
+	var obj ImageAllowList
+	if err := json.Unmarshal(body, &obj); err != nil {
+		return ImageAllowListSpec{}, false, fmt.Errorf("decode allowlist imageallowlist %s/%s: %w", namespace, name, err)
 	}
-	if err := json.Unmarshal(body, &cm); err != nil {
-		return nil, false, fmt.Errorf("decode allowlist configmap %s/%s: %w", namespace, name, err)
-	}
-	if cm.Data == nil {
-		cm.Data = make(map[string]string)
-	}
-	return cm.Data, true, nil
+	return obj.Spec, true, nil
 }
 
-func (s *K8sAllowListStore) Update(ctx context.Context, data map[string]string) error {
+func (s *K8sAllowListStore) Update(ctx context.Context, spec ImageAllowListSpec) error {
 	obj, err := s.getRawObject(ctx)
 	if err != nil {
 		return err
 	}
-	if data == nil {
-		data = map[string]string{}
-	}
-	obj["data"] = data
+	obj["spec"] = spec
 	raw, err := json.Marshal(obj)
 	if err != nil {
-		return fmt.Errorf("marshal allowlist configmap %s/%s: %w", s.namespace, s.name, err)
+		return fmt.Errorf("marshal allowlist imageallowlist %s/%s: %w", s.namespace, s.name, err)
 	}
 	status, err := s.client.Put(ctx, s.path(), raw)
 	if err != nil {
-		return fmt.Errorf("update allowlist configmap %s/%s: %w", s.namespace, s.name, err)
+		return fmt.Errorf("update allowlist imageallowlist %s/%s: %w", s.namespace, s.name, err)
 	}
 	if status < http.StatusOK || status >= http.StatusMultipleChoices {
-		return fmt.Errorf("update allowlist configmap %s/%s: HTTP %d", s.namespace, s.name, status)
+		return fmt.Errorf("update allowlist imageallowlist %s/%s: HTTP %d", s.namespace, s.name, status)
 	}
 	return nil
 }
@@ -233,14 +218,14 @@ func (s *K8sAllowListStore) Update(ctx context.Context, data map[string]string) 
 func (s *K8sAllowListStore) getRawObject(ctx context.Context) (map[string]any, error) {
 	body, status, err := s.client.Get(ctx, s.path())
 	if err != nil {
-		return nil, fmt.Errorf("get allowlist configmap %s/%s: %w", s.namespace, s.name, err)
+		return nil, fmt.Errorf("get allowlist imageallowlist %s/%s: %w", s.namespace, s.name, err)
 	}
 	if status != http.StatusOK {
-		return nil, fmt.Errorf("get allowlist configmap %s/%s: HTTP %d", s.namespace, s.name, status)
+		return nil, fmt.Errorf("get allowlist imageallowlist %s/%s: HTTP %d", s.namespace, s.name, status)
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, fmt.Errorf("decode allowlist configmap %s/%s: %w", s.namespace, s.name, err)
+		return nil, fmt.Errorf("decode allowlist imageallowlist %s/%s: %w", s.namespace, s.name, err)
 	}
 	return obj, nil
 }
@@ -391,20 +376,26 @@ func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verif
 	if err != nil {
 		return nil, err
 	}
-	currentData, found, err := v.cfg.AllowList.Get(ctx)
+	currentSpec, found, err := v.cfg.AllowList.Get(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
-		return nil, fmt.Errorf("allowlist configmap %q not found", AllowListConfigMapName)
+		return nil, fmt.Errorf("allowlist %q not found", AllowListObjectName)
 	}
-	desiredData := v.computeDesiredAllowList(ctx, currentData, pods, promotions)
-	if !maps.Equal(currentData, desiredData) {
-		if err := v.cfg.AllowList.Update(ctx, desiredData); err != nil {
+	desiredSpec := v.computeDesiredAllowList(ctx, currentSpec, pods, promotions)
+	if !equalAllowListSpec(currentSpec, desiredSpec) {
+		if err := v.cfg.AllowList.Update(ctx, desiredSpec); err != nil {
 			return nil, err
 		}
 	}
-	return scanPodsAgainstAllowList(pods, desiredData), nil
+	return scanPodsAgainstAllowList(pods, desiredSpec), nil
+}
+
+func equalAllowListSpec(a, b ImageAllowListSpec) bool {
+	return a.BaselineVersion == b.BaselineVersion &&
+		slices.Equal(a.Extra, b.Extra) &&
+		maps.EqualFunc(a.Components, b.Components, slices.Equal)
 }
 
 func (v *Verifier) listActivePods(ctx context.Context) ([]PodSummary, error) {
@@ -430,12 +421,12 @@ func isActivePod(p PodSummary) bool {
 
 func (v *Verifier) computeDesiredAllowList(
 	ctx context.Context,
-	currentData map[string]string,
+	current ImageAllowListSpec,
 	pods []PodSummary,
 	promotions []verifiedReleasePromotion,
-) map[string]string {
+) ImageAllowListSpec {
 	baselineVersion := cmp.Or(v.cfg.RunningVersion, "running")
-	allow, completeBaseline := v.buildBaseAllowMap(currentData, pods, baselineVersion)
+	allow, completeBaseline := v.buildBaseAllowMap(current, pods, baselineVersion)
 	for _, p := range promotions {
 		decision := v.cfg.PolicyGate.Evaluate(
 			ctx,
@@ -449,16 +440,16 @@ func (v *Verifier) computeDesiredAllowList(
 			MergeManifestDigests(allow, p.manifest, v.cfg.Render.NamespaceMap)
 		}
 	}
-	return serializeAllowListData(allow, baselineVersion, completeBaseline, currentData[allowListBaselineVersionKey], v.cfg.ExtraAllowedDigests)
+	return buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests)
 }
 
 func (v *Verifier) buildBaseAllowMap(
-	currentData map[string]string,
+	current ImageAllowListSpec,
 	pods []PodSummary,
 	baselineVersion string,
 ) (map[string][]string, bool) {
-	if currentData[allowListBaselineVersionKey] == baselineVersion {
-		return parseAllowMap(currentData), true
+	if current.BaselineVersion == baselineVersion {
+		return normalizeComponentDigests(current.Components), true
 	}
 	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.Render.NamespaceMap)
 }
@@ -495,66 +486,39 @@ func collectPodBaseline(allow map[string][]string, pod PodSummary) bool {
 	return allResolved
 }
 
-func parseAllowMap(data map[string]string) map[string][]string {
-	allow := make(map[string][]string)
-	for k, v := range data {
-		if strings.HasPrefix(k, "_") || k == allowListExtraKey {
-			continue
-		}
-		if digests := parseDigestList(v); len(digests) > 0 {
-			allow[k] = digests
-		}
-	}
-	return allow
-}
-
-func parseDigestList(raw string) []string {
-	var out []string
-	for _, field := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == '\n' || r == ',' || r == ' ' || r == '\t' || r == '\r'
-	}) {
-		if isValidDigest(field) {
-			out = addUniqueDigest(out, field)
+func normalizeComponentDigests(components map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(components))
+	for k, digests := range components {
+		if cleaned := normalizeExtraDigests(digests); len(cleaned) > 0 {
+			out[k] = cleaned
 		}
 	}
 	return out
 }
 
-func serializeAllowListData(
+func buildAllowListSpec(
 	allow map[string][]string,
 	baselineVersion string,
 	completeBaseline bool,
 	prevBaseline string,
 	extraDigests []string,
-) map[string]string {
-	out := make(map[string]string, len(allow)+3)
-	for k, digests := range allow {
-		if len(digests) > 0 {
-			out[k] = strings.Join(digests, "\n")
-		}
+) ImageAllowListSpec {
+	components := normalizeComponentDigests(allow)
+	if len(components) == 0 {
+		components = nil
 	}
-	writeBaselineKey(out, baselineVersion, completeBaseline, prevBaseline)
-	writeExtraKeys(out, extraDigests)
-	return out
+	return ImageAllowListSpec{
+		BaselineVersion: resolveBaselineVersion(baselineVersion, completeBaseline, prevBaseline),
+		Components:      components,
+		Extra:           normalizeExtraDigests(extraDigests),
+	}
 }
 
-func writeBaselineKey(out map[string]string, baselineVersion string, completeBaseline bool, prevBaseline string) {
+func resolveBaselineVersion(baselineVersion string, completeBaseline bool, prevBaseline string) string {
 	if completeBaseline {
-		out[allowListBaselineVersionKey] = baselineVersion
-		return
+		return baselineVersion
 	}
-	if prevBaseline != "" {
-		out[allowListBaselineVersionKey] = prevBaseline
-	}
-}
-
-func writeExtraKeys(out map[string]string, extraDigests []string) {
-	sorted := normalizeExtraDigests(extraDigests)
-	extraStr := strings.Join(sorted, "\n")
-	if extraStr != "" {
-		out[allowListExtraKey] = extraStr
-	}
-	out[allowListExtraHashKey] = string(release.DigestBytes([]byte(extraStr)))
+	return prevBaseline
 }
 
 func normalizeExtraDigests(digests []string) []string {
@@ -568,9 +532,9 @@ func normalizeExtraDigests(digests []string) []string {
 	return out
 }
 
-func scanPodsAgainstAllowList(pods []PodSummary, data map[string]string) []ObjectDiff {
-	allowSets := buildAllowSets(data)
-	extraSet := allowSets[allowListExtraKey]
+func scanPodsAgainstAllowList(pods []PodSummary, spec ImageAllowListSpec) []ObjectDiff {
+	allowSets := buildComponentAllowSets(spec.Components)
+	extraSet := toDigestSet(spec.Extra)
 	var drifted []ObjectDiff
 	for _, pod := range pods {
 		if od, ok := scanSinglePod(pod, allowSets, extraSet); ok {
@@ -580,20 +544,25 @@ func scanPodsAgainstAllowList(pods []PodSummary, data map[string]string) []Objec
 	return drifted
 }
 
-func buildAllowSets(data map[string]string) map[string]map[string]struct{} {
-	sets := make(map[string]map[string]struct{}, len(data))
-	for k, v := range data {
-		if strings.HasPrefix(k, "_") {
-			continue
-		}
-		digests := parseDigestList(v)
-		set := make(map[string]struct{}, len(digests))
-		for _, d := range digests {
-			set[d] = struct{}{}
-		}
-		sets[k] = set
+func buildComponentAllowSets(components map[string][]string) map[string]map[string]struct{} {
+	sets := make(map[string]map[string]struct{}, len(components))
+	for k, digests := range components {
+		sets[k] = toDigestSet(digests)
 	}
 	return sets
+}
+
+func toDigestSet(digests []string) map[string]struct{} {
+	if len(digests) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(digests))
+	for _, raw := range digests {
+		if d := strings.TrimSpace(raw); isValidDigest(d) {
+			set[d] = struct{}{}
+		}
+	}
+	return set
 }
 
 func scanSinglePod(
