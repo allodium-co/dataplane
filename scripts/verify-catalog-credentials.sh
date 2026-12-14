@@ -42,23 +42,113 @@ SECRET="polaris-catalog-credentials"
 # controlplane repo. The apiserver CIDRs are the kubernetes Endpoints'
 # addresses.
 LOCKDOWN="${LOCKDOWN:-0}"
-API_SERVER_SET=()
+API_SERVER_CIDRS=()
 if [ "$LOCKDOWN" = "1" ]; then
   NP_ENABLED=true
   MODE="NetworkPolicy ENFORCED (lockdown)"
-  i=0
   for ip in $(kubectl get endpoints kubernetes -n default -o jsonpath='{.subsets[*].addresses[*].ip}'); do
     case "$ip" in
-      *:*) API_SERVER_SET+=(--set "networkPolicy.apiServer.cidrs[$i]=$ip/128") ;;
-      *)   API_SERVER_SET+=(--set "networkPolicy.apiServer.cidrs[$i]=$ip/32") ;;
+      *:*) API_SERVER_CIDRS+=("$ip/128") ;;
+      *)   API_SERVER_CIDRS+=("$ip/32") ;;
     esac
-    i=$((i + 1))
   done
-  [ "$i" -gt 0 ] || { echo "no Kubernetes API server endpoints found" >&2; exit 1; }
+  [ "${#API_SERVER_CIDRS[@]}" -gt 0 ] || { echo "no Kubernetes API server endpoints found" >&2; exit 1; }
 else
   NP_ENABLED=false
   MODE="NetworkPolicy disabled (parity/auth only)"
 fi
+
+apply_perimeter_policies() {
+  local ip_blocks="" cidr
+  for cidr in "${API_SERVER_CIDRS[@]}"; do
+    ip_blocks="${ip_blocks}        - ipBlock:
+            cidr: ${cidr}
+"
+  done
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-egress-perimeter
+  namespace: ${NS}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress-perimeter
+  namespace: ${NS}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress-perimeter
+  namespace: ${NS}
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-polaris-bootstrap-apiserver-egress-perimeter
+  namespace: ${NS}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: polaris
+      app.kubernetes.io/component: bootstrap
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+${ip_blocks}      ports:
+        - protocol: TCP
+          port: 6443
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-init-secrets-apiserver-egress-perimeter
+  namespace: ${NS}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: allodium-init-secrets
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+${ip_blocks}      ports:
+        - protocol: TCP
+          port: 6443
+        - protocol: TCP
+          port: 443
+EOF
+}
 
 pass() { printf "  \033[32mPASS\033[0m  %s\n" "$*"; }
 fail() { printf "  \033[31mFAIL\033[0m  %s\n" "$*" >&2; FAILURES=$((FAILURES + 1)); }
@@ -145,6 +235,9 @@ EOF
 kubectl create secret generic object-store-credentials -n "$NS" \
   --from-literal=access-key=verify --from-literal=secret-key=verify \
   --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+if [ "$LOCKDOWN" = "1" ]; then
+  apply_perimeter_policies
+fi
 helm dependency build "$CHART" >/dev/null 2>&1 || true
 # catalogCredentials are forced empty (random) so we exercise the production path.
 # Spark is enabled on both sides of the umbrella guard so the Spark principal
@@ -157,24 +250,22 @@ helm upgrade --install "$REL" "$CHART" -n "$NS" \
   --set polaris.waitForPostgres.enabled=false \
   --set polaris.catalogCredentials.rootSecret= \
   --set networkPolicy.enabled=$NP_ENABLED \
-  ${API_SERVER_SET[@]+"${API_SERVER_SET[@]}"} \
   --timeout 5m --wait=false >/dev/null
 kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=polaris -n "$NS" --timeout=180s >/dev/null 2>&1 || true
 
 if [ "$LOCKDOWN" = "1" ]; then
   section "Lockdown: egress NetworkPolicies enforce the tenant-deploy path"
-  if kubectl get networkpolicy default-deny-egress -n "$NS" >/dev/null 2>&1; then
-    pass "default-deny-egress NetworkPolicy active (egress is actually locked down)"
+  if kubectl get networkpolicy default-deny-egress-perimeter -n "$NS" >/dev/null 2>&1; then
+    pass "default-deny-egress-perimeter NetworkPolicy active (egress is actually locked down)"
   else
-    fail "default-deny-egress NetworkPolicy MISSING — egress not locked down, this run proves nothing"
+    fail "default-deny-egress-perimeter NetworkPolicy MISSING — egress not locked down, this run proves nothing"
   fi
-  # This is the policy whose absence caused the silent bootstrap hang (af9z.28).
-  # If it is gone, the bootstrap credential PATCH below is blocked and the
-  # Trino/Spark credential checks fail — this assertion names the root cause.
-  if kubectl get networkpolicy allow-polaris-bootstrap-apiserver-egress -n "$NS" >/dev/null 2>&1; then
-    pass "allow-polaris-bootstrap-apiserver-egress NetworkPolicy present (af9z.28)"
+  # If this policy is missing, the bootstrap credential PATCH below is blocked
+  # and the Trino/Spark credential checks fail — this assertion names the root cause.
+  if kubectl get networkpolicy allow-polaris-bootstrap-apiserver-egress-perimeter -n "$NS" >/dev/null 2>&1; then
+    pass "allow-polaris-bootstrap-apiserver-egress-perimeter NetworkPolicy present"
   else
-    fail "allow-polaris-bootstrap-apiserver-egress NetworkPolicy MISSING — bootstrap credential write will be blocked (af9z.28)"
+    fail "allow-polaris-bootstrap-apiserver-egress-perimeter NetworkPolicy MISSING — bootstrap credential write will be blocked"
   fi
 fi
 

@@ -23,10 +23,6 @@
 {{- if not (and (regexMatch $durPattern $retireWait) (regexMatch "[1-9]" $retireWait)) -}}
 {{- fail (printf "allodium-dataplane-issuer: signingKey.rotation.retireWait %q must be a positive Go duration (e.g. 75m)." $retireWait) -}}
 {{- end -}}
-{{- $np := .Values.networkPolicy | default dict -}}
-{{- $api := $np.apiServer | default dict -}}
-{{- $apiCidrs := $api.cidrs | default list -}}
-{{- $apiPorts := $api.ports | default list -}}
 # Scheduled in-cluster signing key rotation. Runs `issuer rotate-key advance`
 # on a short tick (default every 10 minutes), advancing the state persisted in
 # Secret/issuer-signing-keys through publish -> wait -> switch -> wait -> retire
@@ -115,33 +111,4 @@ spec:
                           fieldRef:
                             apiVersion: v1
                             fieldPath: metadata.namespace
-{{- if and $np.enabled $apiCidrs }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-issuer-signing-key-rotate-api-server-egress
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/name: issuer-signing-key-rotate
-    app.kubernetes.io/component: signing-key-rotate
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: issuer-signing-key-rotate
-      app.kubernetes.io/component: signing-key-rotate
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range $apiCidrs }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $apiPorts }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-{{- end }}
 {{- end }}

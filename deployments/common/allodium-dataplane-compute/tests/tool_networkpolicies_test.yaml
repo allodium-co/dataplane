@@ -22,8 +22,8 @@ set: &base
   polaris.identitySync.principal.enabled: true
 tests:
   # A tool pod runs user code holding the user's identity: only the gateway
-  # may reach it, and it may reach only the ingress controller (the gateway's
-  # public address) and DNS.
+  # may reach it, and its pod-to-pod egress reaches only the ingress controller
+  # (the gateway's public address) and, with kernel identity, the issuer.
 
   - it: isolates tool session pods for both ingress and egress
     set: *base
@@ -60,7 +60,7 @@ tests:
                 - protocol: TCP
                   port: http
 
-  - it: lets a tool pod reach only the ingress controller on 443 and the cluster DNS pods
+  - it: lets a tool pod reach only the ingress controller on 443
     set: *base
     documentSelector:
       path: metadata.name
@@ -76,18 +76,6 @@ tests:
               ports:
                 - protocol: TCP
                   port: 443
-            - to:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: kube-system
-                  podSelector:
-                    matchLabels:
-                      k8s-app: kube-dns
-              ports:
-                - protocol: UDP
-                  port: 53
-                - protocol: TCP
-                  port: 53
 
   - it: follows the configured ingress controller namespace
     set:
@@ -103,60 +91,6 @@ tests:
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: kube-ingress
-
-  - it: resolves at the DNS pods #4 allows, for every DNS shape
-    # #4 and #16 share one template, so a tool pod can never resolve names
-    # somewhere the rest of the namespace cannot, nor the other way round.
-    set:
-      <<: *base
-      networkPolicy.dns.namespace: openshift-dns
-      networkPolicy.dns.podLabels:
-        - dns.operator.openshift.io/daemonset-dns: default
-        - k8s-app: node-local-dns
-      networkPolicy.dns.cidrs:
-        - 169.254.20.10/32
-      networkPolicy.dns.ports:
-        - 5353
-    documentSelector:
-      path: metadata.name
-      value: tool-session-isolation
-    asserts:
-      - equal:
-          path: spec.egress[1]
-          value:
-            to:
-              - namespaceSelector:
-                  matchLabels:
-                    kubernetes.io/metadata.name: openshift-dns
-                podSelector:
-                  matchLabels:
-                    dns.operator.openshift.io/daemonset-dns: default
-              - namespaceSelector:
-                  matchLabels:
-                    kubernetes.io/metadata.name: openshift-dns
-                podSelector:
-                  matchLabels:
-                    k8s-app: node-local-dns
-              - ipBlock:
-                  cidr: 169.254.20.10/32
-            ports:
-              - protocol: UDP
-                port: 5353
-              - protocol: TCP
-                port: 5353
-
-  - it: refuses an empty DNS pod label set with the lockdown off
-    # #16 renders without the lockdown, so the check must hold there too:
-    # an empty selector would open every pod in the DNS namespace to user
-    # code.
-    set:
-      <<: *base
-      networkPolicy.enabled: false
-      networkPolicy.dns.podLabels:
-        - {}
-    asserts:
-      - failedTemplate:
-          errorPattern: networkPolicy.dns.podLabels has an empty or non-map entry
 
   - it: keeps tool pods isolated with the lockdown off
     # The isolation is part of the gateway, not of the optional lockdown: a
@@ -209,7 +143,7 @@ tests:
                 - protocol: TCP
                   port: identity
 
-  - it: lets a tool pod reach only the ingress controller, the in-cluster issuer on 8443, and cluster DNS
+  - it: lets a tool pod reach only the ingress controller and the in-cluster issuer on 8443
     set:
       <<: *base
       allodium-agent.workspaceId: ws-acme
@@ -238,18 +172,6 @@ tests:
               ports:
                 - protocol: TCP
                   port: 8443
-            - to:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: kube-system
-                  podSelector:
-                    matchLabels:
-                      k8s-app: kube-dns
-              ports:
-                - protocol: UDP
-                  port: 53
-                - protocol: TCP
-                  port: 53
 
   - it: keeps the issuer egress with the lockdown off
     set:
@@ -385,21 +307,17 @@ tests:
             - to:
                 - podSelector: {}
 
-  - it: selects every pod only to deny, or to allow DNS
-    # A new catch-all allow would re-open tool pod egress. The only policies
-    # selecting every pod are the two default-denies and DNS (#4), which #16
-    # allows anyway.
+  - it: never selects every pod with an empty podSelector
+    # A catch-all allow would re-open tool pod egress. Perimeter default-deny
+    # and DNS policies are owned by Terraform, so every updater-owned policy
+    # selects specific pods.
     set:
       <<: *base
       networkPolicy.apiServer.cidrs:
         - 172.18.0.0/16
       networkPolicy.objectStore.cidrs:
         - 10.0.0.0/8
-    documentSelector:
-      path: spec.podSelector
-      value: {}
-      matchMany: true
     asserts:
-      - matchRegex:
-          path: metadata.name
-          pattern: ^(default-deny-egress|default-deny-ingress|allow-dns-egress)$
+      - notEqual:
+          path: spec.podSelector
+          value: {}

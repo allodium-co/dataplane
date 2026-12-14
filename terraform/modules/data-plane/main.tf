@@ -523,6 +523,16 @@ resource "helm_release" "pl_issuer" {
     kubernetes_role.issuer_valkey_init,
     kubernetes_role_binding.issuer_valkey_init,
     kubernetes_config_map.issuer_idp_mapping,
+    kubernetes_network_policy.issuer_default_deny_egress,
+    kubernetes_network_policy.issuer_default_deny_ingress,
+    kubernetes_network_policy.issuer_dns_egress,
+    kubernetes_network_policy.issuer_idp_egress,
+    kubernetes_network_policy.issuer_apiserver_egress,
+    kubernetes_network_policy.issuer_jwks_tls_init_apiserver_egress,
+    kubernetes_network_policy.issuer_valkey_init_apiserver_egress,
+    kubernetes_network_policy.issuer_signing_key_init_apiserver_egress,
+    kubernetes_network_policy.issuer_sa_init_apiserver_egress,
+    kubernetes_network_policy.issuer_signing_key_rotate_apiserver_egress,
   ]
 }
 
@@ -651,6 +661,8 @@ resource "helm_release" "pl_storage" {
     kubernetes_role_binding.postgres_role_secrets,
     kubernetes_role.postgres_role_secrets_mirror,
     kubernetes_role_binding.postgres_role_secrets_mirror,
+    kubernetes_network_policy.storage_query_log_reader_default_deny,
+    kubernetes_network_policy.storage_query_log_reader_dns_egress,
   ]
 }
 
@@ -1125,5 +1137,22 @@ resource "helm_release" "pl_compute" {
     kubernetes_resource_quota.spark_executors,
     kubernetes_manifest.spark_admission_policy,
     kubernetes_manifest.spark_admission_policy_binding,
+    kubernetes_network_policy.compute_default_deny_egress,
+    kubernetes_network_policy.compute_default_deny_ingress,
+    kubernetes_network_policy.compute_dns_egress,
+    kubernetes_network_policy.compute_agent_gateway_egress,
+    kubernetes_network_policy.compute_object_store_egress_polaris,
+    kubernetes_network_policy.compute_object_store_egress_trino,
+    kubernetes_network_policy.compute_object_store_egress_spark_driver,
+    kubernetes_network_policy.compute_object_store_egress_spark_executor,
+    kubernetes_network_policy.compute_object_store_egress_gateway,
+    kubernetes_network_policy.compute_agent_apiserver_egress,
+    kubernetes_network_policy.compute_polaris_bootstrap_apiserver_egress,
+    kubernetes_network_policy.compute_spark_driver_apiserver_egress,
+    kubernetes_network_policy.compute_gateway_apiserver_egress,
+    kubernetes_network_policy.compute_init_secrets_apiserver_egress,
+    kubernetes_network_policy.compute_polaris_schema_bootstrap_postgres_egress,
+    kubernetes_network_policy.compute_query_log_collector_egress,
+    kubernetes_network_policy.compute_query_log_collector_metrics_ingress,
   ]
 }

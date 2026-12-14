@@ -1,8 +1,7 @@
 suite: network policy
-templates:
-  - templates/networkpolicy.yaml
 tests:
   - it: protects a standalone install by default
+    template: templates/networkpolicy.yaml
     # Without a parent chart's policy this is the only thing selecting
     # Polaris for Ingress; with nothing selecting it, every pod in every
     # namespace could reach it.
@@ -11,6 +10,9 @@ tests:
           count: 1
       - isKind:
           of: NetworkPolicy
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
       - equal:
           path: spec.podSelector
           value:
@@ -23,6 +25,7 @@ tests:
             - Ingress
 
   - it: admits only same-namespace pods, on the API and management ports
+    template: templates/networkpolicy.yaml
     # No namespaceSelector: the control plane and the ingress controller
     # never reach Polaris.
     asserts:
@@ -38,6 +41,7 @@ tests:
                   port: 8182
 
   - it: follows the Service ports when they are overridden
+    template: templates/networkpolicy.yaml
     set:
       service.apiPort: 9181
       service.mgmtPort: 9182
@@ -51,8 +55,34 @@ tests:
               port: 9182
 
   - it: renders nothing when a parent chart owns the policy
+    template: templates/networkpolicy.yaml
     set:
       networkPolicy.enabled: false
     asserts:
       - hasDocuments:
           count: 0
+
+  - it: renders no Ingress across the chart
+    asserts:
+      - isKind:
+          of: Ingress
+        not: true
+
+  - it: renders no ipBlock and no kube-system peer in any NetworkPolicy
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notExists:
+          path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]

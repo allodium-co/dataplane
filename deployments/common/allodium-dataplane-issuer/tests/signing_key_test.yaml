@@ -1,6 +1,5 @@
 suite: allodium-dataplane-issuer signing key init and rotation
 templates:
-  - templates/signing-key-init-rbac.yaml
   - templates/signing-key-init-job.yaml
   - templates/signing-key-rotation-cronjob.yaml
   - templates/deployment.yaml
@@ -8,36 +7,6 @@ release:
   name: issuer
   namespace: tenant-a-issuer
 tests:
-  - it: renders temporary pre-install/pre-upgrade API egress NetworkPolicy for signing-key init when apiServer.cidrs is set
-    template: templates/signing-key-init-rbac.yaml
-    set:
-      networkPolicy:
-        apiServer:
-          cidrs:
-            - 10.0.0.10/32
-          ports:
-            - 6443
-    asserts:
-      - hasDocuments:
-          count: 1
-      - isKind:
-          of: NetworkPolicy
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: allow-issuer-signing-key-init-api-server-egress
-        documentIndex: 0
-      - equal:
-          path: metadata.annotations["helm.sh/hook-delete-policy"]
-          value: before-hook-creation,hook-succeeded
-        documentIndex: 0
-
-  - it: renders nothing from signing-key-init-rbac when apiServer.cidrs is empty
-    template: templates/signing-key-init-rbac.yaml
-    asserts:
-      - hasDocuments:
-          count: 0
-
   - it: renders pre-install/pre-upgrade signing-key init Job adopting legacy issuer-signing-key
     template: templates/signing-key-init-job.yaml
     asserts:
@@ -85,18 +54,11 @@ tests:
           path: spec.template.spec.serviceAccountName
           value: custom-key-init
 
-  - it: renders scheduled rotation CronJob with safe default timings and API-server egress
+  - it: renders scheduled rotation CronJob with safe default timings
     template: templates/signing-key-rotation-cronjob.yaml
-    set:
-      networkPolicy:
-        apiServer:
-          cidrs:
-            - 10.0.0.10/32
-          ports:
-            - 6443
     asserts:
       - hasDocuments:
-          count: 2
+          count: 1
       - isKind:
           of: CronJob
         documentIndex: 0
@@ -134,13 +96,6 @@ tests:
             - --retire-wait
             - 75m
         documentIndex: 0
-      - isKind:
-          of: NetworkPolicy
-        documentIndex: 1
-      - equal:
-          path: metadata.name
-          value: allow-issuer-signing-key-rotate-api-server-egress
-        documentIndex: 1
 
   - it: uses an overridden signingKey.rotatorServiceAccount on the rotation CronJob
     template: templates/signing-key-rotation-cronjob.yaml
@@ -160,9 +115,8 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: omits init Job, init NetworkPolicy, and CronJob when existingSecret is supplied
+  - it: omits init Job and CronJob when existingSecret is supplied
     templates:
-      - templates/signing-key-init-rbac.yaml
       - templates/signing-key-init-job.yaml
       - templates/signing-key-rotation-cronjob.yaml
     set:

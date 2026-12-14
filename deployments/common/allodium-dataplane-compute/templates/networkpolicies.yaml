@@ -1,27 +1,4 @@
 {{- /*
-One egress rule to the control plane's gRPC endpoint at
-networkPolicy.controlPlane: cidrs set renders ipBlocks (cross-cluster); cidrs
-empty renders a namespaceSelector on controlPlane.namespace (co-located
-harness). Used ONLY by #3 (allow-agent-gateway-egress); no compute verifier
-gets egress to the control plane.
-*/ -}}
-{{- define "allodium-dataplane-compute.controlPlaneEgress" -}}
-- to:
-    {{- with .Values.networkPolicy.controlPlane.cidrs }}
-    {{- range . }}
-    - ipBlock:
-        cidr: {{ . }}
-    {{- end }}
-    {{- else }}
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: {{ .Values.networkPolicy.controlPlane.namespace | default "ingress-nginx" }}
-    {{- end }}
-  ports:
-    - protocol: TCP
-      port: {{ .Values.networkPolicy.controlPlane.port | default 443 }}
-{{- end }}
-{{- /*
 One narrow cross-namespace egress rule to the in-cluster data-plane issuer's
 internal HTTPS JWKS endpoint (app.kubernetes.io/name: allodium-issuer, TCP
 8443) in networkPolicy.issuerNamespace. #9, #9b, #9c and #9d share it so every
@@ -40,72 +17,11 @@ compute verifier reaches the issuer and none reaches the control plane.
     - protocol: TCP
       port: 8443
 {{- end }}
-{{- /*
-One egress rule to the cluster DNS pods at networkPolicy.dns: a peer per
-podLabels entry, pairing the namespace with that label set in a single
-element so both are ANDed, plus an ipBlock per cidr, on UDP and TCP of each
-port. #4 and #16
-share it so no pod's DNS destination can differ from another's. An empty
-label set or port list would select the whole namespace or every port, so
-either fails the render instead.
-*/ -}}
-{{- define "allodium-dataplane-compute.dnsEgress" -}}
-{{- $dns := .Values.networkPolicy.dns | default dict -}}
-{{- $ns := required "allodium-dataplane-compute: networkPolicy.dns.namespace is required: the namespace the cluster DNS pods run in (kube-system on most clusters)." $dns.namespace -}}
-{{- if not (kindIs "slice" $dns.podLabels) -}}
-{{- fail "allodium-dataplane-compute: networkPolicy.dns.podLabels must be a list of label sets, one per kind of DNS pod, e.g. [{k8s-app: kube-dns}]." -}}
-{{- end -}}
-{{- if not $dns.podLabels -}}
-{{- fail "allodium-dataplane-compute: networkPolicy.dns.podLabels is empty, so DNS egress would name no DNS pod. Set it to the cluster DNS pods' label sets ([{k8s-app: kube-dns}] on most clusters)." -}}
-{{- end -}}
-{{- range $dns.podLabels -}}
-{{- if not (and (kindIs "map" .) .) -}}
-{{- fail (printf "allodium-dataplane-compute: networkPolicy.dns.podLabels has an empty or non-map entry, and an empty label set would let DNS egress reach every pod in %s. Give each entry the labels of one kind of DNS pod." $ns) -}}
-{{- end -}}
-{{- end -}}
-{{- if not $dns.ports -}}
-{{- fail "allodium-dataplane-compute: networkPolicy.dns.ports is empty, so DNS egress would allow every port. Set it to the DNS pods' own ports ([53] on most clusters)." -}}
-{{- end -}}
-- to:
-    {{- range $dns.podLabels }}
-    - namespaceSelector:
-        matchLabels:
-          kubernetes.io/metadata.name: {{ $ns }}
-      podSelector:
-        matchLabels:
-          {{- toYaml . | nindent 10 }}
-    {{- end }}
-    {{- range $dns.cidrs }}
-    - ipBlock:
-        cidr: {{ . }}
-    {{- end }}
-  ports:
-    {{- range $dns.ports }}
-    - protocol: UDP
-      port: {{ . }}
-    - protocol: TCP
-      port: {{ . }}
-    {{- end }}
-{{- end }}
-{{- /* Egress to the object store at networkPolicy.objectStore, shared by the
-       #5 policies. */ -}}
-{{- define "allodium-dataplane-compute.objectStoreEgress" -}}
-- to:
-    {{- range .Values.networkPolicy.objectStore.cidrs }}
-    - ipBlock:
-        cidr: {{ . }}
-    {{- end }}
-  ports:
-    {{- range .Values.networkPolicy.objectStore.ports }}
-    - protocol: TCP
-      port: {{ . }}
-    {{- end }}
-{{- end }}
 {{- /* "true" when the browser auth gateway renders (see _gateway.tpl). #2d,
-       #2e, #5b, #6b, #8c, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
+       #2e, #6b, #9c, #11, #13, #14, #15, #16 and #16b depend on it. */}}
 {{- $gateway := include "allodium-dataplane-compute.gateway.enabled" . }}
 {{- /* "true" when the query-log Collector and service render (see
-       _querylog.tpl). #2c, #2d, #17, #17b and #18 depend on it. */}}
+       _querylog.tpl). #2c, #2d, #17 and #18 depend on it. */}}
 {{- $queryLog := include "allodium-dataplane-compute.queryLog.enabled" . }}
 {{- /* "true" when the gateway serves query-history reads: the gateway and
        the query log both (see _querylog.tpl). #2d depends on it. */}}
@@ -114,10 +30,9 @@ either fails the render instead.
        the gateway rendering with gateway.rules.passwordSecret set. #2e and
        #19 depend on it. */}}
 {{- $rules := include "allodium-dataplane-compute.gateway.rules" . | fromYaml }}
-{{- $queryLogValues := .Values.queryLog | default dict }}
 {{- /* Where the ingress controller runs: the gateway's browser traffic's
-       only source (#6b) and a tool pod's only egress destination besides
-       DNS (#16). */}}
+       only source (#6b) and a tool pod's only pod-to-pod egress destination
+       besides the issuer (#16). */}}
 {{- $ingressNs := (.Values.networkPolicy.ingressController | default dict).namespace | default "ingress-nginx" }}
 {{- /* Must equal Envoy's listener port in gateway-deployment.yaml. */}}
 {{- $gatewayPort := 8080 }}
@@ -160,54 +75,12 @@ either fails the render instead.
 {{- $polarisApiPort := dig "service" "apiPort" 8181 $polaris | int }}
 {{- $polarisMgmtPort := dig "service" "mgmtPort" 8182 $polaris | int }}
 {{- if .Values.networkPolicy.enabled }}
-# Enforce the cp/dp boundary for this tenant namespace.
-# Applied automatically by 'make up-tenant' via the allodium-dataplane-compute umbrella chart.
-# Requires a CNI that enforces NetworkPolicy, including on traffic from a pod to
-# its own node's address. kind's default CNI, kindnet, fails open: a pod it has
-# not caught up with is not policed at all, and a pod's traffic to its own node,
-# where kind runs the API server and the kubelet, never is. So these policies
-# are not enforced on a kindnet cluster; verify them on a CNI that enforces
-# them.
+# Pod-to-pod NetworkPolicies owned by the updater for this tenant namespace.
+# Perimeter policies (default-deny, DNS, control plane, object store, API
+# server, and external scraper/exporter rules) are managed by Terraform.
+# Requires a CNI that enforces NetworkPolicy, including on traffic from a pod
+# to its own node's address.
 
-# 1. Default-deny all egress — baseline; specific rules below open only what's needed.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector: {}
-  policyTypes:
-    - Egress
----
-# 1b. Default-deny all ingress: every pod in the namespace is isolated and
-#     admits only what an allow policy names. The full ingress allowlist is
-#     the gateway's allow (#6b: the ingress controller, the agent on the
-#     tool session activity, and warehouse coordinators on the rule bundle),
-#     spark-connect-internal-port
-#     (#10), the Trino coordinator (#11) and worker (#11b) allows, the Spark
-#     executor same-namespace allow (#12), the gateway Valkey allow (#13), the
-#     Polaris server allow (#14), the agent's xDS allow (#15), the tool
-#     session allow (#16) and the agent's read of a tool pod's activity
-#     (#16b), the query-log Collector allow (#17), the query-log service
-#     allow (#18) and the NetworkPolicy canary's allow (#19). The Polaris
-#     subchart's own policy is off in this umbrella
-#     (polaris.networkPolicy.enabled); #14 replaces it. #6b, #13, #15, #16
-#     and #16b render only with the gateway, #17 and #18 only with the
-#     Collector, #19 only with the rules API. Any new pod that takes
-#     traffic from another pod needs its own allow, or this policy silently
-#     drops it.
-#     Kubelet probes and kubectl port-forward are not affected under Calico.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-ingress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector: {}
-  policyTypes:
-    - Ingress
----
 # 2. Allow intra-namespace egress so services in the same tenant can talk
 #    (Trino→Polaris, Agent→Spark, etc.). This also covers
 #    the auth gateway's calls to the warehouse coordinators, to its Valkey,
@@ -225,13 +98,16 @@ spec:
 #    #2e).
 #    Every pod but tool session pods (app: tool-session). They run user code
 #    under the user's identity and must not reach anything in this namespace
-#    directly; their egress is #16 alone. Policies are additive, so selecting
-#    them here would undo #16. NotIn also matches pods with no app label.
+#    directly; their pod-to-pod egress is #16 alone. Policies are additive, so
+#    selecting them here would undo #16. NotIn also matches pods with no app
+#    label.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-intra-tenant-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchExpressions:
@@ -254,6 +130,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-polaris-postgres-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -291,6 +169,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-query-log-postgres-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -327,6 +207,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-gateway-query-log-reader-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -365,6 +247,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-gateway-postgres-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -382,157 +266,6 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
-{{- end }}
----
-# 3. Allow the Agent to dial the control-plane Agent Gateway on gRPC. Since
-#    the agent always dials THROUGH the CP's gRPC ingress
-#    (controlPlaneUrl, e.g. agent-gateway.localhost:443) rather than
-#    the CP's Service DNS directly — there is no more direct-dial path.
-#    The destination shape is selected by networkPolicy.controlPlane.cidrs:
-#      - cidrs SET   → CROSS-CLUSTER (production): the CP runs in a separate cluster,
-#        so the agent dials an EXTERNAL endpoint (ingress / LB). Calico enforces
-#        egress against the post-DNAT endpoint, so allow the CP ingress/LB CIDR(s)
-#        (mirrors the apiserver rule below). An in-cluster namespace selector would
-#        match nothing off-cluster → default-deny would silently block the agent.
-#      - cidrs EMPTY → LOCAL co-located harness: the gRPC ingress hostname resolves
-#        (via a CoreDNS rewrite) to ingress-nginx-controller's Service —
-#        a namespace in the same kind cluster — so allow egress to THAT namespace
-#        (networkPolicy.controlPlane.namespace/port, default ingress-nginx:443),
-#        not to the control plane's own namespace (the old direct-dial
-#        destination is unreachable now and default-deny silently blocked it).
-#    Either way only the agent pod is opened, and only on the gateway port; all
-#    other control-plane destinations (Postgres, Keycloak internals) stay blocked.
-#    #9, #9b, #9c and #9d open this same destination to warehouse
-#    coordinators, Spark Connect drivers, the auth gateway and the Polaris
-#    server for the JWKS fetch.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-agent-gateway-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: allodium-agent
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.controlPlaneEgress" . | nindent 4 }}
----
-# 4. Allow every pod to resolve names, at the cluster DNS pods
-#    (networkPolicy.dns) and nowhere else. The peer is those pods, their
-#    namespace and pod labels ANDed in one element, not their namespace:
-#    the DNS port to the whole namespace would reach any pod in kube-system
-#    that listens on it. #16 gives tool session pods the same destination
-#    through the same template. On NodeLocal DNSCache pods send lookups to
-#    a per-node cache instead, which needs networkPolicy.dns.cidrs or its
-#    own podLabels entry, or every lookup is dropped.
-#    This limits where lookups go, not what they ask: the cluster resolver
-#    forwards names it can't answer upstream, so code in a pod can still
-#    encode data in the names it looks up. NetworkPolicy can't filter
-#    names; docs/TRUST-BOUNDARY.md says what remains.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-dns-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector: {}
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.dnsEgress" . | nindent 4 }}
-{{- with .Values.networkPolicy.objectStore.cidrs }}
----
-# 5. Allow the pods that read and write table data to reach the object store
-#    at networkPolicy.objectStore: the Polaris server, Trino warehouse pods,
-#    Spark Connect drivers and Spark executors, one policy each because a
-#    podSelector can't match all four. The agent and the bootstrap Jobs get
-#    nothing, and the gateway only while a retired Spark key is configured
-#    (#5b). NetworkPolicy is CIDR-only, so cidrs must cover what the S3
-#    endpoint's host resolves to.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-object-store-egress-polaris
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: {{ $polarisName }}
-      app.kubernetes.io/instance: {{ $.Release.Name }}
-      app.kubernetes.io/component: server
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-object-store-egress-trino
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app: trino-warehouse
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-object-store-egress-spark-driver
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app: spark-cluster
-    matchExpressions:
-      - key: cluster-id
-        operator: Exists
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-object-store-egress-spark-executor
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      spark-role: executor
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
-{{- if and $gateway (include "allodium-dataplane-compute.gateway.retiredSparkKey" $ | fromYaml).secretName }}
----
-# 5b. Allow the auth gateway to reach the object store at
-#     networkPolicy.objectStore, only while a retired Spark key is
-#     configured (gateway.retiredSparkKey). The verifier signs one bucket
-#     listing with that key to prove the object store refuses it before it
-#     accepts a row or column rule. Nothing else in the gateway talks to the
-#     store, so without a retired key the gateway gets no egress to it.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-object-store-egress-gateway
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-compute.gateway.labels" $ | nindent 6 }}
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-compute.objectStoreEgress" $ | nindent 4 }}
-{{- end }}
 {{- end }}
 {{- if $gateway }}
 ---
@@ -556,7 +289,7 @@ spec:
 #     served: each coordinator's OPA sidecar polls the access rules there.
 #     The endpoint also requires a projected token of the warehouse
 #     ServiceAccount, which only coordinators' OPA sidecars mount and the
-#     verifier checks by TokenReview (#8c), and this rule keeps every other
+#     verifier checks by TokenReview, and this rule keeps every other
 #     pod from even trying it. Workers enforce no rules and are not admitted,
 #     coordinators are admitted to no other gateway port, and no other
 #     source to this one. Coordinators' egress to it is intra-namespace (#2).
@@ -572,7 +305,7 @@ spec:
 #     request port, which only the ingress controller's namespace may, so
 #     admitting another source there lets that source set them.
 #     Rendered inside networkPolicy.enabled because it only compensates for
-#     default-deny-ingress (#1b). With the lockdown off nothing in this chart
+#     default-deny-ingress. With the lockdown off nothing in this chart
 #     selects the gateway, and it needs no allow: every request Envoy takes
 #     is authenticated by the verifier anyway, the activity port
 #     tells any pod only which tool sessions exist and when each was last
@@ -585,6 +318,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-gateway-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -615,194 +350,6 @@ spec:
         - protocol: TCP
           port: {{ $ruleBundlePort }}
 {{- end }}
-{{- with .Values.networkPolicy.apiServer.cidrs }}
----
-# 7. Allow the Agent to reach the Kubernetes API server. The agent's reconciler
-#    and usage reporter (billing) use namespace-scoped API access by design (T4).
-#    Calico evaluates egress against the post-DNAT apiserver endpoint, so the
-#    values list the endpoint's own addresses (the control-plane node in kind;
-#    the control-plane endpoint in production), not the service ClusterIP, and
-#    not a subnet around them: #8b opens the same CIDRs to tenant code.
-#    Cilium matches an ipBlock against a node's address, where a self-managed
-#    API server listens, only when its policy-cidr-match-mode includes nodes;
-#    without it Cilium sees the host identity and no NetworkPolicy rule can
-#    select it, so the module README makes that setting a prerequisite.
-#    Only the agent (#7), the Polaris bootstrap Job (#8), Spark Connect
-#    drivers (#8b) and, with it rendered, the auth gateway (#8c) get this —
-#    all other data-plane pods stay denied, where the CNI polices
-#    pod-to-own-node traffic (see the note at the top of this file).
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-agent-apiserver-egress
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: allodium-agent
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $.Values.networkPolicy.apiServer.ports }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
----
-# 8. Allow the Polaris bootstrap Job to reach the Kubernetes API server. The job
-#    generates the catalog service-principal credentials and PATCHes them into the
-#    shared credential Secret via the API server, so it needs the same scoped
-#    apiserver egress as the agent. Only the bootstrap pod is selected (by the
-#    component label) — the long-running Polaris server stays denied.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-polaris-bootstrap-apiserver-egress
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: polaris
-      app.kubernetes.io/component: bootstrap
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $.Values.networkPolicy.apiServer.ports }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
----
-# 8b. Allow Spark Connect DRIVERS to reach the Kubernetes API server. A driver
-#     runs in client mode against the in-cluster API server and creates,
-#     watches and deletes its own executor pods, so without this it never
-#     gets an executor where the CNI polices pod-to-own-node traffic.
-#     It widens nothing at the Kubernetes layer: what the driver may do there
-#     is decided by its Role (allodium-agent spark-rbac.yaml: pods only) and
-#     the Spark admission policy (spark-admission.yaml: executor-shaped pods
-#     only). This adds network reach for rights it already holds.
-#     Drivers are selected exactly as #9b and #10 select them (app:
-#     spark-cluster with a cluster-id), labels the agent sets on the driver
-#     Deployment. The admission policy admits only label keys starting with
-#     spark- on the pods a driver creates, so an executor, or any pod tenant
-#     code starts through the driver, can never carry app or cluster-id and
-#     cannot pose as a driver to get this rule. Keep the selector on
-#     non-spark- keys for that reason. That holds only while
-#     allodium-agent.compute.sparkAdmissionPolicy is enabled, as it is by
-#     default.
-#     Tenant code runs in the driver, so this rule hands it every address in
-#     networkPolicy.apiServer.cidrs on these ports: the CIDRs must be the API
-#     server endpoint's own addresses (/32, /128), not a node or VPC subnet,
-#     where anything else listening on those ports would become reachable.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-spark-driver-apiserver-egress
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      app: spark-cluster
-    matchExpressions:
-      - key: cluster-id
-        operator: Exists
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $.Values.networkPolicy.apiServer.ports }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-{{- if $gateway }}
----
-# 8c. Allow the auth GATEWAY to reach the Kubernetes API server. Its verifier
-#     identifies the warehouse coordinators' OPA sidecars that poll the rule
-#     bundle (#6b) by their projected ServiceAccount tokens, which only the
-#     API server can check, with a TokenReview per new token. Without this,
-#     where the CNI polices pod-to-own-node traffic, the review fails, the
-#     verifier answers 503, and warehouses refuse the queries they cannot
-#     check against current rules.
-#     The gateway's Valkey pods carry another component label and are not
-#     selected.
-#     It widens nothing else at the Kubernetes layer: the gateway's
-#     ClusterRole only creates TokenReviews (gateway-rbac.yaml), and only
-#     the verifier container holds the ServiceAccount's token. The rule
-#     covers the whole gateway pod, so Envoy shares the network reach, with
-#     no credential to use it.
-#     Same destination and ports as #7. Rendered only with the gateway.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-gateway-apiserver-egress
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-compute.gateway.labels" $ | nindent 6 }}
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $.Values.networkPolicy.apiServer.ports }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-{{- end }}
----
-# 8d. Temporary API-server egress for the pre-install/pre-upgrade create-if-absent
-#     Secret initializer hook Jobs (Polaris catalog credentials, Trino internal
-#     secret, gateway mask salt, gateway Valkey password and TLS). Runs at hook
-#     weight -15 so it is active before any init Job runs even on an upgrade
-#     where default-deny-egress is already in place, and is deleted automatically
-#     once the hook phase succeeds.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-init-secrets-apiserver-egress
-  namespace: {{ $.Release.Namespace }}
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-15"
-    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
-spec:
-  podSelector:
-    matchLabels:
-      app.kubernetes.io/name: allodium-init-secrets
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range . }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $.Values.networkPolicy.apiServer.ports }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-{{- end }}
 {{- /* Read the subchart value defensively: a disabled allodium-agent
        contributes no defaults, so any level of compute.jwt may be absent or
        null. */}}
@@ -825,6 +372,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-warehouse-jwks-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -851,6 +400,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-spark-driver-jwks-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -874,6 +425,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-gateway-jwks-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -899,6 +452,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-polaris-jwks-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -926,7 +481,7 @@ spec:
 #     Selects every agent-started Spark Connect driver (app: spark-cluster, with
 #     a cluster-id). Executors carry no agent labels and are not selected.
 #     Selecting the driver here isolates it for Ingress on its own, with or
-#     without default-deny-ingress (#1b), and no other allow selects it
+#     without default-deny-ingress, and no other allow selects it
 #     (the ingress controller reaches only the gateway, #6b), so this
 #     policy's same-namespace rule is the driver's only way in: ingress-nginx
 #     and other namespaces can't reach any driver port, 15003 included.
@@ -945,6 +500,8 @@ kind: NetworkPolicy
 metadata:
   name: spark-connect-internal-port
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -993,17 +550,19 @@ spec:
 #     DPoP-bound token sent as a plain bearer token, so the proof binding
 #     holds only if the gateway is the only client that can reach a
 #     coordinator. Selecting coordinators isolates them for Ingress on their
-#     own, with or without default-deny-ingress (#1b), so this policy is
+#     own, with or without default-deny-ingress, so this policy is
 #     their only way in.
 #     Without the gateway it renders only with the lockdown, where it
-#     compensates for #1b; with neither, no policy in this chart selects
-#     warehouse pods, and rendering it would newly isolate them for a tenant
-#     that manages its own policies.
+#     compensates for default-deny-ingress; with neither, no policy in this
+#     chart selects warehouse pods, and rendering it would newly isolate them
+#     for a tenant that manages its own policies.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-trino-coordinator-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1033,7 +592,7 @@ spec:
 #      gateway has no reason to reach them. Same cross-warehouse caveat as
 #      #11: any warehouse's pods are admitted, not only the worker's own.
 #      Rendered inside networkPolicy.enabled because it only compensates for
-#      default-deny-ingress (#1b). With the lockdown off nothing in this
+#      default-deny-ingress. With the lockdown off nothing in this
 #      chart selects workers, so coordinators reach them unhindered, and
 #      rendering it would newly isolate them for a tenant that manages its
 #      own policies. Unlike a coordinator, a worker is not a client entry
@@ -1043,6 +602,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-trino-worker-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1065,12 +626,11 @@ spec:
 #     override it. Executors serve the driver's RPC, each other's shuffle
 #     fetches, and the driver's fetch of large results through the block
 #     manager, all on ports the JVM assigns at runtime. default-deny-ingress
-#     (#1b) isolates executors and no other policy lets anything in. The
+#     isolates executors and no other policy lets anything in. The
 #     ports can't be listed, the same reason #10 leaves the driver's ports
 #     open, so every port is open here, to pods in this namespace only (the
 #     driver, other executors): the same pattern as #10. Other namespaces,
-#     ingress-nginx included, can't
-#     reach executors.
+#     ingress-nginx included, can't reach executors.
 #     Rendered inside networkPolicy.enabled for the same reason as #11b. Unlike
 #     the driver's 15003 (#10), no executor port sits in front of an auth
 #     check, so a tenant without the lockdown loses nothing without it.
@@ -1079,6 +639,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-spark-executor-intra-tenant-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1108,6 +670,8 @@ kind: NetworkPolicy
 metadata:
   name: gateway-valkey-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1155,7 +719,7 @@ spec:
 #         policy is enabled (allodium-agent.compute.sparkAdmissionPolicy),
 #         it keeps every pod a driver starts to spark- labels, so an
 #         executor can never carry app or cluster-id and pass for a driver
-#         here (#8b);
+#         here;
 #       - the agent (app.kubernetes.io/name: allodium-agent): its
 #         wait-for-catalog-credentials init container checks the Trino
 #         credential, and the Spark one while Spark is on, at the token
@@ -1185,6 +749,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-polaris-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1245,6 +811,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-agent-xds-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1278,15 +846,14 @@ spec:
 #         activity alone.
 #       - Egress: only to the ingress controller's namespace
 #         (networkPolicy.ingressController.namespace) on 443, the gateway's
-#         public address, and to the cluster DNS pods to resolve it, the
-#         same peer as #4 (networkPolicy.dns). When kernel identity is
-#         configured, also narrowly to the in-cluster data-plane issuer in
-#         networkPolicy.issuerNamespace (app.kubernetes.io/name:
-#         allodium-issuer, TCP 8443) for /oauth/token only, with no route to
-#         the control plane's realm and no direct path to the gateway,
-#         Polaris, coordinators, Valkey, xDS or other tool pods.
-#     Intra-tenant egress (#2) excludes tool pods, and the only other egress
-#     policy that selects them is DNS (#4), which this policy allows anyway.
+#         public address, and, when kernel identity is configured, narrowly to
+#         the in-cluster data-plane issuer in networkPolicy.issuerNamespace
+#         (app.kubernetes.io/name: allodium-issuer, TCP 8443) for /oauth/token
+#         only, with no route to the control plane's realm and no direct path
+#         to the gateway, Polaris, coordinators, Valkey, xDS or other tool
+#         pods. Cluster DNS egress is granted by the Terraform-owned perimeter
+#         policy.
+#     Intra-tenant egress (#2) excludes tool pods.
 #     Rendered whenever the gateway renders, regardless of
 #     networkPolicy.enabled, the same reasoning as #13 and #15: a tool pod
 #     is reached only through the gateway, so its isolation is part of the
@@ -1300,6 +867,8 @@ kind: NetworkPolicy
 metadata:
   name: tool-session-isolation
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1330,7 +899,6 @@ spec:
     {{- if $kernelIdentity }}
     {{- include "allodium-dataplane-compute.issuerJwksEgress" . | nindent 4 }}
     {{- end }}
-    {{- include "allodium-dataplane-compute.dnsEgress" . | nindent 4 }}
 ---
 # 16b. Admit the agent to tool session pods, on the container port named
 #      activity only. The agent stops a tool session left idle, and a
@@ -1354,6 +922,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-agent-tool-activity
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1370,24 +940,19 @@ spec:
           port: activity
 {{- end }}
 {{- if $queryLog }}
-{{- /* Must equal the receiver's and the telemetry's ports in _querylog.tpl,
-       and the service's port in query-log-service.yaml. */}}
+{{- /* Must equal the receiver's port in _querylog.tpl, and the service's
+       port in query-log-service.yaml. */}}
 {{- $queryLogEventsPort := 8088 }}
-{{- $queryLogMetricsPort := 8888 }}
 {{- $queryLogServicePort := 4318 }}
-{{- $scrapers := ($queryLogValues.collector | default dict).metrics | default dict }}
 ---
 # 17. Admit only warehouse COORDINATORS to the query-log Collector, on its
 #     event port. The coordinator is the Trino node that finishes a query and
 #     posts its query-completed event; workers never post. The receiver takes
 #     unauthenticated POSTs, so any pod that could reach it could forge audit
 #     records or flood it until real ones are refused.
-#     With queryLog.collector.metrics.allowFromNamespaces set, pods in those
-#     namespaces may also scrape the Collector's own metrics, on the metrics
-#     port only, never the event port.
 #     Nothing else: not workers, the agent, Spark, tool pods, the gateway,
-#     Polaris, ingress-nginx or other namespaces. The health port is for the
-#     kubelet.
+#     Polaris, ingress-nginx or other namespaces. External metrics-scraper
+#     ingress is managed by Terraform; the health port is for the kubelet.
 #     Rendered whenever the Collector renders, regardless of
 #     networkPolicy.enabled, the same reasoning as #13: it protects the
 #     integrity of the audit record, not the optional namespace lockdown.
@@ -1399,6 +964,8 @@ kind: NetworkPolicy
 metadata:
   name: query-log-collector-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1414,59 +981,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $queryLogEventsPort }}
-    {{- with $scrapers.allowFromNamespaces }}
-    - from:
-        - namespaceSelector:
-            matchExpressions:
-              - key: kubernetes.io/metadata.name
-                operator: In
-                values:
-                  {{- toYaml . | nindent 18 }}
-      ports:
-        - protocol: TCP
-          port: {{ $queryLogMetricsPort }}
-    {{- end }}
-{{- with ($queryLogValues.networkPolicy | default dict).extraEgress }}
-{{- if $.Values.networkPolicy.enabled }}
----
-# 17b. Allow the query-log Collector to reach its extra exporters'
-#      destinations (queryLog.networkPolicy.extraEgress), on the listed TCP
-#      ports. Rendered only when that list is set: by default the Collector
-#      sends nothing out of the namespace. Its exports to the query-log
-#      service stay in this namespace and are covered by #2; DNS is #4.
-#      Only the Collector is selected; the destinations hold what the
-#      customer chose to send them, so no other pod gets them.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-query-log-collector-egress
-  namespace: {{ $.Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-compute.queryLog.labels" $ | nindent 6 }}
-  policyTypes:
-    - Egress
-  egress:
-    {{- range . }}
-    {{- /* An empty list in a NetworkPolicy rule means every address or
-           every port, so an entry missing either fails the render. */}}
-    {{- if or (empty .cidrs) (empty .ports) }}
-    {{- fail "queryLog.networkPolicy.extraEgress: every entry needs at least one CIDR in cidrs and one port in ports; an empty list would open egress to every address or every port" }}
-    {{- end }}
-    - to:
-        {{- range .cidrs }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range .ports }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-    {{- end }}
-{{- end }}
-{{- end }}
 ---
 # 18. Admit only the query-log Collector to the query-log service, on its
 #     OTLP/HTTP port. The service inserts every record it receives into the
@@ -1487,6 +1001,8 @@ kind: NetworkPolicy
 metadata:
   name: query-log-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -1516,11 +1032,11 @@ spec:
 #     #14 and must not: admitting it there would turn the check green on
 #     every cluster.
 #     The probe answers only whether the canary got through, nothing
-#     secret: this rule exists so that default-deny-ingress (#1b) does not
+#     secret: this rule exists so that default-deny-ingress does not
 #     drop the verifier's probes, and admits nobody else because nobody
 #     else asks. The gateway's egress to it is intra-namespace (#2).
 #     Rendered inside networkPolicy.enabled because it only compensates for
-#     default-deny-ingress (#1b), like #6b: with the lockdown off nothing in
+#     default-deny-ingress, like #6b: with the lockdown off nothing in
 #     this chart selects the canary, and the gateway reaches it unhindered.
 #     Rendered only with the rules API, the canary's one consumer.
 apiVersion: networking.k8s.io/v1
@@ -1528,6 +1044,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-netpol-canary-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:

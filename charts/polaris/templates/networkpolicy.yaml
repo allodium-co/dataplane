@@ -13,6 +13,7 @@ metadata:
   name: {{ include "polaris.fullname" . }}-allow-ingress
   labels:
     {{- include "polaris.labels" . | nindent 4 }}
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:

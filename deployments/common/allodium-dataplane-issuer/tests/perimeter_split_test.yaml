@@ -1,0 +1,87 @@
+suite: allodium-dataplane-issuer perimeter split
+release:
+  name: allodium-dataplane-issuer
+  namespace: tenant-a-issuer
+tests:
+  - it: renders no Ingress with default values
+    asserts:
+      - isKind:
+          of: Ingress
+        not: true
+
+  - it: renders only updater-owned pod-to-pod NetworkPolicies with default values
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notExists:
+          path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+
+  - it: renders no Ingress with ci/render-values.yaml
+    values:
+      - ../ci/render-values.yaml
+    asserts:
+      - isKind:
+          of: Ingress
+        not: true
+
+  - it: renders only updater-owned pod-to-pod NetworkPolicies with ci/render-values.yaml
+    values:
+      - ../ci/render-values.yaml
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notExists:
+          path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+
+  - it: renders no Ingress with ci/idp-values.yaml
+    values:
+      - ../ci/idp-values.yaml
+    asserts:
+      - isKind:
+          of: Ingress
+        not: true
+
+  - it: renders only updater-owned pod-to-pod NetworkPolicies with ci/idp-values.yaml
+    values:
+      - ../ci/idp-values.yaml
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notExists:
+          path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]

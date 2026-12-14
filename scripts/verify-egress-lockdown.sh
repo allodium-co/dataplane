@@ -339,18 +339,23 @@ release_renders() {
 }
 
 # apiserver_policy_missing <policy> — report an apiserver-egress policy absent
-# from the compute namespace: a failure wherever the chart rendered it, so a
-# deleted policy cannot pass, and a skip where the release renders none.
+# from the compute namespace: a failure whenever Terraform's perimeter policies
+# are active or the chart rendered it, so a deleted policy cannot pass, and a
+# skip only on legacy installs that render none.
 apiserver_policy_missing() {
   local np="$1"
   case "${REQUIRE_APISERVER_POLICIES:-}" in
     1)
-      fail "no $np NetworkPolicy in $COMPUTE_NS, and REQUIRE_APISERVER_POLICIES=1 requires it (the chart renders it whenever networkPolicy.apiServer.cidrs is set, which the customer module always does)"
+      fail "no ${np}-perimeter or $np NetworkPolicy in $COMPUTE_NS, and REQUIRE_APISERVER_POLICIES=1 requires it"
       return ;;
     0)
       echo "  (skip — no $np policy in $COMPUTE_NS; REQUIRE_APISERVER_POLICIES=0)"
       return ;;
   esac
+  if kubectl get networkpolicy default-deny-egress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1; then
+    fail "no ${np}-perimeter NetworkPolicy in $COMPUTE_NS, but default-deny-egress-perimeter is active (Terraform perimeter always provisions it) — the live policy is missing"
+    return
+  fi
   local rc=0
   release_renders "$np" || rc=$?
   if [ "$rc" = 2 ]; then
@@ -430,11 +435,13 @@ fi
 # networkPolicy.apiServer.cidrs is set; whether a missing one fails is decided
 # at evaluation (apiserver_policy_missing).
 AGENT_APISERVER_NP=0
-if kubectl get networkpolicy allow-agent-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+if kubectl get networkpolicy allow-agent-apiserver-egress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1 \
+  || kubectl get networkpolicy allow-agent-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
   AGENT_APISERVER_NP=1
 fi
 DRIVER_APISERVER_NP=0
-if kubectl get networkpolicy allow-spark-driver-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+if kubectl get networkpolicy allow-spark-driver-apiserver-egress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1 \
+  || kubectl get networkpolicy allow-spark-driver-apiserver-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
   DRIVER_APISERVER_NP=1
 fi
 
@@ -537,29 +544,35 @@ if [ -n "$UPDATER_NS" ] && kubectl get namespace "$UPDATER_NS" >/dev/null 2>&1; 
   pass "updater namespace found: $UPDATER_NS"
 fi
 
-# Control-plane egress target from allow-agent-gateway-egress: only the agent
-# may reach it; no compute pod and not the query-log reader may.
+# Control-plane egress target from allow-agent-gateway-egress(-perimeter): only
+# the agent may reach it; no compute pod and not the query-log reader may.
 CP_HOST=""
 CP_PORT=""
 CP_IS_CIDR=0
-if kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
-  cp_port=$(kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" \
+AGENT_GW_NP=""
+if kubectl get networkpolicy allow-agent-gateway-egress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  AGENT_GW_NP="allow-agent-gateway-egress-perimeter"
+elif kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" >/dev/null 2>&1; then
+  AGENT_GW_NP="allow-agent-gateway-egress"
+fi
+if [ -n "$AGENT_GW_NP" ]; then
+  cp_port=$(kubectl get networkpolicy "$AGENT_GW_NP" -n "$COMPUTE_NS" \
     -o jsonpath='{.spec.egress[0].ports[0].port}' 2>/dev/null || true)
-  cp_cidr=$(kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" \
+  cp_cidr=$(kubectl get networkpolicy "$AGENT_GW_NP" -n "$COMPUTE_NS" \
     -o jsonpath='{range .spec.egress[0].to[*]}{.ipBlock.cidr}{"\n"}{end}' 2>/dev/null \
     | awk '$0 != "" && $0 !~ /:/ { sub("/[0-9]+$", ""); print; exit }' || true)
   if [ -n "$cp_cidr" ] && [ -n "$cp_port" ]; then
     CP_HOST="$cp_cidr"
     CP_PORT="$cp_port"
     CP_IS_CIDR=1
-    pass "control-plane egress target from allow-agent-gateway-egress: ${CP_HOST}:${CP_PORT} (CIDR)"
+    pass "control-plane egress target from ${AGENT_GW_NP}: ${CP_HOST}:${CP_PORT} (CIDR)"
   else
-    cp_ns=$(kubectl get networkpolicy allow-agent-gateway-egress -n "$COMPUTE_NS" \
+    cp_ns=$(kubectl get networkpolicy "$AGENT_GW_NP" -n "$COMPUTE_NS" \
       -o jsonpath='{.spec.egress[0].to[0].namespaceSelector.matchLabels.kubernetes\.io/metadata\.name}' 2>/dev/null || true)
     if [ -n "$cp_ns" ] && [ -n "$cp_port" ] && kubectl get service ingress-nginx-controller -n "$cp_ns" >/dev/null 2>&1; then
       CP_HOST="ingress-nginx-controller.${cp_ns}.svc.cluster.local"
       CP_PORT="$cp_port"
-      pass "control-plane egress target from allow-agent-gateway-egress: ${CP_HOST}:${CP_PORT} (in-cluster)"
+      pass "control-plane egress target from ${AGENT_GW_NP}: ${CP_HOST}:${CP_PORT} (in-cluster)"
     fi
   fi
 fi
