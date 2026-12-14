@@ -1,0 +1,149 @@
+# Enforcing admission fence for the release applier ServiceAccount across this
+# install's platform namespaces. Restricts writes to updater-owned or
+# install-Helm-owned objects, keeps Services ClusterIP-only without external
+# endpoints, pins every workload image to an allow-listed lowercase sha256
+# digest, and composes the shared pod-spec fence CEL library.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ${policy_name}
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: lakehouse.allodium.dev/v1alpha1
+    kind: ImageAllowList
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        resources: ["deployments", "statefulsets", "daemonsets"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      - apiGroups: ["batch"]
+        apiVersions: ["v1"]
+        resources: ["jobs", "cronjobs"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: ["services", "configmaps", "persistentvolumeclaims"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      - apiGroups: ["policy"]
+        apiVersions: ["v1"]
+        resources: ["poddisruptionbudgets"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: ["v1"]
+        resources: ["networkpolicies"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+  matchConditions:
+    - name: release-applier-service-account
+      expression: request.userInfo.username == '${applier_username}'
+  variables:
+    - name: objNamespace
+      expression: >-
+        request.operation == 'DELETE'
+          ? (has(oldObject.metadata) && has(oldObject.metadata.namespace) && oldObject.metadata.namespace != ''
+              ? oldObject.metadata.namespace
+              : (has(request.namespace) ? request.namespace : ''))
+          : (has(object.metadata) && has(object.metadata.namespace) && object.metadata.namespace != ''
+              ? object.metadata.namespace
+              : (has(request.namespace) ? request.namespace : ''))
+    - name: isCronJob
+      expression: request.kind.group == 'batch' && request.kind.kind == 'CronJob'
+    - name: isTemplateWorkload
+      expression: >-
+        (request.kind.group == 'apps' && request.kind.kind in ['Deployment', 'StatefulSet', 'DaemonSet']) ||
+        (request.kind.group == 'batch' && request.kind.kind == 'Job')
+    - name: isWorkloadKind
+      expression: variables.isTemplateWorkload || variables.isCronJob
+    - name: isService
+      expression: request.kind.group == '' && request.kind.kind == 'Service'
+    - name: checkPodSpec
+      expression: request.operation in ['CREATE', 'UPDATE'] && variables.isWorkloadKind
+    - name: checkService
+      expression: request.operation in ['CREATE', 'UPDATE'] && variables.isService
+    - name: podTemplate
+      expression: >-
+        variables.isCronJob ? object.spec.jobTemplate.spec.template : object.spec.template
+    - name: podSpec
+      expression: variables.podTemplate.spec
+    - name: podLabels
+      expression: >-
+        has(variables.podTemplate.metadata) && has(variables.podTemplate.metadata.labels)
+          ? variables.podTemplate.metadata.labels
+          : {}
+    - name: podComponent
+      expression: >-
+        'app.kubernetes.io/component' in variables.podLabels && variables.podLabels['app.kubernetes.io/component'] != ''
+          ? variables.podLabels['app.kubernetes.io/component']
+          : ('app.kubernetes.io/name' in variables.podLabels && variables.podLabels['app.kubernetes.io/name'] != ''
+              ? variables.podLabels['app.kubernetes.io/name']
+              : ('spark-role' in variables.podLabels && variables.podLabels['spark-role'] != ''
+                  ? variables.podLabels['spark-role']
+                  : 'default'))
+    - name: allowKey
+      expression: variables.objNamespace + '__' + variables.podComponent
+    - name: componentAllowList
+      expression: >-
+        has(params.spec) && has(params.spec.components) && variables.allowKey in params.spec.components
+          ? params.spec.components[variables.allowKey]
+          : []
+    - name: extraAllowList
+      expression: >-
+        has(params.spec) && has(params.spec.extra)
+          ? params.spec.extra
+          : []
+    - name: newHasOwnerLabel
+      expression: >-
+        has(object.metadata) &&
+        has(object.metadata.labels) &&
+        'allodium.io/owner' in object.metadata.labels &&
+        object.metadata.labels['allodium.io/owner'] == 'updater'
+    - name: oldHasOwnerLabel
+      expression: >-
+        has(oldObject.metadata) &&
+        has(oldObject.metadata.labels) &&
+        'allodium.io/owner' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['allodium.io/owner'] == 'updater'
+    - name: oldIsInstallHelmOwned
+      expression: >-
+        has(oldObject.metadata) &&
+        has(oldObject.metadata.annotations) &&
+        'meta.helm.sh/release-name' in oldObject.metadata.annotations &&
+        'meta.helm.sh/release-namespace' in oldObject.metadata.annotations &&
+        oldObject.metadata.annotations['meta.helm.sh/release-namespace'] == variables.objNamespace &&
+        (
+          (variables.objNamespace == '${issuer_namespace}' && oldObject.metadata.annotations['meta.helm.sh/release-name'] == '${issuer_release_name}') ||
+          (variables.objNamespace == '${storage_namespace}' && oldObject.metadata.annotations['meta.helm.sh/release-name'] == '${storage_release_name}') ||
+          (variables.objNamespace == '${compute_namespace}' && oldObject.metadata.annotations['meta.helm.sh/release-name'] == '${compute_release_name}')
+        )
+  validations:
+    - expression: >-
+        !(request.operation in ['CREATE', 'UPDATE']) || variables.newHasOwnerLabel
+      message: Objects written by the release applier must carry the label allodium.io/owner=updater.
+    - expression: >-
+        !(request.operation in ['UPDATE', 'DELETE']) || variables.oldHasOwnerLabel || variables.oldIsInstallHelmOwned
+      message: The release applier may modify or delete only updater-owned objects (allodium.io/owner=updater) or Helm-owned objects of this install's releases.
+    - expression: >-
+        !variables.checkService || !has(object.spec) || !has(object.spec.type) || object.spec.type == '' || object.spec.type == 'ClusterIP'
+      message: Services written by the release applier must be of type ClusterIP.
+    - expression: >-
+        !variables.checkService || !has(object.spec) || !has(object.spec.externalIPs) || size(object.spec.externalIPs) == 0
+      message: Services written by the release applier may not set externalIPs.
+    - expression: >-
+        !variables.checkService || !has(object.spec) || !has(object.spec.externalName) || object.spec.externalName == ''
+      message: Services written by the release applier may not set externalName.
+    - expression: >-
+        !variables.checkPodSpec ||
+        (size(variables.allContainers) > 0 &&
+         variables.allContainers.all(c,
+           has(c.image) && c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$')))
+      message: All container, initContainer, and ephemeralContainer images in applier workloads must be pinned by a lowercase sha256 digest (@sha256:<64 hex>).
+    - expression: >-
+        !variables.checkPodSpec ||
+        (size(variables.allContainers) > 0 &&
+         variables.allContainers.all(c,
+           has(c.image) &&
+           c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
+           (c.image.split('@')[1] in variables.componentAllowList ||
+            c.image.split('@')[1] in variables.extraAllowList)))
+      message: Container image digest is not in the release verifier allow-list for this namespace and component.

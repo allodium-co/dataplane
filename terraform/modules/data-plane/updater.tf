@@ -29,10 +29,11 @@ locals {
     ]
   ])
 
-  updater_image_digests_policy_base = yamldecode(file("${path.module}/files/updater-image-digests-policy.yaml"))
-  updater_image_digests_policy_name = "allodium-updater-image-digests.${kubernetes_namespace.pl_updater.metadata[0].name}"
-  updater_self_digest_policy_name   = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
-  updater_allowlist_name            = "image-digest-allowlist"
+  updater_image_digests_policy_base    = yamldecode(file("${path.module}/files/updater-image-digests-policy.yaml"))
+  updater_image_digests_policy_name    = "allodium-updater-image-digests.${kubernetes_namespace.pl_updater.metadata[0].name}"
+  updater_self_digest_policy_name      = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
+  updater_allowlist_name               = "image-digest-allowlist"
+  updater_applier_service_account_name = "release-applier"
 }
 
 resource "kubernetes_namespace" "pl_updater" {

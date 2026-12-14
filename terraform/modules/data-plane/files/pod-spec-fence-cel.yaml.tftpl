@@ -1,0 +1,121 @@
+# Shared CEL variables and validations enforcing pod-spec security boundaries:
+# issuer signing-key Secret image and command binding, privileged ServiceAccount
+# image binding, ServiceAccount field consistency, and projected token audience
+# allow-listing.
+#
+# Host policies must define these variables before appending this library:
+#   - variables.checkPodSpec (bool)
+#   - variables.objNamespace (string)
+#   - variables.podSpec (map)
+#   - variables.podLabels (map)
+variables:
+  - name: allContainers
+    expression: >-
+      (has(variables.podSpec.containers) ? variables.podSpec.containers : []) +
+      (has(variables.podSpec.initContainers) ? variables.podSpec.initContainers : []) +
+      (has(variables.podSpec.ephemeralContainers) ? variables.podSpec.ephemeralContainers : [])
+  - name: signingKeySecrets
+    expression: >-
+      ${signing_key_secrets_cel}
+  - name: issuerAllowList
+    expression: >-
+      has(params.spec) && has(params.spec.components) && '${issuer_namespace}__issuer' in params.spec.components
+        ? params.spec.components['${issuer_namespace}__issuer']
+        : []
+  - name: takesSigningKey
+    expression: >-
+      variables.objNamespace == '${issuer_namespace}' && (
+        (has(variables.podSpec.volumes) && variables.podSpec.volumes.exists(v,
+          (has(v.secret) && has(v.secret.secretName) && v.secret.secretName in variables.signingKeySecrets) ||
+          (has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
+            has(s.secret) && has(s.secret.name) && s.secret.name in variables.signingKeySecrets)))) ||
+        variables.allContainers.exists(c,
+          (has(c.env) && c.env.exists(e,
+            has(e.valueFrom) && has(e.valueFrom.secretKeyRef) && has(e.valueFrom.secretKeyRef.name) &&
+            e.valueFrom.secretKeyRef.name in variables.signingKeySecrets)) ||
+          (has(c.envFrom) && c.envFrom.exists(ef,
+            has(ef.secretRef) && has(ef.secretRef.name) &&
+            ef.secretRef.name in variables.signingKeySecrets))) ||
+        (has(variables.podSpec.imagePullSecrets) && variables.podSpec.imagePullSecrets.exists(ips,
+          has(ips.name) && ips.name in variables.signingKeySecrets))
+      )
+  - name: privilegedServiceAccounts
+    expression: >-
+      ${privileged_sa_cel_map}
+  - name: podServiceAccountName
+    expression: >-
+      has(variables.podSpec.serviceAccountName) && variables.podSpec.serviceAccountName != ''
+        ? variables.podSpec.serviceAccountName
+        : (has(variables.podSpec.serviceAccount) && variables.podSpec.serviceAccount != ''
+            ? variables.podSpec.serviceAccount
+            : '')
+  - name: podServiceAccountKey
+    expression: >-
+      variables.podServiceAccountName != ''
+        ? variables.objNamespace + '/' + variables.podServiceAccountName
+        : ''
+  - name: isPrivilegedSA
+    expression: >-
+      variables.podServiceAccountKey in variables.privilegedServiceAccounts
+  - name: privilegedSAAllowKey
+    expression: >-
+      variables.isPrivilegedSA
+        ? variables.privilegedServiceAccounts[variables.podServiceAccountKey]
+        : ''
+  - name: privilegedSAAllowList
+    expression: >-
+      variables.isPrivilegedSA && has(params.spec) && has(params.spec.components) && variables.privilegedSAAllowKey in params.spec.components
+        ? params.spec.components[variables.privilegedSAAllowKey]
+        : []
+  - name: allowedTokenAudiences
+    expression: >-
+      ${allowed_token_audiences_cel}
+validations:
+  - expression: >-
+      !variables.checkPodSpec ||
+      !has(variables.podSpec.serviceAccountName) ||
+      variables.podSpec.serviceAccountName == '' ||
+      !has(variables.podSpec.serviceAccount) ||
+      variables.podSpec.serviceAccount == '' ||
+      variables.podSpec.serviceAccountName == variables.podSpec.serviceAccount
+    message: Pod spec serviceAccountName and deprecated serviceAccount must match when both are set.
+  # Checks issuerAllowList only (never extraAllowList) so extra digests cannot
+  # mount or read the issuer signing-key Secret.
+  - expression: >-
+      !variables.checkPodSpec ||
+      !variables.takesSigningKey ||
+      (size(variables.allContainers) > 0 &&
+       variables.allContainers.all(c,
+         has(c.image) &&
+         c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
+         c.image.split('@')[1] in variables.issuerAllowList))
+    message: Pods taking the issuer signing-key Secret must run only allow-listed issuer image digests in every container.
+  - expression: >-
+      !variables.checkPodSpec ||
+      !variables.takesSigningKey ||
+      variables.allContainers.all(c, !has(c.command) || size(c.command) == 0)
+    message: Containers in pods taking the issuer signing-key Secret may not override command.
+  # Applies regardless of automountServiceAccountToken and checks
+  # privilegedSAAllowList only (never extraAllowList) so privileged platform
+  # identities remain bound strictly to their own allow-listed component images.
+  - expression: >-
+      !variables.checkPodSpec ||
+      !variables.isPrivilegedSA ||
+      (size(variables.allContainers) > 0 &&
+       variables.allContainers.all(c,
+         has(c.image) &&
+         c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
+         c.image.split('@')[1] in variables.privilegedSAAllowList))
+    message: Pods running under a privileged platform ServiceAccount must run only image digests allow-listed for that ServiceAccount's component.
+  - expression: >-
+      !variables.checkPodSpec ||
+      !has(variables.podSpec.volumes) ||
+      variables.podSpec.volumes.all(v,
+        !has(v.projected) ||
+        !has(v.projected.sources) ||
+        v.projected.sources.all(s,
+          !has(s.serviceAccountToken) ||
+          !has(s.serviceAccountToken.audience) ||
+          s.serviceAccountToken.audience == '' ||
+          s.serviceAccountToken.audience in variables.allowedTokenAudiences))
+    message: Projected serviceAccountToken volumes may use only the default API audience or an allow-listed platform audience.

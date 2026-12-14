@@ -17,6 +17,10 @@ import (
 // leaves out is absent, not empty.
 type testCase struct {
 	file        string
+	APIGroup    string              `yaml:"apiGroup"`
+	APIVersion  string              `yaml:"apiVersion"`
+	Resource    string              `yaml:"resource"`
+	Kind        string              `yaml:"kind"`
 	Operation   string              `yaml:"operation"`
 	SubResource string              `yaml:"subResource"`
 	Namespace   string              `yaml:"namespace"`
@@ -56,9 +60,20 @@ func (c *testCase) request() map[string]any {
 		}
 		userInfo["extra"] = extra
 	}
+	version := c.apiVersion()
 	req := map[string]any{
 		"operation": c.Operation,
 		"userInfo":  userInfo,
+		"resource": map[string]any{
+			"group":    c.APIGroup,
+			"version":  version,
+			"resource": c.resourceName(),
+		},
+		"kind": map[string]any{
+			"group":   c.APIGroup,
+			"version": version,
+			"kind":    c.kind(),
+		},
 	}
 	if c.SubResource != "" {
 		req["subResource"] = c.SubResource
@@ -67,6 +82,39 @@ func (c *testCase) request() map[string]any {
 		req["namespace"] = c.Namespace
 	}
 	return req
+}
+
+func (c *testCase) apiVersion() string {
+	if c.APIVersion != "" {
+		return c.APIVersion
+	}
+	return "v1"
+}
+
+func (c *testCase) resourceName() string {
+	if c.Resource != "" {
+		return c.Resource
+	}
+	return "pods"
+}
+
+func (c *testCase) kind() string {
+	if c.Kind != "" {
+		return c.Kind
+	}
+	if k := objectKind(c.Object); k != "" {
+		return k
+	}
+	return objectKind(c.OldObject)
+}
+
+func objectKind(obj any) string {
+	m, ok := obj.(map[string]any)
+	if !ok {
+		return ""
+	}
+	k, _ := m["kind"].(string)
+	return k
 }
 
 func loadCases(dir string) ([]*testCase, error) {

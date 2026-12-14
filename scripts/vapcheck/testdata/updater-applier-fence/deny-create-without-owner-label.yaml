@@ -1,0 +1,34 @@
+resource: configmaps
+operation: CREATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    components:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__valkey:
+        - sha256:2222222222222222222222222222222222222222222222222222222222222222
+      tenant-a-compute__gateway:
+        - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      tenant-a-storage__postgres:
+        - sha256:4444444444444444444444444444444444444444444444444444444444444444
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: v1
+  kind: ConfigMap
+  metadata:
+    name: gateway-config
+    namespace: tenant-a-compute
+  data:
+    mode: prod
+expect:
+  denied:
+    - "must carry the label allodium.io/owner=updater"

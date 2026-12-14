@@ -48,6 +48,11 @@ output "updater_admission_policy_name" {
   value       = local.updater_image_digests_policy_name
 }
 
+output "updater_applier_fence_policy_name" {
+  description = "Name of the cluster-scoped enforcing ValidatingAdmissionPolicy fencing mutations by the release applier for this install."
+  value       = local.updater_applier_fence_policy_name
+}
+
 output "privileged_service_accounts" {
   description = "Map of privileged ServiceAccounts created for this install, keyed by <namespace>/<service_account>, with namespace, service_account, and component."
   value       = local.privileged_service_accounts
