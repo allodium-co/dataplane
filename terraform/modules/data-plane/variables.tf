@@ -1174,7 +1174,7 @@ variable "updater_namespace" {
 variable "updater_image" {
   description = "Digest-pinned image reference for the read-only release verifier (repository@sha256:<64 lowercase hex>). The updater namespace admission policy permits pods running only this digest."
   type        = string
-  default     = "ghcr.io/allodium-co/dataplane/release-verifier@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  default     = "ghcr.io/allodium-co/dataplane/release-verifier@sha256:e50f59a79b8e89709831be5783b0bd8063649e61ae732bc20928492db22e2203"
   nullable    = false
 
   validation {
