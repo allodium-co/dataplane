@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1251,10 +1252,27 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 	}
 }
 
+func assertStagingRootRole(t *testing.T, root *metadata.Metadata[metadata.RootType], roleName string, wantThreshold, wantKeyCount int) {
+	t.Helper()
+	role, ok := root.Signed.Roles[roleName]
+	if !ok || role == nil {
+		t.Fatalf("staging-root.json missing role %q", roleName)
+	}
+	if role.Threshold != wantThreshold || len(role.KeyIDs) != wantKeyCount {
+		t.Fatalf("staging-root.json role %q = (threshold=%d, keys=%d), want (threshold=%d, keys=%d)",
+			roleName, role.Threshold, len(role.KeyIDs), wantThreshold, wantKeyCount)
+	}
+}
+
 func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
+	const wantDigest = release.Digest("sha256:d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a")
+
 	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "staging-root.json"))
 	if err != nil {
 		t.Fatalf("read staging-root.json: %v", err)
+	}
+	if got := release.DigestBytes(raw); got != wantDigest {
+		t.Fatalf("staging-root.json digest = %s, want published staging root %s", got, wantDigest)
 	}
 	root, err := metadata.Root().FromBytes(raw)
 	if err != nil {
@@ -1263,8 +1281,83 @@ func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
 	if err := root.VerifyDelegate(metadata.ROOT, root); err != nil {
 		t.Fatalf("verify staging-root.json self-signatures: %v", err)
 	}
+	if root.Signed.Version != 1 || !root.Signed.ConsistentSnapshot {
+		t.Fatalf("staging-root.json version=%d consistent_snapshot=%v, want version=1 consistent_snapshot=true",
+			root.Signed.Version, root.Signed.ConsistentSnapshot)
+	}
+	assertStagingRootRole(t, root, metadata.ROOT, 2, 3)
+	assertStagingRootRole(t, root, metadata.TARGETS, 2, 3)
+	assertStagingRootRole(t, root, metadata.SNAPSHOT, 1, 1)
+	assertStagingRootRole(t, root, metadata.TIMESTAMP, 1, 1)
 	sigsumCfg, found, err := releasetrust.ExtractRootSigsumConfig(root)
 	if err != nil || !found || sigsumCfg.Mode != releasetrust.LogProofWarn {
 		t.Fatalf("staging root sigsum config = (%+v, %v, %v), want warn mode", sigsumCfg, found, err)
+	}
+}
+
+func extractUpdaterNamespaceMapEntries(t *testing.T, updaterTF string) []string {
+	t.Helper()
+	deployIdx := strings.Index(updaterTF, `resource "kubernetes_deployment" "updater"`)
+	if deployIdx < 0 {
+		t.Fatal("updater.tf missing resource kubernetes_deployment.updater")
+	}
+	re := regexp.MustCompile(`(?s)env\s*\{\s*name\s*=\s*"VERIFIER_NAMESPACE_MAP"\s*value\s*=\s*join\(\s*","\s*,\s*\[(.*?)\]\s*\)\s*\}`)
+	m := re.FindStringSubmatch(updaterTF[deployIdx:])
+	if len(m) < 2 {
+		t.Fatal("updater.tf deployment/release-verifier missing VERIFIER_NAMESPACE_MAP env block with join(\",\", [...])")
+	}
+	itemRe := regexp.MustCompile(`"([^"]+)"`)
+	matches := itemRe.FindAllStringSubmatch(m[1], -1)
+	entries := make([]string, 0, len(matches))
+	for _, match := range matches {
+		entries = append(entries, match[1])
+	}
+	return entries
+}
+
+func TestUpdaterModuleSetsLogicalRoleNamespaceMap(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "updater.tf"))
+	if err != nil {
+		t.Fatalf("read updater.tf: %v", err)
+	}
+	gotEntries := extractUpdaterNamespaceMapEntries(t, string(raw))
+	wantEntries := []string{
+		"issuer=${kubernetes_namespace.pl_issuer.metadata[0].name}",
+		"storage=${kubernetes_namespace.pl_storage.metadata[0].name}",
+		"compute=${kubernetes_namespace.pl_compute.metadata[0].name}",
+	}
+	if !slices.Equal(gotEntries, wantEntries) {
+		t.Fatalf("updater.tf VERIFIER_NAMESPACE_MAP entries = %q, want %q", gotEntries, wantEntries)
+	}
+
+	renderedEnv := strings.Join(gotEntries, ",")
+	renderedEnv = strings.ReplaceAll(renderedEnv, "${kubernetes_namespace.pl_issuer.metadata[0].name}", "tenant-acme-issuer")
+	renderedEnv = strings.ReplaceAll(renderedEnv, "${kubernetes_namespace.pl_storage.metadata[0].name}", "tenant-acme-storage")
+	renderedEnv = strings.ReplaceAll(renderedEnv, "${kubernetes_namespace.pl_compute.metadata[0].name}", "tenant-acme-compute")
+
+	now := time.Now().UTC().Truncate(time.Second)
+	repo := newTestReleaseRepo(t, now)
+	chartRaw, chartMeta := buildVerifierChartTGZ(t)
+	repo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = chartRaw
+	repo.publishRelease(verifierManifest("1.2.0", 10, chartMeta), repo.targetKeys[:2], true)
+
+	lfs, _ := newLiveFeedServer(t, repo)
+	rootPath := filepath.Join(t.TempDir(), "root.json")
+	if err := os.WriteFile(rootPath, repo.pinnedRoot, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	envMap := map[string]string{
+		"VERIFIER_NAMESPACE_MAP": renderedEnv,
+	}
+	var out, errBuf bytes.Buffer
+	code := releaseverifier.RunCLIWithIO(
+		timeout(t, 15*time.Second),
+		[]string{"render", "--feed-url", lfs.srv.URL, "--pinned-root", rootPath},
+		func(k string) string { return envMap[k] },
+		&out,
+		&errBuf,
+	)
+	if code != 0 || !strings.Contains(out.String(), "namespace: tenant-acme-compute") {
+		t.Fatalf("CLI render with VERIFIER_NAMESPACE_MAP=%q code=%d out=%q err=%q", renderedEnv, code, out.String(), errBuf.String())
 	}
 }

@@ -1184,7 +1184,7 @@ variable "updater_image" {
 }
 
 variable "updater_pinned_root" {
-  description = "Optional JSON-encoded signed TUF root metadata pinned for release verification. Empty (the default) uses the staging root bundled with this module."
+  description = "Optional JSON-encoded signed TUF root metadata pinned for release verification. Empty (the default) uses the published staging root bundled with this module (files/staging-root.json, matching https://allodium-co.github.io/releases/staging/metadata/1.root.json)."
   type        = string
   default     = ""
   nullable    = false
@@ -1220,7 +1220,7 @@ variable "update_policy" {
 }
 
 variable "updater_feed_url" {
-  description = "Optional HTTP(S) base URL of the signed TUF release feed the verifier polls. Empty (the default) runs the verifier in offline mode (allow-list reconciliation and drift scanning only)."
+  description = "Optional HTTP(S) base URL of the signed TUF release feed the verifier polls. Empty (the default) runs the verifier in offline mode (allow-list reconciliation and drift scanning only) so installs never silently dial the staging feed. For the public staging feed, set \"https://allodium-co.github.io/releases/staging\" alongside updater_feed_cidrs."
   type        = string
   default     = ""
   nullable    = false
@@ -1232,7 +1232,7 @@ variable "updater_feed_url" {
 }
 
 variable "updater_feed_cidrs" {
-  description = "Optional IPv4/IPv6 CIDR blocks the release verifier may dial to reach updater_feed_url under default-deny egress. Empty (the default) opens no outbound feed egress."
+  description = "Optional IPv4/IPv6 CIDR blocks the release verifier may dial to reach updater_feed_url under default-deny egress. Empty (the default) opens no outbound feed egress. For the public staging feed (https://allodium-co.github.io/releases/staging), use the CIDRs published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
   type        = list(string)
   default     = []
   nullable    = false

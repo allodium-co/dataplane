@@ -568,6 +568,15 @@ resource "kubernetes_deployment" "updater" {
           }
 
           env {
+            name = "VERIFIER_NAMESPACE_MAP"
+            value = join(",", [
+              "issuer=${kubernetes_namespace.pl_issuer.metadata[0].name}",
+              "storage=${kubernetes_namespace.pl_storage.metadata[0].name}",
+              "compute=${kubernetes_namespace.pl_compute.metadata[0].name}",
+            ])
+          }
+
+          env {
             name  = "VERIFIER_ALLOWLIST_CONFIGMAP"
             value = kubernetes_config_map.updater_allowlist.metadata[0].name
           }

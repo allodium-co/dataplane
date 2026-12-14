@@ -381,6 +381,16 @@ Until then, an upgrade of this module on that cluster fails the CRD check.
 | `query_log_image` | `""` (published image) | Image for the query-log service and the storage chart's setup and retention Jobs, as one full reference, to pull from a mirror or run a local build: `registry.example.com/allodium/query-log@sha256:<digest>`. Empty uses the image published with this chart version (`ghcr.io/allodium-co/dataplane/query-log`). |
 | `allow_rules_without_network_policy_enforcement` | `false` | **Test clusters only.** The gateway refuses to create row filters and column masks while a canary pod that Polaris must not admit can reach it, since that means the cluster does not enforce NetworkPolicy and the rules could be read around. `true` accepts them anyway, for a cluster whose network plugin does not enforce NetworkPolicy (such as kind's kindnet); any pod in the compute namespace can then reach Polaris and every protected table's files. Never set it on a cluster that holds real data. See "Network policies" below. |
 | `image_registry_credentials` | `{}` | Pull credentials for registries that require authentication, as `{ <registry> = { username, password } }`, keyed by the registry host with an optional port exactly as it starts an image reference (`registry.example.com`, `registry.example.com:5000`), with no scheme, path or trailing slash. Used for every image the module installs, or the agent starts, from that registry. Stored in Terraform state and in a Secret `image-pull` in each namespace. Sensitive; username and password must not be empty. See "Using a private mirror" below. |
+| `updater_namespace` | `allodium-dataplane-updater` | Namespace created for the read-only release verifier, its `Release` CRs, its pinned TUF root ConfigMap, and its image-digest allow-list ConfigMap. Must differ from `compute_namespace`, `storage_namespace`, and `issuer_namespace`. |
+| `updater_image` | Digest-pinned published image | Digest-pinned image reference (`repository@sha256:<64 hex>`) for the read-only release verifier. |
+| `updater_pinned_root` | `""` (bundled staging root) | Optional JSON-encoded signed TUF root metadata (`signed._type == "root"`). Empty uses `files/staging-root.json`, the published staging root from `https://allodium-co.github.io/releases/staging/metadata/1.root.json`. See "Release verifier" below. |
+| `updater_min_sequence` | `1` | Minimum acceptable release sequence number for rollback protection. Whole number >= 1. |
+| `update_policy` | `manual` | Release update policy mode: `manual`, `approve`, `security-auto`, or `auto`. The read-only verifier performs no cluster mutations regardless of mode. |
+| `updater_feed_url` | `""` (offline mode) | Optional HTTP(S) base URL of the signed TUF release feed to poll. Empty keeps the verifier offline (allow-list reconciliation and drift scanning only) so customer installs never silently dial staging. See "Release verifier" below. |
+| `updater_feed_cidrs` | `[]` (no feed egress) | Optional IPv4/IPv6 CIDRs the release verifier may dial to reach `updater_feed_url` under default-deny egress. For the public staging feed, use `https://allodium-co.github.io/releases/staging/egress-cidrs.json`. |
+| `updater_channel` | `stable` | Release channel the verifier tracks: `stable`, `rc`, or `canary`. |
+| `updater_poll_interval` | `5m` | How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration. |
+| `updater_extra_allowed_digests` | `[]` | Optional list of extra `sha256:<64 hex>` image digests written into `image-digest-allowlist` under the `extra` key. |
 
 None of these defaults embed a secret — every credential-shaped input has no
 default, or an empty one, and is marked sensitive.
@@ -396,6 +406,9 @@ default, or an empty one, and is marked sensitive.
 | `compute_release_name` | Helm release name for the compute chart. |
 | `issuer_release_name` | Helm release name for the issuer chart. |
 | `chart_version` | Chart version actually deployed. |
+| `updater_namespace` | Namespace the read-only release verifier is installed into. |
+| `updater_allowlist_configmap` | Name of the ConfigMap in `updater_namespace` holding the verified image-digest allow-list. |
+| `updater_admission_policy_name` | Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install. |
 
 No secret or credential value is exposed as an output.
 
@@ -1649,6 +1662,49 @@ modify the Secret and you drive the same overlap sequence against your Secret:
 5. Wait at least **75 minutes** (until every 65m service-account token and 5m
    access token signed by the old key has expired).
 6. Remove `previous.pub.pem` from the Secret.
+
+## Release verifier
+
+The module installs a read-only release verifier in `updater_namespace`
+(default `allodium-dataplane-updater`), isolated from the compute, storage and
+issuer namespaces under default-deny ingress and egress. It reconciles the
+running image-digest allow-list (`ConfigMap/image-digest-allowlist`) for
+audit-mode admission policies, reports pod image drift on `Release/current`,
+and — when pointed at a signed TUF feed — verifies available releases and
+reports them as `Release` objects without mutating cluster workloads.
+
+- **Offline by default:** `updater_feed_url` defaults to `""` and
+  `updater_feed_cidrs` defaults to `[]`, so customer installs never silently
+  contact a staging feed or open outbound feed egress.
+- **Bundled root:** when `updater_pinned_root` is empty, the verifier mounts
+  `files/staging-root.json`, the published staging TUF root from
+  `https://allodium-co.github.io/releases/staging/metadata/1.root.json`
+  (SHA-256
+  `d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a`).
+- **Opting into the public staging feed:** set `updater_feed_url` to
+  `https://allodium-co.github.io/releases/staging` and pass the published
+  GitHub Pages egress CIDRs from
+  `https://allodium-co.github.io/releases/staging/egress-cidrs.json`:
+
+```hcl
+module "data_plane" {
+  # ...
+
+  updater_feed_url = "https://allodium-co.github.io/releases/staging"
+  updater_feed_cidrs = [
+    "185.199.108.153/32",
+    "185.199.109.153/32",
+    "185.199.110.153/32",
+    "185.199.111.153/32",
+    "192.30.252.153/32",
+    "192.30.252.154/32",
+    "2606:50c0:8000::153/128",
+    "2606:50c0:8001::153/128",
+    "2606:50c0:8002::153/128",
+    "2606:50c0:8003::153/128",
+  ]
+}
+```
 
 ## Versioning
 
