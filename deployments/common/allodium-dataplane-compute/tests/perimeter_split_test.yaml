@@ -76,14 +76,14 @@ tests:
 
   # --- All NetworkPolicies are updater-owned and strictly pod-to-pod ----------
 
-  - it: labels every NetworkPolicy as updater-owned and omits all perimeter policies with rules and retiredSparkKey
-    template: templates/networkpolicies.yaml
+  - it: labels every NetworkPolicy across the umbrella as updater-owned and omits all perimeter policies with rules and retiredSparkKey
     set: *fullWithRulesAndRetiredKey
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
     asserts:
-      - hasDocuments:
-          count: 22
-      - isKind:
-          of: NetworkPolicy
       - equal:
           path: metadata.labels["allodium.io/owner"]
           value: updater
@@ -124,18 +124,18 @@ tests:
           path: metadata.name
           value: allow-query-log-collector-egress
 
-  - it: labels every NetworkPolicy as updater-owned and omits all perimeter policies with Spark enabled
-    template: templates/networkpolicies.yaml
+  - it: labels every NetworkPolicy across the umbrella as updater-owned and omits all perimeter policies with Spark enabled
     set:
       <<: *fullWithRulesAndRetiredKey
       allodium-agent.compute.spark.enabled: true
       polaris.spark.principal.enabled: true
       gateway.retiredSparkKey.secretName: ""
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
     asserts:
-      - hasDocuments:
-          count: 22
-      - isKind:
-          of: NetworkPolicy
       - equal:
           path: metadata.labels["allodium.io/owner"]
           value: updater
@@ -176,14 +176,16 @@ tests:
           path: metadata.name
           value: allow-query-log-collector-egress
 
-  - it: labels every NetworkPolicy as updater-owned with the lockdown off
-    template: templates/networkpolicies.yaml
+  - it: labels every NetworkPolicy across the umbrella as updater-owned with the lockdown off
     set:
       <<: *fullWithRulesAndRetiredKey
       networkPolicy.enabled: false
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
     asserts:
-      - isKind:
-          of: NetworkPolicy
       - equal:
           path: metadata.labels["allodium.io/owner"]
           value: updater

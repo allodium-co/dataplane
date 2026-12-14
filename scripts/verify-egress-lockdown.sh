@@ -339,18 +339,23 @@ release_renders() {
 }
 
 # apiserver_policy_missing <policy> — report an apiserver-egress policy absent
-# from the compute namespace: a failure wherever the chart rendered it, so a
-# deleted policy cannot pass, and a skip where the release renders none.
+# from the compute namespace: a failure whenever Terraform's perimeter policies
+# are active or the chart rendered it, so a deleted policy cannot pass, and a
+# skip only on legacy installs that render none.
 apiserver_policy_missing() {
   local np="$1"
   case "${REQUIRE_APISERVER_POLICIES:-}" in
     1)
-      fail "no $np NetworkPolicy in $COMPUTE_NS, and REQUIRE_APISERVER_POLICIES=1 requires it (the chart renders it whenever networkPolicy.apiServer.cidrs is set, which the customer module always does)"
+      fail "no ${np}-perimeter or $np NetworkPolicy in $COMPUTE_NS, and REQUIRE_APISERVER_POLICIES=1 requires it"
       return ;;
     0)
       echo "  (skip — no $np policy in $COMPUTE_NS; REQUIRE_APISERVER_POLICIES=0)"
       return ;;
   esac
+  if kubectl get networkpolicy default-deny-egress-perimeter -n "$COMPUTE_NS" >/dev/null 2>&1; then
+    fail "no ${np}-perimeter NetworkPolicy in $COMPUTE_NS, but default-deny-egress-perimeter is active (Terraform perimeter always provisions it) — the live policy is missing"
+    return
+  fi
   local rc=0
   release_renders "$np" || rc=$?
   if [ "$rc" = 2 ]; then
