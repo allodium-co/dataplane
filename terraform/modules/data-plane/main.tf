@@ -1152,6 +1152,7 @@ resource "helm_release" "pl_compute" {
     kubernetes_network_policy.compute_spark_driver_apiserver_egress,
     kubernetes_network_policy.compute_gateway_apiserver_egress,
     kubernetes_network_policy.compute_init_secrets_apiserver_egress,
+    kubernetes_network_policy.compute_polaris_schema_bootstrap_postgres_egress,
     kubernetes_network_policy.compute_query_log_collector_egress,
     kubernetes_network_policy.compute_query_log_collector_metrics_ingress,
     kubernetes_ingress_v1.gateway,

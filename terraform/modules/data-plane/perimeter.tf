@@ -1063,6 +1063,48 @@ resource "kubernetes_network_policy" "compute_init_secrets_apiserver_egress" {
   }
 }
 
+# Pre-install/pre-upgrade Polaris schema bootstrap Job reaches Postgres in the
+# storage namespace before the compute chart's regular NetworkPolicies are
+# applied on a fresh install while default-deny-egress-perimeter is active.
+resource "kubernetes_network_policy" "compute_polaris_schema_bootstrap_postgres_egress" {
+  metadata {
+    name      = "allow-polaris-schema-bootstrap-postgres-egress-perimeter"
+    namespace = kubernetes_namespace.pl_compute.metadata[0].name
+  }
+
+  spec {
+    pod_selector {
+      match_labels = {
+        "app.kubernetes.io/name"      = "polaris"
+        "app.kubernetes.io/component" = "schema-bootstrap"
+      }
+    }
+
+    policy_types = ["Egress"]
+
+    egress {
+      to {
+        namespace_selector {
+          match_labels = {
+            "kubernetes.io/metadata.name" = kubernetes_namespace.pl_storage.metadata[0].name
+          }
+        }
+
+        pod_selector {
+          match_labels = {
+            "app.kubernetes.io/name" = "postgres"
+          }
+        }
+      }
+
+      ports {
+        protocol = "TCP"
+        port     = 5432
+      }
+    }
+  }
+}
+
 resource "kubernetes_network_policy" "compute_query_log_collector_egress" {
   count = length(var.query_log_egress) > 0 ? 1 : 0
 
