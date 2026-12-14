@@ -405,6 +405,12 @@ run_helm() {
         fail "check-digest-pins passed issuer --set $o"
       fi
     done
+
+    # Dry run of the tag build's release manifest on the same archives. Same
+    # as ci.yml.
+    step "release-manifest.sh dry run (generate + check)"
+    VERSION="0.0.0-ci" SOURCE_TAG="v0.0.0-ci" PREVIOUS_TAG=none \
+      scripts/release-manifest.sh "$pkg" "$rend/release" >/dev/null || fail "release-manifest.sh dry run"
   else
     fail "publish-charts.sh --package-only"
   fi

@@ -24,6 +24,9 @@ name: Publish data-plane release
 # the chart image digests via scripts/publish-charts.sh, so every published
 # chart references every first-party and third-party image by sha256 digest
 # (enforced by scripts/check-digest-pins.sh in the smoke tests and on every PR).
+# Before pushing, it writes the unsigned release manifest for those exact
+# chart archives and checks it (scripts/release-manifest.sh), and uploads the
+# manifest with the archives as the release-<version> workflow artifact.
 #
 # The public-pull jobs verify anonymous pulls and cosign signatures +
 # attestations on a fresh runner with no credentials, so a package that is
@@ -592,7 +595,16 @@ jobs:
       contents: read
       packages: write
     steps:
+      # Full history and tags: the release manifest's Polaris schema check
+      # compares this tag with the release before it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+          cache: false
 
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
@@ -608,7 +620,7 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: helm registry login ghcr.io --username "$GHCR_ACTOR" --password-stdin <<< "$GHCR_TOKEN"
 
-      - name: Publish charts
+      - name: Package charts
         env:
           VERSION: ${{ steps.version.outputs.version }}
           AGENT_IMAGE: ${{ env.AGENT_REPOSITORY }}@${{ needs.agent-image.outputs.digest }}
@@ -616,7 +628,31 @@ jobs:
           MARIMO_IMAGE: ${{ env.MARIMO_REPOSITORY }}@${{ needs.marimo-image.outputs.digest }}
           QUERY_LOG_IMAGE: ${{ env.QUERY_LOG_REPOSITORY }}@${{ needs.query-log-image.outputs.digest }}
           ISSUER_IMAGE: ${{ env.ISSUER_REPOSITORY }}@${{ needs.issuer-image.outputs.digest }}
-        run: scripts/publish-charts.sh
+        run: scripts/publish-charts.sh --package-only "${RUNNER_TEMP}/charts"
+
+      # Before anything is pushed: a manifest that misses a rendered image,
+      # ships a Polaris schema change with other changes, or labels a release
+      # security that is not a plain patch fails the release here.
+      - name: Write and check the release manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SOURCE_TAG: ${{ github.ref_name }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          FIRST_PARTY_REGISTRY: ghcr.io/${{ github.repository }}
+        run: scripts/release-manifest.sh "${RUNNER_TEMP}/charts" "${RUNNER_TEMP}/release"
+
+      - name: Push charts
+        run: scripts/publish-charts.sh --push "${RUNNER_TEMP}/charts"
+
+      # Unsigned. The signers copy release-manifest.json and charts/ into the
+      # releases repo, where the feed serves the charts by digest, and sign
+      # there.
+      - name: Upload the release manifest and its charts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ steps.version.outputs.version }}
+          path: ${{ runner.temp }}/release
+          if-no-files-found: error
 
       - name: Smoke test — pull the compute umbrella in a clean dir and render it
         env:
