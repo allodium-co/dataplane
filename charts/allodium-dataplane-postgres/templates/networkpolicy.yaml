@@ -34,6 +34,8 @@ kind: NetworkPolicy
 metadata:
   name: postgres-allow-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -84,24 +86,6 @@ spec:
           port: 5432
 {{- if $reader.enabled }}
 ---
-# The query-log reader's own isolation. This namespace has no namespace-wide
-# lockdown, so the reader gets one of its own: selecting its pods for both
-# directions with no rule denies everything the two policies below do not
-# allow. It holds a database credential and serves query text, so it must
-# reach and be reached by exactly those peers and no others.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: query-log-reader-default-deny
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-postgres.readerLabels" . | nindent 6 }}
-  policyTypes:
-    - Ingress
-    - Egress
----
 # Admit only the compute namespace's auth gateway to the reader, on its HTTP
 # port. The gateway checks every request's token and its DPoP proof before
 # routing it here, so a pod that reached the reader directly could read the
@@ -115,6 +99,8 @@ kind: NetworkPolicy
 metadata:
   name: query-log-reader-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -133,17 +119,17 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# Let the reader reach only what it needs: the cluster DNS pods
-# (networkPolicy.dns), to resolve Postgres and the issuer JWKS Service, and no
-# other pod in their namespace; Postgres in this namespace, on 5432; and the
-# in-cluster data-plane issuer in networkPolicy.issuerNamespace on TCP 8443,
-# where it fetches the token signing keys over HTTPS with the private CA.
-# The reader has no egress to the control plane.
+# Let the reader reach only its in-cluster peers: Postgres in this namespace,
+# on 5432; and the in-cluster data-plane issuer in networkPolicy.issuerNamespace
+# on TCP 8443, where it fetches the token signing keys over HTTPS with the
+# private CA. The reader has no egress to the control plane.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: query-log-reader-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -151,7 +137,6 @@ spec:
   policyTypes:
     - Egress
   egress:
-    {{- include "allodium-dataplane-postgres.dnsEgress" . | nindent 4 }}
     - to:
         - podSelector:
             matchLabels:

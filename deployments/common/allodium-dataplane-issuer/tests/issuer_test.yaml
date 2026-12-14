@@ -3,7 +3,6 @@ templates:
   - templates/valkey.yaml
   - templates/idp-ca-configmap.yaml
   - templates/deployment.yaml
-  - templates/ingress.yaml
   - templates/networkpolicies.yaml
 release:
   name: allodium-dataplane-issuer
@@ -377,52 +376,7 @@ tests:
           value: issuer-valkey-tls-cert
         documentIndex: 1
 
-  - it: renders exact-host login.<domain> Ingress routed only to public Service
-    template: templates/ingress.yaml
-    set:
-      domain: lakehouse.example.com
-      tls.secretName: issuer-tls
-    asserts:
-      - hasDocuments:
-          count: 1
-      - equal:
-          path: spec.rules[0].host
-          value: login.lakehouse.example.com
-      - equal:
-          path: spec.tls[0].hosts[0]
-          value: login.lakehouse.example.com
-      - equal:
-          path: spec.tls[0].secretName
-          value: issuer-tls
-      - equal:
-          path: spec.rules[0].http.paths[0].backend.service.name
-          value: issuer
-      - equal:
-          path: spec.rules[0].http.paths[0].backend.service.port.name
-          value: http
-
-  - it: configures cert-manager annotation when certManager issuerName is set
-    template: templates/ingress.yaml
-    set:
-      domain: lakehouse.example.com
-      tls.certManager.issuerName: letsencrypt-prod
-    asserts:
-      - equal:
-          path: metadata.annotations["cert-manager.io/cluster-issuer"]
-          value: letsencrypt-prod
-      - equal:
-          path: spec.tls[0].secretName
-          value: allodium-issuer-tls
-
-  - it: fails render when domain is set without any TLS configuration
-    template: templates/ingress.yaml
-    set:
-      domain: lakehouse.example.com
-    asserts:
-      - failedTemplate:
-          errorPattern: "TLS is mandatory"
-
-  - it: renders default-deny, Valkey, IdP egress and least-privilege verifier JWKS NetworkPolicies
+  - it: renders only updater-owned pod-to-pod public, Valkey and verifier JWKS NetworkPolicies
     template: templates/networkpolicies.yaml
     set:
       networkPolicy.computeNamespace: tenant-a-compute
@@ -437,72 +391,42 @@ tests:
             - 10.0.0.50/32
           ports:
             - 3128
+      networkPolicy.apiServer.cidrs:
+        - 10.0.0.12/32
     asserts:
       - hasDocuments:
-          count: 8
+          count: 4
       - equal:
-          path: metadata.name
-          value: default-deny-egress
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: default-deny-ingress
-        documentIndex: 1
-      - equal:
-          path: metadata.name
-          value: allow-issuer-dns-egress
-        documentIndex: 2
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
       - equal:
           path: metadata.name
           value: allow-issuer-public-ingress
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: allow-issuer-valkey-egress
-        documentIndex: 4
+        documentIndex: 1
       - equal:
           path: spec.egress[0].ports[0].port
           value: 6379
-        documentIndex: 4
+        documentIndex: 1
       - equal:
           path: metadata.name
           value: allow-issuer-valkey-ingress
-        documentIndex: 5
+        documentIndex: 2
       - equal:
           path: spec.ingress[0].ports[0].port
           value: 6379
-        documentIndex: 5
-      - equal:
-          path: metadata.name
-          value: allow-issuer-idp-egress
-        documentIndex: 6
-      - equal:
-          path: spec.egress[0].to[0].ipBlock.cidr
-          value: 198.51.100.10/32
-        documentIndex: 6
-      - equal:
-          path: spec.egress[1].to[0].ipBlock.cidr
-          value: 10.0.0.50/32
-        documentIndex: 6
+        documentIndex: 2
       - equal:
           path: metadata.name
           value: allow-issuer-jwks-ingress
-        documentIndex: 7
+        documentIndex: 3
       - equal:
           path: spec.ingress[0].ports[0].port
           value: 8443
-        documentIndex: 7
-
-  - it: refuses idp egressCidrs with empty egressPorts
-    template: templates/networkpolicies.yaml
-    set:
-      idp:
-        egressCidrs:
-          - 198.51.100.10/32
-        egressPorts: []
-    asserts:
-      - failedTemplate:
-          errorPattern: "idp.egressPorts must be non-empty"
+        documentIndex: 3
 
   - it: wires ISSUER_TOOLS_DOMAIN and ISSUER_INTERNAL_TOKEN_URL on the issuer deployment
     template: templates/deployment.yaml
@@ -618,7 +542,6 @@ tests:
       - equal:
           path: spec.template.spec.volumes[4].projected.sources[0].serviceAccountToken.expirationSeconds
           value: 3600
-
   - it: uses overridden serviceAccount and idpMappingConfigMap on Deployment
     template: templates/deployment.yaml
     documentIndex: 0
@@ -632,38 +555,3 @@ tests:
       - equal:
           path: spec.template.spec.volumes[2].configMap.name
           value: custom-idp-mapping
-
-  - it: renders allow-issuer-api-server-egress when apiServer.cidrs is set and refuses empty ports
-    template: templates/networkpolicies.yaml
-    set:
-      networkPolicy.apiServer.cidrs:
-        - 10.0.0.12/32
-    asserts:
-      - hasDocuments:
-          count: 8
-      - equal:
-          path: metadata.name
-          value: allow-issuer-api-server-egress
-        documentIndex: 7
-      - equal:
-          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
-          value: issuer
-        documentIndex: 7
-      - equal:
-          path: spec.egress[0].to[0].ipBlock.cidr
-          value: 10.0.0.12/32
-        documentIndex: 7
-      - equal:
-          path: spec.egress[0].ports[0].port
-          value: 6443
-        documentIndex: 7
-
-  - it: refuses apiServer.cidrs with empty apiServer.ports
-    template: templates/networkpolicies.yaml
-    set:
-      networkPolicy.apiServer.cidrs:
-        - 10.0.0.12/32
-      networkPolicy.apiServer.ports: []
-    asserts:
-      - failedTemplate:
-          errorPattern: "networkPolicy.apiServer.ports must be non-empty"

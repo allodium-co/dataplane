@@ -3,67 +3,14 @@
 {{- $ingressNs := ($np.ingressController | default dict).namespace | default "ingress-nginx" -}}
 {{- $computeNs := $np.computeNamespace | default "" | toString | trim -}}
 {{- $storageNs := $np.storageNamespace | default "" | toString | trim -}}
-{{- $idp := .Values.idp | default dict -}}
-{{- $idpCidrs := $idp.egressCidrs | default list -}}
-{{- $idpPorts := $idp.egressPorts | default list -}}
-{{- $idpProxy := $idp.egressProxy | default dict -}}
-{{- $proxyCidrs := $idpProxy.cidrs | default list -}}
-{{- $proxyPorts := $idpProxy.ports | default list -}}
-{{- $api := $np.apiServer | default dict -}}
-{{- $apiCidrs := $api.cidrs | default list -}}
-{{- $apiPorts := $api.ports | default list -}}
-{{- if and $idpCidrs (not $idpPorts) -}}
-{{- fail "allodium-dataplane-issuer: idp.egressPorts must be non-empty when idp.egressCidrs is set, or egress would open every port." -}}
-{{- end -}}
-{{- if and $proxyCidrs (not $proxyPorts) -}}
-{{- fail "allodium-dataplane-issuer: idp.egressProxy.ports must be non-empty when idp.egressProxy.cidrs is set, or egress would open every port." -}}
-{{- end -}}
-{{- if and $apiCidrs (not $apiPorts) -}}
-{{- fail "allodium-dataplane-issuer: networkPolicy.apiServer.ports must be non-empty when networkPolicy.apiServer.cidrs is set, or egress would open every port." -}}
-{{- end -}}
-# 1. Default-deny all egress in issuer_namespace.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector: {}
-  policyTypes:
-    - Egress
----
-# 2. Default-deny all ingress in issuer_namespace.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: default-deny-ingress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector: {}
-  policyTypes:
-    - Ingress
----
-# 3. Allow DNS egress to the cluster DNS servers only.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-issuer-dns-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
-  policyTypes:
-    - Egress
-  egress:
-    {{- include "allodium-dataplane-issuer.dnsEgress" . | nindent 4 }}
----
-# 4. Admit the ingress controller to the public HTTP port (:8080) only.
+# 1. Admit the ingress controller to the public HTTP port (:8080) only.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-issuer-public-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -79,12 +26,14 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# 5. Allow issuer pods to reach only their dedicated Valkey on TLS port 6379.
+# 2. Allow issuer pods to reach only their dedicated Valkey on TLS port 6379.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-issuer-valkey-egress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -100,12 +49,14 @@ spec:
         - protocol: TCP
           port: 6379
 ---
-# 6. Admit only issuer pods to the dedicated Valkey TLS port 6379.
+# 3. Admit only issuer pods to the dedicated Valkey TLS port 6379.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: allow-issuer-valkey-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -120,50 +71,9 @@ spec:
       ports:
         - protocol: TCP
           port: 6379
-{{- if or $idpCidrs $proxyCidrs }}
----
-# 7. Allow issuer pods (never Valkey) to reach the upstream OIDC IdP or its
-#    configured egress proxy on the declared CIDRs and ports only.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-issuer-idp-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
-  policyTypes:
-    - Egress
-  egress:
-    {{- if $idpCidrs }}
-    - to:
-        {{- range $idpCidrs }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $idpPorts }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-    {{- end }}
-    {{- if $proxyCidrs }}
-    - to:
-        {{- range $proxyCidrs }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $proxyPorts }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
-    {{- end }}
-{{- end }}
 {{- if or $computeNs $storageNs }}
 ---
-# 8. Admit only the data-plane verifiers (gateway, Polaris, Trino coordinators,
+# 4. Admit only the data-plane verifiers (gateway, Polaris, Trino coordinators,
 #    Spark Connect drivers in compute_namespace; query-log reader in
 #    storage_namespace) and tool session pods (for kernel /oauth/token) to the
 #    internal HTTPS port (:8443).
@@ -172,6 +82,8 @@ kind: NetworkPolicy
 metadata:
   name: allow-issuer-jwks-ingress
   namespace: {{ .Release.Namespace }}
+  labels:
+    allodium.io/owner: updater
 spec:
   podSelector:
     matchLabels:
@@ -230,33 +142,5 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
-{{- end }}
-{{- if $apiCidrs }}
----
-# 9. Allow issuer pods (never Valkey) to reach the Kubernetes API server for
-#    TokenReview on /internal/machine-token and break-glass Warning Events in
-#    this namespace.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-issuer-api-server-egress
-  namespace: {{ .Release.Namespace }}
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
-  policyTypes:
-    - Egress
-  egress:
-    - to:
-        {{- range $apiCidrs }}
-        - ipBlock:
-            cidr: {{ . }}
-        {{- end }}
-      ports:
-        {{- range $apiPorts }}
-        - protocol: TCP
-          port: {{ . }}
-        {{- end }}
 {{- end }}
 {{- end }}

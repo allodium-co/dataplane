@@ -1,0 +1,201 @@
+suite: perimeter network policy and ingress split
+# Verifies the ownership boundary between Terraform (perimeter NetworkPolicies
+# and the gateway Ingress) and this chart (updater-owned pod-to-pod
+# NetworkPolicies).
+tests:
+  # --- No Ingress rendered by the compute chart -------------------------------
+
+  - it: renders no Ingress with chart defaults
+    asserts:
+      - notEqual:
+          path: kind
+          value: Ingress
+
+  - it: renders no Ingress with gateway, rules, retiredSparkKey and perimeter CIDRs configured
+    set: &fullWithRulesAndRetiredKey
+      allodium-agent.enabled: true
+      allodium-agent.workspaceId: ws-split-check
+      allodium-agent.gatewayDomain: lakehouse.example.com
+      allodium-agent.toolsDomain: tools.example.net
+      allodium-agent.gatewayWorkspaceOrigin: https://acme.app.example.com
+      allodium-agent.compute.s3Endpoint: https://s3.example.com
+      allodium-agent.compute.jwt.issuer: https://login.lakehouse.example.com
+      allodium-agent.compute.jwt.audience: dataplane-split-check
+      allodium-agent.compute.jwt.jwksUri: https://issuer-jwks.split-issuer.svc.cluster.local:8443/jwks.json
+      allodium-agent.compute.spark.enabled: false
+      allodium-agent.gatewayQueryLogUrl: http://query-log-reader.split-storage.svc.cluster.local:8080
+      polaris.spark.principal.enabled: false
+      polaris.identitySync.principal.enabled: true
+      polaris.oidc.enabled: true
+      polaris.oidc.issuer: https://login.lakehouse.example.com
+      polaris.oidc.audience: dataplane-split-check
+      polaris.oidc.jwksUri: https://issuer-jwks.split-issuer.svc.cluster.local:8443/jwks.json
+      gateway.domain: lakehouse.example.com
+      gateway.toolsDomain: tools.example.net
+      gateway.workspaceOrigin: https://acme.app.example.com
+      gateway.tls.secretName: dataplane-tls
+      gateway.ingress.trustedProxyHops: 1
+      gateway.rules.passwordSecret: access-rules-verifier-password
+      gateway.retiredSparkKey.secretName: spark-object-store-credentials
+      networkPolicy.enabled: true
+      networkPolicy.issuerNamespace: split-issuer
+      networkPolicy.storageNamespace: split-storage
+      networkPolicy.ingressController.namespace: ingress-nginx
+      networkPolicy.apiServer.cidrs:
+        - 172.18.0.2/32
+      networkPolicy.objectStore.cidrs:
+        - 192.0.2.10/32
+      networkPolicy.controlPlane.cidrs:
+        - 203.0.113.10/32
+      networkPolicy.dns.namespace: kube-system
+      networkPolicy.dns.cidrs:
+        - 169.254.20.10/32
+      queryLog.enabled: true
+      queryLog.collector.metrics.allowFromNamespaces:
+        - monitoring
+      queryLog.networkPolicy.extraEgress:
+        - cidrs:
+            - 198.51.100.10/32
+          ports:
+            - 443
+    asserts:
+      - notEqual:
+          path: kind
+          value: Ingress
+
+  - it: renders no Ingress with gateway and Spark enabled
+    set:
+      <<: *fullWithRulesAndRetiredKey
+      allodium-agent.compute.spark.enabled: true
+      polaris.spark.principal.enabled: true
+      gateway.retiredSparkKey.secretName: ""
+    asserts:
+      - notEqual:
+          path: kind
+          value: Ingress
+
+  # --- All NetworkPolicies are updater-owned and strictly pod-to-pod ----------
+
+  - it: labels every NetworkPolicy as updater-owned and omits all perimeter policies with rules and retiredSparkKey
+    template: templates/networkpolicies.yaml
+    set: *fullWithRulesAndRetiredKey
+    asserts:
+      - hasDocuments:
+          count: 22
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: metadata.annotations["helm.sh/hook"]
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notEqual:
+          path: spec.egress[*].to[*].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-system
+      - notEqual:
+          path: spec.ingress[*].from[*].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-system
+      - notEqual:
+          path: spec.ingress[*].from[*].namespaceSelector.matchExpressions[*].values[*]
+          value: monitoring
+      - notEqual:
+          path: metadata.name
+          value: default-deny-egress
+      - notEqual:
+          path: metadata.name
+          value: default-deny-ingress
+      - notEqual:
+          path: metadata.name
+          value: allow-dns-egress
+      - notEqual:
+          path: metadata.name
+          value: allow-agent-gateway-egress
+      - notMatchRegex:
+          path: metadata.name
+          pattern: ^allow-object-store-egress
+      - notMatchRegex:
+          path: metadata.name
+          pattern: ^allow-.*-apiserver-egress$
+      - notEqual:
+          path: metadata.name
+          value: allow-query-log-collector-egress
+
+  - it: labels every NetworkPolicy as updater-owned and omits all perimeter policies with Spark enabled
+    template: templates/networkpolicies.yaml
+    set:
+      <<: *fullWithRulesAndRetiredKey
+      allodium-agent.compute.spark.enabled: true
+      polaris.spark.principal.enabled: true
+      gateway.retiredSparkKey.secretName: ""
+    asserts:
+      - hasDocuments:
+          count: 22
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: metadata.annotations["helm.sh/hook"]
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notEqual:
+          path: spec.egress[*].to[*].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-system
+      - notEqual:
+          path: spec.ingress[*].from[*].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-system
+      - notEqual:
+          path: spec.ingress[*].from[*].namespaceSelector.matchExpressions[*].values[*]
+          value: monitoring
+      - notEqual:
+          path: metadata.name
+          value: default-deny-egress
+      - notEqual:
+          path: metadata.name
+          value: default-deny-ingress
+      - notEqual:
+          path: metadata.name
+          value: allow-dns-egress
+      - notEqual:
+          path: metadata.name
+          value: allow-agent-gateway-egress
+      - notMatchRegex:
+          path: metadata.name
+          pattern: ^allow-object-store-egress
+      - notMatchRegex:
+          path: metadata.name
+          pattern: ^allow-.*-apiserver-egress$
+      - notEqual:
+          path: metadata.name
+          value: allow-query-log-collector-egress
+
+  - it: labels every NetworkPolicy as updater-owned with the lockdown off
+    template: templates/networkpolicies.yaml
+    set:
+      <<: *fullWithRulesAndRetiredKey
+      networkPolicy.enabled: false
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: metadata.annotations["helm.sh/hook"]
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notEqual:
+          path: spec.egress[*].to[*].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-system
+      - notEqual:
+          path: spec.ingress[*].from[*].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: kube-system

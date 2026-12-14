@@ -1,8 +1,7 @@
 suite: network policy
-templates:
-  - templates/networkpolicy.yaml
 tests:
   - it: admits exactly Polaris, the query-log service, the setup Jobs and the gateway
+    template: templates/networkpolicy.yaml
     # Storage and compute are separate namespaces so that the agent and users'
     # code can't reach Postgres; each compute-namespace peer is one combined
     # entry so its namespace and pod conditions stay ANDed.
@@ -54,6 +53,7 @@ tests:
                   port: 5432
 
   - it: admits neither every pod in its own namespace nor the control plane
+    template: templates/networkpolicy.yaml
     asserts:
       - notContains:
           path: spec.ingress[0].from
@@ -80,6 +80,7 @@ tests:
           count: 4
 
   - it: drops the setup Jobs' peer when setup is disabled
+    template: templates/networkpolicy.yaml
     set:
       setup.enabled: false
     asserts:
@@ -94,6 +95,7 @@ tests:
                 app.kubernetes.io/name: postgres-admin
 
   - it: drops the query-log peer when no query-log client name is set
+    template: templates/networkpolicy.yaml
     set:
       networkPolicy.queryLogClientName: ""
     asserts:
@@ -110,6 +112,7 @@ tests:
           any: true
 
   - it: honours a custom client namespace, Polaris and query-log name
+    template: templates/networkpolicy.yaml
     set:
       networkPolicy.clientNamespace: tenant-a-compute
       networkPolicy.clientName: catalog
@@ -135,6 +138,7 @@ tests:
                 app.kubernetes.io/component: service
 
   - it: admits the gateway to Postgres from the client namespace with its labels, ANDed
+    template: templates/networkpolicy.yaml
     # One peer, so only pods with the gateway's labels in that namespace get
     # in: not the agent, the warehouses or users' tool pods beside them.
     set:
@@ -155,6 +159,7 @@ tests:
                 app.kubernetes.io/component: gateway
 
   - it: refuses empty gateway labels without the reader, which would admit every compute pod to Postgres
+    template: templates/networkpolicy.yaml
     set:
       networkPolicy.gatewayPodLabels: null
     asserts:
@@ -162,6 +167,7 @@ tests:
           errorPattern: networkPolicy.gatewayPodLabels is empty, so Postgres
 
   - it: fails to render without a client namespace
+    template: templates/networkpolicy.yaml
     set:
       networkPolicy.clientNamespace: ""
     asserts:
@@ -171,6 +177,7 @@ tests:
   # --- Query-log reader ----------------------------------------------------------
 
   - it: renders no reader policies and no reader peer by default
+    template: templates/networkpolicy.yaml
     asserts:
       - hasDocuments:
           count: 1
@@ -184,6 +191,7 @@ tests:
                 app.kubernetes.io/component: reader
 
   - it: admits the reader to Postgres from this namespace, and the compute writer by component service only
+    template: templates/networkpolicy.yaml
     # The writer peer stays the compute namespace's component service; the
     # reader is a same-namespace peer of its own, with no namespaceSelector.
     set: &readerOn
@@ -217,27 +225,8 @@ tests:
           path: spec.ingress[0].from
           count: 5
 
-  - it: isolates the reader's pods in both directions, and only them
-    # This namespace has no namespace-wide lockdown; the reader's own
-    # default-deny must not select Postgres or anything else.
-    set: *readerOn
-    documentSelector:
-      path: metadata.name
-      value: query-log-reader-default-deny
-    asserts:
-      - equal:
-          path: spec
-          value:
-            podSelector:
-              matchLabels:
-                app.kubernetes.io/name: query-log
-                app.kubernetes.io/instance: RELEASE-NAME
-                app.kubernetes.io/component: reader
-            policyTypes:
-              - Ingress
-              - Egress
-
   - it: admits only the compute namespace's gateway to the reader, on 8080
+    template: templates/networkpolicy.yaml
     # Exactly one peer, namespace and gateway labels ANDed: no ipBlock, no
     # other namespace, no other pod.
     set: *readerOn
@@ -272,6 +261,7 @@ tests:
                   port: 8080
 
   - it: follows a custom client namespace and gateway labels for the reader's ingress
+    template: templates/networkpolicy.yaml
     set:
       <<: *readerOn
       networkPolicy.clientNamespace: tenant-a-compute
@@ -294,6 +284,7 @@ tests:
                   app.kubernetes.io/component: gateway
 
   - it: refuses empty gateway labels, which would admit every compute pod
+    template: templates/networkpolicy.yaml
     set:
       <<: *readerOn
       networkPolicy.gatewayPodLabels: null
@@ -301,7 +292,8 @@ tests:
       - failedTemplate:
           errorPattern: networkPolicy.gatewayPodLabels is empty
 
-  - it: lets the reader reach exactly DNS, Postgres here and the in-cluster issuer on 8443
+  - it: lets the reader reach exactly Postgres here and the in-cluster issuer on 8443
+    template: templates/networkpolicy.yaml
     set: *readerOn
     documentSelector:
       path: metadata.name
@@ -322,18 +314,6 @@ tests:
           path: spec.egress
           value:
             - to:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: kube-system
-                  podSelector:
-                    matchLabels:
-                      k8s-app: kube-dns
-              ports:
-                - protocol: UDP
-                  port: 53
-                - protocol: TCP
-                  port: 53
-            - to:
                 - podSelector:
                     matchLabels:
                       app.kubernetes.io/name: postgres
@@ -351,71 +331,8 @@ tests:
                 - protocol: TCP
                   port: 8443
 
-  - it: resolves names at the configured DNS pods, with the compute chart's shape
-    set:
-      <<: *readerOn
-      networkPolicy.dns.namespace: openshift-dns
-      networkPolicy.dns.podLabels:
-        - dns.operator.openshift.io/daemonset-dns: default
-        - k8s-app: node-local-dns
-      networkPolicy.dns.cidrs:
-        - 169.254.20.10/32
-      networkPolicy.dns.ports:
-        - 5353
-    documentSelector:
-      path: metadata.name
-      value: query-log-reader-egress
-    asserts:
-      - equal:
-          path: spec.egress[0]
-          value:
-            to:
-              - namespaceSelector:
-                  matchLabels:
-                    kubernetes.io/metadata.name: openshift-dns
-                podSelector:
-                  matchLabels:
-                    dns.operator.openshift.io/daemonset-dns: default
-              - namespaceSelector:
-                  matchLabels:
-                    kubernetes.io/metadata.name: openshift-dns
-                podSelector:
-                  matchLabels:
-                    k8s-app: node-local-dns
-              - ipBlock:
-                  cidr: 169.254.20.10/32
-            ports:
-              - protocol: UDP
-                port: 5353
-              - protocol: TCP
-                port: 5353
-
-  - it: refuses empty DNS pod labels, which would name no DNS pod for the reader
-    set:
-      <<: *readerOn
-      networkPolicy.dns.podLabels: []
-    asserts:
-      - failedTemplate:
-          errorPattern: networkPolicy.dns.podLabels is empty
-
-  - it: refuses an empty DNS pod label set, which would open the whole DNS namespace to the reader
-    set:
-      <<: *readerOn
-      networkPolicy.dns.podLabels:
-        - {}
-    asserts:
-      - failedTemplate:
-          errorPattern: networkPolicy.dns.podLabels has an empty or non-map entry
-
-  - it: refuses empty DNS ports, which would allow the reader every port
-    set:
-      <<: *readerOn
-      networkPolicy.dns.ports: []
-    asserts:
-      - failedTemplate:
-          errorPattern: networkPolicy.dns.ports is empty
-
   - it: reaches the in-cluster issuer in a custom issuerNamespace on TCP 8443 only
+    template: templates/networkpolicy.yaml
     set:
       <<: *readerOn
       networkPolicy.issuerNamespace: tenant-a-issuer
@@ -424,7 +341,7 @@ tests:
       value: query-log-reader-egress
     asserts:
       - equal:
-          path: spec.egress[2]
+          path: spec.egress[1]
           value:
             to:
               - namespaceSelector:
@@ -438,9 +355,10 @@ tests:
                 port: 8443
       - lengthEqual:
           path: spec.egress
-          count: 3
+          count: 2
 
   - it: fails to render when issuerNamespace is empty
+    template: templates/networkpolicy.yaml
     set:
       <<: *readerOn
       networkPolicy.issuerNamespace: ""
@@ -448,11 +366,51 @@ tests:
       - failedTemplate:
           errorPattern: networkPolicy.issuerNamespace is required
 
-  - it: renders exactly the Postgres policy and the reader's three when enabled
+  - it: renders exactly the Postgres policy and the reader's two when enabled, all updater-owned
+    template: templates/networkpolicy.yaml
     set: *readerOn
     asserts:
       - hasDocuments:
-          count: 4
+          count: 3
       - matchRegex:
           path: metadata.name
-          pattern: ^(postgres-allow-ingress|query-log-reader-default-deny|query-log-reader-ingress|query-log-reader-egress)$
+          pattern: ^(postgres-allow-ingress|query-log-reader-ingress|query-log-reader-egress)$
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+
+  - it: labels postgres-allow-ingress as updater-owned by default
+    template: templates/networkpolicy.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+
+  - it: renders no Ingress across the chart with reader enabled
+    set: *readerOn
+    asserts:
+      - isKind:
+          of: Ingress
+        not: true
+
+  - it: renders no ipBlock and no kube-system peer in any NetworkPolicy with reader enabled
+    set: *readerOn
+    documentSelector:
+      path: kind
+      value: NetworkPolicy
+      matchMany: true
+      skipEmptyTemplates: true
+    asserts:
+      - equal:
+          path: metadata.labels["allodium.io/owner"]
+          value: updater
+      - notExists:
+          path: spec.ingress[*].from[*].ipBlock
+      - notExists:
+          path: spec.egress[*].to[*].ipBlock
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notExists:
+          path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
