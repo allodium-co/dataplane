@@ -230,11 +230,16 @@ func TestMergeManifestDigests(t *testing.T) {
 
 	d1 := testDigest("1")
 	d2 := testDigest("2")
+	validMap := map[string]string{
+		NamespaceRoleIssuer:  "tenant-issuer",
+		NamespaceRoleStorage: "tenant-storage",
+		NamespaceRoleCompute: "tenant-compute",
+	}
 	manifest := release.Manifest{
 		Components: []release.Component{
 			{
 				Name:      "agent",
-				Namespace: "compute",
+				Namespace: NamespaceRoleCompute,
 				Images: []release.Image{
 					{Name: "img-b", Digest: release.Digest(d2)},
 					{Name: "img-a", Digest: release.Digest(d1)},
@@ -244,29 +249,63 @@ func TestMergeManifestDigests(t *testing.T) {
 			},
 			{
 				Name:      "",
-				Namespace: "issuer",
-				Images:    []release.Image{{Name: "img", Digest: release.Digest(d1)}},
-			},
-			{
-				Name:      "skip-no-ns",
-				Namespace: "",
+				Namespace: NamespaceRoleIssuer,
 				Images:    []release.Image{{Name: "img", Digest: release.Digest(d1)}},
 			},
 		},
 	}
 
-	MergeManifestDigests(nil, manifest, nil)
+	if err := MergeManifestDigests(nil, manifest, nil); err != nil {
+		t.Fatalf("MergeManifestDigests(nil) = %v, want nil", err)
+	}
 
 	allow := make(map[string][]string)
-	MergeManifestDigests(allow, manifest, map[string]string{"compute": "tenant-compute"})
+	if err := MergeManifestDigests(allow, manifest, validMap); err != nil {
+		t.Fatalf("MergeManifestDigests(valid) = %v", err)
+	}
 	if !slices.Equal(allow["tenant-compute__agent"], []string{d1, d2}) {
 		t.Errorf("tenant-compute__agent = %v, want [%s %s]", allow["tenant-compute__agent"], d1, d2)
 	}
-	if !slices.Equal(allow["issuer__default"], []string{d1}) {
-		t.Errorf("issuer__default = %v, want [%s]", allow["issuer__default"], d1)
+	if !slices.Equal(allow["tenant-issuer__default"], []string{d1}) {
+		t.Errorf("tenant-issuer__default = %v, want [%s]", allow["tenant-issuer__default"], d1)
 	}
 	if len(allow) != 2 {
 		t.Errorf("allow map len = %d, want 2 (%v)", len(allow), allow)
+	}
+
+	badManifest := release.Manifest{
+		Components: []release.Component{
+			{
+				Name:      "agent",
+				Namespace: NamespaceRoleCompute,
+				Images:    []release.Image{{Name: "img", Digest: release.Digest(d1)}},
+			},
+			{
+				Name:      "rogue",
+				Namespace: "kube-system",
+				Images:    []release.Image{{Name: "img", Digest: release.Digest(d2)}},
+			},
+		},
+	}
+	untouched := make(map[string][]string)
+	if err := MergeManifestDigests(untouched, badManifest, validMap); !errors.Is(err, ErrUnmappedNamespace) {
+		t.Fatalf("bad manifest err = %v, want ErrUnmappedNamespace", err)
+	}
+	if len(untouched) != 0 {
+		t.Errorf("allow map partially mutated on error: %v", untouched)
+	}
+
+	emptyNSManifest := release.Manifest{
+		Components: []release.Component{
+			{Name: "no-ns", Namespace: "", Images: []release.Image{{Name: "img", Digest: release.Digest(d1)}}},
+		},
+	}
+	if err := MergeManifestDigests(untouched, emptyNSManifest, validMap); !errors.Is(err, ErrUnmappedNamespace) {
+		t.Fatalf("empty namespace err = %v, want ErrUnmappedNamespace", err)
+	}
+
+	if err := MergeManifestDigests(untouched, manifest, map[string]string{NamespaceRoleCompute: "tenant-compute"}); !errors.Is(err, ErrInvalidNamespaceMap) {
+		t.Fatalf("incomplete map err = %v, want ErrInvalidNamespaceMap", err)
 	}
 }
 
@@ -582,6 +621,7 @@ func TestAllowListBaselineDriftVersionChangeExtraAndComponentIsolation(t *testin
 	v, err := NewVerifier(Config{
 		RunningVersion:     "1.0.0",
 		PlatformNamespaces: []string{"issuer"},
+		Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 		AllowList:          allowStore,
 		Pods:               podReader,
 		Now:                func() time.Time { return now },
@@ -741,10 +781,14 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.0.0",
 			PlatformNamespaces: []string{"tenant-platform"},
-			Render:             RenderOptions{NamespaceMap: map[string]string{"allodium-platform": "tenant-platform"}},
-			AllowList:          allowStore,
-			Pods:               podReader,
-			Now:                func() time.Time { return now },
+			Render: RenderOptions{NamespaceMap: map[string]string{
+				NamespaceRoleIssuer:  "tenant-issuer",
+				NamespaceRoleStorage: "tenant-storage",
+				NamespaceRoleCompute: "tenant-platform",
+			}},
+			AllowList: allowStore,
+			Pods:      podReader,
+			Now:       func() time.Time { return now },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -782,11 +826,15 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.0.0",
 			PlatformNamespaces: []string{"tenant-platform"},
-			Render:             RenderOptions{NamespaceMap: map[string]string{"allodium-platform": "tenant-platform"}},
-			PolicyGate:         gate,
-			AllowList:          allowStore,
-			Pods:               podReader,
-			Now:                func() time.Time { return now },
+			Render: RenderOptions{NamespaceMap: map[string]string{
+				NamespaceRoleIssuer:  "tenant-issuer",
+				NamespaceRoleStorage: "tenant-storage",
+				NamespaceRoleCompute: "tenant-platform",
+			}},
+			PolicyGate: gate,
+			AllowList:  allowStore,
+			Pods:       podReader,
+			Now:        func() time.Time { return now },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -826,10 +874,14 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			RunningVersion:     "1.0.0",
 			InstalledManifest:  &installed,
 			PlatformNamespaces: []string{"compute"},
-			Render:             RenderOptions{NamespaceMap: map[string]string{"allodium-platform": "compute"}},
-			AllowList:          allowStore,
-			Pods:               podReader,
-			Now:                func() time.Time { return now },
+			Render: RenderOptions{NamespaceMap: map[string]string{
+				NamespaceRoleIssuer:  "issuer",
+				NamespaceRoleStorage: "storage",
+				NamespaceRoleCompute: "compute",
+			}},
+			AllowList: allowStore,
+			Pods:      podReader,
+			Now:       func() time.Time { return now },
 		}, nil, nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -857,6 +909,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 		emptyStore := newMemAllowListStore(ImageAllowListSpec{})
 		vEmpty, err := NewVerifier(Config{
 			PlatformNamespaces: []string{"empty-ns"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          emptyStore,
 			Pods:               &memPodReader{},
 			Now:                func() time.Time { return now },
@@ -878,8 +931,10 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 	t.Run("error propagation from pod reader, allowlist store, and release store", func(t *testing.T) {
 		t.Parallel()
+		validRender := RenderOptions{NamespaceMap: testNamespaceMap()}
 		vPodErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
 			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
 			Pods:               &memPodReader{err: errors.New("pods fail")},
 		}, nil, nil, nil, nil, nil, nil)
@@ -889,6 +944,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 		vGetErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
 			AllowList:          &memAllowListStore{getErr: errors.New("ial get fail")},
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
@@ -898,6 +954,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 		vMissing, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
 			AllowList:          &memAllowListStore{found: false},
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
@@ -907,6 +964,7 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 
 		vUpdErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
 			AllowList:          &memAllowListStore{found: true, updateErr: errors.New("ial put fail")},
 			Pods:               &memPodReader{},
 		}, nil, nil, nil, nil, nil, nil)
@@ -914,10 +972,41 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			t.Error("expected allowlist update error")
 		}
 
+		badInstalled := release.Manifest{
+			Components: []release.Component{{Name: "rogue", Namespace: "kube-system"}},
+		}
+		vBadInstalled, _ := NewVerifier(Config{
+			RunningVersion:     "1.0.0",
+			InstalledManifest:  &badInstalled,
+			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
+			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
+			Pods:               &memPodReader{},
+		}, nil, nil, nil, nil, nil, nil)
+		if _, err := vBadInstalled.PollOnce(context.Background()); !errors.Is(err, ErrUnmappedNamespace) {
+			t.Errorf("bad installed manifest err = %v, want ErrUnmappedNamespace", err)
+		}
+
+		vBadPromo, _ := NewVerifier(Config{
+			RunningVersion:     "1.0.0",
+			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
+			PolicyGate:         &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
+			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
+			Pods:               &memPodReader{},
+		}, nil, nil, nil, nil, nil, nil)
+		if _, err := vBadPromo.computeDesiredAllowList(context.Background(), ImageAllowListSpec{BaselineVersion: "1.0.0"}, nil, []verifiedReleasePromotion{{
+			manifest: badInstalled,
+			now:      now,
+		}}); !errors.Is(err, ErrUnmappedNamespace) {
+			t.Errorf("bad verified promotion err = %v, want ErrUnmappedNamespace", err)
+		}
+
 		errRelStore := newMemReleaseStore()
 		errRelStore.upsertErr = errors.New("save current fail")
 		vSaveErr, _ := NewVerifier(Config{
 			PlatformNamespaces: []string{"ns"},
+			Render:             validRender,
 			AllowList:          newMemAllowListStore(ImageAllowListSpec{}),
 			Pods:               &memPodReader{},
 		}, nil, nil, errRelStore, nil, nil, nil)
@@ -931,11 +1020,15 @@ func TestAllowListPolicyGateU1VsSatisfiedAndEdgeCases(t *testing.T) {
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.0.0",
 			PlatformNamespaces: []string{"tenant-platform"},
-			Render:             RenderOptions{NamespaceMap: map[string]string{"allodium-platform": "tenant-platform"}},
-			PolicyGate:         &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
-			AllowList:          promoteErrStore,
-			Pods:               &memPodReader{},
-			Now:                func() time.Time { return now },
+			Render: RenderOptions{NamespaceMap: map[string]string{
+				NamespaceRoleIssuer:  "tenant-issuer",
+				NamespaceRoleStorage: "tenant-storage",
+				NamespaceRoleCompute: "tenant-platform",
+			}},
+			PolicyGate: &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
+			AllowList:  promoteErrStore,
+			Pods:       &memPodReader{},
+			Now:        func() time.Time { return now },
 		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if _, err := vPromoteErr.PollOnce(context.Background()); err != nil {
 			t.Fatalf("seed poll: %v", err)

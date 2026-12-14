@@ -342,6 +342,16 @@ func TestChartArchivePathAndSources(t *testing.T) {
 	})
 }
 
+type countingChartSource struct {
+	inner ChartSource
+	calls int
+}
+
+func (c *countingChartSource) FetchChart(ctx context.Context, chart release.Chart) ([]byte, error) {
+	c.calls++
+	return c.inner.FetchChart(ctx, chart)
+}
+
 func TestRenderManifest(t *testing.T) {
 	t.Parallel()
 
@@ -355,9 +365,9 @@ func TestRenderManifest(t *testing.T) {
 
 	manifest := release.Manifest{
 		Components: []release.Component{
-			{Name: "images-only", Namespace: "default"},
-			{Name: "comp-b", Namespace: "platform-b", Chart: &chartB},
-			{Name: "comp-a", Namespace: "platform-a", Chart: &chartA},
+			{Name: "images-only", Namespace: NamespaceRoleStorage},
+			{Name: "comp-b", Namespace: NamespaceRoleIssuer, Chart: &chartB},
+			{Name: "comp-a", Namespace: NamespaceRoleCompute, Chart: &chartA},
 		},
 	}
 	opts := RenderOptions{
@@ -371,7 +381,9 @@ func TestRenderManifest(t *testing.T) {
 			},
 		},
 		NamespaceMap: map[string]string{
-			"platform-a": "tenant-a",
+			NamespaceRoleIssuer:  "tenant-issuer",
+			NamespaceRoleStorage: "tenant-storage",
+			NamespaceRoleCompute: "tenant-a",
 		},
 	}
 
@@ -396,8 +408,8 @@ func TestRenderManifest(t *testing.T) {
 		}
 		if o.Component == "comp-b" && o.Kind == "Deployment" {
 			foundCompBDeploy = true
-			if o.Namespace != "platform-b" {
-				t.Errorf("comp-b namespace = %q, want platform-b", o.Namespace)
+			if o.Namespace != "tenant-issuer" {
+				t.Errorf("comp-b namespace = %q, want tenant-issuer", o.Namespace)
 			}
 		}
 	}
@@ -413,17 +425,37 @@ func TestRenderManifest(t *testing.T) {
 		t.Fatal("expected error for nil source, got nil")
 	}
 
+	counting := &countingChartSource{inner: src}
+	unmappedManifest := release.Manifest{
+		Components: []release.Component{
+			{Name: "comp-a", Namespace: NamespaceRoleCompute, Chart: &chartA},
+			{Name: "rogue", Namespace: "kube-system", Chart: &chartB},
+		},
+	}
+	if _, err := RenderManifest(context.Background(), unmappedManifest, counting, opts); !errors.Is(err, ErrUnmappedNamespace) {
+		t.Fatalf("unmapped manifest err = %v, want ErrUnmappedNamespace", err)
+	}
+	if counting.calls != 0 {
+		t.Errorf("FetchChart called %d times for unmapped manifest, want 0", counting.calls)
+	}
+	if _, err := renderManifestComponent(context.Background(), release.Component{Name: "rogue", Namespace: "kube-system", Chart: &chartA}, counting, opts); !errors.Is(err, ErrUnmappedNamespace) {
+		t.Fatalf("renderManifestComponent unmapped err = %v, want ErrUnmappedNamespace", err)
+	}
+	if counting.calls != 0 {
+		t.Errorf("FetchChart called %d times for unmapped component, want 0", counting.calls)
+	}
+
 	badChart := chartA
 	badChart.Digest = release.DigestBytes([]byte("wrong"))
 	badManifest := release.Manifest{
-		Components: []release.Component{{Name: "comp-a", Namespace: "ns", Chart: &badChart}},
+		Components: []release.Component{{Name: "comp-a", Namespace: NamespaceRoleCompute, Chart: &badChart}},
 	}
 	if _, err := RenderManifest(context.Background(), badManifest, src, opts); !errors.Is(err, ErrChartDigestMismatch) {
 		t.Errorf("bad digest err = %v, want ErrChartDigestMismatch", err)
 	}
 
 	missingManifest := release.Manifest{
-		Components: []release.Component{{Name: "missing", Namespace: "ns", Chart: &release.Chart{Name: "missing", Version: "1.0.0"}}},
+		Components: []release.Component{{Name: "missing", Namespace: NamespaceRoleCompute, Chart: &release.Chart{Name: "missing", Version: "1.0.0"}}},
 	}
 	if _, err := RenderManifest(context.Background(), missingManifest, src, opts); !errors.Is(err, ErrChartFetch) {
 		t.Errorf("missing chart err = %v, want ErrChartFetch", err)

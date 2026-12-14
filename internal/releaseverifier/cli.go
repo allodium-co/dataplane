@@ -202,7 +202,7 @@ func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	renderOpts, err := buildRenderOptions(f.render)
+	renderOpts, err := buildDaemonRenderOptions(f.render, f.namespace)
 	if err != nil {
 		return nil, err
 	}
@@ -628,6 +628,30 @@ func openChartSource(f chartFlags, feedRepo releasetrust.Repository) (ChartSourc
 	return NewRepoChartSource(feedRepo, f.chartPrefix), nil
 }
 
+func buildDaemonRenderOptions(f renderFlags, updaterNamespace string) (RenderOptions, error) {
+	renderOpts, err := buildRenderOptions(f)
+	if err != nil {
+		return RenderOptions{}, err
+	}
+	if err := validateNamespaceMapExcludesUpdater(renderOpts.NamespaceMap, updaterNamespace); err != nil {
+		return RenderOptions{}, err
+	}
+	return renderOpts, nil
+}
+
+func validateNamespaceMapExcludesUpdater(nsMap map[string]string, updaterNamespace string) error {
+	updaterNS := strings.TrimSpace(updaterNamespace)
+	if updaterNS == "" {
+		return nil
+	}
+	for _, role := range requiredNamespaceRoles {
+		if strings.TrimSpace(nsMap[role]) == updaterNS {
+			return fmt.Errorf("%w: role %q cannot map to updater namespace %q", ErrInvalidNamespaceMap, role, updaterNS)
+		}
+	}
+	return nil
+}
+
 func buildRenderOptions(f renderFlags) (RenderOptions, error) {
 	defaults, compVals, err := loadValuesFile(f.valuesFile)
 	if err != nil {
@@ -635,6 +659,9 @@ func buildRenderOptions(f renderFlags) (RenderOptions, error) {
 	}
 	nsMap, err := parseNamespaceMap(f.namespaceMap)
 	if err != nil {
+		return RenderOptions{}, err
+	}
+	if err := ValidateNamespaceMap(nsMap); err != nil {
 		return RenderOptions{}, err
 	}
 	return RenderOptions{
@@ -691,13 +718,26 @@ func parseNamespaceMap(raw string) (map[string]string, error) {
 	}
 	out := make(map[string]string)
 	for _, entry := range strings.Split(raw, ",") {
-		src, dst, ok := strings.Cut(strings.TrimSpace(entry), "=")
-		if !ok || src == "" || dst == "" {
-			return nil, fmt.Errorf("invalid namespace mapping %q (expected src=dst)", entry)
+		src, dst, err := parseNamespaceMappingEntry(entry)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := out[src]; dup {
+			return nil, fmt.Errorf("duplicate namespace mapping for role %q", src)
 		}
 		out[src] = dst
 	}
 	return out, nil
+}
+
+func parseNamespaceMappingEntry(entry string) (string, string, error) {
+	src, dst, ok := strings.Cut(strings.TrimSpace(entry), "=")
+	src = strings.TrimSpace(src)
+	dst = strings.TrimSpace(dst)
+	if !ok || src == "" || dst == "" {
+		return "", "", fmt.Errorf("invalid namespace mapping %q (expected src=dst)", entry)
+	}
+	return src, dst, nil
 }
 
 func buildK8sClient(f k8sFlags) (*k8sclient.Client, error) {

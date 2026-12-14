@@ -227,6 +227,8 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 		}
 	})
 
+	const validNSMap = "issuer=tenant-issuer,storage=tenant-storage,compute=tenant-a"
+
 	t.Run("render with chart-dir, values, and namespace-map", func(t *testing.T) {
 		t.Parallel()
 		var out, errBuf bytes.Buffer
@@ -236,7 +238,7 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 			"--pinned-root", rootPath,
 			"--chart-dir", chartDir,
 			"--values-file", valuesFile,
-			"--namespace-map", "allodium-platform=tenant-a",
+			"--namespace-map", validNSMap,
 			"--kube-version", "1.30.0",
 		}, mapEnv(nil), &out, &errBuf)
 		if code != 0 || !strings.Contains(out.String(), "namespace: tenant-a") {
@@ -246,10 +248,19 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 		out.Reset()
 		errBuf.Reset()
 		code = RunCLIWithIO(context.Background(), []string{
-			"render", "--feed-dir", feedDir, "--pinned-root", rootPath, "--values-file", flatValuesFile,
+			"render", "--feed-dir", feedDir, "--pinned-root", rootPath, "--namespace-map", validNSMap, "--values-file", flatValuesFile,
 		}, mapEnv(nil), &out, &errBuf)
 		if code != 0 || !strings.Contains(out.String(), "replicas: 3") {
 			t.Fatalf("render flat values code=%d err=%q", code, errBuf.String())
+		}
+
+		out.Reset()
+		errBuf.Reset()
+		code = RunCLIWithIO(context.Background(), []string{
+			"render", "--feed-dir", feedDir, "--pinned-root", rootPath,
+		}, mapEnv(nil), &out, &errBuf)
+		if code == 0 || !strings.Contains(errBuf.String(), "invalid namespace map") {
+			t.Fatalf("render missing namespace-map code=%d err=%q", code, errBuf.String())
 		}
 	})
 
@@ -261,7 +272,7 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 			"--feed-dir", feedDir,
 			"--pinned-root", rootPath,
 			"--chart-dir", chartDir,
-			"--namespace-map", "allodium-platform=tenant-a",
+			"--namespace-map", validNSMap,
 			"--k8s-api-server", srv.URL,
 			"--k8s-token-file", tokenPath,
 			"--k8s-ca-file", caPath,
@@ -286,6 +297,7 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 			"VERIFIER_MIN_SEQUENCE":    "1",
 			"VERIFIER_CHANNEL":         "stable",
 			"VERIFIER_NAMESPACE":       "allodium-updater",
+			"VERIFIER_NAMESPACE_MAP":   validNSMap,
 			"VERIFIER_RUNNING_VERSION": "0.9.0",
 			"VERIFIER_POLL_INTERVAL":   "10ms",
 			"VERIFIER_METRICS_ADDR":    "127.0.0.1:0",
@@ -295,7 +307,7 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 			"VERIFIER_K8S_CA_FILE":     caPath,
 		})
 		code := RunCLIWithIO(context.Background(), []string{
-			"run", "--feed-dir", feedDir, "--namespace-map", "allodium-platform=tenant-a", "--once",
+			"run", "--feed-dir", feedDir, "--once",
 		}, env, &out, &errBuf)
 		if code != 0 || !strings.Contains(out.String(), `"phase": "Available"`) {
 			t.Fatalf("run --once code=%d out=%q err=%q", code, out.String(), errBuf.String())
@@ -325,10 +337,41 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 		}
 	})
 
+	t.Run("run --once rejects invalid namespace maps", func(t *testing.T) {
+		badMaps := []struct {
+			name    string
+			nsMap   string
+			wantErr string
+		}{
+			{"empty", "", "missing required namespace role"},
+			{"incomplete", "issuer=i,compute=c", "storage"},
+			{"extended", "issuer=i,storage=s,compute=c,updater=u", "unknown namespace role"},
+			{"duplicate", "issuer=i,storage=s,compute=c,compute=c2", "duplicate namespace mapping"},
+			{"updater target", "issuer=i,storage=s,compute=allodium-updater", "cannot map to updater namespace"},
+		}
+		for _, tc := range badMaps {
+			var out, errBuf bytes.Buffer
+			env := mapEnv(map[string]string{
+				"VERIFIER_PINNED_ROOT":    rootPath,
+				"VERIFIER_NAMESPACE":      "allodium-updater",
+				"VERIFIER_NAMESPACE_MAP":  tc.nsMap,
+				"VERIFIER_METRICS_ADDR":   "",
+				"VERIFIER_K8S_API_SERVER": srv.URL,
+				"VERIFIER_K8S_TOKEN_FILE": tokenPath,
+				"VERIFIER_K8S_CA_FILE":    caPath,
+			})
+			code := RunCLIWithIO(context.Background(), []string{"run", "--feed-dir", feedDir, "--once"}, env, &out, &errBuf)
+			if code == 0 || !strings.Contains(errBuf.String(), tc.wantErr) {
+				t.Errorf("%s: code=%d err=%q, want non-zero with %q", tc.name, code, errBuf.String(), tc.wantErr)
+			}
+		}
+	})
+
 	t.Run("run --once offline with allowlist flags reports current release", func(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		env := mapEnv(map[string]string{
 			"VERIFIER_NAMESPACE":             "allodium-updater",
+			"VERIFIER_NAMESPACE_MAP":         validNSMap,
 			"VERIFIER_RUNNING_VERSION":       "0.9.0",
 			"VERIFIER_UPDATE_POLICY":         "manual",
 			"VERIFIER_ALLOWLIST_NAME":        AllowListObjectName,
@@ -352,6 +395,22 @@ func TestCLI_ConfigErrorHelpers(t *testing.T) {
 
 	if _, err := parseNamespaceMap("bad-entry"); err == nil {
 		t.Error("expected namespace map parse error")
+	}
+	if _, err := parseNamespaceMap("issuer=a,"); err == nil {
+		t.Error("expected trailing empty entry parse error")
+	}
+	if _, err := parseNamespaceMap("issuer=a,issuer=b"); err == nil {
+		t.Error("expected duplicate role parse error")
+	}
+	parsedMap, err := parseNamespaceMap(" issuer = tenant-i , storage = tenant-s , compute = tenant-c ")
+	if err != nil || parsedMap["issuer"] != "tenant-i" || parsedMap["storage"] != "tenant-s" || parsedMap["compute"] != "tenant-c" {
+		t.Errorf("parseNamespaceMap trimmed = (%v, %v)", parsedMap, err)
+	}
+	if err := validateNamespaceMapExcludesUpdater(parsedMap, ""); err != nil {
+		t.Errorf("validateNamespaceMapExcludesUpdater empty updater = %v, want nil", err)
+	}
+	if err := validateNamespaceMapExcludesUpdater(parsedMap, "tenant-s"); err == nil {
+		t.Error("expected error when role maps to updater namespace")
 	}
 	if _, _, err := loadValuesFile("/nonexistent/values.yaml"); err == nil {
 		t.Error("expected missing values file error")

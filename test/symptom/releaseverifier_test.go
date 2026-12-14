@@ -321,7 +321,7 @@ func TestReleaseVerifierReportsVerifiedReleaseWithDiffAndCLI(t *testing.T) {
 			Channel:        release.ChannelStable,
 			RunningVersion: "1.1.0",
 			Render: releaseverifier.RenderOptions{
-				NamespaceMap: map[string]string{"compute": computeNS},
+				NamespaceMap: fullNamespaceMap(computeNS),
 			},
 			Now: func() time.Time { return now },
 		},
@@ -391,7 +391,7 @@ func TestReleaseVerifierReportsVerifiedReleaseWithDiffAndCLI(t *testing.T) {
 	out.Reset()
 	errBuf.Reset()
 	if code := releaseverifier.RunCLIWithIO(timeout(t, 15*time.Second), []string{
-		"render", "--feed-url", lfs.srv.URL, "--pinned-root", rootPath, "--namespace-map", "compute=" + computeNS,
+		"render", "--feed-url", lfs.srv.URL, "--pinned-root", rootPath, "--namespace-map", "issuer=tenant-issuer,storage=tenant-storage,compute=" + computeNS,
 	}, noEnv, &out, &errBuf); code != 0 || !strings.Contains(out.String(), "kind: Deployment") || !strings.Contains(out.String(), "namespace: "+computeNS) {
 		t.Fatalf("CLI render code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
@@ -402,7 +402,7 @@ func TestReleaseVerifierReportsVerifiedReleaseWithDiffAndCLI(t *testing.T) {
 		"diff",
 		"--feed-url", lfs.srv.URL,
 		"--pinned-root", rootPath,
-		"--namespace-map", "compute=" + computeNS,
+		"--namespace-map", "issuer=tenant-issuer,storage=tenant-storage,compute=" + computeNS,
 		"--k8s-api-server", apiServer,
 		"--k8s-token-file", tokenFile,
 		"--k8s-ca-file", caFile,
@@ -443,7 +443,7 @@ func TestReleaseVerifierRefusesInvalidAndStaleReleasesWithReasons(t *testing.T) 
 		releaseverifier.Config{
 			PinnedRoot: baseRepo.pinnedRoot,
 			Channel:    release.ChannelStable,
-			Render:     releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			Render:     releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 			Now:        func() time.Time { return baseTime },
 		},
 		baseHTTPRepo,
@@ -468,7 +468,7 @@ func TestReleaseVerifierRefusesInvalidAndStaleReleasesWithReasons(t *testing.T) 
 			releaseverifier.Config{
 				PinnedRoot: repo.pinnedRoot,
 				Channel:    release.ChannelStable,
-				Render:     releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+				Render:     releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 				Now:        nowFn,
 			},
 			hRepo,
@@ -643,7 +643,7 @@ func TestReleaseVerifierReportsHelmAdoptionAndHandEditDrift(t *testing.T) {
 		releaseverifier.Config{
 			PinnedRoot: repo.pinnedRoot,
 			Channel:    release.ChannelStable,
-			Render:     releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			Render:     releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 			Now:        func() time.Time { return currentTime },
 		},
 		httpRepo,
@@ -756,7 +756,7 @@ func TestReleaseVerifierCannotCreateWorkloadsOrReadSecrets(t *testing.T) {
 		releaseverifier.Config{
 			PinnedRoot: repo.pinnedRoot,
 			Channel:    release.ChannelStable,
-			Render:     releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			Render:     releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 			Now:        func() time.Time { return now },
 		},
 		httpRepo,
@@ -917,7 +917,7 @@ func TestReleaseVerifierAllowListPodDriftAndLeastPrivilegeRBAC(t *testing.T) {
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.1.0",
 			PlatformNamespaces: []string{computeNS},
-			Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			Render:             releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(saClient),
 			Now:                func() time.Time { return now },
@@ -1292,7 +1292,7 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 			Channel:            release.ChannelStable,
 			RunningVersion:     "1.1.0",
 			PlatformNamespaces: []string{computeNS},
-			Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": computeNS}},
+			Render:             releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(computeNS)},
 			AllowList:          releaseverifier.NewK8sAllowListStore(saClient, updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(saClient),
 			Now:                func() time.Time { return now },
@@ -1542,6 +1542,9 @@ func newSymptomTwoMinorVerifier(
 	t.Helper()
 	cfg.PinnedRoot = h.pinnedRoot
 	cfg.Channel = release.ChannelStable
+	if len(cfg.Render.NamespaceMap) == 0 {
+		cfg.Render.NamespaceMap = fullNamespaceMap("tenant-compute")
+	}
 	cfg.Now = func() time.Time { return h.now }
 	v, err := releaseverifier.NewVerifier(cfg, h.fsRepo(), nil, store, nil, nil, releaseverifier.NewMetrics())
 	if err != nil {
@@ -1615,7 +1618,7 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 		RunningVersion:     "1.4.2",
 		InstalledManifest:  &m142,
 		PlatformNamespaces: []string{comp142},
-		Render:             releaseverifier.RenderOptions{NamespaceMap: map[string]string{"compute": comp142}},
+		Render:             releaseverifier.RenderOptions{NamespaceMap: fullNamespaceMap(comp142)},
 		PolicyGate:         symptomVersionPolicyGate{allowVersion: "1.4.3"},
 		AllowList:          releaseverifier.NewK8sAllowListStore(sa142, ns142, releaseverifier.AllowListObjectName),
 		Pods:               releaseverifier.NewK8sPodReader(sa142),
@@ -1698,4 +1701,12 @@ func TestReleaseVerifierTwoSupportedMinorsReportsCandidatesWithoutRefusal(t *tes
 	assertEnvtestReleaseAvailable(t, nsRec, "release-1.4.3", string(release.KindSecurity), string(release.KindSecurity))
 	assertEnvtestReleaseAvailable(t, nsRec, "release-1.5.2", string(release.KindFeature), string(release.KindSecurity))
 	assertEnvtestReleaseAbsent(t, "revoked 1.4.2 recovery", listEnvtestReleases(t, storeRec), "feed-stable", "release-1.5.1")
+}
+
+func fullNamespaceMap(computeNS string) map[string]string {
+	return map[string]string{
+		"issuer":  "tenant-issuer",
+		"storage": "tenant-storage",
+		"compute": computeNS,
+	}
 }
