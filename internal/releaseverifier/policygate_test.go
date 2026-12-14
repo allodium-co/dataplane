@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -581,9 +582,9 @@ func TestU2PolicyGateRingDelaysAndFreshInstall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			m := testPolicyManifest("1.4.1", 10, release.KindSecurity)
+			m := testPolicyManifest("1.5.0", 10, release.KindFeature)
 			m.Rollout = tc.rollout
-			wantEnd := first.Add(DefaultSecuritySoak + time.Duration(tc.wantDelayHr)*time.Hour)
+			wantEnd := first.Add(DefaultFeatureSoak + time.Duration(tc.wantDelayHr)*time.Hour)
 
 			dBefore := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, wantEnd.Add(-time.Second))
 			if dBefore.Satisfied() || dBefore.RingDelayHours != tc.wantDelayHr || !dBefore.SoakEndsAt.Equal(wantEnd) || dBefore.Ring != tc.ring {
@@ -595,6 +596,52 @@ func TestU2PolicyGateRingDelaysAndFreshInstall(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("security release ignores ring delay", func(t *testing.T) {
+		t.Parallel()
+		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
+			RunningVersion: "1.4.0",
+			Ring:           release.RingStandard,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sec := testPolicyManifest("1.4.1", 10, release.KindSecurity)
+		sec.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
+		wantEnd := first.Add(DefaultSecuritySoak)
+
+		dBefore := gate.Evaluate(ctx, UpdatePolicySecurityAuto, sec, digest, first, wantEnd.Add(-time.Second))
+		if dBefore.Satisfied() || dBefore.RingDelayHours != 0 || !dBefore.SoakEndsAt.Equal(wantEnd) {
+			t.Fatalf("security before 72h: %+v", dBefore)
+		}
+		dAt := gate.Evaluate(ctx, UpdatePolicySecurityAuto, sec, digest, first, wantEnd)
+		if !dAt.Satisfied() || dAt.RingDelayHours != 0 || !dAt.SoakEndsAt.Equal(wantEnd) {
+			t.Fatalf("security at 72h should ignore ring delay: %+v", dAt)
+		}
+	})
+
+	t.Run("overflowing ring delay saturates instead of wrapping negative", func(t *testing.T) {
+		t.Parallel()
+		gate, err := NewU2PolicyGate(U2PolicyGateConfig{
+			RunningVersion: "1.4.0",
+			Ring:           release.RingStandard,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, hugeHours := range []int{2562048, math.MaxInt32} {
+			m := testPolicyManifest("1.5.0", 11, release.KindFeature)
+			m.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: hugeHours}}
+			dFirst := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, first)
+			if dFirst.Satisfied() || dFirst.SoakSatisfied || !dFirst.SoakEndsAt.After(first.Add(365*24*time.Hour)) {
+				t.Fatalf("huge ring delay %d must saturate far in future: %+v", hugeHours, dFirst)
+			}
+			dLater := gate.Evaluate(ctx, UpdatePolicyAuto, m, digest, first, first.Add(10*24*time.Hour))
+			if dLater.Satisfied() || dLater.SoakSatisfied || !slices.Equal(dLater.WaitingFor, []string{WaitReasonSoak}) {
+				t.Fatalf("huge ring delay %d must not satisfy after 10d: %+v", hugeHours, dLater)
+			}
+		}
+	})
 
 	freshGate, err := NewU2PolicyGate(U2PolicyGateConfig{
 		Ring: release.RingLate,
@@ -799,4 +846,52 @@ func TestU2PolicyGateServerClockSkew(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("zero firstVerifiedAt waits for soak unless skipSoak and aligned", func(t *testing.T) {
+		t.Parallel()
+		gateSkewed, err := NewU2PolicyGate(U2PolicyGateConfig{
+			RunningVersion: "1.4.0",
+			ServerClock:    stubServerClock{now: now.Add(10 * time.Minute)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dZero := gateSkewed.Evaluate(ctx, UpdatePolicyAuto, manifest, digest, time.Time{}, now)
+		if dZero.Satisfied() || dZero.SoakSatisfied || !dZero.ClockSkewed || !dZero.SoakEndsAt.IsZero() {
+			t.Fatalf("zero firstVerifiedAt while skewed: %+v", dZero)
+		}
+		if !slices.Equal(dZero.WaitingFor, []string{WaitReasonSoak, WaitReasonClockSkew}) {
+			t.Fatalf("WaitingFor = %v, want [soak clock_skew]", dZero.WaitingFor)
+		}
+
+		gateZeroSkip, err := NewU2PolicyGate(U2PolicyGateConfig{
+			RunningVersion: "1.4.0",
+			ServerClock:    stubServerClock{now: now.Add(10 * time.Minute)},
+			Approvals: stubApprovalReader{items: []ReleaseApproval{{
+				Metadata: ObjectMeta{Name: "approval-skip"},
+				Spec:     ReleaseApprovalSpec{Version: "1.4.1", Digest: string(digest), SkipSoak: true},
+			}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dZeroSkip := gateZeroSkip.Evaluate(ctx, UpdatePolicyApprove, manifest, digest, time.Time{}, now)
+		if dZeroSkip.Satisfied() || !dZeroSkip.SkipSoak || !dZeroSkip.ClockSkewed {
+			t.Fatalf("zero firstVerifiedAt with skipSoak while skewed must still refuse: %+v", dZeroSkip)
+		}
+
+		zeroSoak := time.Duration(0)
+		gateAlignedZero, err := NewU2PolicyGate(U2PolicyGateConfig{
+			RunningVersion: "1.4.0",
+			SecuritySoak:   &zeroSoak,
+			ServerClock:    stubServerClock{now: now.Add(2 * time.Second)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dAlignedZero := gateAlignedZero.Evaluate(ctx, UpdatePolicySecurityAuto, manifest, digest, now.Add(2*time.Second), now)
+		if !dAlignedZero.Satisfied() || dAlignedZero.ClockSkewed {
+			t.Fatalf("aligned zero soak using server clock should promote: %+v", dAlignedZero)
+		}
+	})
 }

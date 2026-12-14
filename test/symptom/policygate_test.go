@@ -1,6 +1,7 @@
 package symptom
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -796,6 +797,51 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		h0.pollAt(t0.Add(168 * time.Hour))
 		assertGate(t, h0.release("release-1.5.1"), true)
 		h0.assertAllowList(img142, img151)
+
+		mSecDelay48 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		mSecDelay48.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 48}}
+		repoSec := newTestReleaseRepo(t, t0)
+		repoSec.publishRelease(m142, repoSec.targetKeys[:2], true)
+		repoSec.publishRelease(mSecDelay48, repoSec.targetKeys[:2], true)
+		extendPolicyRepoExpiry(repoSec, t0.Add(30*24*time.Hour))
+		_, httpRepoSec := newLiveFeedServer(t, repoSec)
+
+		hSec := newPolicyGateHarness(t, repoSec, httpRepoSec, t0, img142, releaseverifier.Config{
+			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			Ring:              release.RingStandard,
+			RunningVersion:    "1.4.2",
+			InstalledManifest: &m142,
+		})
+		hSec.pollAt(t0)
+		relSec0 := hSec.release("release-1.4.3")
+		if relSec0.Status.Gate.RingDelayHours != 0 {
+			t.Fatalf("security ringDelayHours = %d, want 0", relSec0.Status.Gate.RingDelayHours)
+		}
+		assertGate(t, relSec0, false, releaseverifier.WaitReasonSoak)
+		hSec.pollAt(t0.Add(72 * time.Hour))
+		assertGate(t, hSec.release("release-1.4.3"), true)
+		hSec.assertAllowList(img142, img143)
+
+		mOverflow := twoMinorVerifierManifest("1.5.1", 10, release.KindFeature, 1, img151)
+		mOverflow.Rollout = &release.Rollout{RingDelayHours: map[release.Ring]int{release.RingStandard: 2562048}}
+		repoOv := newTestReleaseRepo(t, t0)
+		repoOv.publishRelease(m142, repoOv.targetKeys[:2], true)
+		repoOv.publishRelease(mOverflow, repoOv.targetKeys[:2], true)
+		extendPolicyRepoExpiry(repoOv, t0.Add(30*24*time.Hour))
+		_, httpRepoOv := newLiveFeedServer(t, repoOv)
+
+		hOv := newPolicyGateHarness(t, repoOv, httpRepoOv, t0, img142, releaseverifier.Config{
+			UpdatePolicy:      releaseverifier.UpdatePolicyAuto,
+			Ring:              release.RingStandard,
+			RunningVersion:    "1.4.2",
+			InstalledManifest: &m142,
+		})
+		hOv.pollAt(t0)
+		assertGate(t, hOv.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
+		hOv.assertAllowList(img142)
+		hOv.pollAt(t0.Add(168 * time.Hour))
+		assertGate(t, hOv.release("release-1.5.1"), false, releaseverifier.WaitReasonSoak)
+		hOv.assertAllowList(img142)
 	})
 
 	t.Run("irreversible-migration-under-auto", func(t *testing.T) {
@@ -987,17 +1033,32 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 		allowKey := releaseverifier.AllowListKey(computeNS, "agent")
 
 		if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
-			t.Fatalf("seed PollOnce: %v", err)
+			t.Fatalf("behind-skewed PollOnce: %v", err)
+		}
+		behindRel := getReleaseFromEnvtest(t, updaterNS, "release-1.4.3")
+		assertGate(t, behindRel, false, releaseverifier.WaitReasonSoak, releaseverifier.WaitReasonClockSkew)
+		if !behindRel.Status.Gate.ClockSkewed {
+			t.Fatalf("expected clockSkewed=true when 73h behind, got %+v", behindRel.Status.Gate)
+		}
+		if behindRel.Status.FirstVerifiedAt != "" {
+			t.Fatalf("firstVerifiedAt must not be recorded while skewed, got %q", behindRel.Status.FirstVerifiedAt)
+		}
+		specBehind := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
+		if !slices.Equal(specBehind.Components[allowKey], []string{img142}) {
+			t.Fatalf("behind-skewed allowlist = %v, want only [%s]", specBehind.Components[allowKey], img142)
 		}
 
 		currentNow = time.Now().UTC().Add(10 * time.Minute)
 		if _, err := v.PollOnce(timeout(t, 15*time.Second)); err != nil {
-			t.Fatalf("skewed PollOnce: %v", err)
+			t.Fatalf("ahead-skewed PollOnce: %v", err)
 		}
 		skewedRel := getReleaseFromEnvtest(t, updaterNS, "release-1.4.3")
-		assertGate(t, skewedRel, false, releaseverifier.WaitReasonClockSkew)
+		assertGate(t, skewedRel, false, releaseverifier.WaitReasonSoak, releaseverifier.WaitReasonClockSkew)
 		if !skewedRel.Status.Gate.ClockSkewed {
 			t.Fatalf("expected clockSkewed=true, got %+v", skewedRel.Status.Gate)
+		}
+		if skewedRel.Status.FirstVerifiedAt != "" {
+			t.Fatalf("firstVerifiedAt must remain empty while skewed, got %q", skewedRel.Status.FirstVerifiedAt)
 		}
 		specSkewed := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
 		if !slices.Equal(specSkewed.Components[allowKey], []string{img142}) {
@@ -1009,16 +1070,69 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			t.Fatalf("aligned PollOnce: %v", err)
 		}
 		alignedRel := getReleaseFromEnvtest(t, updaterNS, "release-1.4.3")
-		assertGate(t, alignedRel, true)
+		assertGate(t, alignedRel, false, releaseverifier.WaitReasonSoak)
 		if alignedRel.Status.Gate.ClockSkewed {
 			t.Fatalf("expected clockSkewed=false, got %+v", alignedRel.Status.Gate)
 		}
-		specAligned := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
-		wantAligned := []string{img142, img143}
-		slices.Sort(wantAligned)
-		if !slices.Equal(specAligned.Components[allowKey], wantAligned) {
-			t.Fatalf("aligned allowlist = %v, want %v", specAligned.Components[allowKey], wantAligned)
+		if alignedRel.Status.FirstVerifiedAt == "" {
+			t.Fatal("expected firstVerifiedAt to be recorded once aligned with API server Date")
 		}
+		recordedFirst, err := time.Parse(time.RFC3339, alignedRel.Status.FirstVerifiedAt)
+		if err != nil {
+			t.Fatalf("parse firstVerifiedAt %q: %v", alignedRel.Status.FirstVerifiedAt, err)
+		}
+		if delta := recordedFirst.Sub(currentNow); delta < -time.Minute || delta > time.Minute {
+			t.Fatalf("firstVerifiedAt = %s, want near aligned server time %s", recordedFirst, currentNow)
+		}
+		specAligned := getEnvtestImageAllowListSpec(t, updaterNS, releaseverifier.AllowListObjectName)
+		if !slices.Equal(specAligned.Components[allowKey], []string{img142}) {
+			t.Fatalf("aligned allowlist must wait full soak before promoting, got %v", specAligned.Components[allowKey])
+		}
+	})
+
+	t.Run("clock-skew-full-soak-after-alignment", func(t *testing.T) {
+		m143 := twoMinorVerifierManifest("1.4.3", 11, release.KindSecurity, 1, img143)
+		repo := newTestReleaseRepo(t, t0.Add(-10*24*time.Hour))
+		repo.publishRelease(m142, repo.targetKeys[:2], true)
+		repo.publishRelease(m143, repo.targetKeys[:2], true)
+		extendPolicyRepoExpiry(repo, t0.Add(30*24*time.Hour))
+		_, httpRepo := newLiveFeedServer(t, repo)
+
+		serverNow := t0
+		srvClock := symptomServerClockFunc(func() time.Time { return serverNow })
+		h := newPolicyGateHarness(t, repo, httpRepo, t0.Add(-7*24*time.Hour), img142, releaseverifier.Config{
+			UpdatePolicy:      releaseverifier.UpdatePolicySecurityAuto,
+			RunningVersion:    "1.4.2",
+			InstalledManifest: &m142,
+			ServerClock:       srvClock,
+		})
+
+		h.pollAt(t0.Add(-7 * 24 * time.Hour))
+		relSkew := h.release("release-1.4.3")
+		assertGate(t, relSkew, false, releaseverifier.WaitReasonSoak, releaseverifier.WaitReasonClockSkew)
+		if relSkew.Status.FirstVerifiedAt != "" {
+			t.Fatalf("skewed poll recorded firstVerifiedAt=%q", relSkew.Status.FirstVerifiedAt)
+		}
+		h.assertAllowList(img142)
+
+		serverNow = t0
+		h.pollAt(t0)
+		relAlign := h.release("release-1.4.3")
+		assertGate(t, relAlign, false, releaseverifier.WaitReasonSoak)
+		if relAlign.Status.FirstVerifiedAt != t0.Format(time.RFC3339) {
+			t.Fatalf("aligned firstVerifiedAt = %q, want %q", relAlign.Status.FirstVerifiedAt, t0.Format(time.RFC3339))
+		}
+		h.assertAllowList(img142)
+
+		serverNow = t0.Add(71 * time.Hour)
+		h.pollAt(t0.Add(71 * time.Hour))
+		assertGate(t, h.release("release-1.4.3"), false, releaseverifier.WaitReasonSoak)
+		h.assertAllowList(img142)
+
+		serverNow = t0.Add(72 * time.Hour)
+		h.pollAt(t0.Add(72 * time.Hour))
+		assertGate(t, h.release("release-1.4.3"), true)
+		h.assertAllowList(img142, img143)
 	})
 
 	t.Run("allowlist-retains-current-and-previous-and-never-shrinks", func(t *testing.T) {
@@ -1098,4 +1212,10 @@ func TestPolicyGateRingDelayIrreversibleMigrationFreshInstallCosignAndClockSkew(
 			t.Errorf("updater.tf updater_cosign_keys ConfigMap does not reference var.updater_cosign_public_keys")
 		}
 	})
+}
+
+type symptomServerClockFunc func() time.Time
+
+func (f symptomServerClockFunc) ServerTime(context.Context) (time.Time, error) {
+	return f(), nil
 }

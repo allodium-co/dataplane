@@ -628,9 +628,13 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	if err != nil {
 		return Release{}, verifiedReleasePromotion{}, err
 	}
-	firstVerifiedAt := v.resolveFirstVerifiedAt(ctx, cand, now)
+	existingFirst, hasExistingFirst := v.existingFirstVerifiedAt(ctx, cand)
+	serverTime, serverSkewed := v.observeServerClock(ctx, now)
+	evalFirst := selectEvaluationFirstVerifiedAt(existingFirst, hasExistingFirst, serverTime, serverSkewed, now)
 	reqs := evaluateRequirements(cand.Manifest.Requires, v.cfg)
-	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, cand.Manifest, cand.Digest, firstVerifiedAt, now)
+	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, cand.Manifest, cand.Digest, evalFirst, now)
+	decision = applyObservedClockSkew(decision, serverSkewed)
+	firstVerifiedAt := v.recordFirstVerifiedAt(cand.Digest, existingFirst, hasExistingFirst, evalFirst, decision.ClockSkewed)
 	gateStatus := buildPolicyGateStatus(v.cfg.UpdatePolicy, decision, reqs.Met)
 	rel := v.buildVerifiedRelease(res, evaluatedCandidate{
 		cand:            cand,
@@ -653,15 +657,76 @@ func (v *Verifier) evaluateVerifiedCandidate(
 	return rel, promo, nil
 }
 
-func (v *Verifier) resolveFirstVerifiedAt(ctx context.Context, cand releasetrust.Candidate, now time.Time) time.Time {
-	ts := now.UTC()
+func (v *Verifier) existingFirstVerifiedAt(ctx context.Context, cand releasetrust.Candidate) (time.Time, bool) {
 	if stored, ok := v.storedFirstVerifiedAt(ctx, cand); ok {
-		ts = stored
-	} else if prev, ok := v.firstVerified[cand.Digest]; ok {
-		ts = prev
+		return stored, true
 	}
-	v.firstVerified[cand.Digest] = ts
-	return ts
+	prev, ok := v.firstVerified[cand.Digest]
+	return prev, ok
+}
+
+func (v *Verifier) observeServerClock(ctx context.Context, now time.Time) (time.Time, bool) {
+	if v.cfg.ServerClock == nil {
+		return time.Time{}, false
+	}
+	maxSkew := v.cfg.MaxClockSkew
+	if maxSkew <= 0 {
+		maxSkew = DefaultMaxClockSkew
+	}
+	serverTime, err := v.cfg.ServerClock.ServerTime(ctx)
+	if err != nil {
+		return time.Time{}, true
+	}
+	serverUTC := serverTime.UTC()
+	return serverUTC, absDuration(now.UTC().Sub(serverUTC)) > maxSkew
+}
+
+func selectEvaluationFirstVerifiedAt(
+	existing time.Time,
+	hasExisting bool,
+	serverTime time.Time,
+	serverSkewed bool,
+	now time.Time,
+) time.Time {
+	if hasExisting {
+		return existing
+	}
+	if serverSkewed {
+		return time.Time{}
+	}
+	if !serverTime.IsZero() {
+		return serverTime.UTC()
+	}
+	return now.UTC()
+}
+
+func applyObservedClockSkew(decision PolicyGateDecision, serverSkewed bool) PolicyGateDecision {
+	if !serverSkewed {
+		return decision
+	}
+	decision.ClockSkewed = true
+	if !slices.Contains(decision.WaitingFor, WaitReasonClockSkew) {
+		decision.WaitingFor = append(decision.WaitingFor, WaitReasonClockSkew)
+	}
+	return decision
+}
+
+func (v *Verifier) recordFirstVerifiedAt(
+	digest release.Digest,
+	existing time.Time,
+	hasExisting bool,
+	evaluated time.Time,
+	clockSkewed bool,
+) time.Time {
+	if hasExisting {
+		v.firstVerified[digest] = existing
+		return existing
+	}
+	if clockSkewed || evaluated.IsZero() {
+		return time.Time{}
+	}
+	v.firstVerified[digest] = evaluated
+	return evaluated
 }
 
 func (v *Verifier) storedFirstVerifiedAt(ctx context.Context, cand releasetrust.Candidate) (time.Time, bool) {
@@ -911,7 +976,7 @@ func (v *Verifier) buildVerifiedRelease(
 			RootFingerprint:    rootFingerprint(res.State.Root, v.cfg.PinnedRoot),
 			Reason:             reason,
 			Message:            msg,
-			FirstVerifiedAt:    eval.firstVerifiedAt.UTC().Format(time.RFC3339),
+			FirstVerifiedAt:    formatOptionalRFC3339(eval.firstVerifiedAt),
 			LastCheckedAt:      now.Format(time.RFC3339),
 			TimestampExpiresAt: timestampExpiry(res.State.Timestamp),
 			Warnings:           convertWarnings(cand.Warnings),

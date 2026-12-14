@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"time"
@@ -346,16 +347,17 @@ func (g *U2PolicyGate) Evaluate(
 	firstVerifiedAt, now time.Time,
 ) PolicyGateDecision {
 	lookup := g.lookupApprovals(ctx, manifestDigest)
+	evalNow, clockSkewed := g.checkServerClock(ctx, now)
 	decision := PolicyGateDecision{
 		Ring:         g.ring,
 		Cosigned:     g.isCosigned(lookup, manifestDigest, manifest.Sequence),
-		ClockSkewed:  g.isClockSkewed(ctx, now),
+		ClockSkewed:  clockSkewed,
 		ApprovalName: matchedApprovalName(lookup),
 	}
 	if policy == UpdatePolicyManual {
 		return g.evaluateManual(decision, manifest, lookup)
 	}
-	return g.evaluateAutomatic(decision, policy, manifest, lookup, firstVerifiedAt, now)
+	return g.evaluateAutomatic(decision, policy, manifest, lookup, firstVerifiedAt, evalNow)
 }
 
 func (g *U2PolicyGate) evaluateManual(
@@ -419,9 +421,16 @@ func (g *U2PolicyGate) applySoak(
 		return
 	}
 	baseSoak := g.baseSoakDuration(effKind, needsApproval)
-	ringDelayHours := resolveRingDelayHours(manifest.Rollout, g.ring)
-	soakEndsAt := firstVerifiedAt.UTC().Add(baseSoak + time.Duration(ringDelayHours)*time.Hour)
+	ringDelayHours := resolveRingDelayHours(manifest.Rollout, g.ring, effKind)
 	decision.RingDelayHours = ringDelayHours
+	if firstVerifiedAt.IsZero() {
+		if approvalSkipsSoak(lookup) {
+			decision.SoakSatisfied = true
+			decision.SkipSoak = true
+		}
+		return
+	}
+	soakEndsAt := firstVerifiedAt.UTC().Add(totalSoakDuration(baseSoak, ringDelayHours))
 	decision.SoakEndsAt = soakEndsAt
 	if approvalSkipsSoak(lookup) {
 		decision.SoakSatisfied = true
@@ -429,6 +438,17 @@ func (g *U2PolicyGate) applySoak(
 		return
 	}
 	decision.SoakSatisfied = !now.UTC().Before(soakEndsAt)
+}
+
+func totalSoakDuration(base time.Duration, ringDelayHours int) time.Duration {
+	if ringDelayHours <= 0 {
+		return base
+	}
+	maxHours := int64(math.MaxInt64-base) / int64(time.Hour)
+	if int64(ringDelayHours) >= maxHours {
+		return time.Duration(math.MaxInt64)
+	}
+	return base + time.Duration(ringDelayHours)*time.Hour
 }
 
 func (g *U2PolicyGate) isFreshInstall() bool {
@@ -445,8 +465,8 @@ func (g *U2PolicyGate) baseSoakDuration(effKind release.Kind, needsApproval bool
 	return g.featureSoak
 }
 
-func resolveRingDelayHours(rollout *release.Rollout, ring release.Ring) int {
-	if rollout == nil || rollout.RingDelayHours == nil {
+func resolveRingDelayHours(rollout *release.Rollout, ring release.Ring, effKind release.Kind) int {
+	if effKind == release.KindSecurity || rollout == nil || rollout.RingDelayHours == nil {
 		return 0
 	}
 	hours := rollout.RingDelayHours[ring]
@@ -498,15 +518,19 @@ func hasValidCosignature(approvals []ReleaseApproval, digest release.Digest, seq
 	return false
 }
 
-func (g *U2PolicyGate) isClockSkewed(ctx context.Context, now time.Time) bool {
+func (g *U2PolicyGate) checkServerClock(ctx context.Context, now time.Time) (time.Time, bool) {
 	if g.serverClock == nil {
-		return false
+		return now.UTC(), false
 	}
 	serverTime, err := g.serverClock.ServerTime(ctx)
 	if err != nil {
-		return true
+		return now.UTC(), true
 	}
-	return absDuration(now.UTC().Sub(serverTime.UTC())) > g.maxClockSkew
+	serverUTC := serverTime.UTC()
+	if absDuration(now.UTC().Sub(serverUTC)) > g.maxClockSkew {
+		return serverUTC, true
+	}
+	return serverUTC, false
 }
 
 func absDuration(d time.Duration) time.Duration {

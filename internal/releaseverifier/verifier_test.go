@@ -1887,4 +1887,126 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			t.Errorf("custom gate message = %q, want verified and available", customRel.Status.Message)
 		}
 	})
+
+	t.Run("skewed clock does not record firstVerifiedAt and full soak starts from server time upon alignment", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, t0.Add(-10*24*time.Hour))
+		m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+		m143 := twoMinorTestManifest("1.4.3", 9, release.KindSecurity, 1, "b")
+		feed.publish(m142, true, feed.targetKeys[:2])
+		feed.publish(m143, true, feed.targetKeys[:2])
+		feed.writeTimestamp(t0.Add(30 * 24 * time.Hour))
+
+		localNow := t0.Add(-7 * 24 * time.Hour)
+		serverNow := t0
+		var clockErr error
+		clk := &dynamicServerClock{
+			fn: func() (time.Time, error) {
+				if clockErr != nil {
+					return time.Time{}, clockErr
+				}
+				return serverNow, nil
+			},
+		}
+		store := newMemReleaseStore()
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		v, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &m142,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicySecurityAuto,
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			ServerClock:        clk,
+			Now:                func() time.Time { return localNow },
+		}, feed.fsRepo(), nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		relSkew, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce skewed: %v", err)
+		}
+		if relSkew.Status.FirstVerifiedAt != "" || relSkew.Status.Gate.Promoted || !relSkew.Status.Gate.ClockSkewed {
+			t.Fatalf("skewed poll must not record firstVerifiedAt or promote: %+v", relSkew.Status)
+		}
+
+		clockErr = errors.New("api unreachable")
+		relErr, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce clock err: %v", err)
+		}
+		if relErr.Status.FirstVerifiedAt != "" || !relErr.Status.Gate.ClockSkewed {
+			t.Fatalf("clock error must fail closed without recording firstVerifiedAt: %+v", relErr.Status)
+		}
+
+		clockErr = nil
+		localNow = t0.Add(-30 * time.Second)
+		serverNow = t0
+		relAligned, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce aligned: %v", err)
+		}
+		if relAligned.Status.FirstVerifiedAt != serverNow.Format(time.RFC3339) {
+			t.Fatalf("aligned FirstVerifiedAt = %q, want server time %q", relAligned.Status.FirstVerifiedAt, serverNow.Format(time.RFC3339))
+		}
+		if relAligned.Status.Gate.Promoted || relAligned.Status.Gate.ClockSkewed || !slices.Equal(relAligned.Status.Gate.WaitingFor, []string{WaitReasonSoak}) {
+			t.Fatalf("aligned poll must start full soak: %+v", relAligned.Status.Gate)
+		}
+
+		localNow = t0.Add(72 * time.Hour)
+		serverNow = t0.Add(72*time.Hour - 2*time.Hour)
+		relLaterSkew, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce later skew: %v", err)
+		}
+		if relLaterSkew.Status.FirstVerifiedAt != t0.Format(time.RFC3339) || relLaterSkew.Status.Gate.Promoted || !relLaterSkew.Status.Gate.ClockSkewed {
+			t.Fatalf("later skew must keep existing FirstVerifiedAt and refuse promotion: %+v", relLaterSkew.Status)
+		}
+
+		localNow = t0.Add(72 * time.Hour)
+		serverNow = t0.Add(72 * time.Hour)
+		relPromoted, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce promoted: %v", err)
+		}
+		if !relPromoted.Status.Gate.Promoted || relPromoted.Status.Gate.ClockSkewed {
+			t.Fatalf("expected promotion after full aligned soak: %+v", relPromoted.Status.Gate)
+		}
+
+		vCustomSkew, err := NewVerifier(Config{
+			PinnedRoot: feed.pinnedRoot,
+			Channel:    release.ChannelStable,
+			PolicyGate: &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
+			ServerClock: stubServerClock{
+				now: t0.Add(20 * time.Minute),
+			},
+			Render: RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:    func() time.Time { return t0 },
+		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier custom skew: %v", err)
+		}
+		relCustomSkew, err := vCustomSkew.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce custom skew: %v", err)
+		}
+		if relCustomSkew.Status.FirstVerifiedAt != "" || relCustomSkew.Status.Gate.Promoted || !relCustomSkew.Status.Gate.ClockSkewed {
+			t.Fatalf("custom gate with server skew must refuse and not write FirstVerifiedAt: %+v", relCustomSkew.Status)
+		}
+	})
+}
+
+type dynamicServerClock struct {
+	fn func() (time.Time, error)
+}
+
+func (c *dynamicServerClock) ServerTime(context.Context) (time.Time, error) {
+	return c.fn()
 }
