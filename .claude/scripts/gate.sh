@@ -357,6 +357,11 @@ run_tf() {
   step "check-idp-mapping-validation"
   scripts/check-idp-mapping-validation.sh || fail "check-idp-mapping-validation"
 
+  # The module's updater_channel validation must match the release contract's
+  # channels at validate time. Same as ci.yml.
+  step "check-updater-channel-validation"
+  scripts/check-updater-channel-validation.sh || fail "check-updater-channel-validation"
+
   # The release workflow uses check-updater-image-pin.sh to refuse publishing
   # while updater_image still defaults to the all-zeros placeholder digest.
   # Same as ci.yml.
