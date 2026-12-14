@@ -1244,14 +1244,14 @@ variable "updater_feed_cidrs" {
 }
 
 variable "updater_channel" {
-  description = "Release channel the verifier tracks: stable (default), rc, or canary."
+  description = "Release channel the verifier tracks: stable (default), beta, or dev."
   type        = string
   default     = "stable"
   nullable    = false
 
   validation {
-    condition     = contains(["stable", "rc", "canary"], var.updater_channel)
-    error_message = "updater_channel must be one of stable, rc, or canary."
+    condition     = contains(["stable", "beta", "dev"], var.updater_channel)
+    error_message = "updater_channel must be one of stable, beta, or dev."
   }
 }
 

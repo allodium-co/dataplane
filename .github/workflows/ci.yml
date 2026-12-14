@@ -563,6 +563,14 @@ jobs:
           TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
         run: bash scripts/check-idp-mapping-validation.sh
 
+      # The module's updater_channel validation must match the release
+      # contract's channels at validate time. Same check as the tf section of
+      # gate.sh.
+      - name: Check updater_channel validation
+        env:
+          TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
+        run: bash scripts/check-updater-channel-validation.sh
+
       # The release workflow uses check-updater-image-pin.sh to refuse
       # publishing while updater_image still defaults to the all-zeros
       # placeholder digest. Same check as the tf section of gate.sh.
