@@ -125,7 +125,7 @@ else
   fi
   previous_polaris="${previous_polaris:-$(tag_trailer Previous-Polaris-Schema)}"
   if ! [[ "$previous_polaris" =~ ^[1-9][0-9]*$ ]]; then
-    echo "error: $PREVIOUS_TAG records no Polaris schema version ($STEPS_JSON has no polaris_schema_version). Tag with the trailer \"Previous-Polaris-Schema: <n>\", or set PREVIOUS_POLARIS_SCHEMA." >&2
+    echo "error: no valid Polaris schema version for the previous release $PREVIOUS_TAG (got \"$previous_polaris\" from PREVIOUS_POLARIS_SCHEMA, its $STEPS_JSON, or this tag's Previous-Polaris-Schema trailer). Tag with the trailer \"Previous-Polaris-Schema: <n>\", or set PREVIOUS_POLARIS_SCHEMA to a positive integer." >&2
     exit 1
   fi
 fi
