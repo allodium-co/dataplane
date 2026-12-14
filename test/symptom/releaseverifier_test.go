@@ -1251,10 +1251,27 @@ func TestUpdaterAdmissionPolicyWarnsOnUnlistedDigestAndAdmitsListed(t *testing.T
 	}
 }
 
+func assertStagingRootRole(t *testing.T, root *metadata.Metadata[metadata.RootType], roleName string, wantThreshold, wantKeyCount int) {
+	t.Helper()
+	role, ok := root.Signed.Roles[roleName]
+	if !ok || role == nil {
+		t.Fatalf("staging-root.json missing role %q", roleName)
+	}
+	if role.Threshold != wantThreshold || len(role.KeyIDs) != wantKeyCount {
+		t.Fatalf("staging-root.json role %q = (threshold=%d, keys=%d), want (threshold=%d, keys=%d)",
+			roleName, role.Threshold, len(role.KeyIDs), wantThreshold, wantKeyCount)
+	}
+}
+
 func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
+	const wantDigest = release.Digest("sha256:d40f58e79c25878983fbfe8ea287667cc7a4985fc55e775f646309177766b09a")
+
 	raw, err := os.ReadFile(filepath.Join("..", "..", "terraform", "modules", "data-plane", "files", "staging-root.json"))
 	if err != nil {
 		t.Fatalf("read staging-root.json: %v", err)
+	}
+	if got := release.DigestBytes(raw); got != wantDigest {
+		t.Fatalf("staging-root.json digest = %s, want published staging root %s", got, wantDigest)
 	}
 	root, err := metadata.Root().FromBytes(raw)
 	if err != nil {
@@ -1263,6 +1280,14 @@ func TestStagingRootParsesWithReleaseTrust(t *testing.T) {
 	if err := root.VerifyDelegate(metadata.ROOT, root); err != nil {
 		t.Fatalf("verify staging-root.json self-signatures: %v", err)
 	}
+	if root.Signed.Version != 1 || !root.Signed.ConsistentSnapshot {
+		t.Fatalf("staging-root.json version=%d consistent_snapshot=%v, want version=1 consistent_snapshot=true",
+			root.Signed.Version, root.Signed.ConsistentSnapshot)
+	}
+	assertStagingRootRole(t, root, metadata.ROOT, 2, 3)
+	assertStagingRootRole(t, root, metadata.TARGETS, 2, 3)
+	assertStagingRootRole(t, root, metadata.SNAPSHOT, 1, 1)
+	assertStagingRootRole(t, root, metadata.TIMESTAMP, 1, 1)
 	sigsumCfg, found, err := releasetrust.ExtractRootSigsumConfig(root)
 	if err != nil || !found || sigsumCfg.Mode != releasetrust.LogProofWarn {
 		t.Fatalf("staging root sigsum config = (%+v, %v, %v), want warn mode", sigsumCfg, found, err)

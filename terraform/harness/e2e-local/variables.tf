@@ -177,17 +177,28 @@ variable "update_policy" {
 }
 
 variable "updater_feed_url" {
-  description = "Optional signed TUF feed URL for the release verifier; empty runs in offline mode."
+  description = "Signed TUF release feed URL for the release verifier; defaults to the public staging feed (set empty for offline mode)."
   type        = string
-  default     = ""
+  default     = "https://allodium-co.github.io/releases/staging"
   nullable    = false
 }
 
 variable "updater_feed_cidrs" {
-  description = "Optional egress CIDRs for updater_feed_url."
+  description = "Egress CIDRs for updater_feed_url; defaults to the GitHub Pages CIDRs published at https://allodium-co.github.io/releases/staging/egress-cidrs.json."
   type        = list(string)
-  default     = []
-  nullable    = false
+  default = [
+    "185.199.108.153/32",
+    "185.199.109.153/32",
+    "185.199.110.153/32",
+    "185.199.111.153/32",
+    "192.30.252.153/32",
+    "192.30.252.154/32",
+    "2606:50c0:8000::153/128",
+    "2606:50c0:8001::153/128",
+    "2606:50c0:8002::153/128",
+    "2606:50c0:8003::153/128",
+  ]
+  nullable = false
 }
 
 variable "updater_poll_interval" {
