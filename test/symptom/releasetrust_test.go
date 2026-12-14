@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -68,6 +69,13 @@ type testReleaseRepo struct {
 	files       map[string][]byte
 	targets     map[string]*metadata.TargetFiles
 	revocations release.RevocationList
+	listedHolds map[release.Digest]release.Digest
+	holdsIndex  holdsIndexPublication
+}
+
+type holdsIndexPublication struct {
+	omitMeta     bool
+	replaceBytes []byte
 }
 
 func newTestECDSAKey(t *testing.T) testKey {
@@ -194,18 +202,19 @@ func (s testSigsum) prove(t *testing.T, rawManifest []byte) []byte {
 func newTestReleaseRepo(t *testing.T, now time.Time) *testReleaseRepo {
 	t.Helper()
 	r := &testReleaseRepo{
-		t:          t,
-		now:        now.UTC().Truncate(time.Second),
-		rootKeys:   []testKey{newTestECDSAKey(t), newTestECDSAKey(t), newTestECDSAKey(t)},
-		targetKeys: []testKey{newTestECDSAKey(t), newTestECDSAKey(t), newTestECDSAKey(t)},
-		rootThresh: 2,
-		tgtThresh:  2,
-		snapKey:    newTestEd25519Key(t),
-		tsKey:      newTestEd25519Key(t),
-		sigsum:     newTestSigsum(t),
-		logMode:    releasetrust.LogProofRequired,
-		files:      make(map[string][]byte),
-		targets:    make(map[string]*metadata.TargetFiles),
+		t:           t,
+		now:         now.UTC().Truncate(time.Second),
+		rootKeys:    []testKey{newTestECDSAKey(t), newTestECDSAKey(t), newTestECDSAKey(t)},
+		targetKeys:  []testKey{newTestECDSAKey(t), newTestECDSAKey(t), newTestECDSAKey(t)},
+		rootThresh:  2,
+		tgtThresh:   2,
+		snapKey:     newTestEd25519Key(t),
+		tsKey:       newTestEd25519Key(t),
+		sigsum:      newTestSigsum(t),
+		logMode:     releasetrust.LogProofRequired,
+		files:       make(map[string][]byte),
+		targets:     make(map[string]*metadata.TargetFiles),
+		listedHolds: make(map[release.Digest]release.Digest),
 	}
 	r.writeRoot(1, r.now.Add(365*24*time.Hour), r.rootKeys[:2])
 	r.pinnedRoot = append([]byte(nil), r.files["metadata/1.root.json"]...)
@@ -383,6 +392,7 @@ func (r *testReleaseRepo) signTargetsSnapshotTimestamp(
 	snap := metadata.Snapshot(snapExp)
 	snap.Signed.Version = r.snapVersion
 	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
+	r.writeHoldsIndex(snap)
 	if _, err := snap.Sign(r.snapKey.signer); err != nil {
 		r.t.Fatalf("sign snapshot: %v", err)
 	}
@@ -404,6 +414,39 @@ func (r *testReleaseRepo) signTargetsSnapshotTimestamp(
 		r.t.Fatalf("marshal timestamp: %v", err)
 	}
 	r.files["metadata/timestamp.json"] = tsRaw
+}
+
+func (r *testReleaseRepo) writeHoldsIndex(snap *metadata.Metadata[metadata.SnapshotType]) {
+	r.t.Helper()
+	raw := r.holdsIndex.replaceBytes
+	if raw == nil {
+		encoded, err := json.Marshal(releasetrust.HoldsIndex{Schema: releasetrust.CurrentHoldsIndexSchemaVersion, Holds: r.listedHolds})
+		if err != nil {
+			r.t.Fatalf("marshal holds index: %v", err)
+		}
+		raw = encoded
+	}
+	r.files[releasetrust.HoldsIndexPath(snap.Signed.Version)] = raw
+	if r.holdsIndex.omitMeta {
+		return
+	}
+	sum := sha256.Sum256(raw)
+	snap.Signed.Meta[releasetrust.HoldsIndexMetaKey] = &metadata.MetaFiles{
+		Version: snap.Signed.Version,
+		Length:  int64(len(raw)),
+		Hashes:  metadata.Hashes{release.HashSHA256: sum[:]},
+	}
+}
+
+func (r *testReleaseRepo) placeListedHold(d release.Digest, raw []byte) {
+	r.t.Helper()
+	holdPath, err := releasetrust.HoldPath(d)
+	if err != nil {
+		r.t.Fatalf("hold path: %v", err)
+	}
+	r.files[holdPath] = raw
+	r.listedHolds[d] = release.DigestBytes(raw)
+	r.signTargetsSnapshotTimestamp(r.targetKeys[:2], r.now.Add(180*24*time.Hour), r.now.Add(30*24*time.Hour), r.now.Add(7*24*time.Hour))
 }
 
 func (r *testReleaseRepo) httpRepo() releasetrust.Repository {
@@ -443,6 +486,10 @@ func (r *testReleaseRepo) clone() *testReleaseRepo {
 		cp := *v
 		targets[k] = &cp
 	}
+	listedHolds := make(map[release.Digest]release.Digest, len(r.listedHolds))
+	for k, v := range r.listedHolds {
+		listedHolds[k] = v
+	}
 	return &testReleaseRepo{
 		t:           r.t,
 		now:         r.now,
@@ -462,6 +509,8 @@ func (r *testReleaseRepo) clone() *testReleaseRepo {
 		files:       files,
 		targets:     targets,
 		revocations: r.revocations,
+		listedHolds: listedHolds,
+		holdsIndex:  r.holdsIndex,
 	}
 }
 
@@ -970,6 +1019,7 @@ func TestReleaseTrustHonoursRootConfiguredThresholdAndLogProofPolicy(t *testing.
 		snap := metadata.Snapshot(now.Add(30 * 24 * time.Hour))
 		snap.Signed.Version = smuggledInTargets.snapVersion
 		snap.Signed.Meta["targets.json"] = metadata.MetaFile(smuggledInTargets.tgtVersion)
+		smuggledInTargets.writeHoldsIndex(snap)
 		if _, err := snap.Sign(smuggledInTargets.snapKey.signer); err != nil {
 			t.Fatalf("sign snapshot: %v", err)
 		}

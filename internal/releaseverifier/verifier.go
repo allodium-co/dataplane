@@ -1055,6 +1055,7 @@ var reasonCheckMap = map[releasetrust.Reason]string{
 	releasetrust.ReasonMissingLogProof:       "sigsum_log_proof",
 	releasetrust.ReasonInvalidLogProof:       "sigsum_log_proof",
 	releasetrust.ReasonHeld:                  "hold",
+	releasetrust.ReasonInvalidHoldsIndex:     "hold",
 	releasetrust.ReasonUnmappedNamespace:     "namespaces",
 	releasetrust.ReasonUpdaterTooOld:         "requirements",
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -66,6 +67,7 @@ type unitRepo struct {
 	pinnedRoot  []byte
 	files       map[string][]byte
 	targets     map[string]*metadata.TargetFiles
+	listedHolds map[release.Digest]release.Digest
 }
 
 func makeECDSAKey(t *testing.T, curve elliptic.Curve, h crypto.Hash) unitKey {
@@ -214,6 +216,7 @@ func newUnitRepo(t *testing.T, now time.Time) *unitRepo {
 		tgtThresh:   2,
 		files:       make(map[string][]byte),
 		targets:     make(map[string]*metadata.TargetFiles),
+		listedHolds: make(map[release.Digest]release.Digest),
 	}
 	r.writeRoot(1, r.now.Add(365*24*time.Hour), r.rootKeys[:2])
 	r.pinnedRoot = append([]byte(nil), r.files["metadata/1.root.json"]...)
@@ -369,6 +372,7 @@ func (r *unitRepo) resignOnline(targetSigners []unitKey) {
 	snap := metadata.Snapshot(r.now.Add(30 * 24 * time.Hour))
 	snap.Signed.Version = r.snapVersion
 	snap.Signed.Meta["targets.json"] = metadata.MetaFile(r.tgtVersion)
+	r.writeHoldsIndex(snap)
 	if _, err := snap.Sign(r.snapKey.signer); err != nil {
 		r.t.Fatal(err)
 	}
@@ -394,6 +398,32 @@ func (r *unitRepo) resignOnline(targetSigners []unitKey) {
 		r.t.Fatal(err)
 	}
 	r.files["metadata/timestamp.json"] = tsRaw
+}
+
+func (r *unitRepo) writeHoldsIndex(snap *metadata.Metadata[metadata.SnapshotType]) {
+	r.t.Helper()
+	raw, err := json.Marshal(HoldsIndex{Schema: CurrentHoldsIndexSchemaVersion, Holds: r.listedHolds})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	sum := sha256.Sum256(raw)
+	snap.Signed.Meta[HoldsIndexMetaKey] = &metadata.MetaFiles{
+		Version: snap.Signed.Version,
+		Length:  int64(len(raw)),
+		Hashes:  metadata.Hashes{release.HashSHA256: sum[:]},
+	}
+	r.files[HoldsIndexPath(snap.Signed.Version)] = raw
+}
+
+func (r *unitRepo) placeListedHold(d release.Digest, raw []byte) {
+	r.t.Helper()
+	p, err := HoldPath(d)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.files[p] = raw
+	r.listedHolds[d] = release.DigestBytes(raw)
+	r.resignOnline(r.targetKeys[:2])
 }
 
 func (r *unitRepo) fsRepo() Repository {
@@ -1185,18 +1215,19 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		emptyIndex := HoldsIndex{Schema: CurrentHoldsIndexSchemaVersion, Holds: map[release.Digest]release.Digest{}}
 		holdFS := NewFSRepository(fstest.MapFS{holdPath: {Data: holdDoc}})
-		if err := checkHold(context.Background(), holdFS, t1.Digest(), rootMeta, now); err == nil {
+		if err := checkHold(context.Background(), holdFS, t1.Digest(), rootMeta, emptyIndex, now); err == nil {
 			t.Fatal("expected ReasonHeld from checkHold")
 		}
 		bigHoldFS := NewFSRepository(fstest.MapFS{holdPath: {Data: bytes.Repeat([]byte("a"), maxHoldBytes+10)}})
-		if err := checkHold(context.Background(), bigHoldFS, t1.Digest(), rootMeta, now); err != nil {
-			t.Fatalf("oversized unverified hold should be ignored, got %v", err)
+		if reason, _ := ReasonOf(checkHold(context.Background(), bigHoldFS, t1.Digest(), rootMeta, emptyIndex, now)); reason != ReasonHeld {
+			t.Fatalf("oversized unlisted hold must refuse as held, got %q", reason)
 		}
-		if err := checkHold(context.Background(), failingRepo{err: errRepositoryFetch}, t1.Digest(), rootMeta, now); err == nil {
-			t.Fatal("expected unavailable error when hold fetch fails")
+		if reason, _ := ReasonOf(checkHold(context.Background(), failingRepo{err: errRepositoryFetch}, t1.Digest(), rootMeta, emptyIndex, now)); reason != ReasonRepositoryUnavailable {
+			t.Fatalf("expected unavailable error when hold fetch fails, got %q", reason)
 		}
-		if err := checkHold(context.Background(), holdFS, "bad-digest", rootMeta, now); err == nil {
+		if err := checkHold(context.Background(), holdFS, "bad-digest", rootMeta, emptyIndex, now); err == nil {
 			t.Fatal("expected invalid digest error in checkHold")
 		}
 

@@ -530,10 +530,10 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 		t.Fatalf("unmarshal installed: %v", err)
 	}
 
-	verifyWithClient := func(state releasetrust.State) releasetrust.Result {
+	verifyWithClientErr := func(state releasetrust.State) (releasetrust.Result, error) {
 		t.Helper()
 		state.InstalledManifest = &installed
-		res, err := releasetrust.Verify(context.Background(), releasetrust.NewFSRepository(os.DirFS(f.repoDir)), releasetrust.Request{
+		return releasetrust.Verify(context.Background(), releasetrust.NewFSRepository(os.DirFS(f.repoDir)), releasetrust.Request{
 			PinnedRoot:     pinnedRoot,
 			MinSequence:    1,
 			Channel:        release.ChannelStable,
@@ -542,6 +542,10 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 			State:          state,
 			Now:            func() time.Time { return f.now },
 		})
+	}
+	verifyWithClient := func(state releasetrust.State) releasetrust.Result {
+		t.Helper()
+		res, err := verifyWithClientErr(state)
 		if err != nil {
 			t.Fatalf("releasetrust.Verify: %v", err)
 		}
@@ -555,12 +559,12 @@ func TestHoldsIndexGoTUFClientCompatibilityAndLegacyUpgrade(t *testing.T) {
 	if v1 != 1 {
 		t.Fatalf("expected legacy snapshot v1, got v%d", v1)
 	}
-	legacyRes := verifyWithClient(releasetrust.State{})
+	_, legacyErr := verifyWithClientErr(releasetrust.State{})
+	assertRefusalReason(t, legacyErr, releasetrust.ReasonInvalidHoldsIndex)
 
 	signOnlineRoles(t, f, f.now)
 	assertSnapshotHoldsIndexMeta(t, f.repoDir, 2, []byte(`{"schema":1,"holds":{}}`))
-	v2Res := verifyWithClient(legacyRes.State)
-	_ = verifyWithClient(releasetrust.State{})
+	v2Res := verifyWithClient(releasetrust.State{})
 
 	signHoldForTest(t, f, r1.ManifestDigest, "hold old release only", 7, f.now)
 	signOnlineRoles(t, f, f.now)

@@ -25,6 +25,7 @@ const (
 	maxRevocationBytes  = 1 << 20
 	maxManifestBytes    = 4 << 20
 	maxHoldBytes        = 64 << 10
+	maxHoldsIndexBytes  = 1 << 20
 	maxSigsumProofBytes = 64 << 10
 )
 

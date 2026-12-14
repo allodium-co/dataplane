@@ -18,6 +18,7 @@ const (
 	ReasonRevoked                Reason = "revoked"
 	ReasonInvalidRevocationList  Reason = "invalid_revocation_list"
 	ReasonHeld                   Reason = "held"
+	ReasonInvalidHoldsIndex      Reason = "invalid_holds_index"
 	ReasonUpdaterTooOld          Reason = "updater_too_old"
 	ReasonInvalidManifest        Reason = "invalid_manifest"
 	ReasonUnmappedNamespace      Reason = "unmapped_namespace"

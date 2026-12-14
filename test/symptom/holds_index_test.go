@@ -95,13 +95,13 @@ func verifyLegacySnapshotUpgradeToHoldsIndex(t *testing.T, now time.Time) {
 	addSymptomReleaseOnly(t, legacy, m2)
 
 	writeLegacySnapshotV1(t, legacy)
-	legacyRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, releasetrust.State{}))
-	assertCandidateSlot(t, "legacy snapshot v1", legacyRes.SameMinor, "1.4.1", 11)
+	_, legacyErr := releasetrust.Verify(context.Background(), legacy.fsRepo(), legacy.requestFor("1.4.0", &m1, releasetrust.State{}))
+	assertRefusal(t, legacyErr, releasetrust.ReasonInvalidHoldsIndex)
 
 	signSymptomOnlineRoles(t, legacy)
 	assertHoldsIndexSnapshotFile(t, legacy.repoDir, 2, []byte(`{"schema":1,"holds":{}}`))
-	upgradedRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, legacyRes.State))
-	assertCandidateSlot(t, "stateful upgrade v1 -> v2 with holds-index.json", upgradedRes.SameMinor, "1.4.1", 11)
+	upgradedRes := legacy.verifyOK(legacy.requestFor("1.4.0", &m1, releasetrust.State{}))
+	assertCandidateSlot(t, "upgrade from a legacy snapshot to v2 with holds-index.json", upgradedRes.SameMinor, "1.4.1", 11)
 
 	signSymptomHold(t, legacy, d1, "hold previous release")
 	signSymptomOnlineRoles(t, legacy)
