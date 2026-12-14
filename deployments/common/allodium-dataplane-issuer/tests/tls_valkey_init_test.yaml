@@ -10,7 +10,7 @@ release:
   name: allodium-dataplane-issuer
   namespace: tenant-a-issuer
 tests:
-  - it: renders narrowly-scoped pre-install/pre-upgrade RBAC and temporary API egress for JWKS TLS init without mirror by default
+  - it: renders temporary pre-install/pre-upgrade API egress NetworkPolicy for JWKS TLS init when apiServer.cidrs is set
     template: templates/jwks-tls-init-rbac.yaml
     set:
       networkPolicy:
@@ -21,124 +21,27 @@ tests:
             - 6443
     asserts:
       - hasDocuments:
-          count: 4
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer-jwks-tls-init
-        documentIndex: 0
-      - equal:
-          path: automountServiceAccountToken
-          value: false
-        documentIndex: 0
-      - isKind:
-          of: Role
-        documentIndex: 1
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-jwks-tls-cert
-                - issuer-jwks-tls
-              verbs: ["get"]
-        documentIndex: 1
-      - isKind:
-          of: RoleBinding
-        documentIndex: 2
+          count: 1
       - isKind:
           of: NetworkPolicy
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: allow-issuer-jwks-tls-init-api-server-egress
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.annotations["helm.sh/hook-delete-policy"]
           value: before-hook-creation,hook-succeeded
-        documentIndex: 3
+        documentIndex: 0
 
-  - it: renders cross-namespace CA mirror Roles and RoleBindings when mirrorCaToVerifiers is true
+  - it: renders nothing from jwks-tls-init-rbac when apiServer.cidrs is empty
     template: templates/jwks-tls-init-rbac.yaml
-    set:
-      jwksTls:
-        caSecretName: issuer-jwks-ca-cert
-        mirrorCaToVerifiers: true
-      networkPolicy:
-        computeNamespace: tenant-a-compute
-        storageNamespace: tenant-a-storage
-        apiServer:
-          cidrs:
-            - 10.0.0.10/32
-          ports:
-            - 6443
     asserts:
       - hasDocuments:
-          count: 8
-      - isKind:
-          of: Role
-        documentIndex: 3
-      - equal:
-          path: metadata.namespace
-          value: tenant-a-compute
-        documentIndex: 3
-      - equal:
-          path: metadata.name
-          value: issuer-jwks-ca-mirror
-        documentIndex: 3
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-jwks-ca-cert
-              verbs: ["get", "patch"]
-        documentIndex: 3
-      - isKind:
-          of: RoleBinding
-        documentIndex: 4
-      - equal:
-          path: metadata.namespace
-          value: tenant-a-compute
-        documentIndex: 4
-      - equal:
-          path: subjects[0].name
-          value: issuer-jwks-tls-init
-        documentIndex: 4
-      - equal:
-          path: subjects[0].namespace
-          value: tenant-a-issuer
-        documentIndex: 4
-      - isKind:
-          of: Role
-        documentIndex: 5
-      - equal:
-          path: metadata.namespace
-          value: tenant-a-storage
-        documentIndex: 5
-      - isKind:
-          of: RoleBinding
-        documentIndex: 6
-      - equal:
-          path: metadata.namespace
-          value: tenant-a-storage
-        documentIndex: 6
-      - isKind:
-          of: NetworkPolicy
-        documentIndex: 7
+          count: 0
 
   - it: refuses JWKS CA mirroring into the issuer release namespace
-    template: templates/jwks-tls-init-rbac.yaml
+    template: templates/jwks-tls-init-job.yaml
     set:
       jwksTls:
         mirrorCaToVerifiers: true
@@ -150,7 +53,7 @@ tests:
           errorPattern: "must differ from the issuer release namespace"
 
   - it: refuses JWKS CA mirroring when compute and storage namespaces are identical
-    template: templates/jwks-tls-init-rbac.yaml
+    template: templates/jwks-tls-init-job.yaml
     set:
       jwksTls:
         mirrorCaToVerifiers: true
@@ -162,7 +65,7 @@ tests:
           errorPattern: "computeNamespace and networkPolicy.storageNamespace must differ"
 
   - it: refuses JWKS CA mirroring when both verifier namespaces are empty
-    template: templates/jwks-tls-init-rbac.yaml
+    template: templates/jwks-tls-init-job.yaml
     set:
       jwksTls:
         mirrorCaToVerifiers: true
@@ -201,7 +104,7 @@ tests:
           value: before-hook-creation,hook-succeeded
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: issuer-jwks-tls-init
+          value: allodium-issuer-jwks-tls-init
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -228,6 +131,15 @@ tests:
             - --ca-secret
             - issuer-jwks-ca-cert
 
+  - it: uses an overridden jwksTls.initServiceAccount on the JWKS TLS init Job
+    template: templates/jwks-tls-init-job.yaml
+    set:
+      jwksTls.initServiceAccount: custom-jwks-tls-init
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-jwks-tls-init
+
   - it: omits mirror flags on JWKS TLS init Job when mirrorCaToVerifiers is false
     template: templates/jwks-tls-init-job.yaml
     asserts:
@@ -244,7 +156,7 @@ tests:
             - --service
             - issuer-jwks
 
-  - it: renders narrowly-scoped pre-install/pre-upgrade RBAC and temporary API egress for Valkey secrets init
+  - it: renders temporary pre-install/pre-upgrade API egress NetworkPolicy for Valkey secrets init when apiServer.cidrs is set
     template: templates/valkey-init-rbac.yaml
     set:
       networkPolicy:
@@ -255,72 +167,24 @@ tests:
             - 6443
     asserts:
       - hasDocuments:
-          count: 4
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer-valkey-init
-        documentIndex: 0
-      - equal:
-          path: automountServiceAccountToken
-          value: false
-        documentIndex: 0
-      - isKind:
-          of: Role
-        documentIndex: 1
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-valkey-tls-cert
-                - issuer-valkey-tls
-                - issuer-valkey-password
-                - issuer-valkey
-              verbs: ["get"]
-        documentIndex: 1
-      - isKind:
-          of: RoleBinding
-        documentIndex: 2
+          count: 1
       - isKind:
           of: NetworkPolicy
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: allow-issuer-valkey-init-api-server-egress
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.annotations["helm.sh/hook-delete-policy"]
           value: before-hook-creation,hook-succeeded
-        documentIndex: 3
+        documentIndex: 0
 
-  - it: scopes Valkey init RBAC to TLS secrets only when valkey.existingSecret is set
+  - it: renders nothing from valkey-init-rbac when apiServer.cidrs is empty
     template: templates/valkey-init-rbac.yaml
-    set:
-      valkey.existingSecret: external-valkey-pass
     asserts:
-      - isKind:
-          of: Role
-        documentIndex: 1
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-valkey-tls-cert
-                - issuer-valkey-tls
-              verbs: ["get"]
-        documentIndex: 1
+      - hasDocuments:
+          count: 0
 
   - it: renders pre-install/pre-upgrade Valkey secrets init Job adopting legacy password and TLS Secrets
     template: templates/valkey-init-job.yaml
@@ -337,7 +201,7 @@ tests:
           value: pre-install,pre-upgrade
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: issuer-valkey-init
+          value: allodium-issuer-valkey-init
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -363,6 +227,15 @@ tests:
             - issuer-valkey-password
             - --adopt-password-secret
             - issuer-valkey
+
+  - it: uses an overridden valkey.initServiceAccount on the Valkey init Job
+    template: templates/valkey-init-job.yaml
+    set:
+      valkey.initServiceAccount: custom-valkey-init
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-valkey-init
 
   - it: omits Valkey password flags on init Job when valkey.existingSecret is set
     template: templates/valkey-init-job.yaml

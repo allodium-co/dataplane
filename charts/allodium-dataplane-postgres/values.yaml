@@ -98,6 +98,9 @@ database:
   # does. Polaris connects as its own role (polaris below), so this password
   # never leaves this namespace.
   createSecret: true
+  # Pre-provisioned ServiceAccount used by the admin-secret init Job when
+  # createSecret=true. RBAC and ServiceAccounts are managed outside this chart.
+  adminSecretServiceAccount: "allodium-postgres-admin-secret"
   # extraDatabases: additional databases created at first boot via initdb script.
   extraDatabases: []
 
@@ -134,15 +137,16 @@ setup:
 # release, so they survive `helm uninstall` (just as the Postgres PVC does)
 # and are reused on reinstall.
 #
-# The Job runs as its own narrowly-scoped ServiceAccount in this namespace
-# (templates/role-secrets-rbac.yaml), never as the agent. With
-# mirrorToClientNamespace=true, it also mirrors only the three Secrets the
-# compute namespace connects with (polaris, query_log_writer,
-# access_rules_verifier) into networkPolicy.clientNamespace; the reader and
-# maintainer Secrets never leave this namespace.
+# The Job runs as its own pre-provisioned narrowly-scoped ServiceAccount in
+# this namespace, never as the agent. With mirrorToClientNamespace=true, it
+# also mirrors only the three Secrets the compute namespace connects with
+# (polaris, query_log_writer, access_rules_verifier) into
+# networkPolicy.clientNamespace; the reader and maintainer Secrets never leave
+# this namespace.
 roleSecrets:
   create: true
   mirrorToClientNamespace: false
+  serviceAccount: "allodium-postgres-role-secrets"
 
 # --- Polaris database role ---
 # Polaris connects as this role rather than as database.adminUser, so its

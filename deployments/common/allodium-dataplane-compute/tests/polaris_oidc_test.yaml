@@ -34,7 +34,7 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts:
       - hasDocuments:
-          count: 6
+          count: 3
 
   - it: points Polaris at the gateway's issuer, audience, key set and CA
     set: *live
@@ -73,7 +73,7 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts:
       - hasDocuments:
-          count: 6
+          count: 3
 
   - it: accepts no CA on either side, for publicly trusted certificates
     set:
@@ -83,7 +83,7 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts:
       - hasDocuments:
-          count: 6
+          count: 3
 
   - it: fails when Polaris OIDC is off, since every catalog request and warehouse query would fail
     set:
@@ -160,7 +160,7 @@ tests:
     template: templates/gateway-valkey.yaml
     asserts:
       - hasDocuments:
-          count: 6
+          count: 3
 
   - it: fails with a static JWKS alone when Polaris OIDC is off
     set:

@@ -3,7 +3,7 @@ templates:
   - templates/deployment.yaml
 tests:
   - it: uses Recreate strategy, never RollingUpdate
-    # Exactly one agent may sample a workspace at a time (ALL-150): the usage
+    # Exactly one agent may sample a workspace at a time: the usage
     # buffer PVC is RWO and SampleID doesn't dedup across pods, so a rolling
     # update that overlaps old/new pods double-samples and double-bills.
     asserts:
@@ -199,8 +199,40 @@ tests:
       - notExists:
           path: spec.template.spec.imagePullSecrets
 
+  - it: runs as the default pre-provisioned agent ServiceAccount with token automounted
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: allodium-agent
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+
+  - it: serviceAccountName follows serviceAccount.name
+    set:
+      serviceAccount.name: custom-agent
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-agent
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+
+  - it: defaults SPARK_SERVICE_ACCOUNT and SPARK_EXECUTOR_SERVICE_ACCOUNT to pre-provisioned names
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_SERVICE_ACCOUNT
+            value: "allodium-spark-driver"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_SERVICE_ACCOUNT
+            value: "allodium-spark-executor"
+
   - it: SPARK_SERVICE_ACCOUNT carries compute.sparkServiceAccount
-    # spark-rbac.yaml names the driver ServiceAccount from the same value.
     set:
       compute.sparkServiceAccount: custom-spark
     asserts:
@@ -210,9 +242,68 @@ tests:
             name: SPARK_SERVICE_ACCOUNT
             value: "custom-spark"
 
-  - it: SPARK_EXECUTOR_PRIORITY_CLASS names the executor PriorityClass of the release namespace
-    # spark-executor-quota.yaml creates the class and counts the pods that
-    # carry it; spark-admission.yaml requires it on every executor.
+  - it: SPARK_EXECUTOR_SERVICE_ACCOUNT carries compute.sparkExecutorServiceAccount
+    set:
+      compute.sparkExecutorServiceAccount: custom-executor
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_SERVICE_ACCOUNT
+            value: "custom-executor"
+
+  - it: fails the render when compute.sparkServiceAccount is empty
+    set:
+      compute.sparkServiceAccount: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount"
+
+  - it: fails the render when compute.sparkExecutorServiceAccount is empty
+    set:
+      compute.sparkExecutorServiceAccount: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount"
+
+  - it: fails the render when executors would share the driver's ServiceAccount
+    set:
+      compute.sparkServiceAccount: custom-spark
+      compute.sparkExecutorServiceAccount: custom-spark
+    asserts:
+      - failedTemplate:
+          errorMessage: "compute.sparkExecutorServiceAccount must differ from compute.sparkServiceAccount: executors run tenant code and must not hold the driver's pod rights"
+
+  - it: fails the render when coordinators would share the Spark driver's ServiceAccount
+    set:
+      compute.trinoRuleBundle.serviceAccount: allodium-spark-driver
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.trinoRuleBundle.serviceAccount must differ from compute.sparkServiceAccount"
+
+  - it: fails the render when coordinators would share the Spark executors' ServiceAccount
+    set:
+      compute.trinoRuleBundle.serviceAccount: allodium-spark-executor
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.trinoRuleBundle.serviceAccount must differ from compute.sparkServiceAccount"
+
+  - it: fails the render when coordinators would share the agent's ServiceAccount
+    set:
+      compute.trinoRuleBundle.serviceAccount: allodium-agent
+    asserts:
+      - failedTemplate:
+          errorPattern: "must differ from the agent's own ServiceAccount"
+
+  - it: fails the render when coordinators would share a custom agent ServiceAccount
+    set:
+      serviceAccount.name: custom-agent
+      compute.trinoRuleBundle.serviceAccount: custom-agent
+    asserts:
+      - failedTemplate:
+          errorPattern: "must differ from the agent's own ServiceAccount"
+
+  - it: SPARK_EXECUTOR_PRIORITY_CLASS defaults to the release namespace executor PriorityClass
     release:
       namespace: tenant-acme
     asserts:
@@ -220,11 +311,21 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: SPARK_EXECUTOR_PRIORITY_CLASS
-            value: "allodium-spark-executor.tenant-acme"
+            value: "allodium-spark-executors.tenant-acme"
+
+  - it: SPARK_EXECUTOR_PRIORITY_CLASS follows an explicit compute.sparkExecutorPriorityClass
+    release:
+      namespace: tenant-acme
+    set:
+      compute.sparkExecutorPriorityClass: custom-executors-priority
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SPARK_EXECUTOR_PRIORITY_CLASS
+            value: "custom-executors-priority"
 
   - it: SPARK_EXECUTOR_QUOTA_* carry the executor quota's default hard limits
-    # spark-executor-quota.yaml renders the quota from the same values; the
-    # agent compares a cluster's executor size with them.
     asserts:
       - contains:
           path: spec.template.spec.containers[0].env
@@ -263,6 +364,27 @@ tests:
           content:
             name: SPARK_EXECUTOR_QUOTA_MEMORY
             value: "48Gi"
+
+  - it: fails the render without a Spark executor quota pods cap
+    set:
+      compute.sparkExecutorQuota.pods: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkExecutorQuota.pods must be set"
+
+  - it: fails the render without a Spark executor quota CPU cap
+    set:
+      compute.sparkExecutorQuota.cpu: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkExecutorQuota.cpu must be set"
+
+  - it: fails the render without a Spark executor quota memory cap
+    set:
+      compute.sparkExecutorQuota.memory: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "compute.sparkExecutorQuota.memory must be set"
 
   - it: QUERY_LOG_COLLECTOR_URL is empty by default, leaving the query log off
     asserts:
@@ -518,7 +640,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT
-            value: allodium-warehouse
+            value: allodium-trino-warehouse
       # No shared bearer Secret any more: identity is the projected token.
       - notContains:
           path: spec.template.spec.containers[0].env

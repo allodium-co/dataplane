@@ -1,6 +1,5 @@
 suite: allodium-dataplane-issuer signing key init and rotation
 templates:
-  - templates/rbac.yaml
   - templates/signing-key-init-rbac.yaml
   - templates/signing-key-init-job.yaml
   - templates/signing-key-rotation-cronjob.yaml
@@ -9,7 +8,7 @@ release:
   name: issuer
   namespace: tenant-a-issuer
 tests:
-  - it: renders narrowly-scoped pre-install/pre-upgrade RBAC and temporary API egress for signing-key init
+  - it: renders temporary pre-install/pre-upgrade API egress NetworkPolicy for signing-key init when apiServer.cidrs is set
     template: templates/signing-key-init-rbac.yaml
     set:
       networkPolicy:
@@ -20,52 +19,24 @@ tests:
             - 6443
     asserts:
       - hasDocuments:
-          count: 4
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer-signing-key-init
-        documentIndex: 0
-      - equal:
-          path: automountServiceAccountToken
-          value: false
-        documentIndex: 0
-      - isKind:
-          of: Role
-        documentIndex: 1
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              verbs: ["create"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-signing-keys
-              verbs: ["get", "update"]
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-signing-key
-              verbs: ["get"]
-        documentIndex: 1
-      - isKind:
-          of: RoleBinding
-        documentIndex: 2
+          count: 1
       - isKind:
           of: NetworkPolicy
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: allow-issuer-signing-key-init-api-server-egress
-        documentIndex: 3
+        documentIndex: 0
       - equal:
           path: metadata.annotations["helm.sh/hook-delete-policy"]
           value: before-hook-creation,hook-succeeded
-        documentIndex: 3
+        documentIndex: 0
+
+  - it: renders nothing from signing-key-init-rbac when apiServer.cidrs is empty
+    template: templates/signing-key-init-rbac.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
 
   - it: renders pre-install/pre-upgrade signing-key init Job adopting legacy issuer-signing-key
     template: templates/signing-key-init-job.yaml
@@ -82,7 +53,7 @@ tests:
           value: pre-install,pre-upgrade
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: issuer-signing-key-init
+          value: allodium-issuer-key-init
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
@@ -105,38 +76,14 @@ tests:
             - --adopt-secret
             - issuer-signing-key
 
-  - it: grants issuer Deployment narrow get/update permission on issuer-signing-keys only
-    template: templates/rbac.yaml
+  - it: uses an overridden signingKey.initServiceAccount on the init Job
+    template: templates/signing-key-init-job.yaml
+    set:
+      signingKey.initServiceAccount: custom-key-init
     asserts:
-      - hasDocuments:
-          count: 7
-      - isKind:
-          of: Role
-        documentIndex: 5
       - equal:
-          path: metadata.name
-          value: issuer-signing-key-rotator
-        documentIndex: 5
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["secrets"]
-              resourceNames:
-                - issuer-signing-keys
-              verbs: ["get", "update"]
-        documentIndex: 5
-      - isKind:
-          of: RoleBinding
-        documentIndex: 6
-      - equal:
-          path: roleRef.name
-          value: issuer-signing-key-rotator
-        documentIndex: 6
-      - equal:
-          path: subjects[0].name
-          value: issuer
-        documentIndex: 6
+          path: spec.template.spec.serviceAccountName
+          value: custom-key-init
 
   - it: renders scheduled rotation CronJob with safe default timings and API-server egress
     template: templates/signing-key-rotation-cronjob.yaml
@@ -149,36 +96,26 @@ tests:
             - 6443
     asserts:
       - hasDocuments:
-          count: 4
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer-signing-key-rotator
-        documentIndex: 0
-      - isKind:
-          of: RoleBinding
-        documentIndex: 1
-      - equal:
-          path: roleRef.name
-          value: issuer-signing-key-rotator
-        documentIndex: 1
+          count: 2
       - isKind:
           of: CronJob
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: metadata.name
           value: issuer-signing-key-rotate
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: spec.schedule
           value: "*/10 * * * *"
-        documentIndex: 2
+        documentIndex: 0
       - equal:
           path: spec.concurrencyPolicy
           value: Forbid
-        documentIndex: 2
+        documentIndex: 0
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.serviceAccountName
+          value: allodium-issuer-key-rotator
+        documentIndex: 0
       - equal:
           path: spec.jobTemplate.spec.template.spec.containers[0].args
           value:
@@ -196,14 +133,24 @@ tests:
             - 20m
             - --retire-wait
             - 75m
-        documentIndex: 2
+        documentIndex: 0
       - isKind:
           of: NetworkPolicy
-        documentIndex: 3
+        documentIndex: 1
       - equal:
           path: metadata.name
           value: allow-issuer-signing-key-rotate-api-server-egress
-        documentIndex: 3
+        documentIndex: 1
+
+  - it: uses an overridden signingKey.rotatorServiceAccount on the rotation CronJob
+    template: templates/signing-key-rotation-cronjob.yaml
+    set:
+      signingKey.rotatorServiceAccount: custom-key-rotator
+    documentIndex: 0
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.serviceAccountName
+          value: custom-key-rotator
 
   - it: omits rotation CronJob when signingKey.rotation.enabled is false
     template: templates/signing-key-rotation-cronjob.yaml
@@ -213,24 +160,22 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: omits init Job, init RBAC, rotator RBAC and CronJob when existingSecret is supplied
+  - it: omits init Job, init NetworkPolicy, and CronJob when existingSecret is supplied
     templates:
       - templates/signing-key-init-rbac.yaml
       - templates/signing-key-init-job.yaml
       - templates/signing-key-rotation-cronjob.yaml
     set:
       signingKey.existingSecret: customer-kms-signing-key
+      networkPolicy:
+        apiServer:
+          cidrs:
+            - 10.0.0.10/32
+          ports:
+            - 6443
     asserts:
       - hasDocuments:
           count: 0
-
-  - it: omits rotator Role and RoleBinding from rbac.yaml when existingSecret is supplied
-    template: templates/rbac.yaml
-    set:
-      signingKey.existingSecret: customer-kms-signing-key
-    asserts:
-      - hasDocuments:
-          count: 5
 
   - it: rejects invalid rotation duration values
     template: templates/signing-key-rotation-cronjob.yaml

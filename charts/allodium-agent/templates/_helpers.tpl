@@ -31,6 +31,10 @@ app.kubernetes.io/name: {{ include "agent.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
+{{- define "agent.serviceAccountName" -}}
+{{- ((.Values.serviceAccount | default dict).name | default "allodium-agent") }}
+{{- end }}
+
 {{- /*
 Name of the Secret holding Trino's internal shared secret: the operator's
 compute.trinoInternalSecret.existingSecret, or the one the
@@ -201,14 +205,53 @@ runs it.
 
 {{- /*
 Name of the PriorityClass every Spark executor carries. PriorityClasses are
-cluster-scoped, so the name carries the release namespace and each tenant
-namespace on a cluster gets its own. spark-executor-quota.yaml creates it and
-scopes the executor ResourceQuota to it, spark-admission.yaml requires it on
-every pod a driver creates, and the agent puts it on the executor pod template
-(SPARK_EXECUTOR_PRIORITY_CLASS), so the three cannot drift apart.
+cluster-scoped and managed outside this chart, so the default carries the
+release namespace and each tenant namespace on a cluster gets its own. The
+agent puts it on the executor pod template (SPARK_EXECUTOR_PRIORITY_CLASS) so
+it matches the cluster's executor ResourceQuota and ValidatingAdmissionPolicy.
 */ -}}
 {{- define "agent.sparkExecutorPriorityClass" -}}
-{{- printf "allodium-spark-executor.%s" .Release.Namespace }}
+{{- .Values.compute.sparkExecutorPriorityClass | default (printf "allodium-spark-executors.%s" .Release.Namespace) }}
+{{- end }}
+
+{{- /*
+Fails the render when the compute ServiceAccounts are missing or collide.
+Spark drivers run tenant code with pod-creation rights, executors run tenant
+code with no RBAC, warehouse coordinators present a projected token of their
+ServiceAccount to fetch access rules, and the agent holds its compute-manager
+Role; sharing any of these identities would widen trust across them.
+Renders nothing; deployment.yaml includes it so every render of the agent
+runs it.
+*/ -}}
+{{- define "agent.validateServiceAccounts" -}}
+{{- $sa := required "compute.sparkServiceAccount must be set: spawned Spark drivers run as this ServiceAccount" .Values.compute.sparkServiceAccount }}
+{{- $execSa := required "compute.sparkExecutorServiceAccount must be set: spawned Spark executors run as this ServiceAccount" .Values.compute.sparkExecutorServiceAccount }}
+{{- if eq ($sa | toString) ($execSa | toString) }}
+{{- fail "compute.sparkExecutorServiceAccount must differ from compute.sparkServiceAccount: executors run tenant code and must not hold the driver's pod rights" }}
+{{- end }}
+{{- $whSa := (.Values.compute.trinoRuleBundle | default dict).serviceAccount | default "" | toString | trim }}
+{{- if $whSa }}
+{{- if or (eq $whSa ($sa | toString)) (eq $whSa ($execSa | toString)) }}
+{{- fail "compute.trinoRuleBundle.serviceAccount must differ from compute.sparkServiceAccount and compute.sparkExecutorServiceAccount: Spark pods run tenant code, and the gateway serves the access rules to whatever holds a token of this ServiceAccount" }}
+{{- end }}
+{{- if eq $whSa (include "agent.serviceAccountName" .) }}
+{{- fail "compute.trinoRuleBundle.serviceAccount must differ from the agent's own ServiceAccount: coordinators must not hold the agent's Role" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{- /*
+Fails the render when any Spark executor quota cap is missing. The agent
+compares a cluster's executor size against these caps to report quota
+starvation without reading the ResourceQuota itself.
+Renders nothing; deployment.yaml includes it so every render of the agent
+runs it.
+*/ -}}
+{{- define "agent.validateSparkExecutorQuota" -}}
+{{- $quota := .Values.compute.sparkExecutorQuota | default dict }}
+{{- $_ := required "compute.sparkExecutorQuota.pods must be set: the most Spark executor pods the tenant may run at once, across all its Spark clusters" $quota.pods }}
+{{- $_ := required "compute.sparkExecutorQuota.cpu must be set: the most CPU all the tenant's Spark executors together may request and be limited to" $quota.cpu }}
+{{- $_ := required "compute.sparkExecutorQuota.memory must be set: the most memory all the tenant's Spark executors together may request and be limited to" $quota.memory }}
 {{- end }}
 
 {{- /*

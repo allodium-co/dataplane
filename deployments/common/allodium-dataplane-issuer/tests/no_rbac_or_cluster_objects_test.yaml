@@ -1,0 +1,51 @@
+suite: no rbac or cluster objects
+templates:
+  - templates/*.yaml
+release:
+  namespace: tenant-issuer
+tests:
+  - it: renders no RBAC, ServiceAccount, quota, priority, admission, or IdP mapping objects with defaults
+    asserts: &noForbiddenObjects
+      - notEqual:
+          path: kind
+          value: Role
+      - notEqual:
+          path: kind
+          value: RoleBinding
+      - notEqual:
+          path: kind
+          value: ServiceAccount
+      - notEqual:
+          path: kind
+          value: ClusterRole
+      - notEqual:
+          path: kind
+          value: ClusterRoleBinding
+      - notEqual:
+          path: kind
+          value: PriorityClass
+      - notEqual:
+          path: kind
+          value: ResourceQuota
+      - notEqual:
+          path: kind
+          value: ValidatingAdmissionPolicy
+      - notEqual:
+          path: kind
+          value: ValidatingAdmissionPolicyBinding
+      - notEqual:
+          path: metadata.name
+          value: issuer-idp-mapping
+      - notEqual:
+          path: metadata.name
+          value: allodium-issuer-idp-mapping
+
+  - it: renders no RBAC, ServiceAccount, quota, priority, admission, or IdP mapping objects with ci/render-values.yaml
+    values:
+      - ../ci/render-values.yaml
+    asserts: *noForbiddenObjects
+
+  - it: renders no RBAC, ServiceAccount, quota, priority, admission, or IdP mapping objects with ci/idp-values.yaml
+    values:
+      - ../ci/idp-values.yaml
+    asserts: *noForbiddenObjects

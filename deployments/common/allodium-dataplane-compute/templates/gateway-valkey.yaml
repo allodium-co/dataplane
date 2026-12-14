@@ -7,88 +7,16 @@
 {{- $jobName := "gateway-valkey-init" }}
 {{- $ns := .Release.Namespace }}
 {{- $dnsNames := printf "gateway-valkey,gateway-valkey.%s,gateway-valkey.%s.svc,gateway-valkey.%s.svc.cluster.local" $ns $ns $ns }}
-# Narrowly-scoped identity, RBAC and pre-install/pre-upgrade hook Job that
-# ensures Valkey's password Secret (when no existingSecret is supplied) and
-# private-CA TLS Secret exist in-cluster without cluster access at render time.
+# Pre-install/pre-upgrade hook Job that ensures Valkey's password Secret (when
+# no existingSecret is supplied) and private-CA TLS Secret exist in-cluster
+# without cluster access at render time.
 #
 # Adopts any legacy Helm-managed gateway-valkey and gateway-valkey-tls Secrets
 # verbatim on upgrade, keeps existing Secrets untouched while the TLS leaf has
 # at least a year left on its 10-year lifetime, and rotates the TLS Secret (and
 # annotates Deployment/gateway-valkey so Valkey reloads it) within a year of
-# expiry or when deleted. The CA's private key is never persisted.
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ $jobName }}
-  namespace: {{ $ns }}
-  labels:
-    app.kubernetes.io/name: allodium-init-secrets
-    app.kubernetes.io/component: gateway-valkey-init
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-15"
-    "helm.sh/hook-delete-policy": before-hook-creation
-automountServiceAccountToken: false
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $jobName }}
-  namespace: {{ $ns }}
-  labels:
-    app.kubernetes.io/name: allodium-init-secrets
-    app.kubernetes.io/component: gateway-valkey-init
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-15"
-    "helm.sh/hook-delete-policy": before-hook-creation
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames:
-      {{- if not $valkey.existingSecret }}
-      - {{ $pwSecret | quote }}
-      {{- end }}
-      - {{ $tlsSecret | quote }}
-    verbs: ["get", "patch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames:
-      {{- if not $valkey.existingSecret }}
-      - {{ $legacyPwSecret | quote }}
-      {{- end }}
-      - {{ $legacyTlsSecret | quote }}
-    verbs: ["get"]
-  - apiGroups: ["apps"]
-    resources: ["deployments"]
-    resourceNames:
-      - "gateway-valkey"
-    verbs: ["get", "patch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $jobName }}
-  namespace: {{ $ns }}
-  labels:
-    app.kubernetes.io/name: allodium-init-secrets
-    app.kubernetes.io/component: gateway-valkey-init
-  annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
-    "helm.sh/hook-weight": "-15"
-    "helm.sh/hook-delete-policy": before-hook-creation
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $jobName }}
-subjects:
-  - kind: ServiceAccount
-    name: {{ $jobName }}
-    namespace: {{ $ns }}
----
+# expiry or when deleted. The CA's private key is never persisted. Its
+# ServiceAccount and Role are provisioned outside this chart.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -111,7 +39,7 @@ spec:
         app.kubernetes.io/component: gateway-valkey-init
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ $jobName }}
+      serviceAccountName: {{ ((.Values.gateway | default dict).valkey | default dict).initServiceAccount | default "allodium-gateway-valkey-init" }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}

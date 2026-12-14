@@ -29,7 +29,7 @@ spec:
         app.kubernetes.io/component: signing-key-init
     spec:
       restartPolicy: Never
-      serviceAccountName: issuer-signing-key-init
+      serviceAccountName: {{ $sk.initServiceAccount | default "allodium-issuer-key-init" }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}

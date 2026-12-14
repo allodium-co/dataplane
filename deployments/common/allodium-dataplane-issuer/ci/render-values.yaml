@@ -1,7 +1,7 @@
 # Render fixture for .claude/scripts/gate.sh, .github/workflows/ci.yml and
 # .github/workflows/publish-charts.yml, never for an install. Sets what the
 # Terraform module always passes so every render check covers the Ingress,
-# signing-key/JWKS-TLS/Valkey/service-account init hook Jobs and RBAC,
+# signing-key/JWKS-TLS/Valkey/service-account init hook Jobs,
 # dedicated TLS Valkey, Services, Deployment, and NetworkPolicies. Placeholder values.
 domain: lakehouse.example.com
 toolsDomain: tools.example.net

@@ -52,9 +52,8 @@
 {{- /*
   The rule bundle: the access rules of the catalog the warehouses serve, the
   agent's compute.catalogName, which each warehouse coordinator's OPA sidecar
-  polls with a projected token of the agent's warehouse ServiceAccount
-  (compute.trinoRuleBundle.serviceAccount, in this namespace, where the agent
-  chart creates it). Always served, since warehouses always enforce the
+  polls with a projected token of the warehouse ServiceAccount
+  (compute.trinoRuleBundle.serviceAccount, in this namespace). Always served, since warehouses always enforce the
   rules. The port must equal $ruleBundlePort in networkpolicies.yaml;
   gateway-rules-service.yaml targets it by name. The audience must equal the
   one the agent requests for the sidecar's token. The agent's values are read
@@ -70,7 +69,7 @@
 {{- $issuerMachineAudience := "allodium-issuer-machine" }}
 {{- $issuerMachineTokenDir := "/var/run/secrets/allodium/issuer-machine-token" }}
 {{- $ruleBundleCatalog := $agentCompute.catalogName | default "" | toString | trim }}
-{{- $warehouseSA := ($agentCompute.trinoRuleBundle | default dict).serviceAccount | default "allodium-warehouse" | toString | trim }}
+{{- $warehouseSA := ($agentCompute.trinoRuleBundle | default dict).serviceAccount | default "allodium-trino-warehouse" | toString | trim }}
 {{- if not $ruleBundleCatalog }}
 {{- fail "allodium-dataplane-compute: allodium-agent.compute.catalogName is empty, but the gateway serves the warehouses their access rules. The verifier serves the rules of the one catalog the warehouses query, so without its name every warehouse would load no rules and refuse every query. Set allodium-agent.compute.catalogName (the agent chart defaults it to lakehouse)." }}
 {{- end }}
@@ -88,8 +87,8 @@
 # pod network are the tool session activity, which only the agent may
 # reach, and the rule bundle, which only warehouse coordinators may reach
 # (networkpolicies.yaml). The verifier is the one container that talks to
-# the Kubernetes API, only to review warehouses' tokens
-# (gateway-rbac.yaml); Envoy holds no token. While a retired Spark key is
+# the Kubernetes API, only to review warehouses' tokens;
+# Envoy holds no token. While a retired Spark key is
 # configured the verifier also signs requests to the object store with it,
 # to prove the key dead; nothing else in the pod talks to the store.
 apiVersion: apps/v1
@@ -119,12 +118,12 @@ spec:
         # Envoy reads its bootstrap only at start; roll the pods when it changes.
         checksum/envoy-config: {{ include (print $.Template.BasePath "/gateway-envoy-config.yaml") . | sha256sum }}
     spec:
-      # The gateway ServiceAccount (gateway-rbac.yaml), whose sole Kubernetes
-      # permission is creating TokenReviews. Its token is not mounted into
-      # every container: the verifier alone gets one, from kube-api-access
-      # below, and an audience-scoped projected token for the in-cluster
-      # issuer's /internal/machine-token endpoint.
-      serviceAccountName: gateway
+      # The gateway ServiceAccount (created by the Terraform module), whose
+      # sole Kubernetes permission is creating TokenReviews. Its token is not
+      # mounted into every container: the verifier alone gets one, from
+      # kube-api-access below, and an audience-scoped projected token for the
+      # in-cluster issuer's /internal/machine-token endpoint.
+      serviceAccountName: {{ (.Values.gateway | default dict).serviceAccount | default "allodium-gateway" }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}

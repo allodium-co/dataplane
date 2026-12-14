@@ -285,6 +285,10 @@ gateway:
   # up through a node drain or a rollout, with a PodDisruptionBudget that lets
   # only one go at a time and a soft spread across nodes.
   replicas: 2
+  # Pre-existing ServiceAccount in this namespace for the gateway Deployment.
+  serviceAccount: "allodium-gateway"
+  # Pre-existing ServiceAccount in this namespace for the mask-salt init Job.
+  maskSaltInitServiceAccount: "allodium-gateway-mask-salt-init"
   # Extra pull secrets for the gateway and Valkey pods, as a list of
   # {name: <Secret>}. Both pods always get allodium-agent.imagePullSecrets:
   # the verifier runs from the agent image, so a private mirror set up for
@@ -470,6 +474,8 @@ gateway:
   # 503 to everything. Certificates are valid from the moment the hook Job
   # generates them, on the cluster's clock. There is nothing to set.
   valkey:
+    # Pre-existing ServiceAccount in this namespace for the Valkey secrets init Job.
+    initServiceAccount: "allodium-gateway-valkey-init"
     # valkey/valkey:8.1.11-alpine, pinned by the multi-arch index digest.
     image: valkey/valkey@sha256:2602ace2be6569bc2bbb06f873776516ab9089821525be34f4305c67eb9db02a
     # Name of an existing Secret in this namespace holding the Valkey

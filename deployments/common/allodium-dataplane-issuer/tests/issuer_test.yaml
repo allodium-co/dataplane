@@ -3,7 +3,6 @@ templates:
   - templates/valkey.yaml
   - templates/idp-ca-configmap.yaml
   - templates/deployment.yaml
-  - templates/rbac.yaml
   - templates/ingress.yaml
   - templates/networkpolicies.yaml
 release:
@@ -573,58 +572,19 @@ tests:
             - protocol: TCP
               port: 8443
 
-  - it: renders least-privilege namespaced RBAC for break-glass Warning Events and managed signing key rotation alongside TokenReview ClusterRole
-    template: templates/rbac.yaml
-    asserts:
-      - hasDocuments:
-          count: 7
-      - isKind:
-          of: ServiceAccount
-        documentIndex: 0
-      - equal:
-          path: metadata.name
-          value: issuer
-        documentIndex: 0
-      - equal:
-          path: automountServiceAccountToken
-          value: false
-        documentIndex: 0
-      - isKind:
-          of: Role
-        documentIndex: 3
-      - equal:
-          path: metadata.name
-          value: issuer-event-writer
-        documentIndex: 3
-      - equal:
-          path: rules
-          value:
-            - apiGroups: [""]
-              resources: ["events"]
-              verbs: ["create"]
-        documentIndex: 3
-      - isKind:
-          of: RoleBinding
-        documentIndex: 4
-      - equal:
-          path: roleRef.name
-          value: issuer-event-writer
-        documentIndex: 4
-      - equal:
-          path: subjects[0].name
-          value: issuer
-        documentIndex: 4
-
-  - it: wires issuer ServiceAccount, loopback admin listener, Downward API and projected kube-api-access token
+  - it: wires issuer ServiceAccount, idpMappingConfigMap, loopback admin listener, Downward API and projected kube-api-access token
     template: templates/deployment.yaml
     documentIndex: 0
     asserts:
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: issuer
+          value: allodium-issuer
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
+      - equal:
+          path: spec.template.spec.volumes[2].configMap.name
+          value: allodium-issuer-idp-mapping
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -658,6 +618,20 @@ tests:
       - equal:
           path: spec.template.spec.volumes[4].projected.sources[0].serviceAccountToken.expirationSeconds
           value: 3600
+
+  - it: uses overridden serviceAccount and idpMappingConfigMap on Deployment
+    template: templates/deployment.yaml
+    documentIndex: 0
+    set:
+      serviceAccount: custom-issuer-sa
+      idpMappingConfigMap: custom-idp-mapping
+    asserts:
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: custom-issuer-sa
+      - equal:
+          path: spec.template.spec.volumes[2].configMap.name
+          value: custom-idp-mapping
 
   - it: renders allow-issuer-api-server-egress when apiServer.cidrs is set and refuses empty ports
     template: templates/networkpolicies.yaml

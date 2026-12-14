@@ -1,0 +1,70 @@
+suite: no rbac or cluster objects
+templates:
+  - templates/*.yaml
+release:
+  namespace: tenant-storage
+tests:
+  - it: renders no RBAC, ServiceAccount, quota, priority, or admission objects with defaults
+    asserts:
+      - notEqual:
+          path: kind
+          value: Role
+      - notEqual:
+          path: kind
+          value: RoleBinding
+      - notEqual:
+          path: kind
+          value: ServiceAccount
+      - notEqual:
+          path: kind
+          value: ClusterRole
+      - notEqual:
+          path: kind
+          value: ClusterRoleBinding
+      - notEqual:
+          path: kind
+          value: PriorityClass
+      - notEqual:
+          path: kind
+          value: ResourceQuota
+      - notEqual:
+          path: kind
+          value: ValidatingAdmissionPolicy
+      - notEqual:
+          path: kind
+          value: ValidatingAdmissionPolicyBinding
+
+  - it: renders no RBAC, ServiceAccount, quota, priority, or admission objects with secret creation and mirroring enabled
+    set:
+      database.createSecret: true
+      roleSecrets.create: true
+      roleSecrets.mirrorToClientNamespace: true
+      networkPolicy.clientNamespace: tenant-compute
+    asserts:
+      - notEqual:
+          path: kind
+          value: Role
+      - notEqual:
+          path: kind
+          value: RoleBinding
+      - notEqual:
+          path: kind
+          value: ServiceAccount
+      - notEqual:
+          path: kind
+          value: ClusterRole
+      - notEqual:
+          path: kind
+          value: ClusterRoleBinding
+      - notEqual:
+          path: kind
+          value: PriorityClass
+      - notEqual:
+          path: kind
+          value: ResourceQuota
+      - notEqual:
+          path: kind
+          value: ValidatingAdmissionPolicy
+      - notEqual:
+          path: kind
+          value: ValidatingAdmissionPolicyBinding

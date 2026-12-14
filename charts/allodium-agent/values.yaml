@@ -118,45 +118,25 @@ compute:
   # agent refuses to start on anything else. IfNotPresent suits the published
   # image and an image loaded into kind by tag alike.
   sparkImagePullPolicy: IfNotPresent
-  # sparkServiceAccount: the ServiceAccount spawned Spark Connect drivers run
-  # as. With rbac.create, templates/spark-rbac.yaml creates it under this name
-  # with a namespace-scoped Role for managing executor pods, and nothing else;
-  # otherwise it must already exist with equivalent rules.
-  sparkServiceAccount: "spark"
-  # sparkExecutorServiceAccount: the ServiceAccount Spark executors run as,
-  # passed to the agent as SPARK_EXECUTOR_SERVICE_ACCOUNT. Executors run tenant
-  # code, so this account has no Role and no API token. With rbac.create it is
-  # created under this name; otherwise it must already exist, with no RBAC.
+  # sparkServiceAccount: the pre-provisioned ServiceAccount spawned Spark
+  # Connect drivers run as, holding a namespace-scoped Role for managing
+  # executor pods and nothing else.
+  sparkServiceAccount: "allodium-spark-driver"
+  # sparkExecutorServiceAccount: the pre-provisioned ServiceAccount Spark
+  # executors run as, passed to the agent as SPARK_EXECUTOR_SERVICE_ACCOUNT.
+  # Executors run tenant code, so this account has no Role and no API token.
   # Must differ from sparkServiceAccount.
-  sparkExecutorServiceAccount: "spark-executor"
-  # sparkAdmissionPolicy: a ValidatingAdmissionPolicy and binding
-  # (templates/spark-admission.yaml) that let the driver's ServiceAccount
-  # create only executor-shaped pods (sparkExecutorServiceAccount, no API
-  # token, spark-* labels, emptyDir volumes, no Secret or ConfigMap reads,
-  # nothing on the host, no privilege, ALL capabilities dropped, the executor
-  # PriorityClass, CPU and memory requests equal to limits) and update or
-  # delete only executor pods. RBAC can't express that, and without it tenant
-  # code in a driver could start pods that pass as the auth gateway, mount the
-  # namespace's Secrets, preempt the gateway, Polaris or Trino, or escape
-  # sparkExecutorQuota. Rendered whether or not rbac.create is set: an
-  # externally managed driver Role needs the same limit. Both objects are
-  # cluster-scoped, named after the release namespace, so installing needs
-  # rights to create them. Needs Kubernetes 1.30+: on an older cluster the
-  # install fails rather than skipping it. Disable only where an equivalent
-  # admission control is in place.
-  sparkAdmissionPolicy:
-    enabled: true
-  # sparkExecutorQuota: a tenant-wide cap on Spark executors, across all of
-  # the tenant's Spark clusters together (templates/spark-executor-quota.yaml).
-  # A ResourceQuota scoped to a PriorityClass only executors carry, so
-  # drivers, warehouses and tool sessions are not counted. pods is the most
-  # executor pods at once; cpu and memory cap both the requests and the limits
-  # of all executors together, which the admission policy forces equal. When
-  # an executor would go over, the API server refuses it; running clusters
-  # keep the executors they have. The agent gets the same three values as env
-  # and reports a cluster the quota keeps from its executors in that cluster's
-  # status, and refuses a cluster whose one executor is bigger than the whole
-  # quota. All three are required.
+  sparkExecutorServiceAccount: "allodium-spark-executor"
+  # sparkExecutorPriorityClass: name of the cluster-scoped PriorityClass every
+  # Spark executor carries, matching the executor ResourceQuota and
+  # ValidatingAdmissionPolicy provisioned outside this chart. Empty defaults to
+  # "allodium-spark-executors.<release-namespace>".
+  sparkExecutorPriorityClass: ""
+  # sparkExecutorQuota: the tenant-wide cap on Spark executors across all of
+  # the tenant's Spark clusters together, matching the cluster's executor
+  # ResourceQuota. The agent gets these three values as env, reports a cluster
+  # the quota keeps from its executors in that cluster's status, and refuses a
+  # cluster whose single executor exceeds the quota. All three are required.
   sparkExecutorQuota:
     pods: 20
     cpu: "40"
@@ -220,24 +200,23 @@ compute:
   trinoInternalSecret:
     existingSecret: ""
     key: shared-secret
+    serviceAccount: "allodium-trino-internal-init"
   # Where each warehouse coordinator's OPA sidecar fetches the access rules,
   # the catalog's row filters and column masks, which it then enforces, and
   # how it proves it is a coordinator. url is the compute umbrella's
   # gateway-rules Service, the verifier's rule bundle. serviceAccount is the
-  # account the agent runs coordinators as; it gives each OPA sidecar, and
-  # no other container, a projected token of it, which the verifier checks
-  # with a TokenReview. With rbac.create, templates/warehouse-serviceaccount.yaml
-  # creates it under this name, with no permissions; otherwise it must
-  # already exist, with no RBAC. It must differ from the Spark and agent
-  # accounts. The agent never reads the token or the rules. The verifier
-  # accepts the account only in the umbrella's release namespace, and the
-  # short Service name resolves only from it, so k8sNamespace must be that
+  # pre-provisioned account the agent runs coordinators as (with no RBAC); it
+  # gives each OPA sidecar, and no other container, a projected token of it,
+  # which the verifier checks with a TokenReview. It must differ from the Spark
+  # and agent accounts. The agent never reads the token or the rules. The
+  # verifier accepts the account only in the umbrella's release namespace, and
+  # the short Service name resolves only from it, so k8sNamespace must be that
   # namespace, as on a module install. Passed to the agent only with
   # gatewayDomain set, since only the gateway serves the rules; without it
   # coordinators get no rules and refuse every query.
   trinoRuleBundle:
     url: http://gateway-rules:9196
-    serviceAccount: allodium-warehouse
+    serviceAccount: "allodium-trino-warehouse"
   s3Region: "us-east-1"
   # vendedCredentials: how Trino warehouses read table files. true: warehouse
   # pods hold no object-store key; Trino asks Polaris for a credential scoped
@@ -526,11 +505,7 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# RBAC — always namespace-scoped (Role + RoleBinding, never ClusterRole).
-# Covers the agent's own Role, the Spark driver ServiceAccount, Role and
-# RoleBinding, and the Spark executor ServiceAccount (templates/spark-rbac.yaml).
-# The Spark admission policy (compute.sparkAdmissionPolicy) is admission
-# control, not RBAC, and renders independently of this switch.
-# Set to false only when RBAC is managed externally.
-rbac:
-  create: true
+# Pre-provisioned ServiceAccount for the agent Deployment. RBAC and
+# ServiceAccounts are managed outside this chart.
+serviceAccount:
+  name: "allodium-agent"
