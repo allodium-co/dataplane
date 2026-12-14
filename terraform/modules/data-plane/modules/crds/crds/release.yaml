@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "2"
+    lakehouse.allodium.dev/schema-revision: "3"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -209,6 +209,50 @@ spec:
                     blockedBy:
                       type: array
                       description: Unmet requirement descriptions blocking upgrade.
+                      items:
+                        type: string
+                gate:
+                  type: object
+                  required: [policy, promoted, soakSatisfied, approved, cosigned]
+                  description: Policy gate evaluation determining whether this verified release is eligible for allow-list promotion.
+                  properties:
+                    policy:
+                      type: string
+                      description: Active release update policy mode evaluated for this release.
+                    ring:
+                      type: string
+                      description: Rollout ring used to compute additional soak delay.
+                    promoted:
+                      type: boolean
+                      description: Whether this release passed all requirements and policy gate checks and was promoted to the image allow-list.
+                    soakSatisfied:
+                      type: boolean
+                      description: Whether the required soak window has elapsed or was explicitly skipped.
+                    approved:
+                      type: boolean
+                      description: Whether any required operator approval has been granted for this release digest.
+                    cosigned:
+                      type: boolean
+                      description: Whether any required customer cosignature has been verified for this release digest and sequence.
+                    skipSoak:
+                      type: boolean
+                      description: Whether a matching ReleaseApproval explicitly bypassed the soak window.
+                    approvalName:
+                      type: string
+                      description: Name of the matching ReleaseApproval object when one was found.
+                    ringDelayHours:
+                      type: integer
+                      description: Additional soak delay hours applied for the configured rollout ring.
+                    soakEndsAt:
+                      type: string
+                      format: date-time
+                      description: RFC3339 timestamp when the soak window for this release ends.
+                    clockSkewed:
+                      type: boolean
+                      description: Whether verifier clock skew against the Kubernetes API server prevented promotion.
+                    waitingFor:
+                      type: array
+                      description: Machine-readable reasons currently preventing promotion.
                       items:
                         type: string
                 plan:

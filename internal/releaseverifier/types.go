@@ -104,10 +104,26 @@ type ReleaseApprovalList struct {
 }
 
 type ReleaseApprovalSpec struct {
-	Version  string `json:"version"`
-	Digest   string `json:"digest"`
-	SkipSoak bool   `json:"skipSoak,omitempty"`
-	Reason   string `json:"reason,omitempty"`
+	Version     string `json:"version"`
+	Digest      string `json:"digest"`
+	SkipSoak    bool   `json:"skipSoak,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Cosignature string `json:"cosignature,omitempty"`
+}
+
+type PolicyGateStatus struct {
+	Policy         string   `json:"policy"`
+	Ring           string   `json:"ring,omitempty"`
+	Promoted       bool     `json:"promoted"`
+	SoakSatisfied  bool     `json:"soakSatisfied"`
+	Approved       bool     `json:"approved"`
+	Cosigned       bool     `json:"cosigned"`
+	SkipSoak       bool     `json:"skipSoak,omitempty"`
+	ApprovalName   string   `json:"approvalName,omitempty"`
+	RingDelayHours int      `json:"ringDelayHours,omitempty"`
+	SoakEndsAt     string   `json:"soakEndsAt,omitempty"`
+	ClockSkewed    bool     `json:"clockSkewed,omitempty"`
+	WaitingFor     []string `json:"waitingFor,omitempty"`
 }
 
 type ReleaseStatus struct {
@@ -131,6 +147,7 @@ type ReleaseStatus struct {
 	Hold               *HoldInfo             `json:"hold,omitempty"`
 	Checks             []VerificationCheck   `json:"checks,omitempty"`
 	Requirements       *RequirementsStatus   `json:"requirements,omitempty"`
+	Gate               *PolicyGateStatus     `json:"gate,omitempty"`
 	Plan               *PlanStatus           `json:"plan,omitempty"`
 	Diff               *DiffStatus           `json:"diff,omitempty"`
 	Drift              *DriftStatus          `json:"drift,omitempty"`

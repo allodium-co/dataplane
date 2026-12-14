@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ type Config struct {
 	RunningUpdater       int
 	RunningVersion       string
 	InstalledManifest    *release.Manifest
+	PreviousManifest     *release.Manifest
 	CurrentCRDRevision   int
 	CurrentModuleVersion string
 	CurrentConfigSchema  int
@@ -34,6 +36,15 @@ type Config struct {
 	Render               RenderOptions
 	Diff                 DiffOptions
 	UpdatePolicy         UpdatePolicy
+	ReleaseVersion       string
+	Ring                 release.Ring
+	SecuritySoak         *time.Duration
+	FeatureSoak          *time.Duration
+	ApprovalSoak         *time.Duration
+	CosignPublicKeys     []string
+	Approvals            ReleaseApprovalReader
+	ServerClock          ServerClock
+	MaxClockSkew         time.Duration
 	PlatformNamespaces   []string
 	ExtraAllowedDigests  []string
 	PolicyGate           PolicyGate
@@ -52,10 +63,11 @@ type Verifier struct {
 	events  EventRecorder
 	metrics *Metrics
 
-	mu     sync.Mutex
-	seeded bool
-	ready  atomic.Bool
-	state  releasetrust.State
+	mu            sync.Mutex
+	seeded        bool
+	ready         atomic.Bool
+	state         releasetrust.State
+	firstVerified map[release.Digest]time.Time
 }
 
 func NewVerifier(
@@ -71,24 +83,59 @@ func NewVerifier(
 		return nil, err
 	}
 	cfg = applyConfigDefaults(cfg)
+	gate, err := resolvePolicyGate(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cfg.PolicyGate = gate
+	metrics = initVerifierMetrics(metrics, cfg.RunningVersion)
+	charts = initVerifierCharts(charts, repo)
+	return &Verifier{
+		cfg:           cfg,
+		repo:          repo,
+		charts:        charts,
+		store:         store,
+		cluster:       cluster,
+		events:        events,
+		metrics:       metrics,
+		firstVerified: make(map[release.Digest]time.Time),
+	}, nil
+}
+
+func initVerifierMetrics(metrics *Metrics, runningVersion string) *Metrics {
 	if metrics == nil {
 		metrics = NewMetrics()
 	}
+	if runningVersion != "" {
+		metrics.SetRunningVersion(runningVersion)
+	}
+	return metrics
+}
+
+func initVerifierCharts(charts ChartSource, repo releasetrust.Repository) ChartSource {
 	if charts == nil && repo != nil {
-		charts = NewRepoChartSource(repo, defaultChartPrefix)
+		return NewRepoChartSource(repo, defaultChartPrefix)
 	}
-	if cfg.RunningVersion != "" {
-		metrics.SetRunningVersion(cfg.RunningVersion)
+	return charts
+}
+
+func resolvePolicyGate(cfg Config) (PolicyGate, error) {
+	if cfg.PolicyGate != nil {
+		return cfg.PolicyGate, nil
 	}
-	return &Verifier{
-		cfg:     cfg,
-		repo:    repo,
-		charts:  charts,
-		store:   store,
-		cluster: cluster,
-		events:  events,
-		metrics: metrics,
-	}, nil
+	return NewU2PolicyGate(U2PolicyGateConfig{
+		Approvals:         cfg.Approvals,
+		ServerClock:       cfg.ServerClock,
+		Ring:              cfg.Ring,
+		ReleaseVersion:    cfg.ReleaseVersion,
+		RunningVersion:    cfg.RunningVersion,
+		InstalledManifest: cfg.InstalledManifest,
+		SecuritySoak:      cfg.SecuritySoak,
+		FeatureSoak:       cfg.FeatureSoak,
+		ApprovalSoak:      cfg.ApprovalSoak,
+		MaxClockSkew:      cfg.MaxClockSkew,
+		CosignPublicKeys:  cfg.CosignPublicKeys,
+	})
 }
 
 func validateVerifierConfig(cfg Config, repo releasetrust.Repository) error {
@@ -98,10 +145,32 @@ func validateVerifierConfig(cfg Config, repo releasetrust.Repository) error {
 	if err := validateChannel(cfg.Channel, repo != nil); err != nil {
 		return err
 	}
-	if err := validateUpdatePolicy(cfg.UpdatePolicy); err != nil {
+	if err := validatePolicyConfig(cfg); err != nil {
 		return err
 	}
 	return ValidateNamespaceMap(cfg.Render.NamespaceMap)
+}
+
+func validatePolicyConfig(cfg Config) error {
+	if err := validateUpdatePolicy(cfg.UpdatePolicy); err != nil {
+		return err
+	}
+	if err := validateReleaseVersion(cfg.ReleaseVersion); err != nil {
+		return err
+	}
+	_, err := resolveRing(cfg.Ring)
+	return err
+}
+
+func validateReleaseVersion(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if _, err := releasetrust.ParseSemVer(trimmed); err != nil {
+		return fmt.Errorf("invalid release version %q: %w", raw, err)
+	}
+	return nil
 }
 
 func validateRepoConfig(cfg Config, repo releasetrust.Repository) error {
@@ -153,9 +222,7 @@ func applyPolicyDefaults(cfg Config) Config {
 	if cfg.UpdatePolicy == "" {
 		cfg.UpdatePolicy = UpdatePolicyManual
 	}
-	if cfg.PolicyGate == nil {
-		cfg.PolicyGate = U1PolicyGate{}
-	}
+	cfg.ReleaseVersion = strings.TrimSpace(cfg.ReleaseVersion)
 	return cfg
 }
 
@@ -321,7 +388,7 @@ func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, 
 }
 
 func (v *Verifier) buildTrustRequest() releasetrust.Request {
-	return releasetrust.Request{
+	req := releasetrust.Request{
 		PinnedRoot:      v.cfg.PinnedRoot,
 		MinSequence:     v.cfg.MinSequence,
 		Channel:         v.cfg.Channel,
@@ -332,6 +399,22 @@ func (v *Verifier) buildTrustRequest() releasetrust.Request {
 		State:           v.state,
 		Now:             v.cfg.Now,
 	}
+	if targetPath := v.manualTargetPath(); targetPath != "" {
+		req.TargetPath = targetPath
+	}
+	return req
+}
+
+func (v *Verifier) manualTargetPath() string {
+	if v.cfg.UpdatePolicy != UpdatePolicyManual {
+		return ""
+	}
+	version := strings.TrimSpace(v.cfg.ReleaseVersion)
+	if version == "" {
+		return ""
+	}
+	p, _ := release.TargetPath(v.cfg.Channel, version)
+	return p
 }
 
 func classifyRefusalError(err error) (releasetrust.Reason, bool, *HoldInfo) {
@@ -419,23 +502,61 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
-	if err := v.validateCandidateNamespaces(res.Candidates); err != nil {
-		return v.handleRefusal(ctx, wrapNamespaceRefusal(err))
-	}
-	rendered, chartErr := v.renderCandidates(ctx, res.Candidates)
-	if chartErr != nil {
-		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
+	rendered, err := v.validateAndRenderCandidates(ctx, res.Candidates)
+	if err != nil {
+		return v.handleRefusal(ctx, err)
 	}
 	v.state = res.State
+	return v.commitVerifiedResult(ctx, res, rendered, podDriftCount)
+}
+
+func (v *Verifier) validateAndRenderCandidates(ctx context.Context, candidates []releasetrust.Candidate) ([][]RenderedObject, error) {
+	if err := v.validateCandidateNamespaces(candidates); err != nil {
+		return nil, wrapNamespaceRefusal(err)
+	}
+	rendered, err := v.renderCandidates(ctx, candidates)
+	if err != nil {
+		return nil, wrapChartRefusal(err)
+	}
+	return rendered, nil
+}
+
+func (v *Verifier) commitVerifiedResult(
+	ctx context.Context,
+	res releasetrust.Result,
+	rendered [][]RenderedObject,
+	podDriftCount int,
+) (Release, error) {
 	now := v.cfg.Now().UTC()
-	savedReleases, promotions, err := v.saveVerifiedCandidates(ctx, res, rendered, now)
+	prepared, promotions, err := v.prepareVerifiedCandidates(ctx, res, rendered, now)
 	if err != nil {
 		return Release{}, err
 	}
-	if err := v.saveCandidateRefusals(ctx, res.Refusals, now); err != nil {
+	podDriftCount, err = v.promoteVerifiedAllowList(ctx, promotions, podDriftCount)
+	if err != nil {
 		return Release{}, err
 	}
-	return v.finalizeVerified(ctx, savedReleases, promotions, now, podDriftCount)
+	savedReleases, err := v.persistVerifiedAndRefusals(ctx, prepared, res.Refusals, now)
+	if err != nil {
+		return Release{}, err
+	}
+	return v.finalizeVerified(ctx, savedReleases, now, podDriftCount), nil
+}
+
+func (v *Verifier) persistVerifiedAndRefusals(
+	ctx context.Context,
+	prepared []Release,
+	refusals []releasetrust.CandidateRefusal,
+	now time.Time,
+) ([]Release, error) {
+	savedReleases, err := v.savePreparedReleases(ctx, prepared)
+	if err != nil {
+		return nil, err
+	}
+	if err := v.saveCandidateRefusals(ctx, refusals, now); err != nil {
+		return nil, err
+	}
+	return savedReleases, nil
 }
 
 func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candidate) error {
@@ -468,48 +589,142 @@ func (v *Verifier) renderCandidates(ctx context.Context, candidates []releasetru
 	return rendered, nil
 }
 
-func (v *Verifier) saveVerifiedCandidates(
+type evaluatedCandidate struct {
+	cand            releasetrust.Candidate
+	diffStatus      *DiffStatus
+	driftStatus     *DriftStatus
+	reqs            RequirementsStatus
+	gate            PolicyGateStatus
+	firstVerifiedAt time.Time
+}
+
+func (v *Verifier) prepareVerifiedCandidates(
 	ctx context.Context,
 	res releasetrust.Result,
 	rendered [][]RenderedObject,
 	now time.Time,
 ) ([]Release, []verifiedReleasePromotion, error) {
-	savedReleases := make([]Release, 0, len(res.Candidates))
+	prepared := make([]Release, 0, len(res.Candidates))
 	promotions := make([]verifiedReleasePromotion, 0, len(res.Candidates))
 	for i, cand := range res.Candidates {
-		saved, err := v.saveVerifiedCandidate(ctx, res, cand, rendered[i], now)
+		rel, promo, err := v.evaluateVerifiedCandidate(ctx, res, cand, rendered[i], now)
 		if err != nil {
 			return nil, nil, err
 		}
-		savedReleases = append(savedReleases, saved)
-		promotions = append(promotions, verifiedReleasePromotion{
-			manifest:        cand.Manifest,
-			digest:          cand.Digest,
-			firstVerifiedAt: parseTimestampOr(saved.Status.FirstVerifiedAt, now),
-			now:             now,
-		})
+		prepared = append(prepared, rel)
+		promotions = append(promotions, promo)
 	}
-	return savedReleases, promotions, nil
+	return prepared, promotions, nil
 }
 
-func (v *Verifier) saveVerifiedCandidate(
+func (v *Verifier) evaluateVerifiedCandidate(
 	ctx context.Context,
 	res releasetrust.Result,
 	cand releasetrust.Candidate,
 	rendered []RenderedObject,
 	now time.Time,
-) (Release, error) {
+) (Release, verifiedReleasePromotion, error) {
 	diffStatus, driftStatus, err := v.diffIfNeeded(ctx, cand.Manifest.Version, rendered)
 	if err != nil {
-		return Release{}, err
+		return Release{}, verifiedReleasePromotion{}, err
 	}
-	rel := v.buildVerifiedRelease(res, cand, diffStatus, driftStatus, now)
-	saved, err := v.saveRelease(ctx, rel)
+	firstVerifiedAt := v.resolveFirstVerifiedAt(ctx, cand, now)
+	reqs := evaluateRequirements(cand.Manifest.Requires, v.cfg)
+	decision := v.cfg.PolicyGate.Evaluate(ctx, v.cfg.UpdatePolicy, cand.Manifest, cand.Digest, firstVerifiedAt, now)
+	gateStatus := buildPolicyGateStatus(v.cfg.UpdatePolicy, decision, reqs.Met)
+	rel := v.buildVerifiedRelease(res, evaluatedCandidate{
+		cand:            cand,
+		diffStatus:      diffStatus,
+		driftStatus:     driftStatus,
+		reqs:            reqs,
+		gate:            gateStatus,
+		firstVerifiedAt: firstVerifiedAt,
+	}, now)
+	promo := verifiedReleasePromotion{
+		manifest:        cand.Manifest,
+		digest:          cand.Digest,
+		firstVerifiedAt: firstVerifiedAt,
+		now:             now,
+		decision:        decision,
+		decisionReady:   true,
+		reqsMet:         reqs.Met,
+		reqsChecked:     true,
+	}
+	return rel, promo, nil
+}
+
+func (v *Verifier) resolveFirstVerifiedAt(ctx context.Context, cand releasetrust.Candidate, now time.Time) time.Time {
+	ts := now.UTC()
+	if stored, ok := v.storedFirstVerifiedAt(ctx, cand); ok {
+		ts = stored
+	} else if prev, ok := v.firstVerified[cand.Digest]; ok {
+		ts = prev
+	}
+	v.firstVerified[cand.Digest] = ts
+	return ts
+}
+
+func (v *Verifier) storedFirstVerifiedAt(ctx context.Context, cand releasetrust.Candidate) (time.Time, bool) {
+	if v.store == nil {
+		return time.Time{}, false
+	}
+	existing, found, err := v.store.Get(ctx, ReleaseObjectName(cand.Manifest.Version))
+	if err != nil || !found {
+		return time.Time{}, false
+	}
+	return parseMatchingFirstVerifiedAt(existing.Status, cand.Digest)
+}
+
+func parseMatchingFirstVerifiedAt(status ReleaseStatus, digest release.Digest) (time.Time, bool) {
+	if status.Digest != string(digest) || status.FirstVerifiedAt == "" {
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse(time.RFC3339, status.FirstVerifiedAt)
 	if err != nil {
-		return Release{}, err
+		return time.Time{}, false
 	}
-	v.emitVerifiedEvents(ctx, saved)
-	return saved, nil
+	return parsed.UTC(), true
+}
+
+func buildPolicyGateStatus(policy UpdatePolicy, decision PolicyGateDecision, reqsMet bool) PolicyGateStatus {
+	waiting := append([]string(nil), decision.WaitingFor...)
+	if !reqsMet && !slices.Contains(waiting, WaitReasonRequirements) {
+		waiting = append(waiting, WaitReasonRequirements)
+	}
+	return PolicyGateStatus{
+		Policy:         string(policy),
+		Ring:           string(decision.Ring),
+		Promoted:       reqsMet && decision.Satisfied(),
+		SoakSatisfied:  decision.SoakSatisfied,
+		Approved:       decision.Approved,
+		Cosigned:       decision.Cosigned,
+		SkipSoak:       decision.SkipSoak,
+		ApprovalName:   decision.ApprovalName,
+		RingDelayHours: decision.RingDelayHours,
+		SoakEndsAt:     formatOptionalRFC3339(decision.SoakEndsAt),
+		ClockSkewed:    decision.ClockSkewed,
+		WaitingFor:     waiting,
+	}
+}
+
+func formatOptionalRFC3339(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func (v *Verifier) savePreparedReleases(ctx context.Context, prepared []Release) ([]Release, error) {
+	savedReleases := make([]Release, 0, len(prepared))
+	for _, rel := range prepared {
+		saved, err := v.saveRelease(ctx, rel)
+		if err != nil {
+			return nil, err
+		}
+		v.emitVerifiedEvents(ctx, saved)
+		savedReleases = append(savedReleases, saved)
+	}
+	return savedReleases, nil
 }
 
 func (v *Verifier) saveCandidateRefusals(ctx context.Context, refusals []releasetrust.CandidateRefusal, now time.Time) error {
@@ -567,20 +782,15 @@ func (v *Verifier) buildCandidateRefusedRelease(
 func (v *Verifier) finalizeVerified(
 	ctx context.Context,
 	savedReleases []Release,
-	promotions []verifiedReleasePromotion,
 	now time.Time,
 	podDriftCount int,
-) (Release, error) {
+) Release {
 	v.clearFeedStatus(ctx)
-	podDriftCount, err := v.promoteVerifiedAllowList(ctx, promotions, podDriftCount)
-	if err != nil {
-		return Release{}, err
-	}
 	best := highestSequenceRelease(savedReleases)
 	v.metrics.ObserveVerified(best.Status, now)
 	v.metrics.AddDriftedObjects(podDriftCount)
 	v.ready.Store(true)
-	return savedReleases[0], nil
+	return savedReleases[0]
 }
 
 func highestSequenceRelease(releases []Release) Release {
@@ -612,13 +822,6 @@ func (v *Verifier) promoteVerifiedAllowList(
 		return 0, err
 	}
 	return len(podDrifts), nil
-}
-
-func parseTimestampOr(raw string, fallback time.Time) time.Time {
-	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
-		return parsed
-	}
-	return fallback
 }
 
 func (v *Verifier) renderIfNeeded(ctx context.Context, manifest release.Manifest) ([]RenderedObject, error) {
@@ -676,15 +879,14 @@ func (v *Verifier) diffIfNeeded(ctx context.Context, version string, rendered []
 
 func (v *Verifier) buildVerifiedRelease(
 	res releasetrust.Result,
-	cand releasetrust.Candidate,
-	diffStatus *DiffStatus,
-	driftStatus *DriftStatus,
+	eval evaluatedCandidate,
 	now time.Time,
 ) Release {
-	ts := now.Format(time.RFC3339)
+	cand := eval.cand
+	reqs := eval.reqs
+	gate := eval.gate
 	effKind := effectiveReleaseKind(cand.Manifest, v.cfg.InstalledManifest, v.cfg.RunningVersion)
-	reqs := evaluateRequirements(cand.Manifest.Requires, v.cfg)
-	phase, reason, msg := verifiedPhaseSummary(cand.Manifest.Version, reqs)
+	phase, reason, msg := verifiedPhaseSummary(cand.Manifest.Version, reqs, gate)
 	return Release{
 		APIVersion: APIVersion,
 		Kind:       ReleaseKind,
@@ -709,24 +911,31 @@ func (v *Verifier) buildVerifiedRelease(
 			RootFingerprint:    rootFingerprint(res.State.Root, v.cfg.PinnedRoot),
 			Reason:             reason,
 			Message:            msg,
-			FirstVerifiedAt:    ts,
-			LastCheckedAt:      ts,
+			FirstVerifiedAt:    eval.firstVerifiedAt.UTC().Format(time.RFC3339),
+			LastCheckedAt:      now.Format(time.RFC3339),
 			TimestampExpiresAt: timestampExpiry(res.State.Timestamp),
 			Warnings:           convertWarnings(cand.Warnings),
 			Checks:             buildVerifiedChecks(cand.Warnings, hasAnyChart(cand.Manifest), reqs.Met),
 			Requirements:       &reqs,
+			Gate:               &gate,
 			Plan:               buildPlanStatus(cand.Manifest),
-			Diff:               diffStatus,
-			Drift:              driftStatus,
+			Diff:               eval.diffStatus,
+			Drift:              eval.driftStatus,
 		},
 	}
 }
 
-func verifiedPhaseSummary(version string, reqs RequirementsStatus) (Phase, string, string) {
-	if reqs.Met {
-		return PhaseAvailable, "", fmt.Sprintf("release %s verified and available", version)
+func verifiedPhaseSummary(version string, reqs RequirementsStatus, gate PolicyGateStatus) (Phase, string, string) {
+	if !reqs.Met {
+		return PhaseBlocked, "requirements_unmet", fmt.Sprintf("release %s blocked by unmet requirements: %s", version, strings.Join(reqs.BlockedBy, ", "))
 	}
-	return PhaseBlocked, "requirements_unmet", fmt.Sprintf("release %s blocked by unmet requirements: %s", version, strings.Join(reqs.BlockedBy, ", "))
+	if gate.Promoted {
+		return PhaseAvailable, "", fmt.Sprintf("release %s verified and promoted", version)
+	}
+	if len(gate.WaitingFor) > 0 {
+		return PhaseAvailable, "", fmt.Sprintf("release %s verified; waiting for %s", version, strings.Join(gate.WaitingFor, ", "))
+	}
+	return PhaseAvailable, "", fmt.Sprintf("release %s verified and available", version)
 }
 
 func (v *Verifier) saveRelease(ctx context.Context, rel Release) (Release, error) {

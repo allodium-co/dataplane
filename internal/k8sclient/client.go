@@ -117,6 +117,36 @@ func (c *Client) Get(ctx context.Context, path string) ([]byte, int, error) {
 	return body, resp.StatusCode, err
 }
 
+func (c *Client) GetResponseDate(ctx context.Context, path string) (time.Time, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+	c.setAuth(req)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return time.Time{}, err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return parseResponseDate(resp, path)
+}
+
+func parseResponseDate(resp *http.Response, path string) (time.Time, error) {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return time.Time{}, fmt.Errorf("GET %s returned %d", path, resp.StatusCode)
+	}
+	raw := resp.Header.Get("Date")
+	if raw == "" {
+		return time.Time{}, fmt.Errorf("GET %s: response missing Date header", path)
+	}
+	parsed, err := http.ParseTime(raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("GET %s: parse Date header %q: %w", path, raw, err)
+	}
+	return parsed.UTC(), nil
+}
+
 func (c *Client) Post(ctx context.Context, path string, body []byte) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+path, bytes.NewReader(body))
 	if err != nil {

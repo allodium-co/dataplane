@@ -120,11 +120,39 @@ func (f *k8sFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 	fs.StringVar(&f.context, "context", "", "kubeconfig context name")
 }
 
+type gateFlags struct {
+	releaseVersion       string
+	ring                 string
+	securitySoak         string
+	featureSoak          string
+	approvalSoak         string
+	cosignPublicKeysFile string
+}
+
+func (f *gateFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
+	fs.StringVar(&f.releaseVersion, "release-version", getenv("VERIFIER_RELEASE_VERSION"), "target release version for manual update policy")
+	fs.StringVar(&f.ring, "ring", envOr(getenv, "VERIFIER_RING", string(DefaultRing)), "rollout ring (early|standard|late)")
+	fs.StringVar(&f.securitySoak, "security-soak", envOr(getenv, "VERIFIER_SECURITY_SOAK", "72h"), "soak duration for security releases")
+	fs.StringVar(&f.featureSoak, "feature-soak", envOr(getenv, "VERIFIER_FEATURE_SOAK", "168h"), "soak duration for feature releases")
+	fs.StringVar(&f.approvalSoak, "approval-soak", envOr(getenv, "VERIFIER_APPROVAL_SOAK", "72h"), "soak duration for approved releases")
+	fs.StringVar(&f.cosignPublicKeysFile, "cosign-public-keys-file", getenv("VERIFIER_COSIGN_PUBLIC_KEYS_FILE"), "path to PEM file of cosign public keys")
+}
+
+type parsedGateFlags struct {
+	releaseVersion   string
+	ring             release.Ring
+	securitySoak     *time.Duration
+	featureSoak      *time.Duration
+	approvalSoak     *time.Duration
+	cosignPublicKeys []string
+}
+
 type daemonFlags struct {
 	feed                feedFlags
 	chart               chartFlags
 	render              renderFlags
 	k8s                 k8sFlags
+	gate                gateFlags
 	namespace           string
 	runningVersion      string
 	updatePolicy        string
@@ -145,6 +173,7 @@ func parseDaemonFlags(args []string, getenv func(string) string, stderr io.Write
 	f.chart.bind(fs, getenv)
 	f.render.bind(fs, getenv)
 	f.k8s.bind(fs, getenv)
+	f.gate.bind(fs, getenv)
 	fs.StringVar(&f.namespace, "namespace", envOr(getenv, "VERIFIER_NAMESPACE", defaultNamespace), "namespace for Release CRs and Events")
 	fs.StringVar(&f.runningVersion, "running-version", getenv("VERIFIER_RUNNING_VERSION"), "currently installed platform release version")
 	fs.StringVar(&f.updatePolicy, "update-policy", envOr(getenv, "VERIFIER_UPDATE_POLICY", string(UpdatePolicyManual)), "release update policy (manual|approve|security-auto|auto)")
@@ -202,22 +231,11 @@ func executeDaemon(ctx context.Context, v *Verifier, once bool, stdout, stderr i
 
 func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 	platformNS := parseCommaList(f.platformNamespaces)
-	policy, extraDigests, err := parseDaemonPolicyFlags(f.updatePolicy, f.extraAllowedDigests)
+	policy, extraDigests, gateCfg, err := parseDaemonSettings(f)
 	if err != nil {
 		return nil, err
 	}
-	repo, cfg, err := loadDaemonFeedOrOffline(f, platformNS)
-	if err != nil {
-		return nil, err
-	}
-	renderOpts, err := buildDaemonRenderOptions(f.render, f.namespace)
-	if err != nil {
-		return nil, err
-	}
-	cfg.Render = renderOpts
-	cfg.RunningVersion = f.runningVersion
-	cfg.PollInterval = f.pollInterval
-	charts, err := openOptionalChartSource(f.chart, repo)
+	repo, cfg, charts, err := loadDaemonInputs(f, platformNS)
 	if err != nil {
 		return nil, err
 	}
@@ -225,11 +243,123 @@ func buildDaemonVerifier(f daemonFlags) (*Verifier, error) {
 	if err != nil {
 		return nil, err
 	}
-	wireDaemonAllowList(&cfg, k8sClient, f.namespace, f.allowListName, policy, platformNS, extraDigests)
+	wireDaemonConfig(&cfg, k8sClient, f, policy, platformNS, extraDigests, gateCfg)
 	store := NewK8sReleaseStore(k8sClient, f.namespace)
 	cluster := NewK8sClusterReader(k8sClient)
 	events := NewK8sEventRecorder(k8sClient, f.namespace, f.podName, nil)
 	return NewVerifier(cfg, repo, charts, store, cluster, events, NewMetrics())
+}
+
+func parseDaemonSettings(f daemonFlags) (UpdatePolicy, []string, parsedGateFlags, error) {
+	policy, extraDigests, err := parseDaemonPolicyFlags(f.updatePolicy, f.extraAllowedDigests)
+	if err != nil {
+		return "", nil, parsedGateFlags{}, err
+	}
+	gateCfg, err := parseDaemonGateFlags(f.gate)
+	if err != nil {
+		return "", nil, parsedGateFlags{}, err
+	}
+	return policy, extraDigests, gateCfg, nil
+}
+
+func loadDaemonInputs(f daemonFlags, platformNS []string) (releasetrust.Repository, Config, ChartSource, error) {
+	repo, cfg, err := loadDaemonFeedOrOffline(f, platformNS)
+	if err != nil {
+		return nil, Config{}, nil, err
+	}
+	renderOpts, err := buildDaemonRenderOptions(f.render, f.namespace)
+	if err != nil {
+		return nil, Config{}, nil, err
+	}
+	cfg.Render = renderOpts
+	charts, err := openOptionalChartSource(f.chart, repo)
+	if err != nil {
+		return nil, Config{}, nil, err
+	}
+	return repo, cfg, charts, nil
+}
+
+func wireDaemonConfig(
+	cfg *Config,
+	k8sClient *k8sclient.Client,
+	f daemonFlags,
+	policy UpdatePolicy,
+	platformNS, extraDigests []string,
+	gateCfg parsedGateFlags,
+) {
+	cfg.RunningVersion = f.runningVersion
+	cfg.PollInterval = f.pollInterval
+	cfg.ReleaseVersion = gateCfg.releaseVersion
+	cfg.Ring = gateCfg.ring
+	cfg.SecuritySoak = gateCfg.securitySoak
+	cfg.FeatureSoak = gateCfg.featureSoak
+	cfg.ApprovalSoak = gateCfg.approvalSoak
+	cfg.CosignPublicKeys = gateCfg.cosignPublicKeys
+	cfg.Approvals = NewK8sReleaseApprovalStore(k8sClient, f.namespace)
+	cfg.ServerClock = NewK8sServerClock(k8sClient, f.namespace)
+	wireDaemonAllowList(cfg, k8sClient, f.namespace, f.allowListName, policy, platformNS, extraDigests)
+}
+
+func parseDaemonGateFlags(f gateFlags) (parsedGateFlags, error) {
+	ring, err := release.ParseRing(strings.TrimSpace(f.ring))
+	if err != nil {
+		return parsedGateFlags{}, err
+	}
+	secSoak, featSoak, appSoak, err := parseDaemonSoakDurations(f)
+	if err != nil {
+		return parsedGateFlags{}, err
+	}
+	keys, err := loadOptionalCosignKeysFile(f.cosignPublicKeysFile)
+	if err != nil {
+		return parsedGateFlags{}, err
+	}
+	return parsedGateFlags{
+		releaseVersion:   strings.TrimSpace(f.releaseVersion),
+		ring:             ring,
+		securitySoak:     secSoak,
+		featureSoak:      featSoak,
+		approvalSoak:     appSoak,
+		cosignPublicKeys: keys,
+	}, nil
+}
+
+func parseDaemonSoakDurations(f gateFlags) (*time.Duration, *time.Duration, *time.Duration, error) {
+	sec, err := parseSoakDuration("security-soak", f.securitySoak)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	feat, err := parseSoakDuration("feature-soak", f.featureSoak)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	app, err := parseSoakDuration("approval-soak", f.approvalSoak)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return sec, feat, app, nil
+}
+
+func parseSoakDuration(name, raw string) (*time.Duration, error) {
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("invalid --%s %q: %w", name, raw, err)
+	}
+	if d < 0 {
+		return nil, fmt.Errorf("--%s must be non-negative: %s", name, d)
+	}
+	return &d, nil
+}
+
+func loadOptionalCosignKeysFile(path string) ([]string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("read cosign public keys file: %w", err)
+	}
+	return []string{string(raw)}, nil
 }
 
 func parseDaemonPolicyFlags(rawPolicy, rawExtra string) (UpdatePolicy, []string, error) {

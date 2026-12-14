@@ -1208,7 +1208,7 @@ variable "updater_min_sequence" {
 }
 
 variable "update_policy" {
-  description = "Release update policy mode: manual, approve, security-auto, or auto. Only \"manual\" has an effect in U1 (read-only verifier); other values are accepted for forward compatibility and perform no cluster mutations."
+  description = "Release update policy mode enforced by the verifier policy gate: manual (default; verifies and promotes only release_version, plus operator approval for irreversible migrations), approve (requires an explicit ReleaseApproval and updater_approval_soak unless skipSoak is set), security-auto (promotes same-minor security releases without migrations after updater_security_soak plus ring delay; requires approval for feature releases and migrations), or auto (promotes security releases after updater_security_soak and feature releases after updater_feature_soak plus ring delay; still requires approval for irreversible migrations)."
   type        = string
   default     = "manual"
   nullable    = false
@@ -1216,6 +1216,81 @@ variable "update_policy" {
   validation {
     condition     = contains(["manual", "approve", "security-auto", "auto"], var.update_policy)
     error_message = "update_policy must be one of manual, approve, security-auto, or auto."
+  }
+}
+
+variable "release_version" {
+  description = "Explicit release semver version to verify and promote when update_policy is \"manual\" (e.g. \"1.2.3\" or \"1.2.3-rc.1\"). Empty (the default) leaves manual mode in verify-only observation without promoting candidates to the image allow-list."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.release_version == "" || can(regex("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$", var.release_version))
+    error_message = "release_version must be empty or a semver version such as \"1.2.3\" or \"1.2.3-rc.1\"."
+  }
+}
+
+variable "updater_ring" {
+  description = "Rollout ring for automatic soak delays: early, standard (default), or late. Manifests may declare additional ring delay hours per ring."
+  type        = string
+  default     = "standard"
+  nullable    = false
+
+  validation {
+    condition     = contains(["early", "standard", "late"], var.updater_ring)
+    error_message = "updater_ring must be one of early, standard, or late."
+  }
+}
+
+variable "updater_security_soak" {
+  description = "Soak duration before promoting verified same-minor security releases in security-auto or auto mode, as a non-negative Go duration (e.g. \"72h\", \"0s\")."
+  type        = string
+  default     = "72h"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_security_soak))
+    error_message = "updater_security_soak must be a non-negative Go duration such as \"72h\", \"30m\", or \"0s\"."
+  }
+}
+
+variable "updater_feature_soak" {
+  description = "Soak duration before promoting verified feature releases in auto mode, as a non-negative Go duration (e.g. \"168h\", \"0s\")."
+  type        = string
+  default     = "168h"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_feature_soak))
+    error_message = "updater_feature_soak must be a non-negative Go duration such as \"168h\" or \"0s\"."
+  }
+}
+
+variable "updater_approval_soak" {
+  description = "Soak duration before promoting operator-approved releases (unless the ReleaseApproval sets skipSoak), as a non-negative Go duration (e.g. \"72h\", \"0s\")."
+  type        = string
+  default     = "72h"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^([0-9]+(h|m|s))+$", var.updater_approval_soak))
+    error_message = "updater_approval_soak must be a non-negative Go duration such as \"72h\" or \"0s\"."
+  }
+}
+
+variable "updater_cosign_public_keys" {
+  description = "Optional list of PEM-encoded PKIX public keys (ECDSA P-256/P-384 or Ed25519) used to verify customer cosignatures on ReleaseApproval resources. When non-empty, every promoted release must carry a valid cosignature from one of these keys."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for k in var.updater_cosign_public_keys :
+      strcontains(k, "-----BEGIN PUBLIC KEY-----") && strcontains(k, "-----END PUBLIC KEY-----")
+    ])
+    error_message = "Each updater_cosign_public_keys entry must be a PEM-encoded PUBLIC KEY block (-----BEGIN PUBLIC KEY----- ... -----END PUBLIC KEY-----)."
   }
 }
 

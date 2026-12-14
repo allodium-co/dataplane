@@ -713,3 +713,107 @@ func TestClient_EmptyTokenAuthorization(t *testing.T) {
 		}
 	})
 }
+
+func TestClient_GetResponseDate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid Date header and auth sent", func(t *testing.T) {
+		t.Parallel()
+		want := time.Date(2026, 12, 14, 20, 30, 0, 0, time.UTC)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				t.Errorf("method = %s, want GET", r.Method)
+			}
+			if r.URL.Path != "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/compute/releases" {
+				t.Errorf("path = %s", r.URL.Path)
+			}
+			if got := r.Header.Get("Authorization"); got != "Bearer "+testToken {
+				t.Errorf("Authorization = %q, want %q", got, "Bearer "+testToken)
+			}
+			w.Header().Set("Date", want.Format(http.TimeFormat))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		got, err := c.GetResponseDate(context.Background(), "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/compute/releases")
+		if err != nil {
+			t.Fatalf("GetResponseDate: %v", err)
+		}
+		if !got.Equal(want) || got.Location() != time.UTC {
+			t.Fatalf("got = %v (%s), want %v (UTC)", got, got.Location(), want)
+		}
+	})
+
+	t.Run("missing Date header", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header()["Date"] = nil
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		_, err := c.GetResponseDate(context.Background(), "/healthz")
+		if err == nil || !strings.Contains(err.Error(), "response missing Date header") {
+			t.Fatalf("err = %v, want missing Date header error", err)
+		}
+	})
+
+	t.Run("invalid Date header", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Date", "not-a-valid-date")
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		_, err := c.GetResponseDate(context.Background(), "/healthz")
+		if err == nil {
+			t.Fatal("expected error for invalid Date header")
+		}
+	})
+
+	t.Run("non-2xx status", func(t *testing.T) {
+		t.Parallel()
+		for _, status := range []int{http.StatusMovedPermanently, http.StatusForbidden, http.StatusInternalServerError} {
+			t.Run(strconv.Itoa(status), func(t *testing.T) {
+				t.Parallel()
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(status)
+				}))
+				defer srv.Close()
+
+				c := newTestClient(srv)
+				_, err := c.GetResponseDate(context.Background(), "/healthz")
+				if err == nil || !strings.Contains(err.Error(), strconv.Itoa(status)) {
+					t.Fatalf("status %d: err = %v, want status error", status, err)
+				}
+			})
+		}
+	})
+
+	t.Run("transport error on closed server", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		srv.Close()
+
+		c := newTestClient(srv)
+		if _, err := c.GetResponseDate(context.Background(), "/healthz"); err == nil {
+			t.Fatal("expected transport error against closed server")
+		}
+	})
+
+	t.Run("request construction error", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		defer srv.Close()
+
+		c := newTestClient(srv)
+		if _, err := c.GetResponseDate(context.Background(), "/\x7f"); err == nil {
+			t.Fatal("expected request construction error")
+		}
+	})
+}

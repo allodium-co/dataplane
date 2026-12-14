@@ -45,11 +45,68 @@ func TestSigsumAndHoldValidationEdgeCases(t *testing.T) {
 		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: "bad", Expires: now.Add(time.Hour).Format(time.RFC3339)},
 		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: now.Format(time.RFC3339), Expires: "bad"},
 		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: now.Format(time.RFC3339), Expires: now.Add(-time.Hour).Format(time.RFC3339)},
+		{Schema: 1, Digest: validDigest, Reason: "x", IssuedAt: now.Format(time.RFC3339), Expires: now.Add(MaxHoldDuration + time.Second).Format(time.RFC3339)},
 	}
 	for i, h := range badHolds {
 		if err := h.Validate(); !errors.Is(err, ErrInvalidHold) {
 			t.Fatalf("case %d: want ErrInvalidHold, got %v", i, err)
 		}
+	}
+
+	maxHold := Hold{
+		Schema:   CurrentHoldSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "seven day cap",
+		IssuedAt: now.Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldDuration).Format(time.RFC3339),
+	}
+	if err := maxHold.Validate(); err != nil {
+		t.Fatalf("7-day hold should validate: %v", err)
+	}
+	if !maxHold.IsActive(now) {
+		t.Fatal("7-day hold should be active at now")
+	}
+	if maxHold.IsActive(now.Add(MaxHoldDuration)) {
+		t.Fatal("7-day hold should not be active at expires")
+	}
+
+	rawTooLongEnv, err := json.Marshal(HoldEnvelope{Signed: badHolds[6]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseHoldEnvelope(rawTooLongEnv); !errors.Is(err, ErrInvalidHold) {
+		t.Fatalf("ParseHoldEnvelope 7d+1s: want ErrInvalidHold, got %v", err)
+	}
+	if err := VerifyHoldEnvelope(HoldEnvelope{Signed: badHolds[6]}, &emptyRoot.Signed); !errors.Is(err, ErrInvalidHold) {
+		t.Fatalf("VerifyHoldEnvelope 7d+1s: want ErrInvalidHold, got %v", err)
+	}
+
+	skewOK := Hold{
+		Schema:   CurrentHoldSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "within skew",
+		IssuedAt: now.Add(MaxHoldClockSkew).Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldClockSkew + time.Hour).Format(time.RFC3339),
+	}
+	if !skewOK.IsActive(now) {
+		t.Fatal("hold with issued_at=now+5m should be active")
+	}
+
+	skewFuture := Hold{
+		Schema:   CurrentHoldSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "beyond skew",
+		IssuedAt: now.Add(MaxHoldClockSkew + time.Second).Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldClockSkew + time.Hour).Format(time.RFC3339),
+	}
+	if skewFuture.IsActive(now) {
+		t.Fatal("hold with issued_at=now+5m+1s should not be active")
+	}
+	if (Hold{IssuedAt: "bad", Expires: now.Add(time.Hour).Format(time.RFC3339)}).IsActive(now) {
+		t.Fatal("hold with invalid issued_at should not be active")
+	}
+	if (Hold{IssuedAt: now.Format(time.RFC3339), Expires: "bad"}).IsActive(now) {
+		t.Fatal("hold with invalid expires should not be active")
 	}
 }
 
