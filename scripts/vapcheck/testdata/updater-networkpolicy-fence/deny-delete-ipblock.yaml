@@ -1,0 +1,28 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: DELETE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - may not use ipBlock peers
+  - must specify a podSelector, and cross-namespace peers must specify a non-empty
+    podSelector
+oldObject:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-internet
+    namespace: tenant-a-compute
+    labels:
+      allodium.io/owner: updater
+  spec:
+    podSelector:
+      matchLabels:
+        app: tool-session
+    policyTypes:
+    - Egress
+    egress:
+    - to:
+      - ipBlock:
+          cidr: 0.0.0.0/0

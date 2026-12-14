@@ -533,6 +533,7 @@ resource "helm_release" "pl_issuer" {
     kubernetes_network_policy.issuer_signing_key_init_apiserver_egress,
     kubernetes_network_policy.issuer_sa_init_apiserver_egress,
     kubernetes_network_policy.issuer_signing_key_rotate_apiserver_egress,
+    kubernetes_network_policy.issuer_public_ingress,
   ]
 }
 
@@ -1154,5 +1155,7 @@ resource "helm_release" "pl_compute" {
     kubernetes_network_policy.compute_polaris_schema_bootstrap_postgres_egress,
     kubernetes_network_policy.compute_query_log_collector_egress,
     kubernetes_network_policy.compute_query_log_collector_metrics_ingress,
+    kubernetes_network_policy.compute_gateway_public_ingress,
+    kubernetes_network_policy.compute_tool_session_ingress_controller_egress,
   ]
 }

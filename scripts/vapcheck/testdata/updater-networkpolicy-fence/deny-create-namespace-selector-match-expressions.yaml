@@ -1,0 +1,33 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: CREATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - match kubernetes.io/metadata.name exactly against this install's platform namespaces
+object:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-ns-match-expr
+    namespace: tenant-a-compute
+    labels:
+      allodium.io/owner: updater
+  spec:
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: polaris
+    policyTypes:
+    - Egress
+    egress:
+    - to:
+      - namespaceSelector:
+          matchExpressions:
+          - key: kubernetes.io/metadata.name
+            operator: In
+            values:
+            - tenant-a-storage
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: postgres

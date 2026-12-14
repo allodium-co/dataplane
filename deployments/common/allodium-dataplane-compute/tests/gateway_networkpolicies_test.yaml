@@ -147,13 +147,13 @@ tests:
 
   # --- Gateway ingress -----------------------------------------------------
 
-  - it: admits the ingress controller to Envoy's request port, the agent to the activity port and coordinators to the rule bundle, and nothing else
-    # Envoy's health port and the verifier's other ports are not for other
-    # pods. The agent reads the tool session activity, which has no
-    # authentication of its own, so it alone may reach that port, and on
-    # no other. Coordinators' OPA sidecars poll the rule bundle, and only
-    # they hold its token. The base has no workspaceId, so no kernel IdP
-    # route either.
+  - it: admits the agent to the activity port and coordinators to the rule bundle, and nothing else
+    # Envoy's public request port is admitted by Terraform's perimeter policy
+    # alongside the gateway Ingress. Envoy's health port and the verifier's
+    # other ports are not for other pods. The agent reads the tool session
+    # activity, which has no authentication of its own, so it alone may reach
+    # that port, and on no other. Coordinators' OPA sidecars poll the rule
+    # bundle, and only they hold its token.
     set: *base
     documentSelector:
       path: metadata.name
@@ -173,13 +173,6 @@ tests:
           path: spec.ingress
           value:
             - from:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
-              ports:
-                - protocol: TCP
-                  port: 8080
-            - from:
                 - podSelector:
                     matchLabels:
                       app.kubernetes.io/name: allodium-agent
@@ -195,10 +188,9 @@ tests:
                 - protocol: TCP
                   port: 9196
 
-  - it: admits tool pods to the gateway on the kernel IdP route's port only
-    # A kernel signs in and refreshes its token through the verifier's IdP
-    # Tool pods no longer connect to the gateway; they reach the in-cluster
-    # data-plane issuer on TCP 8443 directly.
+  - it: does not admit tool pods or the ingress controller to the gateway in the updater policy
+    # Tool pods reach the in-cluster data-plane issuer on TCP 8443 directly,
+    # and ingress-controller access to port 8080 lives in Terraform perimeter.
     set:
       <<: *base
       allodium-agent.workspaceId: ws-acme
@@ -209,13 +201,6 @@ tests:
       - equal:
           path: spec.ingress
           value:
-            - from:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
-              ports:
-                - protocol: TCP
-                  port: 8080
             - from:
                 - podSelector:
                     matchLabels:
@@ -262,7 +247,7 @@ tests:
                   matchLabels:
                     app: trino-warehouse
       - lengthEqual:
-          path: spec.ingress[2].ports
+          path: spec.ingress[1].ports
           count: 1
 
   - it: renders no gateway allow with the lockdown off, IdP route or not
@@ -275,21 +260,6 @@ tests:
       - notEqual:
           path: metadata.name
           value: allow-gateway-ingress
-
-  - it: follows the configured ingress controller namespace
-    set:
-      <<: *base
-      networkPolicy.ingressController.namespace: kube-ingress
-    documentSelector:
-      path: metadata.name
-      value: allow-gateway-ingress
-    asserts:
-      - equal:
-          path: spec.ingress[0].from
-          value:
-            - namespaceSelector:
-                matchLabels:
-                  kubernetes.io/metadata.name: kube-ingress
 
   # --- Valkey -----------------------------------------------------------------
 

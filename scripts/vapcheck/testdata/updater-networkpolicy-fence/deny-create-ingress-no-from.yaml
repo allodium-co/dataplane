@@ -1,0 +1,23 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: CREATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - specify at least one from peer and every egress rule must specify at least one
+    to peer
+object:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: allow-all-ingress
+    namespace: tenant-a-compute
+    labels:
+      allodium.io/owner: updater
+  spec:
+    podSelector: {}
+    policyTypes:
+    - Ingress
+    ingress:
+    - {}

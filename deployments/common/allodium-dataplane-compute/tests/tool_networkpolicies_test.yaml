@@ -60,37 +60,14 @@ tests:
                 - protocol: TCP
                   port: http
 
-  - it: lets a tool pod reach only the ingress controller on 443
+  - it: omits chart egress rules without kernel identity because ingress-controller egress lives in Terraform perimeter
     set: *base
     documentSelector:
       path: metadata.name
       value: tool-session-isolation
     asserts:
-      - equal:
+      - notExists:
           path: spec.egress
-          value:
-            - to:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
-              ports:
-                - protocol: TCP
-                  port: 443
-
-  - it: follows the configured ingress controller namespace
-    set:
-      <<: *base
-      networkPolicy.ingressController.namespace: kube-ingress
-    documentSelector:
-      path: metadata.name
-      value: tool-session-isolation
-    asserts:
-      - equal:
-          path: spec.egress[0].to
-          value:
-            - namespaceSelector:
-                matchLabels:
-                  kubernetes.io/metadata.name: kube-ingress
 
   - it: keeps tool pods isolated with the lockdown off
     # The isolation is part of the gateway, not of the optional lockdown: a
@@ -143,7 +120,7 @@ tests:
                 - protocol: TCP
                   port: identity
 
-  - it: lets a tool pod reach only the ingress controller and the in-cluster issuer on 8443
+  - it: lets a tool pod reach only the in-cluster issuer on 8443 in the updater policy
     set:
       <<: *base
       allodium-agent.workspaceId: ws-acme
@@ -155,13 +132,6 @@ tests:
       - equal:
           path: spec.egress
           value:
-            - to:
-                - namespaceSelector:
-                    matchLabels:
-                      kubernetes.io/metadata.name: ingress-nginx
-              ports:
-                - protocol: TCP
-                  port: 443
             - to:
                 - namespaceSelector:
                     matchLabels:
@@ -184,7 +154,7 @@ tests:
       value: tool-session-isolation
     asserts:
       - equal:
-          path: spec.egress[1]
+          path: spec.egress[0]
           value:
             to:
               - namespaceSelector:

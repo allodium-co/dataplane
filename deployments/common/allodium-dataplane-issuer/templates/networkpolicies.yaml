@@ -1,32 +1,8 @@
 {{- if .Values.networkPolicy.enabled -}}
 {{- $np := .Values.networkPolicy | default dict -}}
-{{- $ingressNs := ($np.ingressController | default dict).namespace | default "ingress-nginx" -}}
 {{- $computeNs := $np.computeNamespace | default "" | toString | trim -}}
 {{- $storageNs := $np.storageNamespace | default "" | toString | trim -}}
-# 1. Admit the ingress controller to the public HTTP port (:8080) only.
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: allow-issuer-public-ingress
-  namespace: {{ .Release.Namespace }}
-  labels:
-    allodium.io/owner: updater
-spec:
-  podSelector:
-    matchLabels:
-      {{- include "allodium-dataplane-issuer.labels" . | nindent 6 }}
-  policyTypes:
-    - Ingress
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ $ingressNs }}
-      ports:
-        - protocol: TCP
-          port: 8080
----
-# 2. Allow issuer pods to reach only their dedicated Valkey on TLS port 6379.
+# 1. Allow issuer pods to reach only their dedicated Valkey on TLS port 6379.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -49,7 +25,7 @@ spec:
         - protocol: TCP
           port: 6379
 ---
-# 3. Admit only issuer pods to the dedicated Valkey TLS port 6379.
+# 2. Admit only issuer pods to the dedicated Valkey TLS port 6379.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -73,7 +49,7 @@ spec:
           port: 6379
 {{- if or $computeNs $storageNs }}
 ---
-# 4. Admit only the data-plane verifiers (gateway, Polaris, Trino coordinators,
+# 3. Admit only the data-plane verifiers (gateway, Polaris, Trino coordinators,
 #    Spark Connect drivers in compute_namespace; query-log reader in
 #    storage_namespace) and tool session pods (for kernel /oauth/token) to the
 #    internal HTTPS port (:8443).

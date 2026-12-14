@@ -1,0 +1,29 @@
+apiGroup: networking.k8s.io
+resource: networkpolicies
+operation: CREATE
+namespace: tenant-a-compute
+username: system:serviceaccount:tenant-a-updater:release-applier
+expect:
+  denied:
+  - carry the label allodium.io/owner=updater
+object:
+  apiVersion: networking.k8s.io/v1
+  kind: NetworkPolicy
+  metadata:
+    name: unlabeled-netpol
+    namespace: tenant-a-compute
+  spec:
+    podSelector:
+      matchLabels:
+        app.kubernetes.io/name: allodium-agent
+    policyTypes:
+    - Ingress
+    ingress:
+    - from:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: allodium-gateway
+            app.kubernetes.io/component: gateway
+      ports:
+      - protocol: TCP
+        port: 18000

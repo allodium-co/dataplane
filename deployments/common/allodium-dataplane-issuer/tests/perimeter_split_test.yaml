@@ -27,6 +27,11 @@ tests:
           path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
       - notExists:
           path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notEqual:
+          path: metadata.name
+          value: allow-issuer-public-ingress
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="ingress-nginx")]
 
   - it: renders no Ingress with ci/render-values.yaml
     values:
@@ -56,6 +61,11 @@ tests:
           path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
       - notExists:
           path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notEqual:
+          path: metadata.name
+          value: allow-issuer-public-ingress
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="ingress-nginx")]
 
   - it: renders no Ingress with ci/idp-values.yaml
     values:
@@ -85,3 +95,8 @@ tests:
           path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
       - notExists:
           path: spec.egress[*].to[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="kube-system")]
+      - notEqual:
+          path: metadata.name
+          value: allow-issuer-public-ingress
+      - notExists:
+          path: spec.ingress[*].from[?(@.namespaceSelector.matchLabels["kubernetes.io/metadata.name"]=="ingress-nginx")]
