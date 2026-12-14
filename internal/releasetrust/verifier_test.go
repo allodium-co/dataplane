@@ -644,6 +644,111 @@ func TestHoldValidationSigningAndVerification(t *testing.T) {
 	}
 }
 
+func TestHoldDurationCapAndFutureIssuedSkew(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	validDigest := release.Digest("sha256:" + strings.Repeat("c", 64))
+	repo := newUnitRepo(t, now)
+	root, err := metadata.Root().FromBytes(repo.pinnedRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	maxHold := Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "seven day cap",
+		IssuedAt: now.Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldDuration).Format(time.RFC3339),
+	}
+	if err := maxHold.Validate(); err != nil {
+		t.Fatalf("7-day hold should validate: %v", err)
+	}
+	if active, err := maxHold.IsActive(now); err != nil || !active {
+		t.Fatalf("7-day hold IsActive = (%v, %v), want (true, nil)", active, err)
+	}
+	rawMax, err := json.Marshal(maxHold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseHold(rawMax); err != nil {
+		t.Fatalf("ParseHold 7-day hold failed: %v", err)
+	}
+	signedMax, err := SignHold(maxHold, repo.targetKeys[0].signer)
+	if err != nil {
+		t.Fatalf("SignHold 7-day hold failed: %v", err)
+	}
+	if h, ok := VerifyHold(signedMax, validDigest, root, now); !ok || h == nil {
+		t.Fatalf("VerifyHold 7-day hold = (%v, %v), want valid", h, ok)
+	}
+
+	tooLong := Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "exceeds cap",
+		IssuedAt: now.Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldDuration + time.Second).Format(time.RFC3339),
+	}
+	if err := tooLong.Validate(); err == nil {
+		t.Fatal("expected 7d+1s hold Validate error")
+	}
+	if _, err := tooLong.IsActive(now); err == nil {
+		t.Fatal("expected 7d+1s hold IsActive error")
+	}
+	rawTooLong, err := json.Marshal(tooLong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseHold(rawTooLong); err == nil {
+		t.Fatal("expected 7d+1s hold ParseHold error")
+	}
+	if _, err := SignHold(tooLong, repo.targetKeys[0].signer); err == nil {
+		t.Fatal("expected 7d+1s hold SignHold error")
+	}
+	signedTooLong, err := SignEnvelope(tooLong, repo.targetKeys[0].signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, ok := VerifyHold(signedTooLong, validDigest, root, now); ok || h != nil {
+		t.Fatalf("VerifyHold 7d+1s hold = (%v, %v), want (nil, false)", h, ok)
+	}
+
+	skewOK := Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "within skew",
+		IssuedAt: now.Add(MaxHoldClockSkew).Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldClockSkew + time.Hour).Format(time.RFC3339),
+	}
+	if active, err := skewOK.IsActive(now); err != nil || !active {
+		t.Fatalf("issued_at=now+5m IsActive = (%v, %v), want (true, nil)", active, err)
+	}
+	signedSkewOK, err := SignHold(skewOK, repo.targetKeys[0].signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, ok := VerifyHold(signedSkewOK, validDigest, root, now); !ok || h == nil {
+		t.Fatalf("VerifyHold issued_at=now+5m = (%v, %v), want valid", h, ok)
+	}
+
+	skewFuture := Hold{
+		Schema:   release.CurrentSchemaVersion,
+		Digest:   validDigest,
+		Reason:   "beyond skew",
+		IssuedAt: now.Add(MaxHoldClockSkew + time.Second).Format(time.RFC3339),
+		Expires:  now.Add(MaxHoldClockSkew + time.Hour).Format(time.RFC3339),
+	}
+	if active, err := skewFuture.IsActive(now); err != nil || active {
+		t.Fatalf("issued_at=now+5m+1s IsActive = (%v, %v), want (false, nil)", active, err)
+	}
+	signedSkewFuture, err := SignHold(skewFuture, repo.targetKeys[0].signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, ok := VerifyHold(signedSkewFuture, validDigest, root, now); ok || h != nil {
+		t.Fatalf("VerifyHold issued_at=now+5m+1s = (%v, %v), want (nil, false)", h, ok)
+	}
+}
+
 func TestSigsumParsingAndOpenSSHSubmitKey(t *testing.T) {
 	ss := makeSigsum(t)
 	sshPub, err := ssh.NewPublicKey(ed25519.PublicKey(ss.submitPub[:]))

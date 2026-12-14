@@ -246,6 +246,19 @@ resource "kubernetes_config_map" "updater_pinned_root" {
   }
 }
 
+resource "kubernetes_config_map" "updater_cosign_keys" {
+  count = length(var.updater_cosign_public_keys) > 0 ? 1 : 0
+
+  metadata {
+    name      = "updater-cosign-keys"
+    namespace = kubernetes_namespace.pl_updater.metadata[0].name
+  }
+
+  data = {
+    "keys.pem" = join("\n", var.updater_cosign_public_keys)
+  }
+}
+
 # Initialised empty by Terraform and populated continuously by the release
 # verifier with verified image digests per namespace and component.
 resource "kubernetes_manifest" "updater_allowlist" {
@@ -530,9 +543,14 @@ resource "kubernetes_deployment" "updater" {
     template {
       metadata {
         labels = local.updater_pod_labels
-        annotations = {
-          "checksum/pinned-root" = sha256(local.updater_pinned_root_json)
-        }
+        annotations = merge(
+          {
+            "checksum/pinned-root" = sha256(local.updater_pinned_root_json)
+          },
+          length(var.updater_cosign_public_keys) > 0 ? {
+            "checksum/cosign-keys" = sha256(join("\n", var.updater_cosign_public_keys))
+          } : {},
+        )
       }
 
       spec {
@@ -591,6 +609,39 @@ resource "kubernetes_deployment" "updater" {
           env {
             name  = "VERIFIER_UPDATE_POLICY"
             value = var.update_policy
+          }
+
+          env {
+            name  = "VERIFIER_RELEASE_VERSION"
+            value = var.release_version
+          }
+
+          env {
+            name  = "VERIFIER_RING"
+            value = var.updater_ring
+          }
+
+          env {
+            name  = "VERIFIER_SECURITY_SOAK"
+            value = var.updater_security_soak
+          }
+
+          env {
+            name  = "VERIFIER_FEATURE_SOAK"
+            value = var.updater_feature_soak
+          }
+
+          env {
+            name  = "VERIFIER_APPROVAL_SOAK"
+            value = var.updater_approval_soak
+          }
+
+          dynamic "env" {
+            for_each = length(var.updater_cosign_public_keys) > 0 ? [1] : []
+            content {
+              name  = "VERIFIER_COSIGN_PUBLIC_KEYS_FILE"
+              value = "/etc/allodium-updater-cosign/keys.pem"
+            }
           }
 
           env {
@@ -656,6 +707,15 @@ resource "kubernetes_deployment" "updater" {
             read_only  = true
           }
 
+          dynamic "volume_mount" {
+            for_each = length(var.updater_cosign_public_keys) > 0 ? [1] : []
+            content {
+              name       = "cosign-keys"
+              mount_path = "/etc/allodium-updater-cosign"
+              read_only  = true
+            }
+          }
+
           security_context {
             allow_privilege_escalation = false
             read_only_root_filesystem  = true
@@ -708,6 +768,16 @@ resource "kubernetes_deployment" "updater" {
             name = kubernetes_config_map.updater_pinned_root.metadata[0].name
           }
         }
+
+        dynamic "volume" {
+          for_each = length(var.updater_cosign_public_keys) > 0 ? [1] : []
+          content {
+            name = "cosign-keys"
+            config_map {
+              name = kubernetes_config_map.updater_cosign_keys[0].metadata[0].name
+            }
+          }
+        }
       }
     }
   }
@@ -719,6 +789,7 @@ resource "kubernetes_deployment" "updater" {
     kubernetes_role_binding.updater_own,
     kubernetes_role_binding.updater_readonly,
     kubernetes_config_map.updater_pinned_root,
+    kubernetes_config_map.updater_cosign_keys,
     kubernetes_manifest.updater_allowlist,
     kubernetes_secret.updater_image_pull,
     kubernetes_network_policy.updater_default_deny_egress,

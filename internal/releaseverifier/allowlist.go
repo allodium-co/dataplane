@@ -37,13 +37,20 @@ func ParseUpdatePolicy(raw string) (UpdatePolicy, error) {
 }
 
 type PolicyGateDecision struct {
-	SoakSatisfied bool
-	Approved      bool
-	Cosigned      bool
+	SoakSatisfied  bool
+	Approved       bool
+	Cosigned       bool
+	SkipSoak       bool
+	ApprovalName   string
+	Ring           release.Ring
+	RingDelayHours int
+	SoakEndsAt     time.Time
+	ClockSkewed    bool
+	WaitingFor     []string
 }
 
 func (d PolicyGateDecision) Satisfied() bool {
-	return d.SoakSatisfied && d.Approved && d.Cosigned
+	return d.SoakSatisfied && d.Approved && d.Cosigned && !d.ClockSkewed
 }
 
 type PolicyGate interface {
@@ -373,6 +380,10 @@ type verifiedReleasePromotion struct {
 	digest          release.Digest
 	firstVerifiedAt time.Time
 	now             time.Time
+	decision        PolicyGateDecision
+	decisionReady   bool
+	reqsMet         bool
+	reqsChecked     bool
 }
 
 func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verifiedReleasePromotion) ([]ObjectDiff, error) {
@@ -458,7 +469,21 @@ func (v *Verifier) mergeVerifiedAllowDigests(
 	allow map[string][]string,
 	verified verifiedReleasePromotion,
 ) error {
-	decision := v.cfg.PolicyGate.Evaluate(
+	if verified.reqsChecked && !verified.reqsMet {
+		return nil
+	}
+	decision := v.resolvePromotionDecision(ctx, verified)
+	if !decision.Satisfied() {
+		return nil
+	}
+	return MergeManifestDigests(allow, verified.manifest, v.cfg.Render.NamespaceMap)
+}
+
+func (v *Verifier) resolvePromotionDecision(ctx context.Context, verified verifiedReleasePromotion) PolicyGateDecision {
+	if verified.decisionReady {
+		return verified.decision
+	}
+	return v.cfg.PolicyGate.Evaluate(
 		ctx,
 		v.cfg.UpdatePolicy,
 		verified.manifest,
@@ -466,10 +491,6 @@ func (v *Verifier) mergeVerifiedAllowDigests(
 		verified.firstVerifiedAt,
 		verified.now,
 	)
-	if !decision.Satisfied() {
-		return nil
-	}
-	return MergeManifestDigests(allow, verified.manifest, v.cfg.Render.NamespaceMap)
 }
 
 func (v *Verifier) buildBaseAllowMap(
@@ -478,21 +499,43 @@ func (v *Verifier) buildBaseAllowMap(
 	baselineVersion string,
 ) (map[string][]string, bool, error) {
 	if current.BaselineVersion == baselineVersion {
-		return normalizeComponentDigests(current.Components), true, nil
+		allow := normalizeComponentDigests(current.Components)
+		if err := mergeBaselineManifests(allow, v.cfg.InstalledManifest, v.cfg.PreviousManifest, v.cfg.Render.NamespaceMap); err != nil {
+			return nil, false, err
+		}
+		return allow, true, nil
 	}
-	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.Render.NamespaceMap)
+	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.PreviousManifest, v.cfg.Render.NamespaceMap)
+}
+
+func mergeBaselineManifests(
+	allow map[string][]string,
+	installed *release.Manifest,
+	previous *release.Manifest,
+	nsMap map[string]string,
+) error {
+	if installed != nil {
+		if err := MergeManifestDigests(allow, *installed, nsMap); err != nil {
+			return err
+		}
+	}
+	if previous != nil {
+		if err := MergeManifestDigests(allow, *previous, nsMap); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func captureBaselineAllowMap(
 	pods []PodSummary,
 	installed *release.Manifest,
+	previous *release.Manifest,
 	nsMap map[string]string,
 ) (map[string][]string, bool, error) {
 	allow := make(map[string][]string)
-	if installed != nil {
-		if err := MergeManifestDigests(allow, *installed, nsMap); err != nil {
-			return nil, false, err
-		}
+	if err := mergeBaselineManifests(allow, installed, previous, nsMap); err != nil {
+		return nil, false, err
 	}
 	allResolved := true
 	for _, pod := range pods {

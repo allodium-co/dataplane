@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/allodium-co/contract/release"
 	"k8s.io/client-go/rest"
 )
 
@@ -56,7 +57,7 @@ func setupCLIFeed(t *testing.T) (feedDir, chartDir, rootPath string) {
 	return feedDir, chartDir, rootPath
 }
 
-func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[string]Release) {
+func newMockK8sTLSServer(t *testing.T) *httptest.Server {
 	t.Helper()
 	var mu sync.Mutex
 	releases := make(map[string]Release)
@@ -108,6 +109,9 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 			w.WriteHeader(http.StatusOK)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/allodium-updater/events":
 			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releaseapprovals":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(ReleaseApprovalList{})
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/imageallowlists/"+AllowListObjectName:
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(allowListObj)
@@ -144,7 +148,7 @@ func newMockK8sTLSServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[strin
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	return srv, &mu, releases
+	return srv
 }
 
 func mapEnv(values map[string]string) func(string) string {
@@ -208,7 +212,7 @@ func TestCLI_VerifyRenderDiffStatusAndRun(t *testing.T) {
 	t.Parallel()
 
 	feedDir, chartDir, rootPath := setupCLIFeed(t)
-	srv, _, _ := newMockK8sTLSServer(t)
+	srv := newMockK8sTLSServer(t)
 	t.Cleanup(srv.Close)
 	tokenPath, caPath := writeTLSClientCreds(t, srv)
 
@@ -781,4 +785,141 @@ func TestCLI_InterleavedFlagsAndKubeconfigErrors(t *testing.T) {
 	if _, err := k8sClientFromRESTConfig(&rest.Config{Host: "://bad-url"}); err == nil {
 		t.Error("expected DefaultServerUrlFor error")
 	}
+}
+
+func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
+	t.Parallel()
+
+	feedDir, _, rootPath := setupCLIFeed(t)
+	srv := newMockK8sTLSServer(t)
+	t.Cleanup(srv.Close)
+	tokenPath, caPath := writeTLSClientCreds(t, srv)
+
+	_, pubPEM := mustGenerateEd25519(t)
+	keyDir := t.TempDir()
+	validKeyFile := filepath.Join(keyDir, "keys.pem")
+	if err := os.WriteFile(validKeyFile, []byte(pubPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidKeyFile := filepath.Join(keyDir, "bad.pem")
+	if err := os.WriteFile(invalidKeyFile, []byte("not-a-pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const validNSMap = "issuer=tenant-issuer,storage=tenant-storage,compute=tenant-a"
+
+	t.Run("parses env vars honors zero soak and wires Approvals and ServerClock", func(t *testing.T) {
+		t.Parallel()
+		var errBuf bytes.Buffer
+		env := mapEnv(map[string]string{
+			"VERIFIER_PINNED_ROOT":             rootPath,
+			"VERIFIER_NAMESPACE":               "allodium-updater",
+			"VERIFIER_NAMESPACE_MAP":           validNSMap,
+			"VERIFIER_UPDATE_POLICY":           "manual",
+			"VERIFIER_RELEASE_VERSION":         "1.0.0",
+			"VERIFIER_RING":                    "early",
+			"VERIFIER_SECURITY_SOAK":           "0s",
+			"VERIFIER_FEATURE_SOAK":            "0h",
+			"VERIFIER_APPROVAL_SOAK":           "24h",
+			"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": validKeyFile,
+			"VERIFIER_K8S_API_SERVER":          srv.URL,
+			"VERIFIER_K8S_TOKEN_FILE":          tokenPath,
+			"VERIFIER_K8S_CA_FILE":             caPath,
+		})
+		flags, err := parseDaemonFlags([]string{"--feed-dir", feedDir}, env, &errBuf)
+		if err != nil {
+			t.Fatalf("parseDaemonFlags: %v", err)
+		}
+		v, err := buildDaemonVerifier(flags)
+		if err != nil {
+			t.Fatalf("buildDaemonVerifier: %v", err)
+		}
+		if v.cfg.ReleaseVersion != "1.0.0" || v.cfg.Ring != release.RingEarly {
+			t.Errorf("version/ring = (%q, %q), want (1.0.0, early)", v.cfg.ReleaseVersion, v.cfg.Ring)
+		}
+		if v.cfg.SecuritySoak == nil || *v.cfg.SecuritySoak != 0 ||
+			v.cfg.FeatureSoak == nil || *v.cfg.FeatureSoak != 0 ||
+			v.cfg.ApprovalSoak == nil || *v.cfg.ApprovalSoak != 24*time.Hour {
+			t.Errorf("soaks = (%v, %v, %v), want (0s, 0s, 24h)", v.cfg.SecuritySoak, v.cfg.FeatureSoak, v.cfg.ApprovalSoak)
+		}
+		if len(v.cfg.CosignPublicKeys) != 1 || v.cfg.CosignPublicKeys[0] != pubPEM {
+			t.Errorf("cosign keys not loaded: %+v", v.cfg.CosignPublicKeys)
+		}
+		if _, ok := v.cfg.Approvals.(*K8sReleaseApprovalStore); !ok {
+			t.Errorf("Approvals = %T, want *K8sReleaseApprovalStore", v.cfg.Approvals)
+		}
+		if _, ok := v.cfg.ServerClock.(*K8sServerClock); !ok {
+			t.Errorf("ServerClock = %T, want *K8sServerClock", v.cfg.ServerClock)
+		}
+	})
+
+	t.Run("run --once with manual release_version promotes release", func(t *testing.T) {
+		t.Parallel()
+		var out, errBuf bytes.Buffer
+		env := mapEnv(map[string]string{
+			"VERIFIER_PINNED_ROOT":     rootPath,
+			"VERIFIER_NAMESPACE":       "allodium-updater",
+			"VERIFIER_NAMESPACE_MAP":   validNSMap,
+			"VERIFIER_RUNNING_VERSION": "0.9.0",
+			"VERIFIER_UPDATE_POLICY":   "manual",
+			"VERIFIER_RELEASE_VERSION": "1.0.0",
+			"VERIFIER_RING":            "late",
+			"VERIFIER_SECURITY_SOAK":   "0s",
+			"VERIFIER_FEATURE_SOAK":    "0s",
+			"VERIFIER_APPROVAL_SOAK":   "0s",
+			"VERIFIER_METRICS_ADDR":    "",
+			"VERIFIER_K8S_API_SERVER":  srv.URL,
+			"VERIFIER_K8S_TOKEN_FILE":  tokenPath,
+			"VERIFIER_K8S_CA_FILE":     caPath,
+		})
+		code := RunCLIWithIO(context.Background(), []string{"run", "--feed-dir", feedDir, "--once"}, env, &out, &errBuf)
+		if code != 0 {
+			t.Fatalf("run --once code=%d out=%q err=%q", code, out.String(), errBuf.String())
+		}
+		var rel Release
+		if err := json.Unmarshal(out.Bytes(), &rel); err != nil {
+			t.Fatalf("unmarshal release: %v (%s)", err, out.String())
+		}
+		if rel.Status.Gate == nil || !rel.Status.Gate.Promoted || rel.Status.Gate.Ring != string(release.RingLate) {
+			t.Fatalf("gate = %+v, want promoted late ring", rel.Status.Gate)
+		}
+	})
+
+	t.Run("rejects invalid ring soak durations and cosign key files", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			env  map[string]string
+		}{
+			{"invalid ring", map[string]string{"VERIFIER_RING": "canary"}},
+			{"invalid security soak", map[string]string{"VERIFIER_SECURITY_SOAK": "not-a-duration"}},
+			{"negative security soak", map[string]string{"VERIFIER_SECURITY_SOAK": "-1h"}},
+			{"invalid feature soak", map[string]string{"VERIFIER_FEATURE_SOAK": "bad"}},
+			{"negative feature soak", map[string]string{"VERIFIER_FEATURE_SOAK": "-5m"}},
+			{"invalid approval soak", map[string]string{"VERIFIER_APPROVAL_SOAK": "bad"}},
+			{"negative approval soak", map[string]string{"VERIFIER_APPROVAL_SOAK": "-1s"}},
+			{"missing cosign file", map[string]string{"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": filepath.Join(keyDir, "missing.pem")}},
+			{"invalid cosign PEM", map[string]string{"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": invalidKeyFile}},
+			{"invalid release version", map[string]string{"VERIFIER_RELEASE_VERSION": "not-semver"}},
+		}
+		for _, tc := range cases {
+			baseEnv := map[string]string{
+				"VERIFIER_PINNED_ROOT":    rootPath,
+				"VERIFIER_NAMESPACE":      "allodium-updater",
+				"VERIFIER_NAMESPACE_MAP":  validNSMap,
+				"VERIFIER_METRICS_ADDR":   "",
+				"VERIFIER_K8S_API_SERVER": srv.URL,
+				"VERIFIER_K8S_TOKEN_FILE": tokenPath,
+				"VERIFIER_K8S_CA_FILE":    caPath,
+			}
+			for k, v := range tc.env {
+				baseEnv[k] = v
+			}
+			var out, errBuf bytes.Buffer
+			code := RunCLIWithIO(context.Background(), []string{"run", "--feed-dir", feedDir, "--once"}, mapEnv(baseEnv), &out, &errBuf)
+			if code == 0 {
+				t.Errorf("%s: expected non-zero exit code, got 0 (out=%s)", tc.name, out.String())
+			}
+		}
+	})
 }

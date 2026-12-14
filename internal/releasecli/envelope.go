@@ -20,7 +20,11 @@ import (
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
-const CurrentHoldSchemaVersion = 1
+const (
+	CurrentHoldSchemaVersion = 1
+	MaxHoldDuration          = 7 * 24 * time.Hour
+	MaxHoldClockSkew         = 5 * time.Minute
+)
 
 type RevocationEnvelope struct {
 	Signed     release.RevocationList `json:"signed"`
@@ -65,10 +69,17 @@ func validateHoldWindow(issuedRaw, expiresRaw string) error {
 	if !expires.After(issued) {
 		return fmt.Errorf("%w: expires must be after issued_at", ErrInvalidHold)
 	}
+	if expires.Sub(issued) > MaxHoldDuration {
+		return fmt.Errorf("%w: duration exceeds maximum 7 days", ErrInvalidHold)
+	}
 	return nil
 }
 
 func (h Hold) IsActive(now time.Time) bool {
+	issued, err := time.Parse(time.RFC3339, h.IssuedAt)
+	if err != nil || issued.After(now.Add(MaxHoldClockSkew)) {
+		return false
+	}
 	exp, err := time.Parse(time.RFC3339, h.Expires)
 	if err != nil {
 		return false

@@ -524,6 +524,48 @@ func TestNewVerifierValidation(t *testing.T) {
 	}, feed.fsRepo(), nil, nil, nil, nil, nil); !errors.Is(err, ErrInvalidNamespaceMap) {
 		t.Errorf("extended namespace map err = %v, want ErrInvalidNamespaceMap", err)
 	}
+	if _, err := NewVerifier(Config{
+		PinnedRoot:     feed.pinnedRoot,
+		Channel:        release.ChannelStable,
+		ReleaseVersion: "not-semver",
+		Render:         validRender,
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for invalid release version")
+	}
+	if _, err := NewVerifier(Config{
+		PinnedRoot: feed.pinnedRoot,
+		Channel:    release.ChannelStable,
+		Ring:       "bogus-ring",
+		Render:     validRender,
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for invalid ring")
+	}
+	if _, err := NewVerifier(Config{
+		PinnedRoot: feed.pinnedRoot,
+		Channel:    release.ChannelStable,
+		Ring:       "bogus-ring",
+		PolicyGate: U1PolicyGate{},
+		Render:     validRender,
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for invalid ring even with custom PolicyGate")
+	}
+	neg := -time.Second
+	if _, err := NewVerifier(Config{
+		PinnedRoot:   feed.pinnedRoot,
+		Channel:      release.ChannelStable,
+		SecuritySoak: &neg,
+		Render:       validRender,
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for negative security soak")
+	}
+	if _, err := NewVerifier(Config{
+		PinnedRoot:       feed.pinnedRoot,
+		Channel:          release.ChannelStable,
+		CosignPublicKeys: []string{"not-a-pem-key"},
+		Render:           validRender,
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+		t.Error("expected error for invalid cosign public keys")
+	}
 }
 
 func TestVerifier_RefusalAfterRootRotationUsesRotatedRootFingerprint(t *testing.T) {
@@ -949,8 +991,14 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 	if rootFingerprint([]byte("rotated"), []byte("pinned")) != string(release.DigestBytes([]byte("rotated"))) {
 		t.Error("rootFingerprint rotated root failed")
 	}
-	if !parseTimestampOr("not-a-timestamp", now).Equal(now) {
-		t.Error("parseTimestampOr fallback failed")
+	if _, ok := parseMatchingFirstVerifiedAt(ReleaseStatus{Digest: "sha256:1", FirstVerifiedAt: "not-a-timestamp"}, "sha256:1"); ok {
+		t.Error("parseMatchingFirstVerifiedAt invalid timestamp should return false")
+	}
+	if _, ok := parseMatchingFirstVerifiedAt(ReleaseStatus{Digest: "sha256:other", FirstVerifiedAt: now.Format(time.RFC3339)}, "sha256:1"); ok {
+		t.Error("parseMatchingFirstVerifiedAt mismatched digest should return false")
+	}
+	if gotTS, ok := parseMatchingFirstVerifiedAt(ReleaseStatus{Digest: "sha256:1", FirstVerifiedAt: now.Format(time.RFC3339)}, "sha256:1"); !ok || !gotTS.Equal(now) {
+		t.Errorf("parseMatchingFirstVerifiedAt valid = (%v, %v), want (%v, true)", gotTS, ok, now)
 	}
 	var seeded releasetrust.State
 	seedFromStoredReleases(&seeded, release.ChannelStable, []Release{
@@ -1493,4 +1541,472 @@ func TestVerifier_UnmappedNamespaceRefusedBeforeChartFetchOrPromotion(t *testing
 	if !slices.Equal(allowStore.spec.Components["tenant-compute__agent"], []string{dBase}) {
 		t.Errorf("allowlist[tenant-compute__agent] = %v, want baseline [%s]", allowStore.spec.Components["tenant-compute__agent"], dBase)
 	}
+}
+
+func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
+	t.Parallel()
+
+	t.Run("security-auto waits full soak preserves firstVerifiedAt and keeps checks passed", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		currentTime := t0
+		feed := newTestFeedRepo(t, t0)
+		installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+		secRelease := twoMinorTestManifest("1.4.3", 9, release.KindSecurity, 1, "b")
+		feed.publish(installed, true, feed.targetKeys[:2])
+		feed.publish(secRelease, true, feed.targetKeys[:2])
+		feed.writeTimestamp(t0.Add(10 * 24 * time.Hour))
+
+		dInstalled := string(installed.Components[0].Images[0].Digest)
+		dSec := string(secRelease.Components[0].Images[0].Digest)
+		key := AllowListKey("tenant-compute", "agent")
+
+		store := newMemReleaseStore()
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		soak := 72 * time.Hour
+		dynRepo := &mutableRepo{feed: feed}
+		v, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &installed,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicySecurityAuto,
+			SecuritySoak:       &soak,
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			Now:                func() time.Time { return currentTime },
+		}, dynRepo, nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		rel1, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 1: %v", err)
+		}
+		if rel1.Status.Phase != PhaseAvailable || rel1.Status.Gate == nil {
+			t.Fatalf("poll 1 status = %+v", rel1.Status)
+		}
+		if rel1.Status.Gate.Policy != string(UpdatePolicySecurityAuto) ||
+			rel1.Status.Gate.Ring != string(release.RingStandard) ||
+			rel1.Status.Gate.Promoted ||
+			rel1.Status.Gate.SoakSatisfied ||
+			!rel1.Status.Gate.Approved ||
+			!rel1.Status.Gate.Cosigned ||
+			rel1.Status.Gate.SoakEndsAt != t0.Add(72*time.Hour).Format(time.RFC3339) ||
+			!slices.Equal(rel1.Status.Gate.WaitingFor, []string{WaitReasonSoak}) {
+			t.Fatalf("poll 1 gate = %+v", rel1.Status.Gate)
+		}
+		if rel1.Status.Message != "release 1.4.3 verified; waiting for soak" {
+			t.Errorf("poll 1 message = %q", rel1.Status.Message)
+		}
+		for _, chk := range rel1.Status.Checks {
+			if chk.Status == CheckFailed {
+				t.Errorf("check %s unexpectedly failed while waiting on soak: %+v", chk.Name, chk)
+			}
+		}
+		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled}) {
+			t.Fatalf("allowlist before soak = %v, want [%s]", allowStore.spec.Components[key], dInstalled)
+		}
+
+		currentTime = t0.Add(71*time.Hour + 59*time.Minute)
+		rel2, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 2: %v", err)
+		}
+		if rel2.Status.FirstVerifiedAt != t0.Format(time.RFC3339) || rel2.Status.Gate.Promoted {
+			t.Fatalf("poll 2 should preserve firstVerifiedAt and remain unpromoted: %+v", rel2.Status)
+		}
+
+		currentTime = t0.Add(72 * time.Hour)
+		vRestarted, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &installed,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicySecurityAuto,
+			SecuritySoak:       &soak,
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			Now:                func() time.Time { return currentTime },
+		}, dynRepo, nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier restarted: %v", err)
+		}
+		rel3, err := vRestarted.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 3: %v", err)
+		}
+		if !rel3.Status.Gate.Promoted || !rel3.Status.Gate.SoakSatisfied || len(rel3.Status.Gate.WaitingFor) != 0 {
+			t.Fatalf("poll 3 gate = %+v, want promoted", rel3.Status.Gate)
+		}
+		if rel3.Status.Message != "release 1.4.3 verified and promoted" {
+			t.Errorf("poll 3 message = %q", rel3.Status.Message)
+		}
+		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled, dSec}) {
+			t.Fatalf("allowlist after soak = %v, want [%s %s]", allowStore.spec.Components[key], dInstalled, dSec)
+		}
+	})
+
+	t.Run("auto applies feature soak plus ring delay and ignores backdated feed timestamps", func(t *testing.T) {
+		t.Parallel()
+		observedAt := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		backdated := observedAt.Add(-10 * 24 * time.Hour)
+		currentTime := observedAt
+		feed := newTestFeedRepo(t, backdated)
+		installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+		feat := twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "c")
+		feat.Rollout = &release.Rollout{
+			RingDelayHours: map[release.Ring]int{release.RingLate: 24},
+		}
+		feed.publish(installed, true, feed.targetKeys[:2])
+		feed.publish(feat, true, feed.targetKeys[:2])
+		feed.writeTimestamp(observedAt.Add(30 * 24 * time.Hour))
+
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		featSoak := 168 * time.Hour
+		dynRepo := &mutableRepo{feed: feed}
+		v, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &installed,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicyAuto,
+			Ring:               release.RingLate,
+			FeatureSoak:        &featSoak,
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			Now:                func() time.Time { return currentTime },
+		}, dynRepo, nil, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		rel1, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 1: %v", err)
+		}
+		if rel1.Status.Gate == nil {
+			t.Fatalf("poll 1 gate is nil; status = %+v", rel1.Status)
+		}
+		wantEnds := observedAt.Add(192 * time.Hour).Format(time.RFC3339)
+		if rel1.Status.Gate.Promoted || rel1.Status.Gate.Ring != string(release.RingLate) ||
+			rel1.Status.Gate.RingDelayHours != 24 || rel1.Status.Gate.SoakEndsAt != wantEnds {
+			t.Fatalf("backdated poll 1 gate = %+v, want soakEndsAt=%s", rel1.Status.Gate, wantEnds)
+		}
+
+		currentTime = observedAt.Add(191 * time.Hour)
+		rel2, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 2: %v", err)
+		}
+		if rel2.Status.Gate.Promoted || rel2.Status.FirstVerifiedAt != observedAt.Format(time.RFC3339) {
+			t.Fatalf("poll 2 without store should preserve in-memory firstVerifiedAt: %+v", rel2.Status)
+		}
+
+		currentTime = observedAt.Add(192 * time.Hour)
+		rel3, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 3: %v", err)
+		}
+		if !rel3.Status.Gate.Promoted {
+			t.Fatalf("poll 3 should promote after feature soak + ring delay: %+v", rel3.Status.Gate)
+		}
+	})
+
+	t.Run("approve waits for approval cosign and soak then promotes with skipSoak", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, t0)
+		installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+		nextRel := twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "d")
+		feed.publish(installed, true, feed.targetKeys[:2])
+		tgt := feed.publish(nextRel, true, feed.targetKeys[:2])
+
+		privKey, pubPEM := mustGenerateEd25519(t)
+		sig, err := SignCosignPayload(tgt.Digest(), nextRel.Sequence, privKey)
+		if err != nil {
+			t.Fatalf("SignCosignPayload: %v", err)
+		}
+
+		approvals := &stubApprovalReader{}
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		v, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &installed,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicyApprove,
+			CosignPublicKeys:   []string{pubPEM},
+			Approvals:          approvals,
+			ServerClock:        stubServerClock{now: t0},
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			Now:                func() time.Time { return t0 },
+		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		rel1, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 1: %v", err)
+		}
+		wantWaiting := []string{WaitReasonSoak, WaitReasonApproval, WaitReasonCosign}
+		if rel1.Status.Gate.Promoted || !slices.Equal(rel1.Status.Gate.WaitingFor, wantWaiting) {
+			t.Fatalf("poll 1 gate = %+v, want waitingFor=%v", rel1.Status.Gate, wantWaiting)
+		}
+
+		approvals.items = []ReleaseApproval{{
+			Metadata: ObjectMeta{Name: "approval-1.5.0-skip-soak"},
+			Spec: ReleaseApprovalSpec{
+				Version:     "1.5.0",
+				Digest:      string(tgt.Digest()),
+				SkipSoak:    true,
+				Cosignature: sig,
+			},
+		}}
+		rel2, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce 2: %v", err)
+		}
+		if !rel2.Status.Gate.Promoted || !rel2.Status.Gate.SkipSoak || !rel2.Status.Gate.Approved ||
+			!rel2.Status.Gate.Cosigned || rel2.Status.Gate.ApprovalName != "approval-1.5.0-skip-soak" {
+			t.Fatalf("poll 2 gate = %+v, want promoted with approval and cosign", rel2.Status.Gate)
+		}
+	})
+
+	t.Run("manual pins release_version refuses rollback and retains promoted digests on hold", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, t0)
+		m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+		m150 := twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "b")
+		m160 := twoMinorTestManifest("1.6.0", 10, release.KindFeature, 1, "c")
+		feed.publish(m142, true, feed.targetKeys[:2])
+		tgt150 := feed.publish(m150, true, feed.targetKeys[:2])
+		feed.publish(m160, true, feed.targetKeys[:2])
+
+		d142 := string(m142.Components[0].Images[0].Digest)
+		d150 := string(m150.Components[0].Images[0].Digest)
+		key := AllowListKey("tenant-compute", "agent")
+
+		store := newMemReleaseStore()
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		dynRepo := &mutableRepo{feed: feed}
+		vPin, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &m142,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicyManual,
+			ReleaseVersion:     "1.5.0",
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			Now:                func() time.Time { return t0 },
+		}, dynRepo, nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier pin: %v", err)
+		}
+
+		relPin, err := vPin.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce pin: %v", err)
+		}
+		if relPin.Metadata.Name != "release-1.5.0" || !relPin.Status.Gate.Promoted {
+			t.Fatalf("pinned manual release = %+v, want promoted release-1.5.0", relPin)
+		}
+		if !slices.Equal(allowStore.spec.Components[key], []string{d142, d150}) {
+			t.Fatalf("allowlist after manual promote = %v, want [%s %s]", allowStore.spec.Components[key], d142, d150)
+		}
+
+		feed.writeHold(tgt150.Digest(), "post-promotion hold")
+		heldRel, err := vPin.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce hold: %v", err)
+		}
+		if heldRel.Status.Phase != PhaseRefused || heldRel.Status.Reason != string(releasetrust.ReasonHeld) {
+			t.Fatalf("held poll = %+v, want Refused/held", heldRel.Status)
+		}
+		if !slices.Equal(allowStore.spec.Components[key], []string{d142, d150}) {
+			t.Fatalf("hold after promotion must keep promoted digests in allowlist: got %v", allowStore.spec.Components[key])
+		}
+
+		vRollback, err := NewVerifier(Config{
+			PinnedRoot:        feed.pinnedRoot,
+			Channel:           release.ChannelStable,
+			RunningVersion:    "1.6.0",
+			InstalledManifest: &m160,
+			CurrentSequence:   10,
+			UpdatePolicy:      UpdatePolicyManual,
+			ReleaseVersion:    "1.4.2",
+			Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:               func() time.Time { return t0 },
+		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier rollback: %v", err)
+		}
+		rbRel, err := vRollback.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce rollback: %v", err)
+		}
+		if rbRel.Status.Phase != PhaseRefused || rbRel.Status.Reason != string(releasetrust.ReasonRollback) {
+			t.Fatalf("manual rollback = %+v, want Refused/rollback", rbRel.Status)
+		}
+
+		vCustom, err := NewVerifier(Config{
+			PinnedRoot: feed.pinnedRoot,
+			Channel:    release.ChannelStable,
+			PolicyGate: U1PolicyGate{},
+			Render:     RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:        func() time.Time { return t0 },
+		}, feed.fsRepo(), nil, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier custom: %v", err)
+		}
+		customRel, err := vCustom.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce custom: %v", err)
+		}
+		if customRel.Status.Message != "release 1.6.0 verified and available" {
+			t.Errorf("custom gate message = %q, want verified and available", customRel.Status.Message)
+		}
+	})
+
+	t.Run("skewed clock does not record firstVerifiedAt and full soak starts from server time upon alignment", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		feed := newTestFeedRepo(t, t0.Add(-10*24*time.Hour))
+		m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
+		m143 := twoMinorTestManifest("1.4.3", 9, release.KindSecurity, 1, "b")
+		feed.publish(m142, true, feed.targetKeys[:2])
+		feed.publish(m143, true, feed.targetKeys[:2])
+		feed.writeTimestamp(t0.Add(30 * 24 * time.Hour))
+
+		localNow := t0.Add(-7 * 24 * time.Hour)
+		serverNow := t0
+		var clockErr error
+		clk := &dynamicServerClock{
+			fn: func() (time.Time, error) {
+				if clockErr != nil {
+					return time.Time{}, clockErr
+				}
+				return serverNow, nil
+			},
+		}
+		store := newMemReleaseStore()
+		allowStore := newMemAllowListStore(ImageAllowListSpec{})
+		v, err := NewVerifier(Config{
+			PinnedRoot:         feed.pinnedRoot,
+			Channel:            release.ChannelStable,
+			RunningVersion:     "1.4.2",
+			InstalledManifest:  &m142,
+			CurrentSequence:    8,
+			UpdatePolicy:       UpdatePolicySecurityAuto,
+			PlatformNamespaces: []string{"tenant-compute"},
+			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+			AllowList:          allowStore,
+			Pods:               &memPodReader{},
+			ServerClock:        clk,
+			Now:                func() time.Time { return localNow },
+		}, feed.fsRepo(), nil, store, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier: %v", err)
+		}
+
+		relSkew, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce skewed: %v", err)
+		}
+		if relSkew.Status.FirstVerifiedAt != "" || relSkew.Status.Gate.Promoted || !relSkew.Status.Gate.ClockSkewed {
+			t.Fatalf("skewed poll must not record firstVerifiedAt or promote: %+v", relSkew.Status)
+		}
+
+		clockErr = errors.New("api unreachable")
+		relErr, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce clock err: %v", err)
+		}
+		if relErr.Status.FirstVerifiedAt != "" || !relErr.Status.Gate.ClockSkewed {
+			t.Fatalf("clock error must fail closed without recording firstVerifiedAt: %+v", relErr.Status)
+		}
+
+		clockErr = nil
+		localNow = t0.Add(-30 * time.Second)
+		serverNow = t0
+		relAligned, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce aligned: %v", err)
+		}
+		if relAligned.Status.FirstVerifiedAt != serverNow.Format(time.RFC3339) {
+			t.Fatalf("aligned FirstVerifiedAt = %q, want server time %q", relAligned.Status.FirstVerifiedAt, serverNow.Format(time.RFC3339))
+		}
+		if relAligned.Status.Gate.Promoted || relAligned.Status.Gate.ClockSkewed || !slices.Equal(relAligned.Status.Gate.WaitingFor, []string{WaitReasonSoak}) {
+			t.Fatalf("aligned poll must start full soak: %+v", relAligned.Status.Gate)
+		}
+
+		localNow = t0.Add(72 * time.Hour)
+		serverNow = t0.Add(72*time.Hour - 2*time.Hour)
+		relLaterSkew, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce later skew: %v", err)
+		}
+		if relLaterSkew.Status.FirstVerifiedAt != t0.Format(time.RFC3339) || relLaterSkew.Status.Gate.Promoted || !relLaterSkew.Status.Gate.ClockSkewed {
+			t.Fatalf("later skew must keep existing FirstVerifiedAt and refuse promotion: %+v", relLaterSkew.Status)
+		}
+
+		localNow = t0.Add(72 * time.Hour)
+		serverNow = t0.Add(72 * time.Hour)
+		relPromoted, err := v.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce promoted: %v", err)
+		}
+		if !relPromoted.Status.Gate.Promoted || relPromoted.Status.Gate.ClockSkewed {
+			t.Fatalf("expected promotion after full aligned soak: %+v", relPromoted.Status.Gate)
+		}
+
+		vCustomSkew, err := NewVerifier(Config{
+			PinnedRoot: feed.pinnedRoot,
+			Channel:    release.ChannelStable,
+			PolicyGate: &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}},
+			ServerClock: stubServerClock{
+				now: t0.Add(20 * time.Minute),
+			},
+			Render: RenderOptions{NamespaceMap: testNamespaceMap()},
+			Now:    func() time.Time { return t0 },
+		}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+		if err != nil {
+			t.Fatalf("NewVerifier custom skew: %v", err)
+		}
+		relCustomSkew, err := vCustomSkew.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce custom skew: %v", err)
+		}
+		if relCustomSkew.Status.FirstVerifiedAt != "" || relCustomSkew.Status.Gate.Promoted || !relCustomSkew.Status.Gate.ClockSkewed {
+			t.Fatalf("custom gate with server skew must refuse and not write FirstVerifiedAt: %+v", relCustomSkew.Status)
+		}
+	})
+}
+
+type dynamicServerClock struct {
+	fn func() (time.Time, error)
+}
+
+func (c *dynamicServerClock) ServerTime(context.Context) (time.Time, error) {
+	return c.fn()
 }

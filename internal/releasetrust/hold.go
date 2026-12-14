@@ -12,6 +12,11 @@ import (
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
+const (
+	MaxHoldDuration  = 7 * 24 * time.Hour
+	MaxHoldClockSkew = 5 * time.Minute
+)
+
 type Hold struct {
 	Schema   int            `json:"schema"`
 	Digest   release.Digest `json:"digest"`
@@ -39,36 +44,48 @@ func ParseHold(raw []byte) (Hold, error) {
 }
 
 func (h Hold) Validate() error {
+	_, _, err := h.validateWindow()
+	return err
+}
+
+func (h Hold) validateWindow() (time.Time, time.Time, error) {
 	if h.Schema != release.CurrentSchemaVersion {
-		return fmt.Errorf("%w: got %d, supported %d", release.ErrUnsupportedSchema, h.Schema, release.CurrentSchemaVersion)
+		return time.Time{}, time.Time{}, fmt.Errorf("%w: got %d, supported %d", release.ErrUnsupportedSchema, h.Schema, release.CurrentSchemaVersion)
 	}
 	if !h.Digest.Valid() {
-		return fmt.Errorf("hold digest %q must be sha256:<64 lowercase hex>", h.Digest)
+		return time.Time{}, time.Time{}, fmt.Errorf("hold digest %q must be sha256:<64 lowercase hex>", h.Digest)
 	}
 	if strings.TrimSpace(h.Reason) == "" {
-		return errors.New("hold reason is required")
+		return time.Time{}, time.Time{}, errors.New("hold reason is required")
 	}
-	issuedAt, err := time.Parse(time.RFC3339, h.IssuedAt)
+	return parseHoldWindow(h.IssuedAt, h.Expires)
+}
+
+func parseHoldWindow(issuedRaw, expiresRaw string) (time.Time, time.Time, error) {
+	issuedAt, err := time.Parse(time.RFC3339, issuedRaw)
 	if err != nil {
-		return fmt.Errorf("hold issued_at %q must be RFC 3339: %w", h.IssuedAt, err)
+		return time.Time{}, time.Time{}, fmt.Errorf("hold issued_at %q must be RFC 3339: %w", issuedRaw, err)
 	}
-	expiresAt, err := time.Parse(time.RFC3339, h.Expires)
+	expiresAt, err := time.Parse(time.RFC3339, expiresRaw)
 	if err != nil {
-		return fmt.Errorf("hold expires %q must be RFC 3339: %w", h.Expires, err)
+		return time.Time{}, time.Time{}, fmt.Errorf("hold expires %q must be RFC 3339: %w", expiresRaw, err)
 	}
 	if !expiresAt.After(issuedAt) {
-		return errors.New("hold expires must be after issued_at")
+		return time.Time{}, time.Time{}, errors.New("hold expires must be after issued_at")
 	}
-	return nil
+	if expiresAt.Sub(issuedAt) > MaxHoldDuration {
+		return time.Time{}, time.Time{}, errors.New("hold duration exceeds maximum 7 days")
+	}
+	return issuedAt, expiresAt, nil
 }
 
 func (h Hold) IsActive(now time.Time) (bool, error) {
-	if err := h.Validate(); err != nil {
-		return false, err
-	}
-	expiresAt, err := time.Parse(time.RFC3339, h.Expires)
+	issuedAt, expiresAt, err := h.validateWindow()
 	if err != nil {
 		return false, err
+	}
+	if issuedAt.After(now.Add(MaxHoldClockSkew)) {
+		return false, nil
 	}
 	return now.Before(expiresAt), nil
 }
