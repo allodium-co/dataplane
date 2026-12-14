@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
@@ -137,7 +138,7 @@ func loadCandidateAgainstRepo(repoDir, manifestPath string) (*release.Manifest, 
 	if repoDir == "" {
 		return nil, to, toRaw, nil
 	}
-	prev, err := findLatestChannelManifest(repoDir, to.Channel, to.Sequence)
+	prev, err := findLatestChannelManifest(repoDir, to)
 	if err != nil {
 		return nil, release.Manifest{}, nil, err
 	}
@@ -153,14 +154,15 @@ func loadLatestTwoFromRepo(repoDir string) (*release.Manifest, release.Manifest,
 		return nil, release.Manifest{}, nil, fmt.Errorf("no releases found in %s", repoDir)
 	}
 	latest := manifests[len(manifests)-1]
-	prev := findPreviousOnChannel(manifests[:len(manifests)-1], latest.manifest.Channel)
+	prev := findPreviousOnChannel(manifests[:len(manifests)-1], latest.manifest)
 	return prev, latest.manifest, rawByPath[latest.path], nil
 }
 
-func findPreviousOnChannel(manifests []indexedManifest, channel release.Channel) *release.Manifest {
+func findPreviousOnChannel(manifests []indexedManifest, to release.Manifest) *release.Manifest {
 	for i := len(manifests) - 1; i >= 0; i-- {
-		if manifests[i].manifest.Channel == channel {
-			cp := manifests[i].manifest
+		m := manifests[i].manifest
+		if m.Sequence < to.Sequence && matchesDiffPredecessor(m, to) {
+			cp := m
 			return &cp
 		}
 	}
@@ -197,7 +199,7 @@ func unwrapTargetsList(repoDir string, targets *metadata.Metadata[metadata.Targe
 	return list, rawByPath, nil
 }
 
-func findLatestChannelManifest(repoDir string, channel release.Channel, belowSeq int64) (*release.Manifest, error) {
+func findLatestChannelManifest(repoDir string, to release.Manifest) (*release.Manifest, error) {
 	if _, err := loadLatestRoot(repoDir); err != nil {
 		return nil, err
 	}
@@ -212,20 +214,39 @@ func findLatestChannelManifest(repoDir string, channel release.Channel, belowSeq
 	if err != nil {
 		return nil, err
 	}
-	return latestChannelManifestBelow(list, channel, belowSeq), nil
+	return latestChannelManifestBelow(list, to), nil
 }
 
-func latestChannelManifestBelow(list []indexedManifest, channel release.Channel, belowSeq int64) *release.Manifest {
+func latestChannelManifestBelow(list []indexedManifest, to release.Manifest) *release.Manifest {
 	var best *release.Manifest
 	for i := range list {
 		m := list[i].manifest
-		if m.Channel != channel || m.Sequence >= belowSeq {
+		if m.Sequence >= to.Sequence || !matchesDiffPredecessor(m, to) {
 			continue
 		}
 		cp := m
 		best = &cp
 	}
 	return best
+}
+
+func matchesDiffPredecessor(cand, to release.Manifest) bool {
+	if cand.Channel != to.Channel {
+		return false
+	}
+	if to.Kind != release.KindSecurity {
+		return true
+	}
+	return sameMinorVersions(cand.Version, to.Version)
+}
+
+func sameMinorVersions(a, b string) bool {
+	verA, errA := releasetrust.ParseSemVer(a)
+	verB, errB := releasetrust.ParseSemVer(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return releasetrust.SameMinor(verA, verB)
 }
 
 func readAndParseManifest(path string) ([]byte, release.Manifest, error) {

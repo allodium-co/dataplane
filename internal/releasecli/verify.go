@@ -2,6 +2,7 @@ package releasecli
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -250,11 +251,7 @@ func verifyAllTargets(
 	activeHolds []Hold,
 ) ([]VerifiedRelease, error) {
 	targets := tm.Targets[metadata.TARGETS].Signed.Targets
-	paths := make([]string, 0, len(targets))
-	for p := range targets {
-		paths = append(paths, p)
-	}
-	slices.Sort(paths)
+	paths := sortedTargetPaths(targets)
 
 	out := make([]VerifiedRelease, 0, len(paths))
 	for _, path := range paths {
@@ -267,7 +264,84 @@ func verifyAllTargets(
 	if err := checkMinSequenceFloor(out, minSeq); err != nil {
 		return nil, err
 	}
+	if err := checkCommittedSecurityReleases(out); err != nil {
+		return nil, err
+	}
 	return out, nil
+}
+
+func sortedTargetPaths(targets map[string]*metadata.TargetFiles) []string {
+	paths := make([]string, 0, len(targets))
+	for p := range targets {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	return paths
+}
+
+type channelMinorKey struct {
+	channel release.Channel
+	major   int
+	minor   int
+}
+
+type orderedVerifiedRelease struct {
+	release VerifiedRelease
+	ver     releasetrust.SemVer
+}
+
+func checkCommittedSecurityReleases(releases []VerifiedRelease) error {
+	ordered, err := sortVerifiedReleases(releases)
+	if err != nil {
+		return err
+	}
+	prevByLine := make(map[channelMinorKey]release.Manifest)
+	for _, item := range ordered {
+		key := channelMinorKey{
+			channel: item.release.Manifest.Channel,
+			major:   item.ver.Major,
+			minor:   item.ver.Minor,
+		}
+		if err := checkSecurityAgainstLinePrev(item.release, prevByLine, key); err != nil {
+			return err
+		}
+		prevByLine[key] = item.release.Manifest
+	}
+	return nil
+}
+
+func sortVerifiedReleases(releases []VerifiedRelease) ([]orderedVerifiedRelease, error) {
+	ordered := make([]orderedVerifiedRelease, 0, len(releases))
+	for _, r := range releases {
+		ver, err := releasetrust.ParseSemVer(r.Manifest.Version)
+		if err != nil {
+			return nil, fmt.Errorf("target %s: %w", r.Path, err)
+		}
+		ordered = append(ordered, orderedVerifiedRelease{release: r, ver: ver})
+	}
+	slices.SortFunc(ordered, compareOrderedReleases)
+	return ordered, nil
+}
+
+func compareOrderedReleases(a, b orderedVerifiedRelease) int {
+	if c := cmp.Compare(a.release.Manifest.Sequence, b.release.Manifest.Sequence); c != 0 {
+		return c
+	}
+	return releasetrust.CompareSemVer(a.ver, b.ver)
+}
+
+func checkSecurityAgainstLinePrev(r VerifiedRelease, prevByLine map[channelMinorKey]release.Manifest, key channelMinorKey) error {
+	if r.Manifest.Kind != release.KindSecurity {
+		return nil
+	}
+	prev, ok := prevByLine[key]
+	if !ok {
+		return nil
+	}
+	if err := r.Manifest.CheckSecurityAgainst(prev); err != nil {
+		return fmt.Errorf("target %s: %w", r.Path, err)
+	}
+	return nil
 }
 
 func checkMinSequenceFloor(releases []VerifiedRelease, minSeq int64) error {

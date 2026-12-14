@@ -154,6 +154,14 @@ func (m *Metrics) observeTimestamps(status ReleaseStatus, now time.Time) {
 	}
 }
 
+func (m *Metrics) ObserveFeedFresh(timestampExpiresAt string, now time.Time) {
+	m.feedStale.Set(0)
+	if exp, err := time.Parse(time.RFC3339, timestampExpiresAt); err == nil {
+		m.timestampExpiresIn.Set(exp.Sub(now).Seconds())
+		m.timestampAge.Set(0)
+	}
+}
+
 func (m *Metrics) ObserveRefused(reason releasetrust.Reason, stale bool) {
 	label := string(reason)
 	if label == "" {

@@ -1016,30 +1016,43 @@ func checkReleaseMonotonicity(repoDir string, targets *metadata.Metadata[metadat
 	if _, dup := targets.Signed.Targets[next.Path]; dup {
 		return fmt.Errorf("%w: %s", ErrDuplicateRelease, next.Path)
 	}
-	maxSeq, prevChannelTarget := findSequenceHighWater(targets.Signed.Targets, next.Custom.Channel)
+	nextVer, err := releasetrust.ParseSemVer(nextManifest.Version)
+	if err != nil {
+		return err
+	}
+	maxSeq, prevLineTarget := findSequenceHighWater(targets.Signed.Targets, next.Custom.Channel, nextVer)
 	if next.Custom.Sequence <= maxSeq {
 		return fmt.Errorf("%w: sequence %d is not greater than existing max %d", ErrSequenceRegression, next.Custom.Sequence, maxSeq)
 	}
-	return checkSecurityUpgradeAgainstTarget(repoDir, prevChannelTarget, nextManifest)
+	return checkSecurityUpgradeAgainstTarget(repoDir, prevLineTarget, nextManifest)
 }
 
-func findSequenceHighWater(targets map[string]*metadata.TargetFiles, channel release.Channel) (int64, string) {
-	var maxSeq, prevChannelSeq int64
-	var prevChannelTarget string
+func findSequenceHighWater(targets map[string]*metadata.TargetFiles, channel release.Channel, nextVer releasetrust.SemVer) (int64, string) {
+	var maxSeq, prevLineSeq int64
+	var prevLineTarget string
 	for path, tf := range targets {
 		custom, ok := parseTargetCustomIfPresent(tf)
 		if !ok {
 			continue
 		}
-		if custom.Sequence > maxSeq {
-			maxSeq = custom.Sequence
-		}
-		if custom.Channel == channel && custom.Sequence > prevChannelSeq {
-			prevChannelSeq = custom.Sequence
-			prevChannelTarget = path
+		maxSeq = max(maxSeq, custom.Sequence)
+		if isSameChannelMinor(custom, channel, nextVer) && custom.Sequence > prevLineSeq {
+			prevLineSeq = custom.Sequence
+			prevLineTarget = path
 		}
 	}
-	return maxSeq, prevChannelTarget
+	return maxSeq, prevLineTarget
+}
+
+func isSameChannelMinor(custom release.TargetCustom, channel release.Channel, ver releasetrust.SemVer) bool {
+	if custom.Channel != channel {
+		return false
+	}
+	candVer, err := releasetrust.ParseSemVer(custom.Version)
+	if err != nil {
+		return false
+	}
+	return releasetrust.SameMinor(candVer, ver)
 }
 
 func parseTargetCustomIfPresent(tf *metadata.TargetFiles) (release.TargetCustom, bool) {
