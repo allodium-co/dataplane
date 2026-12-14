@@ -9,7 +9,8 @@
 # - ipBlock peers are never allowed.
 # - Every peer must specify a podSelector; empty podSelector: {} is allowed
 #   only on same-namespace peers (no namespaceSelector) and refused on every
-#   cross-namespace peer.
+#   cross-namespace peer. Cross-namespace podSelector matchExpressions may use
+#   only positive operators (In, Exists), never DoesNotExist or NotIn.
 # - Any namespaceSelector must be an exact kubernetes.io/metadata.name match
 #   against this install's three platform namespaces (issuer, storage, compute);
 #   kube-system and the ingress controller's namespace are never allowed.
@@ -74,15 +75,21 @@ spec:
     - expression: >-
         variables.ingressRules.all(r, !has(r.from) || r.from.all(p,
           has(p.podSelector) &&
-          (!has(p.namespaceSelector) ||
-            (has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) > 0) ||
-            (has(p.podSelector.matchExpressions) && size(p.podSelector.matchExpressions) > 0)))) &&
+          (!has(p.namespaceSelector) || (
+            ((has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) > 0) ||
+             (has(p.podSelector.matchExpressions) && size(p.podSelector.matchExpressions) > 0)) &&
+            (!has(p.podSelector.matchExpressions) ||
+             p.podSelector.matchExpressions.all(e, has(e.operator) && e.operator in ['In', 'Exists']))
+          )))) &&
         variables.egressRules.all(r, !has(r.to) || r.to.all(p,
           has(p.podSelector) &&
-          (!has(p.namespaceSelector) ||
-            (has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) > 0) ||
-            (has(p.podSelector.matchExpressions) && size(p.podSelector.matchExpressions) > 0))))
-      message: Every NetworkPolicy peer must specify a podSelector, and cross-namespace peers must specify a non-empty podSelector.
+          (!has(p.namespaceSelector) || (
+            ((has(p.podSelector.matchLabels) && size(p.podSelector.matchLabels) > 0) ||
+             (has(p.podSelector.matchExpressions) && size(p.podSelector.matchExpressions) > 0)) &&
+            (!has(p.podSelector.matchExpressions) ||
+             p.podSelector.matchExpressions.all(e, has(e.operator) && e.operator in ['In', 'Exists']))
+          ))))
+      message: Every NetworkPolicy peer must specify a podSelector, and cross-namespace peers must specify a non-empty podSelector using only matchLabels or positive matchExpressions (In, Exists).
     - expression: >-
         variables.ingressRules.all(r, !has(r.from) || r.from.all(p,
           !has(p.namespaceSelector) || (
