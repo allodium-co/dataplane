@@ -356,6 +356,12 @@ run_tf() {
   # Same as ci.yml.
   step "check-idp-mapping-validation"
   scripts/check-idp-mapping-validation.sh || fail "check-idp-mapping-validation"
+
+  # The release workflow uses check-updater-image-pin.sh to refuse publishing
+  # while updater_image still defaults to the all-zeros placeholder digest.
+  # Same as ci.yml.
+  step "check-updater-image-pin --self-test"
+  scripts/check-updater-image-pin.sh --self-test || fail "check-updater-image-pin --self-test"
   while IFS= read -r dir; do
     rel="${dir#"$tmp"/terraform/}"
     skip=""
