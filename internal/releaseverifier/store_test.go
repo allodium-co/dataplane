@@ -751,25 +751,61 @@ func TestK8sEventRecorder_Record(t *testing.T) {
 func TestRBACRulesInvariants(t *testing.T) {
 	t.Parallel()
 
+	forbiddenVerbs := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
+	wantReadOnlyApprovalVerbs := []string{"get", "list", "watch"}
+
 	updaterRules := UpdaterNamespaceRBACRules()
-	if len(updaterRules) != 3 {
-		t.Fatalf("UpdaterNamespaceRBACRules len = %d, want 3", len(updaterRules))
+	if len(updaterRules) != 4 {
+		t.Fatalf("UpdaterNamespaceRBACRules len = %d, want 4", len(updaterRules))
 	}
 	if !slices.Equal(updaterRules[0].APIGroups, []string{APIGroup}) ||
 		!slices.Equal(updaterRules[0].Resources, []string{"releases", "releases/status"}) ||
 		!slices.Equal(updaterRules[0].Verbs, []string{"get", "list", "watch", "create", "update", "patch", "delete"}) {
 		t.Errorf("unexpected release RBAC rule: %+v", updaterRules[0])
 	}
-	if !slices.Equal(updaterRules[1].APIGroups, []string{""}) ||
-		!slices.Equal(updaterRules[1].Resources, []string{"events"}) ||
-		!slices.Equal(updaterRules[1].Verbs, []string{"create", "patch"}) {
-		t.Errorf("unexpected events RBAC rule: %+v", updaterRules[1])
+	if !slices.Equal(updaterRules[1].APIGroups, []string{APIGroup}) ||
+		!slices.Equal(updaterRules[1].Resources, []string{ReleaseApprovalResource}) ||
+		!slices.Equal(updaterRules[1].Verbs, wantReadOnlyApprovalVerbs) {
+		t.Errorf("unexpected releaseapproval RBAC rule: %+v", updaterRules[1])
 	}
-	if !slices.Equal(updaterRules[2].APIGroups, []string{APIGroup}) ||
-		!slices.Equal(updaterRules[2].Resources, []string{ImageAllowListResource}) ||
-		!slices.Equal(updaterRules[2].ResourceNames, []string{AllowListObjectName}) ||
-		!slices.Equal(updaterRules[2].Verbs, []string{"get", "update", "patch"}) {
-		t.Errorf("unexpected allowlist RBAC rule: %+v", updaterRules[2])
+	for _, verb := range updaterRules[1].Verbs {
+		if slices.Contains(forbiddenVerbs, verb) {
+			t.Errorf("updater releaseapproval rule contains forbidden verb %q", verb)
+		}
+	}
+	if !slices.Equal(updaterRules[2].APIGroups, []string{""}) ||
+		!slices.Equal(updaterRules[2].Resources, []string{"events"}) ||
+		!slices.Equal(updaterRules[2].Verbs, []string{"create", "patch"}) {
+		t.Errorf("unexpected events RBAC rule: %+v", updaterRules[2])
+	}
+	if !slices.Equal(updaterRules[3].APIGroups, []string{APIGroup}) ||
+		!slices.Equal(updaterRules[3].Resources, []string{ImageAllowListResource}) ||
+		!slices.Equal(updaterRules[3].ResourceNames, []string{AllowListObjectName}) ||
+		!slices.Equal(updaterRules[3].Verbs, []string{"get", "update", "patch"}) {
+		t.Errorf("unexpected allowlist RBAC rule: %+v", updaterRules[3])
+	}
+
+	applierRules := ApplierUpdaterNamespaceRBACRules()
+	if len(applierRules) != 1 {
+		t.Fatalf("ApplierUpdaterNamespaceRBACRules len = %d, want 1", len(applierRules))
+	}
+	if !slices.Equal(applierRules[0].APIGroups, []string{APIGroup}) ||
+		!slices.Equal(applierRules[0].Resources, []string{ReleaseApprovalResource}) ||
+		!slices.Equal(applierRules[0].Verbs, wantReadOnlyApprovalVerbs) ||
+		len(applierRules[0].ResourceNames) != 0 {
+		t.Errorf("unexpected applier releaseapproval RBAC rule: %+v", applierRules[0])
+	}
+	for _, rule := range applierRules {
+		for _, verb := range rule.Verbs {
+			if slices.Contains(forbiddenVerbs, verb) {
+				t.Errorf("applier rule %+v contains forbidden verb %q", rule, verb)
+			}
+		}
+		for _, res := range rule.Resources {
+			if res == "secrets" || res == "*" {
+				t.Errorf("applier rule must never grant access to %q", res)
+			}
+		}
 	}
 
 	platformRules := PlatformReadOnlyRBACRules()
@@ -779,7 +815,6 @@ func TestRBACRulesInvariants(t *testing.T) {
 	if !slices.Contains(platformRules[1].Resources, "pods") {
 		t.Errorf("core platform rule %+v missing pods", platformRules[1])
 	}
-	forbiddenVerbs := []string{"create", "update", "patch", "delete", "deletecollection", "*"}
 	for _, rule := range platformRules {
 		if !slices.Equal(rule.Verbs, []string{"get", "list"}) {
 			t.Errorf("platform rule %+v verbs = %v, want strictly [get list]", rule.Resources, rule.Verbs)

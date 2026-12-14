@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# verify-updater-rbac.sh — live RBAC checks for the release-verifier ServiceAccount.
+# verify-updater-rbac.sh — live RBAC checks for updater ServiceAccounts.
 #
 # Live checks: kubectl auth can-i probes against the deployed release-verifier
-# ServiceAccount confirm:
+# and release-applier ServiceAccounts confirm:
 #   - release CR, event, and image-digest-allowlist ImageAllowList ops in its own namespace;
+#   - strictly read-only ReleaseApproval CR ops for both release-verifier and
+#     release-applier in the updater namespace;
 #   - strictly read-only non-Secret inventory ops in the issuer, storage, and compute
 #     namespaces;
 #   - denial of all mutations, Secrets, pod exec/log, pinned-root ConfigMap access,
@@ -32,6 +34,7 @@ STORAGE_NS="${STORAGE_NS:-tenant-${TENANT}-storage}"
 COMPUTE_NS="${COMPUTE_NS:-tenant-${TENANT}-compute}"
 SA="release-verifier"
 IMPERSONATE="system:serviceaccount:${UPDATER_NS}:${SA}"
+APPLIER_IMPERSONATE="system:serviceaccount:${UPDATER_NS}:release-applier"
 
 kctl() {
   if [ -n "${KUBE_CONTEXT:-}" ]; then
@@ -47,27 +50,35 @@ section() { echo "" && echo "── $* ──"; }
 
 FAILURES=0
 
-check_allowed() {
-  local verb="$1" resource="$2" ns="$3" sub="${4:-}"
+check_allowed_as() {
+  local subject="$1" verb="$2" resource="$3" ns="$4" sub="${5:-}"
   local args=("$verb" "$resource" -n "$ns")
   [ -n "$sub" ] && args+=(--subresource="$sub")
-  if kctl auth can-i "${args[@]}" --as="$IMPERSONATE" >/dev/null 2>&1; then
-    pass "can-i $verb $resource${sub:+/$sub} -n $ns"
+  if kctl auth can-i "${args[@]}" --as="$subject" >/dev/null 2>&1; then
+    pass "can-i $verb $resource${sub:+/$sub} -n $ns ($subject)"
   else
-    fail "can-i $verb $resource${sub:+/$sub} -n $ns  (expected: yes)"
+    fail "can-i $verb $resource${sub:+/$sub} -n $ns ($subject)  (expected: yes)"
   fi
 }
 
-check_denied() {
-  local verb="$1" resource="$2" ns="${3:-}" sub="${4:-}"
+check_denied_as() {
+  local subject="$1" verb="$2" resource="$3" ns="${4:-}" sub="${5:-}"
   local args=("$verb" "$resource")
   [ -n "$ns" ] && args+=(-n "$ns") || args+=(--all-namespaces)
   [ -n "$sub" ] && args+=(--subresource="$sub")
-  if kctl auth can-i "${args[@]}" --as="$IMPERSONATE" >/dev/null 2>&1; then
-    fail "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)}  (expected: no)"
+  if kctl auth can-i "${args[@]}" --as="$subject" >/dev/null 2>&1; then
+    fail "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)} ($subject)  (expected: no)"
   else
-    pass "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)} → denied"
+    pass "can-i $verb $resource${sub:+/$sub} ${ns:+(ns=$ns)} ($subject) → denied"
   fi
+}
+
+check_allowed() {
+  check_allowed_as "$IMPERSONATE" "$@"
+}
+
+check_denied() {
+  check_denied_as "$IMPERSONATE" "$@"
 }
 
 # ── Live: allowed ops in updater namespace ───────────────────────────────────
@@ -84,6 +95,25 @@ done
 
 for verb in get update patch; do
   check_allowed "$verb" "imageallowlists.lakehouse.allodium.dev/image-digest-allowlist" "$UPDATER_NS"
+done
+
+for verb in get list watch; do
+  check_allowed "$verb" "releaseapprovals.lakehouse.allodium.dev" "$UPDATER_NS"
+done
+
+# ── Live: ReleaseApproval immutability and applier read-only access ──────────
+section "Live: ReleaseApproval read-only access in $UPDATER_NS"
+
+for verb in create update patch delete; do
+  check_denied "$verb" "releaseapprovals.lakehouse.allodium.dev" "$UPDATER_NS"
+done
+
+for verb in get list watch; do
+  check_allowed_as "$APPLIER_IMPERSONATE" "$verb" "releaseapprovals.lakehouse.allodium.dev" "$UPDATER_NS"
+done
+
+for verb in create update patch delete; do
+  check_denied_as "$APPLIER_IMPERSONATE" "$verb" "releaseapprovals.lakehouse.allodium.dev" "$UPDATER_NS"
 done
 
 # ── Live: allowed read-only ops in platform namespaces ───────────────────────

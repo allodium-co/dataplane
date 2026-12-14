@@ -96,12 +96,18 @@ func NewWithBaseURL(baseURL, token string, httpClient *http.Client) *Client {
 	}
 }
 
+func (c *Client) setAuth(req *http.Request) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+}
+
 func (c *Client) Get(ctx context.Context, path string) ([]byte, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
 		return nil, 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(req)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -116,7 +122,7 @@ func (c *Client) Post(ctx context.Context, path string, body []byte) (int, error
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(req)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -131,7 +137,7 @@ func (c *Client) Put(ctx context.Context, path string, body []byte) (int, error)
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(req)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -146,7 +152,7 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(req)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -164,7 +170,7 @@ func (c *Client) Patch(ctx context.Context, path string, body []byte) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(req)
 	req.Header.Set("Content-Type", "application/merge-patch+json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -195,7 +201,7 @@ func (c *Client) Watch(ctx context.Context, path string, handler func(WatchEvent
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	c.setAuth(req)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.watchClient.Do(req)

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -19,6 +20,8 @@ import (
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"go.yaml.in/yaml/v3"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
 )
 
 const (
@@ -41,11 +44,12 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 		return 2
 	}
 	subcommands := map[string]func(context.Context, []string, func(string) string, io.Writer, io.Writer) int{
-		"run":    runDaemonCommand,
-		"status": runStatusCommand,
-		"verify": runVerifyCommand,
-		"render": runRenderCommand,
-		"diff":   runDiffCommand,
+		"run":     runDaemonCommand,
+		"status":  runStatusCommand,
+		"verify":  runVerifyCommand,
+		"render":  runRenderCommand,
+		"diff":    runDiffCommand,
+		"approve": runApproveCommand,
 	}
 	fn, ok := subcommands[args[0]]
 	if !ok {
@@ -57,7 +61,7 @@ func RunCLIWithIO(ctx context.Context, args []string, getenv func(string) string
 }
 
 func printCLIUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: release-verifier <run|status|verify|render|diff> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: release-verifier <run|status|verify|render|diff|approve> [flags]")
 }
 
 type feedFlags struct {
@@ -101,15 +105,19 @@ func (f *renderFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 }
 
 type k8sFlags struct {
-	apiServer string
-	caFile    string
-	tokenFile string
+	apiServer  string
+	caFile     string
+	tokenFile  string
+	kubeconfig string
+	context    string
 }
 
 func (f *k8sFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 	fs.StringVar(&f.apiServer, "k8s-api-server", getenv("VERIFIER_K8S_API_SERVER"), "Kubernetes API server URL")
 	fs.StringVar(&f.caFile, "k8s-ca-file", getenv("VERIFIER_K8S_CA_FILE"), "Kubernetes API CA certificate path")
 	fs.StringVar(&f.tokenFile, "k8s-token-file", getenv("VERIFIER_K8S_TOKEN_FILE"), "Kubernetes API bearer token path")
+	fs.StringVar(&f.kubeconfig, "kubeconfig", getenv("KUBECONFIG"), "path to kubeconfig file")
+	fs.StringVar(&f.context, "context", "", "kubeconfig context name")
 }
 
 type daemonFlags struct {
@@ -533,6 +541,209 @@ func writeDiffText(w io.Writer, diff DiffStatus) {
 	}
 }
 
+type approveFlags struct {
+	k8s       k8sFlags
+	namespace string
+	version   string
+	skipSoak  bool
+	reason    string
+	soak      time.Duration
+	output    string
+}
+
+type approveCLIOutput struct {
+	Name            string `json:"name"`
+	Namespace       string `json:"namespace"`
+	Version         string `json:"version"`
+	Digest          string `json:"digest"`
+	SkipSoak        bool   `json:"skipSoak"`
+	Reason          string `json:"reason,omitempty"`
+	FirstVerifiedAt string `json:"firstVerifiedAt,omitempty"`
+	SoakEndsAt      string `json:"soakEndsAt,omitempty"`
+	SoakRemaining   string `json:"soakRemaining"`
+	Held            bool   `json:"held,omitempty"`
+	HoldReason      string `json:"holdReason,omitempty"`
+}
+
+func runApproveCommand(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	f, err := parseApproveFlags(args, getenv, stderr)
+	if err != nil {
+		return 2
+	}
+	return executeApprove(ctx, f, getenv, stdout, stderr)
+}
+
+func parseApproveFlags(args []string, getenv func(string) string, stderr io.Writer) (approveFlags, error) {
+	var f approveFlags
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	f.k8s.bind(fs, getenv)
+	fs.StringVar(&f.namespace, "namespace", envOr(getenv, "VERIFIER_NAMESPACE", defaultNamespace), "namespace containing Release and ReleaseApproval CRs")
+	fs.BoolVar(&f.skipSoak, "skip-soak", false, "bypass the soak window for this release")
+	fs.StringVar(&f.reason, "reason", "", "optional reason for approving the release")
+	fs.DurationVar(&f.soak, "soak", DefaultApprovalSoak, "soak window duration used to report time remaining")
+	fs.StringVar(&f.output, "output", "text", "output format (text|json)")
+	pos, err := parseInterleavedFlags(fs, args)
+	if err != nil {
+		return approveFlags{}, err
+	}
+	if err := validateApproveFlags(&f, pos); err != nil {
+		_, _ = fmt.Fprintf(stderr, "release-verifier approve: %v\n", err)
+		return approveFlags{}, err
+	}
+	return f, nil
+}
+
+func validateApproveFlags(f *approveFlags, pos []string) error {
+	if len(pos) != 1 {
+		return errors.New("expected exactly one <version> argument")
+	}
+	f.version = strings.TrimSpace(pos[0])
+	if f.version == "" {
+		return errors.New("<version> must be non-empty")
+	}
+	if f.soak < 0 {
+		return errors.New("--soak must be non-negative")
+	}
+	if f.output != "text" && f.output != "json" {
+		return fmt.Errorf("unsupported output %q", f.output)
+	}
+	return nil
+}
+
+func parseInterleavedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positionals []string
+	rest := args
+	for len(rest) > 0 {
+		if rest[0] == "--" {
+			return append(positionals, rest[1:]...), nil
+		}
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		remaining := fs.Args()
+		if len(remaining) == 0 {
+			break
+		}
+		if terminatedByDoubleDash(fs, rest, remaining) {
+			return append(positionals, remaining...), nil
+		}
+		positionals = append(positionals, remaining[0])
+		rest = remaining[1:]
+	}
+	return positionals, nil
+}
+
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+func terminatedByDoubleDash(fs *flag.FlagSet, rest, remaining []string) bool {
+	consumed := len(rest) - len(remaining)
+	if consumed == 0 || rest[consumed-1] != "--" {
+		return false
+	}
+	return consumed < 2 || !isValueFlag(fs, rest[consumed-2])
+}
+
+func isValueFlag(fs *flag.FlagSet, arg string) bool {
+	if !isFlagArg(arg) || strings.Contains(arg, "=") {
+		return false
+	}
+	f := fs.Lookup(strings.TrimLeft(arg, "-"))
+	if f == nil {
+		return false
+	}
+	bf, ok := f.Value.(boolFlag)
+	return !ok || !bf.IsBoolFlag()
+}
+
+func isFlagArg(arg string) bool {
+	return len(arg) > 1 && arg[0] == '-'
+}
+
+func executeApprove(ctx context.Context, f approveFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	client, err := buildAdminK8sClient(f.k8s, getenv)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "release-verifier approve: %v\n", err)
+		return 1
+	}
+	res, err := ApproveRelease(
+		ctx,
+		NewK8sReleaseStore(client, f.namespace),
+		NewK8sReleaseApprovalStore(client, f.namespace),
+		ApproveOptions{
+			Version:  f.version,
+			SkipSoak: f.skipSoak,
+			Reason:   f.reason,
+			Soak:     f.soak,
+			SoakSet:  true,
+		},
+	)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "release-verifier approve: %v\n", err)
+		return 1
+	}
+	if err := writeApproveOutput(stdout, stderr, f.output, res); err != nil {
+		_, _ = fmt.Fprintf(stderr, "release-verifier approve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func writeApproveOutput(stdout, stderr io.Writer, format string, res ApproveResult) error {
+	if res.Held {
+		_, _ = fmt.Fprintf(stderr, "warning: release %s has an active hold (%s); approval does not override an active hold\n",
+			res.Approval.Spec.Version, res.HoldReason)
+	}
+	if format == "json" {
+		return writeJSON(stdout, buildApproveCLIOutput(res))
+	}
+	writeApproveText(stdout, res)
+	return nil
+}
+
+func buildApproveCLIOutput(res ApproveResult) approveCLIOutput {
+	return approveCLIOutput{
+		Name:            res.Approval.Metadata.Name,
+		Namespace:       res.Approval.Metadata.Namespace,
+		Version:         res.Approval.Spec.Version,
+		Digest:          res.Approval.Spec.Digest,
+		SkipSoak:        res.Approval.Spec.SkipSoak,
+		Reason:          res.Approval.Spec.Reason,
+		FirstVerifiedAt: res.FirstVerifiedAt,
+		SoakEndsAt:      res.SoakEndsAt,
+		SoakRemaining:   formatSoakRemaining(res),
+		Held:            res.Held,
+		HoldReason:      res.HoldReason,
+	}
+}
+
+func writeApproveText(w io.Writer, res ApproveResult) {
+	soakText := formatSoakRemaining(res)
+	if res.Approval.Spec.SkipSoak && res.SoakKnown {
+		soakText += " (skipped)"
+	}
+	line := fmt.Sprintf("approved version=%s name=%s digest=%s skipSoak=%t soakRemaining=%s",
+		res.Approval.Spec.Version,
+		res.Approval.Metadata.Name,
+		res.Approval.Spec.Digest,
+		res.Approval.Spec.SkipSoak,
+		soakText,
+	)
+	if res.Approval.Spec.Reason != "" {
+		line += fmt.Sprintf(" reason=%q", res.Approval.Spec.Reason)
+	}
+	_, _ = fmt.Fprintln(w, line)
+}
+
+func formatSoakRemaining(res ApproveResult) string {
+	if !res.SoakKnown {
+		return "unknown"
+	}
+	return res.SoakRemaining.String()
+}
+
 func verifyAndRenderForCLI(
 	ctx context.Context,
 	cmd string,
@@ -701,10 +912,66 @@ func parseNamespaceMap(raw string) (map[string]string, error) {
 }
 
 func buildK8sClient(f k8sFlags) (*k8sclient.Client, error) {
-	if f.apiServer == "" {
-		return k8sclient.New()
+	if f.apiServer != "" {
+		return k8sclient.NewFromFiles(f.apiServer, f.tokenFile, f.caFile)
 	}
-	return k8sclient.NewFromFiles(f.apiServer, f.tokenFile, f.caFile)
+	if f.kubeconfig != "" || f.context != "" {
+		return buildKubeconfigClient(f.kubeconfig, f.context)
+	}
+	return k8sclient.New()
+}
+
+func buildAdminK8sClient(f k8sFlags, getenv func(string) string) (*k8sclient.Client, error) {
+	if f.apiServer != "" {
+		return k8sclient.NewFromFiles(f.apiServer, f.tokenFile, f.caFile)
+	}
+	kubeconfigPath := resolveKubeconfigPath(f.kubeconfig, getenv)
+	if kubeconfigPath == "" {
+		return nil, errors.New("--kubeconfig, KUBECONFIG, or ~/.kube/config is required")
+	}
+	return buildKubeconfigClient(kubeconfigPath, f.context)
+}
+
+func resolveKubeconfigPath(explicit string, getenv func(string) string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if home := strings.TrimSpace(getenv("HOME")); home != "" {
+		return filepath.Join(home, ".kube", "config")
+	}
+	return ""
+}
+
+func buildKubeconfigClient(kubeconfigPath, contextName string) (*k8sclient.Client, error) {
+	rules := clientcmd.NewDefaultClientConfigLoadingRules()
+	if kubeconfigPath != "" {
+		rules = &clientcmd.ClientConfigLoadingRules{
+			Precedence: filepath.SplitList(kubeconfigPath),
+		}
+	}
+	rawCfg, err := rules.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load kubeconfig: %w", err)
+	}
+	overrides := &clientcmd.ConfigOverrides{CurrentContext: contextName}
+	rc, err := clientcmd.NewNonInteractiveClientConfig(*rawCfg, contextName, overrides, rules).ClientConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load kubeconfig: %w", err)
+	}
+	return k8sClientFromRESTConfig(rc)
+}
+
+func k8sClientFromRESTConfig(rc *rest.Config) (*k8sclient.Client, error) {
+	httpClient, err := rest.HTTPClientFor(rc)
+	if err != nil {
+		return nil, fmt.Errorf("build kubeconfig http client: %w", err)
+	}
+	httpClient.Timeout = 15 * time.Second
+	base, _, err := rest.DefaultServerUrlFor(rc)
+	if err != nil {
+		return nil, fmt.Errorf("resolve kubeconfig server URL: %w", err)
+	}
+	return k8sclient.NewWithBaseURL(strings.TrimSuffix(base.String(), "/"), "", httpClient), nil
 }
 
 func startMetricsServer(ctx context.Context, addr string, m *Metrics, ready func() bool) (*http.Server, error) {

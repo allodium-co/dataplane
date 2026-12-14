@@ -1,0 +1,67 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: releaseapprovals.lakehouse.allodium.dev
+  annotations:
+    # Helm installs this CRD on first install only and never upgrades it. An
+    # upgrade applies it through the data-plane Terraform module's
+    # modules/crds submodule, which ships an identical copy, or with
+    # `kubectl apply --server-side`. The schema revision increases whenever
+    # this CRD changes.
+    "helm.sh/resource-policy": keep
+    lakehouse.allodium.dev/schema-revision: "1"
+spec:
+  group: lakehouse.allodium.dev
+  scope: Namespaced
+  names:
+    plural: releaseapprovals
+    singular: releaseapproval
+    kind: ReleaseApproval
+    shortNames: [ra]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Version
+          type: string
+          jsonPath: .spec.version
+        - name: Digest
+          type: string
+          jsonPath: .spec.digest
+        - name: SkipSoak
+          type: boolean
+          jsonPath: .spec.skipSoak
+        - name: Reason
+          type: string
+          jsonPath: .spec.reason
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [version, digest]
+              description: Immutable admin approval bound to a verified release manifest digest.
+              x-kubernetes-validations:
+                - rule: "self == oldSelf"
+                  message: "ReleaseApproval spec is immutable once created"
+              properties:
+                version:
+                  type: string
+                  minLength: 1
+                  description: Verified release version string approved for rollout.
+                digest:
+                  type: string
+                  pattern: "^sha256:[0-9a-f]{64}$"
+                  description: Verified SHA-256 content digest of the release manifest.
+                skipSoak:
+                  type: boolean
+                  description: Whether to bypass the soak window before applying this release.
+                reason:
+                  type: string
+                  description: Optional operator-provided reason for approving the release.

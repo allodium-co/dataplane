@@ -629,3 +629,87 @@ func TestPut(t *testing.T) {
 		}
 	})
 }
+
+type authInjectingRoundTripper struct {
+	base  http.RoundTripper
+	value string
+}
+
+func (rt *authInjectingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Authorization") != "" {
+		return rt.base.RoundTrip(req)
+	}
+	cloned := req.Clone(req.Context())
+	cloned.Header.Set("Authorization", rt.value)
+	return rt.base.RoundTrip(cloned)
+}
+
+func invokeAllMethods(t *testing.T, c *Client) {
+	t.Helper()
+	ctx := context.Background()
+	if _, _, err := c.Get(ctx, "/get"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if _, err := c.Post(ctx, "/post", []byte(`{}`)); err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+	if _, err := c.Put(ctx, "/put", []byte(`{}`)); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := c.Patch(ctx, "/patch", []byte(`{}`)); err != nil {
+		t.Fatalf("Patch: %v", err)
+	}
+	if err := c.Delete(ctx, "/delete"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if err := c.Watch(ctx, "/watch", func(WatchEvent) error { return nil }); !errors.Is(err, io.EOF) {
+		t.Fatalf("Watch: %v, want io.EOF", err)
+	}
+}
+
+func TestClient_EmptyTokenAuthorization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("omits Authorization header when token is empty", func(t *testing.T) {
+		t.Parallel()
+		var seenPaths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+			if vals := r.Header.Values("Authorization"); len(vals) != 0 {
+				t.Errorf("%s %s: Authorization = %v, want absent", r.Method, r.URL.Path, vals)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		c := NewWithBaseURL(srv.URL, "", &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}})
+		invokeAllMethods(t, c)
+		if len(seenPaths) != 6 {
+			t.Fatalf("expected 6 requests, got %d (%v)", len(seenPaths), seenPaths)
+		}
+	})
+
+	t.Run("preserves transport-injected Authorization when token is empty", func(t *testing.T) {
+		t.Parallel()
+		const wantAuth = "Bearer transport-supplied-token"
+		var seenPaths []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenPaths = append(seenPaths, r.Method+" "+r.URL.Path)
+			if got := r.Header.Get("Authorization"); got != wantAuth {
+				t.Errorf("%s %s: Authorization = %q, want %q", r.Method, r.URL.Path, got, wantAuth)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		rt := &authInjectingRoundTripper{
+			base:  &http.Transport{},
+			value: wantAuth,
+		}
+		c := NewWithBaseURL(srv.URL, "", &http.Client{Timeout: 5 * time.Second, Transport: rt})
+		invokeAllMethods(t, c)
+		if len(seenPaths) != 6 {
+			t.Fatalf("expected 6 requests, got %d (%v)", len(seenPaths), seenPaths)
+		}
+	})
+}

@@ -29,10 +29,11 @@ locals {
     ]
   ])
 
-  updater_image_digests_policy_base = yamldecode(file("${path.module}/files/updater-image-digests-policy.yaml"))
-  updater_image_digests_policy_name = "allodium-updater-image-digests.${kubernetes_namespace.pl_updater.metadata[0].name}"
-  updater_self_digest_policy_name   = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
-  updater_allowlist_name            = "image-digest-allowlist"
+  updater_image_digests_policy_base    = yamldecode(file("${path.module}/files/updater-image-digests-policy.yaml"))
+  updater_image_digests_policy_name    = "allodium-updater-image-digests.${kubernetes_namespace.pl_updater.metadata[0].name}"
+  updater_self_digest_policy_name      = "allodium-updater-self-digest.${kubernetes_namespace.pl_updater.metadata[0].name}"
+  updater_allowlist_name               = "image-digest-allowlist"
+  updater_applier_service_account_name = "release-applier"
 }
 
 resource "kubernetes_namespace" "pl_updater" {
@@ -99,6 +100,12 @@ resource "kubernetes_role" "updater_own" {
   }
 
   rule {
+    api_groups = ["lakehouse.allodium.dev"]
+    resources  = ["releaseapprovals"]
+    verbs      = ["get", "list", "watch"]
+  }
+
+  rule {
     api_groups = [""]
     resources  = ["events"]
     verbs      = ["create", "patch"]
@@ -127,6 +134,40 @@ resource "kubernetes_role_binding" "updater_own" {
   subject {
     kind      = "ServiceAccount"
     name      = kubernetes_service_account.updater.metadata[0].name
+    namespace = kubernetes_namespace.pl_updater.metadata[0].name
+  }
+}
+
+# Strictly read-only access to ReleaseApproval CRs for the release-applier
+# ServiceAccount; neither updater ServiceAccount may mutate admin approvals.
+resource "kubernetes_role" "updater_applier_approvals" {
+  metadata {
+    name      = "release-applier-approvals"
+    namespace = kubernetes_namespace.pl_updater.metadata[0].name
+  }
+
+  rule {
+    api_groups = ["lakehouse.allodium.dev"]
+    resources  = ["releaseapprovals"]
+    verbs      = ["get", "list", "watch"]
+  }
+}
+
+resource "kubernetes_role_binding" "updater_applier_approvals" {
+  metadata {
+    name      = "release-applier-approvals"
+    namespace = kubernetes_namespace.pl_updater.metadata[0].name
+  }
+
+  role_ref {
+    api_group = "rbac.authorization.k8s.io"
+    kind      = "Role"
+    name      = kubernetes_role.updater_applier_approvals.metadata[0].name
+  }
+
+  subject {
+    kind      = "ServiceAccount"
+    name      = local.updater_applier_service_account_name
     namespace = kubernetes_namespace.pl_updater.metadata[0].name
   }
 }

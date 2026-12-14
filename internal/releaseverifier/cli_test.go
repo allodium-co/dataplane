@@ -3,17 +3,23 @@ package releaseverifier
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"flag"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"k8s.io/client-go/rest"
 )
 
 func writeTLSClientCreds(t *testing.T, srv *httptest.Server) (tokenPath, caPath string) {
@@ -177,6 +183,24 @@ func TestCLI_UnknownAndUsageErrors(t *testing.T) {
 	}
 	if code := RunCLIWithIO(context.Background(), []string{"diff", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
 		t.Errorf("diff bad flag code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"approve"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("approve missing version code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"approve", "1.0.0", "1.0.1"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("approve extra args code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"approve", "   "}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("approve blank version code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"approve", "1.0.0", "--soak", "-1h"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("approve negative soak code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"approve", "1.0.0", "--output", "xml"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("approve bad output code = %d, want 2", code)
+	}
+	if code := RunCLIWithIO(context.Background(), []string{"approve", "--bad-flag"}, mapEnv(nil), &out, &errBuf); code != 2 {
+		t.Errorf("approve bad flag code = %d, want 2", code)
 	}
 }
 
@@ -402,5 +426,300 @@ func TestCLI_ConfigErrorHelpers(t *testing.T) {
 	}
 	if got := parseCommaList(""); got != nil {
 		t.Errorf("parseCommaList empty = %v, want nil", got)
+	}
+}
+
+func writeTestKubeconfig(t *testing.T, path, serverURL string, caPEM []byte, contextName, token string) {
+	t.Helper()
+	caB64 := base64.StdEncoding.EncodeToString(caPEM)
+	content := strings.Join([]string{
+		"apiVersion: v1",
+		"kind: Config",
+		"current-context: " + contextName,
+		"clusters:",
+		"  - name: test-cluster",
+		"    cluster:",
+		"      server: " + serverURL,
+		"      certificate-authority-data: " + caB64,
+		"contexts:",
+		"  - name: " + contextName,
+		"    context:",
+		"      cluster: test-cluster",
+		"      user: admin-user",
+		"users:",
+		"  - name: admin-user",
+		"    user:",
+		"      token: " + token,
+		"",
+	}, "\n")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func TestCLI_ApproveWithKubeconfig(t *testing.T) {
+	t.Parallel()
+
+	digestA := testDigest("a")
+	firstVerified := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second).Format(time.RFC3339)
+
+	var mu sync.Mutex
+	var gotAuthHeaders []string
+	releases := map[string]Release{
+		"release-1.2.0": {
+			APIVersion: APIVersion,
+			Kind:       ReleaseKind,
+			Metadata:   ObjectMeta{Name: "release-1.2.0", Namespace: "allodium-updater"},
+			Status: ReleaseStatus{
+				Phase:           PhaseAvailable,
+				Verified:        true,
+				Version:         "1.2.0",
+				Digest:          digestA,
+				FirstVerifiedAt: firstVerified,
+			},
+		},
+		"release-1.3.0": {
+			APIVersion: APIVersion,
+			Kind:       ReleaseKind,
+			Metadata:   ObjectMeta{Name: "release-1.3.0", Namespace: "allodium-updater"},
+			Status: ReleaseStatus{
+				Phase:    PhaseAvailable,
+				Verified: true,
+				Version:  "1.3.0",
+				Digest:   testDigest("b"),
+				Hold:     &HoldInfo{Digest: testDigest("b"), Reason: "security investigation"},
+			},
+		},
+	}
+	approvals := make(map[string]ReleaseApproval)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		gotAuthHeaders = append(gotAuthHeaders, r.Header.Get("Authorization"))
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(ReleaseList{Items: []Release{releases["release-1.2.0"]}})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/"):
+			name := strings.TrimPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releases/")
+			rel, ok := releases[name]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(rel)
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releaseapprovals/"):
+			name := strings.TrimPrefix(r.URL.Path, "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releaseapprovals/")
+			a, ok := approvals[name]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(a)
+		case r.Method == http.MethodPost && r.URL.Path == "/apis/lakehouse.allodium.dev/v1alpha1/namespaces/allodium-updater/releaseapprovals":
+			raw, _ := io.ReadAll(r.Body)
+			var a ReleaseApproval
+			_ = json.Unmarshal(raw, &a)
+			if _, exists := approvals[a.Metadata.Name]; exists {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
+			approvals[a.Metadata.Name] = a
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	kubeDir := t.TempDir()
+	kubeconfigPath := filepath.Join(kubeDir, "admin.kubeconfig")
+	writeTestKubeconfig(t, kubeconfigPath, srv.URL, caPEM, "admin-ctx", "kubeconfig-admin-token")
+
+	var out, errBuf bytes.Buffer
+	code := RunCLIWithIO(context.Background(), []string{
+		"approve", "1.2.0",
+		"--kubeconfig", kubeconfigPath,
+		"--context", "admin-ctx",
+		"--reason", "approved for rollout",
+		"--soak", "72h",
+	}, mapEnv(nil), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("approve flags-after-version code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "approved version=1.2.0 name=approval-1.2.0 digest="+digestA) ||
+		!strings.Contains(out.String(), `reason="approved for rollout"`) ||
+		(!strings.Contains(out.String(), "soakRemaining=69h") && !strings.Contains(out.String(), "soakRemaining=70h")) {
+		t.Errorf("approve text output = %q", out.String())
+	}
+
+	mu.Lock()
+	for _, hdr := range gotAuthHeaders {
+		if hdr != "Bearer kubeconfig-admin-token" {
+			t.Errorf("Authorization header = %q, want Bearer kubeconfig-admin-token", hdr)
+		}
+	}
+	mu.Unlock()
+
+	out.Reset()
+	errBuf.Reset()
+	code = RunCLIWithIO(context.Background(), []string{
+		"approve",
+		"--kubeconfig", kubeconfigPath,
+		"--skip-soak",
+		"1.2.0",
+	}, mapEnv(nil), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("approve --skip-soak flags-before-version code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "name=approval-1.2.0-skip-soak") || !strings.Contains(out.String(), "(skipped)") {
+		t.Errorf("approve --skip-soak output = %q", out.String())
+	}
+
+	homeDir := t.TempDir()
+	writeTestKubeconfig(t, filepath.Join(homeDir, ".kube", "config"), srv.URL, caPEM, "home-ctx", "home-token")
+	out.Reset()
+	errBuf.Reset()
+	code = RunCLIWithIO(context.Background(), []string{
+		"approve", "1.3.0", "--output", "json",
+	}, mapEnv(map[string]string{"HOME": homeDir}), &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("approve json with HOME kubeconfig code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "active hold (security investigation)") {
+		t.Errorf("expected active hold warning on stderr, got %q", errBuf.String())
+	}
+	var parsed approveCLIOutput
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("decode approve json: %v (%s)", err, out.String())
+	}
+	if parsed.Name != "approval-1.3.0" || parsed.Version != "1.3.0" || parsed.SoakRemaining != "unknown" || !parsed.Held || parsed.HoldReason != "security investigation" {
+		t.Errorf("parsed json = %+v", parsed)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = RunCLIWithIO(context.Background(), []string{
+		"status", "--kubeconfig", kubeconfigPath,
+	}, mapEnv(nil), &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "release-1.2.0") {
+		t.Fatalf("status via kubeconfig code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = RunCLIWithIO(context.Background(), []string{
+		"approve", "9.9.9", "--kubeconfig", kubeconfigPath,
+	}, mapEnv(nil), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "not found") {
+		t.Fatalf("approve missing release code=%d err=%q", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = RunCLIWithIO(context.Background(), []string{
+		"approve", "1.2.0",
+	}, mapEnv(nil), &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "--kubeconfig") {
+		t.Fatalf("approve without kubeconfig or HOME code=%d err=%q", code, errBuf.String())
+	}
+
+	tokenPath, caPath := writeTLSClientCreds(t, srv)
+	if client, err := buildAdminK8sClient(k8sFlags{apiServer: srv.URL, tokenFile: tokenPath, caFile: caPath}, mapEnv(nil)); err != nil || client == nil {
+		t.Errorf("buildAdminK8sClient with apiServer = (%v, %v)", client, err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := writeApproveOutput(failingWriter{}, &errBuf, "json", ApproveResult{}); err == nil {
+		t.Error("expected write error for failing json writer")
+	}
+	out.Reset()
+	errBuf.Reset()
+	res := ApproveResult{
+		Approval: ReleaseApproval{
+			Metadata: ObjectMeta{Name: "approval-1.3.0"},
+			Spec:     ReleaseApprovalSpec{Version: "1.3.0", Digest: testDigest("b"), SkipSoak: true},
+		},
+		SoakKnown: false,
+	}
+	writeApproveText(&out, res)
+	if !strings.Contains(out.String(), "soakRemaining=unknown") || strings.Contains(out.String(), "(skipped)") {
+		t.Errorf("unknown soak text = %q", out.String())
+	}
+}
+
+func TestCLI_InterleavedFlagsAndKubeconfigErrors(t *testing.T) {
+	t.Parallel()
+
+	var skip bool
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.BoolVar(&skip, "skip-soak", false, "")
+	pos, err := parseInterleavedFlags(fs, []string{"1.0.0", "--", "--skip-soak"})
+	if err != nil || skip || !slices.Equal(pos, []string{"1.0.0", "--skip-soak"}) {
+		t.Errorf("after -- positional: pos=%v skip=%v err=%v", pos, skip, err)
+	}
+
+	skip = false
+	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+	fs2.BoolVar(&skip, "skip-soak", false, "")
+	pos, err = parseInterleavedFlags(fs2, []string{"--skip-soak", "--", "--literal"})
+	if err != nil || !skip || !slices.Equal(pos, []string{"--literal"}) {
+		t.Errorf("flags then -- then flag-like: pos=%v skip=%v err=%v", pos, skip, err)
+	}
+
+	skip = false
+	var kube string
+	fs3 := flag.NewFlagSet("test3", flag.ContinueOnError)
+	fs3.StringVar(&kube, "kubeconfig", "", "")
+	fs3.BoolVar(&skip, "skip-soak", false, "")
+	pos, err = parseInterleavedFlags(fs3, []string{"--kubeconfig", "admin.yaml", "--", "1.2.0", "--skip-soak"})
+	if err != nil || skip || kube != "admin.yaml" || !slices.Equal(pos, []string{"1.2.0", "--skip-soak"}) {
+		t.Errorf("value-flag then -- then positional and flag: pos=%v skip=%v kube=%q err=%v", pos, skip, kube, err)
+	}
+
+	skip = false
+	var reason string
+	fs4 := flag.NewFlagSet("test4", flag.ContinueOnError)
+	fs4.StringVar(&reason, "reason", "", "")
+	fs4.BoolVar(&skip, "skip-soak", false, "")
+	pos, err = parseInterleavedFlags(fs4, []string{"--reason", "--", "1.2.0", "--skip-soak"})
+	if err != nil || !skip || reason != "--" || !slices.Equal(pos, []string{"1.2.0"}) {
+		t.Errorf("value-flag taking -- as value: pos=%v skip=%v reason=%q err=%v", pos, skip, reason, err)
+	}
+
+	if isValueFlag(fs4, "--reason=x") || isValueFlag(fs4, "--unknown") || isValueFlag(fs4, "--skip-soak") || !isValueFlag(fs4, "--reason") {
+		t.Error("unexpected isValueFlag classification")
+	}
+
+	if _, err := buildKubeconfigClient(filepath.Join(t.TempDir(), "missing.yaml"), ""); err == nil {
+		t.Error("expected missing kubeconfig error")
+	}
+	badKC := filepath.Join(t.TempDir(), "bad.yaml")
+	_ = os.WriteFile(badKC, []byte("clusters: [unclosed"), 0o600)
+	if _, err := buildKubeconfigClient(badKC, ""); err == nil {
+		t.Error("expected malformed kubeconfig error")
+	}
+	if _, err := k8sClientFromRESTConfig(&rest.Config{
+		Host:            "://bad-url",
+		TLSClientConfig: rest.TLSClientConfig{CAData: []byte("not-a-cert")},
+	}); err == nil {
+		t.Error("expected rest.HTTPClientFor error")
+	}
+	if _, err := k8sClientFromRESTConfig(&rest.Config{Host: "://bad-url"}); err == nil {
+		t.Error("expected DefaultServerUrlFor error")
 	}
 }
