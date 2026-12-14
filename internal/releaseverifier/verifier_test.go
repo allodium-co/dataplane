@@ -370,6 +370,14 @@ func (r *testFeedRepo) writeToDir(dir string) {
 	}
 }
 
+func testNamespaceMap() map[string]string {
+	return map[string]string{
+		NamespaceRoleIssuer:  "tenant-issuer",
+		NamespaceRoleStorage: "tenant-storage",
+		NamespaceRoleCompute: "tenant-compute",
+	}
+}
+
 func sampleManifest(version string, seq int64, chart *release.Chart) release.Manifest {
 	return release.Manifest{
 		Schema:     release.CurrentSchemaVersion,
@@ -383,7 +391,7 @@ func sampleManifest(version string, seq int64, chart *release.Chart) release.Man
 		Components: []release.Component{{
 			Name:      "agent",
 			Module:    release.ModuleBase,
-			Namespace: "allodium-platform",
+			Namespace: NamespaceRoleCompute,
 			Chart:     chart,
 			Images: []release.Image{{
 				Name:   "allodium-agent",
@@ -480,18 +488,41 @@ func TestNewVerifierValidation(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
+	validRender := RenderOptions{NamespaceMap: testNamespaceMap()}
 
-	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable}, nil, nil, nil, nil, nil, nil); err == nil {
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: validRender}, nil, nil, nil, nil, nil, nil); err == nil {
 		t.Error("expected error for nil repo")
 	}
-	if _, err := NewVerifier(Config{Channel: release.ChannelStable}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+	if _, err := NewVerifier(Config{Channel: release.ChannelStable, Render: validRender}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
 		t.Error("expected error for empty pinned root")
 	}
-	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: "invalid"}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: "invalid", Render: validRender}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
 		t.Error("expected error for invalid channel")
 	}
-	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, UpdatePolicy: "bad"}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, UpdatePolicy: "bad", Render: validRender}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
 		t.Error("expected error for invalid update policy")
+	}
+	if _, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable}, feed.fsRepo(), nil, nil, nil, nil, nil); !errors.Is(err, ErrInvalidNamespaceMap) {
+		t.Errorf("missing namespace map err = %v, want ErrInvalidNamespaceMap", err)
+	}
+	if _, err := NewVerifier(Config{
+		PinnedRoot: feed.pinnedRoot,
+		Channel:    release.ChannelStable,
+		Render:     RenderOptions{NamespaceMap: map[string]string{NamespaceRoleIssuer: "i", NamespaceRoleCompute: "c"}},
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); !errors.Is(err, ErrInvalidNamespaceMap) {
+		t.Errorf("incomplete namespace map err = %v, want ErrInvalidNamespaceMap", err)
+	}
+	if _, err := NewVerifier(Config{
+		PinnedRoot: feed.pinnedRoot,
+		Channel:    release.ChannelStable,
+		Render: RenderOptions{NamespaceMap: map[string]string{
+			NamespaceRoleIssuer:  "i",
+			NamespaceRoleStorage: "s",
+			NamespaceRoleCompute: "c",
+			"updater":            "u",
+		}},
+	}, feed.fsRepo(), nil, nil, nil, nil, nil); !errors.Is(err, ErrInvalidNamespaceMap) {
+		t.Errorf("extended namespace map err = %v, want ErrInvalidNamespaceMap", err)
 	}
 }
 
@@ -515,6 +546,7 @@ func TestVerifier_RefusalAfterRootRotationUsesRotatedRootFingerprint(t *testing.
 	v, err := NewVerifier(Config{
 		PinnedRoot: feed.pinnedRoot,
 		Channel:    release.ChannelStable,
+		Render:     RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:        func() time.Time { return currentTime },
 	}, dynRepo, nil, store, nil, nil, nil)
 	if err != nil {
@@ -555,7 +587,7 @@ func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
 	metrics := NewMetrics()
 	cluster := &fakeClusterReader{
 		objects: map[string]map[string]any{
-			"apps/v1|Deployment|allodium-platform|agent-web": {
+			"apps/v1|Deployment|tenant-compute|agent-web": {
 				"apiVersion": "apps/v1",
 				"kind":       "Deployment",
 				"metadata":   map[string]any{"name": "agent-web", "labels": map[string]any{"app.kubernetes.io/name": "agent"}, "annotations": map[string]any{"lookup-present": "no"}},
@@ -564,7 +596,7 @@ func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
 					"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "image": "ghcr.io/allodium/app:1.0.0", "args": []any{"--serve"}}}}},
 				},
 			},
-			"v1|ConfigMap|allodium-platform|agent-cfg": {
+			"v1|ConfigMap|tenant-compute|agent-cfg": {
 				"apiVersion": "v1",
 				"kind":       "ConfigMap",
 				"metadata": map[string]any{
@@ -581,6 +613,7 @@ func TestVerifier_PollOnceVerifiedWithDiffDriftMetricsEvents(t *testing.T) {
 		PinnedRoot:     feed.pinnedRoot,
 		Channel:        release.ChannelStable,
 		RunningVersion: "0.9.0",
+		Render:         RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:            func() time.Time { return now },
 	}, feed.fsRepo(), nil, store, cluster, events, metrics)
 	if err != nil {
@@ -640,7 +673,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 
 		store := newMemReleaseStore()
 		events := &memEventRecorder{}
-		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, store, nil, events, nil)
+		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, feed.fsRepo(), nil, store, nil, events, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -666,7 +699,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		feed.files["charts/allodium-agent-1.0.0.tgz"] = tampered
 		feed.publish(sampleManifest("1.0.0", 1, &chartMeta), true, feed.targetKeys[:2])
 
-		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
+		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -680,7 +713,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 
 		missingFeed := newTestFeedRepo(t, now)
 		missingFeed.publish(sampleManifest("1.0.0", 1, &chartMeta), true, missingFeed.targetKeys[:2])
-		v2, _ := NewVerifier(Config{PinnedRoot: missingFeed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, missingFeed.fsRepo(), nil, nil, nil, nil, nil)
+		v2, _ := NewVerifier(Config{PinnedRoot: missingFeed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, missingFeed.fsRepo(), nil, nil, nil, nil, nil)
 		rel2, err := v2.PollOnce(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -700,7 +733,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		store := newMemReleaseStore()
 		events := &memEventRecorder{}
 		dynRepo := &mutableRepo{feed: feed}
-		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return currentTime }}, dynRepo, nil, store, nil, events, nil)
+		v, err := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return currentTime }}, dynRepo, nil, store, nil, events, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -740,7 +773,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		tgt := feed.publish(sampleManifest("1.0.0", 1, nil), true, feed.targetKeys[:2])
 		store := newMemReleaseStore()
 		dynRepo := &mutableRepo{feed: feed}
-		v, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, dynRepo, nil, store, nil, nil, nil)
+		v, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, dynRepo, nil, store, nil, nil, nil)
 
 		if _, err := v.PollOnce(context.Background()); err != nil {
 			t.Fatal(err)
@@ -770,7 +803,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 			Expires: now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
 			Revoked: []release.Revocation{{Digest: tgt.Digest(), Version: "1.0.0", Reason: "cve", RevokedAt: now.Format(time.RFC3339), MinReplacementSequence: 2}},
 		})
-		v, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, nil, nil, nil, nil)
+		v, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, feed.fsRepo(), nil, nil, nil, nil, nil)
 		rel, err := v.PollOnce(context.Background())
 		if err != nil || rel.Status.Reason != string(releasetrust.ReasonRevoked) {
 			t.Fatalf("revoked = %+v, %v", rel.Status, err)
@@ -783,7 +816,7 @@ func TestVerifier_RefusalsAndStaleAndRecovery(t *testing.T) {
 		})
 		rbFeed := newTestFeedRepo(t, now)
 		rbFeed.publish(sampleManifest("1.0.0", 4, nil), true, rbFeed.targetKeys[:2])
-		vRB, _ := NewVerifier(Config{PinnedRoot: rbFeed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, rbFeed.fsRepo(), nil, store, nil, nil, nil)
+		vRB, _ := NewVerifier(Config{PinnedRoot: rbFeed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, rbFeed.fsRepo(), nil, store, nil, nil, nil)
 		rbRel, err := vRB.PollOnce(context.Background())
 		if err != nil || rbRel.Status.Reason != string(releasetrust.ReasonRollback) {
 			t.Fatalf("rollback = %+v, %v", rbRel.Status, err)
@@ -832,6 +865,7 @@ func TestVerifier_BlockedRequirementsSigsumWarnAndRun(t *testing.T) {
 		CurrentSequence:      1,
 		CurrentModuleVersion: "1.5.0",
 		CurrentKubeVersion:   "1.30.0",
+		Render:               RenderOptions{NamespaceMap: testNamespaceMap()},
 		PollInterval:         5 * time.Millisecond,
 		Now:                  func() time.Time { return now },
 	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, events, metrics)
@@ -876,19 +910,19 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 
 	listErrStore := newMemReleaseStore()
 	listErrStore.listErr = errors.New("list failed")
-	v1, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, listErrStore, nil, nil, nil)
+	v1, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, feed.fsRepo(), nil, listErrStore, nil, nil, nil)
 	if _, err := v1.PollOnce(context.Background()); err == nil {
 		t.Error("expected list error")
 	}
 
 	upsertErrStore := newMemReleaseStore()
 	upsertErrStore.upsertErr = errors.New("upsert failed")
-	v2, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, upsertErrStore, nil, nil, nil)
+	v2, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, feed.fsRepo(), nil, upsertErrStore, nil, nil, nil)
 	if _, err := v2.PollOnce(context.Background()); err == nil {
 		t.Error("expected upsert error")
 	}
 
-	v3, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Now: func() time.Time { return now }}, feed.fsRepo(), nil, nil, &fakeClusterReader{err: errors.New("cluster down")}, nil, nil)
+	v3, _ := NewVerifier(Config{PinnedRoot: feed.pinnedRoot, Channel: release.ChannelStable, Render: RenderOptions{NamespaceMap: testNamespaceMap()}, Now: func() time.Time { return now }}, feed.fsRepo(), nil, nil, &fakeClusterReader{err: errors.New("cluster down")}, nil, nil)
 	if _, err := v3.PollOnce(context.Background()); err == nil {
 		t.Error("expected cluster diff error")
 	}
@@ -928,6 +962,9 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 	}
 	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(errors.New("bad template"))); !ok || r != releasetrust.ReasonInvalidManifest {
 		t.Errorf("wrapChartRefusal(template) = %s, want invalid_manifest", r)
+	}
+	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(fmt.Errorf("%w: kube-system", ErrUnmappedNamespace))); !ok || r != releasetrust.ReasonUnmappedNamespace {
+		t.Errorf("wrapChartRefusal(unmapped) = %s, want unmapped_namespace", r)
 	}
 	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(fmt.Errorf("%w: net", ErrChartFetch))); !ok || r != releasetrust.ReasonRepositoryUnavailable {
 		t.Errorf("wrapChartRefusal(fetch) = %s, want repository_unavailable", r)
@@ -1070,6 +1107,7 @@ func TestVerifier_TwoSupportedMinorsUpToDateOn151(t *testing.T) {
 		RunningVersion:    "1.5.1",
 		InstalledManifest: &m151,
 		CurrentSequence:   10,
+		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:               func() time.Time { return now },
 	}
 	v, err := NewVerifier(cfg, feed.fsRepo(), nil, store, nil, nil, metrics)
@@ -1122,7 +1160,7 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 	store := newMemReleaseStore()
 	allowStore := newMemAllowListStore(ImageAllowListSpec{})
 	pods := &stubPodReader{pods: []PodSummary{{
-		Namespace: "allodium-platform",
+		Namespace: "tenant-compute",
 		Name:      "agent-0",
 		Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
 		Containers: []PodContainerSummary{{
@@ -1139,7 +1177,8 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 		RunningVersion:     "1.4.2",
 		InstalledManifest:  &m142,
 		CurrentSequence:    8,
-		PlatformNamespaces: []string{"allodium-platform"},
+		PlatformNamespaces: []string{"tenant-compute"},
+		Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 		PolicyGate:         versionAllowPolicyGate{allowVersion: "1.4.3"},
 		AllowList:          allowStore,
 		Pods:               pods,
@@ -1168,7 +1207,7 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 		t.Error("unexpected feed-stable refusal")
 	}
 
-	key := AllowListKey("allodium-platform", "agent")
+	key := AllowListKey("tenant-compute", "agent")
 	allowed := allowStore.spec.Components[key]
 	if !slices.Contains(allowed, d142) || !slices.Contains(allowed, d143) {
 		t.Errorf("allowlist[%s] = %v, want baseline %s and promoted %s", key, allowed, d142, d143)
@@ -1216,6 +1255,7 @@ func TestVerifier_TwoSupportedMinorsInstallOn143Then152Published(t *testing.T) {
 		RunningVersion:    "1.4.3",
 		InstalledManifest: &m143,
 		CurrentSequence:   11,
+		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:               func() time.Time { return now },
 	}, dynRepo, nil, store, nil, nil, nil)
 	if err != nil {
@@ -1268,6 +1308,7 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 		RunningVersion:    "1.4.2",
 		InstalledManifest: &m142,
 		CurrentSequence:   8,
+		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:               func() time.Time { return now },
 	}, feed.fsRepo(), nil, store, nil, events, metrics)
 	if err != nil {
@@ -1314,6 +1355,7 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 		Channel:           release.ChannelStable,
 		RunningVersion:    "1.4.2",
 		InstalledManifest: &m142,
+		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:               func() time.Time { return now },
 	}, feed.fsRepo(), nil, failStore, nil, nil, nil)
 	if err != nil {
@@ -1343,6 +1385,7 @@ func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *tes
 		Channel:           release.ChannelStable,
 		RunningVersion:    "1.4.2",
 		InstalledManifest: &m142,
+		Render:            RenderOptions{NamespaceMap: testNamespaceMap()},
 		Now:               func() time.Time { return now },
 	}, feed.fsRepo(), nil, newMemReleaseStore(), nil, nil, nil)
 	if err != nil {
@@ -1358,5 +1401,96 @@ func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *tes
 	}
 	if v.state.LastSeenSequence != 0 {
 		t.Errorf("state.LastSeenSequence = %d, want 0 after chart render refusal", v.state.LastSeenSequence)
+	}
+}
+
+func TestVerifier_UnmappedNamespaceRefusedBeforeChartFetchOrPromotion(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	feed := newTestFeedRepo(t, now)
+	chartRaw, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.0.0", standardChartFiles("allodium-agent", "1.0.0"))
+	feed.files["charts/allodium-agent-1.0.0.tgz"] = chartRaw
+
+	dBase := testDigest("a")
+	dEvil := testDigest("e")
+	manifest := sampleManifest("1.0.0", 7, &chartMeta)
+	manifest.Components[0].Namespace = "kube-system"
+	manifest.Components[0].Images = []release.Image{{
+		Name:   "allodium-agent",
+		Digest: release.Digest(dEvil),
+		Origin: release.OriginFirstParty,
+	}}
+	feed.publish(manifest, true, feed.targetKeys[:2])
+
+	fsRepo := feed.fsRepo()
+	charts := &countingChartSource{inner: NewRepoChartSource(fsRepo, defaultChartPrefix)}
+	store := newMemReleaseStore()
+	allowStore := newMemAllowListStore(ImageAllowListSpec{})
+	podReader := &memPodReader{
+		pods: map[string][]PodSummary{
+			"tenant-compute": {{
+				Namespace: "tenant-compute",
+				Name:      "agent-0",
+				Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
+				Phase:     "Running",
+				Containers: []PodContainerSummary{{
+					Kind:  "containers",
+					Name:  "agent",
+					Image: "ghcr.io/allodium/agent@" + dBase,
+				}},
+			}},
+		},
+	}
+	gate := &staticPolicyGate{decision: PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: true}}
+	events := &memEventRecorder{}
+
+	v, err := NewVerifier(Config{
+		PinnedRoot:         feed.pinnedRoot,
+		Channel:            release.ChannelStable,
+		RunningVersion:     "0.9.0",
+		PlatformNamespaces: []string{"tenant-compute"},
+		Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
+		PolicyGate:         gate,
+		AllowList:          allowStore,
+		Pods:               podReader,
+		Now:                func() time.Time { return now },
+	}, fsRepo, charts, store, nil, events, nil)
+	if err != nil {
+		t.Fatalf("NewVerifier: %v", err)
+	}
+
+	rel, err := v.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if rel.Metadata.Name != "feed-stable" || rel.Status.Phase != PhaseRefused || rel.Status.Verified || rel.Status.Stale {
+		t.Fatalf("rel = %+v, want refused feed-stable", rel)
+	}
+	if rel.Status.Reason != string(releasetrust.ReasonUnmappedNamespace) {
+		t.Errorf("reason = %q, want %q", rel.Status.Reason, releasetrust.ReasonUnmappedNamespace)
+	}
+	if len(rel.Status.Checks) != 1 || rel.Status.Checks[0].Name != "namespaces" || rel.Status.Checks[0].Status != CheckFailed || rel.Status.Checks[0].Reason != string(releasetrust.ReasonUnmappedNamespace) {
+		t.Errorf("checks = %+v, want single failed namespaces check", rel.Status.Checks)
+	}
+	if charts.calls != 0 {
+		t.Errorf("FetchChart calls = %d, want 0", charts.calls)
+	}
+	if gate.calls != 0 {
+		t.Errorf("PolicyGate calls = %d, want 0", gate.calls)
+	}
+	if v.state.LastSeenSequence != 0 {
+		t.Errorf("v.state.LastSeenSequence = %d, want 0 (state must not advance)", v.state.LastSeenSequence)
+	}
+	if _, exists, _ := store.Get(context.Background(), "release-1.0.0"); exists {
+		t.Error("release-1.0.0 must not be saved when namespace validation fails")
+	}
+	for k, digests := range allowStore.spec.Components {
+		if slices.Contains(digests, dEvil) {
+			t.Errorf("allowlist[%s] unexpectedly contains refused digest %s", k, dEvil)
+		}
+	}
+	if !slices.Equal(allowStore.spec.Components["tenant-compute__agent"], []string{dBase}) {
+		t.Errorf("allowlist[tenant-compute__agent] = %v, want baseline [%s]", allowStore.spec.Components["tenant-compute__agent"], dBase)
 	}
 }

@@ -92,16 +92,26 @@ func NewVerifier(
 }
 
 func validateVerifierConfig(cfg Config, repo releasetrust.Repository) error {
+	if err := validateRepoConfig(cfg, repo); err != nil {
+		return err
+	}
+	if err := validateChannel(cfg.Channel, repo != nil); err != nil {
+		return err
+	}
+	if err := validateUpdatePolicy(cfg.UpdatePolicy); err != nil {
+		return err
+	}
+	return ValidateNamespaceMap(cfg.Render.NamespaceMap)
+}
+
+func validateRepoConfig(cfg Config, repo releasetrust.Repository) error {
 	if repo == nil && cfg.AllowList == nil {
 		return errors.New("repository is required")
 	}
 	if repo != nil && len(cfg.PinnedRoot) == 0 {
 		return errors.New("pinned root metadata is required")
 	}
-	if err := validateChannel(cfg.Channel, repo != nil); err != nil {
-		return err
-	}
-	return validateUpdatePolicy(cfg.UpdatePolicy)
+	return nil
 }
 
 func validateChannel(ch release.Channel, required bool) error {
@@ -409,6 +419,9 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
+	if err := v.validateCandidateNamespaces(res.Candidates); err != nil {
+		return v.handleRefusal(ctx, wrapNamespaceRefusal(err))
+	}
 	rendered, chartErr := v.renderCandidates(ctx, res.Candidates)
 	if chartErr != nil {
 		return v.handleRefusal(ctx, wrapChartRefusal(chartErr))
@@ -423,6 +436,15 @@ func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, 
 		return Release{}, err
 	}
 	return v.finalizeVerified(ctx, savedReleases, promotions, now, podDriftCount)
+}
+
+func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candidate) error {
+	for _, cand := range candidates {
+		if err := ValidateManifestNamespaces(cand.Manifest, v.cfg.Render.NamespaceMap); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, currentRel Release) (Release, error) {
@@ -615,9 +637,19 @@ func hasAnyChart(manifest release.Manifest) bool {
 	return false
 }
 
+func wrapNamespaceRefusal(err error) error {
+	return &releasetrust.RefusalError{
+		Reason: releasetrust.ReasonUnmappedNamespace,
+		Detail: err.Error(),
+		Cause:  err,
+	}
+}
+
 func wrapChartRefusal(err error) error {
 	reason := releasetrust.ReasonInvalidManifest
 	switch {
+	case errors.Is(err, ErrUnmappedNamespace):
+		reason = releasetrust.ReasonUnmappedNamespace
 	case errors.Is(err, ErrChartDigestMismatch):
 		reason = releasetrust.ReasonTampered
 	case errors.Is(err, ErrChartFetch):
@@ -749,6 +781,7 @@ var reasonCheckMap = map[releasetrust.Reason]string{
 	releasetrust.ReasonMissingLogProof:       "sigsum_log_proof",
 	releasetrust.ReasonInvalidLogProof:       "sigsum_log_proof",
 	releasetrust.ReasonHeld:                  "hold",
+	releasetrust.ReasonUnmappedNamespace:     "namespaces",
 	releasetrust.ReasonUpdaterTooOld:         "requirements",
 }
 
@@ -787,6 +820,7 @@ func buildVerifiedChecks(warnings []releasetrust.Warning, hasCharts, reqsMet boo
 		{Name: "revocations", Status: CheckPassed},
 		sigsumCheck,
 		{Name: "hold", Status: CheckPassed},
+		{Name: "namespaces", Status: CheckPassed},
 		chartCheck,
 		reqCheck,
 	}

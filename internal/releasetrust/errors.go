@@ -20,6 +20,7 @@ const (
 	ReasonHeld                   Reason = "held"
 	ReasonUpdaterTooOld          Reason = "updater_too_old"
 	ReasonInvalidManifest        Reason = "invalid_manifest"
+	ReasonUnmappedNamespace      Reason = "unmapped_namespace"
 	ReasonNoRelease              Reason = "no_release"
 	ReasonRepositoryUnavailable  Reason = "repository_unavailable"
 )

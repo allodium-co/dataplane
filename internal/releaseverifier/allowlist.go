@@ -115,17 +115,21 @@ func isValidDigest(raw string) bool {
 	return rawDigestPattern.MatchString(raw)
 }
 
-func MergeManifestDigests(allow map[string][]string, manifest release.Manifest, nsMap map[string]string) {
+func MergeManifestDigests(allow map[string][]string, manifest release.Manifest, nsMap map[string]string) error {
 	if allow == nil {
-		return
+		return nil
+	}
+	if err := ValidateManifestNamespaces(manifest, nsMap); err != nil {
+		return err
 	}
 	for _, comp := range manifest.Components {
-		ns := resolveComponentNamespace(comp.Namespace, nsMap)
-		if ns == "" {
-			continue
+		ns, err := ResolveComponentNamespace(comp.Namespace, nsMap)
+		if err != nil {
+			return fmt.Errorf("component %s: %w", comp.Name, err)
 		}
 		mergeComponentDigests(allow, ns, comp)
 	}
+	return nil
 }
 
 func mergeComponentDigests(allow map[string][]string, namespace string, comp release.Component) {
@@ -376,20 +380,31 @@ func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verif
 	if err != nil {
 		return nil, err
 	}
-	currentSpec, found, err := v.cfg.AllowList.Get(ctx)
+	currentSpec, err := v.getAllowListSpec(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !found {
-		return nil, fmt.Errorf("allowlist %q not found", AllowListObjectName)
+	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, promotions)
+	if err != nil {
+		return nil, err
 	}
-	desiredSpec := v.computeDesiredAllowList(ctx, currentSpec, pods, promotions)
 	if !equalAllowListSpec(currentSpec, desiredSpec) {
 		if err := v.cfg.AllowList.Update(ctx, desiredSpec); err != nil {
 			return nil, err
 		}
 	}
 	return scanPodsAgainstAllowList(pods, desiredSpec), nil
+}
+
+func (v *Verifier) getAllowListSpec(ctx context.Context) (ImageAllowListSpec, error) {
+	currentSpec, found, err := v.cfg.AllowList.Get(ctx)
+	if err != nil {
+		return ImageAllowListSpec{}, err
+	}
+	if !found {
+		return ImageAllowListSpec{}, fmt.Errorf("allowlist %q not found", AllowListObjectName)
+	}
+	return currentSpec, nil
 }
 
 func equalAllowListSpec(a, b ImageAllowListSpec) bool {
@@ -424,32 +439,46 @@ func (v *Verifier) computeDesiredAllowList(
 	current ImageAllowListSpec,
 	pods []PodSummary,
 	promotions []verifiedReleasePromotion,
-) ImageAllowListSpec {
+) (ImageAllowListSpec, error) {
 	baselineVersion := cmp.Or(v.cfg.RunningVersion, "running")
-	allow, completeBaseline := v.buildBaseAllowMap(current, pods, baselineVersion)
+	allow, completeBaseline, err := v.buildBaseAllowMap(current, pods, baselineVersion)
+	if err != nil {
+		return ImageAllowListSpec{}, err
+	}
 	for _, p := range promotions {
-		decision := v.cfg.PolicyGate.Evaluate(
-			ctx,
-			v.cfg.UpdatePolicy,
-			p.manifest,
-			p.digest,
-			p.firstVerifiedAt,
-			p.now,
-		)
-		if decision.Satisfied() {
-			MergeManifestDigests(allow, p.manifest, v.cfg.Render.NamespaceMap)
+		if err := v.mergeVerifiedAllowDigests(ctx, allow, p); err != nil {
+			return ImageAllowListSpec{}, err
 		}
 	}
-	return buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests)
+	return buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests), nil
+}
+
+func (v *Verifier) mergeVerifiedAllowDigests(
+	ctx context.Context,
+	allow map[string][]string,
+	verified verifiedReleasePromotion,
+) error {
+	decision := v.cfg.PolicyGate.Evaluate(
+		ctx,
+		v.cfg.UpdatePolicy,
+		verified.manifest,
+		verified.digest,
+		verified.firstVerifiedAt,
+		verified.now,
+	)
+	if !decision.Satisfied() {
+		return nil
+	}
+	return MergeManifestDigests(allow, verified.manifest, v.cfg.Render.NamespaceMap)
 }
 
 func (v *Verifier) buildBaseAllowMap(
 	current ImageAllowListSpec,
 	pods []PodSummary,
 	baselineVersion string,
-) (map[string][]string, bool) {
+) (map[string][]string, bool, error) {
 	if current.BaselineVersion == baselineVersion {
-		return normalizeComponentDigests(current.Components), true
+		return normalizeComponentDigests(current.Components), true, nil
 	}
 	return captureBaselineAllowMap(pods, v.cfg.InstalledManifest, v.cfg.Render.NamespaceMap)
 }
@@ -458,10 +487,12 @@ func captureBaselineAllowMap(
 	pods []PodSummary,
 	installed *release.Manifest,
 	nsMap map[string]string,
-) (map[string][]string, bool) {
+) (map[string][]string, bool, error) {
 	allow := make(map[string][]string)
 	if installed != nil {
-		MergeManifestDigests(allow, *installed, nsMap)
+		if err := MergeManifestDigests(allow, *installed, nsMap); err != nil {
+			return nil, false, err
+		}
 	}
 	allResolved := true
 	for _, pod := range pods {
@@ -469,7 +500,7 @@ func captureBaselineAllowMap(
 			allResolved = false
 		}
 	}
-	return allow, allResolved
+	return allow, allResolved, nil
 }
 
 func collectPodBaseline(allow map[string][]string, pod PodSummary) bool {

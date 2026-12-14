@@ -380,6 +380,9 @@ func RenderManifest(
 	if source == nil {
 		return nil, errors.New("chart source is required")
 	}
+	if err := ValidateManifestNamespaces(manifest, opts.NamespaceMap); err != nil {
+		return nil, err
+	}
 	var all []RenderedObject
 	for _, comp := range manifest.Components {
 		if comp.Chart == nil {
@@ -401,24 +404,20 @@ func renderManifestComponent(
 	source ChartSource,
 	opts RenderOptions,
 ) ([]RenderedObject, error) {
+	ns, err := ResolveComponentNamespace(comp.Namespace, opts.NamespaceMap)
+	if err != nil {
+		return nil, fmt.Errorf("component %s: %w", comp.Name, err)
+	}
 	raw, err := source.FetchChart(ctx, *comp.Chart)
 	if err != nil {
 		return nil, fmt.Errorf("component %s: %w", comp.Name, err)
 	}
-	ns := resolveComponentNamespace(comp.Namespace, opts.NamespaceMap)
 	vals := mergeMaps(opts.DefaultValues, opts.ComponentValues[comp.Name])
 	objs, err := RenderChartArchive(comp.Name, comp.Name, ns, *comp.Chart, raw, vals, opts.KubeVersion)
 	if err != nil {
 		return nil, fmt.Errorf("component %s: %w", comp.Name, err)
 	}
 	return objs, nil
-}
-
-func resolveComponentNamespace(ns string, nsMap map[string]string) string {
-	if mapped, ok := nsMap[ns]; ok && mapped != "" {
-		return mapped
-	}
-	return ns
 }
 
 func mergeMaps(base, override map[string]any) map[string]any {
