@@ -1762,11 +1762,12 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("revoked 1.5.1 refuses 1.4.3 below min replacement sequence then recovers to 1.5.2", func(t *testing.T) {
+	t.Run("revoked 1.5.1 refuses older-minor 1.4.4 even at min replacement sequence then recovers to 1.5.2", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
 		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
 		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
 		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.4", 12, release.KindSecurity), true)
 
 		repo.writeRevocations(release.RevocationList{
 			Schema:  release.CurrentSchemaVersion,
@@ -1789,10 +1790,10 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 			Now:            func() time.Time { return now },
 		})
 		if reason, _ := ReasonOf(err); reason != ReasonRollback {
-			t.Fatalf("expected ReasonRollback when only 1.4.3 (seq 11 < 12) available, got %v", err)
+			t.Fatalf("expected ReasonRollback when only older-minor 1.4.4 (seq 12) exists for revoked 1.5.1, got %v", err)
 		}
 
-		repo.publish(unitManifest(release.ChannelStable, "1.5.2", 12, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.5.2", 13, release.KindSecurity), true)
 		rec, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
@@ -1804,6 +1805,50 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 		}
 		if rec.SameMinor == nil || rec.SameMinor.Manifest.Version != "1.5.2" || rec.NextMinor != nil {
 			t.Fatalf("expected SameMinor 1.5.2, got same=%+v next=%+v", rec.SameMinor, rec.NextMinor)
+		}
+	})
+
+	t.Run("explicit target path enforces running sequence from feed and detects running revocation", func(t *testing.T) {
+		repo := newUnitRepo(t, now)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
+		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+
+		_, err := Verify(context.Background(), repo.fsRepo(), Request{
+			PinnedRoot:     repo.pinnedRoot,
+			Channel:        release.ChannelStable,
+			RunningVersion: "1.4.3",
+			TargetPath:     t151.Path,
+			Now:            func() time.Time { return now },
+		})
+		if reason, _ := ReasonOf(err); reason != ReasonRollback {
+			t.Fatalf("expected ReasonRollback for explicit 1.5.1 (seq 10) while running 1.4.3 (seq 11), got %v", err)
+		}
+
+		t152 := repo.publish(unitManifest(release.ChannelStable, "1.5.2", 12, release.KindSecurity), true)
+		repo.writeRevocations(release.RevocationList{
+			Schema:  release.CurrentSchemaVersion,
+			Version: 2,
+			Expires: now.Add(30 * 24 * time.Hour).Format(time.RFC3339),
+			Revoked: []release.Revocation{{
+				Digest:                 t151.Digest(),
+				Version:                "1.5.1",
+				Sequence:               10,
+				MinReplacementSequence: 12,
+				Reason:                 "vuln",
+				RevokedAt:              now.Format(time.RFC3339),
+			}},
+		}, repo.rootKeys[:2])
+
+		res, err := Verify(context.Background(), repo.fsRepo(), Request{
+			PinnedRoot:     repo.pinnedRoot,
+			Channel:        release.ChannelStable,
+			RunningVersion: "1.5.1",
+			TargetPath:     t152.Path,
+			Now:            func() time.Time { return now },
+		})
+		if err != nil || res.Manifest.Version != "1.5.2" {
+			t.Fatalf("expected explicit recovery to 1.5.2, got (%+v, %v)", res.Manifest.Version, err)
 		}
 	})
 }

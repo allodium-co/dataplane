@@ -552,7 +552,9 @@ func selectExplicitPlan(
 	if err != nil {
 		return selectionPlan{}, err
 	}
-	revEntry, installedRevoked := detectInstalledRevocation(nil, vreq, revocations)
+	runningTargets := findRunningChannelTarget(targets, vreq)
+	revEntry, installedRevoked := detectInstalledRevocation(runningTargets, vreq, revocations)
+	runningSeq := resolveRunningSequence(runningTargets, vreq)
 	if isExplicitVersionRollback(cand.ver, vreq, installedRevoked) {
 		return selectionPlan{}, refuse(ReasonRollback, fmt.Sprintf("target version %s is older than running version %s", cand.ver, vreq.runningVer), nil)
 	}
@@ -561,8 +563,27 @@ func selectExplicitPlan(
 		candidates:       []targetCandidate{cand},
 		installedRevoked: installedRevoked,
 		revEntry:         revEntry,
-		runningSeq:       vreq.runningSeq,
+		runningSeq:       runningSeq,
 	}, nil
+}
+
+func findRunningChannelTarget(targets map[string]*metadata.TargetFiles, vreq validatedRequest) []targetCandidate {
+	if !vreq.hasRunningVer {
+		return nil
+	}
+	path, err := release.TargetPath(vreq.channel, vreq.runningVer.String())
+	if err != nil {
+		return nil
+	}
+	tf, ok := targets[path]
+	if !ok || tf == nil {
+		return nil
+	}
+	cand, err := parseTUFTarget(path, tf, vreq.runningUpdater)
+	if err != nil {
+		return nil
+	}
+	return []targetCandidate{cand}
 }
 
 func isExplicitVersionRollback(targetVer SemVer, vreq validatedRequest, installedRevoked bool) bool {
@@ -614,7 +635,7 @@ func buildRecoveryPlan(
 	revEntry release.Revocation,
 	runningSeq int64,
 ) (selectionPlan, error) {
-	selected, err := selectRevocationRecovery(candidates, vreq, revocations, revEntry)
+	selected, err := selectRevocationRecovery(candidates, vreq, revocations, revEntry, runningSeq)
 	if err != nil {
 		return selectionPlan{}, err
 	}
@@ -741,22 +762,43 @@ func selectRevocationRecovery(
 	vreq validatedRequest,
 	revocations release.RevocationList,
 	revEntry release.Revocation,
+	runningSeq int64,
 ) ([]targetCandidate, error) {
 	nonRevoked := filterNonRevoked(candidates, revocations)
 	if len(nonRevoked) == 0 {
 		return nil, refuse(ReasonRevoked, "all available releases on channel are revoked", nil)
 	}
-	if vreq.hasRunningVer {
-		floor := max(vreq.minSequence, revEntry.MinReplacementSequence)
-		if buckets := selectTwoMinorBuckets(nonRevoked, vreq.runningVer, func(c targetCandidate) bool {
-			return CompareSemVer(c.ver, vreq.runningVer) >= 0 && c.target.Custom.Sequence >= floor
-		}); len(buckets) > 0 {
-			return buckets, nil
-		}
+	if !vreq.hasRunningVer {
+		best := pickHighestSequence(nonRevoked)
+		best.slot = slotSingle
+		return []targetCandidate{best}, nil
 	}
-	best := pickHighestSequence(nonRevoked)
-	best.slot = slotSingle
-	return []targetCandidate{best}, nil
+	return selectVersionedRevocationRecovery(nonRevoked, vreq, revEntry, runningSeq)
+}
+
+func selectVersionedRevocationRecovery(
+	nonRevoked []targetCandidate,
+	vreq validatedRequest,
+	revEntry release.Revocation,
+	runningSeq int64,
+) ([]targetCandidate, error) {
+	floor := max(vreq.minSequence, revEntry.MinReplacementSequence)
+	if buckets := selectTwoMinorBuckets(nonRevoked, vreq.runningVer, func(c targetCandidate) bool {
+		return CompareSemVer(c.ver, vreq.runningVer) >= 0 && c.target.Custom.Sequence >= floor
+	}); len(buckets) > 0 {
+		return buckets, nil
+	}
+	if allowsSequenceReset(revEntry, runningSeq, vreq.state.LastSeenSequence) {
+		best := pickHighestSequence(nonRevoked)
+		best.slot = slotSingle
+		return []targetCandidate{best}, nil
+	}
+	return nil, refuse(ReasonRollback, fmt.Sprintf("no replacement release >= %s meets minimum sequence %d", vreq.runningVer, floor), nil)
+}
+
+func allowsSequenceReset(revEntry release.Revocation, runningSeq, lastSeenSeq int64) bool {
+	revokedSeq := max(revEntry.Sequence, runningSeq, lastSeenSeq)
+	return revokedSeq > 0 && revEntry.MinReplacementSequence <= revokedSeq
 }
 
 func filterNonRevoked(candidates []targetCandidate, revocations release.RevocationList) []targetCandidate {
