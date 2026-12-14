@@ -3,6 +3,7 @@ package releasecli
 import (
 	"bytes"
 	"cmp"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -62,7 +63,7 @@ func VerifyRepo(opts VerifyOptions) (VerifyResult, error) {
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	activeHolds, err := verifyHoldsIfPresent(opts.RepoDir, &tm.Root.Signed, now)
+	activeHolds, err := verifyHoldsAndIndex(opts.RepoDir, tm, now)
 	if err != nil {
 		return VerifyResult{}, err
 	}
@@ -195,7 +196,79 @@ func verifyRevocations(repoDir string, root *metadata.RootType, now time.Time) (
 	return &rl, nil
 }
 
-func verifyHoldsIfPresent(repoDir string, root *metadata.RootType, now time.Time) ([]Hold, error) {
+func verifyHoldsAndIndex(repoDir string, tm *trustedmetadata.TrustedMetadata, now time.Time) ([]Hold, error) {
+	idx, err := verifyHoldsIndexFile(repoDir, &tm.Snapshot.Signed)
+	if err != nil {
+		return nil, err
+	}
+	activeEntries, err := collectActiveHoldEntries(repoDir, &tm.Root.Signed, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := matchHoldsIndex(idx, activeEntries); err != nil {
+		return nil, err
+	}
+	return extractVerifiedHolds(activeEntries), nil
+}
+
+func verifyHoldsIndexFile(repoDir string, snap *metadata.SnapshotType) (HoldsIndex, error) {
+	meta, wantHash, err := extractHoldsIndexMeta(snap)
+	if err != nil {
+		return HoldsIndex{}, err
+	}
+	raw, err := readAndVerifyHoldsIndexBytes(repoDir, meta, wantHash)
+	if err != nil {
+		return HoldsIndex{}, err
+	}
+	return ParseHoldsIndex(raw)
+}
+
+func extractHoldsIndexMeta(snap *metadata.SnapshotType) (*metadata.MetaFiles, []byte, error) {
+	meta := snap.Meta[HoldsIndexMetaKey]
+	if meta == nil {
+		return nil, nil, fmt.Errorf("%w: snapshot metadata missing %s entry", ErrInvalidHoldsIndex, HoldsIndexMetaKey)
+	}
+	if meta.Version != snap.Version {
+		return nil, nil, fmt.Errorf("%w: %s version %d does not match snapshot version %d", ErrInvalidHoldsIndex, HoldsIndexMetaKey, meta.Version, snap.Version)
+	}
+	if meta.Length <= 0 {
+		return nil, nil, fmt.Errorf("%w: %s length must be positive, got %d", ErrInvalidHoldsIndex, HoldsIndexMetaKey, meta.Length)
+	}
+	wantHash := meta.Hashes["sha256"]
+	if len(wantHash) != sha256.Size {
+		return nil, nil, fmt.Errorf("%w: %s missing valid sha256 hash", ErrInvalidHoldsIndex, HoldsIndexMetaKey)
+	}
+	return meta, wantHash, nil
+}
+
+func readAndVerifyHoldsIndexBytes(repoDir string, meta *metadata.MetaFiles, wantHash []byte) ([]byte, error) {
+	path := holdsIndexPath(repoDir, meta.Version)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%w: read %s: %w", ErrInvalidHoldsIndex, filepath.Base(path), err)
+	}
+	if int64(len(raw)) != meta.Length {
+		return nil, fmt.Errorf("%w: %s length mismatch: got %d, want %d", ErrInvalidHoldsIndex, filepath.Base(path), len(raw), meta.Length)
+	}
+	sum := sha256.Sum256(raw)
+	if !bytes.Equal(sum[:], wantHash) {
+		return nil, fmt.Errorf("%w: %s sha256 mismatch", ErrInvalidHoldsIndex, filepath.Base(path))
+	}
+	return raw, nil
+}
+
+func extractVerifiedHolds(entries []verifiedHoldEntry) []Hold {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]Hold, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, entry.hold)
+	}
+	return out
+}
+
+func collectActiveHoldEntries(repoDir string, root *metadata.RootType, now time.Time) ([]verifiedHoldEntry, error) {
 	entries, err := os.ReadDir(holdsDir(repoDir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -203,43 +276,46 @@ func verifyHoldsIfPresent(repoDir string, root *metadata.RootType, now time.Time
 	if err != nil {
 		return nil, fmt.Errorf("read holds directory: %w", err)
 	}
-	return collectActiveHolds(holdsDir(repoDir), entries, root, now)
+	return collectActiveHoldsFromDir(holdsDir(repoDir), entries, root, now)
 }
 
-func collectActiveHolds(dir string, entries []os.DirEntry, root *metadata.RootType, now time.Time) ([]Hold, error) {
-	var active []Hold
+func collectActiveHoldsFromDir(dir string, entries []os.DirEntry, root *metadata.RootType, now time.Time) ([]verifiedHoldEntry, error) {
+	var active []verifiedHoldEntry
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		h, isActive, err := verifyHoldFile(filepath.Join(dir, entry.Name()), root, now)
+		verified, isActive, err := verifyHoldFile(filepath.Join(dir, entry.Name()), root, now)
 		if err != nil {
 			return nil, fmt.Errorf("hold %s: %w", entry.Name(), err)
 		}
 		if isActive {
-			active = append(active, h)
+			active = append(active, verified)
 		}
 	}
 	return active, nil
 }
 
-func verifyHoldFile(path string, root *metadata.RootType, now time.Time) (Hold, bool, error) {
+func verifyHoldFile(path string, root *metadata.RootType, now time.Time) (verifiedHoldEntry, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return Hold{}, false, err
+		return verifiedHoldEntry{}, false, err
 	}
 	env, err := ParseHoldEnvelope(raw)
 	if err != nil {
-		return Hold{}, false, err
+		return verifiedHoldEntry{}, false, err
 	}
 	wantName := env.Signed.Digest.Hex() + ".json"
 	if filepath.Base(path) != wantName {
-		return Hold{}, false, fmt.Errorf("%w: hold filename %q does not match digest filename %q", ErrInvalidHold, filepath.Base(path), wantName)
+		return verifiedHoldEntry{}, false, fmt.Errorf("%w: hold filename %q does not match digest filename %q", ErrInvalidHold, filepath.Base(path), wantName)
 	}
 	if err := VerifyHoldEnvelope(env, root); err != nil {
-		return Hold{}, false, err
+		return verifiedHoldEntry{}, false, err
 	}
-	return env.Signed, env.Signed.IsActive(now), nil
+	return verifiedHoldEntry{
+		hold:   env.Signed,
+		rawSum: release.DigestBytes(raw),
+	}, env.Signed.IsActive(now), nil
 }
 
 func verifyAllTargets(

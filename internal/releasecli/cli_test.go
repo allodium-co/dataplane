@@ -134,6 +134,15 @@ func TestCLIFullStagingWorkflowAndHardwareRefusal(t *testing.T) {
 		t.Fatalf("hold failed code=%d out=%q err=%q", code, out, errOut)
 	}
 
+	code, _, errOut = runCLIForTest(t, deps, "sign", "snapshot", "--repo", f.repoDir, "--key", f.snapFile)
+	if code != exitOK {
+		t.Fatalf("sign snapshot after hold failed code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runCLIForTest(t, deps, "sign", "timestamp", "--repo", f.repoDir, "--key", f.tsFile)
+	if code != exitOK {
+		t.Fatalf("sign timestamp after hold failed code=%d err=%q", code, errOut)
+	}
+
 	code, out, errOut = runCLIForTest(t, deps, "verify", "--repo", f.repoDir)
 	if code != exitOK || !strings.Contains(out, "HELD (soak check)") {
 		t.Fatalf("verify after hold failed code=%d out=%q err=%q", code, out, errOut)

@@ -165,6 +165,7 @@ func TestEndToEndStagingLifecycleRotationRevocationAndHold(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SignHold: %v", err)
 	}
+	signOnlineRoles(t, f, f.now)
 	vrHeld, err := VerifyRepo(VerifyOptions{RepoDir: f.repoDir, Now: f.now})
 	if err != nil {
 		t.Fatalf("VerifyRepo with hold: %v", err)
