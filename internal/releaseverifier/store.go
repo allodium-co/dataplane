@@ -358,6 +358,11 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
 		},
 		{
+			APIGroups: []string{APIGroup},
+			Resources: []string{ReleaseApprovalResource},
+			Verbs:     []string{"get", "list", "watch"},
+		},
+		{
 			APIGroups: []string{""},
 			Resources: []string{"events"},
 			Verbs:     []string{"create", "patch"},
@@ -367,6 +372,16 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Resources:     []string{ImageAllowListResource},
 			ResourceNames: []string{AllowListObjectName},
 			Verbs:         []string{"get", "update", "patch"},
+		},
+	}
+}
+
+func ApplierUpdaterNamespaceRBACRules() []PolicyRule {
+	return []PolicyRule{
+		{
+			APIGroups: []string{APIGroup},
+			Resources: []string{ReleaseApprovalResource},
+			Verbs:     []string{"get", "list", "watch"},
 		},
 	}
 }

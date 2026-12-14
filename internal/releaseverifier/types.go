@@ -7,6 +7,8 @@ const (
 	APIVersion               = "lakehouse.allodium.dev/v1alpha1"
 	ReleaseKind              = "Release"
 	ReleaseResource          = "releases"
+	ReleaseApprovalKind      = "ReleaseApproval"
+	ReleaseApprovalResource  = "releaseapprovals"
 	CurrentReleaseObjectName = "current"
 	ImageAllowListKind       = "ImageAllowList"
 	ImageAllowListResource   = "imageallowlists"
@@ -88,6 +90,24 @@ type ImageAllowListSpec struct {
 	BaselineVersion string              `json:"baselineVersion,omitempty"`
 	Components      map[string][]string `json:"components,omitempty"`
 	Extra           []string            `json:"extra,omitempty"`
+}
+
+type ReleaseApproval struct {
+	APIVersion string              `json:"apiVersion"`
+	Kind       string              `json:"kind"`
+	Metadata   ObjectMeta          `json:"metadata"`
+	Spec       ReleaseApprovalSpec `json:"spec"`
+}
+
+type ReleaseApprovalList struct {
+	Items []ReleaseApproval `json:"items"`
+}
+
+type ReleaseApprovalSpec struct {
+	Version  string `json:"version"`
+	Digest   string `json:"digest"`
+	SkipSoak bool   `json:"skipSoak,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 type ReleaseStatus struct {
@@ -207,6 +227,10 @@ type FieldDiff struct {
 
 func ReleaseObjectName(version string) string {
 	return prefixedObjectName("release-", version)
+}
+
+func ReleaseApprovalObjectName(version string) string {
+	return prefixedObjectName("approval-", version)
 }
 
 func FeedStatusObjectName(channel string) string {

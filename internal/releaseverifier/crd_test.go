@@ -18,7 +18,14 @@ const (
 	tfCRDPath             = "../../terraform/modules/data-plane/modules/crds/crds/release.yaml"
 	chartAllowListCRDPath = "../../charts/allodium-agent/crds/imageallowlist.yaml"
 	tfAllowListCRDPath    = "../../terraform/modules/data-plane/modules/crds/crds/imageallowlist.yaml"
+	chartApprovalCRDPath  = "../../charts/allodium-agent/crds/releaseapproval.yaml"
+	tfApprovalCRDPath     = "../../terraform/modules/data-plane/modules/crds/crds/releaseapproval.yaml"
 )
+
+type crdValidationRule struct {
+	Rule    string `yaml:"rule"`
+	Message string `yaml:"message"`
+}
 
 type crdSchema struct {
 	Type                 string                `yaml:"type"`
@@ -28,6 +35,7 @@ type crdSchema struct {
 	Properties           map[string]*crdSchema `yaml:"properties"`
 	AdditionalProperties *crdSchema            `yaml:"additionalProperties"`
 	Items                *crdSchema            `yaml:"items"`
+	XValidations         []crdValidationRule   `yaml:"x-kubernetes-validations"`
 }
 
 type crdPrinterColumn struct {
@@ -97,6 +105,11 @@ func loadReleaseCRD(t *testing.T) ([]byte, crdDocument) {
 func loadImageAllowListCRD(t *testing.T) ([]byte, crdDocument) {
 	t.Helper()
 	return loadCRD(t, chartAllowListCRDPath)
+}
+
+func loadReleaseApprovalCRD(t *testing.T) ([]byte, crdDocument) {
+	t.Helper()
+	return loadCRD(t, chartApprovalCRDPath)
 }
 
 func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
@@ -241,6 +254,76 @@ func TestImageAllowListCRDSchemaMatchesGoTypes(t *testing.T) {
 	if extra == nil || extra.Type != "array" || extra.Items == nil ||
 		extra.Items.Type != "string" || extra.Items.Pattern != wantDigestPattern {
 		t.Errorf(".spec.extra schema = %+v, want []string with pattern %q", extra, wantDigestPattern)
+	}
+}
+
+func TestReleaseApprovalCRDByteIdenticalAndMetadata(t *testing.T) {
+	t.Parallel()
+
+	chartBytes, doc := loadReleaseApprovalCRD(t)
+	tfBytes, err := os.ReadFile(tfApprovalCRDPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", tfApprovalCRDPath, err)
+	}
+	if !bytes.Equal(chartBytes, tfBytes) {
+		t.Fatalf("%s and %s are not byte-identical", chartApprovalCRDPath, tfApprovalCRDPath)
+	}
+	if bytes.Contains(chartBytes, []byte("x-kubernetes-preserve-unknown-fields")) {
+		t.Fatal("releaseapproval CRD must not use x-kubernetes-preserve-unknown-fields")
+	}
+
+	if doc.APIVersion != "apiextensions.k8s.io/v1" || doc.Kind != "CustomResourceDefinition" {
+		t.Errorf("GVK = %s %s, want apiextensions.k8s.io/v1 CustomResourceDefinition", doc.APIVersion, doc.Kind)
+	}
+	if doc.Metadata.Name != "releaseapprovals.lakehouse.allodium.dev" {
+		t.Errorf("metadata.name = %q, want releaseapprovals.lakehouse.allodium.dev", doc.Metadata.Name)
+	}
+	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
+		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
+	}
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "1" {
+		t.Errorf("schema-revision = %q, want 1", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	}
+	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
+		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
+	}
+	if doc.Spec.Names.Plural != ReleaseApprovalResource || doc.Spec.Names.Singular != "releaseapproval" || doc.Spec.Names.Kind != ReleaseApprovalKind {
+		t.Errorf("names = %+v", doc.Spec.Names)
+	}
+	if !slices.Equal(doc.Spec.Names.ShortNames, []string{"ra"}) {
+		t.Errorf("shortNames = %v, want [ra]", doc.Spec.Names.ShortNames)
+	}
+
+	v := doc.Spec.Versions[0]
+	if v.Name != "v1alpha1" || !v.Served || !v.Storage {
+		t.Errorf("version = %s served=%v storage=%v", v.Name, v.Served, v.Storage)
+	}
+	if _, ok := v.Subresources["status"]; ok {
+		t.Error("releaseapproval CRD must not declare a status subresource")
+	}
+	wantCols := []crdPrinterColumn{
+		{Name: "Version", Type: "string", JSONPath: ".spec.version"},
+		{Name: "Digest", Type: "string", JSONPath: ".spec.digest"},
+		{Name: "SkipSoak", Type: "boolean", JSONPath: ".spec.skipSoak"},
+		{Name: "Reason", Type: "string", JSONPath: ".spec.reason"},
+		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
+	}
+	if !slices.Equal(v.AdditionalPrinterColumns, wantCols) {
+		t.Errorf("additionalPrinterColumns = %+v, want %+v", v.AdditionalPrinterColumns, wantCols)
+	}
+
+	specSchema := v.Schema.OpenAPIV3Schema.Properties["spec"]
+	if specSchema == nil {
+		t.Fatal("releaseapproval CRD missing .spec schema")
+	}
+	hasImmutableRule := false
+	for _, rule := range specSchema.XValidations {
+		if rule.Rule == "self == oldSelf" && rule.Message != "" {
+			hasImmutableRule = true
+		}
+	}
+	if !hasImmutableRule {
+		t.Errorf(".spec x-kubernetes-validations = %+v, want rule self == oldSelf", specSchema.XValidations)
 	}
 }
 
@@ -400,6 +483,33 @@ func TestReleaseCRDSchemaMatchesGoTypes(t *testing.T) {
 	}
 }
 
+func TestReleaseApprovalCRDSchemaMatchesGoTypes(t *testing.T) {
+	t.Parallel()
+
+	_, doc := loadReleaseApprovalCRD(t)
+	root := doc.Spec.Versions[0].Schema.OpenAPIV3Schema
+
+	specSchema := root.Properties["spec"]
+	if specSchema == nil {
+		t.Fatal("CRD root schema missing spec")
+	}
+	if root.Properties["status"] != nil {
+		t.Fatal("releaseapproval CRD root schema must not declare status")
+	}
+
+	objs := walkObjectSchemas(objectSchema{goType: reflect.TypeFor[ReleaseApprovalSpec](), schema: specSchema, path: ".spec"})
+	var paths []string
+	for _, o := range objs {
+		paths = append(paths, o.path)
+		for _, e := range diffObjectSchema(o) {
+			t.Error(e)
+		}
+	}
+	if !slices.Contains(paths, ".spec") {
+		t.Errorf("schema walk missed .spec; walked %v", paths)
+	}
+}
+
 func assertEnum(t *testing.T, path string, got, want []string) {
 	t.Helper()
 	if !slices.Equal(got, want) {
@@ -447,6 +557,26 @@ func TestReleaseAndFeedObjectNames(t *testing.T) {
 		}
 		if errs := validation.IsDNS1123Subdomain(got); len(errs) > 0 {
 			t.Errorf("FeedStatusObjectName(%q) = %q invalid DNS-1123 subdomain: %v", tc.in, got, errs)
+		}
+	}
+
+	approvalCases := []struct {
+		in   string
+		want string
+	}{
+		{"1.2.0", "approval-1.2.0"},
+		{"v1.2.3-rc.1", "approval-v1.2.3-rc.1"},
+		{"V1.2.3+Build_4/alpha", "approval-v1.2.3-build-4-alpha"},
+		{"", "approval-unknown"},
+		{"---...___", "approval-unknown"},
+	}
+	for _, tc := range approvalCases {
+		got := ReleaseApprovalObjectName(tc.in)
+		if got != tc.want {
+			t.Errorf("ReleaseApprovalObjectName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if errs := validation.IsDNS1123Subdomain(got); len(errs) > 0 {
+			t.Errorf("ReleaseApprovalObjectName(%q) = %q invalid DNS-1123 subdomain: %v", tc.in, got, errs)
 		}
 	}
 
