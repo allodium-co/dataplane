@@ -681,6 +681,30 @@ func TestCLI_InterleavedFlagsAndKubeconfigErrors(t *testing.T) {
 		t.Errorf("flags then -- then flag-like: pos=%v skip=%v err=%v", pos, skip, err)
 	}
 
+	skip = false
+	var kube string
+	fs3 := flag.NewFlagSet("test3", flag.ContinueOnError)
+	fs3.StringVar(&kube, "kubeconfig", "", "")
+	fs3.BoolVar(&skip, "skip-soak", false, "")
+	pos, err = parseInterleavedFlags(fs3, []string{"--kubeconfig", "admin.yaml", "--", "1.2.0", "--skip-soak"})
+	if err != nil || skip || kube != "admin.yaml" || !slices.Equal(pos, []string{"1.2.0", "--skip-soak"}) {
+		t.Errorf("value-flag then -- then positional and flag: pos=%v skip=%v kube=%q err=%v", pos, skip, kube, err)
+	}
+
+	skip = false
+	var reason string
+	fs4 := flag.NewFlagSet("test4", flag.ContinueOnError)
+	fs4.StringVar(&reason, "reason", "", "")
+	fs4.BoolVar(&skip, "skip-soak", false, "")
+	pos, err = parseInterleavedFlags(fs4, []string{"--reason", "--", "1.2.0", "--skip-soak"})
+	if err != nil || !skip || reason != "--" || !slices.Equal(pos, []string{"1.2.0"}) {
+		t.Errorf("value-flag taking -- as value: pos=%v skip=%v reason=%q err=%v", pos, skip, reason, err)
+	}
+
+	if isValueFlag(fs4, "--reason=x") || isValueFlag(fs4, "--unknown") || isValueFlag(fs4, "--skip-soak") || !isValueFlag(fs4, "--reason") {
+		t.Error("unexpected isValueFlag classification")
+	}
+
 	if _, err := buildKubeconfigClient(filepath.Join(t.TempDir(), "missing.yaml"), ""); err == nil {
 		t.Error("expected missing kubeconfig error")
 	}

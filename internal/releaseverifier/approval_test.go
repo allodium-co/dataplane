@@ -422,6 +422,36 @@ func TestApproveRelease(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit zero soak overrides default 72h", func(t *testing.T) {
+		t.Parallel()
+		releases := &stubReleaseStore{items: map[string]Release{
+			"release-1.2.0": {
+				Metadata: ObjectMeta{Name: "release-1.2.0"},
+				Status: ReleaseStatus{
+					Phase:           PhaseAvailable,
+					Verified:        true,
+					Version:         "1.2.0",
+					Digest:          digestA,
+					FirstVerifiedAt: firstVerified,
+				},
+			},
+		}}
+		approvals := &stubApprovalStore{}
+
+		res, err := ApproveRelease(context.Background(), releases, approvals, ApproveOptions{
+			Version: "1.2.0",
+			Soak:    0,
+			SoakSet: true,
+			Now:     func() time.Time { return fixedNow },
+		})
+		if err != nil {
+			t.Fatalf("ApproveRelease with explicit 0s soak: %v", err)
+		}
+		if !res.SoakKnown || res.SoakRemaining != 0 || res.SoakEndsAt != firstVerified {
+			t.Errorf("soak = (%v, %v, %q), want (0s, true, %q)", res.SoakRemaining, res.SoakKnown, res.SoakEndsAt, firstVerified)
+		}
+	})
+
 	t.Run("skip-soak creates companion approval when standard approval exists for same digest", func(t *testing.T) {
 		t.Parallel()
 		releases := &stubReleaseStore{items: map[string]Release{

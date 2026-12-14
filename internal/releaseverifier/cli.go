@@ -625,13 +625,37 @@ func parseInterleavedFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		if len(remaining) == 0 {
 			break
 		}
-		if isFlagArg(remaining[0]) {
+		if terminatedByDoubleDash(fs, rest, remaining) {
 			return append(positionals, remaining...), nil
 		}
 		positionals = append(positionals, remaining[0])
 		rest = remaining[1:]
 	}
 	return positionals, nil
+}
+
+type boolFlag interface {
+	IsBoolFlag() bool
+}
+
+func terminatedByDoubleDash(fs *flag.FlagSet, rest, remaining []string) bool {
+	consumed := len(rest) - len(remaining)
+	if consumed == 0 || rest[consumed-1] != "--" {
+		return false
+	}
+	return consumed < 2 || !isValueFlag(fs, rest[consumed-2])
+}
+
+func isValueFlag(fs *flag.FlagSet, arg string) bool {
+	if !isFlagArg(arg) || strings.Contains(arg, "=") {
+		return false
+	}
+	f := fs.Lookup(strings.TrimLeft(arg, "-"))
+	if f == nil {
+		return false
+	}
+	bf, ok := f.Value.(boolFlag)
+	return !ok || !bf.IsBoolFlag()
 }
 
 func isFlagArg(arg string) bool {
@@ -653,6 +677,7 @@ func executeApprove(ctx context.Context, f approveFlags, getenv func(string) str
 			SkipSoak: f.skipSoak,
 			Reason:   f.reason,
 			Soak:     f.soak,
+			SoakSet:  true,
 		},
 	)
 	if err != nil {

@@ -152,6 +152,7 @@ type ApproveOptions struct {
 	SkipSoak bool
 	Reason   string
 	Soak     time.Duration
+	SoakSet  bool
 	Now      func() time.Time
 }
 
@@ -206,7 +207,7 @@ func normalizeApproveOptions(opts ApproveOptions) (ApproveOptions, error) {
 	if opts.Soak < 0 {
 		return ApproveOptions{}, errors.New("soak duration must be non-negative")
 	}
-	if opts.Soak == 0 {
+	if !opts.SoakSet && opts.Soak == 0 {
 		opts.Soak = DefaultApprovalSoak
 	}
 	if opts.Now == nil {
