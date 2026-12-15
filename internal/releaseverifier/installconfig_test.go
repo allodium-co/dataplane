@@ -213,7 +213,7 @@ func TestVerifier_InstallConfigLivePollAndSchemaBlock(t *testing.T) {
 
 func TestCLI_RenderAndDiffWithInstallConfig(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	feed := newTestFeedRepo(t, now)
 	chartRaw, chartMeta := buildTestChartArchive(t, "allodium-dataplane-compute", "1.0.0", installAwareChartFiles("allodium-dataplane-compute", "1.0.0"))
 	feed.files["charts/allodium-dataplane-compute-1.0.0.tgz"] = chartRaw
@@ -363,7 +363,7 @@ func TestCLI_RenderAndDiffWithInstallConfig(t *testing.T) {
 
 func TestCLI_DaemonInstallConfigDefaultAndFailClosed(t *testing.T) {
 	t.Parallel()
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Second)
 	feed := newTestFeedRepo(t, now)
 	chartRaw, chartMeta := buildTestChartArchive(t, "allodium-dataplane-compute", "1.0.0", installAwareChartFiles("allodium-dataplane-compute", "1.0.0"))
 	feed.files["charts/allodium-dataplane-compute-1.0.0.tgz"] = chartRaw
