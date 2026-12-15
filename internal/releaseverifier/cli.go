@@ -505,6 +505,7 @@ func wireDaemonAllowList(
 	if allowListName != "" {
 		cfg.AllowList = NewK8sAllowListStore(k8sClient, namespace, allowListName)
 		cfg.Pods = NewK8sPodReader(k8sClient)
+		cfg.Installed = NewK8sInstalledReleaseReader(k8sClient, namespace)
 	}
 }
 

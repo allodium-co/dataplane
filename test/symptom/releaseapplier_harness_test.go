@@ -643,6 +643,7 @@ func (h *applierHarness) verifierPoll() {
 			PolicyGate:         h.gate,
 			AllowList:          releaseverifier.NewK8sAllowListStore(h.verifierClient, h.updaterNS, releaseverifier.AllowListObjectName),
 			Pods:               releaseverifier.NewK8sPodReader(h.verifierClient),
+			Installed:          releaseverifier.NewK8sInstalledReleaseReader(h.verifierClient, h.updaterNS),
 			Now:                h.clock.Now,
 		},
 		h.httpRepo,

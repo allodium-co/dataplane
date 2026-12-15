@@ -60,7 +60,10 @@ func (s *session) runStep(ctx context.Context, plan plannedRelease, step release
 			return s.componentProgress(ctx, plan.objects, step.Component)
 		})
 	case release.StepJob:
-		job, _ := findJob(plan.objects, step.Component, step.Job)
+		job, rendered := findJob(plan.objects, step.Component, step.Job)
+		if !rendered {
+			return nil
+		}
 		return s.waitUntil(ctx, step, func(ctx context.Context) (waitProgress, error) {
 			return s.jobProgress(ctx, job)
 		})

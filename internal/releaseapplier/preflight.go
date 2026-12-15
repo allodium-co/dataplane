@@ -51,7 +51,7 @@ func (s *session) preflight(ctx context.Context, plan plannedRelease) error {
 	if err := s.checkObjects(plan); err != nil {
 		return err
 	}
-	if err := checkStepCoverage(plan.manifest.Steps, plan.objects); err != nil {
+	if err := checkStepCoverage(plan.manifest, plan.objects); err != nil {
 		return err
 	}
 	if err := s.checkImages(ctx, plan); err != nil {
@@ -116,10 +116,10 @@ type componentJob struct {
 	job       string
 }
 
-func checkStepCoverage(steps []release.Step, objects []releaseverifier.RenderedObject) error {
+func checkStepCoverage(manifest release.Manifest, objects []releaseverifier.RenderedObject) error {
 	jobSteps := make(map[componentJob]int)
 	applied := make(map[string]bool)
-	for _, step := range steps {
+	for _, step := range manifest.Steps {
 		switch step.Kind {
 		case release.StepJob:
 			jobSteps[componentJob{component: step.Component, job: step.Job}]++
@@ -130,7 +130,7 @@ func checkStepCoverage(steps []release.Step, objects []releaseverifier.RenderedO
 	if err := checkRenderedCovered(objects, jobSteps, applied); err != nil {
 		return err
 	}
-	return checkJobStepsRendered(steps, objects)
+	return checkMigrationsRendered(manifest.Migrations, objects)
 }
 
 func checkRenderedCovered(objects []releaseverifier.RenderedObject, jobSteps map[componentJob]int, applied map[string]bool) error {
@@ -148,13 +148,10 @@ func checkRenderedCovered(objects []releaseverifier.RenderedObject, jobSteps map
 	return nil
 }
 
-func checkJobStepsRendered(steps []release.Step, objects []releaseverifier.RenderedObject) error {
-	for _, step := range steps {
-		if step.Kind != release.StepJob {
-			continue
-		}
-		if _, found := findJob(objects, step.Component, step.Job); !found {
-			return blocked(ReasonObjectRefused, "step %s names Job %s, which component %s does not render", step.Name, step.Job, step.Component)
+func checkMigrationsRendered(migrations []release.Migration, objects []releaseverifier.RenderedObject) error {
+	for _, migration := range migrations {
+		if _, found := findJob(objects, migration.Component, migration.Job); !found {
+			return blocked(ReasonObjectRefused, "migration %s names Job %s, which component %s does not render", migration.ID, migration.Job, migration.Component)
 		}
 	}
 	return nil

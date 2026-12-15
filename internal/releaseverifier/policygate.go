@@ -401,9 +401,9 @@ func (g *U2PolicyGate) evaluateAutomatic(
 }
 
 type InstalledRelease struct {
-	Version  string
-	Sequence int64
-	Digest   release.Digest
+	Version  string         `json:"version"`
+	Sequence int64          `json:"sequence"`
+	Digest   release.Digest `json:"digest"`
 }
 
 func ReleaseNeedsApproval(policy UpdatePolicy, _ *InstalledRelease, candidate release.Manifest) bool {

@@ -8,8 +8,8 @@ import (
 
 const (
 	PlatformStateKind       = "PlatformState"
-	PlatformStateResource   = "platformstates"
-	PlatformStateObjectName = "platform"
+	PlatformStateResource   = releaseverifier.PlatformStateResource
+	PlatformStateObjectName = releaseverifier.PlatformStateObjectName
 	RetryAnnotation         = "lakehouse.allodium.dev/retry"
 )
 

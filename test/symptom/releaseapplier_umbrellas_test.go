@@ -1,6 +1,7 @@
 package symptom
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -226,7 +227,8 @@ func (h *applierHarness) shippedSteps(m release.Manifest) ([]release.Step, []rel
 	}
 	for i := range steps {
 		if steps[i].Job != "" {
-			steps[i].Job = renderedName[steps[i].Component+"/"+jobVersionSuffix.ReplaceAllString(steps[i].Job, "")]
+			base := jobVersionSuffix.ReplaceAllString(steps[i].Job, "")
+			steps[i].Job = cmp.Or(renderedName[steps[i].Component+"/"+base], base+"-"+strings.ReplaceAll(m.Version, ".", "-"))
 		}
 	}
 	for i := range migrations {
@@ -289,4 +291,20 @@ func TestApplierInstallsTheShippedUmbrellasUnderTheAdmissionFences(t *testing.T)
 		t.Errorf("drift after the install = %+v, want none", status.Drift)
 	}
 	h.wantPlatform(live)
+}
+
+func TestApplierInstallsTheShippedUmbrellasWithTheCustomersOwnSigningKey(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.facts.Issuer.SigningKey.ExistingSecret = "customer-signing-key"
+	upsertInstallConfigMap(t, h.updaterNS, h.facts, false)
+	digest := h.publishShippedUmbrellas("1.3.0", 20)
+	h.verifierPoll()
+	h.approve("1.3.0", digest, "")
+	h.wantApplied("1.3.0")
+	for object := range h.platform() {
+		if strings.Contains(object, "signing-key-init") {
+			t.Errorf("%s exists although the customer brings the signing key", object)
+		}
+	}
 }

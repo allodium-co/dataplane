@@ -27,6 +27,7 @@ type Config struct {
 	RunningUpdater       int
 	RunningVersion       string
 	InstalledManifest    *release.Manifest
+	Installed            InstalledReleaseReader
 	PreviousManifest     *release.Manifest
 	CurrentCRDRevision   int
 	CurrentModuleVersion string
@@ -296,7 +297,7 @@ func (v *Verifier) reconcileCurrentState(ctx context.Context) (Release, int, err
 	if !v.allowListEnabled() {
 		return Release{}, 0, nil
 	}
-	podDrifts, err := v.syncAllowListAndDrift(ctx, nil)
+	podDrifts, err := v.syncAllowListAndDrift(ctx, v.installedPromotions(ctx))
 	if err != nil {
 		return Release{}, 0, err
 	}

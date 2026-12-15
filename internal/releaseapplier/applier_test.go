@@ -194,8 +194,9 @@ func TestUnclearInputsBlockWithoutWriting(t *testing.T) {
 		{"Job with two steps", publish(withManifest(func(m *release.Manifest) {
 			m.Steps = append(m.Steps, release.Step{Name: "again", Kind: release.StepJob, Component: "app", Job: "migrate"})
 		})), ReasonObjectRefused, "named by 2 job steps"},
-		{"step names an unknown Job", publish(withManifest(func(m *release.Manifest) {
+		{"migration names an unknown Job", publish(withManifest(func(m *release.Manifest) {
 			m.Steps = append(m.Steps, release.Step{Name: "other", Kind: release.StepJob, Component: "app", Job: "other"})
+			m.Migrations = []release.Migration{{ID: "0001-other", Component: "app", Job: "other", Class: release.MigrationExpand}}
 		})), ReasonObjectRefused, "does not render"},
 		{"component without an apply step", publish(dropStep(0)), ReasonObjectRefused, "no apply step"},
 		{"image not in the allow-list", func(h *harness) { h.publish("1.0.0", 1); h.allowImages(otherDigest) }, ReasonImageNotAllowed, "tenant-compute__"},

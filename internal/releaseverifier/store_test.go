@@ -773,8 +773,8 @@ func TestRBACRulesInvariants(t *testing.T) {
 	wantReadOnlyApprovalVerbs := []string{"get", "list", "watch"}
 
 	updaterRules := UpdaterNamespaceRBACRules()
-	if len(updaterRules) != 5 {
-		t.Fatalf("UpdaterNamespaceRBACRules len = %d, want 5", len(updaterRules))
+	if len(updaterRules) != 6 {
+		t.Fatalf("UpdaterNamespaceRBACRules len = %d, want 6", len(updaterRules))
 	}
 	if !slices.Equal(updaterRules[0].APIGroups, []string{APIGroup}) ||
 		!slices.Equal(updaterRules[0].Resources, []string{"releases", "releases/status"}) ||
@@ -802,16 +802,22 @@ func TestRBACRulesInvariants(t *testing.T) {
 		!slices.Equal(updaterRules[3].Verbs, []string{"get", "update", "patch"}) {
 		t.Errorf("unexpected allowlist RBAC rule: %+v", updaterRules[3])
 	}
-	if !slices.Equal(updaterRules[4].APIGroups, []string{""}) ||
-		!slices.Equal(updaterRules[4].Resources, []string{"configmaps"}) ||
-		!slices.Equal(updaterRules[4].ResourceNames, []string{"install-config"}) ||
-		!slices.Equal(updaterRules[4].Verbs, []string{"get"}) {
-		t.Errorf("unexpected install-config RBAC rule: %+v", updaterRules[4])
+	if !slices.Equal(updaterRules[5].APIGroups, []string{""}) ||
+		!slices.Equal(updaterRules[5].Resources, []string{"configmaps"}) ||
+		!slices.Equal(updaterRules[5].ResourceNames, []string{"install-config"}) ||
+		!slices.Equal(updaterRules[5].Verbs, []string{"get"}) {
+		t.Errorf("unexpected install-config RBAC rule: %+v", updaterRules[5])
 	}
-	for _, verb := range updaterRules[4].Verbs {
+	for _, verb := range updaterRules[5].Verbs {
 		if slices.Contains(forbiddenVerbs, verb) {
 			t.Errorf("updater install-config rule contains forbidden verb %q", verb)
 		}
+	}
+	if !slices.Equal(updaterRules[4].APIGroups, []string{APIGroup}) ||
+		!slices.Equal(updaterRules[4].Resources, []string{PlatformStateResource}) ||
+		!slices.Equal(updaterRules[4].ResourceNames, []string{PlatformStateObjectName}) ||
+		!slices.Equal(updaterRules[4].Verbs, []string{"get"}) {
+		t.Errorf("unexpected platform state RBAC rule: %+v", updaterRules[4])
 	}
 
 	applierRules := ApplierUpdaterNamespaceRBACRules()

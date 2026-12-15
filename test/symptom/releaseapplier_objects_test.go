@@ -222,6 +222,22 @@ func TestChangedFactsReachTheInstalledRelease(t *testing.T) {
 		h.wantRefused(string(releasetrust.ReasonRevoked))
 		h.wantPlatform(before)
 	})
+	t.Run("with a workload only the new facts switch on", func(t *testing.T) {
+		t.Parallel()
+		h := newApplierHarness(t)
+		h.offer("1.0.0", 1, func(r *testRelease) {
+			r.templates["rotate"] = `{{- if eq .Values.install.domain "rotating.acme.internal" }}` + "\n" + deploymentYAML("rotate", appImage(appDigest)) + "{{- end }}\n"
+		})
+		h.wantApplied("1.0.0")
+		h.gate = releaseverifier.U1PolicyGate{}
+		h.publish("1.0.1", 2)
+		h.verifierPoll()
+		h.changeDomain("rotating.acme.internal")
+		h.wantRefused(releaseapplier.ReasonImageNotAllowed)
+		h.verifierPoll()
+		h.wantApplied("1.0.0")
+		h.get(deploymentResource, h.computeNS, "rotate")
+	})
 	t.Run("while the next release is blocked", func(t *testing.T) {
 		t.Parallel()
 		h := newApplierHarness(t)
