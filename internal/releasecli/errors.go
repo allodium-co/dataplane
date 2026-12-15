@@ -4,6 +4,7 @@ import "errors"
 
 var (
 	ErrHardwareSignerRequired = errors.New("signing requires a hardware token (PIV); software keys are refused unless the root is marked dev or staging")
+	ErrRepositoryInitialized  = errors.New("repository is already initialized; change its root with root rotate, or initialize an empty directory")
 	ErrEnvironmentLoosened    = errors.New("a root environment can only be tightened (dev to staging to production)")
 	ErrUnauthorizedKey        = errors.New("signing key is not authorized for this role")
 	ErrInvalidThreshold       = errors.New("invalid role threshold")

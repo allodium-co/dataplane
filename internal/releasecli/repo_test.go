@@ -352,3 +352,24 @@ func TestInitRootThresholdAndKeyReuseGuards(t *testing.T) {
 		t.Fatalf("expected ErrKeyReuseAcrossRoles, got %v", err)
 	}
 }
+
+func TestInitRootRefusesARepositoryItCannotInspect(t *testing.T) {
+	t.Run("metadata is not a directory", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoDir, "metadata"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := requireUninitialized(repoDir); err == nil {
+			t.Fatal("accepted a repository whose metadata cannot be listed")
+		}
+	})
+	t.Run("revocations.json is a dangling link", func(t *testing.T) {
+		repoDir := t.TempDir()
+		if err := os.Symlink(filepath.Join(repoDir, "absent"), revocationsPath(repoDir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := requireUninitialized(repoDir); !errors.Is(err, ErrRepositoryInitialized) {
+			t.Fatalf("got %v, want %v", err, ErrRepositoryInitialized)
+		}
+	})
+}

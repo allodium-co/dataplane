@@ -143,6 +143,9 @@ type HoldResult struct {
 }
 
 func InitRoot(opts RootInitOptions) (RootInitResult, error) {
+	if err := requireUninitialized(opts.RepoDir); err != nil {
+		return RootInitResult{}, err
+	}
 	if err := validateInitThresholds(opts); err != nil {
 		return RootInitResult{}, err
 	}
@@ -161,6 +164,30 @@ func InitRoot(opts RootInitOptions) (RootInitResult, error) {
 		return RootInitResult{}, err
 	}
 	return res, nil
+}
+
+func requireUninitialized(repoDir string) error {
+	entries, err := os.ReadDir(metadataDir(repoDir))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() == "root.json" || strings.HasSuffix(entry.Name(), ".root.json") {
+			return fmt.Errorf("%w: found %s", ErrRepositoryInitialized, filepath.Join(metadataDir(repoDir), entry.Name()))
+		}
+	}
+	return requireNoRevocations(repoDir)
+}
+
+func requireNoRevocations(repoDir string) error {
+	_, err := os.Lstat(revocationsPath(repoDir))
+	if err == nil {
+		return fmt.Errorf("%w: found %s", ErrRepositoryInitialized, revocationsPath(repoDir))
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func writeInitialRevocations(repoDir string, root *metadata.RootType, signers []Signer, now time.Time) error {
