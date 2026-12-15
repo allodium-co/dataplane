@@ -396,7 +396,7 @@ func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verif
 	if err != nil {
 		return nil, err
 	}
-	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, promotions)
+	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, slices.Concat(v.installed, promotions))
 	if err != nil {
 		return nil, err
 	}

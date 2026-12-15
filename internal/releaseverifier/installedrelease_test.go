@@ -77,7 +77,13 @@ func TestInstalledReleaseStaysInTheAllowList(t *testing.T) {
 		arrange func(s setup)
 		want    bool
 	}{
-		"verified":       {func(setup) {}, true},
+		"verified": {func(setup) {}, true},
+		"unresolved pod": {func(s setup) {
+			s.cfg.Pods = &memPodReader{pods: map[string][]PodSummary{"tenant-compute": {{
+				Namespace: "tenant-compute", Name: "pending", Phase: "Pending",
+				Containers: []PodContainerSummary{{Kind: "containers", Name: "tool", Image: "example.com/tool:latest"}},
+			}}}}
+		}, true},
 		"not installed":  {func(s setup) { s.reader.found = false }, false},
 		"unreadable":     {func(s setup) { s.reader.err = errors.New("unreachable") }, false},
 		"held":           {func(s setup) { s.feed.writeHold(s.reader.installed.Digest, "halt") }, false},

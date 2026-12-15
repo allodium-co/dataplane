@@ -58,6 +58,8 @@ type Config struct {
 }
 
 type Verifier struct {
+	installed []verifiedReleasePromotion
+
 	cfg     Config
 	repo    releasetrust.Repository
 	charts  ChartSource
@@ -297,7 +299,8 @@ func (v *Verifier) reconcileCurrentState(ctx context.Context) (Release, int, err
 	if !v.allowListEnabled() {
 		return Release{}, 0, nil
 	}
-	podDrifts, err := v.syncAllowListAndDrift(ctx, v.installedPromotions(ctx))
+	v.installed = v.installedPromotions(ctx)
+	podDrifts, err := v.syncAllowListAndDrift(ctx, nil)
 	if err != nil {
 		return Release{}, 0, err
 	}

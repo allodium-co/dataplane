@@ -231,6 +231,7 @@ func TestChangedFactsReachTheInstalledRelease(t *testing.T) {
 		h.wantApplied("1.0.0")
 		h.gate = releaseverifier.U1PolicyGate{}
 		h.publish("1.0.1", 2)
+		createEnvtestPod(t, h.computeNS, "pending", "tool", "tool", "example.com/tool:latest")
 		h.verifierPoll()
 		h.changeDomain("rotating.acme.internal")
 		h.wantRefused(releaseapplier.ReasonImageNotAllowed)
