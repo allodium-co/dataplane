@@ -21,8 +21,8 @@ func runCLIForTest(t *testing.T, deps CLIDeps, args ...string) (int, string, str
 	return code, out.String(), errBuf.String()
 }
 
-func TestCLIFullStagingWorkflowAndHardwareRefusal(t *testing.T) {
-	f := newStagingFixture(t)
+func TestCLIFullProductionWorkflowAndHardwareRefusal(t *testing.T) {
+	f := newProductionFixture(t)
 	tmp := t.TempDir()
 	polFile, pubFile, privFile := f.sigsumLog.writeFiles(t, tmp)
 

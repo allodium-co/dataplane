@@ -9,14 +9,19 @@ repository and submits every release manifest checksum to Sigsum.
   offline spare `R3` held in escrow. Root keys never sit on a workstation disk
   and are never reused as targets or online keys.
 - **Targets role (2-of-3 human hardware tokens):** `T1`, `T2`, and a sealed
-  offline spare `T3`. **No CI key counts toward the threshold.** `allodium-release`
-  unconditionally refuses to sign `targets` with any non-hardware key (software
-  PEM keys are rejected with an error). CI provenance and SBOM digests are shown
-  to the human signer in `allodium-release diff` as evidence to check before
-  touching their YubiKey.
+  offline spare `T3`. **No CI key counts toward the threshold.** CI provenance
+  and SBOM digests are shown to the human signer in `allodium-release diff` as
+  evidence to check before touching their YubiKey.
 - **Online roles (`snapshot`, `timestamp`, 1-of-1):** re-signed frequently to
-  bound metadata freshness. In staging, software keys may sign `snapshot` and
-  `timestamp`; production online keys live in the dedicated key service.
+  bound metadata freshness. Production online keys live in the dedicated key
+  service.
+- **Software keys only under a dev or staging root:** the root metadata names
+  its environment in `x-allodium-environment` (`production`, `staging`, or
+  `dev`). Under a `staging` or `dev` root, software PEM keys may sign every
+  role, `targets` included. Under any other root, `allodium-release` refuses
+  software keys for every role, holds and revocations included, and writes
+  nothing. A root with no marker, or an invalid one, counts as production. No
+  flag or environment variable overrides this.
 - **Holds (1-of-N):** any single authorized `root` or `targets` key may sign a
   hold on a manifest digest to delay rollout during its soak window. A hold can
   only delay, never approve or ship a release.
@@ -86,6 +91,7 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
    ```bash
    allodium-release root init \
      --repo ./staging-repo \
+     --environment staging \
      --root-key pub:r1.pub.pem --root-key pub:r2.pub.pem --root-key pub:r3.pub.pem \
      --targets-key pub:t1.pub.pem --targets-key pub:t2.pub.pem --targets-key pub:t3.pub.pem \
      --snapshot-key pub:snap.pub.pem \
@@ -94,6 +100,9 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
      --sigsum-policy ./sigsum.policy \
      --sigsum-submit-key ./sigsum-submit.pub
    ```
+
+   `--environment` defaults to `production`, under which the software online
+   keys of step 8 are refused.
 
    `root init` writes `metadata/1.root.json` and an initial empty
    `revocations.json` (version 1). Both root holders confirm the printed
@@ -177,6 +186,19 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
   allodium-release sign root --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
   ```
 
+- **Root environment:** mark a root that has no environment yet, or tighten a
+  marked one (`dev` to `staging` to `production`), then sign the new root as
+  above. A marked root is never loosened; start a new repository instead.
+
+  ```bash
+  allodium-release root rotate --repo ./staging-repo --environment staging
+  ```
+
+  The new root's own environment decides which keys may sign it. To tighten a
+  repository with software keys to `production`, first rotate in hardware keys
+  for every role under the current environment, then rotate the environment and
+  sign the new root with the hardware root keys.
+
 - **Release revocation (root-signed `revocations.json` using `contract/release.RevocationList`):**
 
   ```bash
@@ -200,6 +222,36 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
     --reason "investigating regression in early ring" \
     --key "piv:serial=<T1_SERIAL>,slot=9c"
   ```
+
+## Dev releases
+
+`make up-tenant` publishes the charts and images it deploys as a signed release
+on channel `dev`, version `0.0.0-dev.<unix seconds>`, and succeeds only when
+the tenant's release verifier reports it verified and available. Terraform
+still installs the charts; the dev release exercises the signing and
+verification path beside them. `make dev-release TENANT=<name>` publishes
+without deploying. `scripts/dev-release.sh` does the work.
+
+- **One root per local stack.** The first publish for a kind cluster generates
+  its keys and a root that only that stack's tenants pin. Root and targets are
+  2-of-2, with one online key. They are software keys on a developer's disk,
+  which `allodium-release` accepts only because the root is marked `dev`: under
+  any root not marked `dev` or `staging` it refuses them.
+- **Never in Sigsum.** The log is public and permanent, so the root is in mode
+  `warn` and holds no submitter key. The verifier reports `missing_log_proof`
+  as a warning on every dev release.
+- **State** is in `${XDG_STATE_HOME:-~/.local/state}/allodium`:
+  `dev-release/<kube context>/` holds the keys and the root, and
+  `dev-feed/<kube context>/<tenant>/` each tenant's feed, which the container
+  `allodium-dev-feed` serves to the cluster. `make down-tenant` deletes the
+  tenant's feed and keeps the root and keys.
+- **Starting over:** deleting `dev-release/<kube context>/` makes the next
+  publish create a new root. It resets the rollback floor for that stack only,
+  since no other stack trusts it. Run `make up-tenant` for each of its tenants
+  afterwards, which installs the new root.
+- **`RELEASE_FEED=staging`** on `make up-tenant` publishes nothing and points
+  the verifier at the public staging feed. The default is `dev`, or `staging`
+  when `KUBE_CONTEXT` is not a kind cluster.
 
 ## Repository Layout
 

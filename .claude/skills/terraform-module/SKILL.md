@@ -16,7 +16,9 @@ description: The customer-facing Terraform module (terraform/modules/data-plane)
 
 The module installs OCI charts (`chart_registry` + `chart_version`), not the
 local `charts/` tree. `make up-tenant` first pushes the working tree's charts
-to a local registry (`make push-local-charts`). A chart change reaches a
+to a local registry (`make push-local-charts`), and passes the local images by
+digest and a signed dev release's feed and root through the harness's
+variables (`scripts/up-tenant.sh`). A chart change reaches a
 Terraform user only after a release, so the module and the charts share one
 version (see `release-pipeline`).
 

@@ -35,6 +35,7 @@ func initMinorLineFixture(t *testing.T) *stagingFixture {
 		TimestampKeys:      []*metadata.Key{tsKey},
 		TimestampThreshold: 1,
 		Sigsum:             &sigsumCfg,
+		Environment:        releasetrust.RootEnvironmentStaging,
 		Signers:            rootSigners,
 		Now:                f.now,
 	})

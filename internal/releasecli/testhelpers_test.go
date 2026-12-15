@@ -369,6 +369,16 @@ type stagingFixture struct {
 	now        time.Time
 }
 
+func newProductionFixture(t *testing.T) *stagingFixture {
+	t.Helper()
+	f := newStagingFixture(t)
+	f.pivBackend.add("Yubico YubiKey S1", newFakePIVCard(t, 30001, "123456"))
+	f.pivBackend.add("Yubico YubiKey TS1", newFakePIVCard(t, 30002, "123456"))
+	f.snapFile = "piv:serial=30001,slot=9c,pin=123456"
+	f.tsFile = "piv:serial=30002,slot=9c,pin=123456"
+	return f
+}
+
 func newStagingFixture(t *testing.T) *stagingFixture {
 	t.Helper()
 	dir := t.TempDir()

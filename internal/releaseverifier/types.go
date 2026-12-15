@@ -151,6 +151,8 @@ type ReleaseStatus struct {
 	Plan               *PlanStatus           `json:"plan,omitempty"`
 	Diff               *DiffStatus           `json:"diff,omitempty"`
 	Drift              *DriftStatus          `json:"drift,omitempty"`
+
+	PinnedRootFingerprint string `json:"pinnedRootFingerprint,omitempty"`
 }
 
 type VerificationWarning struct {

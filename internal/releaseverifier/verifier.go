@@ -368,14 +368,17 @@ func (v *Verifier) seedStateOnce(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("seed release state: %w", err)
 		}
-		seedFromStoredReleases(&v.state, v.cfg.Channel, items)
+		seedFromStoredReleases(&v.state, v.cfg.Channel, pinnedRootFingerprint(v.cfg.PinnedRoot), items)
 	}
 	v.seeded = true
 	return nil
 }
 
-func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, items []Release) {
+func seedFromStoredReleases(state *releasetrust.State, channel release.Channel, pinnedFingerprint string, items []Release) {
 	for _, item := range items {
+		if verifiedUnderAnotherPinnedRoot(item.Status, pinnedFingerprint) {
+			continue
+		}
 		if !item.Status.Verified || item.Status.Digest == "" {
 			continue
 		}
@@ -758,7 +761,7 @@ func (v *Verifier) storedFirstVerifiedAt(ctx context.Context, cand releasetrust.
 		return time.Time{}, false
 	}
 	existing, found, err := v.store.Get(ctx, ReleaseObjectName(cand.Manifest.Version))
-	if err != nil || !found {
+	if err != nil || !found || verifiedUnderAnotherPinnedRoot(existing.Status, pinnedRootFingerprint(v.cfg.PinnedRoot)) {
 		return time.Time{}, false
 	}
 	return parseMatchingFirstVerifiedAt(existing.Status, cand.Digest)
@@ -1028,6 +1031,7 @@ func verifiedPhaseSummary(version string, reqs RequirementsStatus, gate PolicyGa
 }
 
 func (v *Verifier) saveRelease(ctx context.Context, rel Release) (Release, error) {
+	rel.Status.PinnedRootFingerprint = pinnedRootFingerprint(v.cfg.PinnedRoot)
 	if v.store == nil {
 		return rel, nil
 	}
@@ -1161,6 +1165,14 @@ func rootFingerprint(activeRoot, pinnedRoot []byte) string {
 		return ""
 	}
 	return string(release.DigestBytes(pinnedRoot))
+}
+
+func pinnedRootFingerprint(pinnedRoot []byte) string {
+	return rootFingerprint(nil, pinnedRoot)
+}
+
+func verifiedUnderAnotherPinnedRoot(status ReleaseStatus, pinnedFingerprint string) bool {
+	return status.PinnedRootFingerprint != "" && status.PinnedRootFingerprint != pinnedFingerprint
 }
 
 func effectiveReleaseKind(manifest release.Manifest, installed *release.Manifest, runningVersion string) release.Kind {

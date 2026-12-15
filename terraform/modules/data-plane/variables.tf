@@ -1330,6 +1330,18 @@ variable "updater_channel" {
   }
 }
 
+variable "updater_image_registry" {
+  description = "Registry and path the verified releases' first-party images are run from, with no scheme or trailing slash, e.g. registry.example.com/allodium. Set it when agent_image, spark_image, query_log_image and issuer_image come from a mirror: the verifier compares what a release would run against the cluster, and reports every image as a change when the two name different registries. Empty (the default) is ghcr.io/allodium-co/dataplane."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.updater_image_registry == "" || can(regex("^[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[a-z0-9._-]+)*$", var.updater_image_registry))
+    error_message = "updater_image_registry must be empty or a registry host with an optional port and path, with no scheme or trailing slash, e.g. registry.example.com:5000/allodium."
+  }
+}
+
 variable "updater_poll_interval" {
   description = "How often the release verifier polls the feed and scans platform namespaces for image drift, as a positive Go duration (e.g. \"5m\", \"30s\")."
   type        = string

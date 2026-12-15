@@ -46,6 +46,7 @@ func TestCLIStagingRepoAcceptedByReleaseTrust(t *testing.T) {
 
 	mustCLI(t, deps,
 		"root", "init",
+		"--environment", "staging",
 		"--repo", f.repoDir,
 		"--root-key", f.rootSpecs[0], "--root-key", f.rootSpecs[1], "--root-key", f.rootSpecs[2],
 		"--targets-key", f.targSpecs[0], "--targets-key", f.targSpecs[1], "--targets-key", f.targSpecs[2],
@@ -256,6 +257,7 @@ func TestCLISigsumModesRoundTripThroughReleaseTrust(t *testing.T) {
 
 		mustCLI(t, deps,
 			"root", "init",
+			"--environment", "staging",
 			"--repo", f.repoDir,
 			"--root-key", f.rootSpecs[0], "--root-key", f.rootSpecs[1], "--root-key", f.rootSpecs[2],
 			"--targets-key", f.targSpecs[0], "--targets-key", f.targSpecs[1], "--targets-key", f.targSpecs[2],

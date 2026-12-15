@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "3"
+    lakehouse.allodium.dev/schema-revision: "4"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -109,6 +109,9 @@ spec:
                 rootFingerprint:
                   type: string
                   description: Fingerprint of the verified TUF root metadata.
+                pinnedRootFingerprint:
+                  type: string
+                  description: Fingerprint of the pinned TUF root metadata this release was evaluated under. Unlike rootFingerprint it does not change when the feed rotates its root.
                 reason:
                   type: string
                   description: Machine-readable reason code when refused, stale, or blocked.

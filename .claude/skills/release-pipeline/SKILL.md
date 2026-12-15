@@ -39,8 +39,8 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   `MARIMO_IMAGE=ghcr.io/<repo>/marimo@<digest>` to `publish-charts.sh`, which
   writes it into the agent chart's values copy. The script fails when
   `MARIMO_IMAGE` is unset or not a digest; set but empty keeps the chart's
-  empty default (no marimo), which is what `make push-local-charts` does,
-  since local installs pass the image through the module's `tool_images`.
+  empty default (no marimo). `make push-local-charts` passes the local build's
+  digest here, from the local registry.
   The smoke test checks the rendered `TOOL_CATALOG` names that digest.
 - The query-log image (`images/query-log/Dockerfile`, built from the repo
   root) is pinned the same way: job `query-log-image` pushes it, and
