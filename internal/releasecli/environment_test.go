@@ -54,7 +54,11 @@ func initOptionsFor(t *testing.T, f *stagingFixture, env releasetrust.RootEnviro
 
 func initRepoMarkedWith(t *testing.T, f *stagingFixture, marker releasetrust.RootEnvironment) {
 	t.Helper()
-	if _, err := InitRoot(initOptionsFor(t, f, marker, nil)); err != nil {
+	var signers []Signer
+	if marker.AllowsSoftwareKeys() {
+		signers = openSignersFromSpecs(t, f.opener, f.rootSpecs)
+	}
+	if _, err := InitRoot(initOptionsFor(t, f, marker, signers)); err != nil {
 		t.Fatalf("InitRoot: %v", err)
 	}
 	if marker != unmarkedRoot {

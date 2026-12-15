@@ -148,8 +148,37 @@ func (o *softwareKeyOperator) stripRootEnvironment() {
 		o.t.Fatal("root init did not mark the root")
 	}
 	delete(root.Signed.UnrecognizedFields, releasetrust.RootEnvironmentExtensionKey)
+	root.ClearSignatures()
+	for _, name := range []string{"r1", "r2"} {
+		signer, err := releasecli.NewDefaultSignerOpener(nil).OpenSigner(o.key(name))
+		if err != nil {
+			o.t.Fatalf("open %s: %v", name, err)
+		}
+		sig, err := releasecli.SignCanonical(root.Signed, signer)
+		if err != nil {
+			o.t.Fatalf("sign root with %s: %v", name, err)
+		}
+		root.Signatures = append(root.Signatures, sig)
+	}
 	if err := root.ToFile(path, true); err != nil {
 		o.t.Fatalf("write root: %v", err)
+	}
+	o.mustRun("verify", "--repo", o.repoDir)
+}
+
+func (o *softwareKeyOperator) signingCommandsBelowRoot() [][]string {
+	digest := "sha256:" + strings.Repeat("a", 64)
+	return [][]string{
+		{"sign", "revocations", "--repo", o.repoDir, "--key", o.key("r1")},
+		{"sign", "targets", "--repo", o.repoDir, "--key", o.key("t1")},
+		{"sign", "snapshot", "--repo", o.repoDir, "--key", o.key("online")},
+		{"sign", "timestamp", "--repo", o.repoDir, "--key", o.key("online")},
+		{"add-release", "--repo", o.repoDir, "--manifest", o.manifest("1.4.1"), "--sign-key", o.key("t1")},
+		{"hold", "--repo", o.repoDir, "--digest", digest, "--reason", "soak", "--key", o.key("t1")},
+		{
+			"root", "revoke", "--repo", o.repoDir, "--digest", digest, "--version", "1.4.0", "--sequence", "10",
+			"--min-replacement-sequence", "11", "--reason", "defect", "--sign-key", o.key("r1"),
+		},
 	}
 }
 
@@ -185,12 +214,32 @@ func TestReleaseCLIAcceptsSoftwareKeysForEveryRoleOnlyUnderDevAndStagingRoots(t 
 			tt.mark(o)
 
 			o.mustRefuse(tt.wantStderr, "sign", "root", "--repo", o.repoDir, "--key", o.key("r1"))
-			o.mustRefuse(tt.wantStderr, "sign", "revocations", "--repo", o.repoDir, "--key", o.key("r1"))
-			o.mustRefuse(tt.wantStderr, "sign", "targets", "--repo", o.repoDir, "--key", o.key("t1"))
-			o.mustRefuse(tt.wantStderr, "sign", "snapshot", "--repo", o.repoDir, "--key", o.key("online"))
-			o.mustRefuse(tt.wantStderr, "sign", "timestamp", "--repo", o.repoDir, "--key", o.key("online"))
-			o.mustRefuse(tt.wantStderr, "add-release", "--repo", o.repoDir, "--manifest", o.manifest("1.4.1"), "--sign-key", o.key("t1"))
+			for _, args := range o.signingCommandsBelowRoot() {
+				o.mustRefuse(tt.wantStderr, args...)
+			}
 		})
+	}
+}
+
+func TestReleaseCLIRefusesSoftwareKeysUntilTheRootThatMarksStagingIsFullySigned(t *testing.T) {
+	o := newSoftwareKeyOperator(t)
+	o.publishWithSoftwareKeys("staging")
+	o.stripRootEnvironment()
+	mustRefuseEveryCommand := func() {
+		t.Helper()
+		for _, args := range o.signingCommandsBelowRoot() {
+			o.mustRefuse("lacks the root signatures", args...)
+		}
+	}
+
+	o.mustRun("root", "rotate", "--repo", o.repoDir, "--environment", "staging")
+	mustRefuseEveryCommand()
+	o.mustRun("sign", "root", "--repo", o.repoDir, "--key", o.key("r1"))
+	mustRefuseEveryCommand()
+
+	o.mustRun("sign", "root", "--repo", o.repoDir, "--key", o.key("r2"))
+	for _, args := range o.signingCommandsBelowRoot() {
+		o.mustRun(args...)
 	}
 }
 

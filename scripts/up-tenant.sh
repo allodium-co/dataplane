@@ -80,8 +80,13 @@ pull_images() {
 # but refuses an undeclared -var. The soaks are zero because they exist to let a
 # release age on other installs first, and a dev release has no others.
 trust_dev_release() {
+  local wanted="$KUBE_CONTEXT/$TENANT"
   # shellcheck source=/dev/null
   . "$REPO_ROOT/.local-charts/dev-release.env"
+  if [ "$KUBE_CONTEXT/$TENANT" != "$wanted" ]; then
+    echo "the published dev release is for $KUBE_CONTEXT/$TENANT, not for $wanted: run make up-tenant again" >&2
+    exit 1
+  fi
   TF_VAR_updater_pinned_root="$(cat "$PINNED_ROOT")"
   export TF_VAR_updater_pinned_root
   export TF_VAR_updater_feed_url="$FEED_URL"

@@ -158,7 +158,9 @@ up-tenant:
 # ---------------------------------------------------------------------------
 # dev-release — publish the charts in this working tree and the images at
 #   IMAGE_TAG as a signed dev release on the tenant's feed, without deploying
-#   anything. A tenant that make up-tenant installed checks it on its next poll.
+#   anything. A tenant that make up-tenant installed checks it on its next poll,
+#   unless the feed container got a new address since: its egress rule names the
+#   old one until the next make up-tenant.
 # Usage: make dev-release TENANT=<name> [IMAGE_TAG=<tag>]
 # ---------------------------------------------------------------------------
 dev-release: chart-registry

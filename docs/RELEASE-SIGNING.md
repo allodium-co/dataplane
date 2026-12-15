@@ -20,8 +20,10 @@ repository and submits every release manifest checksum to Sigsum.
   `dev`). Under a `staging` or `dev` root, software PEM keys may sign every
   role, `targets` included. Under any other root, `allodium-release` refuses
   software keys for every role, holds and revocations included, and writes
-  nothing. A root with no marker, or an invalid one, counts as production. No
-  flag or environment variable overrides this.
+  nothing. A root with no marker, or an invalid one, counts as production. A
+  rotated root changes what the other roles may sign with only once it carries
+  its threshold of root signatures, and the previous root's. No flag or
+  environment variable overrides this.
 - **Holds (1-of-N):** any single authorized `root` or `targets` key may sign a
   hold on a manifest digest to delay rollout during its soak window. A hold can
   only delay, never approve or ship a release.
