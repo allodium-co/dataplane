@@ -387,11 +387,12 @@ func TestApproveRelease(t *testing.T) {
 			"release-1.2.0": {
 				Metadata: ObjectMeta{Name: "release-1.2.0"},
 				Status: ReleaseStatus{
-					Phase:           PhaseAvailable,
-					Verified:        true,
-					Version:         "1.2.0",
-					Digest:          digestA,
-					FirstVerifiedAt: firstVerified,
+					Phase:                 PhaseAvailable,
+					Verified:              true,
+					Version:               "1.2.0",
+					Digest:                digestA,
+					PinnedRootFingerprint: testDigest("e"),
+					FirstVerifiedAt:       firstVerified,
 				},
 			},
 		}}
@@ -428,11 +429,12 @@ func TestApproveRelease(t *testing.T) {
 			"release-1.2.0": {
 				Metadata: ObjectMeta{Name: "release-1.2.0"},
 				Status: ReleaseStatus{
-					Phase:           PhaseAvailable,
-					Verified:        true,
-					Version:         "1.2.0",
-					Digest:          digestA,
-					FirstVerifiedAt: firstVerified,
+					Phase:                 PhaseAvailable,
+					Verified:              true,
+					Version:               "1.2.0",
+					Digest:                digestA,
+					PinnedRootFingerprint: testDigest("e"),
+					FirstVerifiedAt:       firstVerified,
 				},
 			},
 		}}
@@ -458,19 +460,20 @@ func TestApproveRelease(t *testing.T) {
 			"release-1.2.0": {
 				Metadata: ObjectMeta{Name: "release-1.2.0"},
 				Status: ReleaseStatus{
-					Phase:           PhaseAvailable,
-					Verified:        true,
-					Version:         "1.2.0",
-					Digest:          digestA,
-					FirstVerifiedAt: firstVerified,
-					Hold:            &HoldInfo{Digest: digestA, Reason: "known regression"},
+					Phase:                 PhaseAvailable,
+					Verified:              true,
+					Version:               "1.2.0",
+					Digest:                digestA,
+					PinnedRootFingerprint: testDigest("e"),
+					FirstVerifiedAt:       firstVerified,
+					Hold:                  &HoldInfo{Digest: digestA, Reason: "known regression"},
 				},
 			},
 		}}
 		approvals := &stubApprovalStore{items: map[string]ReleaseApproval{
 			"approval-1.2.0": {
 				Metadata: ObjectMeta{Name: "approval-1.2.0"},
-				Spec:     ReleaseApprovalSpec{Version: "1.2.0", Digest: digestA, SkipSoak: false},
+				Spec:     ReleaseApprovalSpec{Version: "1.2.0", Digest: digestA, SkipSoak: false, PinnedRootFingerprint: testDigest("e")},
 			},
 		}}
 
@@ -497,11 +500,12 @@ func TestApproveRelease(t *testing.T) {
 			"release-1.2.0": {
 				Metadata: ObjectMeta{Name: "release-1.2.0"},
 				Status: ReleaseStatus{
-					Phase:           PhaseAvailable,
-					Verified:        true,
-					Version:         "1.2.0",
-					Digest:          digestA,
-					FirstVerifiedAt: fixedNow.Add(-100 * time.Hour).Format(time.RFC3339),
+					Phase:                 PhaseAvailable,
+					Verified:              true,
+					Version:               "1.2.0",
+					Digest:                digestA,
+					PinnedRootFingerprint: testDigest("e"),
+					FirstVerifiedAt:       fixedNow.Add(-100 * time.Hour).Format(time.RFC3339),
 				},
 			},
 		}}
@@ -529,11 +533,12 @@ func TestApproveRelease(t *testing.T) {
 				"release-1.2.0": {
 					Metadata: ObjectMeta{Name: "release-1.2.0"},
 					Status: ReleaseStatus{
-						Phase:           PhaseAvailable,
-						Verified:        true,
-						Version:         "1.2.0",
-						Digest:          digestA,
-						FirstVerifiedAt: ts,
+						Phase:                 PhaseAvailable,
+						Verified:              true,
+						Version:               "1.2.0",
+						Digest:                digestA,
+						PinnedRootFingerprint: testDigest("e"),
+						FirstVerifiedAt:       ts,
 					},
 				},
 			}}
@@ -616,7 +621,7 @@ func TestApproveRelease(t *testing.T) {
 				releases: &stubReleaseStore{items: map[string]Release{
 					"release-1.2.0": {
 						Metadata: ObjectMeta{Name: "release-1.2.0"},
-						Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.1", Digest: digestA},
+						Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.1", Digest: digestA, PinnedRootFingerprint: testDigest("e")},
 					},
 				}},
 				approvals: &stubApprovalStore{},
@@ -628,7 +633,7 @@ func TestApproveRelease(t *testing.T) {
 				releases: &stubReleaseStore{items: map[string]Release{
 					"release-1.2.0": {
 						Metadata: ObjectMeta{Name: "release-1.2.0"},
-						Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.0", Digest: digestA},
+						Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.0", Digest: digestA, PinnedRootFingerprint: testDigest("e")},
 					},
 				}},
 				approvals: &stubApprovalStore{getErr: errors.New("forbidden")},
@@ -640,11 +645,11 @@ func TestApproveRelease(t *testing.T) {
 				releases: &stubReleaseStore{items: map[string]Release{
 					"release-1.2.0": {
 						Metadata: ObjectMeta{Name: "release-1.2.0"},
-						Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.0", Digest: digestA},
+						Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.0", Digest: digestA, PinnedRootFingerprint: testDigest("e")},
 					},
 				}},
 				approvals: &stubApprovalStore{items: map[string]ReleaseApproval{
-					"approval-1.2.0": {Metadata: ObjectMeta{Name: "approval-1.2.0"}},
+					"approval-1.2.0": {Metadata: ObjectMeta{Name: "approval-1.2.0"}, Spec: ReleaseApprovalSpec{PinnedRootFingerprint: testDigest("e")}},
 				}},
 				opts:    ApproveOptions{Version: "1.2.0"},
 				wantErr: ErrApprovalAlreadyExists.Error(),
@@ -661,4 +666,33 @@ func TestApproveRelease(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestApproveReleaseBindsTheApprovalToThePinnedRoot(t *testing.T) {
+	t.Parallel()
+	digest, oldRoot, newRoot := testDigest("a"), testDigest("d"), testDigest("e")
+	releaseUnder := func(root string) *stubReleaseStore {
+		return &stubReleaseStore{items: map[string]Release{"release-1.2.0": {
+			Metadata: ObjectMeta{Name: "release-1.2.0"},
+			Status:   ReleaseStatus{Phase: PhaseAvailable, Verified: true, Version: "1.2.0", Digest: digest, PinnedRootFingerprint: root},
+		}}}
+	}
+	approvals := &stubApprovalStore{items: map[string]ReleaseApproval{}}
+
+	if _, err := ApproveRelease(context.Background(), releaseUnder(""), approvals, ApproveOptions{Version: "1.2.0"}); err == nil || !strings.Contains(err.Error(), "pinned root") {
+		t.Fatalf("approving a release without a recorded pinned root: err = %v", err)
+	}
+	for root, name := range map[string]string{oldRoot: "approval-1.2.0", newRoot: "approval-1.2.0-" + strings.Repeat("e", 12)} {
+		approvals.items = map[string]ReleaseApproval{}
+		if root == newRoot {
+			approvals.items["approval-1.2.0"] = ReleaseApproval{Spec: ReleaseApprovalSpec{Version: "1.2.0", Digest: digest, PinnedRootFingerprint: oldRoot}}
+		}
+		res, err := ApproveRelease(context.Background(), releaseUnder(root), approvals, ApproveOptions{Version: "1.2.0"})
+		if err != nil {
+			t.Fatalf("ApproveRelease: %v", err)
+		}
+		if res.Approval.Metadata.Name != name || res.Approval.Spec.PinnedRootFingerprint != root {
+			t.Errorf("approval = %+v, want %s bound to %s", res.Approval, name, root)
+		}
+	}
 }

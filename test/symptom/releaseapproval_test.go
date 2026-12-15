@@ -184,6 +184,8 @@ func assertApprovalImmutabilityAndSchema(t *testing.T, updaterNS string, existin
 				Digest:   altDigest,
 				SkipSoak: existing.Spec.SkipSoak,
 				Reason:   existing.Spec.Reason,
+
+				PinnedRootFingerprint: existing.Spec.PinnedRootFingerprint,
 			},
 			patch: `{"spec":{"digest":"` + altDigest + `"}}`,
 		},
@@ -194,6 +196,8 @@ func assertApprovalImmutabilityAndSchema(t *testing.T, updaterNS string, existin
 				Digest:   existing.Spec.Digest,
 				SkipSoak: existing.Spec.SkipSoak,
 				Reason:   existing.Spec.Reason,
+
+				PinnedRootFingerprint: existing.Spec.PinnedRootFingerprint,
 			},
 			patch: `{"spec":{"version":"9.9.9"}}`,
 		},
@@ -204,6 +208,8 @@ func assertApprovalImmutabilityAndSchema(t *testing.T, updaterNS string, existin
 				Digest:   existing.Spec.Digest,
 				SkipSoak: !existing.Spec.SkipSoak,
 				Reason:   existing.Spec.Reason,
+
+				PinnedRootFingerprint: existing.Spec.PinnedRootFingerprint,
 			},
 			patch: `{"spec":{"skipSoak":true}}`,
 		},
@@ -214,8 +220,22 @@ func assertApprovalImmutabilityAndSchema(t *testing.T, updaterNS string, existin
 				Digest:   existing.Spec.Digest,
 				SkipSoak: existing.Spec.SkipSoak,
 				Reason:   "tampered reason",
+
+				PinnedRootFingerprint: existing.Spec.PinnedRootFingerprint,
 			},
 			patch: `{"spec":{"reason":"tampered reason"}}`,
+		},
+		{
+			name: "mutate spec.pinnedRootFingerprint",
+			spec: releaseverifier.ReleaseApprovalSpec{
+				Version:  existing.Spec.Version,
+				Digest:   existing.Spec.Digest,
+				SkipSoak: existing.Spec.SkipSoak,
+				Reason:   existing.Spec.Reason,
+
+				PinnedRootFingerprint: altDigest,
+			},
+			patch: `{"spec":{"pinnedRootFingerprint":"` + altDigest + `"}}`,
 		},
 	}
 
@@ -247,7 +267,7 @@ func assertApprovalImmutabilityAndSchema(t *testing.T, updaterNS string, existin
 		APIVersion: releaseverifier.APIVersion,
 		Kind:       releaseverifier.ReleaseApprovalKind,
 		Metadata:   releaseverifier.ObjectMeta{Name: "approval-bad-digest", Namespace: updaterNS},
-		Spec:       releaseverifier.ReleaseApprovalSpec{Version: "1.2.0", Digest: "sha256:bad"},
+		Spec:       releaseverifier.ReleaseApprovalSpec{Version: "1.2.0", Digest: "sha256:bad", PinnedRootFingerprint: existing.Spec.PinnedRootFingerprint},
 	})
 	if err != nil {
 		t.Fatalf("marshal bad digest approval: %v", err)
@@ -278,7 +298,7 @@ func assertReadOnlyApprovalRBAC(t *testing.T, label string, client *k8sclient.Cl
 		APIVersion: releaseverifier.APIVersion,
 		Kind:       releaseverifier.ReleaseApprovalKind,
 		Metadata:   releaseverifier.ObjectMeta{Name: "approval-forged-" + label, Namespace: updaterNS},
-		Spec:       releaseverifier.ReleaseApprovalSpec{Version: "1.2.0", Digest: existing.Spec.Digest, SkipSoak: true},
+		Spec:       releaseverifier.ReleaseApprovalSpec{Version: "1.2.0", Digest: existing.Spec.Digest, SkipSoak: true, PinnedRootFingerprint: existing.Spec.PinnedRootFingerprint},
 	})
 	if err != nil {
 		t.Fatalf("marshal forged approval: %v", err)

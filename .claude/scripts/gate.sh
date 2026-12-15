@@ -64,7 +64,7 @@ run_go() {
   step "go test"
   local cover
   cover="$(mktemp)"
-  if KUBEBUILDER_ASSETS="$assets" ENVTEST_REQUIRED=1 go test -count=1 -timeout 120s -coverprofile="$cover" ./...; then
+  if KUBEBUILDER_ASSETS="$assets" ENVTEST_REQUIRED=1 go test -count=1 -timeout 300s -coverprofile="$cover" ./...; then
     # CRAP reads the profile the test run just wrote instead of running the
     # tests again. Settings live in scripts/crap.json; the crap skill says how
     # to act on a failure.

@@ -221,6 +221,8 @@ func signECDSACosign(payload []byte, pub *ecdsa.PublicKey, signer crypto.Signer)
 }
 
 type U2PolicyGateConfig struct {
+	PinnedRootFingerprint string
+
 	Approvals         ReleaseApprovalReader
 	ServerClock       ServerClock
 	Ring              release.Ring
@@ -235,6 +237,8 @@ type U2PolicyGateConfig struct {
 }
 
 type U2PolicyGate struct {
+	pinnedFingerprint string
+
 	approvals         ReleaseApprovalReader
 	serverClock       ServerClock
 	ring              release.Ring
@@ -272,6 +276,7 @@ func NewU2PolicyGate(cfg U2PolicyGateConfig) (*U2PolicyGate, error) {
 		return nil, err
 	}
 	return &U2PolicyGate{
+		pinnedFingerprint: cfg.PinnedRootFingerprint,
 		approvals:         cfg.Approvals,
 		serverClock:       cfg.ServerClock,
 		ring:              ring,
@@ -395,6 +400,25 @@ func (g *U2PolicyGate) evaluateAutomatic(
 	return decision
 }
 
+type InstalledRelease struct {
+	Version  string         `json:"version"`
+	Sequence int64          `json:"sequence"`
+	Digest   release.Digest `json:"digest"`
+}
+
+func ReleaseNeedsApproval(policy UpdatePolicy, _ *InstalledRelease, candidate release.Manifest) bool {
+	switch policy {
+	case UpdatePolicyManual, UpdatePolicySecurityAuto, UpdatePolicyAuto:
+		return hasIrreversibleMigration(candidate.Migrations)
+	default:
+		return true
+	}
+}
+
+func EvaluateRequirements(req release.Requirements, running Config) RequirementsStatus {
+	return evaluateRequirements(req, running)
+}
+
 func policyNeedsApproval(policy UpdatePolicy, effKind release.Kind, hasIrreversible bool) (bool, bool) {
 	switch policy {
 	case UpdatePolicyApprove:
@@ -484,6 +508,7 @@ func (g *U2PolicyGate) lookupApprovals(ctx context.Context, digest release.Diges
 	if err != nil {
 		return approvalLookup{loadErr: true}
 	}
+	list = ApprovalsUnderPinnedRoot(list, g.pinnedFingerprint)
 	matched, found := FindMatchingApproval(list, digest)
 	return approvalLookup{
 		approvals: list,
@@ -499,10 +524,10 @@ func (g *U2PolicyGate) isCosigned(lookup approvalLookup, digest release.Digest, 
 	if lookup.loadErr {
 		return false
 	}
-	return hasValidCosignature(lookup.approvals, digest, sequence, g.cosignKeys)
+	return HasValidCosignature(lookup.approvals, digest, sequence, g.cosignKeys)
 }
 
-func hasValidCosignature(approvals []ReleaseApproval, digest release.Digest, sequence int64, keys []crypto.PublicKey) bool {
+func HasValidCosignature(approvals []ReleaseApproval, digest release.Digest, sequence int64, keys []crypto.PublicKey) bool {
 	if digest == "" {
 		return false
 	}

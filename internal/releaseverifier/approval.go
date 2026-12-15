@@ -121,6 +121,12 @@ func checkCreateApprovalStatus(name string, status int) error {
 	return nil
 }
 
+func ApprovalsUnderPinnedRoot(approvals []ReleaseApproval, pinnedFingerprint string) []ReleaseApproval {
+	return slices.DeleteFunc(slices.Clone(approvals), func(a ReleaseApproval) bool {
+		return a.Spec.PinnedRootFingerprint != pinnedFingerprint
+	})
+}
+
 func FindMatchingApproval(approvals []ReleaseApproval, digest release.Digest) (ReleaseApproval, bool) {
 	if digest == "" {
 		return ReleaseApproval{}, false
@@ -180,7 +186,7 @@ func ApproveRelease(
 	if err != nil {
 		return ApproveResult{}, err
 	}
-	name, err := resolveApprovalName(ctx, approvals, opts.Version, rel.Status.Digest, opts.SkipSoak)
+	name, err := resolveApprovalName(ctx, approvals, opts.Version, rel.Status, opts.SkipSoak)
 	if err != nil {
 		return ApproveResult{}, err
 	}
@@ -191,6 +197,8 @@ func ApproveRelease(
 			Digest:   rel.Status.Digest,
 			SkipSoak: opts.SkipSoak,
 			Reason:   strings.TrimSpace(opts.Reason),
+
+			PinnedRootFingerprint: rel.Status.PinnedRootFingerprint,
 		},
 	})
 	if err != nil {
@@ -238,25 +246,36 @@ func validateVerifiedRelease(rel Release, version string) error {
 	if !isValidDigest(rel.Status.Digest) {
 		return fmt.Errorf("release %s has invalid verified digest %q", rel.Metadata.Name, rel.Status.Digest)
 	}
+	if !isValidDigest(rel.Status.PinnedRootFingerprint) {
+		return fmt.Errorf("release %s does not record the pinned root it was verified under; wait for the verifier's next check", rel.Metadata.Name)
+	}
 	if rel.Status.Version != "" && rel.Status.Version != version {
 		return fmt.Errorf("release %s version %q does not match requested %q", rel.Metadata.Name, rel.Status.Version, version)
 	}
 	return nil
 }
 
-func resolveApprovalName(ctx context.Context, approvals ReleaseApprovalStore, version, digest string, skipSoak bool) (string, error) {
+func resolveApprovalName(ctx context.Context, approvals ReleaseApprovalStore, version string, status ReleaseStatus, skipSoak bool) (string, error) {
 	baseName := ReleaseApprovalObjectName(version)
-	if !skipSoak {
-		return baseName, nil
-	}
 	existing, found, err := approvals.Get(ctx, baseName)
 	if err != nil {
 		return "", fmt.Errorf("check existing release approval %s: %w", baseName, err)
 	}
-	if found && existing.Spec.Digest == digest && !existing.Spec.SkipSoak {
+	if !found {
+		return baseName, nil
+	}
+	if existing.Spec.PinnedRootFingerprint != status.PinnedRootFingerprint {
+		return prefixedObjectName("approval-", version+"-"+shortFingerprint(status.PinnedRootFingerprint)), nil
+	}
+	if skipSoak && existing.Spec.Digest == status.Digest && !existing.Spec.SkipSoak {
 		return prefixedObjectName("approval-", version+"-skip-soak"), nil
 	}
 	return baseName, nil
+}
+
+func shortFingerprint(fingerprint string) string {
+	hash := strings.TrimPrefix(fingerprint, "sha256:")
+	return hash[:min(12, len(hash))]
 }
 
 func buildApproveResult(created ReleaseApproval, status ReleaseStatus, soak time.Duration, now time.Time) ApproveResult {

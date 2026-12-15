@@ -19,7 +19,7 @@ image:
   pullPolicy: IfNotPresent
 
 # apache/polaris-admin-tool:1.9.1, pinned by its multi-arch index digest, used
-# by the pre-install/pre-upgrade schema-bootstrap Job. Move Chart.yaml
+# by the schema-bootstrap Job. Move Chart.yaml
 # appVersion, tag comment and digest together.
 adminToolImage:
   repository: apache/polaris-admin-tool

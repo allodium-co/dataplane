@@ -28,6 +28,8 @@ import (
 )
 
 type policyGateHarness struct {
+	pinnedRoot []byte
+
 	t         *testing.T
 	updaterNS string
 	computeNS string
@@ -62,6 +64,8 @@ func newPolicyGateHarness(
 		saClient:  saClient,
 		allowKey:  releaseverifier.AllowListKey(computeNS, "trino-coordinator"),
 		now:       initialNow.UTC().Truncate(time.Second),
+
+		pinnedRoot: repo.pinnedRoot,
 	}
 
 	cfg.PinnedRoot = repo.pinnedRoot
@@ -107,6 +111,7 @@ func (h *policyGateHarness) release(name string) releaseverifier.Release {
 
 func (h *policyGateHarness) approve(name string, spec releaseverifier.ReleaseApprovalSpec) {
 	h.t.Helper()
+	spec.PinnedRootFingerprint = string(release.DigestBytes(h.pinnedRoot))
 	store := releaseverifier.NewK8sReleaseApprovalStore(k8stest.Client(h.t), h.updaterNS)
 	if _, err := store.Create(timeout(h.t, 15*time.Second), releaseverifier.ReleaseApproval{
 		Metadata: releaseverifier.ObjectMeta{Name: name},

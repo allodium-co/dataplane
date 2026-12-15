@@ -37,6 +37,7 @@ var notShippedPrefixes = []string{
 	"cmd/release-verifier/",
 	"images/release-verifier/",
 	"internal/installconfig/",
+	"internal/releaseapplier/",
 	"internal/releasecli/",
 	"internal/releasemanifest/",
 	"internal/releasesteps/",

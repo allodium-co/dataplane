@@ -2,6 +2,8 @@ package installconfig
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -231,6 +233,46 @@ type ServiceAccounts struct {
 	TrinoWarehouse            string `json:"trinoWarehouse"`
 	SparkDriver               string `json:"sparkDriver"`
 	SparkExecutor             string `json:"sparkExecutor"`
+}
+
+type Facts struct {
+	Config       Config
+	HandoffReady bool
+	Hash         string
+}
+
+func ParseFacts(data map[string]string) (Facts, error) {
+	cfg, err := ParseConfigMap(data)
+	if err != nil {
+		return Facts{}, err
+	}
+	hash, err := hashFacts(cfg.SchemaVersion, data[InstallJSONKey])
+	if err != nil {
+		return Facts{}, err
+	}
+	return Facts{
+		Config:       cfg,
+		HandoffReady: data[HandoffReadyKey] == HandoffReadyValue,
+		Hash:         hash,
+	}, nil
+}
+
+func hashFacts(schemaVersion int, installJSON string) (string, error) {
+	dec := json.NewDecoder(strings.NewReader(installJSON))
+	dec.UseNumber()
+	var install any
+	if err := dec.Decode(&install); err != nil {
+		return "", fmt.Errorf("%w: decode json: %w", ErrInvalidInstallConfig, err)
+	}
+	canonical, err := json.Marshal(map[string]any{
+		SchemaVersionKey: schemaVersion,
+		InstallJSONKey:   install,
+	})
+	if err != nil {
+		return "", fmt.Errorf("%w: encode facts: %w", ErrInvalidInstallConfig, err)
+	}
+	sum := sha256.Sum256(canonical)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 func ParseConfigMap(data map[string]string) (Config, error) {

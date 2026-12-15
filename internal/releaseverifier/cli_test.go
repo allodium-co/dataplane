@@ -446,10 +446,10 @@ func TestCLI_ConfigErrorHelpers(t *testing.T) {
 	if err != nil || parsedMap["issuer"] != "tenant-i" || parsedMap["storage"] != "tenant-s" || parsedMap["compute"] != "tenant-c" {
 		t.Errorf("parseNamespaceMap trimmed = (%v, %v)", parsedMap, err)
 	}
-	if err := validateNamespaceMapExcludesUpdater(parsedMap, ""); err != nil {
-		t.Errorf("validateNamespaceMapExcludesUpdater empty updater = %v, want nil", err)
+	if err := ValidateNamespaceMapExcludesUpdater(parsedMap, ""); err != nil {
+		t.Errorf("ValidateNamespaceMapExcludesUpdater empty updater = %v, want nil", err)
 	}
-	if err := validateNamespaceMapExcludesUpdater(parsedMap, "tenant-s"); err == nil {
+	if err := ValidateNamespaceMapExcludesUpdater(parsedMap, "tenant-s"); err == nil {
 		t.Error("expected error when role maps to updater namespace")
 	}
 	if _, _, err := loadValuesFile("/nonexistent/values.yaml"); err == nil {
@@ -555,11 +555,12 @@ func TestCLI_ApproveWithKubeconfig(t *testing.T) {
 			Kind:       ReleaseKind,
 			Metadata:   ObjectMeta{Name: "release-1.2.0", Namespace: "allodium-updater"},
 			Status: ReleaseStatus{
-				Phase:           PhaseAvailable,
-				Verified:        true,
-				Version:         "1.2.0",
-				Digest:          digestA,
-				FirstVerifiedAt: firstVerified,
+				Phase:                 PhaseAvailable,
+				Verified:              true,
+				Version:               "1.2.0",
+				Digest:                digestA,
+				PinnedRootFingerprint: testDigest("e"),
+				FirstVerifiedAt:       firstVerified,
 			},
 		},
 		"release-1.3.0": {
@@ -567,11 +568,12 @@ func TestCLI_ApproveWithKubeconfig(t *testing.T) {
 			Kind:       ReleaseKind,
 			Metadata:   ObjectMeta{Name: "release-1.3.0", Namespace: "allodium-updater"},
 			Status: ReleaseStatus{
-				Phase:    PhaseAvailable,
-				Verified: true,
-				Version:  "1.3.0",
-				Digest:   testDigest("b"),
-				Hold:     &HoldInfo{Digest: testDigest("b"), Reason: "security investigation"},
+				Phase:                 PhaseAvailable,
+				Verified:              true,
+				Version:               "1.3.0",
+				Digest:                testDigest("b"),
+				PinnedRootFingerprint: testDigest("e"),
+				Hold:                  &HoldInfo{Digest: testDigest("b"), Reason: "security investigation"},
 			},
 		},
 	}

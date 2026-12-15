@@ -1097,7 +1097,7 @@ resource "kubernetes_network_policy" "compute_init_secrets_apiserver_egress" {
   }
 }
 
-# Pre-install/pre-upgrade Polaris schema bootstrap Job reaches Postgres in the
+# The Polaris schema bootstrap Job reaches Postgres in the
 # storage namespace before the compute chart's regular NetworkPolicies are
 # applied on a fresh install while default-deny-egress-perimeter is active.
 resource "kubernetes_network_policy" "compute_polaris_schema_bootstrap_postgres_egress" {

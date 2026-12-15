@@ -42,24 +42,40 @@ type k8sConfigMap struct {
 }
 
 func (r *K8sReader) Read(ctx context.Context) (Config, error) {
+	data, err := r.readData(ctx)
+	if err != nil {
+		return Config{}, err
+	}
+	return ParseConfigMap(data)
+}
+
+func (r *K8sReader) ReadFacts(ctx context.Context) (Facts, error) {
+	data, err := r.readData(ctx)
+	if err != nil {
+		return Facts{}, err
+	}
+	return ParseFacts(data)
+}
+
+func (r *K8sReader) readData(ctx context.Context) (map[string]string, error) {
 	if r.client == nil {
-		return Config{}, errors.New("kubernetes client is required")
+		return nil, errors.New("kubernetes client is required")
 	}
 	body, status, err := r.client.Get(ctx, r.path())
 	if err != nil {
-		return Config{}, fmt.Errorf("get install-config %s/%s: %w", r.namespace, r.name, err)
+		return nil, fmt.Errorf("get install-config %s/%s: %w", r.namespace, r.name, err)
 	}
 	if status == http.StatusNotFound {
-		return Config{}, fmt.Errorf("%w: %s/%s", ErrMissingInstallConfig, r.namespace, r.name)
+		return nil, fmt.Errorf("%w: %s/%s", ErrMissingInstallConfig, r.namespace, r.name)
 	}
 	if status != http.StatusOK {
-		return Config{}, fmt.Errorf("get install-config %s/%s: HTTP %d", r.namespace, r.name, status)
+		return nil, fmt.Errorf("get install-config %s/%s: HTTP %d", r.namespace, r.name, status)
 	}
 	var cm k8sConfigMap
 	if err := json.Unmarshal(body, &cm); err != nil {
-		return Config{}, fmt.Errorf("decode install-config %s/%s: %w", r.namespace, r.name, err)
+		return nil, fmt.Errorf("decode install-config %s/%s: %w", r.namespace, r.name, err)
 	}
-	return ParseConfigMap(cm.Data)
+	return cm.Data, nil
 }
 
 func LoadFile(path string) (Config, error) {

@@ -1815,6 +1815,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 				Digest:      string(tgt.Digest()),
 				SkipSoak:    true,
 				Cosignature: sig,
+
+				PinnedRootFingerprint: pinnedRootFingerprint(feed.pinnedRoot),
 			},
 		}}
 		rel2, err := v.PollOnce(context.Background())

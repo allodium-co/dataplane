@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "2"
+    lakehouse.allodium.dev/schema-revision: "3"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -45,7 +45,7 @@ spec:
           properties:
             spec:
               type: object
-              required: [version, digest]
+              required: [version, digest, pinnedRootFingerprint]
               description: Immutable admin approval bound to a verified release manifest digest.
               x-kubernetes-validations:
                 - rule: "self == oldSelf"
@@ -59,6 +59,10 @@ spec:
                   type: string
                   pattern: "^sha256:[0-9a-f]{64}$"
                   description: Verified SHA-256 content digest of the release manifest.
+                pinnedRootFingerprint:
+                  type: string
+                  pattern: "^sha256:[0-9a-f]{64}$"
+                  description: The pinnedRootFingerprint in the status of the approved Release. An approval counts only while the updater pins that root.
                 skipSoak:
                   type: boolean
                   description: Whether to bypass the soak window before applying this release.
