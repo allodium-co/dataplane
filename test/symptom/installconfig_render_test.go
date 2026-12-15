@@ -771,7 +771,7 @@ func TestInstallConfigDaemonFailsClosedWithoutConfigMap(t *testing.T) {
 		"VERIFIER_CHANNEL":        "stable",
 		"VERIFIER_NAMESPACE":      updaterNS,
 		"VERIFIER_NAMESPACE_MAP":  "issuer=" + issuerNS + ",storage=" + storageNS + ",compute=" + computeNS,
-		"VERIFIER_METRICS_ADDR":   "",
+		"VERIFIER_METRICS_ADDR":   "127.0.0.1:0",
 		"VERIFIER_K8S_API_SERVER": apiServer,
 		"VERIFIER_K8S_TOKEN_FILE": tokenFile,
 		"VERIFIER_K8S_CA_FILE":    caFile,
