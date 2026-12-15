@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
@@ -28,16 +29,33 @@ func isOwnApplyEntry(entry map[string]any) bool {
 		text(entry, "subresource") == ""
 }
 
-func isClaimed(live map[string]any) bool {
-	if !isUpdaterOwned(live) {
-		return false
+func isClaimed(rendered, live map[string]any) (bool, error) {
+	entries := items(live, "metadata", "managedFields")
+	if !isUpdaterOwned(live) || !slices.ContainsFunc(entries, isOwnApplyEntry) {
+		return false, nil
 	}
-	for _, entry := range items(live, "metadata", "managedFields") {
-		if isOwnApplyEntry(entry) {
-			return true
+	othersHoldContent, err := isContentHeldByOthers(entries, text(live, "apiVersion"), rendered)
+	return err == nil && !othersHoldContent, err
+}
+
+func isContentHeldByOthers(entries []map[string]any, apiVersion string, rendered map[string]any) (bool, error) {
+	for _, entry := range entries {
+		if text(entry, "manager") == FieldManager || !isTransferable(entry, apiVersion) {
+			continue
+		}
+		fields, err := readFields(entry)
+		if err != nil {
+			return false, err
+		}
+		if !fields.Difference(fieldsLeftToTheirWriter(fields, renderedMetadataFields(rendered))).Empty() {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+func isTransferable(entry map[string]any, apiVersion string) bool {
+	return text(entry, "subresource") == "" && text(entry, "apiVersion") == apiVersion
 }
 
 func takeOverPatch(rendered, live map[string]any) ([]patchOperation, error) {
@@ -68,7 +86,7 @@ func transferOwnership(entries []map[string]any, apiVersion string, payload map[
 	taken := fieldpath.NewSet()
 	var out []map[string]any
 	for _, entry := range entries {
-		if text(entry, "subresource") != "" || text(entry, "apiVersion") != apiVersion {
+		if !isTransferable(entry, apiVersion) {
 			out = append(out, entry)
 			continue
 		}

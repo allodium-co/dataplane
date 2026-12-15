@@ -124,8 +124,29 @@ func TestIsClaimed(t *testing.T) {
 		"a subresource":         {releaseverifier.OwnerLabelValue, map[string]any{"manager": FieldManager, "operation": "Apply", "subresource": "scale"}, false},
 	} {
 		live := map[string]any{"metadata": map[string]any{"labels": map[string]any{releaseverifier.OwnerLabelKey: tc.owner}, "managedFields": []any{tc.entry}}}
-		if got := isClaimed(live); got != tc.claimed {
-			t.Errorf("%s: isClaimed = %t, want %t", name, got, tc.claimed)
+		if got, err := isClaimed(nil, live); err != nil || got != tc.claimed {
+			t.Errorf("%s: isClaimed = %t, %v, want %t", name, got, err, tc.claimed)
+		}
+	}
+}
+
+func TestAClaimedObjectIsTakenOverAgainOnceSomeoneElseHoldsItsContent(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		other   string
+		claimed bool
+		fails   bool
+	}{
+		"content":              {`{"manager":"kubectl-edit","apiVersion":"v1","fieldsV1":{"f:data":{"f:k":{}}}}`, false, false},
+		"a foreign annotation": {`{"manager":"team","apiVersion":"v1","fieldsV1":{"f:metadata":{"f:annotations":{"f:team":{}}}}}`, true, false},
+		"a subresource":        {`{"manager":"hpa","apiVersion":"v1","subresource":"scale","fieldsV1":{"f:spec":{"f:replicas":{}}}}`, true, false},
+		"our own label":        {`{"manager":"allodium-updater","operation":"Update","apiVersion":"v1","fieldsV1":{"f:metadata":{"f:labels":{"f:allodium.io/owner":{}}}}}`, true, false},
+		"unreadable fields":    {`{"manager":"odd","apiVersion":"v1","fieldsV1":{"k:nonsense":{}}}`, false, true},
+	} {
+		live := parseJSON[map[string]any](t, `{"apiVersion":"v1","metadata":{"labels":{"allodium.io/owner":"updater"},"managedFields":[
+			{"manager":"allodium-updater","operation":"Apply","apiVersion":"v1"},`+tc.other+`]}}`)
+		if got, err := isClaimed(nil, live); got != tc.claimed || (err != nil) != tc.fails {
+			t.Errorf("%s: isClaimed = %t, %v, want %t", name, got, err, tc.claimed)
 		}
 	}
 }

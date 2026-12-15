@@ -421,9 +421,11 @@ func (s *session) tryTakeOver(ctx context.Context, plan plannedRelease, obj rele
 	if err != nil {
 		return err
 	}
-	expiredJob := !found && obj.Kind == jobType.kind
-	if expiredJob || isClaimed(live) {
+	if !found && obj.Kind == jobType.kind {
 		return nil
+	}
+	if claimed, err := isClaimed(obj.Object, live); claimed || err != nil {
+		return err
 	}
 	if err := s.checkStillAdoptable(ctx, plan, obj, live); err != nil {
 		return err

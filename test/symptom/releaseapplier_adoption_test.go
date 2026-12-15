@@ -694,3 +694,29 @@ func TestTheReleaseAfterAnAdoptionRemovesWhatItDrops(t *testing.T) {
 		t.Errorf("generation of the unchanged Deployment went from %d to %d", steady, now)
 	}
 }
+
+func TestAnEditUndoneDuringAnInterruptedAdoptionDoesNotOutliveTheNextRelease(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.installWithHelm(h.offer("1.0.0", 1, installable, func(r *testRelease) {
+		r.templates["settings"] += "  legacy: \"on\"\n"
+	}), installedRevision)
+	h.setNetworkPolicyPatching(false)
+	h.wantRefused(releaseapplier.ReasonWriteRefused)
+	settings := configMapResource.item(h.computeNS, "settings")
+	if !claimedByTheUpdater(h.raw(configMapResource, h.computeNS, "settings")) {
+		t.Fatal("control: the ConfigMap was not taken over before the interruption")
+	}
+
+	h.patch(settings+"?fieldManager=kubectl-edit", `{"data":{"legacy":"edited"}}`)
+	h.wantRefused(releaseapplier.ReasonNotAdoptable)
+	h.patch(settings+"?fieldManager=kubectl-edit", `{"data":{"legacy":"on"}}`)
+	h.setNetworkPolicyPatching(true)
+	h.wantTakenOver(h.wantApplied("1.0.0"))
+
+	h.offer("1.1.0", 2, installable)
+	h.wantApplied("1.1.0")
+	if data := h.get(configMapResource, h.computeNS, "settings").Data; data["legacy"] != "" || data["domain"] == "" {
+		t.Errorf("settings after the next release = %v, want them without legacy", data)
+	}
+}
