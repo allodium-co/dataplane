@@ -421,6 +421,7 @@ func TestReleaseVerifierRefusesToStartWithIncompleteOrExtendedNamespaceMap(t *te
 	repo.publishRelease(verifierManifest("1.2.0", 10, chartMeta), repo.targetKeys[:2], true)
 
 	lfs, _ := newLiveFeedServer(t, repo)
+	upsertInstallConfigMap(t, updaterNS, sampleInstallConfig(issuerNS, storageNS, computeNS), true)
 	rootPath := filepath.Join(t.TempDir(), "root.json")
 	if err := os.WriteFile(rootPath, repo.pinnedRoot, 0o600); err != nil {
 		t.Fatalf("write root.json: %v", err)

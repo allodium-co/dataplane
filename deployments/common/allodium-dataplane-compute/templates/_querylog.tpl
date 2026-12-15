@@ -32,10 +32,14 @@ are no warehouses, so nothing would post to it.
 The agent's values are read defensively: a disabled subchart contributes no
 defaults.
 */ -}}
+{{- define "allodium-dataplane-compute.storageNamespace" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- dig "namespaces" "storage" "" $install | default (required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace) -}}
+{{- end -}}
+
 {{- define "allodium-dataplane-compute.queryLog.enabled" -}}
 {{- $ql := .Values.queryLog | default dict -}}
-{{- $agent := index .Values "allodium-agent" | default dict -}}
-{{- if and $ql.enabled $agent.enabled -}}
+{{- if and $ql.enabled (include "allodium-dataplane-compute.agentEnabled" .) -}}
 true
 {{- end -}}
 {{- end -}}
@@ -102,7 +106,7 @@ pods listen on. allodium-agent.gatewayQueryLogUrl must equal it; see
 queryLog.check.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.readerUrl" -}}
-http://query-log-reader.{{ required "networkPolicy.storageNamespace is required" .Values.networkPolicy.storageNamespace }}.svc.cluster.local:8080
+http://query-log-reader.{{ include "allodium-dataplane-compute.storageNamespace" . }}.svc.cluster.local:8080
 {{- end -}}
 
 {{- /*
@@ -121,8 +125,10 @@ version, so the published chart runs the service built from the same tag; a
 release also pins queryLog.service.image by digest.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.serviceImage" -}}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) -}}
+{{- $manifestImg := (index $images "query-log" | default dict).ref | default "" -}}
 {{- $svc := (.Values.queryLog | default dict).service | default dict -}}
-{{- $svc.image | default (printf "ghcr.io/allodium-co/dataplane/query-log:%s" .Chart.AppVersion) -}}
+{{- $manifestImg | default $svc.image | default (printf "ghcr.io/allodium-co/dataplane/query-log:%s" .Chart.AppVersion) -}}
 {{- end -}}
 
 {{- /*
@@ -133,7 +139,7 @@ the only namespace this chart's Postgres egress rules (#2b, #2c, #2e) open.
 */ -}}
 {{- define "allodium-dataplane-compute.postgresHost" -}}
 {{- $root := index . 0 -}}
-{{- index . 1 | default (printf "postgres.%s.svc.cluster.local" (required "networkPolicy.storageNamespace is required" $root.Values.networkPolicy.storageNamespace)) -}}
+{{- index . 1 | default (printf "postgres.%s.svc.cluster.local" (include "allodium-dataplane-compute.storageNamespace" $root)) -}}
 {{- end -}}
 
 {{- /*
@@ -141,8 +147,10 @@ The Postgres host the query-log service writes to:
 queryLog.service.postgres.host, or the storage namespace's (postgresHost).
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.postgresHost" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
 {{- $pg := ((.Values.queryLog | default dict).service | default dict).postgres | default dict -}}
-{{- include "allodium-dataplane-compute.postgresHost" (list . ($pg.host | default "")) -}}
+{{- $override := dig "storage" "postgresHost" "" $install | default ($pg.host | default "") -}}
+{{- include "allodium-dataplane-compute.postgresHost" (list . $override) -}}
 {{- end -}}
 
 {{- /*
@@ -170,18 +178,21 @@ Also fails when an extra exporter reuses a name the chart renders itself, so
 the config never carries the same key twice.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.check" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $agent := index .Values "allodium-agent" | default dict -}}
-{{- if $agent.enabled -}}
+{{- if include "allodium-dataplane-compute.agentEnabled" . -}}
 {{- $agentUrl := ($agent.compute | default dict).queryLogCollectorUrl | default "" | toString -}}
 {{- $want := include "allodium-dataplane-compute.queryLog.serviceUrl" . -}}
-{{- $readerUrl := $agent.gatewayQueryLogUrl | default "" | toString -}}
 {{- $wantReader := include "allodium-dataplane-compute.queryLog.readerUrl" . -}}
+{{- $readerUrl := ternary $wantReader ($agent.gatewayQueryLogUrl | default "" | toString) $hasInstall -}}
 {{- if include "allodium-dataplane-compute.queryLog.enabled" . -}}
 {{- if ne $agentUrl $want -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.queryLogCollectorUrl %q must equal %q, the query-log Collector's Service. Warehouses post every finished query's event to the agent's URL, so any other value sends them where nothing answers and every event is dropped. Set it to %q, or set queryLog.enabled to false and the agent's URL to empty." $agentUrl $want $want) -}}
 {{- end -}}
 {{- $collector := (.Values.queryLog | default dict).collector | default dict -}}
-{{- range $name := keys ($collector.extraExporters | default dict) | sortAlpha -}}
+{{- $extraExporters := ternary (dig "queryLog" "collector" "extraExporters" dict $install) ($collector.extraExporters | default dict) $hasInstall -}}
+{{- range $name := keys ($extraExporters | default dict) | sortAlpha -}}
 {{- if has $name (list "debug" "otlp_http/query-log") -}}
 {{- fail (printf "allodium-dataplane-compute: queryLog.collector.extraExporters has an exporter named %q, a name the chart renders itself. Give it another name, such as %q." $name (printf "%s/custom" (splitList "/" $name | first))) -}}
 {{- end -}}
@@ -197,8 +208,8 @@ the config never carries the same key twice.
 {{- if $agentUrl -}}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.compute.queryLogCollectorUrl is %q but queryLog.enabled is false, so no Collector renders. Warehouses would post every finished query's event to a Service that does not exist and drop it. Set allodium-agent.compute.queryLogCollectorUrl to empty, or queryLog.enabled to true." $agentUrl) -}}
 {{- end -}}
-{{- if $readerUrl -}}
-{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayQueryLogUrl is %q but queryLog.enabled is false, so there is no query history to read. The agent would route the gateway's query-history reads to a reader with nothing to serve. Set allodium-agent.gatewayQueryLogUrl to empty, or queryLog.enabled to true." $readerUrl) -}}
+{{- if and (not $hasInstall) $readerUrl -}}
+{{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayQueryLogUrl is %q but queryLog.enabled is false, so there is no query history to read. The agent would route the gateway's query-history reads to a reader with nothing to serve. Set allodium-dataplane-compute.queryLog.enabled to true or empty." $readerUrl) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -210,10 +221,13 @@ order: the chart's own (debug, then otlp_http/query-log), then
 queryLog.collector.extraExporters by name.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.exporterNames" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $ql := .Values.queryLog | default dict -}}
 {{- $collector := $ql.collector | default dict -}}
+{{- $extra := ternary (dig "queryLog" "collector" "extraExporters" dict $install) ($collector.extraExporters | default dict) $hasInstall -}}
 {{- $names := list "debug" "otlp_http/query-log" -}}
-{{- range $name := keys ($collector.extraExporters | default dict) | sortAlpha -}}
+{{- range $name := keys ($extra | default dict) | sortAlpha -}}
 {{- $names = append $names $name -}}
 {{- end -}}
 {{- toJson $names -}}
@@ -227,12 +241,22 @@ agent, and the Collector pulls from the same place; a list here is added to
 the agent's, never swapped in. Renders nothing when neither is set.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.imagePullSecrets" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if gt (len $install) 0 -}}
+{{- with (dig "secrets" "imagePull" "compute" (list) $install) }}
+imagePullSecrets:
+  {{- range . }}
+  - name: {{ . | quote }}
+  {{- end }}
+{{- end }}
+{{- else -}}
 {{- $own := ((.Values.queryLog | default dict).collector | default dict).imagePullSecrets | default list -}}
 {{- $agent := ((index .Values "allodium-agent") | default dict).imagePullSecrets | default list -}}
 {{- with (concat $agent $own | uniq) }}
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
+{{- end -}}
 {{- end -}}
 
 {{- /*
@@ -243,6 +267,15 @@ the agent's, so a mirror set up for the agent serves it without configuring
 it twice. Renders nothing when neither is set.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.serviceImagePullSecrets" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- if gt (len $install) 0 -}}
+{{- with (dig "secrets" "imagePull" "compute" (list) $install) }}
+imagePullSecrets:
+  {{- range . }}
+  - name: {{ . | quote }}
+  {{- end }}
+{{- end }}
+{{- else -}}
 {{- $own := ((.Values.queryLog | default dict).service | default dict).imagePullSecrets | default list -}}
 {{- $agent := ((index .Values "allodium-agent") | default dict).imagePullSecrets | default list -}}
 {{- with (concat $agent $own | uniq) }}
@@ -250,12 +283,15 @@ imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}
+{{- end -}}
 
 {{- /*
 The Collector's configuration, as YAML text. The comments stay in the
 rendered ConfigMap on purpose, for whoever reads the live config.
 */ -}}
 {{- define "allodium-dataplane-compute.queryLog.config" -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
 {{- $ql := .Values.queryLog | default dict -}}
 {{- $collector := $ql.collector | default dict -}}
 {{- /*
@@ -271,7 +307,8 @@ rendered ConfigMap on purpose, for whoever reads the live config.
   it blocks rather than drops: the request to the receiver waits, and Trino
   retries an event it gets no answer for.
 */ -}}
-{{- $maxBytes := ($collector.queue | default dict).maxBytes | default 805306368 | int64 -}}
+{{- $installMaxBytes := dig "queryLog" "collector" "queueMaxBytes" 0 $install | int64 -}}
+{{- $maxBytes := ternary $installMaxBytes (($collector.queue | default dict).maxBytes | default 805306368 | int64) (and $hasInstall (gt $installMaxBytes 0)) -}}
 {{- $sendingQueue := printf "sending_queue:\n  enabled: true\n  storage: file_storage/queue\n  sizer: bytes\n  queue_size: %d\n  block_on_overflow: true" $maxBytes -}}
 extensions:
   health_check:
@@ -382,7 +419,7 @@ exporters:
       enabled: true
       max_elapsed_time: 0s
     {{- $sendingQueue | nindent 4 }}
-  {{- $extra := $collector.extraExporters | default dict }}
+  {{- $extra := ternary (dig "queryLog" "collector" "extraExporters" dict $install) ($collector.extraExporters | default dict) $hasInstall | default dict }}
   {{- range $name := keys $extra | sortAlpha }}
   {{ $name | quote }}:
     {{- toYaml (index $extra $name) | nindent 4 }}

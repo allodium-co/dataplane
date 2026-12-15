@@ -1,7 +1,10 @@
 {{- if .Values.networkPolicy.enabled -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $instNS := $install.namespaces | default dict -}}
 {{- $np := .Values.networkPolicy | default dict -}}
-{{- $computeNs := $np.computeNamespace | default "" | toString | trim -}}
-{{- $storageNs := $np.storageNamespace | default "" | toString | trim -}}
+{{- $computeNs := ternary ($instNS.compute | default "") ($np.computeNamespace | default "") $hasInstall | toString | trim -}}
+{{- $storageNs := ternary ($instNS.storage | default "") ($np.storageNamespace | default "") $hasInstall | toString | trim -}}
 # 1. Allow issuer pods to reach only their dedicated Valkey on TLS port 6379.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -71,28 +74,28 @@ spec:
         {{- if $computeNs }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $computeNs }}
+              kubernetes.io/metadata.name: {{ $computeNs | quote }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: allodium-gateway
               app.kubernetes.io/component: gateway
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $computeNs }}
+              kubernetes.io/metadata.name: {{ $computeNs | quote }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: polaris
               app.kubernetes.io/component: server
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $computeNs }}
+              kubernetes.io/metadata.name: {{ $computeNs | quote }}
           podSelector:
             matchLabels:
               app: trino-warehouse
               role: coordinator
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $computeNs }}
+              kubernetes.io/metadata.name: {{ $computeNs | quote }}
           podSelector:
             matchLabels:
               app: spark-cluster
@@ -101,7 +104,7 @@ spec:
                 operator: Exists
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $computeNs }}
+              kubernetes.io/metadata.name: {{ $computeNs | quote }}
           podSelector:
             matchLabels:
               app: tool-session
@@ -109,7 +112,7 @@ spec:
         {{- if $storageNs }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ $storageNs }}
+              kubernetes.io/metadata.name: {{ $storageNs | quote }}
           podSelector:
             matchLabels:
               app.kubernetes.io/name: query-log

@@ -1,4 +1,13 @@
 {{- if .Values.setup.enabled }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
+{{- $sec := $install.secrets | default dict }}
+{{- $adminSecret := ternary ($sec.postgresAdmin | default "") (.Values.database.adminPasswordSecret | default "") $hasInstall }}
+{{- $writerSecret := required "queryHistory.writerPasswordSecret is required" (ternary ($sec.queryLogWriter | default "") (.Values.queryHistory.writerPasswordSecret | default "") $hasInstall) }}
+{{- $readerSecret := required "queryHistory.readerPasswordSecret is required" (ternary ($sec.queryLogReader | default "") (.Values.queryHistory.readerPasswordSecret | default "") $hasInstall) }}
+{{- $maintainerSecret := required "queryHistory.maintainerPasswordSecret is required" (ternary ($sec.queryLogMaintainer | default "") (.Values.queryHistory.maintainerPasswordSecret | default "") $hasInstall) }}
+{{- $polarisSecret := required "polaris.passwordSecret is required" (ternary ($sec.polarisDb | default "") (.Values.polaris.passwordSecret | default "") $hasInstall) }}
+{{- $verifierSecret := required "accessRules.verifierPasswordSecret is required" (ternary ($sec.accessRulesVerifier | default "") ((.Values.accessRules | default dict).verifierPasswordSecret | default "") $hasInstall) }}
 # Creates or updates the polaris, query_history and access_rules roles,
 # databases and grants, the query_log.records table and its first
 # partitions, and the access_rules tables with the trigger that records
@@ -29,10 +38,7 @@ spec:
       restartPolicy: Never
       # Talks only to Postgres, never to the Kubernetes API.
       automountServiceAccountToken: false
-      {{- with .Values.setup.imagePullSecrets }}
-      imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+      {{- include "allodium-dataplane-postgres.imagePullSecrets" . | nindent 6 }}
       securityContext:
         {{- include "allodium-dataplane-postgres.jobPodSecurityContext" . | nindent 8 }}
       containers:
@@ -58,32 +64,32 @@ spec:
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.database.adminPasswordSecret }}
+                  name: {{ $adminSecret | quote }}
                   key: password
             - name: QUERY_LOG_WRITER_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "queryHistory.writerPasswordSecret is required" .Values.queryHistory.writerPasswordSecret }}
+                  name: {{ $writerSecret | quote }}
                   key: password
             - name: QUERY_LOG_READER_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "queryHistory.readerPasswordSecret is required" .Values.queryHistory.readerPasswordSecret }}
+                  name: {{ $readerSecret | quote }}
                   key: password
             - name: QUERY_LOG_MAINTAINER_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "queryHistory.maintainerPasswordSecret is required" .Values.queryHistory.maintainerPasswordSecret }}
+                  name: {{ $maintainerSecret | quote }}
                   key: password
             - name: POLARIS_DB_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "polaris.passwordSecret is required" .Values.polaris.passwordSecret }}
+                  name: {{ $polarisSecret | quote }}
                   key: password
             - name: ACCESS_RULES_VERIFIER_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ required "accessRules.verifierPasswordSecret is required" (.Values.accessRules | default dict).verifierPasswordSecret }}
+                  name: {{ $verifierSecret | quote }}
                   key: password
           securityContext:
             {{- include "allodium-dataplane-postgres.jobContainerSecurityContext" . | nindent 12 }}

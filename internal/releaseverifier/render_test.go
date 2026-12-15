@@ -438,7 +438,7 @@ func TestRenderManifest(t *testing.T) {
 	if counting.calls != 0 {
 		t.Errorf("FetchChart called %d times for unmapped manifest, want 0", counting.calls)
 	}
-	if _, err := renderManifestComponent(context.Background(), release.Component{Name: "rogue", Namespace: "kube-system", Chart: &chartA}, counting, opts); !errors.Is(err, ErrUnmappedNamespace) {
+	if _, err := renderManifestComponent(context.Background(), release.Component{Name: "rogue", Namespace: "kube-system", Chart: &chartA}, nil, counting, opts); !errors.Is(err, ErrUnmappedNamespace) {
 		t.Fatalf("renderManifestComponent unmapped err = %v, want ErrUnmappedNamespace", err)
 	}
 	if counting.calls != 0 {

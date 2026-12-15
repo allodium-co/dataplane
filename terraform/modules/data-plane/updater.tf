@@ -117,6 +117,13 @@ resource "kubernetes_role" "updater_own" {
     resource_names = [local.updater_allowlist_name]
     verbs          = ["get", "update", "patch"]
   }
+
+  rule {
+    api_groups     = [""]
+    resources      = ["configmaps"]
+    resource_names = [local.install_config_name]
+    verbs          = ["get"]
+  }
 }
 
 resource "kubernetes_role_binding" "updater_own" {
@@ -683,6 +690,11 @@ resource "kubernetes_deployment" "updater" {
           }
 
           env {
+            name  = "VERIFIER_INSTALL_CONFIG_NAME"
+            value = kubernetes_config_map.install_config.metadata[0].name
+          }
+
+          env {
             name  = "VERIFIER_EXTRA_ALLOWED_DIGESTS"
             value = join(",", var.updater_extra_allowed_digests)
           }
@@ -790,6 +802,7 @@ resource "kubernetes_deployment" "updater" {
     kubernetes_role_binding.updater_readonly,
     kubernetes_config_map.updater_pinned_root,
     kubernetes_config_map.updater_cosign_keys,
+    kubernetes_config_map.install_config,
     kubernetes_manifest.updater_allowlist,
     kubernetes_secret.updater_image_pull,
     kubernetes_network_policy.updater_default_deny_egress,

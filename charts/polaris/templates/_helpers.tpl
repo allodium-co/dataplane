@@ -90,10 +90,18 @@ POLARIS_FEATURES__<FLAG>_. The deployment annotates its pod with a hash of
 this, since Polaris reads the file only at start.
 */}}
 {{- define "polaris.applicationProperties" -}}
-{{- if not (kindIs "bool" .Values.dropWithPurge) }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $drop := .Values.dropWithPurge -}}
+{{- if gt (len $install) 0 -}}
+{{- $cat := $install.catalog | default dict -}}
+{{- if hasKey $cat "dropWithPurge" -}}
+{{- $drop = $cat.dropWithPurge -}}
+{{- end -}}
+{{- end -}}
+{{- if not (kindIs "bool" $drop) }}
 {{- fail "dropWithPurge must be true or false" }}
 {{- end -}}
-polaris.features."DROP_WITH_PURGE_ENABLED"={{ .Values.dropWithPurge }}
+polaris.features."DROP_WITH_PURGE_ENABLED"={{ $drop }}
 {{ end -}}
 
 {{/*
@@ -161,21 +169,64 @@ otherwise the fallback tag.
 {{- end -}}
 {{- end }}
 
+{{- define "polaris.manifestImage" -}}
+{{- $root := index . 0 -}}
+{{- $key := index . 1 -}}
+{{- $imgs := $root.Values.images | default (($root.Values.global | default dict).images | default dict) -}}
+{{- $spec := index $imgs $key | default dict -}}
+{{- if $spec.ref -}}
+{{- $spec.ref -}}
+{{- else if and $spec.repository $spec.tag -}}
+{{- printf "%s:%s" $spec.repository (toString $spec.tag) -}}
+{{- else if and $spec.repository $spec.digest -}}
+{{- printf "%s@%s" $spec.repository $spec.digest -}}
+{{- end -}}
+{{- end }}
+
 {{- define "polaris.serverImage" -}}
+{{- $fromManifest := include "polaris.manifestImage" (list . "polaris") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
 {{- include "polaris.imageRef" (list .Values.image .Chart.AppVersion) -}}
+{{- end -}}
 {{- end }}
 
 {{- define "polaris.adminToolImage" -}}
+{{- $fromManifest := include "polaris.manifestImage" (list . "polaris-admin-tool") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
 {{- $img := .Values.adminToolImage | default dict -}}
 {{- $repo := $img.repository | default "apache/polaris-admin-tool" -}}
 {{- $tag := $img.tag | default .Values.image.tag -}}
 {{- include "polaris.imageRef" (list (dict "repository" $repo "tag" $tag "digest" ($img.digest | default "")) .Chart.AppVersion) -}}
+{{- end -}}
 {{- end }}
 
 {{- define "polaris.postgresClientImage" -}}
+{{- $fromManifest := include "polaris.manifestImage" (list . "postgres") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
 {{- include "polaris.imageRef" (list .Values.persistence.postgres.clientImage "14") -}}
+{{- end -}}
 {{- end }}
 
 {{- define "polaris.catalogImage" -}}
+{{- $fromManifest := include "polaris.manifestImage" (list . "alpine-curl") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
 {{- include "polaris.imageRef" (list .Values.catalog.image "8.20.0") -}}
+{{- end -}}
+{{- end }}
+
+{{- define "polaris.waitForPostgresImage" -}}
+{{- $fromManifest := include "polaris.manifestImage" (list . "busybox") -}}
+{{- if $fromManifest -}}
+{{- $fromManifest -}}
+{{- else -}}
+{{- .Values.waitForPostgres.image -}}
+{{- end -}}
 {{- end }}

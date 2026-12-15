@@ -1,3 +1,6 @@
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $sa := ternary (($install.serviceAccounts | default dict).issuerJwksTlsInit | default "") ((.Values.jwksTls | default dict).initServiceAccount | default "") $hasInstall | default "allodium-issuer-jwks-tls-init" -}}
 {{- $mirrorCfg := include "allodium-dataplane-issuer.jwksCAMirrorConfig" . | fromYaml -}}
 # Versioned Job that ensures Secret/issuer-jwks-tls-cert exists in-cluster
 # before Deployment/issuer rolls out. Adopts any legacy Secret/issuer-jwks-tls
@@ -25,7 +28,7 @@ spec:
         app.kubernetes.io/component: jwks-tls-init
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ (.Values.jwksTls | default dict).initServiceAccount | default "allodium-issuer-jwks-tls-init" }}
+      serviceAccountName: {{ $sa | quote }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}

@@ -1,6 +1,8 @@
 {{- if include "allodium-dataplane-compute.queryLog.enabled" . }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
 {{- $svc := .Values.queryLog.service | default dict }}
 {{- $pg := $svc.postgres | default dict }}
+{{- $pgPasswordSecret := dig "secrets" "queryLogWriter" "" $install | default ($pg.passwordSecret | default "query-log-writer") }}
 {{- /* A SHA-256 of the writer role's password, set by whoever generates that
        password, never the password itself. As a pod-template annotation it
        rolls the service when the password is rotated: PGPASSWORD is read
@@ -74,7 +76,7 @@ spec:
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: {{ $pg.passwordSecret | default "query-log-writer" | quote }}
+                  name: {{ $pgPasswordSecret | quote }}
                   key: password
           ports:
             - name: otlp-http

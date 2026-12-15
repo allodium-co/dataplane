@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/allodium-co/dataplane/internal/installconfig"
 	"github.com/allodium-co/dataplane/internal/k8sclient"
 )
 
@@ -372,6 +373,12 @@ func UpdaterNamespaceRBACRules() []PolicyRule {
 			Resources:     []string{ImageAllowListResource},
 			ResourceNames: []string{AllowListObjectName},
 			Verbs:         []string{"get", "update", "patch"},
+		},
+		{
+			APIGroups:     []string{""},
+			Resources:     []string{"configmaps"},
+			ResourceNames: []string{installconfig.ConfigMapName},
+			Verbs:         []string{"get"},
 		},
 	}
 }

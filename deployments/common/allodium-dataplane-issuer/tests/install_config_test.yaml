@@ -1,0 +1,111 @@
+suite: install config rendering and schema guards
+templates:
+  - templates/deployment.yaml
+  - templates/service-accounts-init-job.yaml
+  - templates/networkpolicies.yaml
+tests:
+  - it: renders issuer from typed install facts and manifest images
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        workspaceId: ws-acme123456
+        agentId: ws-acme123456
+        domain: lakehouse.acme.internal
+        toolsDomain: tools.acme.internal
+        workspaceOrigin: https://acme.app.allodium.io
+        namespaces:
+          issuer: tenant-acme-issuer
+          storage: tenant-acme-storage
+          compute: tenant-acme-compute
+          ingressController: ingress-nginx
+        auth:
+          issuerUrl: https://login.lakehouse.acme.internal
+          jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+          tokenUrl: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token
+          audience: allodium-dp
+          requireAuth: true
+          jwksCaSecretName: issuer-jwks-ca-cert
+          jwksCaSecretKey: ca.crt
+        issuer:
+          idpMappingConfigMap: issuer-idp-mapping
+          idpMappingHash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          signingKey:
+            existingSecret: ""
+            rotation:
+              enabled: true
+              schedule: "0 3 * * *"
+              maxKeyAge: "2160h"
+              publishWait: "24h"
+              retireWait: "24h"
+        secrets:
+          imagePull:
+            issuer:
+              - image-pull
+        serviceAccounts:
+          issuer: allodium-issuer
+          issuerKeyInit: allodium-issuer-key-init
+          issuerKeyRotator: allodium-issuer-key-rotator
+          issuerJwksTlsInit: allodium-issuer-jwks-tls-init
+          issuerValkeyInit: allodium-issuer-valkey-init
+          issuerServiceAccountsInit: allodium-issuer-sa-init
+          postgresRoleSecrets: allodium-postgres-role-secrets
+          agent: allodium-agent
+          gateway: allodium-gateway
+          gatewayMaskSaltInit: allodium-gateway-mask-salt-init
+          gatewayValkeyInit: allodium-gateway-valkey-init
+          polarisBootstrap: allodium-polaris-bootstrap
+          polarisCredsInit: allodium-polaris-creds-init
+          trinoInternalInit: allodium-trino-internal-init
+          trinoWarehouse: allodium-trino-warehouse
+          sparkDriver: allodium-spark-driver
+          sparkExecutor: allodium-spark-executor
+      images:
+        issuer:
+          ref: "ghcr.io/allodium-co/dataplane/issuer@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - template: templates/deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/issuer@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      - template: templates/deployment.yaml
+        documentIndex: 0
+        contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: ISSUER_WORKSPACE_ID
+            value: "ws-acme123456"
+      - template: templates/service-accounts-init-job.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.metadata.annotations["checksum/idp-mapping"]
+          value: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+  - it: rejects an image field smuggled into install
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        image: "evil.example/issuer:latest"
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects invalid domain characters in install.domain
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        domain: "bad\n{{ .Values.images }}"
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects truncated install config missing required namespaces
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        namespaces:
+          issuer: tenant-acme-issuer
+    asserts:
+      - failedTemplate: {}

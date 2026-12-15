@@ -1,4 +1,6 @@
-{{- if .Values.gatewayDomain }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $gatewayDomain := ternary ($install.domain | default "") .Values.gatewayDomain (gt (len $install) 0) }}
+{{- if $gatewayDomain }}
 # The gateway's Envoys reach the agent's xDS server here. The name and port
 # are fixed: the compute umbrella's Envoy bootstrap dials them.
 apiVersion: v1

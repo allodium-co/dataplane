@@ -1,6 +1,9 @@
-{{- $sk := .Values.signingKey | default dict -}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) -}}
+{{- $hasInstall := gt (len $install) 0 -}}
+{{- $sk := ternary (($install.issuer | default dict).signingKey | default dict) (.Values.signingKey | default dict) $hasInstall -}}
+{{- $initSA := ternary (($install.serviceAccounts | default dict).issuerKeyInit | default "") (($sk.initServiceAccount) | default "") $hasInstall | default "allodium-issuer-key-init" -}}
 {{- if not ($sk.existingSecret | default "" | toString | trim) -}}
-{{- $activeKeyFile := $sk.activeKeyFile | default "active.pem" | toString | trim -}}
+{{- $activeKeyFile := (.Values.signingKey | default dict).activeKeyFile | default "active.pem" | toString | trim -}}
 # Ensures Secret/issuer-signing-keys exists in-cluster before Deployment/issuer
 # rolls out. Generates a fresh ES256 (P-256) key on first install, adopts an
 # existing legacy Secret/issuer-signing-key verbatim on upgrade with zero key
@@ -26,7 +29,7 @@ spec:
         app.kubernetes.io/component: signing-key-init
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ $sk.initServiceAccount | default "allodium-issuer-key-init" }}
+      serviceAccountName: {{ $initSA | quote }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-issuer.imagePullSecrets" . | nindent 6 }}

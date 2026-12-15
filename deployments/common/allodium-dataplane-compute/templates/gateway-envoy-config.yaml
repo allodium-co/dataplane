@@ -1,4 +1,6 @@
 {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $trustedProxyHops := ternary (dig "gateway" "trustedProxyHops" 1 $install) .Values.gateway.ingress.trustedProxyHops (gt (len $install) 0) }}
 # Bootstrap of the browser gateway's Envoy. Only the shape of the proxy lives
 # here; the agent serves the per-warehouse and catalog routes and clusters
 # over xDS, so adding or removing a warehouse never restarts the gateway.
@@ -99,7 +101,7 @@ data:
                     # policy enforced, any pod that reaches this port can
                     # set the client address and the scheme.
                     use_remote_address: true
-                    xff_num_trusted_hops: {{ int .Values.gateway.ingress.trustedProxyHops }}
+                    xff_num_trusted_hops: {{ int $trustedProxyHops }}
                     rds:
                       route_config_name: warehouses
                       config_source:

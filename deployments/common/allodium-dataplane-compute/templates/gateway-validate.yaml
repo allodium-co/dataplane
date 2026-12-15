@@ -15,8 +15,10 @@
   fall back to. The Terraform module validates the same rules with fuller
   messages; these checks keep a direct Helm install to the same contract.
 */}}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- $gw := .Values.gateway | default dict }}
-{{- $domain := $gw.domain | default "" }}
+{{- $domain := ternary ($install.domain | default "") ($gw.domain | default "") $hasInstall }}
 {{- if $domain }}
 {{- /*
   A lowercase DNS name of at least two labels, each 1-63 chars of [a-z0-9-]
@@ -28,7 +30,7 @@
 {{- fail (printf "allodium-dataplane-compute: gateway.domain %q is not a valid parent domain. Use a lowercase DNS name of at least two labels (e.g. lakehouse.acme.internal), with no wildcard, scheme, port, path or trailing dot — services are served at <name>.<gateway.domain>." $domain) }}
 {{- end }}
 
-{{- $origin := $gw.workspaceOrigin | default "" }}
+{{- $origin := ternary ($install.workspaceOrigin | default "") ($gw.workspaceOrigin | default "") $hasInstall }}
 {{- if not $origin }}
 {{- fail "allodium-dataplane-compute: gateway.domain is set but gateway.workspaceOrigin is empty. Set it to the exact origin of your workspace UI (e.g. https://acme.app.allodium.io); the gateway only accepts cross-origin requests from that origin." }}
 {{- end }}
@@ -43,7 +45,7 @@
 {{- fail (printf "allodium-dataplane-compute: gateway.workspaceOrigin %q must be an origin of the form https://host[:port] with no path, trailing slash or query (e.g. https://acme.app.allodium.io). Plain http is accepted only for localhost or *.localhost." $origin) }}
 {{- end }}
 
-{{- $tls := $gw.tls | default dict }}
+{{- $tls := ternary (dig "gateway" "tls" dict $install) ($gw.tls | default dict) $hasInstall | default dict }}
 {{- $secretName := $tls.secretName | default "" }}
 {{- $certManager := $tls.certManager | default dict }}
 {{- $issuerName := $certManager.issuerName | default "" }}
@@ -89,7 +91,7 @@
   domain are too, but telling them apart needs the public suffix list, so
   the message names the rule.
 */}}
-{{- $toolsDomain := $gw.toolsDomain | default "" }}
+{{- $toolsDomain := ternary ($install.toolsDomain | default "") ($gw.toolsDomain | default "") $hasInstall }}
 {{- if $toolsDomain }}
 {{- if or (gt (len $toolsDomain) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$" $toolsDomain)) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.toolsDomain %q is not a valid parent domain. Use a lowercase DNS name of at least two labels (e.g. acme-tools.example), with no wildcard, scheme, port, path or trailing dot — tools are served at t-<session>.<gateway.toolsDomain>." $toolsDomain) }}
@@ -107,12 +109,14 @@
   mismatched allodium-agent.gatewayDomain fails the gateway's own templates
   with its own message, so it is not reported again here.
 */}}
+{{- if not $hasInstall }}
 {{- $agent := index .Values "allodium-agent" | default dict }}
 {{- $agentGatewayDomain := $agent.gatewayDomain | default "" }}
 {{- if and $agent.enabled (eq $agentGatewayDomain $domain) }}
 {{- $agentTools := $agent.toolsDomain | default $agentGatewayDomain }}
 {{- if ne $agentTools $effectiveTools }}
 {{- fail (printf "allodium-dataplane-compute: the agent serves tools under %q (allodium-agent.toolsDomain %q, or allodium-agent.gatewayDomain when empty) but the Ingress serves them under %q (gateway.toolsDomain %q, or gateway.domain when empty). A mismatch leaves every tool request unrouted. Set allodium-agent.toolsDomain to the same value as gateway.toolsDomain." $agentTools ($agent.toolsDomain | default "") $effectiveTools $toolsDomain) }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -125,12 +129,12 @@
   `default` here: it would turn 0 into the default instead of refusing it.
 */}}
 {{- $ingress := $gw.ingress | default dict }}
-{{- $hops := $ingress.trustedProxyHops }}
+{{- $hops := ternary (dig "gateway" "trustedProxyHops" 0 $install) $ingress.trustedProxyHops $hasInstall }}
 {{- $hopsWhole := or (kindIs "int" $hops) (kindIs "int64" $hops) (and (kindIs "float64" $hops) (eq $hops (floor $hops))) }}
 {{- if or (not $hopsWhole) (lt (int $hops) 1) (gt (int $hops) 10) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.ingress.trustedProxyHops %v must be a whole number from 1 to 10: the number of proxies in front of the gateway that each append to X-Forwarded-For, the ingress controller included (1 for ingress-nginx alone). Envoy takes the client address that many entries back, and with 0 it would overwrite the ingress's X-Forwarded-Proto: https with http." $hops) }}
 {{- end }}
-{{- else }}
+{{- else if not $hasInstall }}
 {{- $agent := index .Values "allodium-agent" | default dict }}
 {{- if and $agent.enabled $agent.gatewayDomain }}
 {{- fail (printf "allodium-dataplane-compute: allodium-agent.gatewayDomain %q is set but gateway.domain is empty. Without gateway.domain no gateway renders, so no Envoy ever applies the routes the agent serves and every warehouse stays starting. Set gateway.domain to the same domain, or unset allodium-agent.gatewayDomain." $agent.gatewayDomain) }}

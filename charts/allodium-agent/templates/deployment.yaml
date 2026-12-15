@@ -2,17 +2,68 @@
 {{- include "agent.validateJwksJson" . }}
 {{- include "agent.validateServiceAccounts" . }}
 {{- include "agent.validateSparkExecutorQuota" . }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- /* Unset (null) keeps Spark off, the default. Anything but a bool is
        refused rather than read: a string "false" is truthy in a template, so
        it would hand the agent Spark's key and catalog credential while
        SPARK_ENABLED said off. */}}
 {{- $spark := .Values.compute.spark | default dict }}
 {{- $sparkEnabled := false }}
-{{- if kindIs "bool" $spark.enabled }}
+{{- if $hasInstall }}
+{{- $sparkEnabled = dig "spark" "enabled" false $install }}
+{{- else if kindIs "bool" $spark.enabled }}
 {{- $sparkEnabled = $spark.enabled }}
 {{- else if not (kindIs "invalid" $spark.enabled) }}
 {{- fail (printf "compute.spark.enabled must be true or false, not %q." (toString $spark.enabled)) }}
 {{- end }}
+{{- $controlPlaneUrl := ternary (dig "controlPlane" "url" "" $install) .Values.controlPlaneUrl $hasInstall }}
+{{- $controlPlaneTls := ternary (dig "controlPlane" "tls" false $install) .Values.controlPlaneTls $hasInstall }}
+{{- $cpCaName := ternary (dig "controlPlane" "caSecretRef" "name" "" $install) (.Values.controlPlaneTlsCaBundleSecretRef.name | default "") $hasInstall }}
+{{- $cpCaKey := ternary (dig "controlPlane" "caSecretRef" "key" "ca.crt" $install | default "ca.crt") (.Values.controlPlaneTlsCaBundleSecretRef.key | default "ca.crt") $hasInstall }}
+{{- $agentId := ternary ($install.agentId | default "") .Values.agentId $hasInstall }}
+{{- $workspaceId := ternary ($install.workspaceId | default "") .Values.workspaceId $hasInstall }}
+{{- $k8sNamespace := dig "namespaces" "compute" "" $install | default .Values.k8sNamespace }}
+{{- $gatewayDomain := ternary ($install.domain | default "") .Values.gatewayDomain $hasInstall }}
+{{- $toolsDomain := ternary ($install.toolsDomain | default "") .Values.toolsDomain $hasInstall }}
+{{- $gatewayWorkspaceOrigin := ternary ($install.workspaceOrigin | default "") .Values.gatewayWorkspaceOrigin $hasInstall }}
+{{- $storageNs := dig "namespaces" "storage" "" $install }}
+{{- $gatewayQueryLogUrl := ternary (printf "http://query-log-reader.%s.svc.cluster.local:8080" $storageNs) .Values.gatewayQueryLogUrl (and $hasInstall (ne $storageNs "")) }}
+{{- $pullSecretNames := list }}
+{{- if $hasInstall }}
+{{- range (dig "secrets" "imagePull" "compute" (list) $install) }}
+{{- $pullSecretNames = append $pullSecretNames (toString .) }}
+{{- end }}
+{{- else }}
+{{- range (.Values.imagePullSecrets | default list) }}
+{{- $pullSecretNames = append $pullSecretNames (toString .name) }}
+{{- end }}
+{{- end }}
+{{- $sparkSA := dig "serviceAccounts" "sparkDriver" "" $install | default .Values.compute.sparkServiceAccount }}
+{{- $sparkExecSA := dig "serviceAccounts" "sparkExecutor" "" $install | default .Values.compute.sparkExecutorServiceAccount }}
+{{- $installQuota := dig "spark" "executorQuota" dict $install }}
+{{- $executorQuota := ternary $installQuota (.Values.compute.sparkExecutorQuota | default dict) (gt (len $installQuota) 0) }}
+{{- $s3Endpoint := ternary (dig "objectStore" "endpoint" "" $install) .Values.compute.s3Endpoint $hasInstall }}
+{{- $s3Region := dig "objectStore" "region" "" $install | default .Values.compute.s3Region }}
+{{- $s3CredSecret := dig "objectStore" "credentialsSecret" "" $install | default .Values.compute.s3CredentialsSecret.name }}
+{{- $vendedCredentials := ternary (eq (dig "objectStore" "credentialMode" "vended" $install) "vended") .Values.compute.vendedCredentials $hasInstall }}
+{{- $sparkCreds := $spark.credentialsSecret | default dict }}
+{{- $sparkCredSecret := dig "spark" "credentialsSecret" "" $install | default ($sparkCreds.name | default "") }}
+{{- $jwtIssuer := ternary (dig "auth" "issuerUrl" "" $install) .Values.compute.jwt.issuer $hasInstall }}
+{{- $jwtAudience := ternary (dig "auth" "audience" "" $install) .Values.compute.jwt.audience $hasInstall }}
+{{- $jwtJwksUri := ternary (dig "auth" "jwksUri" "" $install) .Values.compute.jwt.jwksUri $hasInstall }}
+{{- $jwtJwksJson := ternary "" .Values.compute.jwt.jwksJson $hasInstall }}
+{{- $jwksCA := .Values.compute.jwt.jwksCaSecretRef | default dict }}
+{{- $jwksCaName := ternary (dig "auth" "jwksCaSecretName" "" $install) ($jwksCA.name | default "") $hasInstall }}
+{{- $jwksCaKey := ternary (dig "auth" "jwksCaSecretKey" "ca.crt" $install | default "ca.crt") ($jwksCA.key | default "ca.crt") $hasInstall }}
+{{- $requireAuth := ternary (dig "auth" "requireAuth" false $install) .Values.compute.jwt.requireAuth $hasInstall }}
+{{- $sparkRequireAuth := ternary (dig "auth" "requireAuth" false $install) .Values.compute.spark.requireAuth $hasInstall }}
+{{- $ruleBundleSA := dig "serviceAccounts" "trinoWarehouse" "" $install | default .Values.compute.trinoRuleBundle.serviceAccount }}
+{{- $waitImage := (index $images "alpine-curl" | default dict).ref | default .Values.compute.catalogCredentialSecret.waitImage }}
+{{- $trinoImage := (index $images "trino" | default dict).ref | default .Values.compute.trinoImage }}
+{{- $trinoOpaImage := (index $images "trino-opa" | default dict).ref | default .Values.compute.trinoOpaImage }}
+{{- $agentVersion := (index $images "allodium-agent" | default dict).tag | default .Values.image.tag | default .Chart.AppVersion }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -38,9 +89,11 @@ spec:
     spec:
       serviceAccountName: {{ include "agent.serviceAccountName" . }}
       automountServiceAccountToken: true
-      {{- with .Values.imagePullSecrets }}
+      {{- if $pullSecretNames }}
       imagePullSecrets:
-        {{- toYaml . | nindent 8 }}
+        {{- range $pullSecretNames }}
+        - name: {{ . | quote }}
+        {{- end }}
       {{- end }}
       securityContext:
         runAsNonRoot: true
@@ -72,7 +125,7 @@ spec:
         # placeholder. The Secret is mounted (not env) so each poll re-reads
         # the live value.
         - name: wait-for-catalog-credentials
-          image: {{ .Values.compute.catalogCredentialSecret.waitImage | quote }}
+          image: {{ $waitImage | quote }}
           command:
             - /bin/sh
             - -c
@@ -120,30 +173,30 @@ spec:
             - name: health
               containerPort: {{ .Values.healthPort }}
               protocol: TCP
-            {{- if .Values.gatewayDomain }}
+            {{- if $gatewayDomain }}
             - name: xds
               containerPort: {{ .Values.xdsPort }}
               protocol: TCP
             {{- end }}
           env:
             - name: CONTROL_PLANE_URL
-              value: {{ .Values.controlPlaneUrl | quote }}
+              value: {{ $controlPlaneUrl | quote }}
             - name: CONTROL_PLANE_TLS
-              value: {{ .Values.controlPlaneTls | quote }}
-            {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+              value: {{ $controlPlaneTls | quote }}
+            {{- if $cpCaName }}
             # Custom CA bundle the agent trusts for the control-plane server
             # cert in addition to the system roots, mounted below from
             # controlPlaneTlsCaBundleSecretRef. Unset by default: system root
             # CA validation, no mount, no env var.
             - name: CONTROL_PLANE_TLS_CA_FILE
-              value: {{ printf "/etc/agent/tls/control-plane-ca/%s" .Values.controlPlaneTlsCaBundleSecretRef.key | quote }}
+              value: {{ printf "/etc/agent/tls/control-plane-ca/%s" $cpCaKey | quote }}
             {{- end }}
             - name: AGENT_ID
-              value: {{ .Values.agentId | quote }}
+              value: {{ $agentId | quote }}
             - name: WORKSPACE_ID
-              value: {{ .Values.workspaceId | quote }}
+              value: {{ $workspaceId | quote }}
             - name: K8S_NAMESPACE
-              value: {{ .Values.k8sNamespace | quote }}
+              value: {{ $k8sNamespace | quote }}
             - name: HEALTH_PORT
               value: {{ .Values.healthPort | quote }}
             - name: CONTROL_PLANE_TOKEN
@@ -153,11 +206,11 @@ spec:
                   key: {{ .Values.controlPlaneTokenSecret.key }}
                   optional: true
             - name: TRINO_IMAGE
-              value: {{ .Values.compute.trinoImage | quote }}
+              value: {{ $trinoImage | quote }}
             # The coordinators' OPA access-control sidecar; empty runs the
             # agent's pinned default.
             - name: TRINO_OPA_IMAGE
-              value: {{ .Values.compute.trinoOpaImage | quote }}
+              value: {{ $trinoOpaImage | quote }}
             # Where warehouse coordinators post completed queries; empty
             # leaves the query log off.
             - name: QUERY_LOG_COLLECTOR_URL
@@ -170,25 +223,21 @@ spec:
               value: {{ include "agent.sparkImage" . | quote }}
             - name: SPARK_IMAGE_PULL_POLICY
               value: {{ .Values.compute.sparkImagePullPolicy | quote }}
-            {{- with .Values.imagePullSecrets }}
+            {{- if $pullSecretNames }}
             # The same pull Secrets as this pod's, comma-separated and by name
             # only, for the agent to put on every Trino, Spark and tool pod it
             # creates. Left out when there are none, which the agent reads as
             # no pull secrets.
-            {{- $pullSecretNames := list }}
-            {{- range . }}
-            {{- $pullSecretNames = append $pullSecretNames .name }}
-            {{- end }}
             - name: IMAGE_PULL_SECRETS
               value: {{ join "," $pullSecretNames | quote }}
             {{- end }}
             - name: SPARK_SERVICE_ACCOUNT
-              value: {{ .Values.compute.sparkServiceAccount | quote }}
+              value: {{ $sparkSA | quote }}
             # Executors run as their own ServiceAccount, with no RBAC, so tenant
             # code on them has no Kubernetes API access. The cluster's admission
             # policy admits driver-created pods only under this same account.
             - name: SPARK_EXECUTOR_SERVICE_ACCOUNT
-              value: {{ .Values.compute.sparkExecutorServiceAccount | quote }}
+              value: {{ $sparkExecSA | quote }}
             # The agent puts this class on the executor pod template so it
             # matches the cluster's executor admission policy and ResourceQuota.
             - name: SPARK_EXECUTOR_PRIORITY_CLASS
@@ -198,7 +247,6 @@ spec:
             # cluster's executor size with these to report a cluster the quota
             # starves, without reading the ResourceQuota itself. A changed quota
             # changes this env, which restarts the agent with the new limits.
-            {{- $executorQuota := .Values.compute.sparkExecutorQuota | default dict }}
             - name: SPARK_EXECUTOR_QUOTA_PODS
               value: {{ $executorQuota.pods | quote }}
             - name: SPARK_EXECUTOR_QUOTA_CPU
@@ -232,9 +280,9 @@ spec:
             - name: CATALOG_NAME
               value: {{ .Values.compute.catalogName | quote }}
             - name: S3_ENDPOINT
-              value: {{ .Values.compute.s3Endpoint | quote }}
+              value: {{ $s3Endpoint | quote }}
             - name: S3_CREDENTIALS_SECRET
-              value: {{ required "compute.s3CredentialsSecret.name must name the object-store credentials Secret" .Values.compute.s3CredentialsSecret.name | quote }}
+              value: {{ required "compute.s3CredentialsSecret.name must name the object-store credentials Secret" $s3CredSecret | quote }}
             - name: S3_CREDENTIALS_ACCESS_KEY_KEY
               value: {{ .Values.compute.s3CredentialsSecret.accessKeyKey | quote }}
             - name: S3_CREDENTIALS_SECRET_KEY_KEY
@@ -244,21 +292,20 @@ spec:
             # agent puts secretKeyRefs to it into the Spark drivers it creates
             # and never reads it; drivers never get S3_CREDENTIALS_SECRET, so
             # retiring Spark's key never touches Polaris's.
-            {{- $sparkCreds := $spark.credentialsSecret | default dict }}
             - name: SPARK_S3_CREDENTIALS_SECRET
-              value: {{ required "compute.spark.credentialsSecret.name must name Spark's object-store credentials Secret when compute.spark.enabled is true" $sparkCreds.name | quote }}
+              value: {{ required "compute.spark.credentialsSecret.name must name Spark's object-store credentials Secret when compute.spark.enabled is true" $sparkCredSecret | quote }}
             - name: SPARK_S3_CREDENTIALS_ACCESS_KEY_KEY
               value: {{ required "compute.spark.credentialsSecret.accessKeyKey must name the access key's data key when compute.spark.enabled is true" $sparkCreds.accessKeyKey | quote }}
             - name: SPARK_S3_CREDENTIALS_SECRET_KEY_KEY
               value: {{ required "compute.spark.credentialsSecret.secretKeyKey must name the secret key's data key when compute.spark.enabled is true" $sparkCreds.secretKeyKey | quote }}
             {{- end }}
             - name: S3_REGION
-              value: {{ .Values.compute.s3Region | quote }}
+              value: {{ $s3Region | quote }}
             # "true": warehouses read files with credentials Polaris vends per
             # table and get no key from S3_CREDENTIALS_SECRET. "false": they
             # use that static key. The agent accepts only these two values.
             - name: WAREHOUSE_VENDED_CREDENTIALS
-              value: {{ .Values.compute.vendedCredentials | quote }}
+              value: {{ $vendedCredentials | quote }}
             # Query-path JWT auth for agent-spawned Trino warehouses (TenantSpec
             # identity.*). JWKS is public keys only, delivered as a JSON string
             # (TRINO_JWT_JWKS) or as a live endpoint URL (TRINO_JWT_JWKS_URI).
@@ -267,15 +314,14 @@ spec:
             # keys are fetched live on rotation; TRINO_JWT_JWKS is used when the
             # URI is absent.
             - name: TRINO_JWT_ISSUER
-              value: {{ .Values.compute.jwt.issuer | quote }}
+              value: {{ $jwtIssuer | quote }}
             - name: TRINO_JWT_AUDIENCE
-              value: {{ .Values.compute.jwt.audience | quote }}
+              value: {{ $jwtAudience | quote }}
             - name: TRINO_JWT_JWKS
-              value: {{ .Values.compute.jwt.jwksJson | quote }}
+              value: {{ $jwtJwksJson | quote }}
             - name: TRINO_JWT_JWKS_URI
-              value: {{ .Values.compute.jwt.jwksUri | quote }}
-            {{- $jwksCA := .Values.compute.jwt.jwksCaSecretRef | default dict }}
-            {{- if $jwksCA.name }}
+              value: {{ $jwtJwksUri | quote }}
+            {{- if $jwksCaName }}
             # The in-cluster issuer's private CA Secret (issuer-jwks-ca),
             # decoupled from controlPlaneTlsCaBundleSecretRef (which covers the
             # agent's gRPC dial only). The agent passes only the Secret's name
@@ -283,12 +329,12 @@ spec:
             # Connect driver (Envoy) mounts only this key directly as its sole
             # JWKS trust root (no system-CA merge).
             - name: TRINO_JWT_JWKS_CA_SECRET_NAME
-              value: {{ $jwksCA.name | quote }}
+              value: {{ $jwksCaName | quote }}
             - name: TRINO_JWT_JWKS_CA_SECRET_KEY
-              value: {{ $jwksCA.key | default "ca.crt" | quote }}
+              value: {{ $jwksCaKey | quote }}
             {{- end }}
             - name: WAREHOUSE_REQUIRE_AUTH
-              value: {{ .Values.compute.jwt.requireAuth | quote }}
+              value: {{ $requireAuth | quote }}
             # gRPC-path auth for agent-spawned Spark Connect clusters. Reuses the
             # same TenantSpec identity.* (TRINO_JWT_* above) — enforced by an Envoy
             # jwt_authn sidecar since Spark Connect has no native JWKS validation.
@@ -296,19 +342,19 @@ spec:
             - name: SPARK_AUTH_PROXY_IMAGE
               value: {{ .Values.compute.spark.authProxyImage | quote }}
             - name: SPARK_REQUIRE_AUTH
-              value: {{ .Values.compute.spark.requireAuth | quote }}
+              value: {{ $sparkRequireAuth | quote }}
             - name: CLUSTER_SPEC_NAME
               value: {{ .Values.reconciler.clusterSpecName | quote }}
             # Browser gateway routes. Empty keeps the gateway off; the routes
             # are maintained by the reconciler loop, so they also need
             # CLUSTER_SPEC_NAME.
             - name: GATEWAY_DOMAIN
-              value: {{ .Values.gatewayDomain | quote }}
+              value: {{ $gatewayDomain | quote }}
             # Domain the tool hosts (t-<sid>, k-<sid>, tools-callback) are
             # served under; empty serves them under GATEWAY_DOMAIN.
             - name: TOOLS_DOMAIN
-              value: {{ .Values.toolsDomain | quote }}
-            {{- if .Values.gatewayDomain }}
+              value: {{ $toolsDomain | quote }}
+            {{- if $gatewayDomain }}
             - name: XDS_PORT
               value: {{ .Values.xdsPort | quote }}
             - name: GATEWAY_POD_SELECTOR
@@ -326,23 +372,23 @@ spec:
             - name: TRINO_RULE_BUNDLE_URL
               value: {{ required "compute.trinoRuleBundle.url must name the gateway's rule bundle Service when gatewayDomain is set" .Values.compute.trinoRuleBundle.url | quote }}
             - name: TRINO_RULE_BUNDLE_SERVICE_ACCOUNT
-              value: {{ required "compute.trinoRuleBundle.serviceAccount must name the ServiceAccount warehouse coordinators run as when gatewayDomain is set" .Values.compute.trinoRuleBundle.serviceAccount | quote }}
+              value: {{ required "compute.trinoRuleBundle.serviceAccount must name the ServiceAccount warehouse coordinators run as when gatewayDomain is set" $ruleBundleSA | quote }}
             {{- end }}
             # The one origin the gateway's CORS policy admits; required once
             # GATEWAY_DOMAIN is set.
             - name: GATEWAY_WORKSPACE_ORIGIN
-              value: {{ .Values.gatewayWorkspaceOrigin | quote }}
+              value: {{ $gatewayWorkspaceOrigin | quote }}
             # The query-log reader the gateway routes history reads to; empty
             # serves no such route. Only its address: the agent never calls it.
             - name: GATEWAY_QUERY_LOG_URL
-              value: {{ .Values.gatewayQueryLogUrl | quote }}
+              value: {{ $gatewayQueryLogUrl | quote }}
             # The tool catalog (tools), as JSON with the values' keys. An entry
             # with an empty image is not offered; validateTools has already
             # refused any image not pinned by digest.
             - name: TOOL_CATALOG
-              value: {{ .Values.tools | default dict | toJson | quote }}
+              value: {{ include "agent.toolsJson" . | quote }}
             - name: AGENT_VERSION
-              value: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
+              value: {{ $agentVersion | quote }}
             # Billing & metering (usage reporter, epic cff.1).
             - name: BILLING_REGION
               value: {{ .Values.usage.region | quote }}
@@ -370,19 +416,19 @@ spec:
             failureThreshold: 3
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
-          {{- if or .Values.usage.persistence.enabled .Values.controlPlaneTlsCaBundleSecretRef.name }}
+          {{- if or .Values.usage.persistence.enabled $cpCaName }}
           volumeMounts:
             {{- if .Values.usage.persistence.enabled }}
             - name: usage-buffer
               mountPath: {{ .Values.usage.persistence.mountPath }}
             {{- end }}
-            {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+            {{- if $cpCaName }}
             - name: control-plane-tls-ca
               mountPath: /etc/agent/tls/control-plane-ca
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if or .Values.usage.persistence.enabled .Values.compute.catalogCredentialSecret.name .Values.controlPlaneTlsCaBundleSecretRef.name }}
+      {{- if or .Values.usage.persistence.enabled .Values.compute.catalogCredentialSecret.name $cpCaName }}
       volumes:
         {{- if .Values.usage.persistence.enabled }}
         - name: usage-buffer
@@ -401,9 +447,9 @@ spec:
                 path: {{ .Values.compute.catalogCredentialSecret.sparkKey }}
               {{- end }}
         {{- end }}
-        {{- if .Values.controlPlaneTlsCaBundleSecretRef.name }}
+        {{- if $cpCaName }}
         - name: control-plane-tls-ca
           secret:
-            secretName: {{ .Values.controlPlaneTlsCaBundleSecretRef.name }}
+            secretName: {{ $cpCaName }}
         {{- end }}
       {{- end }}

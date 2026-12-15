@@ -1,7 +1,15 @@
 {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) }}
+{{- $hasInstall := gt (len $install) 0 }}
 {{- $gw := .Values.gateway }}
 {{- $envoy := $gw.envoy | default dict }}
 {{- $authz := $gw.authz | default dict }}
+{{- $envoyImage := (index $images "envoy" | default dict).ref | default $envoy.image }}
+{{- $gwDomain := ternary ($install.domain | default "") ($gw.domain | default "") $hasInstall }}
+{{- $gwOrigin := ternary ($install.workspaceOrigin | default "") ($gw.workspaceOrigin | default "") $hasInstall }}
+{{- $gwSA := dig "serviceAccounts" "gateway" "" $install | default ($gw.serviceAccount | default "allodium-gateway") }}
+{{- $catalogAdminGroup := ternary (dig "catalog" "adminGroup" "" $install) (dig "catalog" "adminGroup" "" (.Values.polaris | default dict)) $hasInstall }}
 {{- $jwt := include "allodium-dataplane-compute.gateway.jwt" . | fromYaml }}
 {{- $ca := include "allodium-dataplane-compute.gateway.jwksCA" . | fromYaml }}
 {{- /* Where the verifier finds the projected issuer private CA certificate. */}}
@@ -26,7 +34,7 @@
   template, and a mistyped value must not quietly open the rules API on an
   unenforced cluster, so anything but a boolean or null fails the render.
 */}}
-{{- $allowUnenforced := (($gw.rules | default dict).allowUnenforcedNetworkPolicy) }}
+{{- $allowUnenforced := ternary (dig "gateway" "allowUnenforcedNetworkPolicy" false $install) (($gw.rules | default dict).allowUnenforcedNetworkPolicy) $hasInstall }}
 {{- if not (or (kindIs "invalid" $allowUnenforced) (kindIs "bool" $allowUnenforced)) }}
 {{- fail (printf "allodium-dataplane-compute: gateway.rules.allowUnenforcedNetworkPolicy must be true or false, not %q." (toString $allowUnenforced)) }}
 {{- end }}
@@ -64,12 +72,15 @@
 {{- /* Where the verifier finds the mask salt's key (gateway-mask-salt-secret.yaml). */}}
 {{- $maskSaltDir := "/etc/authz/mask-salt" }}
 {{- $agentCompute := (index .Values "allodium-agent" | default dict).compute | default dict }}
-{{- $issuerNs := (.Values.networkPolicy | default dict).issuerNamespace | default "allodium-dataplane-issuer" | toString | trim }}
+{{- $issuerNs := dig "namespaces" "issuer" "" $install | default ((.Values.networkPolicy | default dict).issuerNamespace | default "allodium-dataplane-issuer") | toString | trim }}
 {{- /* Projected ServiceAccount token audience and mount for calling the in-cluster issuer's /internal/machine-token endpoint. */}}
 {{- $issuerMachineAudience := "allodium-issuer-machine" }}
 {{- $issuerMachineTokenDir := "/var/run/secrets/allodium/issuer-machine-token" }}
 {{- $ruleBundleCatalog := $agentCompute.catalogName | default "" | toString | trim }}
-{{- $warehouseSA := ($agentCompute.trinoRuleBundle | default dict).serviceAccount | default "allodium-trino-warehouse" | toString | trim }}
+{{- if and $hasInstall (not $ruleBundleCatalog) }}
+{{- $ruleBundleCatalog = "lakehouse" }}
+{{- end }}
+{{- $warehouseSA := dig "serviceAccounts" "trinoWarehouse" "" $install | default (($agentCompute.trinoRuleBundle | default dict).serviceAccount | default "allodium-trino-warehouse") | toString | trim }}
 {{- if not $ruleBundleCatalog }}
 {{- fail "allodium-dataplane-compute: allodium-agent.compute.catalogName is empty, but the gateway serves the warehouses their access rules. The verifier serves the rules of the one catalog the warehouses query, so without its name every warehouse would load no rules and refuse every query. Set allodium-agent.compute.catalogName (the agent chart defaults it to lakehouse)." }}
 {{- end }}
@@ -123,7 +134,7 @@ spec:
       # mounted into every container: the verifier alone gets one, from
       # kube-api-access below, and an audience-scoped projected token for the
       # in-cluster issuer's /internal/machine-token endpoint.
-      serviceAccountName: {{ (.Values.gateway | default dict).serviceAccount | default "allodium-gateway" }}
+      serviceAccountName: {{ $gwSA }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
@@ -143,7 +154,7 @@ spec:
               {{- include "allodium-dataplane-compute.gateway.labels" . | nindent 14 }}
       containers:
         - name: envoy
-          image: {{ $envoy.image | quote }}
+          image: {{ $envoyImage | quote }}
           imagePullPolicy: IfNotPresent
           # The xDS node id must be the pod name: the agent matches it
           # against the gateway pods it watches (GATEWAY_POD_SELECTOR).
@@ -205,7 +216,7 @@ spec:
             - name: AUTHZ_AUDIENCE
               value: {{ $jwt.audience | quote }}
             - name: AUTHZ_ALLOWED_ORIGIN
-              value: {{ $gw.workspaceOrigin | quote }}
+              value: {{ $gwOrigin | quote }}
             {{- /*
               The live jwksUri, which the gateway requires (checkPolarisOIDC),
               so the gateway trusts exactly the keys Polaris and the
@@ -311,7 +322,7 @@ spec:
             # authz-catalogs cluster in gateway-envoy-config.yaml.
             - name: AUTHZ_CATALOGS_ADDR
               value: "127.0.0.1:9193"
-            {{- with dig "catalog" "adminGroup" "" (.Values.polaris | default dict) }}
+            {{- with $catalogAdminGroup }}
             # Holders of the catalog:admin role may list and create IdP
             # groups' principal roles whatever this is. The deprecated admin
             # group, the one Polaris also gives catalog_admin, may too while
@@ -366,7 +377,7 @@ spec:
             # ServiceAccount token (audience allodium-issuer-machine) and
             # trusting AUTHZ_JWKS_CA_FILE. All three or none.
             - name: AUTHZ_MACHINE_WAREHOUSE_DOMAIN
-              value: {{ $gw.domain | quote }}
+              value: {{ $gwDomain | quote }}
             - name: AUTHZ_MACHINE_TOKEN_ENDPOINT
               value: {{ printf "https://issuer-jwks.%s.svc.cluster.local:8443/internal/machine-token" $issuerNs | quote }}
             - name: AUTHZ_MACHINE_SA_TOKEN_FILE

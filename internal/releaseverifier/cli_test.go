@@ -136,12 +136,24 @@ func newMockK8sTLSServer(t *testing.T) *httptest.Server {
 					"status": map[string]any{"phase": "Running"},
 				}},
 			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tenant-a/configmaps/agent-cfg":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/allodium-updater/configmaps/install-config":
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"apiVersion": "v1",
 				"kind":       "ConfigMap",
-				"metadata":   map[string]any{"name": "agent-cfg", "namespace": "tenant-a"},
+				"metadata":   map[string]any{"name": "install-config", "namespace": "allodium-updater"},
+				"data": map[string]string{
+					"schema_version": "1",
+					"handoff_ready":  "1",
+					"install.json":   `{"schemaVersion":1,"enabled":true}`,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/tenant-a/configmaps/allodium-agent-cfg":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "v1",
+				"kind":       "ConfigMap",
+				"metadata":   map[string]any{"name": "allodium-agent-cfg", "namespace": "tenant-a"},
 				"data":       map[string]any{"mode": "drifted", "extra": "base"},
 			})
 		default:

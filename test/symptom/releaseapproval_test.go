@@ -389,7 +389,7 @@ func assertTerraformUpdaterApprovalRBAC(t *testing.T) {
 		header        string
 		wantRuleCount int
 	}{
-		{header: `resource "kubernetes_role" "updater_own"`, wantRuleCount: 4},
+		{header: `resource "kubernetes_role" "updater_own"`, wantRuleCount: 5},
 		{header: `resource "kubernetes_role" "updater_applier_approvals"`, wantRuleCount: 1},
 	}
 

@@ -182,6 +182,9 @@ run_helm() {
     fail "publish-charts.sh --list"
   fi
 
+  step "check-values-schemas.sh"
+  scripts/check-values-schemas.sh || fail "check-values-schemas.sh"
+
   # The umbrellas are what customers install (published to OCI, consumed by
   # terraform/modules/data-plane). Render each with its defaults, and with
   # every ci/*-values.yaml it has: render-values is what the module always
@@ -444,6 +447,11 @@ run_tf() {
   # channels at validate time. Same as ci.yml.
   step "check-updater-channel-validation"
   scripts/check-updater-channel-validation.sh || fail "check-updater-channel-validation"
+
+  # ConfigMap/install-config must carry handoff_ready=1, schema_version=1, and
+  # never contain any secret value or image reference. Same as ci.yml.
+  step "check-install-config"
+  scripts/check-install-config.sh || fail "check-install-config"
 
   # The release workflow uses check-updater-image-pin.sh to refuse publishing
   # while updater_image still defaults to the all-zeros placeholder digest.

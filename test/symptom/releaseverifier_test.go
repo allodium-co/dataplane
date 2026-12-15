@@ -396,12 +396,15 @@ func TestReleaseVerifierReportsVerifiedReleaseWithDiffAndCLI(t *testing.T) {
 		t.Fatalf("CLI render code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
 
+	upsertInstallConfigMap(t, updaterNS, sampleInstallConfig("tenant-issuer", "tenant-storage", computeNS), true)
+
 	out.Reset()
 	errBuf.Reset()
 	if code := releaseverifier.RunCLIWithIO(timeout(t, 15*time.Second), []string{
 		"diff",
 		"--feed-url", lfs.srv.URL,
 		"--pinned-root", rootPath,
+		"--namespace", updaterNS,
 		"--namespace-map", "issuer=tenant-issuer,storage=tenant-storage,compute=" + computeNS,
 		"--k8s-api-server", apiServer,
 		"--k8s-token-file", tokenFile,

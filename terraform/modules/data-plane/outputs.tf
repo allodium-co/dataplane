@@ -43,6 +43,11 @@ output "updater_allowlist_name" {
   value       = local.updater_allowlist_name
 }
 
+output "updater_install_config_name" {
+  description = "Name of the ConfigMap in updater_namespace holding the non-secret install facts rendered by the release verifier."
+  value       = kubernetes_config_map.install_config.metadata[0].name
+}
+
 output "updater_admission_policy_name" {
   description = "Name of the cluster-scoped audit-mode ValidatingAdmissionPolicy checking platform image digests for this install."
   value       = local.updater_image_digests_policy_name

@@ -1,0 +1,130 @@
+suite: install config rendering and schema guards
+templates:
+  - charts/allodium-dataplane-postgres/templates/deployment.yaml
+  - charts/allodium-dataplane-postgres/templates/query-log-reader.yaml
+  - charts/allodium-dataplane-postgres/templates/networkpolicy.yaml
+tests:
+  - it: renders storage umbrella from typed install facts and manifest images
+    set:
+      install: &install
+        schemaVersion: 1
+        enabled: true
+        workspaceId: ws-acme123456
+        agentId: ws-acme123456
+        domain: lakehouse.acme.internal
+        toolsDomain: tools.acme.internal
+        workspaceOrigin: https://acme.app.allodium.io
+        namespaces:
+          issuer: tenant-acme-issuer
+          storage: tenant-acme-storage
+          compute: tenant-acme-compute
+          ingressController: ingress-nginx
+        storage:
+          className: standard
+          postgresSize: 20Gi
+          postgresHost: postgres.tenant-acme-storage.svc.cluster.local
+          queryHistoryRetentionMonths: 12
+        auth:
+          issuerUrl: https://login.lakehouse.acme.internal
+          jwksUri: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/jwks.json
+          tokenUrl: https://issuer-jwks.tenant-acme-issuer.svc.cluster.local:8443/oauth/token
+          audience: allodium-dp
+          requireAuth: true
+          jwksCaSecretName: issuer-jwks-ca-cert
+          jwksCaSecretKey: ca.crt
+        secrets:
+          postgresAdmin: postgres-admin-password
+          polarisDb: polaris-db-password
+          queryLogWriter: query-log-writer-password
+          queryLogReader: query-log-reader-password
+          queryLogMaintainer: query-log-maintainer-password
+          accessRulesVerifier: access-rules-verifier-password
+          imagePull:
+            storage:
+              - image-pull
+        serviceAccounts:
+          issuer: allodium-issuer
+          issuerKeyInit: allodium-issuer-key-init
+          issuerKeyRotator: allodium-issuer-key-rotator
+          issuerJwksTlsInit: allodium-issuer-jwks-tls-init
+          issuerValkeyInit: allodium-issuer-valkey-init
+          issuerServiceAccountsInit: allodium-issuer-sa-init
+          postgresRoleSecrets: allodium-postgres-role-secrets
+          agent: allodium-agent
+          gateway: allodium-gateway
+          gatewayMaskSaltInit: allodium-gateway-mask-salt-init
+          gatewayValkeyInit: allodium-gateway-valkey-init
+          polarisBootstrap: allodium-polaris-bootstrap
+          polarisCredsInit: allodium-polaris-creds-init
+          trinoInternalInit: allodium-trino-internal-init
+          trinoWarehouse: allodium-trino-warehouse
+          sparkDriver: allodium-spark-driver
+          sparkExecutor: allodium-spark-executor
+      global:
+        install: *install
+        images:
+          postgres:
+            ref: "postgres@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          query-log:
+            ref: "ghcr.io/allodium-co/dataplane/query-log@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      images:
+        postgres:
+          ref: "postgres@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        query-log:
+          ref: "ghcr.io/allodium-co/dataplane/query-log@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    asserts:
+      - template: charts/allodium-dataplane-postgres/templates/deployment.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "postgres@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      - template: charts/allodium-dataplane-postgres/templates/query-log-reader.yaml
+        documentIndex: 0
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: "ghcr.io/allodium-co/dataplane/query-log@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+      - template: charts/allodium-dataplane-postgres/templates/networkpolicy.yaml
+        documentIndex: 0
+        equal:
+          path: spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]
+          value: "tenant-acme-compute"
+
+  - it: rejects unknown image keys smuggled under install
+    set:
+      install:
+        schemaVersion: 1
+        enabled: true
+        images:
+          postgres: "evil.example/pg:latest"
+    asserts:
+      - failedTemplate: {}
+
+  - it: rejects empty required service account name
+    set:
+      install:
+        schemaVersion: 1
+        namespaces:
+          issuer: tenant-acme-issuer
+          storage: tenant-acme-storage
+          compute: tenant-acme-compute
+          ingressController: ingress-nginx
+        serviceAccounts:
+          issuer: allodium-issuer
+          issuerKeyInit: ""
+          issuerKeyRotator: ""
+          issuerJwksTlsInit: allodium-issuer-jwks-tls-init
+          issuerValkeyInit: allodium-issuer-valkey-init
+          issuerServiceAccountsInit: allodium-issuer-sa-init
+          postgresRoleSecrets: ""
+          agent: allodium-agent
+          gateway: allodium-gateway
+          gatewayMaskSaltInit: allodium-gateway-mask-salt-init
+          gatewayValkeyInit: allodium-gateway-valkey-init
+          polarisBootstrap: allodium-polaris-bootstrap
+          polarisCredsInit: allodium-polaris-creds-init
+          trinoInternalInit: allodium-trino-internal-init
+          trinoWarehouse: allodium-trino-warehouse
+          sparkDriver: allodium-spark-driver
+          sparkExecutor: allodium-spark-executor
+    asserts:
+      - failedTemplate: {}

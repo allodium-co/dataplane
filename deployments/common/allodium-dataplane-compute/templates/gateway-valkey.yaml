@@ -1,5 +1,9 @@
 {{- if include "allodium-dataplane-compute.gateway.enabled" . }}
+{{- $install := .Values.install | default ((.Values.global | default dict).install | default dict) }}
+{{- $images := .Values.images | default ((.Values.global | default dict).images | default dict) }}
 {{- $valkey := .Values.gateway.valkey | default dict }}
+{{- $valkeyImage := (index $images "valkey" | default dict).ref | default $valkey.image }}
+{{- $valkeyInitSA := dig "serviceAccounts" "gatewayValkeyInit" "" $install | default ($valkey.initServiceAccount | default "allodium-gateway-valkey-init") }}
 {{- $pwSecret := include "allodium-dataplane-compute.gateway.valkeySecretName" . }}
 {{- $legacyPwSecret := "gateway-valkey" }}
 {{- $tlsSecret := include "allodium-dataplane-compute.gateway.valkeyTlsSecretName" . }}
@@ -36,7 +40,7 @@ spec:
         app.kubernetes.io/component: gateway-valkey-init
     spec:
       restartPolicy: Never
-      serviceAccountName: {{ ((.Values.gateway | default dict).valkey | default dict).initServiceAccount | default "allodium-gateway-valkey-init" }}
+      serviceAccountName: {{ $valkeyInitSA }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       {{- include "allodium-dataplane-compute.gateway.imagePullSecrets" . | nindent 6 }}
@@ -206,7 +210,7 @@ spec:
         # file is removed first: the emptyDir outlives a rerun of this
         # container, and its 0400 file cannot be overwritten in place.
         - name: valkey-config
-          image: {{ $valkey.image | quote }}
+          image: {{ $valkeyImage | quote }}
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -248,7 +252,7 @@ spec:
               mountPath: {{ $confDir }}
       containers:
         - name: valkey
-          image: {{ $valkey.image | quote }}
+          image: {{ $valkeyImage | quote }}
           imagePullPolicy: IfNotPresent
           # valkey-server directly, bypassing the image's entrypoint, which
           # expects to start as root and drop privileges. The config file
