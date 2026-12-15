@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -123,19 +124,27 @@ func TestPostgresSetupIDChangesWithEverySource(t *testing.T) {
 	}
 }
 
-func TestPostgresSetupSourcesCoverTheirImportsAndEmbeds(t *testing.T) {
+func TestPostgresSetupSourcesCoverWhatTheyUseAndEmbed(t *testing.T) {
 	files := readPostgresSetupSources(t)
-	listedDirs := map[string]bool{}
-	for _, name := range postgresSetupSources {
-		listedDirs[path.Dir(name)] = true
-	}
+	parsed := map[string]*ast.File{}
+	declared := map[string]bool{}
 	for _, name := range postgresSetupSources {
 		if path.Ext(name) != ".go" {
 			continue
 		}
-		for _, dir := range moduleImports(t, name, files[name].Data) {
-			if !listedDirs[dir] {
-				t.Errorf("%s imports %s, which has no file in postgresSetupSources", name, dir)
+		file, err := parser.ParseFile(token.NewFileSet(), name, files[name].Data, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed[name] = file
+		for _, ident := range declaredNames(file) {
+			declared[path.Dir(name)+"."+ident] = true
+		}
+	}
+	for name, file := range parsed {
+		for _, used := range moduleSelectors(t, file) {
+			if !declared[used] {
+				t.Errorf("%s uses %s, which no file in postgresSetupSources declares", name, used)
 			}
 		}
 		for _, target := range embedTargets(name, files[name].Data) {
@@ -146,29 +155,61 @@ func TestPostgresSetupSourcesCoverTheirImportsAndEmbeds(t *testing.T) {
 	}
 }
 
-func moduleImports(t *testing.T, name string, src []byte) []string {
-	t.Helper()
-	parsed, err := parser.ParseFile(token.NewFileSet(), name, src, parser.ImportsOnly)
-	if err != nil {
-		t.Fatal(err)
+func declaredNames(file *ast.File) []string {
+	var names []string
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			names = append(names, d.Name.Name)
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					names = append(names, s.Name.Name)
+				case *ast.ValueSpec:
+					for _, ident := range s.Names {
+						names = append(names, ident.Name)
+					}
+				}
+			}
+		}
 	}
-	var dirs []string
-	for _, spec := range parsed.Imports {
+	return names
+}
+
+func moduleSelectors(t *testing.T, file *ast.File) []string {
+	t.Helper()
+	dirs := map[string]string{}
+	for _, spec := range file.Imports {
 		pkg, err := strconv.Unquote(spec.Path.Value)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if dir, ok := strings.CutPrefix(pkg, modulePrefix); ok {
-			dirs = append(dirs, dir)
+		dir, ok := strings.CutPrefix(pkg, modulePrefix)
+		if !ok {
+			continue
 		}
+		if spec.Name != nil {
+			t.Fatalf("import of %s is renamed, which this check does not follow", pkg)
+		}
+		dirs[path.Base(dir)] = dir
 	}
-	return dirs
+	var used []string
+	ast.Inspect(file, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if pkg, ok := sel.X.(*ast.Ident); ok && dirs[pkg.Name] != "" {
+				used = append(used, dirs[pkg.Name]+"."+sel.Sel.Name)
+			}
+		}
+		return true
+	})
+	return used
 }
 
 func embedTargets(name string, src []byte) []string {
 	var targets []string
 	for line := range strings.Lines(string(src)) {
-		if patterns, ok := strings.CutPrefix(line, "//go:embed "); ok {
+		if patterns, ok := strings.CutPrefix(strings.TrimSpace(line), "//go:embed "); ok {
 			for pattern := range strings.FieldsSeq(patterns) {
 				targets = append(targets, path.Join(path.Dir(name), pattern))
 			}

@@ -33,7 +33,8 @@
 #                         0.0.0-dev.* VERSION, because a dev build is not in
 #                         the release line; otherwise the newest v*.*.*
 #                         tag reachable from SOURCE_COMMIT's parent, skipping
-#                         prerelease tags when VERSION is not a prerelease.
+#                         dev tags always, and prerelease tags when VERSION is
+#                         not a prerelease.
 #                         "none" means there is no previous release; it is
 #                         never guessed: a shallow clone, or a repo with
 #                         release tags of which none is reachable, fails.
@@ -95,7 +96,7 @@ if [ -z "${PREVIOUS_TAG:-}" ]; then
     echo "error: shallow clone: cannot find the previous release. Fetch full history, or set PREVIOUS_TAG (\"none\" if there is none)." >&2
     exit 1
   fi
-  describe=(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*')
+  describe=(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude 'v0.0.0-dev.*')
   case "$VERSION" in
     *-*) ;;
     *) describe+=(--exclude 'v*-*') ;;

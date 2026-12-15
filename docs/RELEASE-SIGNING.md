@@ -141,6 +141,8 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
      After an intended setup change, put the new ID in
      `deployments/common/allodium-dataplane-storage/release-steps.json`. The
      unit test in `internal/releasesteps` fails until then and prints it.
+     The ID does not cover the setup Job's template or the chart values it
+     passes, such as the retention and the Polaris role and database names.
 
    ```bash
    allodium-release diff \
