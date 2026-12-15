@@ -276,6 +276,7 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 	}
 	if v.repo == nil {
 		v.clearFeedStatus(ctx)
+		v.metrics.ObserveFeedFresh("", v.cfg.Now())
 		return currentRel, nil
 	}
 	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest())

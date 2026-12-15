@@ -3,6 +3,9 @@ package releaseverifier
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +86,15 @@ func (h *pollHarness) assertStaleFeed(want Condition, lastSuccessAt string) {
 	}
 }
 
+func assertFeedStaleMetric(t *testing.T, v *Verifier, want string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	v.Metrics().Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if line := "allodium_release_verifier_feed_stale " + want + "\n"; !strings.Contains(rec.Body.String(), line) {
+		t.Errorf("metrics lack %q", line)
+	}
+}
+
 func failedPoll(message, since string) Condition {
 	return Condition{Type: ConditionPollSucceeded, Status: ConditionFalse, Reason: ReasonPollFailed, Message: message, LastTransitionTime: since}
 }
@@ -107,6 +119,8 @@ func TestPollFailureLifecycleOnFeedObject(t *testing.T) {
 		t.Errorf("last event = %+v, want Warning/PollFailed on %s", last, pollTestFeed)
 	}
 
+	assertFeedStaleMetric(t, h.v, "1")
+
 	h.ic.set(installconfig.Config{}, errors.New("broken two"))
 	if _, err := h.pollAfter(5 * time.Minute); err == nil {
 		t.Fatal("second failing poll must fail")
@@ -118,6 +132,7 @@ func TestPollFailureLifecycleOnFeedObject(t *testing.T) {
 	if _, found, _ := h.store.Get(context.Background(), pollTestFeed); found {
 		t.Error("feed object must be cleared by a successful poll")
 	}
+	assertFeedStaleMetric(t, h.v, "0")
 }
 
 func TestRefusedPollCountsAsCompleted(t *testing.T) {
@@ -256,6 +271,7 @@ func TestPodOnlyPollClearsRecordedFailure(t *testing.T) {
 	if _, found, _ := store.Get(context.Background(), pollTestFeed); !found {
 		t.Fatal("failure not recorded")
 	}
+	assertFeedStaleMetric(t, v, "1")
 	pods.err = nil
 	if _, err := v.PollOnce(context.Background()); err != nil {
 		t.Fatal(err)
@@ -263,6 +279,7 @@ func TestPodOnlyPollClearsRecordedFailure(t *testing.T) {
 	if _, found, _ := store.Get(context.Background(), pollTestFeed); found {
 		t.Error("recovered pod-only poll left the failure on the feed object")
 	}
+	assertFeedStaleMetric(t, v, "0")
 }
 
 func TestStoredLastSuccess(t *testing.T) {

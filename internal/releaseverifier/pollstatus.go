@@ -81,6 +81,7 @@ func (v *Verifier) recordPollFailure(ctx context.Context, pollErr error) {
 	rel := v.buildRefusedRelease(ReasonPollFailed, true, pollErr.Error(), nil, now)
 	rel.Status.Checks = nil
 	rel.Status.LastSuccessAt = v.polls.lastSuccessAt
+	v.metrics.ObserveRefused(ReasonPollFailed, true)
 	_, _ = v.saveRelease(recordCtx, v.withPollCondition(recordCtx, rel, Condition{
 		Type:               ConditionPollSucceeded,
 		Status:             ConditionFalse,
