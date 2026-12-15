@@ -107,7 +107,22 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
    allodium-release sign revocations --repo ./staging-repo --key "piv:serial=<R2_SERIAL>,slot=9c"
    ```
 
-5. Review a candidate release manifest and its CI provenance before signing:
+5. Review a candidate release manifest and its CI provenance before signing.
+   Every `v*.*.*` tag's `publish-charts.yml` run uploads it, unsigned, as the
+   `release-<version>` workflow artifact: `release-manifest.json` plus
+   `charts/<chart>-<version>.tgz`, the exact chart archives it digests and
+   that the tag pushed to GHCR. Copy the archives under the feed's `charts/`
+   prefix, where the release verifier fetches them by name and checks their
+   digest. The run has already refused a manifest that misses an image the
+   charts render, ships a Polaris schema change with other changes, or labels
+   a release `security` that is not a patch without migrations and job steps.
+   A release is `security` only when its annotated tag carries the trailer
+   `Release-Kind: security`. A previous release whose compute
+   `release-steps.json` records no `polaris_schema_version` (every tag up to
+   v0.3.0) fails the run unless the new tag carries
+   `Previous-Polaris-Schema: <n>`, the schema that release runs. To write one without a tag, see
+   `scripts/release-manifest.sh`.
+
 
    ```bash
    allodium-release diff \

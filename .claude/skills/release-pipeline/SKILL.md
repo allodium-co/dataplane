@@ -54,6 +54,15 @@ A `v*.*.*` tag triggers everything. The version is the tag without its `v`.
   test renders the pulled storage umbrella (defaults) and checks the setup Job
   and retention CronJob run that digest, and the compute umbrella's
   `query-log` Deployment too.
+- The release manifest: the `publish` job packages the charts
+  (`publish-charts.sh --package-only`), writes and checks the unsigned
+  manifest from those archives (`scripts/release-manifest.sh`, Go in
+  `internal/releasemanifest`), only then pushes them (`--push`), and uploads
+  manifest + archives as the `release-<version>` artifact for the signers.
+  Kind comes from the tag's `Release-Kind:` trailer (default `feature`),
+  sequence from the tagger date. Third-party images must be in
+  `thirdPartyImages` (`internal/releasemanifest/images.go`), named as the
+  charts' `images:` keys. The helm job of CI and gate.sh dry-run it on every PR.
 - The module's `chart_version` input is that same version, so module and chart
   releases share one number.
 - **Ordering:** the mirror push has to run after the image and charts are

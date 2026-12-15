@@ -583,6 +583,15 @@ jobs:
             echo "::endgroup::"
           done
 
+          # Dry run of the tag build's release manifest on the same archives:
+          # it must pass release.ParseManifest and every check. Same as the
+          # helm section of gate.sh.
+          echo "::group::release-manifest.sh dry run"
+          VERSION="0.0.0-ci" SOURCE_TAG="v0.0.0-ci" PREVIOUS_TAG=none \
+            scripts/release-manifest.sh "$pkg" "$rend/release"
+          jq . "$rend/release/release-manifest.json"
+          echo "::endgroup::"
+
   terraform:
     name: terraform
     runs-on: ubuntu-latest

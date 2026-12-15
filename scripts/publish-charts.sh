@@ -10,6 +10,14 @@
 #     QUERY_LOG_IMAGE=ghcr.io/allodium-co/dataplane/query-log@sha256:<digest> scripts/publish-charts.sh
 #   scripts/publish-charts.sh --package-only <dir>   # package into <dir> without pushing (no REGISTRY needed)
 #   scripts/publish-charts.sh --list                 # print the published chart names, one per line
+#   REGISTRY=... scripts/publish-charts.sh --push <dir>  # push archives an earlier --package-only wrote
+#
+# The release packages first, writes and checks the release manifest from
+# those archives (scripts/release-manifest.sh), and only then pushes them with
+# --push, so GHCR and the manifest carry byte-identical charts and a refused
+# manifest pushes no chart. publish-charts.yml runs the same checks with
+# stand-in digests before any image job, so a refused release pushes no image
+# either.
 #
 # Env vars:
 #   VERSION       semver, no leading 'v' (required)
@@ -81,6 +89,25 @@ UMBRELLAS=(
 PACKAGE_ONLY_DIR=""
 case "${1:-}" in
   "") ;;
+  --push)
+    if [ $# -ne 2 ] || [ ! -d "$2" ]; then
+      echo "error: --push requires the directory --package-only wrote" >&2
+      exit 2
+    fi
+    REGISTRY="${REGISTRY:?REGISTRY env var required, e.g. REGISTRY=ghcr.io/allodium-co/dataplane/charts}"
+    push_flags=()
+    [ "${PLAIN_HTTP:-}" = "1" ] && push_flags+=(--plain-http)
+    shopt -s nullglob
+    pkgs=("$2"/*.tgz)
+    if [ ${#pkgs[@]} -eq 0 ]; then
+      echo "error: no chart archives in $2" >&2
+      exit 1
+    fi
+    for pkg in "${pkgs[@]}"; do
+      helm push "$pkg" "oci://$REGISTRY" ${push_flags[@]+"${push_flags[@]}"}
+    done
+    exit 0
+    ;;
   --list)
     for c in "${STANDALONE_CHARTS[@]}" "${UMBRELLAS[@]}"; do
       yq '.name' "$REPO_ROOT/$c/Chart.yaml"
@@ -95,7 +122,7 @@ case "${1:-}" in
     PACKAGE_ONLY_DIR="$2"
     ;;
   *)
-    echo "error: unknown argument: $1 (supported flags: --list, --package-only <dir>)" >&2
+    echo "error: unknown argument: $1 (supported flags: --list, --package-only <dir>, --push <dir>)" >&2
     exit 2
     ;;
 esac
