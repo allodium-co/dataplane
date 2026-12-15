@@ -14,6 +14,11 @@ const (
 	ImageAllowListResource   = "imageallowlists"
 	AllowListObjectName      = "image-digest-allowlist"
 
+	OwnerLabelKey   = "allodium.io/owner"
+	OwnerLabelValue = "updater"
+
+	releaseObjectPrefix = "release-"
+
 	maxDNS1123SubdomainLen = 253
 )
 
@@ -109,6 +114,8 @@ type ReleaseApprovalSpec struct {
 	SkipSoak    bool   `json:"skipSoak,omitempty"`
 	Reason      string `json:"reason,omitempty"`
 	Cosignature string `json:"cosignature,omitempty"`
+
+	PinnedRootFingerprint string `json:"pinnedRootFingerprint"`
 }
 
 type PolicyGateStatus struct {
@@ -142,7 +149,9 @@ type ReleaseStatus struct {
 	Message            string                `json:"message,omitempty"`
 	FirstVerifiedAt    string                `json:"firstVerifiedAt,omitempty"`
 	LastCheckedAt      string                `json:"lastCheckedAt,omitempty"`
+	LastSuccessAt      string                `json:"lastSuccessAt,omitempty"`
 	TimestampExpiresAt string                `json:"timestampExpiresAt,omitempty"`
+	Conditions         []Condition           `json:"conditions,omitempty"`
 	Warnings           []VerificationWarning `json:"warnings,omitempty"`
 	Hold               *HoldInfo             `json:"hold,omitempty"`
 	Checks             []VerificationCheck   `json:"checks,omitempty"`
@@ -153,6 +162,21 @@ type ReleaseStatus struct {
 	Drift              *DriftStatus          `json:"drift,omitempty"`
 
 	PinnedRootFingerprint string `json:"pinnedRootFingerprint,omitempty"`
+}
+
+type ConditionStatus string
+
+const (
+	ConditionTrue  ConditionStatus = "True"
+	ConditionFalse ConditionStatus = "False"
+)
+
+type Condition struct {
+	Type               string          `json:"type"`
+	Status             ConditionStatus `json:"status"`
+	Reason             string          `json:"reason"`
+	Message            string          `json:"message,omitempty"`
+	LastTransitionTime string          `json:"lastTransitionTime"`
 }
 
 type VerificationWarning struct {
@@ -245,7 +269,7 @@ type FieldDiff struct {
 }
 
 func ReleaseObjectName(version string) string {
-	return prefixedObjectName("release-", version)
+	return prefixedObjectName(releaseObjectPrefix, version)
 }
 
 func ReleaseApprovalObjectName(version string) string {

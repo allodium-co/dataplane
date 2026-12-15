@@ -795,8 +795,8 @@ func TestInstallConfigDaemonFailsClosedWithoutConfigMap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list Releases: %v", err)
 	}
-	if len(rels) != 0 {
-		t.Fatalf("expected 0 Release CRs when install-config is missing, got %d", len(rels))
+	if len(rels) != 1 || rels[0].Metadata.Name != "feed-stable" || rels[0].Status.Verified {
+		t.Fatalf("Releases when install-config is missing = %+v, want only the failed poll on feed-stable", rels)
 	}
 
 	ic := sampleInstallConfig(issuerNS, storageNS, computeNS)

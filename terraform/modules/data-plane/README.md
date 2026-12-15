@@ -1474,9 +1474,11 @@ principal role through the Polaris management API
 principal: port-forward the `polaris` Service in the compute namespace and
 use the root credential in the `polaris-catalog-credentials` Secret.
 
-An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<revision>`
-means this Job failed. `kubectl logs -n <compute namespace> -l job-name=polaris-bootstrap-<revision> --prefix --tail=-1`
-shows why, one pod per attempt; the Job and its pods are kept for a day.
+An apply that fails with `job is failed: <compute namespace>/polaris-bootstrap-<version>`,
+with `-r<revision>` after the version on an upgrade, means this Job failed.
+`kubectl logs -n <compute namespace> -l app.kubernetes.io/component=bootstrap --prefix --tail=-1`
+shows why, one pod per attempt; a failed Job and its pods are kept for a day,
+so the output can include an earlier apply's attempts.
 
 ## Creating views others can read
 
@@ -1763,10 +1765,11 @@ install and upgrade the chart's schema-bootstrap Job brings them to the
 version the new Polaris needs before the Polaris Deployment is rolled. The
 migration runs as Polaris's own Postgres role and in one transaction: if it
 fails, the tables stay as they were and the old Polaris keeps running. An
-apply that fails with `job is failed: <compute namespace>/polaris-schema-bootstrap`
-means this Job failed; `kubectl logs -n <compute namespace> -l job-name=polaris-schema-bootstrap --all-containers --prefix`
-shows why, for five minutes: then the failed Job is deleted. Two states
-refuse the upgrade on purpose:
+apply that fails with `job is failed: <compute namespace>/polaris-schema-bootstrap-<version>`,
+with `-r<revision>` after the version on an upgrade, means this Job failed;
+`kubectl logs -n <compute namespace> -l app.kubernetes.io/component=schema-bootstrap --all-containers --prefix`
+shows why, for a day: then the failed Job is deleted. Two states refuse the
+upgrade on purpose:
 
 - tables older than schema version 4 (Polaris before 1.4), which this chart
   cannot migrate;

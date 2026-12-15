@@ -44,6 +44,13 @@
       "timeout_seconds": 300
     },
     {
+      "name": "polaris-bootstrap",
+      "kind": "job",
+      "component": "compute",
+      "job": "polaris-bootstrap-0-1-0",
+      "timeout_seconds": 900
+    },
+    {
       "name": "compute-wait",
       "kind": "wait",
       "component": "compute",

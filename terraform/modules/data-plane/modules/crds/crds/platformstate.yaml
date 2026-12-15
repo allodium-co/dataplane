@@ -1,0 +1,374 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: platformstates.lakehouse.allodium.dev
+  annotations:
+    # Helm installs this CRD on first install only and never upgrades it. An
+    # upgrade applies it through the data-plane Terraform module's
+    # modules/crds submodule, which ships an identical copy, or with
+    # `kubectl apply --server-side`. The schema revision increases whenever
+    # this CRD changes.
+    "helm.sh/resource-policy": keep
+    lakehouse.allodium.dev/schema-revision: "1"
+spec:
+  group: lakehouse.allodium.dev
+  scope: Namespaced
+  names:
+    plural: platformstates
+    singular: platformstate
+    kind: PlatformState
+    shortNames: [ps]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Reason
+          type: string
+          jsonPath: .status.reason
+        - name: Applied
+          type: string
+          jsonPath: .status.applied.version
+        - name: Target
+          type: string
+          jsonPath: .status.target.version
+        - name: Step
+          type: string
+          jsonPath: .status.operation.stepName
+        - name: Drifted
+          type: boolean
+          jsonPath: .status.drift.drifted
+        - name: Checked
+          type: date
+          jsonPath: .status.lastCheckedAt
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: State of the platform release the updater applies. The applier is its only writer.
+          x-kubernetes-validations:
+            - rule: "self.metadata.name == 'platform'"
+              message: "the only PlatformState is named platform"
+          properties:
+            status:
+              type: object
+              required: [phase]
+              description: Observed state, written as a whole under optimistic concurrency.
+              properties:
+                phase:
+                  type: string
+                  enum: [Idle, Applying, Blocked, Failed]
+                  description: Current phase of the applier.
+                reason:
+                  type: string
+                  description: Machine-readable reason for the phase.
+                message:
+                  type: string
+                  description: Human-readable detail for the reason.
+                target:
+                  type: object
+                  required: [version, digest]
+                  description: Release the phase, reason and message refer to.
+                  properties:
+                    version:
+                      type: string
+                      minLength: 1
+                      description: Release version.
+                    digest:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the signed release manifest.
+                lastCheckedAt:
+                  type: string
+                  format: date-time
+                  description: Start time of the last reconcile.
+                lock:
+                  type: object
+                  required: [holder, renewedAt]
+                  description: Lease of the applier process allowed to write to the platform namespaces.
+                  properties:
+                    holder:
+                      type: string
+                      minLength: 1
+                      description: Identity of the process holding the lock.
+                    renewedAt:
+                      type: string
+                      format: date-time
+                      description: Time the holder last renewed the lock.
+                floors:
+                  type: array
+                  description: Highest applied release for each trust root. A release below its floor is refused.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [rootFingerprint]
+                  items:
+                    type: object
+                    required: [rootFingerprint, activeRootFingerprint, sequence, digest]
+                    properties:
+                      rootFingerprint:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: SHA-256 digest of the pinned trust root.
+                      activeRootFingerprint:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: SHA-256 digest of the root the pinned one was rotated to.
+                      sequence:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                        description: Sequence of the last release applied under this root.
+                      digest:
+                        type: string
+                        pattern: "^sha256:[0-9a-f]{64}$"
+                        description: Manifest digest of the last release applied under this root.
+                applied:
+                  type: object
+                  required: [version, sequence, digest, channel, rootFingerprint, configHash, appliedAt]
+                  description: Release every step of which has completed.
+                  properties:
+                    version:
+                      type: string
+                      minLength: 1
+                      description: Release version.
+                    sequence:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      description: Signed monotonic release sequence number.
+                    digest:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the signed release manifest.
+                    channel:
+                      type: string
+                      enum: [stable, beta, dev]
+                      description: Release channel the release was published on.
+                    rootFingerprint:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the pinned trust root the release was verified against.
+                    configHash:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the install facts the release was rendered with.
+                    appliedAt:
+                      type: string
+                      format: date-time
+                      description: Time the last step of the release completed.
+                previousApplied:
+                  type: object
+                  required: [version, sequence, digest, channel, rootFingerprint, configHash, appliedAt]
+                  description: Release that was applied before the current one.
+                  properties:
+                    version:
+                      type: string
+                      minLength: 1
+                      description: Release version.
+                    sequence:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      description: Signed monotonic release sequence number.
+                    digest:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the signed release manifest.
+                    channel:
+                      type: string
+                      enum: [stable, beta, dev]
+                      description: Release channel the release was published on.
+                    rootFingerprint:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the pinned trust root the release was verified against.
+                    configHash:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the install facts the release was rendered with.
+                    appliedAt:
+                      type: string
+                      format: date-time
+                      description: Time the last step of the release completed.
+                operation:
+                  type: object
+                  required: [id, trigger, version, sequence, digest, channel, rootFingerprint, configHash, startedAt, stepIndex]
+                  description: Apply that has started and not completed.
+                  properties:
+                    id:
+                      type: string
+                      minLength: 1
+                      description: Unique identifier, also recorded on the Jobs the operation creates.
+                    trigger:
+                      type: string
+                      enum: [release, facts]
+                      description: Whether a new release or changed install facts started the operation.
+                    version:
+                      type: string
+                      minLength: 1
+                      description: Release version.
+                    sequence:
+                      type: integer
+                      format: int64
+                      minimum: 0
+                      description: Signed monotonic release sequence number.
+                    digest:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the signed release manifest.
+                    channel:
+                      type: string
+                      enum: [stable, beta, dev]
+                      description: Release channel the release was published on.
+                    rootFingerprint:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the pinned trust root the release was verified against.
+                    configHash:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the install facts the release is rendered with.
+                    startedAt:
+                      type: string
+                      format: date-time
+                      description: Time the operation started.
+                    stepIndex:
+                      type: integer
+                      minimum: 0
+                      description: Position of the current step in the manifest.
+                    stepName:
+                      type: string
+                      description: Name of the current step.
+                    stepStartedAt:
+                      type: string
+                      format: date-time
+                      description: Time the current step started.
+                failure:
+                  type: object
+                  required: [version, digest, configHash, step, reason, failedAt]
+                  description: Failed step. The same release and install facts are not retried until the retry annotation changes.
+                  properties:
+                    version:
+                      type: string
+                      minLength: 1
+                      description: Release version.
+                    digest:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the signed release manifest.
+                    configHash:
+                      type: string
+                      pattern: "^sha256:[0-9a-f]{64}$"
+                      description: SHA-256 digest of the install facts the release was rendered with.
+                    step:
+                      type: string
+                      description: Name of the step that failed.
+                    reason:
+                      type: string
+                      minLength: 1
+                      description: Machine-readable reason for the failure.
+                    message:
+                      type: string
+                      description: Human-readable detail for the failure.
+                    failedAt:
+                      type: string
+                      format: date-time
+                      description: Time the step failed.
+                    retryToken:
+                      type: string
+                      description: Value of the lakehouse.allodium.dev/retry annotation when the step failed.
+                inventory:
+                  type: array
+                  description: Objects the applier wrote or is about to write. Only these are ever pruned.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [apiVersion, kind, namespace, name]
+                  items:
+                    type: object
+                    required: [component, apiVersion, kind, namespace, name]
+                    properties:
+                      component:
+                        type: string
+                        description: Platform component owning the object.
+                      apiVersion:
+                        type: string
+                        description: Kubernetes API version of the object.
+                      kind:
+                        type: string
+                        description: Kubernetes Kind of the object.
+                      namespace:
+                        type: string
+                        description: Namespace of the object.
+                      name:
+                        type: string
+                        description: Object name.
+                drift:
+                  type: object
+                  required: [checkedAt, version, drifted, driftedCount]
+                  description: Differences between the live objects and the applied release. Reported, never corrected.
+                  properties:
+                    checkedAt:
+                      type: string
+                      format: date-time
+                      description: Time of the comparison.
+                    version:
+                      type: string
+                      description: Release version the live objects were compared with.
+                    drifted:
+                      type: boolean
+                      description: Whether any object differs or is missing.
+                    driftedCount:
+                      type: integer
+                      minimum: 0
+                      description: Count of objects that differ or are missing.
+                    objects:
+                      type: array
+                      description: Per-object drift entries.
+                      items:
+                        type: object
+                        required: [apiVersion, kind, name, action, adoption]
+                        properties:
+                          component:
+                            type: string
+                            description: Platform component owning the object.
+                          apiVersion:
+                            type: string
+                            description: Kubernetes API version of the object.
+                          kind:
+                            type: string
+                            description: Kubernetes Kind of the object.
+                          namespace:
+                            type: string
+                            description: Namespace of the object when namespaced.
+                          name:
+                            type: string
+                            description: Object name.
+                          action:
+                            type: string
+                            enum: [create, update, unchanged]
+                            description: Action required to converge live state to desired state.
+                          adoption:
+                            type: string
+                            enum: [new, adoptable, drifted, managed]
+                            description: Ownership and drift classification of the live object.
+                          helmRelease:
+                            type: string
+                            description: Helm release annotation observed on the live object.
+                          changes:
+                            type: array
+                            description: Field-level differences between live and desired state.
+                            items:
+                              type: object
+                              required: [path]
+                              properties:
+                                path:
+                                  type: string
+                                  description: Field path of the difference.
+                                live:
+                                  type: string
+                                  description: Summary of the live value.
+                                desired:
+                                  type: string
+                                  description: Summary of the desired value.

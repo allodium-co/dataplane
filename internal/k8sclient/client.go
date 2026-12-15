@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -175,6 +177,66 @@ func (c *Client) Put(ctx context.Context, path string, body []byte) (int, error)
 	}
 	_ = resp.Body.Close()
 	return resp.StatusCode, nil
+}
+
+func (c *Client) send(ctx context.Context, method, path, contentType string, body []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	c.setAuth(req)
+	req.Header.Set("Content-Type", contentType)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(resp.Body)
+	return raw, resp.StatusCode, err
+}
+
+func (c *Client) PostWithResponse(ctx context.Context, path string, body []byte) ([]byte, int, error) {
+	return c.send(ctx, http.MethodPost, path, "application/json", body)
+}
+
+func (c *Client) PutWithResponse(ctx context.Context, path string, body []byte) ([]byte, int, error) {
+	return c.send(ctx, http.MethodPut, path, "application/json", body)
+}
+
+type ApplyOptions struct {
+	FieldManager string
+	Force        bool
+}
+
+func (c *Client) ServerSideApply(ctx context.Context, path string, body []byte, opts ApplyOptions) ([]byte, int, error) {
+	query := url.Values{}
+	query.Set("fieldManager", opts.FieldManager)
+	query.Set("force", strconv.FormatBool(opts.Force))
+	return c.send(ctx, http.MethodPatch, path+"?"+query.Encode(), "application/apply-patch+yaml", body)
+}
+
+type DeleteOptions struct {
+	PropagationPolicy string
+	UID               string
+}
+
+func (o DeleteOptions) body() ([]byte, error) {
+	doc := map[string]any{"apiVersion": "v1", "kind": "DeleteOptions"}
+	if o.PropagationPolicy != "" {
+		doc["propagationPolicy"] = o.PropagationPolicy
+	}
+	if o.UID != "" {
+		doc["preconditions"] = map[string]string{"uid": o.UID}
+	}
+	return json.Marshal(doc)
+}
+
+func (c *Client) DeleteWithOptions(ctx context.Context, path string, opts DeleteOptions) ([]byte, int, error) {
+	body, err := opts.body()
+	if err != nil {
+		return nil, 0, err
+	}
+	return c.send(ctx, http.MethodDelete, path, "application/json", body)
 }
 
 func (c *Client) Delete(ctx context.Context, path string) error {

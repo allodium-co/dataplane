@@ -9,7 +9,7 @@ metadata:
     # `kubectl apply --server-side`. The schema revision increases whenever
     # this CRD changes.
     "helm.sh/resource-policy": keep
-    lakehouse.allodium.dev/schema-revision: "4"
+    lakehouse.allodium.dev/schema-revision: "5"
 spec:
   group: lakehouse.allodium.dev
   scope: Namespaced
@@ -126,10 +126,40 @@ spec:
                   type: string
                   format: date-time
                   description: RFC3339 timestamp of the most recent verification check.
+                lastSuccessAt:
+                  type: string
+                  format: date-time
+                  description: RFC3339 timestamp of the last poll that completed without an error, on the feed status object.
                 timestampExpiresAt:
                   type: string
                   format: date-time
                   description: RFC3339 expiry timestamp of the verified TUF timestamp metadata.
+                conditions:
+                  type: array
+                  description: Poll conditions of the release verifier, on the feed status object.
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, lastTransitionTime]
+                    properties:
+                      type:
+                        type: string
+                        description: Condition type (PollSucceeded).
+                      status:
+                        type: string
+                        enum: ["True", "False"]
+                        description: Whether the condition holds.
+                      reason:
+                        type: string
+                        description: Machine-readable reason for the current status.
+                      message:
+                        type: string
+                        description: Human-readable cause, such as the error that failed the poll.
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+                        description: RFC3339 timestamp when the status last changed.
                 warnings:
                   type: array
                   description: Non-fatal verification warnings.
