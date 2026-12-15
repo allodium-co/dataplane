@@ -30,7 +30,7 @@
   ],
   "migrations": [
     {
-      "id": "postgres-setup",
+      "id": "postgres-setup-030a17ed5108",
       "component": "storage",
       "database": "postgres",
       "job": "postgres-setup-0-1-0",

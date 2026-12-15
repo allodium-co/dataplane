@@ -125,15 +125,35 @@ GitHub sign-in (WebAuthn / FIDO2 / SSH).**
    that the tag pushed to GHCR. Copy the archives under the feed's `charts/`
    prefix, where the release verifier fetches them by name and checks their
    digest. The run has already refused a manifest that misses an image the
-   charts render, ships a Polaris schema change with other changes, or labels
-   a release `security` that is not a patch without migrations and job steps.
-   A release is `security` only when its annotated tag carries the trailer
-   `Release-Kind: security`. A previous release whose compute
-   `release-steps.json` records no `polaris_schema_version` (every tag up to
-   v0.3.0) fails the run unless the new tag carries
-   `Previous-Polaris-Schema: <n>`, the schema that release runs. To write one without a tag, see
-   `scripts/release-manifest.sh`.
+   charts render, or labels a release `security` that is not a patch without
+   migrations and job steps. It has also refused a Polaris schema change that
+   ships with other changes to what the platform charts ship, or in a release
+   that is not `x.y.0` (or a prerelease of one). A release is `security` only
+   when its annotated tag carries the trailer `Release-Kind: security`. To
+   write a manifest without a tag, see `scripts/release-manifest.sh`.
 
+   Every manifest lists every migration, whether or not an install has already
+   run it. A migration's ID changes when its content changes:
+
+   - Polaris: `polaris-schema-v<N>`, where `N` is the Polaris schema version.
+   - Postgres: `postgres-setup-` and the first 12 hex characters of a SHA-256
+     over the files that define the setup. From the repository root:
+
+     ```bash
+     (export LC_ALL=C; shasum -a 256 \
+       cmd/query-log/setup.go \
+       internal/authz/rulestore/schema.sql \
+       internal/authz/rulestore/setup.go \
+       internal/querylog/maintain.go \
+       internal/querylog/schema.sql \
+       internal/querylog/setup.go | shasum -a 256 | cut -c1-12)
+     ```
+
+     After an intended setup change, put the new ID in
+     `deployments/common/allodium-dataplane-storage/release-steps.json`. The
+     unit test in `internal/releasesteps` fails until then and prints it.
+     The ID does not cover the setup Job's template or the chart values it
+     passes, such as the retention and the Polaris role and database names.
 
    ```bash
    allodium-release diff \

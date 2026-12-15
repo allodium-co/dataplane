@@ -84,49 +84,50 @@ func ParseChartPlan(raw []byte) (ChartPlan, error) {
 	return plan, nil
 }
 
-func AssemblePlan(plans []ChartPlan, prevPolarisSchemaVersion int) ([]release.Step, []release.Migration, error) {
+func AssemblePlan(plans []ChartPlan) ([]release.Step, []release.Migration, error) {
 	var steps []release.Step
 	var migrations []release.Migration
 	for _, plan := range plans {
-		steps = append(steps, plan.Steps...)
-		filtered, err := selectPlanMigrations(plan, prevPolarisSchemaVersion)
-		if err != nil {
+		if err := checkPolarisMigrations(plan); err != nil {
 			return nil, nil, err
 		}
-		migrations = append(migrations, filtered...)
+		steps = append(steps, plan.Steps...)
+		migrations = append(migrations, plan.Migrations...)
 	}
 	return steps, migrations, nil
 }
 
-func selectPlanMigrations(plan ChartPlan, prevPolarisSchemaVersion int) ([]release.Migration, error) {
+func checkPolarisMigrations(plan ChartPlan) error {
+	polaris := polarisMigrations(plan)
+	if plan.PolarisSchemaVersion <= 0 {
+		if len(polaris) > 0 {
+			return fmt.Errorf("component %s: polaris migration %q needs a polaris_schema_version", plan.Component, polaris[0].ID)
+		}
+		return nil
+	}
+	want := fmt.Sprintf("polaris-schema-v%d", plan.PolarisSchemaVersion)
+	if len(polaris) == 0 {
+		return fmt.Errorf("component %s: polaris_schema_version %d has no polaris migration, want %q", plan.Component, plan.PolarisSchemaVersion, want)
+	}
+	for _, mig := range polaris {
+		if mig.ID != want {
+			return fmt.Errorf("component %s: polaris migration ID: got %q, want %q", plan.Component, mig.ID, want)
+		}
+		if mig.Class != release.MigrationIrreversible {
+			return fmt.Errorf("component %s: polaris migration %q class: got %q, want %q", plan.Component, mig.ID, mig.Class, release.MigrationIrreversible)
+		}
+	}
+	return nil
+}
+
+func polarisMigrations(plan ChartPlan) []release.Migration {
 	var out []release.Migration
 	for _, mig := range plan.Migrations {
-		include, err := includeMigration(plan, mig, prevPolarisSchemaVersion)
-		if err != nil {
-			return nil, err
-		}
-		if include {
+		if mig.Database == "polaris" {
 			out = append(out, mig)
 		}
 	}
-	return out, nil
-}
-
-func includeMigration(plan ChartPlan, mig release.Migration, prevPolarisSchemaVersion int) (bool, error) {
-	if plan.PolarisSchemaVersion <= 0 || mig.Database != "polaris" {
-		return true, nil
-	}
-	if prevPolarisSchemaVersion == plan.PolarisSchemaVersion {
-		return false, nil
-	}
-	if mig.Class != release.MigrationIrreversible {
-		return false, fmt.Errorf(
-			"polaris migration %q crossing schema version %d -> %d must be %q, got %q",
-			mig.ID, prevPolarisSchemaVersion, plan.PolarisSchemaVersion,
-			release.MigrationIrreversible, mig.Class,
-		)
-	}
-	return true, nil
+	return out
 }
 
 func findArchivePlan(tr *tar.Reader) ([]byte, error) {

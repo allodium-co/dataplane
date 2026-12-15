@@ -26,11 +26,10 @@ var PlatformComponents = []PlatformComponent{
 }
 
 type Inputs struct {
-	ChartsDir             string
-	Version               string
-	FirstPartyRegistry    string
-	PreviousPolarisSchema int
-	Values                map[string][]map[string]any
+	ChartsDir          string
+	Version            string
+	FirstPartyRegistry string
+	Values             map[string][]map[string]any
 }
 
 type GenerateOptions struct {
@@ -80,7 +79,7 @@ func Generate(opts GenerateOptions) (release.Manifest, error) {
 		m.Components = append(m.Components, comp)
 		plans = append(plans, lc.plan)
 	}
-	m.Steps, m.Migrations, err = releasesteps.AssemblePlan(plans, opts.PreviousPolarisSchema)
+	m.Steps, m.Migrations, err = releasesteps.AssemblePlan(plans)
 	if err != nil {
 		return release.Manifest{}, err
 	}
