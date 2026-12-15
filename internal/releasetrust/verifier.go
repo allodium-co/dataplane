@@ -1,6 +1,7 @@
 package releasetrust
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/hex"
@@ -43,6 +44,8 @@ type Request struct {
 	TargetPath      string
 	Sigsum          *SigsumConfig
 	State           State
+	Floor           MetadataVersions
+	Carried         MetadataVersions
 	Now             func() time.Time
 }
 
@@ -73,6 +76,7 @@ type Result struct {
 	SigsumMode  LogProofMode
 	Warnings    []Warning
 	State       State
+	Versions    MetadataVersions
 }
 
 type validatedRequest struct {
@@ -86,6 +90,8 @@ type validatedRequest struct {
 	targetPath     string
 	sigsum         *SigsumConfig
 	state          State
+	floor          MetadataVersions
+	carried        MetadataVersions
 	now            time.Time
 }
 
@@ -120,59 +126,87 @@ type verifiedCandidate struct {
 
 type trustContext struct {
 	root        *metadata.Metadata[metadata.RootType]
+	snapshot    *metadata.Metadata[metadata.SnapshotType]
 	targets     map[string]*metadata.TargetFiles
-	store       *memoryMetadataStore
+	state       State
+	versions    MetadataVersions
 	revocations release.RevocationList
 	sigsum      resolvedSigsum
 	holds       HoldsIndex
 }
 
+func (tc trustContext) refusedResult() Result {
+	return Result{State: tc.state, Versions: tc.versions}
+}
+
 func Verify(ctx context.Context, repo Repository, req Request) (Result, error) {
 	vreq, err := validateRequest(repo, req)
 	if err != nil {
-		return Result{}, err
+		return Result{State: req.State, Versions: req.Floor}, err
 	}
 	tc, err := refreshTrustContext(ctx, repo, vreq)
 	if err != nil {
-		return Result{}, err
+		return tc.refusedResult(), err
 	}
 	plan, err := selectTargets(tc.targets, vreq, tc.revocations)
 	if err != nil {
-		return Result{}, err
+		return tc.refusedResult(), err
 	}
 	return verifyPlan(ctx, repo, tc, plan, vreq)
 }
 
 func refreshTrustContext(ctx context.Context, repo Repository, vreq validatedRequest) (trustContext, error) {
+	tc, err := refreshMetadata(ctx, repo, vreq)
+	if err != nil {
+		return tc, err
+	}
+	tc.holds, err = loadHoldsIndex(ctx, repo, tc.snapshot)
+	if err != nil {
+		return tc, err
+	}
+	revocations, err := loadRevocationList(ctx, repo, tc.root, vreq)
+	if err != nil {
+		return tc, err
+	}
+	tc.acceptRevocations(revocations)
+	tc.sigsum, err = resolveSigsum(tc.root, vreq.sigsum)
+	return tc, err
+}
+
+func refreshMetadata(ctx context.Context, repo Repository, vreq validatedRequest) (trustContext, error) {
+	tc := trustContext{state: vreq.state, versions: vreq.floor}
 	store, err := initMetadataStore(vreq.pinnedRoot, vreq.state)
 	if err != nil {
-		return trustContext{}, err
+		return tc, err
 	}
-	upd, err := refreshTUF(ctx, repo, store, vreq.pinnedRoot, vreq.now)
+	upd, rf, err := newTUFUpdater(ctx, repo, store, vreq.pinnedRoot, vreq.now)
 	if err != nil {
-		return trustContext{}, err
+		return tc, err
 	}
+	refreshErr := upd.RefreshContext(ctx)
 	trusted := upd.GetTrustedMetadataSet()
-	holds, err := loadHoldsIndex(ctx, repo, trusted.Snapshot)
-	if err != nil {
-		return trustContext{}, err
+	served := observedVersions(trusted, store.get(metadata.ROOT))
+	tc.versions = vreq.floor.advancedBy(served)
+	if refreshErr != nil {
+		tc.state = store.stateAfter(vreq.state)
+		return tc, classifyTUFError(trusted, rf.getLastRole(), refreshErr)
 	}
-	revocations, err := loadRevocationList(ctx, repo, trusted.Root, vreq.state.RevocationList, vreq.now)
-	if err != nil {
-		return trustContext{}, err
+	if err := cmp.Or(served.checkMetadata(vreq.floor), served.checkMetadata(vreq.carried)); err != nil {
+		return tc, err
 	}
-	sigsumPolicy, err := resolveSigsum(trusted.Root, vreq.sigsum)
-	if err != nil {
-		return trustContext{}, err
-	}
-	return trustContext{
-		root:        trusted.Root,
-		targets:     upd.GetTopLevelTargets(),
-		store:       store,
-		revocations: revocations,
-		sigsum:      sigsumPolicy,
-		holds:       holds,
-	}, nil
+	tc.state = store.stateAfter(vreq.state)
+	tc.root = trusted.Root
+	tc.snapshot = trusted.Snapshot
+	tc.targets = upd.GetTopLevelTargets()
+	return tc, nil
+}
+
+func (tc *trustContext) acceptRevocations(list release.RevocationList) {
+	kept := list
+	kept.Revoked = slices.Clone(list.Revoked)
+	tc.state.RevocationList = &kept
+	tc.revocations = list
+	tc.versions.Revocations = max(tc.versions.Revocations, list.Version)
 }
 
 func verifyPlan(
@@ -184,11 +218,9 @@ func verifyPlan(
 ) (Result, error) {
 	verified, refusals, err := verifySelectedCandidates(ctx, repo, tc, plan, vreq)
 	if err != nil {
-		return Result{}, err
+		return tc.refusedResult(), err
 	}
-	res := buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.installedRevoked)
-	res.SigsumMode = tc.sigsum.rootMode
-	return res, nil
+	return buildResult(verified, refusals, tc, plan.installedRevoked), nil
 }
 
 func verifySelectedCandidates(
@@ -320,6 +352,8 @@ func validateRequest(repo Repository, req Request) (validatedRequest, error) {
 		targetPath:     req.TargetPath,
 		sigsum:         req.Sigsum,
 		state:          req.State,
+		floor:          req.Floor,
+		carried:        req.Carried,
 		now:            resolveRequestTime(req.Now),
 	}, nil
 }
@@ -413,16 +447,16 @@ func initMetadataStore(pinnedRoot []byte, state State) (*memoryMetadataStore, er
 	return store, nil
 }
 
-func refreshTUF(
+func newTUFUpdater(
 	ctx context.Context,
 	repo Repository,
 	store *memoryMetadataStore,
 	pinnedRoot []byte,
 	now time.Time,
-) (*updater.Updater, error) {
+) (*updater.Updater, *repoFetcher, error) {
 	cfg, err := config.New(tufMetadataURL, pinnedRoot)
 	if err != nil {
-		return nil, refuse(ReasonBrokenRootChain, "configure TUF updater", err)
+		return nil, nil, refuse(ReasonBrokenRootChain, "configure TUF updater", err)
 	}
 	rf := &repoFetcher{repo: repo}
 	cfg.RemoteTargetsURL = tufTargetsURL
@@ -433,13 +467,10 @@ func refreshTUF(
 
 	upd, err := updater.NewContext(ctx, cfg)
 	if err != nil {
-		return nil, refuse(ReasonBrokenRootChain, "load initial trusted root", err)
+		return nil, nil, refuse(ReasonBrokenRootChain, "load initial trusted root", err)
 	}
 	upd.UnsafeSetRefTime(now)
-	if err := upd.RefreshContext(ctx); err != nil {
-		return nil, classifyTUFError(upd.GetTrustedMetadataSet(), rf.getLastRole(), err)
-	}
-	return upd, nil
+	return upd, rf, nil
 }
 
 func classifyTUFError(trusted trustedmetadata.TrustedMetadata, lastRole string, err error) error {
@@ -488,8 +519,7 @@ func loadRevocationList(
 	ctx context.Context,
 	repo Repository,
 	root *metadata.Metadata[metadata.RootType],
-	prev *release.RevocationList,
-	now time.Time,
+	vreq validatedRequest,
 ) (release.RevocationList, error) {
 	raw, err := repo.Fetch(ctx, RevocationsPath, maxRevocationBytes)
 	if err != nil {
@@ -499,15 +529,26 @@ func loadRevocationList(
 	if err != nil {
 		return release.RevocationList{}, refuse(ReasonInvalidRevocationList, "verify revocation list", err)
 	}
-	if err := rl.CheckFresh(now); err != nil {
+	if err := rl.CheckFresh(vreq.now); err != nil {
 		return release.RevocationList{}, refuse(ReasonStale, "revocation list is expired", err)
 	}
-	if prev != nil {
-		if err := rl.CheckUpdate(*prev); err != nil {
-			return release.RevocationList{}, refuse(ReasonInvalidRevocationList, "revocation list replay or conflict", err)
-		}
+	if err := checkRevocationsVersion(rl, max(vreq.floor.Revocations, vreq.carried.Revocations)); err != nil {
+		return release.RevocationList{}, err
+	}
+	if err := checkRevocationsUpdate(rl, vreq.state.RevocationList); err != nil {
+		return release.RevocationList{}, err
 	}
 	return rl, nil
+}
+
+func checkRevocationsUpdate(list release.RevocationList, prev *release.RevocationList) error {
+	if prev == nil {
+		return nil
+	}
+	if err := list.CheckUpdate(*prev); err != nil {
+		return refuse(ReasonInvalidRevocationList, "revocation list replay or conflict", err)
+	}
+	return nil
 }
 
 func classifyRevocationFetchError(err error) error {
@@ -1282,30 +1323,18 @@ func heldRefusal(digest release.Digest, hold Hold) error {
 func buildResult(
 	verified []verifiedCandidate,
 	refusals []CandidateRefusal,
-	revocations release.RevocationList,
-	rootVersion int64,
-	store *memoryMetadataStore,
-	prev State,
+	tc trustContext,
 	installedRevoked bool,
 ) Result {
-	rlCopy := revocations
-	rlCopy.Revoked = slices.Clone(revocations.Revoked)
-	lastSeq, lastDigest := nextLastSeen(verified, prev, installedRevoked)
-	nextState := State{
-		Root:              store.get(metadata.ROOT),
-		Timestamp:         store.get(metadata.TIMESTAMP),
-		Snapshot:          store.get(metadata.SNAPSHOT),
-		Targets:           store.get(metadata.TARGETS),
-		RevocationList:    &rlCopy,
-		LastSeenSequence:  lastSeq,
-		LastSeenDigest:    lastDigest,
-		InstalledManifest: prev.InstalledManifest,
-	}
+	state := tc.state
+	state.LastSeenSequence, state.LastSeenDigest = nextLastSeen(verified, tc.state, installedRevoked)
 	res := Result{
 		Refusals:    refusals,
-		Revocations: revocations,
-		RootVersion: rootVersion,
-		State:       nextState,
+		Revocations: tc.revocations,
+		RootVersion: tc.root.Signed.Version,
+		SigsumMode:  tc.sigsum.rootMode,
+		State:       state,
+		Versions:    tc.versions,
 	}
 	populateResultCandidates(&res, verified)
 	return res

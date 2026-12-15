@@ -32,6 +32,11 @@ func UpdaterNamespaceRBACRules() []releaseverifier.PolicyRule {
 			Resources: []string{PlatformStateResource + "/status"},
 			Verbs:     []string{"get", "update", "patch"},
 		},
+		{
+			APIGroups: []string{""},
+			Resources: []string{"events"},
+			Verbs:     []string{"create", "patch"},
+		},
 	}
 }
 

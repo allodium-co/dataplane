@@ -12,12 +12,16 @@ import (
 	"github.com/allodium-co/dataplane/internal/releaseverifier"
 )
 
-var ErrStateConflict = errors.New("platform state was changed by another writer")
+var (
+	ErrStateConflict    = errors.New("platform state was changed by another writer")
+	ErrStateUndecodable = errors.New("platform state cannot be decoded")
+)
 
 type StateStore interface {
 	Get(ctx context.Context) (PlatformState, bool, error)
 	Create(ctx context.Context) (PlatformState, error)
 	ReplaceStatus(ctx context.Context, state PlatformState) (PlatformState, error)
+	ReportPhase(ctx context.Context, phase Phase, reason, message string) error
 }
 
 type K8sStateStore struct {
@@ -82,6 +86,19 @@ func (s *K8sStateStore) ReplaceStatus(ctx context.Context, state PlatformState) 
 	return decodeState("replace status of", body, status)
 }
 
+func (s *K8sStateStore) ReportPhase(ctx context.Context, phase Phase, reason, message string) error {
+	raw, err := json.Marshal(map[string]any{
+		"status": map[string]any{"phase": phase, "reason": reason, "message": message},
+	})
+	if err != nil {
+		return fmt.Errorf("marshal platform state phase: %w", err)
+	}
+	if err := s.client.Patch(ctx, s.itemPath()+"/status", raw); err != nil {
+		return fmt.Errorf("report platform state phase: %w", err)
+	}
+	return nil
+}
+
 func decodeState(action string, body []byte, status int) (PlatformState, error) {
 	if status == http.StatusConflict {
 		return PlatformState{}, fmt.Errorf("%s platform state: %w", action, ErrStateConflict)
@@ -91,7 +108,7 @@ func decodeState(action string, body []byte, status int) (PlatformState, error) 
 	}
 	var state PlatformState
 	if err := json.Unmarshal(body, &state); err != nil {
-		return PlatformState{}, fmt.Errorf("decode platform state: %w", err)
+		return PlatformState{}, fmt.Errorf("%w: %w", ErrStateUndecodable, err)
 	}
 	return state, nil
 }

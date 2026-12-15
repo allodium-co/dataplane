@@ -467,6 +467,7 @@ func (h *applierHarness) newApplier(cfg releaseapplier.Config) *releaseapplier.A
 		Approvals: releaseverifier.NewK8sReleaseApprovalStore(h.applierClient, h.updaterNS),
 		AllowList: releaseverifier.NewK8sAllowListStore(h.applierClient, h.updaterNS, releaseverifier.AllowListObjectName),
 		Cluster:   releaseapplier.NewK8sCluster(h.applierClient),
+		Events:    releaseverifier.NewK8sEventRecorderFor(h.applierClient, h.updaterNS, applierHolder, releaseapplier.PlatformStateKind, releaseapplier.EventSource, h.clock.Now),
 	})
 	if err != nil {
 		h.t.Fatalf("NewApplier: %v", err)
@@ -624,7 +625,64 @@ func (h *applierHarness) publish(version string, sequence int64, changes ...func
 	return target.Digest()
 }
 
+func (h *applierHarness) changeFeed(change func(repo *testReleaseRepo)) {
+	h.t.Helper()
+	h.feed.mu.Lock()
+	defer h.feed.mu.Unlock()
+	change(h.repo)
+}
+
+func (h *applierHarness) hold(digest release.Digest) {
+	h.t.Helper()
+	h.changeFeed(func(repo *testReleaseRepo) { repo.hold(digest) })
+}
+
+func (h *applierHarness) liftHold(digest release.Digest) {
+	h.t.Helper()
+	h.changeFeed(func(repo *testReleaseRepo) { repo.liftHold(digest) })
+}
+
+func (h *applierHarness) pin(root []byte) {
+	h.t.Helper()
+	h.repo.pinnedRoot = root
+	h.restart(func(cfg *releaseapplier.Config) { cfg.PinnedRoot = root })
+}
+
+func (h *applierHarness) resetFloorForPinnedRoot() {
+	h.t.Helper()
+	h.restart(func(cfg *releaseapplier.Config) { cfg.ResetFloorForRoot = h.pinnedFingerprint() })
+}
+
+func (h *applierHarness) resetSetting() string {
+	return releaseapplier.ResetFloorVariable + "=" + h.pinnedFingerprint()
+}
+
+func (h *applierHarness) offerOnlyOlder(version string, sequence int64, digest release.Digest, hidden string) {
+	h.t.Helper()
+	h.remove(h.releasePath(hidden))
+	h.forgePromotion(version, sequence, digest)
+	h.forgeAllowList(appDigest)
+}
+
+func (h *applierHarness) serve(repo *testReleaseRepo) {
+	h.feed.mu.Lock()
+	defer h.feed.mu.Unlock()
+	h.feed.repo = repo
+}
+
 func (h *applierHarness) verifierPoll() {
+	h.t.Helper()
+	h.poll(h.newVerifier())
+}
+
+func (h *applierHarness) poll(v *releaseverifier.Verifier) {
+	h.t.Helper()
+	if _, err := v.PollOnce(timeout(h.t, 30*time.Second)); err != nil {
+		h.t.Fatalf("verifier PollOnce: %v", err)
+	}
+}
+
+func (h *applierHarness) newVerifier() *releaseverifier.Verifier {
 	h.t.Helper()
 	running := versionBeforeUpdater
 	if state, found := h.findState(); found && state.Status.Applied != nil {
@@ -656,9 +714,7 @@ func (h *applierHarness) verifierPoll() {
 	if err != nil {
 		h.t.Fatalf("NewVerifier: %v", err)
 	}
-	if _, err := v.PollOnce(timeout(h.t, 30*time.Second)); err != nil {
-		h.t.Fatalf("verifier PollOnce: %v", err)
-	}
+	return v
 }
 
 func (h *applierHarness) offer(version string, sequence int64, changes ...func(*testRelease)) release.Digest {

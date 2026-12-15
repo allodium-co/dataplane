@@ -46,6 +46,7 @@ type Config struct {
 	StepPollInterval      time.Duration
 	LockRenewInterval     time.Duration
 	AllowUnenforcedSigsum bool
+	ResetFloorForRoot     string
 	CosignPublicKeys      []crypto.PublicKey
 	Now                   func() time.Time
 }
@@ -71,6 +72,7 @@ type Dependencies struct {
 	Approvals releaseverifier.ReleaseApprovalReader
 	AllowList AllowListReader
 	Cluster   Cluster
+	Events    releaseverifier.EventRecorder
 }
 
 type Applier struct {
@@ -83,6 +85,7 @@ type Applier struct {
 	trusted          releasetrust.State
 	rendered         renderedRelease
 	driftAttemptedAt time.Time
+	resetAnnounced   bool
 }
 
 func NewApplier(cfg Config, deps Dependencies) (*Applier, error) {
@@ -92,6 +95,9 @@ func NewApplier(cfg Config, deps Dependencies) (*Applier, error) {
 	}
 	if err := validateTrust(cfg, deps); err != nil {
 		return nil, err
+	}
+	if cfg.ResetFloorForRoot != "" && !release.Digest(cfg.ResetFloorForRoot).Valid() {
+		return nil, fmt.Errorf("root to reset the floor for %q must be sha256:<64 lowercase hex>", cfg.ResetFloorForRoot)
 	}
 	return &Applier{
 		cfg:                cfg,
@@ -112,6 +118,7 @@ func platformNamespaces(byRole map[string]string) []string {
 func withDefaults(cfg Config) Config {
 	cfg.Namespace = strings.TrimSpace(cfg.Namespace)
 	cfg.ReleaseVersion = strings.TrimSpace(cfg.ReleaseVersion)
+	cfg.ResetFloorForRoot = strings.TrimSpace(cfg.ResetFloorForRoot)
 	cfg.InstallConfigName = cmp.Or(strings.TrimSpace(cfg.InstallConfigName), installconfig.ConfigMapName)
 	cfg.Interval = cmp.Or(cfg.Interval, DefaultInterval)
 	cfg.ReleaseMaxAge = cmp.Or(cfg.ReleaseMaxAge, DefaultReleaseMaxAge)
@@ -199,6 +206,9 @@ func (a *Applier) ReleaseLock(ctx context.Context) {
 
 func (a *Applier) Tick(ctx context.Context) (PlatformState, error) {
 	s, locked, err := a.openSession(ctx)
+	if errors.Is(err, ErrStateUndecodable) {
+		return a.blockUndecodableState(ctx, err)
+	}
 	if err != nil {
 		return PlatformState{}, err
 	}
@@ -211,6 +221,18 @@ func (a *Applier) Tick(ctx context.Context) (PlatformState, error) {
 	return s.state, err
 }
 
+func (a *Applier) blockUndecodableState(ctx context.Context, cause error) (PlatformState, error) {
+	status := PlatformStatus{
+		Phase:   PhaseBlocked,
+		Reason:  ReasonTrustRecordUnreadable,
+		Message: truncateMessage(fmt.Sprintf("the PlatformState cannot show what was accepted and applied before: %v. Nothing is applied until it is restored", cause)),
+	}
+	if err := a.deps.State.ReportPhase(ctx, status.Phase, status.Reason, status.Message); err != nil {
+		return PlatformState{}, errors.Join(cause, err)
+	}
+	return PlatformState{Status: status}, nil
+}
+
 func (s *session) reconcileAndSettle(ctx context.Context) error {
 	result, err := s.reconcile(ctx)
 	if err != nil {
@@ -219,12 +241,15 @@ func (s *session) reconcileAndSettle(ctx context.Context) error {
 	status := &s.state.Status
 	status.Phase = result.phase
 	status.Reason = result.reason
-	status.Message = result.message
+	status.Message = s.statusMessage(result.message, result.hint)
 	status.Target = result.target
 	return s.persistIfChanged(ctx)
 }
 
 func (s *session) reconcile(ctx context.Context) (outcome, error) {
+	if err := checkTrustRecord(s.state.Status); err != nil {
+		return blockedOutcome(err, nil)
+	}
 	if err := s.loadFacts(ctx); err != nil {
 		return blockedOutcome(err, nil)
 	}
@@ -397,7 +422,7 @@ func (s *session) begin(ctx context.Context, w work, plan plannedRelease) error 
 	status.Inventory = unionInventory(status.Inventory, inventoryOf(plan.objects))
 	status.Phase = PhaseApplying
 	status.Reason = ""
-	status.Message = ""
+	status.Message = s.statusMessage("", "")
 	status.Target = w.target()
 	return s.persist(ctx)
 }

@@ -1,6 +1,7 @@
 package releaseapplier
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,6 +34,7 @@ type fakeAPI struct {
 	rollout  bool
 	failures map[string]int
 	before   func(verb, path string)
+	pruned   string
 }
 
 func newFakeAPI(t *testing.T) *fakeAPI {
@@ -77,14 +79,18 @@ func (a *fakeAPI) serve(w http.ResponseWriter, req *http.Request) {
 	case http.MethodGet:
 		a.get(w, path)
 	case http.MethodPost:
-		a.create(w, path+"/"+text(body, "metadata", "name"), body)
+		a.create(w, path+"/"+cmp.Or(text(body, "metadata", "name"), a.generatedName(body)), body)
 	case http.MethodPatch:
-		a.apply(w, path, body)
+		a.apply(w, strings.TrimSuffix(path, "/status"), body)
 	case http.MethodPut:
 		a.replaceStatus(w, strings.TrimSuffix(path, "/status"), body)
 	case http.MethodDelete:
 		a.remove(w, path, text(body, "preconditions", "uid"))
 	}
+}
+
+func (a *fakeAPI) generatedName(body map[string]any) string {
+	return text(body, "metadata", "generateName") + strconv.Itoa(a.version+1)
 }
 
 func respond(w http.ResponseWriter, code int, body any) {
@@ -145,7 +151,9 @@ func (a *fakeAPI) replaceStatus(w http.ResponseWriter, path string, body map[str
 		return
 	}
 	next := maps.Clone(live)
-	next["status"] = body["status"]
+	status := child(body, "status")
+	delete(status, a.pruned)
+	next["status"] = status
 	respond(w, http.StatusOK, a.store(path, next))
 }
 
@@ -288,11 +296,23 @@ func (a *fakeAPI) platformWrites() []string {
 	defer a.mu.Unlock()
 	var out []string
 	for _, write := range a.writes {
-		if !strings.Contains(write.path, "/"+PlatformStateResource) {
+		if !strings.Contains(write.path, "/"+PlatformStateResource) && write.path != eventsPath {
 			out = append(out, write.verb+" "+write.path)
 		}
 	}
 	return out
+}
+
+func (a *fakeAPI) countWrites(verb, path string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	count := 0
+	for _, write := range a.writes {
+		if write.verb == verb && write.path == path {
+			count++
+		}
+	}
+	return count
 }
 
 func (a *fakeAPI) lastBody(verb, path string) map[string]any {

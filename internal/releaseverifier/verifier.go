@@ -284,11 +284,21 @@ func (v *Verifier) poll(ctx context.Context) (Release, error) {
 		v.metrics.ObserveFeedFresh("", v.cfg.Now())
 		return currentRel, nil
 	}
-	res, err := releasetrust.Verify(ctx, v.repo, v.buildTrustRequest())
+	res, err := v.verifyAndKeepMetadata(ctx, v.buildTrustRequest())
 	if err != nil {
 		return v.handleRefusal(ctx, err)
 	}
 	return v.handleVerified(ctx, res, currentRel, podDriftCount)
+}
+
+func (v *Verifier) verifyAndKeepMetadata(ctx context.Context, req releasetrust.Request) (releasetrust.Result, error) {
+	res, err := releasetrust.Verify(ctx, v.repo, req)
+	v.state.Root = res.State.Root
+	v.state.Timestamp = res.State.Timestamp
+	v.state.Snapshot = res.State.Snapshot
+	v.state.Targets = res.State.Targets
+	v.state.RevocationList = res.State.RevocationList
+	return res, err
 }
 
 func (v *Verifier) allowListEnabled() bool {
