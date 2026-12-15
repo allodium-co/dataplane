@@ -29,7 +29,9 @@
 #                         else the commit date of SOURCE_COMMIT, so a later
 #                         release always has a higher sequence
 #   PREVIOUS_TAG          the release before this one, which the Polaris schema
-#                         check compares against. Default: the newest v*.*.*
+#                         rules compare against. Default: "none" for a
+#                         0.0.0-dev.* VERSION, because a dev build is not in
+#                         the release line; otherwise the newest v*.*.*
 #                         tag reachable from SOURCE_COMMIT's parent, skipping
 #                         prerelease tags when VERSION is not a prerelease.
 #                         "none" means there is no previous release; it is
@@ -38,11 +40,10 @@
 #   PREVIOUS_POLARIS_SCHEMA
 #                         the previous release's Polaris schema version. Default:
 #                         polaris_schema_version in its compute
-#                         release-steps.json, else the Previous-Polaris-Schema
-#                         trailer of the annotated SOURCE_TAG. A previous
-#                         release that records neither fails the run: guessing
-#                         0 would skip the check and declare a migration that
-#                         may already have run.
+#                         release-steps.json, else the newest version its
+#                         charts/polaris/files/schema-migration.sql accepts. A
+#                         previous release that has neither fails the run:
+#                         guessing 0 would skip the Polaris schema rules.
 #   FIRST_PARTY_REGISTRY  default ghcr.io/allodium-co/dataplane
 #
 # The images are discovered by rendering each umbrella with its defaults and
@@ -85,11 +86,9 @@ if [ -z "${SEQUENCE:-}" ]; then
   SEQUENCE="${SEQUENCE:-$(git log -1 --format=%ct "$SOURCE_COMMIT")}"
 fi
 
-tag_trailer() {
-  if git rev-parse -q --verify "$tag_ref" >/dev/null; then
-    git for-each-ref --format="%(contents:trailers:key=$1,valueonly)" "$tag_ref" | tr -d '[:space:]'
-  fi
-}
+if [ -z "${PREVIOUS_TAG:-}" ] && [[ "$VERSION" == 0.0.0-dev.* ]]; then
+  PREVIOUS_TAG=none
+fi
 
 if [ -z "${PREVIOUS_TAG:-}" ]; then
   if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
@@ -111,6 +110,7 @@ if [ -z "${PREVIOUS_TAG:-}" ]; then
 fi
 
 STEPS_JSON="deployments/common/allodium-dataplane-compute/release-steps.json"
+SCHEMA_SQL="charts/polaris/files/schema-migration.sql"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 changed="$work/changed-paths"
@@ -118,14 +118,18 @@ previous_polaris=0
 if [ "$PREVIOUS_TAG" = "none" ]; then
   : >"$changed"
 else
-  git diff --name-only "$PREVIOUS_TAG" "$SOURCE_COMMIT" >"$changed"
+  # Without --no-renames, a shipped file moved to a directory that is not
+  # shipped is listed only under its new path, which hides the change.
+  git diff --name-only --no-renames "$PREVIOUS_TAG" "$SOURCE_COMMIT" >"$changed"
   previous_polaris="${PREVIOUS_POLARIS_SCHEMA:-}"
   if [ -z "$previous_polaris" ] && prev_steps="$(git show "$PREVIOUS_TAG:$STEPS_JSON" 2>/dev/null)"; then
     previous_polaris="$(jq -r '.polaris_schema_version // empty' <<<"$prev_steps")"
   fi
-  previous_polaris="${previous_polaris:-$(tag_trailer Previous-Polaris-Schema)}"
+  if [ -z "$previous_polaris" ] && prev_sql="$(git show "$PREVIOUS_TAG:$SCHEMA_SQL" 2>/dev/null)"; then
+    previous_polaris="$(sed -nE 's/^[[:space:]]*IF[[:space:]]+v[[:space:]]*>[[:space:]]*([0-9]+)[[:space:]]+THEN.*$/\1/p' <<<"$prev_sql")"
+  fi
   if ! [[ "$previous_polaris" =~ ^[1-9][0-9]*$ ]]; then
-    echo "error: no valid Polaris schema version for the previous release $PREVIOUS_TAG (got \"$previous_polaris\" from PREVIOUS_POLARIS_SCHEMA, its $STEPS_JSON, or this tag's Previous-Polaris-Schema trailer). Tag with the trailer \"Previous-Polaris-Schema: <n>\", or set PREVIOUS_POLARIS_SCHEMA to a positive integer." >&2
+    echo "error: no valid Polaris schema version for the previous release $PREVIOUS_TAG (got \"$previous_polaris\" from PREVIOUS_POLARIS_SCHEMA, its $STEPS_JSON, or the IF v > N guard in its $SCHEMA_SQL). Set PREVIOUS_POLARIS_SCHEMA to a positive integer." >&2
     exit 1
   fi
 fi
@@ -149,7 +153,6 @@ go run ./cmd/release-manifest generate \
   --source-repo "$SOURCE_REPO" \
   --source-tag "$SOURCE_TAG" \
   --source-commit "$SOURCE_COMMIT" \
-  --previous-polaris-schema "$previous_polaris" \
   --first-party-registry "$FIRST_PARTY_REGISTRY" \
   "${values[@]}" \
   --out "$manifest"

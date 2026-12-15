@@ -8,24 +8,41 @@ import (
 	"strings"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 )
 
 type CheckOptions struct {
 	Inputs
-	ChangedPaths []string
+	PreviousPolarisSchema int
+	ChangedPaths          []string
 }
 
 var (
 	ErrImageNotListed      = errors.New("rendered image is not listed in the manifest")
 	ErrImageDigestConflict = errors.New("image is listed with different digests")
 	ErrPolarisNotAlone     = errors.New("polaris schema change ships with other component changes")
+	ErrPolarisInPatch      = errors.New("polaris schema change ships in a patch release")
 	ErrRingDelays          = errors.New("rollout ring delays differ from the defaults for the release kind")
 	ErrComponentSet        = errors.New("manifest components differ from the platform components")
 )
 
 var releaseInputPrefixes = []string{"charts/", "deployments/common/", "images/", "cmd/", "internal/"}
 
-var releaseInputFiles = []string{"go.mod", "go.sum", "scripts/publish-charts.sh"}
+var releaseInputFiles = []string{"Dockerfile", "go.mod", "go.sum", "scripts/publish-charts.sh"}
+
+var notShippedPrefixes = []string{
+	"charts/keda/",
+	"cmd/allodium-release/",
+	"cmd/release-manifest/",
+	"cmd/release-verifier/",
+	"images/release-verifier/",
+	"internal/installconfig/",
+	"internal/releasecli/",
+	"internal/releasemanifest/",
+	"internal/releasesteps/",
+	"internal/releasetrust/",
+	"internal/releaseverifier/",
+}
 
 var polarisOwnedPrefixes = []string{
 	"charts/polaris/",
@@ -52,7 +69,7 @@ func Check(raw []byte, opts CheckOptions) error {
 	}
 	return errors.Join(
 		checkImagesListed(m, loaded, opts.Inputs),
-		checkPolarisAlone(loaded, opts.PreviousPolarisSchema, opts.ChangedPaths),
+		checkPolarisChange(loaded, m.Version, opts),
 		checkRingDelays(m),
 	)
 }
@@ -144,14 +161,32 @@ func unlistedUses(component string, uses []ImageUse, listed map[string]string) [
 	return errs
 }
 
-func checkPolarisAlone(loaded []loadedComponent, previous int, changed []string) error {
-	current := 0
+func checkPolarisChange(loaded []loadedComponent, version string, opts CheckOptions) error {
+	previous, current := opts.PreviousPolarisSchema, 0
 	for _, lc := range loaded {
 		current = max(current, lc.plan.PolarisSchemaVersion)
 	}
 	if previous == 0 || current == previous {
 		return nil
 	}
+	return errors.Join(
+		checkPolarisNotInPatch(version, previous, current),
+		checkPolarisAlone(previous, current, opts.ChangedPaths),
+	)
+}
+
+func checkPolarisNotInPatch(version string, previous, current int) error {
+	v, err := releasetrust.ParseSemVer(version)
+	if err != nil {
+		return err
+	}
+	if v.Patch == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w: polaris schema %d -> %d in %s, want an x.y.0 version", ErrPolarisInPatch, previous, current, version)
+}
+
+func checkPolarisAlone(previous, current int, changed []string) error {
 	var offending []string
 	for _, p := range changed {
 		if isReleaseInput(p) && !isPolarisOwned(p) {
@@ -166,6 +201,9 @@ func checkPolarisAlone(loaded []loadedComponent, previous int, changed []string)
 
 func isReleaseInput(p string) bool {
 	if strings.HasSuffix(p, "_test.go") || strings.Contains(p, "/tests/") || strings.Contains(p, "/ci/") {
+		return false
+	}
+	if hasAnyPrefix(p, notShippedPrefixes) {
 		return false
 	}
 	return slices.Contains(releaseInputFiles, p) || hasAnyPrefix(p, releaseInputPrefixes)

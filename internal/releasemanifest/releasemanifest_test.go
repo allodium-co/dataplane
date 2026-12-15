@@ -4,25 +4,32 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/allodium-co/contract/release"
+	"go.yaml.in/yaml/v3"
 	"helm.sh/helm/v3/pkg/chart"
 	"helm.sh/helm/v3/pkg/chartutil"
 )
 
 const (
-	testVersion = "1.2.3"
-	agentRef    = "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
-	issuerRef   = "ghcr.io/allodium-co/dataplane/issuer@sha256:2222222222222222222222222222222222222222222222222222222222222222"
-	marimoRef   = "ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333"
-	valkeyRef   = "valkey/valkey@sha256:4444444444444444444444444444444444444444444444444444444444444444"
-	trinoRef    = "trinodb/trino@sha256:5555555555555555555555555555555555555555555555555555555555555555"
-	postgresRef = "postgres@sha256:6666666666666666666666666666666666666666666666666666666666666666"
-	polarisRef  = "apache/polaris@sha256:7777777777777777777777777777777777777777777777777777777777777777"
+	testVersion    = "1.2.3"
+	polarisVersion = "1.3.0"
+	agentRef       = "ghcr.io/allodium-co/dataplane/allodium-agent@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	issuerRef      = "ghcr.io/allodium-co/dataplane/issuer@sha256:2222222222222222222222222222222222222222222222222222222222222222"
+	marimoRef      = "ghcr.io/allodium-co/dataplane/marimo@sha256:3333333333333333333333333333333333333333333333333333333333333333"
+	valkeyRef      = "valkey/valkey@sha256:4444444444444444444444444444444444444444444444444444444444444444"
+	trinoRef       = "trinodb/trino@sha256:5555555555555555555555555555555555555555555555555555555555555555"
+	postgresRef    = "postgres@sha256:6666666666666666666666666666666666666666666666666666666666666666"
+	polarisRef     = "apache/polaris@sha256:7777777777777777777777777777777777777777777777777777777777777777"
 )
 
 const podTemplate = `apiVersion: apps/v1
@@ -101,6 +108,11 @@ func applyStep(name, component string) map[string]any {
 
 func writeCharts(t *testing.T, specs map[string]chartSpec) string {
 	t.Helper()
+	return writeChartsAt(t, testVersion, specs)
+}
+
+func writeChartsAt(t *testing.T, version string, specs map[string]chartSpec) string {
+	t.Helper()
 	dir := t.TempDir()
 	for _, pc := range PlatformComponents {
 		spec := specs[pc.Name]
@@ -113,7 +125,7 @@ func writeCharts(t *testing.T, specs map[string]chartSpec) string {
 			t.Fatal(err)
 		}
 		ch := &chart.Chart{
-			Metadata:  &chart.Metadata{APIVersion: chart.APIVersionV2, Name: pc.Chart, Version: testVersion},
+			Metadata:  &chart.Metadata{APIVersion: chart.APIVersionV2, Name: pc.Chart, Version: version},
 			Templates: []*chart.File{{Name: "templates/deployment.yaml", Data: []byte(podTemplate)}},
 			Files:     []*chart.File{{Name: "release-steps.json", Data: steps}},
 			Raw:       []*chart.File{{Name: chartutil.ValuesfileName, Data: values}},
@@ -145,7 +157,12 @@ func testOptions(dir string, kind release.Kind) GenerateOptions {
 
 func generateRaw(t *testing.T, dir string) []byte {
 	t.Helper()
-	m, err := Generate(testOptions(dir, release.KindFeature))
+	return generateRawFrom(t, testOptions(dir, release.KindFeature))
+}
+
+func generateRawFrom(t *testing.T, opts GenerateOptions) []byte {
+	t.Helper()
+	m, err := Generate(opts)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -222,15 +239,18 @@ func TestGenerateThirdPartyUpstreamIsTheRenderedRef(t *testing.T) {
 	}
 }
 
-func TestGenerateSkipsUnchangedPolarisMigration(t *testing.T) {
-	opts := testOptions(writeCharts(t, defaultSpecs()), release.KindFeature)
-	opts.PreviousPolarisSchema = 6
-	m, err := Generate(opts)
+func TestManifestWithUnchangedPolarisSchemaListsItsMigration(t *testing.T) {
+	dir := writeCharts(t, defaultSpecs())
+	raw := generateRaw(t, dir)
+	m, err := release.ParseManifest(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Migrations) != 0 {
-		t.Errorf("migrations = %v, want none when the Polaris schema is unchanged", m.Migrations)
+	if len(m.Migrations) != 1 || m.Migrations[0].ID != "polaris-schema-v6" {
+		t.Errorf("migrations = %v, want polaris-schema-v6", m.Migrations)
+	}
+	if err := Check(raw, CheckOptions{Inputs: testInputs(dir), PreviousPolarisSchema: 6}); err != nil {
+		t.Fatalf("Check: %v", err)
 	}
 }
 
@@ -384,16 +404,6 @@ func TestCheckRefuses(t *testing.T) {
 			wantErr: ErrImageDigestConflict,
 		},
 		{
-			name:    "polaris schema change shipped with an issuer change",
-			opts:    polarisChange("deployments/common/allodium-dataplane-issuer/templates/deployment.yaml"),
-			wantErr: ErrPolarisNotAlone,
-		},
-		{
-			name:    "polaris schema change shipped with agent code",
-			opts:    polarisChange("charts/polaris/values.yaml", "internal/executor/warehouse.go"),
-			wantErr: ErrPolarisNotAlone,
-		},
-		{
 			name:    "feature release with security ring delays",
 			edit:    func(m *release.Manifest) { m.Rollout.RingDelayHours[release.RingLate] = 0 },
 			wantErr: ErrRingDelays,
@@ -436,32 +446,150 @@ func TestCheckRefuses(t *testing.T) {
 	}
 }
 
-func polarisChange(paths ...string) func(*CheckOptions) {
-	return func(o *CheckOptions) {
-		o.PreviousPolarisSchema = 5
-		o.ChangedPaths = paths
+func checkPolarisRelease(t *testing.T, version string, previous int, changed []string) error {
+	t.Helper()
+	dir := writeChartsAt(t, version, defaultSpecs())
+	opts := testOptions(dir, release.KindFeature)
+	opts.Version = version
+	return Check(generateRawFrom(t, opts), CheckOptions{Inputs: opts.Inputs, PreviousPolarisSchema: previous, ChangedPaths: changed})
+}
+
+func TestCheckPolarisRules(t *testing.T) {
+	issuerChange := "deployments/common/allodium-dataplane-issuer/templates/deployment.yaml"
+	var notShipped []string
+	for _, prefix := range notShippedPrefixes {
+		notShipped = append(notShipped, prefix+"changed")
+	}
+	tests := []struct {
+		name      string
+		version   string
+		previous  int
+		changed   []string
+		inPatch   bool
+		withOther bool
+	}{
+		{name: "minor release", version: polarisVersion, previous: 5, changed: []string{
+			"charts/polaris/values.yaml",
+			"deployments/common/allodium-dataplane-compute/release-steps.json",
+			"deployments/common/allodium-dataplane-issuer/tests/x_test.yaml",
+			"internal/executor/warehouse_test.go",
+			"docs/README.md",
+			".github/workflows/ci.yml",
+		}},
+		{name: "minor prerelease", version: "1.3.0-rc.1", previous: 5},
+		{name: "patch release", version: "1.2.6", previous: 5, inPatch: true},
+		{name: "patch prerelease", version: "1.2.6-rc.1", previous: 5, inPatch: true},
+		{name: "patch release with an issuer change", version: "1.2.6", previous: 5, changed: []string{issuerChange}, inPatch: true, withOther: true},
+		{name: "unchanged schema in a patch with an issuer change", version: "1.2.6", previous: 6, changed: []string{issuerChange}},
+		{name: "no previous release", version: "1.2.6", previous: 0, changed: []string{issuerChange}},
+		{name: "with everything not shipped", version: polarisVersion, previous: 5, changed: notShipped},
+		{name: "with an issuer change", version: polarisVersion, previous: 5, changed: []string{issuerChange}, withOther: true},
+		{name: "with agent code", version: polarisVersion, previous: 5, changed: []string{"charts/polaris/values.yaml", "internal/executor/warehouse.go"}, withOther: true},
+		{name: "with the agent image", version: polarisVersion, previous: 5, changed: []string{"Dockerfile"}, withOther: true},
+		{name: "with the query-log image", version: polarisVersion, previous: 5, changed: []string{"images/query-log/Dockerfile"}, withOther: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkPolarisRelease(t, tc.version, tc.previous, tc.changed)
+			if got := errors.Is(err, ErrPolarisInPatch); got != tc.inPatch {
+				t.Errorf("Check err = %v, ErrPolarisInPatch = %t, want %t", err, got, tc.inPatch)
+			}
+			if got := errors.Is(err, ErrPolarisNotAlone); got != tc.withOther {
+				t.Errorf("Check err = %v, ErrPolarisNotAlone = %t, want %t", err, got, tc.withOther)
+			}
+			if refused := tc.inPatch || tc.withOther; (err != nil) != refused {
+				t.Errorf("Check err = %v, want refused = %t", err, refused)
+			}
+		})
 	}
 }
 
-func TestCheckAllowsPolarisChangeAlone(t *testing.T) {
-	dir := writeCharts(t, defaultSpecs())
-	raw := generateRaw(t, dir)
-	opts := CheckOptions{Inputs: testInputs(dir)}
-	polarisChange(
-		"charts/polaris/values.yaml",
-		"deployments/common/allodium-dataplane-compute/release-steps.json",
-		"deployments/common/allodium-dataplane-issuer/tests/x_test.yaml",
-		"internal/executor/warehouse_test.go",
-		"docs/README.md",
-		".github/workflows/ci.yml",
-	)(&opts)
-	if err := Check(raw, opts); err != nil {
-		t.Fatalf("Check: %v", err)
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
 	}
-	opts.PreviousPolarisSchema = 6
-	opts.ChangedPaths = []string{"deployments/common/allodium-dataplane-issuer/templates/deployment.yaml"}
-	if err := Check(raw, opts); err != nil {
-		t.Fatalf("Check with an unchanged Polaris schema: %v", err)
+	return root
+}
+
+var goBuildTarget = regexp.MustCompile(`\./cmd/[A-Za-z0-9_-]+`)
+
+func platformBinaries(t *testing.T, root string) []string {
+	t.Helper()
+	dockerfiles, err := fs.Glob(os.DirFS(root), "images/*/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var binaries []string
+	for _, dockerfile := range append(dockerfiles, "Dockerfile") {
+		if hasAnyPrefix(dockerfile, notShippedPrefixes) {
+			continue
+		}
+		raw := mustRead(t, filepath.Join(root, filepath.FromSlash(dockerfile)))
+		binaries = append(binaries, goBuildTarget.FindAllString(string(raw), -1)...)
+	}
+	for _, want := range []string{"./cmd/agent", "./cmd/query-log"} {
+		if !slices.Contains(binaries, want) {
+			t.Fatalf("binaries built by the platform images = %v, want %s among them", binaries, want)
+		}
+	}
+	return binaries
+}
+
+func TestNotShippedPrefixesHoldNoPlatformBinaryCode(t *testing.T) {
+	root := repoRoot(t)
+	const module = "github.com/allodium-co/dataplane/"
+	args := append([]string{"list", "-deps"}, platformBinaries(t, root)...)
+	cmd := exec.CommandContext(t.Context(), "go", args...)
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOOS=linux", "CGO_ENABLED=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go %v: %v\n%s", args, err, stderr.String())
+	}
+	own := 0
+	for pkg := range strings.FieldsSeq(string(out)) {
+		dir, ok := strings.CutPrefix(pkg, module)
+		if !ok {
+			continue
+		}
+		own++
+		if hasAnyPrefix(dir+"/", notShippedPrefixes) {
+			t.Errorf("%s is built into a platform image but is listed in notShippedPrefixes", dir)
+		}
+	}
+	if own == 0 {
+		t.Fatalf("go %v listed no package of %s", args, module)
+	}
+}
+
+func TestNotShippedPrefixesHoldNoPlatformChart(t *testing.T) {
+	root := repoRoot(t)
+	local := 0
+	for _, pc := range PlatformComponents {
+		umbrella := path.Join("deployments/common", pc.Chart)
+		var meta chart.Metadata
+		if err := yaml.Unmarshal(mustRead(t, filepath.Join(root, filepath.FromSlash(umbrella), "Chart.yaml")), &meta); err != nil {
+			t.Fatal(err)
+		}
+		dirs := []string{umbrella}
+		for _, dep := range meta.Dependencies {
+			if rel, ok := strings.CutPrefix(dep.Repository, "file://"); ok {
+				dirs = append(dirs, path.Join(umbrella, rel))
+				local++
+			}
+		}
+		for _, dir := range dirs {
+			if hasAnyPrefix(dir+"/", notShippedPrefixes) {
+				t.Errorf("%s ships in the %s umbrella but is listed in notShippedPrefixes", dir, pc.Name)
+			}
+		}
+	}
+	if local == 0 {
+		t.Fatal("no umbrella has a file:// dependency")
 	}
 }
 
@@ -505,14 +633,14 @@ func writeFile(t *testing.T, dir, name, content string) string {
 }
 
 func TestCLIGenerateThenCheck(t *testing.T) {
-	dir := writeCharts(t, defaultSpecs())
+	dir := writeChartsAt(t, polarisVersion, defaultSpecs())
 	tmp := t.TempDir()
 	out := filepath.Join(tmp, "m.json")
 	values := writeFile(t, tmp, "v.yaml", "name: from-values\n")
 	var stdout, stderr bytes.Buffer
 	code := RunCLI([]string{
-		"generate", "--charts-dir", dir, "--version", testVersion, "--sequence", "3", "--channel", "dev",
-		"--source-repo", "allodium-co/dataplane", "--source-tag", "v1.2.3", "--source-commit", strings.Repeat("b", 40),
+		"generate", "--charts-dir", dir, "--version", polarisVersion, "--sequence", "3", "--channel", "dev",
+		"--source-repo", "allodium-co/dataplane", "--source-tag", "v1.3.0", "--source-commit", strings.Repeat("b", 40),
 		"--values", "compute=" + values, "--out", out,
 	}, &stdout, &stderr)
 	if code != exitOK {
@@ -520,15 +648,15 @@ func TestCLIGenerateThenCheck(t *testing.T) {
 	}
 	changed := writeFile(t, tmp, "changed", "charts/polaris/values.yaml\n\n")
 	code = RunCLI([]string{
-		"check", "--manifest", out, "--charts-dir", dir, "--version", testVersion,
+		"check", "--manifest", out, "--charts-dir", dir, "--version", polarisVersion,
 		"--values", "compute=" + values, "--changed-paths", changed, "--previous-polaris-schema", "5",
 	}, &stdout, &stderr)
 	if code != exitOK || !strings.Contains(stdout.String(), "OK") {
 		t.Fatalf("check exit %d: %s", code, stderr.String())
 	}
 	stdout.Reset()
-	code = RunCLI([]string{"generate", "--charts-dir", dir, "--version", testVersion, "--sequence", "3", "--channel", "dev",
-		"--source-repo", "allodium-co/dataplane", "--source-tag", "v1.2.3", "--source-commit", strings.Repeat("b", 40)}, &stdout, &stderr)
+	code = RunCLI([]string{"generate", "--charts-dir", dir, "--version", polarisVersion, "--sequence", "3", "--channel", "dev",
+		"--source-repo", "allodium-co/dataplane", "--source-tag", "v1.3.0", "--source-commit", strings.Repeat("b", 40)}, &stdout, &stderr)
 	if code != exitOK || !strings.Contains(stdout.String(), `"schema": 1`) {
 		t.Fatalf("generate to stdout exit %d: %s", code, stderr.String())
 	}
