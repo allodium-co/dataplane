@@ -31,6 +31,7 @@ type alwaysPromoteGate struct{}
 func (alwaysPromoteGate) Evaluate(
 	context.Context,
 	releaseverifier.UpdatePolicy,
+	releaseverifier.Install,
 	release.Manifest,
 	release.Digest,
 	time.Time,
@@ -312,7 +313,7 @@ func TestReleaseVerifierRefusesUnmappedComponentNamespacesBeforeRenderOrPromotio
 	storageDigest := "sha256:" + strings.Repeat("2", 64)
 	computeDigest := "sha256:" + strings.Repeat("3", 64)
 
-	controlManifest := sampleManifest("1.2.4", 14, release.KindFeature, 1)
+	controlManifest := sampleManifest("1.2.4", 14, 1)
 	controlManifest.Disruption = release.DisruptionNone
 	controlManifest.Components = []release.Component{
 		{

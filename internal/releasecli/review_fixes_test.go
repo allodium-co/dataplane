@@ -25,7 +25,7 @@ func TestDiffRefusesTamperedConsistentSnapshotAndDiffsPerChannel(t *testing.T) {
 	t2, _ := f.opener.OpenSigner(f.targSpecs[1])
 	defer func() { _ = t1.Close(); _ = t2.Close() }()
 
-	rawStable1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	rawStable1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	if _, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  rawStable1,
@@ -37,7 +37,7 @@ func TestDiffRefusesTamperedConsistentSnapshotAndDiffsPerChannel(t *testing.T) {
 		t.Fatalf("add stable 1.4.0: %v", err)
 	}
 
-	rawBeta := sampleManifestBytes(t, "1.5.0-beta.1", 11, release.KindFeature, "2222222222222222222222222222222222222222222222222222222222222222")
+	rawBeta := sampleManifestBytes(t, "1.5.0-beta.1", 11, "2222222222222222222222222222222222222222222222222222222222222222")
 	var betaM release.Manifest
 	_ = json.Unmarshal(rawBeta, &betaM)
 	betaM.Channel = release.ChannelBeta
@@ -53,7 +53,7 @@ func TestDiffRefusesTamperedConsistentSnapshotAndDiffsPerChannel(t *testing.T) {
 		t.Fatalf("add beta 1.5.0-beta.1: %v", err)
 	}
 
-	rawStable2 := sampleManifestBytes(t, "1.4.1", 12, release.KindSecurity, "3333333333333333333333333333333333333333333333333333333333333333")
+	rawStable2 := sampleManifestBytes(t, "1.4.1", 12, "3333333333333333333333333333333333333333333333333333333333333333")
 	if _, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  rawStable2,
@@ -72,16 +72,13 @@ func TestDiffRefusesTamperedConsistentSnapshotAndDiffsPerChannel(t *testing.T) {
 	if rep.From == nil || rep.From.Version != "1.4.0" || rep.To.Version != "1.4.1" {
 		t.Fatalf("expected diff on stable channel 1.4.0 -> 1.4.1, got %+v -> %+v", rep.From, rep.To.Version)
 	}
-	if rep.SecurityCheck != "PASS" {
-		t.Fatalf("expected security check PASS, got %q", rep.SecurityCheck)
-	}
 
 	if _, err := DiffReleases(DiffOptions{RepoDir: f.repoDir, ChartValuesDir: filepath.Join(t.TempDir(), "missing")}); err == nil {
 		t.Fatal("expected error for nonexistent --chart-values directory")
 	}
 
 	candPath := filepath.Join(t.TempDir(), "1.4.2.json")
-	_ = os.WriteFile(candPath, sampleManifestBytes(t, "1.4.2", 13, release.KindSecurity, "4444444444444444444444444444444444444444444444444444444444444444"), 0o600)
+	_ = os.WriteFile(candPath, sampleManifestBytes(t, "1.4.2", 13, "4444444444444444444444444444444444444444444444444444444444444444"), 0o600)
 	if _, err := DiffReleases(DiffOptions{RepoDir: filepath.Join(t.TempDir(), "no-such-repo"), ManifestPath: candPath}); err == nil {
 		t.Fatal("expected diff --repo --manifest to fail for nonexistent --repo")
 	}
@@ -109,8 +106,8 @@ func TestVerifyRequiresRevocationsChecksHoldFilenameAndStrictEnvelopes(t *testin
 	t2, _ := f.opener.OpenSigner(f.targSpecs[1])
 	defer func() { _ = t1.Close(); _ = t2.Close() }()
 
-	raw1 := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
-	raw2 := sampleManifestBytes(t, "1.4.1", 11, release.KindSecurity, "2222222222222222222222222222222222222222222222222222222222222222")
+	raw1 := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw2 := sampleManifestBytes(t, "1.4.1", 11, "2222222222222222222222222222222222222222222222222222222222222222")
 	for _, raw := range [][]byte{raw1, raw2} {
 		if _, err := AddRelease(context.Background(), AddReleaseOptions{
 			RepoDir:      f.repoDir,
@@ -260,7 +257,7 @@ func TestAddReleaseRejectsUnauthorizedKeyBeforeSigsumAndRefreshRevocations(t *te
 
 	r1, _ := f.opener.OpenSigner(f.rootSpecs[0])
 	defer func() { _ = r1.Close() }()
-	raw := sampleManifestBytes(t, "1.4.0", 10, release.KindFeature, "1111111111111111111111111111111111111111111111111111111111111111")
+	raw := sampleManifestBytes(t, "1.4.0", 10, "1111111111111111111111111111111111111111111111111111111111111111")
 	if _, err := AddRelease(context.Background(), AddReleaseOptions{
 		RepoDir:      f.repoDir,
 		RawManifest:  raw,

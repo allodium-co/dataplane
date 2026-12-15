@@ -30,6 +30,7 @@ const (
 	PhaseRefused   Phase = "Refused"
 	PhaseStale     Phase = "Stale"
 	PhaseBlocked   Phase = "Blocked"
+	PhaseReplaced  Phase = "Replaced"
 )
 
 type CheckStatus string
@@ -140,13 +141,12 @@ type ReleaseStatus struct {
 	Version            string                `json:"version,omitempty"`
 	Sequence           int64                 `json:"sequence,omitempty"`
 	Channel            string                `json:"channel,omitempty"`
-	Kind               string                `json:"kind,omitempty"`
-	DeclaredKind       string                `json:"declaredKind,omitempty"`
 	Digest             string                `json:"digest,omitempty"`
 	RootVersion        int64                 `json:"rootVersion,omitempty"`
 	RootFingerprint    string                `json:"rootFingerprint,omitempty"`
 	Reason             string                `json:"reason,omitempty"`
 	Message            string                `json:"message,omitempty"`
+	ReplacedBy         string                `json:"replacedBy,omitempty"`
 	FirstVerifiedAt    string                `json:"firstVerifiedAt,omitempty"`
 	LastCheckedAt      string                `json:"lastCheckedAt,omitempty"`
 	LastSuccessAt      string                `json:"lastSuccessAt,omitempty"`

@@ -476,7 +476,7 @@ func prepareReleaseTargets(ctx context.Context, root *metadata.RootType, opts Ad
 	if err != nil {
 		return release.Target{}, release.Manifest{}, nil, err
 	}
-	if err := checkReleaseMonotonicity(opts.RepoDir, targets, target, manifest); err != nil {
+	if err := checkReleaseMonotonicity(targets, target); err != nil {
 		return release.Target{}, release.Manifest{}, nil, err
 	}
 	proofBytes, proofPath, err := maybeSubmitSigsumProof(ctx, root, opts, target)
@@ -1080,7 +1080,18 @@ func wrapAndValidateRelease(raw []byte) (release.Target, release.Manifest, error
 	if err != nil {
 		return release.Target{}, release.Manifest{}, err
 	}
+	if err := checkOlderUpdatersSkipRelease(manifest); err != nil {
+		return release.Target{}, release.Manifest{}, err
+	}
 	return target, manifest, nil
+}
+
+func checkOlderUpdatersSkipRelease(manifest release.Manifest) error {
+	if manifest.Kind != "" || manifest.Requires.Updater >= releasetrust.UpdaterVersion {
+		return nil
+	}
+	return fmt.Errorf("%w: release %s sets requires.updater to %d and names no kind, so it must require updater %d or later",
+		ErrBreaksOlderUpdaters, manifest.Version, manifest.Requires.Updater, releasetrust.UpdaterVersion)
 }
 
 func loadOrInitTargets(repoDir string, now time.Time, expiresDays int) (*metadata.Metadata[metadata.TargetsType], error) {
@@ -1099,47 +1110,25 @@ func loadOrInitTargets(repoDir string, now time.Time, expiresDays int) (*metadat
 	return existing, nil
 }
 
-func checkReleaseMonotonicity(repoDir string, targets *metadata.Metadata[metadata.TargetsType], next release.Target, nextManifest release.Manifest) error {
+func checkReleaseMonotonicity(targets *metadata.Metadata[metadata.TargetsType], next release.Target) error {
 	if _, dup := targets.Signed.Targets[next.Path]; dup {
 		return fmt.Errorf("%w: %s", ErrDuplicateRelease, next.Path)
 	}
-	nextVer, err := releasetrust.ParseSemVer(nextManifest.Version)
-	if err != nil {
-		return err
-	}
-	maxSeq, prevLineTarget := findSequenceHighWater(targets.Signed.Targets, next.Custom.Channel, nextVer)
+	maxSeq := findSequenceHighWater(targets.Signed.Targets)
 	if next.Custom.Sequence <= maxSeq {
 		return fmt.Errorf("%w: sequence %d is not greater than existing max %d", ErrSequenceRegression, next.Custom.Sequence, maxSeq)
 	}
-	return checkSecurityUpgradeAgainstTarget(repoDir, prevLineTarget, nextManifest)
+	return nil
 }
 
-func findSequenceHighWater(targets map[string]*metadata.TargetFiles, channel release.Channel, nextVer releasetrust.SemVer) (int64, string) {
-	var maxSeq, prevLineSeq int64
-	var prevLineTarget string
-	for path, tf := range targets {
-		custom, ok := parseTargetCustomIfPresent(tf)
-		if !ok {
-			continue
-		}
-		maxSeq = max(maxSeq, custom.Sequence)
-		if isSameChannelMinor(custom, channel, nextVer) && custom.Sequence > prevLineSeq {
-			prevLineSeq = custom.Sequence
-			prevLineTarget = path
+func findSequenceHighWater(targets map[string]*metadata.TargetFiles) int64 {
+	var maxSeq int64
+	for _, tf := range targets {
+		if custom, ok := parseTargetCustomIfPresent(tf); ok {
+			maxSeq = max(maxSeq, custom.Sequence)
 		}
 	}
-	return maxSeq, prevLineTarget
-}
-
-func isSameChannelMinor(custom release.TargetCustom, channel release.Channel, ver releasetrust.SemVer) bool {
-	if custom.Channel != channel {
-		return false
-	}
-	candVer, err := releasetrust.ParseSemVer(custom.Version)
-	if err != nil {
-		return false
-	}
-	return releasetrust.SameMinor(candVer, ver)
+	return maxSeq
 }
 
 func parseTargetCustomIfPresent(tf *metadata.TargetFiles) (release.TargetCustom, bool) {
@@ -1151,21 +1140,6 @@ func parseTargetCustomIfPresent(tf *metadata.TargetFiles) (release.TargetCustom,
 		return release.TargetCustom{}, false
 	}
 	return custom, true
-}
-
-func checkSecurityUpgradeAgainstTarget(repoDir, prevTarget string, nextManifest release.Manifest) error {
-	if nextManifest.Kind != release.KindSecurity || prevTarget == "" {
-		return nil
-	}
-	rawPrev, err := os.ReadFile(filepath.Join(targetsDir(repoDir), filepath.FromSlash(prevTarget)))
-	if err != nil {
-		return fmt.Errorf("read previous release %s: %w", prevTarget, err)
-	}
-	prevManifest, err := release.ParseManifest(rawPrev)
-	if err != nil {
-		return fmt.Errorf("parse previous release %s: %w", prevTarget, err)
-	}
-	return nextManifest.CheckSecurityAgainst(prevManifest)
 }
 
 func submitAndEncodeSigsumProof(ctx context.Context, rootCfg SigsumRootConfig, opts AddReleaseOptions, target release.Target) ([]byte, string, error) {

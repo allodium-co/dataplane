@@ -832,9 +832,8 @@ func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
 			"VERIFIER_UPDATE_POLICY":           "manual",
 			"VERIFIER_RELEASE_VERSION":         "1.0.0",
 			"VERIFIER_RING":                    "early",
-			"VERIFIER_SECURITY_SOAK":           "0s",
-			"VERIFIER_FEATURE_SOAK":            "0h",
-			"VERIFIER_APPROVAL_SOAK":           "24h",
+			"VERIFIER_SOAK":                    "0s",
+			"VERIFIER_MINOR_SOAK":              "24h",
 			"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": validKeyFile,
 			"VERIFIER_K8S_API_SERVER":          srv.URL,
 			"VERIFIER_K8S_TOKEN_FILE":          tokenPath,
@@ -851,10 +850,9 @@ func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
 		if v.cfg.ReleaseVersion != "1.0.0" || v.cfg.Ring != release.RingEarly {
 			t.Errorf("version/ring = (%q, %q), want (1.0.0, early)", v.cfg.ReleaseVersion, v.cfg.Ring)
 		}
-		if v.cfg.SecuritySoak == nil || *v.cfg.SecuritySoak != 0 ||
-			v.cfg.FeatureSoak == nil || *v.cfg.FeatureSoak != 0 ||
-			v.cfg.ApprovalSoak == nil || *v.cfg.ApprovalSoak != 24*time.Hour {
-			t.Errorf("soaks = (%v, %v, %v), want (0s, 0s, 24h)", v.cfg.SecuritySoak, v.cfg.FeatureSoak, v.cfg.ApprovalSoak)
+		if v.cfg.Soak == nil || *v.cfg.Soak != 0 ||
+			v.cfg.MinorSoak == nil || *v.cfg.MinorSoak != 24*time.Hour {
+			t.Errorf("soaks = (%v, %v), want (0s, 24h)", v.cfg.Soak, v.cfg.MinorSoak)
 		}
 		if len(v.cfg.CosignPublicKeys) != 1 || v.cfg.CosignPublicKeys[0] != pubPEM {
 			t.Errorf("cosign keys not loaded: %+v", v.cfg.CosignPublicKeys)
@@ -878,9 +876,8 @@ func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
 			"VERIFIER_UPDATE_POLICY":   "manual",
 			"VERIFIER_RELEASE_VERSION": "1.0.0",
 			"VERIFIER_RING":            "late",
-			"VERIFIER_SECURITY_SOAK":   "0s",
-			"VERIFIER_FEATURE_SOAK":    "0s",
-			"VERIFIER_APPROVAL_SOAK":   "0s",
+			"VERIFIER_SOAK":            "0s",
+			"VERIFIER_MINOR_SOAK":      "0s",
 			"VERIFIER_METRICS_ADDR":    "127.0.0.1:0",
 			"VERIFIER_K8S_API_SERVER":  srv.URL,
 			"VERIFIER_K8S_TOKEN_FILE":  tokenPath,
@@ -906,12 +903,10 @@ func TestCLI_DaemonPolicyGateFlagsAndWiring(t *testing.T) {
 			env  map[string]string
 		}{
 			{"invalid ring", map[string]string{"VERIFIER_RING": "canary"}},
-			{"invalid security soak", map[string]string{"VERIFIER_SECURITY_SOAK": "not-a-duration"}},
-			{"negative security soak", map[string]string{"VERIFIER_SECURITY_SOAK": "-1h"}},
-			{"invalid feature soak", map[string]string{"VERIFIER_FEATURE_SOAK": "bad"}},
-			{"negative feature soak", map[string]string{"VERIFIER_FEATURE_SOAK": "-5m"}},
-			{"invalid approval soak", map[string]string{"VERIFIER_APPROVAL_SOAK": "bad"}},
-			{"negative approval soak", map[string]string{"VERIFIER_APPROVAL_SOAK": "-1s"}},
+			{"invalid soak", map[string]string{"VERIFIER_SOAK": "not-a-duration"}},
+			{"negative soak", map[string]string{"VERIFIER_SOAK": "-1h"}},
+			{"invalid minor soak", map[string]string{"VERIFIER_MINOR_SOAK": "bad"}},
+			{"negative minor soak", map[string]string{"VERIFIER_MINOR_SOAK": "-5m"}},
 			{"missing cosign file", map[string]string{"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": filepath.Join(keyDir, "missing.pem")}},
 			{"invalid cosign PEM", map[string]string{"VERIFIER_COSIGN_PUBLIC_KEYS_FILE": invalidKeyFile}},
 			{"invalid release version", map[string]string{"VERIFIER_RELEASE_VERSION": "not-semver"}},

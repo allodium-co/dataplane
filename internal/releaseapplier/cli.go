@@ -74,7 +74,7 @@ func parseFlags(args []string, getenv func(string) string, stderr io.Writer) (cl
 	fs.SetOutput(stderr)
 	f.common.Bind(fs, getenv)
 	fs.StringVar(&f.namespace, "namespace", defaultNamespace, "updater namespace holding PlatformState, Release and ReleaseApproval objects")
-	fs.StringVar(&f.updatePolicy, "update-policy", string(releaseverifier.UpdatePolicyManual), "release update policy (manual|approve|security-auto|auto)")
+	fs.StringVar(&f.updatePolicy, "update-policy", string(releaseverifier.UpdatePolicyManual), "release update policy (manual|approve|patch-auto|auto)")
 	fs.StringVar(&f.releaseVersion, "release-version", "", "release version to apply under the manual update policy")
 	fs.StringVar(&f.installConfigName, "install-config-name", installconfig.ConfigMapName, "ConfigMap name in the updater namespace holding install facts")
 	fs.StringVar(&f.allowListName, "allowlist-name", releaseverifier.AllowListObjectName, "ImageAllowList name in the updater namespace")

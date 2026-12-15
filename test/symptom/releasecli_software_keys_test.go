@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/allodium-co/contract/release"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 
 	"github.com/allodium-co/dataplane/internal/releasecli"
@@ -40,7 +39,7 @@ func newSoftwareKeyOperator(t *testing.T) *softwareKeyOperator {
 		o.mustRun("key", "generate-software", "--out", filepath.Join(dir, name+".pem"))
 	}
 	for version, seq := range map[string]int64{"1.4.0": 10, "1.4.1": 11} {
-		raw, err := json.Marshal(sampleManifest(version, seq, release.KindFeature, 1))
+		raw, err := json.Marshal(sampleManifest(version, seq, releasetrust.UpdaterVersion))
 		if err != nil {
 			t.Fatalf("marshal manifest: %v", err)
 		}

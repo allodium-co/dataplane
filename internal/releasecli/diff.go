@@ -1,6 +1,7 @@
 package releasecli
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -27,7 +28,6 @@ type DiffReport struct {
 	From            *release.Manifest
 	To              release.Manifest
 	ToDigest        release.Digest
-	SecurityCheck   string
 	Changes         []string
 	ProvenanceLines []string
 	Warnings        []string
@@ -41,11 +41,10 @@ func DiffReleases(opts DiffOptions) (DiffReport, error) {
 		return DiffReport{}, err
 	}
 	report := DiffReport{
-		From:          from,
-		To:            to,
-		ToDigest:      release.DigestBytes(toRaw),
-		SecurityCheck: evaluateSecurityCheck(from, to),
-		Changes:       computeManifestChanges(from, to),
+		From:     from,
+		To:       to,
+		ToDigest: release.DigestBytes(toRaw),
+		Changes:  computeManifestChanges(from, to),
 	}
 	pinnedDigests, err := collectChartPinnedDigests(opts.ChartValuesDir)
 	if err != nil {
@@ -65,16 +64,13 @@ func (r DiffReport) Format() string {
 
 func writeDiffHeader(b *strings.Builder, r DiffReport) {
 	if r.From == nil {
-		fmt.Fprintf(b, "Release diff: (initial) -> %s (seq %d, channel %s, kind %s)\n", r.To.Version, r.To.Sequence, r.To.Channel, r.To.Kind)
+		fmt.Fprintf(b, "Release diff: (initial) -> %s (seq %d, channel %s)\n", r.To.Version, r.To.Sequence, r.To.Channel)
 	} else {
-		fmt.Fprintf(b, "Release diff: %s (seq %d) -> %s (seq %d, channel %s, kind %s)\n",
-			r.From.Version, r.From.Sequence, r.To.Version, r.To.Sequence, r.To.Channel, r.To.Kind)
+		fmt.Fprintf(b, "Release diff: %s (seq %d) -> %s (seq %d, channel %s)\n",
+			r.From.Version, r.From.Sequence, r.To.Version, r.To.Sequence, r.To.Channel)
 	}
 	fmt.Fprintf(b, "Manifest digest: %s\n", r.ToDigest)
 	fmt.Fprintf(b, "Source: %s tag=%s commit=%s\n", r.To.Source.Repo, r.To.Source.Tag, r.To.Source.Commit)
-	if r.SecurityCheck != "" {
-		fmt.Fprintf(b, "Security release check: %s\n", r.SecurityCheck)
-	}
 }
 
 func writeDiffChanges(b *strings.Builder, changes []string) {
@@ -154,19 +150,28 @@ func loadLatestTwoFromRepo(repoDir string) (*release.Manifest, release.Manifest,
 		return nil, release.Manifest{}, nil, fmt.Errorf("no releases found in %s", repoDir)
 	}
 	latest := manifests[len(manifests)-1]
-	prev := findPreviousOnChannel(manifests[:len(manifests)-1], latest.manifest)
-	return prev, latest.manifest, rawByPath[latest.path], nil
+	return diffPredecessor(manifests, latest.manifest), latest.manifest, rawByPath[latest.path], nil
 }
 
-func findPreviousOnChannel(manifests []indexedManifest, to release.Manifest) *release.Manifest {
-	for i := len(manifests) - 1; i >= 0; i-- {
-		m := manifests[i].manifest
-		if m.Sequence < to.Sequence && matchesDiffPredecessor(m, to) {
-			cp := m
-			return &cp
+func diffPredecessor(ascending []indexedManifest, to release.Manifest) *release.Manifest {
+	var latestOnChannel, latestInMinor *release.Manifest
+	for i := range ascending {
+		m := &ascending[i].manifest
+		if m.Channel != to.Channel || m.Sequence >= to.Sequence {
+			continue
+		}
+		latestOnChannel = m
+		if isPatchOfMinor(to.Version, m.Version) {
+			latestInMinor = m
 		}
 	}
-	return nil
+	return cmp.Or(latestInMinor, latestOnChannel)
+}
+
+func isPatchOfMinor(version, minorOf string) bool {
+	ver, errVer := releasetrust.ParseSemVer(version)
+	prev, errPrev := releasetrust.ParseSemVer(minorOf)
+	return errVer == nil && errPrev == nil && ver.Patch > 0 && releasetrust.SameMinor(ver, prev)
 }
 
 type indexedManifest struct {
@@ -214,39 +219,7 @@ func findLatestChannelManifest(repoDir string, to release.Manifest) (*release.Ma
 	if err != nil {
 		return nil, err
 	}
-	return latestChannelManifestBelow(list, to), nil
-}
-
-func latestChannelManifestBelow(list []indexedManifest, to release.Manifest) *release.Manifest {
-	var best *release.Manifest
-	for i := range list {
-		m := list[i].manifest
-		if m.Sequence >= to.Sequence || !matchesDiffPredecessor(m, to) {
-			continue
-		}
-		cp := m
-		best = &cp
-	}
-	return best
-}
-
-func matchesDiffPredecessor(cand, to release.Manifest) bool {
-	if cand.Channel != to.Channel {
-		return false
-	}
-	if to.Kind != release.KindSecurity {
-		return true
-	}
-	return sameMinorVersions(cand.Version, to.Version)
-}
-
-func sameMinorVersions(a, b string) bool {
-	verA, errA := releasetrust.ParseSemVer(a)
-	verB, errB := releasetrust.ParseSemVer(b)
-	if errA != nil || errB != nil {
-		return false
-	}
-	return releasetrust.SameMinor(verA, verB)
+	return diffPredecessor(list, to), nil
 }
 
 func readAndParseManifest(path string) ([]byte, release.Manifest, error) {
@@ -259,19 +232,6 @@ func readAndParseManifest(path string) ([]byte, release.Manifest, error) {
 		return nil, release.Manifest{}, fmt.Errorf("parse manifest %s: %w", path, err)
 	}
 	return raw, m, nil
-}
-
-func evaluateSecurityCheck(from *release.Manifest, to release.Manifest) string {
-	if to.Kind != release.KindSecurity {
-		return ""
-	}
-	if from == nil {
-		return "PASS (no previous release on channel to compare)"
-	}
-	if err := to.CheckSecurityAgainst(*from); err != nil {
-		return "FAIL: " + err.Error()
-	}
-	return "PASS"
 }
 
 func computeManifestChanges(from *release.Manifest, to release.Manifest) []string {

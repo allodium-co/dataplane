@@ -38,7 +38,7 @@ func NewMetrics() *Metrics {
 		newestVerifiedInfo: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "allodium_release_verifier_newest_verified_info",
 			Help: "Metadata for the newest cryptographically verified release.",
-		}, []string{"version", "kind", "digest"}),
+		}, []string{"version", "digest"}),
 		timestampAge: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "allodium_release_verifier_timestamp_age_seconds",
 			Help: "Age in seconds since the last verified timestamp check.",
@@ -114,7 +114,7 @@ func (m *Metrics) AddDriftedObjects(delta int) {
 func (m *Metrics) ObserveVerified(status ReleaseStatus, now time.Time) {
 	m.newestVerifiedSequence.Set(float64(status.Sequence))
 	m.newestVerifiedInfo.Reset()
-	m.newestVerifiedInfo.WithLabelValues(status.Version, status.Kind, status.Digest).Set(1)
+	m.newestVerifiedInfo.WithLabelValues(status.Version, status.Digest).Set(1)
 	m.feedStale.Set(0)
 	m.observeDriftCounts(status)
 	m.observeBlockedRequirements(status.Requirements)

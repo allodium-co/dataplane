@@ -93,9 +93,8 @@ trust_dev_release() {
   export TF_VAR_updater_feed_cidrs="[\"$FEED_CIDRS\"]"
   export TF_VAR_updater_channel=dev
   export TF_VAR_updater_ring=early
-  export TF_VAR_updater_security_soak=0s
-  export TF_VAR_updater_feature_soak=0s
-  export TF_VAR_updater_approval_soak=0s
+  export TF_VAR_updater_soak=0s
+  export TF_VAR_updater_minor_soak=0s
   export TF_VAR_update_policy=auto
   export TF_VAR_updater_image_registry="$IMAGE_REGISTRY"
 }

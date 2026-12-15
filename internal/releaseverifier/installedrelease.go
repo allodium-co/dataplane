@@ -92,7 +92,6 @@ func (v *Verifier) verifyInstalled(ctx context.Context, installed InstalledRelea
 	req.RunningSequence = installed.Sequence
 	req.State.LastSeenSequence = 0
 	req.State.LastSeenDigest = ""
-	req.State.InstalledManifest = nil
 	res, err := releasetrust.Verify(ctx, v.repo, req)
 	if err != nil {
 		return verifiedReleasePromotion{}, err

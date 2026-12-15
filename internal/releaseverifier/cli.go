@@ -181,27 +181,24 @@ func (f *CommonFlags) Open(updaterNamespace string) (CommonInputs, error) {
 type gateFlags struct {
 	releaseVersion       string
 	ring                 string
-	securitySoak         string
-	featureSoak          string
-	approvalSoak         string
+	soak                 string
+	minorSoak            string
 	cosignPublicKeysFile string
 }
 
 func (f *gateFlags) bind(fs *flag.FlagSet, getenv func(string) string) {
 	fs.StringVar(&f.releaseVersion, "release-version", getenv("VERIFIER_RELEASE_VERSION"), "target release version for manual update policy")
 	fs.StringVar(&f.ring, "ring", envOr(getenv, "VERIFIER_RING", string(DefaultRing)), "rollout ring (early|standard|late)")
-	fs.StringVar(&f.securitySoak, "security-soak", envOr(getenv, "VERIFIER_SECURITY_SOAK", "72h"), "soak duration for security releases")
-	fs.StringVar(&f.featureSoak, "feature-soak", envOr(getenv, "VERIFIER_FEATURE_SOAK", "168h"), "soak duration for feature releases")
-	fs.StringVar(&f.approvalSoak, "approval-soak", envOr(getenv, "VERIFIER_APPROVAL_SOAK", "72h"), "soak duration for approved releases")
+	fs.StringVar(&f.soak, "soak", envOr(getenv, "VERIFIER_SOAK", DefaultSoak.String()), "soak duration for patches and for releases that need approval")
+	fs.StringVar(&f.minorSoak, "minor-soak", envOr(getenv, "VERIFIER_MINOR_SOAK", DefaultMinorSoak.String()), "soak duration for every other release")
 	fs.StringVar(&f.cosignPublicKeysFile, "cosign-public-keys-file", getenv("VERIFIER_COSIGN_PUBLIC_KEYS_FILE"), "path to PEM file of cosign public keys")
 }
 
 type parsedGateFlags struct {
 	releaseVersion   string
 	ring             release.Ring
-	securitySoak     *time.Duration
-	featureSoak      *time.Duration
-	approvalSoak     *time.Duration
+	soak             *time.Duration
+	minorSoak        *time.Duration
 	cosignPublicKeys []string
 }
 
@@ -235,7 +232,7 @@ func parseDaemonFlags(args []string, getenv func(string) string, stderr io.Write
 	f.gate.bind(fs, getenv)
 	fs.StringVar(&f.namespace, "namespace", envOr(getenv, "VERIFIER_NAMESPACE", defaultNamespace), "namespace for Release CRs and Events")
 	fs.StringVar(&f.runningVersion, "running-version", getenv("VERIFIER_RUNNING_VERSION"), "currently installed platform release version")
-	fs.StringVar(&f.updatePolicy, "update-policy", envOr(getenv, "VERIFIER_UPDATE_POLICY", string(UpdatePolicyManual)), "release update policy (manual|approve|security-auto|auto)")
+	fs.StringVar(&f.updatePolicy, "update-policy", envOr(getenv, "VERIFIER_UPDATE_POLICY", string(UpdatePolicyManual)), "release update policy (manual|approve|patch-auto|auto)")
 	fs.StringVar(&f.platformNamespaces, "platform-namespaces", getenv("VERIFIER_PLATFORM_NAMESPACES"), "comma-separated platform namespaces for pod drift scanning")
 	fs.StringVar(&f.allowListName, "allowlist-name", getenv("VERIFIER_ALLOWLIST_NAME"), "ImageAllowList resource name in verifier namespace holding the image digest allow-list")
 	fs.StringVar(&f.installConfigName, "install-config-name", envOr(getenv, "VERIFIER_INSTALL_CONFIG_NAME", installconfig.ConfigMapName), "ConfigMap name in verifier namespace holding install facts")
@@ -354,9 +351,8 @@ func wireDaemonConfig(
 	cfg.PollInterval = f.pollInterval
 	cfg.ReleaseVersion = gateCfg.releaseVersion
 	cfg.Ring = gateCfg.ring
-	cfg.SecuritySoak = gateCfg.securitySoak
-	cfg.FeatureSoak = gateCfg.featureSoak
-	cfg.ApprovalSoak = gateCfg.approvalSoak
+	cfg.Soak = gateCfg.soak
+	cfg.MinorSoak = gateCfg.minorSoak
 	cfg.CosignPublicKeys = gateCfg.cosignPublicKeys
 	cfg.Approvals = NewK8sReleaseApprovalStore(k8sClient, f.namespace)
 	cfg.ServerClock = NewK8sServerClock(k8sClient, f.namespace)
@@ -368,7 +364,7 @@ func parseDaemonGateFlags(f gateFlags) (parsedGateFlags, error) {
 	if err != nil {
 		return parsedGateFlags{}, err
 	}
-	secSoak, featSoak, appSoak, err := parseDaemonSoakDurations(f)
+	soak, minorSoak, err := parseDaemonSoakDurations(f)
 	if err != nil {
 		return parsedGateFlags{}, err
 	}
@@ -379,27 +375,22 @@ func parseDaemonGateFlags(f gateFlags) (parsedGateFlags, error) {
 	return parsedGateFlags{
 		releaseVersion:   strings.TrimSpace(f.releaseVersion),
 		ring:             ring,
-		securitySoak:     secSoak,
-		featureSoak:      featSoak,
-		approvalSoak:     appSoak,
+		soak:             soak,
+		minorSoak:        minorSoak,
 		cosignPublicKeys: keys,
 	}, nil
 }
 
-func parseDaemonSoakDurations(f gateFlags) (*time.Duration, *time.Duration, *time.Duration, error) {
-	sec, err := parseSoakDuration("security-soak", f.securitySoak)
+func parseDaemonSoakDurations(f gateFlags) (*time.Duration, *time.Duration, error) {
+	soak, err := parseSoakDuration("soak", f.soak)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	feat, err := parseSoakDuration("feature-soak", f.featureSoak)
+	minorSoak, err := parseSoakDuration("minor-soak", f.minorSoak)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
-	app, err := parseSoakDuration("approval-soak", f.approvalSoak)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return sec, feat, app, nil
+	return soak, minorSoak, nil
 }
 
 func parseSoakDuration(name, raw string) (*time.Duration, error) {
@@ -580,17 +571,16 @@ func executeStatus(ctx context.Context, kf k8sFlags, namespace, output string, s
 
 func writeStatusTable(w io.Writer, items []Release) {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "NAME\tVERSION\tPHASE\tKIND\tREASON\tDRIFTED")
+	_, _ = fmt.Fprintln(tw, "NAME\tVERSION\tPHASE\tREASON\tDRIFTED")
 	for _, item := range items {
 		drifted := 0
 		if item.Status.Drift != nil {
 			drifted = item.Status.Drift.DriftedCount
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\n",
 			item.Metadata.Name,
 			item.Status.Version,
 			item.Status.Phase,
-			item.Status.Kind,
 			item.Status.Reason,
 			drifted,
 		)
@@ -604,7 +594,6 @@ type verifyCLIOutput struct {
 	Channel     string                `json:"channel,omitempty"`
 	Version     string                `json:"version,omitempty"`
 	Sequence    int64                 `json:"sequence,omitempty"`
-	Kind        string                `json:"kind,omitempty"`
 	Digest      string                `json:"digest,omitempty"`
 	RootVersion int64                 `json:"rootVersion,omitempty"`
 	Reason      string                `json:"reason,omitempty"`
@@ -653,7 +642,6 @@ func executeVerify(ctx context.Context, repo releasetrust.Repository, cfg Config
 		Channel:     string(res.Manifest.Channel),
 		Version:     res.Manifest.Version,
 		Sequence:    res.Manifest.Sequence,
-		Kind:        string(res.Manifest.Kind),
 		Digest:      string(res.Digest),
 		RootVersion: res.RootVersion,
 		Warnings:    convertWarnings(res.Warnings),
@@ -671,8 +659,8 @@ func writeVerifyOutput(stdout, stderr io.Writer, format string, out verifyCLIOut
 		_, _ = fmt.Fprintf(stderr, "refused (%s): %s\n", out.Reason, out.Error)
 		return
 	}
-	_, _ = fmt.Fprintf(stdout, "verified channel=%s version=%s sequence=%d kind=%s digest=%s rootVersion=%d\n",
-		out.Channel, out.Version, out.Sequence, out.Kind, out.Digest, out.RootVersion)
+	_, _ = fmt.Fprintf(stdout, "verified channel=%s version=%s sequence=%d digest=%s rootVersion=%d\n",
+		out.Channel, out.Version, out.Sequence, out.Digest, out.RootVersion)
 }
 
 func runRenderCommand(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -826,7 +814,7 @@ func parseApproveFlags(args []string, getenv func(string) string, stderr io.Writ
 	fs.StringVar(&f.namespace, "namespace", envOr(getenv, "VERIFIER_NAMESPACE", defaultNamespace), "namespace containing Release and ReleaseApproval CRs")
 	fs.BoolVar(&f.skipSoak, "skip-soak", false, "bypass the soak window for this release")
 	fs.StringVar(&f.reason, "reason", "", "optional reason for approving the release")
-	fs.DurationVar(&f.soak, "soak", DefaultApprovalSoak, "soak window duration used to report time remaining")
+	fs.DurationVar(&f.soak, "soak", DefaultSoak, "soak window duration used to report time remaining")
 	fs.StringVar(&f.output, "output", "text", "output format (text|json)")
 	pos, err := parseInterleavedFlags(fs, args)
 	if err != nil {

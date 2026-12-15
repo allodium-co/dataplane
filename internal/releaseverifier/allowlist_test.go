@@ -95,6 +95,7 @@ type staticPolicyGate struct {
 func (g *staticPolicyGate) Evaluate(
 	context.Context,
 	UpdatePolicy,
+	Install,
 	release.Manifest,
 	release.Digest,
 	time.Time,
@@ -113,7 +114,7 @@ func TestParseUpdatePolicyAndPolicyGate(t *testing.T) {
 	}{
 		{"manual", UpdatePolicyManual},
 		{" approve ", UpdatePolicyApprove},
-		{"security-auto", UpdatePolicySecurityAuto},
+		{"patch-auto", UpdatePolicyPatchAuto},
 		{"auto", UpdatePolicyAuto},
 	} {
 		got, err := ParseUpdatePolicy(tc.in)
@@ -121,8 +122,10 @@ func TestParseUpdatePolicyAndPolicyGate(t *testing.T) {
 			t.Errorf("ParseUpdatePolicy(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
 		}
 	}
-	if _, err := ParseUpdatePolicy("invalid"); err == nil {
-		t.Error("expected error for invalid update policy")
+	for _, unknown := range []string{"invalid", "patch_auto", ""} {
+		if _, err := ParseUpdatePolicy(unknown); err == nil {
+			t.Errorf("ParseUpdatePolicy(%q) accepted an unknown policy", unknown)
+		}
 	}
 
 	if (PolicyGateDecision{SoakSatisfied: true, Approved: true, Cosigned: false}).Satisfied() {
@@ -140,8 +143,8 @@ func TestParseUpdatePolicyAndPolicyGate(t *testing.T) {
 
 	u1 := U1PolicyGate{}
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
-	for _, policy := range []UpdatePolicy{UpdatePolicyManual, UpdatePolicyApprove, UpdatePolicySecurityAuto, UpdatePolicyAuto} {
-		d := u1.Evaluate(context.Background(), policy, release.Manifest{}, release.Digest(testDigest("a")), now.Add(-48*time.Hour), now)
+	for _, policy := range []UpdatePolicy{UpdatePolicyManual, UpdatePolicyApprove, UpdatePolicyPatchAuto, UpdatePolicyAuto} {
+		d := u1.Evaluate(context.Background(), policy, UnknownInstall(), release.Manifest{}, release.Digest(testDigest("a")), now.Add(-48*time.Hour), now)
 		if d.Satisfied() || d.SoakSatisfied || d.Approved || d.Cosigned {
 			t.Errorf("U1PolicyGate(%s) = %+v, want all false", policy, d)
 		}
@@ -1064,10 +1067,10 @@ func TestAllowListRollbackRetentionFloorAndUnmetRequirements(t *testing.T) {
 		NamespaceRoleCompute: "tenant-compute",
 	}
 
-	prevManifest := twoMinorTestManifest("1.0.0", 1, release.KindFeature, 1, "1")
-	installedManifest := twoMinorTestManifest("1.1.0", 2, release.KindFeature, 1, "2")
-	promotedManifest := twoMinorTestManifest("1.1.1", 3, release.KindSecurity, 1, "3")
-	blockedManifest := twoMinorTestManifest("1.2.0", 4, release.KindFeature, 9, "4")
+	prevManifest := twoMinorTestManifest("1.0.0", 1, 1, "1")
+	installedManifest := twoMinorTestManifest("1.1.0", 2, 1, "2")
+	promotedManifest := twoMinorTestManifest("1.1.1", 3, 1, "3")
+	blockedManifest := twoMinorTestManifest("1.2.0", 4, 9, "4")
 
 	t.Run("preserves previous and installed manifests alongside promoted digests and never shrinks", func(t *testing.T) {
 		t.Parallel()

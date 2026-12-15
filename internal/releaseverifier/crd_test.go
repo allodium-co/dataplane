@@ -136,8 +136,8 @@ func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
 	if doc.Metadata.Annotations["helm.sh/resource-policy"] != "keep" {
 		t.Errorf("helm.sh/resource-policy = %q, want keep", doc.Metadata.Annotations["helm.sh/resource-policy"])
 	}
-	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "5" {
-		t.Errorf("schema-revision = %q, want 5", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
+	if doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"] != "6" {
+		t.Errorf("schema-revision = %q, want 6", doc.Metadata.Annotations["lakehouse.allodium.dev/schema-revision"])
 	}
 	if doc.Spec.Group != APIGroup || doc.Spec.Scope != "Namespaced" {
 		t.Errorf("group/scope = %s/%s, want %s/Namespaced", doc.Spec.Group, doc.Spec.Scope, APIGroup)
@@ -159,7 +159,6 @@ func TestReleaseCRDByteIdenticalAndMetadata(t *testing.T) {
 	wantCols := []crdPrinterColumn{
 		{Name: "Version", Type: "string", JSONPath: ".status.version"},
 		{Name: "Phase", Type: "string", JSONPath: ".status.phase"},
-		{Name: "Kind", Type: "string", JSONPath: ".status.kind"},
 		{Name: "Reason", Type: "string", JSONPath: ".status.reason"},
 		{Name: "Drifted", Type: "integer", JSONPath: ".status.drift.driftedCount"},
 		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
@@ -469,6 +468,7 @@ func TestReleaseCRDSchemaMatchesGoTypes(t *testing.T) {
 		string(PhaseRefused),
 		string(PhaseStale),
 		string(PhaseBlocked),
+		string(PhaseReplaced),
 	})
 	assertEnum(t, ".status.conditions[].status", statusSchema.Properties["conditions"].Items.Properties["status"].Enum, []string{
 		string(ConditionTrue),

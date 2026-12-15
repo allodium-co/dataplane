@@ -229,7 +229,7 @@ func (f holdFixture) repoServingHold(t *testing.T, file []byte, fetchErr error) 
 func TestVerifyRefusesReleaseWhoseListedHoldFileWasStripped(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newUnitRepo(t, now)
-	tgt := repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
+	tgt := repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
 	holdDoc, err := SignHold(Hold{
 		Schema:   release.CurrentSchemaVersion,
 		Digest:   tgt.Digest(),

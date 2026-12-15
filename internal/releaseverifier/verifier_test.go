@@ -405,7 +405,6 @@ func sampleManifest(version string, seq int64, chart *release.Chart) release.Man
 		Version:    version,
 		Sequence:   seq,
 		Channel:    release.ChannelStable,
-		Kind:       release.KindFeature,
 		Disruption: release.DisruptionNone,
 		Source:     release.Source{Repo: "allodium-co/dataplane", Tag: "v" + version, Commit: strings.Repeat("a", 40)},
 		Requires:   release.Requirements{Updater: 1},
@@ -572,12 +571,12 @@ func TestNewVerifierValidation(t *testing.T) {
 	}
 	neg := -time.Second
 	if _, err := NewVerifier(Config{
-		PinnedRoot:   feed.pinnedRoot,
-		Channel:      release.ChannelStable,
-		SecuritySoak: &neg,
-		Render:       validRender,
+		PinnedRoot: feed.pinnedRoot,
+		Channel:    release.ChannelStable,
+		Soak:       &neg,
+		Render:     validRender,
 	}, feed.fsRepo(), nil, nil, nil, nil, nil); err == nil {
-		t.Error("expected error for negative security soak")
+		t.Error("expected error for negative soak")
 	}
 	if _, err := NewVerifier(Config{
 		PinnedRoot:       feed.pinnedRoot,
@@ -942,9 +941,6 @@ func TestVerifier_BlockedRequirementsSigsumWarnAndRun(t *testing.T) {
 	if rel.Status.Phase != PhaseBlocked || rel.Status.Reason != "requirements_unmet" {
 		t.Fatalf("status = %+v, want Blocked", rel.Status)
 	}
-	if rel.Status.Kind != string(release.KindFeature) || rel.Status.DeclaredKind != string(release.KindFeature) {
-		t.Errorf("kind=%s declaredKind=%s, want feature/feature", rel.Status.Kind, rel.Status.DeclaredKind)
-	}
 	wantBlocked := []string{"crd_revision", "config_schema", "upgrade_from_sequence", "module", "kubernetes"}
 	if !slices.Equal(rel.Status.Requirements.BlockedBy, wantBlocked) {
 		t.Errorf("blockedBy = %v, want %v", rel.Status.Requirements.BlockedBy, wantBlocked)
@@ -990,19 +986,6 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 		t.Error("expected cluster diff error")
 	}
 
-	installed := &release.Manifest{Version: "1.2.0"}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity}, installed, ""); got != release.KindSecurity {
-		t.Errorf("same minor security = %s, want security", got)
-	}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.3.0", Kind: release.KindSecurity}, installed, ""); got != release.KindFeature {
-		t.Errorf("minor bump security = %s, want feature", got)
-	}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.3.0", Kind: release.KindSecurity}, nil, "1.2.0"); got != release.KindFeature {
-		t.Errorf("runningVersion minor bump security = %s, want feature", got)
-	}
-	if got := effectiveReleaseKind(release.Manifest{Version: "1.2.1", Kind: release.KindSecurity, Migrations: []release.Migration{{ID: "m1"}}}, installed, ""); got != release.KindFeature {
-		t.Errorf("security with migrations = %s, want feature", got)
-	}
 	if rootFingerprint(nil, nil) != "" {
 		t.Error("rootFingerprint empty fallback failed")
 	}
@@ -1081,7 +1064,6 @@ func TestMetricsAndHTTPHandler(t *testing.T) {
 	m.ObserveVerified(ReleaseStatus{
 		Version:            "1.0.0",
 		Sequence:           3,
-		Kind:               "feature",
 		Digest:             "sha256:abc",
 		LastCheckedAt:      now.Add(-10 * time.Second).Format(time.RFC3339),
 		TimestampExpiresAt: now.Add(time.Hour).Format(time.RFC3339),
@@ -1131,6 +1113,7 @@ type versionAllowPolicyGate struct {
 func (g versionAllowPolicyGate) Evaluate(
 	_ context.Context,
 	_ UpdatePolicy,
+	_ Install,
 	manifest release.Manifest,
 	_ release.Digest,
 	_, _ time.Time,
@@ -1149,9 +1132,8 @@ func (r *stubPodReader) ListPods(context.Context, string) ([]PodSummary, error) 
 	return r.pods, nil
 }
 
-func twoMinorTestManifest(version string, seq int64, kind release.Kind, crdRev int, digestChar string) release.Manifest {
+func twoMinorTestManifest(version string, seq int64, crdRev int, digestChar string) release.Manifest {
 	m := sampleManifest(version, seq, nil)
-	m.Kind = kind
 	m.Requires.CRDRevision = crdRev
 	m.Components[0].Images[0].Digest = release.Digest("sha256:" + strings.Repeat(digestChar, 64))
 	return m
@@ -1172,9 +1154,9 @@ func TestVerifier_TwoSupportedMinorsUpToDateOn151(t *testing.T) {
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1231,10 +1213,10 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
-	m152 := twoMinorTestManifest("1.5.2", 12, release.KindSecurity, 2, "d")
+	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
+	m152 := twoMinorTestManifest("1.5.2", 12, 2, "d")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1282,12 +1264,12 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 		t.Fatalf("PollOnce returned %q, want release-1.4.3 (SameMinor first)", got.Metadata.Name)
 	}
 	rel143, ok143, _ := store.Get(context.Background(), "release-1.4.3")
-	if !ok143 || rel143.Status.Phase != PhaseAvailable || rel143.Status.Kind != string(release.KindSecurity) {
-		t.Fatalf("release-1.4.3 = (%+v, %v), want Available security", rel143.Status, ok143)
+	if !ok143 || rel143.Status.Phase != PhaseAvailable {
+		t.Fatalf("release-1.4.3 = (%+v, %v), want Available", rel143.Status, ok143)
 	}
 	rel151, ok151, _ := store.Get(context.Background(), "release-1.5.1")
-	if !ok151 || rel151.Status.Phase != PhaseAvailable || rel151.Status.Kind != string(release.KindFeature) {
-		t.Fatalf("release-1.5.1 = (%+v, %v), want Available feature", rel151.Status, ok151)
+	if !ok151 || rel151.Status.Phase != PhaseAvailable {
+		t.Fatalf("release-1.5.1 = (%+v, %v), want Available", rel151.Status, ok151)
 	}
 	if _, exists, _ := store.Get(context.Background(), "feed-stable"); exists {
 		t.Error("unexpected feed-stable refusal")
@@ -1311,8 +1293,8 @@ func TestVerifier_TwoSupportedMinorsDualCandidatesAndPerCandidateAllowList(t *te
 		t.Fatalf("second PollOnce returned %q, want release-1.4.3", got2.Metadata.Name)
 	}
 	rel152, ok152, _ := store.Get(context.Background(), "release-1.5.2")
-	if !ok152 || rel152.Status.Kind != string(release.KindFeature) || rel152.Status.DeclaredKind != string(release.KindSecurity) {
-		t.Fatalf("release-1.5.2 = (%+v, %v), want feature/security", rel152.Status, ok152)
+	if !ok152 || rel152.Status.Phase != PhaseAvailable {
+		t.Fatalf("release-1.5.2 = (%+v, %v), want Available", rel152.Status, ok152)
 	}
 	body := scrapeMetricsBody(t, metrics, v.Ready)
 	if !strings.Contains(body, "allodium_release_verifier_newest_verified_sequence 12") {
@@ -1325,10 +1307,10 @@ func TestVerifier_TwoSupportedMinorsInstallOn143Then152Published(t *testing.T) {
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
-	m152 := twoMinorTestManifest("1.5.2", 12, release.KindSecurity, 2, "d")
+	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
+	m152 := twoMinorTestManifest("1.5.2", 12, 2, "d")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1366,9 +1348,6 @@ func TestVerifier_TwoSupportedMinorsInstallOn143Then152Published(t *testing.T) {
 	if got.Metadata.Name != "release-1.5.2" || got.Status.Phase != PhaseAvailable {
 		t.Fatalf("got = %+v, want Available release-1.5.2", got)
 	}
-	if got.Status.Kind != string(release.KindFeature) || got.Status.DeclaredKind != string(release.KindSecurity) {
-		t.Fatalf("kind=%s declaredKind=%s, want feature/security", got.Status.Kind, got.Status.DeclaredKind)
-	}
 }
 
 func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
@@ -1376,9 +1355,9 @@ func TestVerifier_TwoSupportedMinorsCandidateRefusalIsolation(t *testing.T) {
 
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
-	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
-	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
+	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	tgt151 := feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1458,10 +1437,10 @@ func TestVerifier_TwoSupportedMinorsChartRenderFailureDoesNotAdvanceState(t *tes
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	feed := newTestFeedRepo(t, now)
 	_, chartMeta := buildTestChartArchive(t, "allodium-agent", "1.5.1", standardChartFiles("allodium-agent", "1.5.1"))
-	m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-	m151 := twoMinorTestManifest("1.5.1", 10, release.KindFeature, 2, "b")
+	m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+	m151 := twoMinorTestManifest("1.5.1", 10, 2, "b")
 	m151.Components[0].Chart = &chartMeta
-	m143 := twoMinorTestManifest("1.4.3", 11, release.KindSecurity, 1, "c")
+	m143 := twoMinorTestManifest("1.4.3", 11, 1, "c")
 	feed.publish(m142, true, feed.targetKeys[:2])
 	feed.publish(m151, true, feed.targetKeys[:2])
 	feed.publish(m143, true, feed.targetKeys[:2])
@@ -1584,19 +1563,19 @@ func TestVerifier_UnmappedNamespaceRefusedBeforeChartFetchOrPromotion(t *testing
 func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 	t.Parallel()
 
-	t.Run("security-auto waits full soak preserves firstVerifiedAt and keeps checks passed", func(t *testing.T) {
+	t.Run("patch-auto waits full soak preserves firstVerifiedAt and keeps checks passed", func(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		currentTime := t0
 		feed := newTestFeedRepo(t, t0)
-		installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-		secRelease := twoMinorTestManifest("1.4.3", 9, release.KindSecurity, 1, "b")
+		installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
+		patchRelease := twoMinorTestManifest("1.4.3", 9, 1, "b")
 		feed.publish(installed, true, feed.targetKeys[:2])
-		feed.publish(secRelease, true, feed.targetKeys[:2])
+		feed.publish(patchRelease, true, feed.targetKeys[:2])
 		feed.writeTimestamp(t0.Add(10 * 24 * time.Hour))
 
 		dInstalled := string(installed.Components[0].Images[0].Digest)
-		dSec := string(secRelease.Components[0].Images[0].Digest)
+		dPatch := string(patchRelease.Components[0].Images[0].Digest)
 		key := AllowListKey("tenant-compute", "agent")
 
 		store := newMemReleaseStore()
@@ -1609,8 +1588,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			RunningVersion:     "1.4.2",
 			InstalledManifest:  &installed,
 			CurrentSequence:    8,
-			UpdatePolicy:       UpdatePolicySecurityAuto,
-			SecuritySoak:       &soak,
+			UpdatePolicy:       UpdatePolicyPatchAuto,
+			Soak:               &soak,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
@@ -1628,7 +1607,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		if rel1.Status.Phase != PhaseAvailable || rel1.Status.Gate == nil {
 			t.Fatalf("poll 1 status = %+v", rel1.Status)
 		}
-		if rel1.Status.Gate.Policy != string(UpdatePolicySecurityAuto) ||
+		if rel1.Status.Gate.Policy != string(UpdatePolicyPatchAuto) ||
 			rel1.Status.Gate.Ring != string(release.RingStandard) ||
 			rel1.Status.Gate.Promoted ||
 			rel1.Status.Gate.SoakSatisfied ||
@@ -1666,8 +1645,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			RunningVersion:     "1.4.2",
 			InstalledManifest:  &installed,
 			CurrentSequence:    8,
-			UpdatePolicy:       UpdatePolicySecurityAuto,
-			SecuritySoak:       &soak,
+			UpdatePolicy:       UpdatePolicyPatchAuto,
+			Soak:               &soak,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
@@ -1687,28 +1666,28 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		if rel3.Status.Message != "release 1.4.3 verified and promoted" {
 			t.Errorf("poll 3 message = %q", rel3.Status.Message)
 		}
-		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled, dSec}) {
-			t.Fatalf("allowlist after soak = %v, want [%s %s]", allowStore.spec.Components[key], dInstalled, dSec)
+		if !slices.Equal(allowStore.spec.Components[key], []string{dInstalled, dPatch}) {
+			t.Fatalf("allowlist after soak = %v, want [%s %s]", allowStore.spec.Components[key], dInstalled, dPatch)
 		}
 	})
 
-	t.Run("auto applies feature soak plus ring delay and ignores backdated feed timestamps", func(t *testing.T) {
+	t.Run("auto applies minor soak plus ring delay and ignores backdated feed timestamps", func(t *testing.T) {
 		t.Parallel()
 		observedAt := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		backdated := observedAt.Add(-10 * 24 * time.Hour)
 		currentTime := observedAt
 		feed := newTestFeedRepo(t, backdated)
-		installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-		feat := twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "c")
-		feat.Rollout = &release.Rollout{
+		installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
+		minor := twoMinorTestManifest("1.5.0", 9, 1, "c")
+		minor.Rollout = &release.Rollout{
 			RingDelayHours: map[release.Ring]int{release.RingLate: 24},
 		}
 		feed.publish(installed, true, feed.targetKeys[:2])
-		feed.publish(feat, true, feed.targetKeys[:2])
+		feed.publish(minor, true, feed.targetKeys[:2])
 		feed.writeTimestamp(observedAt.Add(30 * 24 * time.Hour))
 
 		allowStore := newMemAllowListStore(ImageAllowListSpec{})
-		featSoak := 168 * time.Hour
+		minorSoak := 168 * time.Hour
 		dynRepo := &mutableRepo{feed: feed}
 		v, err := NewVerifier(Config{
 			PinnedRoot:         feed.pinnedRoot,
@@ -1718,7 +1697,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			CurrentSequence:    8,
 			UpdatePolicy:       UpdatePolicyAuto,
 			Ring:               release.RingLate,
-			FeatureSoak:        &featSoak,
+			MinorSoak:          &minorSoak,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,
@@ -1757,7 +1736,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			t.Fatalf("PollOnce 3: %v", err)
 		}
 		if !rel3.Status.Gate.Promoted {
-			t.Fatalf("poll 3 should promote after feature soak + ring delay: %+v", rel3.Status.Gate)
+			t.Fatalf("poll 3 should promote after minor soak + ring delay: %+v", rel3.Status.Gate)
 		}
 	})
 
@@ -1765,8 +1744,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		feed := newTestFeedRepo(t, t0)
-		installed := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-		nextRel := twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "d")
+		installed := twoMinorTestManifest("1.4.2", 8, 1, "a")
+		nextRel := twoMinorTestManifest("1.5.0", 9, 1, "d")
 		feed.publish(installed, true, feed.targetKeys[:2])
 		tgt := feed.publish(nextRel, true, feed.targetKeys[:2])
 
@@ -1832,9 +1811,9 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		feed := newTestFeedRepo(t, t0)
-		m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-		m150 := twoMinorTestManifest("1.5.0", 9, release.KindFeature, 1, "b")
-		m160 := twoMinorTestManifest("1.6.0", 10, release.KindFeature, 1, "c")
+		m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+		m150 := twoMinorTestManifest("1.5.0", 9, 1, "b")
+		m160 := twoMinorTestManifest("1.6.0", 10, 1, "c")
 		feed.publish(m142, true, feed.targetKeys[:2])
 		tgt150 := feed.publish(m150, true, feed.targetKeys[:2])
 		feed.publish(m160, true, feed.targetKeys[:2])
@@ -1932,8 +1911,8 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 		t.Parallel()
 		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 		feed := newTestFeedRepo(t, t0.Add(-10*24*time.Hour))
-		m142 := twoMinorTestManifest("1.4.2", 8, release.KindFeature, 1, "a")
-		m143 := twoMinorTestManifest("1.4.3", 9, release.KindSecurity, 1, "b")
+		m142 := twoMinorTestManifest("1.4.2", 8, 1, "a")
+		m143 := twoMinorTestManifest("1.4.3", 9, 1, "b")
 		feed.publish(m142, true, feed.targetKeys[:2])
 		feed.publish(m143, true, feed.targetKeys[:2])
 		feed.writeTimestamp(t0.Add(30 * 24 * time.Hour))
@@ -1957,7 +1936,7 @@ func TestVerifier_U2PolicyGateIntegration(t *testing.T) {
 			RunningVersion:     "1.4.2",
 			InstalledManifest:  &m142,
 			CurrentSequence:    8,
-			UpdatePolicy:       UpdatePolicySecurityAuto,
+			UpdatePolicy:       UpdatePolicyPatchAuto,
 			PlatformNamespaces: []string{"tenant-compute"},
 			Render:             RenderOptions{NamespaceMap: testNamespaceMap()},
 			AllowList:          allowStore,

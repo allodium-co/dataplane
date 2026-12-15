@@ -57,8 +57,8 @@ env:
 
 jobs:
   # Runs every release-manifest check that needs no built image (the Polaris
-  # schema rules, the security label, the ring delays, the component set,
-  # and every image the charts render being nameable) on charts packaged with
+  # schema rules, the ring delays, the component set, and every image the
+  # charts render being nameable) on charts packaged with
   # stand-in first-party digests. Every image job waits for it, so a refused
   # release pushes no image and moves no tag. The publish job checks again
   # with the real digests before pushing the charts.

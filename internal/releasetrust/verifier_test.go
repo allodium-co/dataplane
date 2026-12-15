@@ -281,13 +281,12 @@ func (r *unitRepo) writeRevocations(rl release.RevocationList, signers []unitKey
 	r.files[RevocationsPath] = raw
 }
 
-func unitManifest(ch release.Channel, version string, seq int64, kind release.Kind) release.Manifest {
+func unitManifest(ch release.Channel, version string, seq int64) release.Manifest {
 	return release.Manifest{
 		Schema:   release.CurrentSchemaVersion,
 		Version:  version,
 		Sequence: seq,
 		Channel:  ch,
-		Kind:     kind,
 		Source:   release.Source{Repo: "allodium-co/dataplane", Tag: "v" + version, Commit: strings.Repeat("b", 40)},
 		Requires: release.Requirements{Updater: 1},
 		Components: []release.Component{{
@@ -972,7 +971,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		repo.embedSigsum = false
 		repo.writeRoot(1, now.Add(365*24*time.Hour), repo.rootKeys[:2])
 		repo.pinnedRoot = append([]byte(nil), repo.files["metadata/1.root.json"]...)
-		tgt := repo.publish(unitManifest(release.ChannelBeta, "1.4.0-beta.1", 5, release.KindFeature), false)
+		tgt := repo.publish(unitManifest(release.ChannelBeta, "1.4.0-beta.1", 5), false)
 
 		cfg := repo.sigsum.cfg()
 		res, err := Verify(context.Background(), repo.fsRepo(), Request{
@@ -1024,7 +1023,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		repo.tgtThresh = 1
 		repo.writeRoot(1, now.Add(365*24*time.Hour), repo.rootKeys[:2])
 		repo.pinnedRoot = append([]byte(nil), repo.files["metadata/1.root.json"]...)
-		repo.publish(unitManifest(release.ChannelStable, "1.0.0", 1, release.KindFeature), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.0.0", 1), true)
 		repo.resignOnline(repo.targetKeys[:1])
 
 		res, err := Verify(context.Background(), repo.fsRepo(), Request{
@@ -1062,7 +1061,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 
 	t.Run("missing revocation list and bad sigsum proof and repository error", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		tgt := repo.publish(unitManifest(release.ChannelStable, "1.0.0", 1, release.KindFeature), true)
+		tgt := repo.publish(unitManifest(release.ChannelStable, "1.0.0", 1), true)
 
 		noRev := newUnitRepo(t, now)
 		noRev.pinnedRoot = repo.pinnedRoot
@@ -1106,7 +1105,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 
 	t.Run("conflicting digest at same sequence and newer pinned root overrides stale state root", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.0.0", 5, release.KindFeature), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.0.0", 5), true)
 		_, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot: repo.pinnedRoot,
 			Channel:    release.ChannelStable,
@@ -1136,7 +1135,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 
 	t.Run("no releases on channel and duplicate sequence rejected", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelBeta, "1.0.0-beta.1", 1, release.KindFeature), true)
+		repo.publish(unitManifest(release.ChannelBeta, "1.0.0-beta.1", 1), true)
 		_, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot: repo.pinnedRoot,
 			Channel:    release.ChannelStable,
@@ -1147,8 +1146,8 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		}
 
 		dupRepo := newUnitRepo(t, now)
-		dupRepo.publish(unitManifest(release.ChannelStable, "1.0.0", 1, release.KindFeature), true)
-		dupRepo.publish(unitManifest(release.ChannelStable, "1.0.1", 1, release.KindFeature), true)
+		dupRepo.publish(unitManifest(release.ChannelStable, "1.0.0", 1), true)
+		dupRepo.publish(unitManifest(release.ChannelStable, "1.0.1", 1), true)
 		_, err = Verify(context.Background(), dupRepo.fsRepo(), Request{
 			PinnedRoot: dupRepo.pinnedRoot,
 			Channel:    release.ChannelStable,
@@ -1159,42 +1158,17 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("revocation recovery, security transition, holds, and fetch classifications", func(t *testing.T) {
+	t.Run("revocation recovery, holds, and fetch classifications", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		m1 := unitManifest(release.ChannelStable, "1.4.0", 10, release.KindFeature)
+		m1 := unitManifest(release.ChannelStable, "1.4.0", 10)
 		t1 := repo.publish(m1, true)
-		res1, err := Verify(context.Background(), repo.fsRepo(), Request{
+		_, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot: repo.pinnedRoot,
 			Channel:    release.ChannelStable,
 			Now:        func() time.Time { return now },
 		})
 		if err != nil {
 			t.Fatalf("initial verify: %v", err)
-		}
-
-		mSecGood := unitManifest(release.ChannelStable, "1.4.1", 11, release.KindSecurity)
-		repo.publish(mSecGood, true)
-		secState := res1.State
-		secState.InstalledManifest = &res1.Manifest
-		if _, err := Verify(context.Background(), repo.fsRepo(), Request{
-			PinnedRoot: repo.pinnedRoot,
-			Channel:    release.ChannelStable,
-			State:      secState,
-			Now:        func() time.Time { return now },
-		}); err != nil {
-			t.Fatalf("valid security patch should pass: %v", err)
-		}
-
-		mSecBad := unitManifest(release.ChannelStable, "1.4.2", 12, release.KindSecurity)
-		mSecBad.Requires.CRDRevision = 1
-		repo.publish(mSecBad, true)
-		if _, err := Verify(context.Background(), repo.fsRepo(), Request{
-			PinnedRoot: repo.pinnedRoot,
-			Channel:    release.ChannelStable,
-			State:      secState,
-			Now:        func() time.Time { return now },
-		}); !errors.Is(err, release.ErrInvalidSecurityRelease) {
-			t.Fatalf("expected invalid security release error, got %v", err)
 		}
 
 		holdPath, err := HoldPath(t1.Digest())
@@ -1269,7 +1243,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 			t.Fatalf("transport proof error should be unavailable, got %q", r)
 		}
 
-		mFuture := unitManifest(release.ChannelStable, "2.0.0", 20, release.KindFeature)
+		mFuture := unitManifest(release.ChannelStable, "2.0.0", 20)
 		mFuture.Requires.Updater = 2
 		rawFuture, err := json.Marshal(mFuture)
 		if err != nil {
@@ -1280,18 +1254,18 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		vreq := validatedRequest{runningUpdater: 1}
-		if _, err := unwrapManifest(tFuture, rawFuture, vreq, false); !errors.Is(err, release.ErrUpdaterTooOld) {
+		if _, err := unwrapManifest(tFuture, rawFuture, vreq); !errors.Is(err, release.ErrUpdaterTooOld) {
 			t.Fatalf("expected ErrUpdaterTooOld from unwrapManifest, got %v", err)
 		}
-		if _, err := unwrapManifest(t1, []byte(`{"bad":`), vreq, false); err == nil {
+		if _, err := unwrapManifest(t1, []byte(`{"bad":`), vreq); err == nil {
 			t.Fatal("expected invalid manifest error from unwrapManifest")
 		}
-		mMismatch := unitManifest(release.ChannelStable, "1.4.0", 11, release.KindFeature)
+		mMismatch := unitManifest(release.ChannelStable, "1.4.0", 11)
 		rawMismatch, err := json.Marshal(mMismatch)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := unwrapManifest(t1, rawMismatch, vreq, false); !errors.Is(err, release.ErrTargetMismatch) {
+		if _, err := unwrapManifest(t1, rawMismatch, vreq); !errors.Is(err, release.ErrTargetMismatch) {
 			t.Fatalf("expected ErrTargetMismatch from unwrapManifest, got %v", err)
 		}
 
@@ -1300,7 +1274,7 @@ func TestVerifierEdgeCasesAndErrorPaths(t *testing.T) {
 			target: t1,
 			tuf:    &metadata.TargetFiles{Length: maxManifestBytes + 1},
 		}
-		if _, _, err := fetchAndVerifyManifest(context.Background(), repo.fsRepo(), rootMeta, oversizedCand, vreq, false); err == nil {
+		if _, _, err := fetchAndVerifyManifest(context.Background(), repo.fsRepo(), rootMeta, oversizedCand, vreq); err == nil {
 			t.Fatal("expected refusal when signed target length exceeds maxManifestBytes")
 		} else if r, _ := ReasonOf(err); r != ReasonInvalidManifest {
 			t.Fatalf("expected ReasonInvalidManifest for oversized target length, got %q", r)
@@ -1459,9 +1433,9 @@ func TestSemVerParsingComparisonAndSameMinor(t *testing.T) {
 func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newUnitRepo(t, now)
-	m142 := unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature)
-	m151 := unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature)
-	m143 := unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity)
+	m142 := unitManifest(release.ChannelStable, "1.4.2", 8)
+	m151 := unitManifest(release.ChannelStable, "1.5.1", 10)
+	m143 := unitManifest(release.ChannelStable, "1.4.3", 11)
 	repo.publish(m142, true)
 	t151 := repo.publish(m151, true)
 	t143 := repo.publish(m143, true)
@@ -1471,7 +1445,7 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
 			RunningVersion: "1.5.1",
-			State:          State{LastSeenSequence: 10, LastSeenDigest: t151.Digest(), InstalledManifest: &m151},
+			State:          State{LastSeenSequence: 10, LastSeenDigest: t151.Digest()},
 			Now:            func() time.Time { return now },
 		})
 		if err != nil {
@@ -1483,8 +1457,8 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 		if len(res.State.Root) == 0 || len(res.State.Targets) == 0 || res.State.RevocationList == nil {
 			t.Fatalf("expected updated TUF and revocation state")
 		}
-		if res.State.LastSeenSequence != 10 || res.State.InstalledManifest != &m151 {
-			t.Fatalf("expected preserved last seen sequence and installed manifest, got seq=%d", res.State.LastSeenSequence)
+		if res.State.LastSeenSequence != 10 {
+			t.Fatalf("expected preserved last seen sequence, got seq=%d", res.State.LastSeenSequence)
 		}
 	})
 
@@ -1493,7 +1467,6 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
 			RunningVersion: "v1.4.2",
-			State:          State{InstalledManifest: &m142},
 			Now:            func() time.Time { return now },
 		})
 		if err != nil {
@@ -1530,12 +1503,11 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 		}
 	})
 
-	t.Run("install on 1.4.3 ignores older 1.5.1 then accepts cross-minor security 1.5.2", func(t *testing.T) {
+	t.Run("install on 1.4.3 ignores older 1.5.1 then accepts 1.5.2", func(t *testing.T) {
 		res0, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
 			RunningVersion: "1.4.3",
-			State:          State{InstalledManifest: &m143},
 			Now:            func() time.Time { return now },
 		})
 		if err != nil {
@@ -1545,7 +1517,7 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 			t.Fatalf("expected 0 candidates on 1.4.3 before 1.5.2, got %d", len(res0.Candidates))
 		}
 
-		m152 := unitManifest(release.ChannelStable, "1.5.2", 12, release.KindSecurity)
+		m152 := unitManifest(release.ChannelStable, "1.5.2", 12)
 		m152.Requires.CRDRevision = 2
 		repo.publish(m152, true)
 		res1, err := Verify(context.Background(), repo.fsRepo(), Request{
@@ -1568,10 +1540,10 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 
 	t.Run("running version absent from feed uses version ordering and picks newest per bucket", func(t *testing.T) {
 		pruned := newUnitRepo(t, now)
-		pruned.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
-		pruned.publish(unitManifest(release.ChannelStable, "1.4.4", 13, release.KindSecurity), true)
-		pruned.publish(unitManifest(release.ChannelStable, "1.5.0", 9, release.KindFeature), true)
-		pruned.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
+		pruned.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
+		pruned.publish(unitManifest(release.ChannelStable, "1.4.4", 13), true)
+		pruned.publish(unitManifest(release.ChannelStable, "1.5.0", 9), true)
+		pruned.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
 
 		res, err := Verify(context.Background(), pruned.fsRepo(), Request{
 			PinnedRoot:     pruned.pinnedRoot,
@@ -1595,7 +1567,7 @@ func TestTwoMinorReleaseSelectionAndRePolling(t *testing.T) {
 func TestTwoMinorRollbackAndRequestValidation(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 	repo := newUnitRepo(t, now)
-	t142 := repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
+	t142 := repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
 
 	if _, err := Verify(context.Background(), repo.fsRepo(), Request{
 		PinnedRoot:     repo.pinnedRoot,
@@ -1643,9 +1615,9 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 
 	t.Run("held next minor is isolated while same minor succeeds", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		holdPath, err := HoldPath(t151.Digest())
 		if err != nil {
@@ -1685,11 +1657,11 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 
 	t.Run("next minor requiring newer updater is isolated while same minor succeeds", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		m151 := unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		m151 := unitManifest(release.ChannelStable, "1.5.1", 10)
 		m151.Requires.Updater = 2
 		repo.publish(m151, true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		res, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
@@ -1725,9 +1697,9 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 
 	t.Run("revoked next minor is isolated and all-refused returns first refusal", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
-		t143 := repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
+		t143 := repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		repo.writeRevocations(release.RevocationList{
 			Schema:  release.CurrentSchemaVersion,
@@ -1788,9 +1760,9 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 
 	t.Run("non-candidate-scoped error aborts verification immediately", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		delete(repo.files, "targets/"+t151.Custom.SigsumProof)
 		_, err := Verify(context.Background(), repo.fsRepo(), Request{
@@ -1808,9 +1780,9 @@ func TestTwoMinorCandidateIsolation(t *testing.T) {
 func TestTwoMinorRevocationRecovery(t *testing.T) {
 	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
-	t.Run("poisoned 9.9.9 with installed manifest recovers to 1.4.3", func(t *testing.T) {
+	t.Run("poisoned 9.9.9 recovers to 1.4.3", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		m999 := unitManifest(release.ChannelStable, "9.9.9", 999, release.KindFeature)
+		m999 := unitManifest(release.ChannelStable, "9.9.9", 999)
 		t999 := repo.publish(m999, true)
 		initRes, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot: repo.pinnedRoot,
@@ -1836,7 +1808,6 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 		}, repo.rootKeys[:2])
 
 		st := initRes.State
-		st.InstalledManifest = &m999
 		_, err = Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
@@ -1848,7 +1819,7 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 			t.Fatalf("expected ReasonRevoked when only revoked release exists, got %v", err)
 		}
 
-		t143 := repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		t143 := repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 		rec, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
@@ -1866,9 +1837,9 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 
 	t.Run("revoked 1.4.2 recovers to 1.4.3 and skips 1.5.1 below min replacement sequence", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		t142 := repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		t142 := repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		repo.writeRevocations(release.RevocationList{
 			Schema:  release.CurrentSchemaVersion,
@@ -1900,10 +1871,10 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 
 	t.Run("revoked 1.5.1 refuses older-minor 1.4.4 even at min replacement sequence then recovers to 1.5.2", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.4", 12, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.4", 12), true)
 
 		repo.writeRevocations(release.RevocationList{
 			Schema:  release.CurrentSchemaVersion,
@@ -1929,7 +1900,7 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 			t.Fatalf("expected ReasonRollback when only older-minor 1.4.4 (seq 12) exists for revoked 1.5.1, got %v", err)
 		}
 
-		repo.publish(unitManifest(release.ChannelStable, "1.5.2", 13, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.5.2", 13), true)
 		rec, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
 			Channel:        release.ChannelStable,
@@ -1946,9 +1917,9 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 
 	t.Run("explicit target path enforces running sequence from feed and detects running revocation", func(t *testing.T) {
 		repo := newUnitRepo(t, now)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8, release.KindFeature), true)
-		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10, release.KindFeature), true)
-		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11, release.KindSecurity), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.2", 8), true)
+		t151 := repo.publish(unitManifest(release.ChannelStable, "1.5.1", 10), true)
+		repo.publish(unitManifest(release.ChannelStable, "1.4.3", 11), true)
 
 		_, err := Verify(context.Background(), repo.fsRepo(), Request{
 			PinnedRoot:     repo.pinnedRoot,
@@ -1961,7 +1932,7 @@ func TestTwoMinorRevocationRecovery(t *testing.T) {
 			t.Fatalf("expected ReasonRollback for explicit 1.5.1 (seq 10) while running 1.4.3 (seq 11), got %v", err)
 		}
 
-		t152 := repo.publish(unitManifest(release.ChannelStable, "1.5.2", 12, release.KindSecurity), true)
+		t152 := repo.publish(unitManifest(release.ChannelStable, "1.5.2", 12), true)
 		repo.writeRevocations(release.RevocationList{
 			Schema:  release.CurrentSchemaVersion,
 			Version: 2,
@@ -2010,17 +1981,6 @@ func TestTwoMinorHelperEdgeCases(t *testing.T) {
 	}
 	if _, err := handleTargetParseError("p", nil, []byte(`{}`), release.ErrInvalidTarget); err == nil {
 		t.Fatal("expected error on non-updater error in handleTargetParseError")
-	}
-	if _, err := isSameMinorTransition("bad", "1.0.0"); err == nil {
-		t.Fatal("expected error on bad next version")
-	}
-	if _, err := isSameMinorTransition("1.0.0", "bad"); err == nil {
-		t.Fatal("expected error on bad installed version")
-	}
-	badInstalled := unitManifest(release.ChannelStable, "bad", 1, release.KindFeature)
-	goodNext := unitManifest(release.ChannelStable, "1.0.1", 2, release.KindSecurity)
-	if err := checkSecurityTransition(goodNext, "sha256:"+release.Digest(strings.Repeat("1", 64)), State{InstalledManifest: &badInstalled}, false); err == nil {
-		t.Fatal("expected error on bad installed manifest version")
 	}
 	if resolved := resolveRequestTime(nil); resolved.IsZero() {
 		t.Fatal("expected non-zero default request time")

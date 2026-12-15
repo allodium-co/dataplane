@@ -20,17 +20,19 @@ import (
 	"github.com/theupdateframework/go-tuf/v2/metadata/updater"
 )
 
-const RevocationsPath = "revocations.json"
+const (
+	RevocationsPath = "revocations.json"
+	UpdaterVersion  = 2
+)
 
 type State struct {
-	Root              []byte                  `json:"root,omitempty"`
-	Timestamp         []byte                  `json:"timestamp,omitempty"`
-	Snapshot          []byte                  `json:"snapshot,omitempty"`
-	Targets           []byte                  `json:"targets,omitempty"`
-	RevocationList    *release.RevocationList `json:"revocation_list,omitempty"`
-	LastSeenSequence  int64                   `json:"last_seen_sequence,omitempty"`
-	LastSeenDigest    release.Digest          `json:"last_seen_digest,omitempty"`
-	InstalledManifest *release.Manifest       `json:"installed_manifest,omitempty"`
+	Root             []byte                  `json:"root,omitempty"`
+	Timestamp        []byte                  `json:"timestamp,omitempty"`
+	Snapshot         []byte                  `json:"snapshot,omitempty"`
+	Targets          []byte                  `json:"targets,omitempty"`
+	RevocationList   *release.RevocationList `json:"revocation_list,omitempty"`
+	LastSeenSequence int64                   `json:"last_seen_sequence,omitempty"`
+	LastSeenDigest   release.Digest          `json:"last_seen_digest,omitempty"`
 }
 
 type Request struct {
@@ -40,6 +42,7 @@ type Request struct {
 	RunningUpdater  int
 	RunningVersion  string
 	RunningSequence int64
+	RunningDigest   release.Digest
 	TargetPath      string
 	Sigsum          *SigsumConfig
 	State           State
@@ -73,6 +76,8 @@ type Result struct {
 	SigsumMode  LogProofMode
 	Warnings    []Warning
 	State       State
+
+	InstalledManifest *release.Manifest
 }
 
 type validatedRequest struct {
@@ -83,6 +88,7 @@ type validatedRequest struct {
 	runningVer     SemVer
 	hasRunningVer  bool
 	runningSeq     int64
+	runningDigest  release.Digest
 	targetPath     string
 	sigsum         *SigsumConfig
 	state          State
@@ -186,9 +192,39 @@ func verifyPlan(
 	if err != nil {
 		return Result{}, err
 	}
+	installed, err := loadInstalledManifest(ctx, repo, tc, plan, vreq)
+	if err != nil {
+		return Result{}, err
+	}
 	res := buildResult(verified, refusals, tc.revocations, tc.root.Signed.Version, tc.store, vreq.state, plan.installedRevoked)
 	res.SigsumMode = tc.sigsum.rootMode
+	res.InstalledManifest = installed
 	return res, nil
+}
+
+func loadInstalledManifest(
+	ctx context.Context,
+	repo Repository,
+	tc trustContext,
+	plan selectionPlan,
+	vreq validatedRequest,
+) (*release.Manifest, error) {
+	running := findRunningChannelTarget(tc.targets, vreq)
+	if len(plan.candidates) == 0 || len(running) == 0 || !isRunningDigest(running[0], vreq) {
+		return nil, nil
+	}
+	_, manifest, err := fetchAndVerifyManifest(ctx, repo, tc.root, running[0], vreq)
+	if err == nil {
+		return &manifest, nil
+	}
+	if reason, _ := ReasonOf(err); reason == ReasonRepositoryUnavailable {
+		return nil, err
+	}
+	return nil, nil
+}
+
+func isRunningDigest(cand targetCandidate, vreq validatedRequest) bool {
+	return vreq.runningDigest == "" || cand.target.Digest() == vreq.runningDigest
 }
 
 func verifySelectedCandidates(
@@ -228,7 +264,7 @@ func verifySingleCandidate(
 	if err := checkCandidatePreconditions(cand, plan, tc.revocations, vreq); err != nil {
 		return Candidate{}, err
 	}
-	rawManifest, manifest, err := fetchAndVerifyManifest(ctx, repo, tc.root, cand, vreq, plan.installedRevoked)
+	rawManifest, manifest, err := fetchAndVerifyManifest(ctx, repo, tc.root, cand, vreq)
 	if err != nil {
 		return Candidate{}, err
 	}
@@ -317,6 +353,7 @@ func validateRequest(repo Repository, req Request) (validatedRequest, error) {
 		runningVer:     runningVer,
 		hasRunningVer:  hasRunningVer,
 		runningSeq:     runningSeq,
+		runningDigest:  req.RunningDigest,
 		targetPath:     req.TargetPath,
 		sigsum:         req.Sigsum,
 		state:          req.State,
@@ -348,30 +385,14 @@ func normalizeRunningState(req Request) (SemVer, bool, int64, error) {
 	if req.RunningSequence < 0 {
 		return SemVer{}, false, 0, fmt.Errorf("running sequence must be non-negative, got %d", req.RunningSequence)
 	}
-	runningSeq := effectiveRunningSequence(req)
-	rawVer := effectiveRunningVersion(req)
-	if rawVer == "" {
-		return SemVer{}, false, runningSeq, nil
+	if req.RunningVersion == "" {
+		return SemVer{}, false, req.RunningSequence, nil
 	}
-	parsed, err := ParseRunningVersion(rawVer)
+	parsed, err := ParseRunningVersion(req.RunningVersion)
 	if err != nil {
-		return SemVer{}, false, 0, fmt.Errorf("invalid running version %q: %w", rawVer, err)
+		return SemVer{}, false, 0, fmt.Errorf("invalid running version %q: %w", req.RunningVersion, err)
 	}
-	return parsed, true, runningSeq, nil
-}
-
-func effectiveRunningVersion(req Request) string {
-	if req.State.InstalledManifest != nil && req.State.InstalledManifest.Version != "" {
-		return req.State.InstalledManifest.Version
-	}
-	return req.RunningVersion
-}
-
-func effectiveRunningSequence(req Request) int64 {
-	if req.State.InstalledManifest != nil {
-		return max(req.RunningSequence, req.State.InstalledManifest.Sequence)
-	}
-	return req.RunningSequence
+	return parsed, true, req.RunningSequence, nil
 }
 
 func normalizeRequestBounds(minSeq int64, runningUpdater int) (int64, int, error) {
@@ -385,7 +406,7 @@ func normalizeRequestBounds(minSeq int64, runningUpdater int) (int64, int, error
 		return 0, 0, fmt.Errorf("running updater version must be non-negative, got %d", runningUpdater)
 	}
 	if runningUpdater == 0 {
-		runningUpdater = release.CurrentSchemaVersion
+		runningUpdater = UpdaterVersion
 	}
 	return minSeq, runningUpdater, nil
 }
@@ -1007,7 +1028,6 @@ func fetchAndVerifyManifest(
 	root *metadata.Metadata[metadata.RootType],
 	cand targetCandidate,
 	vreq validatedRequest,
-	installedRevoked bool,
 ) ([]byte, release.Manifest, error) {
 	if cand.tuf.Length > maxManifestBytes {
 		return nil, release.Manifest{}, refuse(ReasonInvalidManifest, fmt.Sprintf("manifest length %d exceeds limit %d", cand.tuf.Length, maxManifestBytes), nil)
@@ -1020,7 +1040,7 @@ func fetchAndVerifyManifest(
 	if err := cand.tuf.VerifyLengthHashes(raw); err != nil {
 		return nil, release.Manifest{}, refuse(ReasonTampered, "manifest bytes do not match signed target hash", err)
 	}
-	manifest, err := unwrapManifest(cand.target, raw, vreq, installedRevoked)
+	manifest, err := unwrapManifest(cand.target, raw, vreq)
 	if err != nil {
 		return nil, release.Manifest{}, err
 	}
@@ -1041,7 +1061,6 @@ func unwrapManifest(
 	target release.Target,
 	raw []byte,
 	vreq validatedRequest,
-	installedRevoked bool,
 ) (release.Manifest, error) {
 	if _, err := release.ParseManifestForUpdater(raw, vreq.runningUpdater); err != nil {
 		if errors.Is(err, release.ErrUpdaterTooOld) {
@@ -1056,48 +1075,7 @@ func unwrapManifest(
 		}
 		return release.Manifest{}, refuse(ReasonInvalidManifest, "unwrap release manifest", err)
 	}
-	if err := checkSecurityTransition(manifest, target.Digest(), vreq.state, installedRevoked); err != nil {
-		return release.Manifest{}, err
-	}
 	return manifest, nil
-}
-
-func checkSecurityTransition(
-	manifest release.Manifest,
-	digest release.Digest,
-	state State,
-	installedRevoked bool,
-) error {
-	if shouldSkipSecurityTransition(digest, state, installedRevoked) {
-		return nil
-	}
-	sameMinor, err := isSameMinorTransition(manifest.Version, state.InstalledManifest.Version)
-	if err != nil {
-		return refuse(ReasonInvalidManifest, "invalid version in security release transition", err)
-	}
-	if !sameMinor {
-		return nil
-	}
-	if err := manifest.CheckSecurityAgainst(*state.InstalledManifest); err != nil {
-		return refuse(ReasonInvalidManifest, "invalid security release transition", err)
-	}
-	return nil
-}
-
-func shouldSkipSecurityTransition(digest release.Digest, state State, installedRevoked bool) bool {
-	return state.InstalledManifest == nil || installedRevoked || digest == state.LastSeenDigest
-}
-
-func isSameMinorTransition(nextVersion, installedVersion string) (bool, error) {
-	nextVer, err := ParseSemVer(nextVersion)
-	if err != nil {
-		return false, err
-	}
-	installedVer, err := ParseRunningVersion(installedVersion)
-	if err != nil {
-		return false, err
-	}
-	return SameMinor(nextVer, installedVer), nil
 }
 
 func targetRemotePath(targetPath string, tf *metadata.TargetFiles, consistentSnapshot bool) string {
@@ -1292,14 +1270,13 @@ func buildResult(
 	rlCopy.Revoked = slices.Clone(revocations.Revoked)
 	lastSeq, lastDigest := nextLastSeen(verified, prev, installedRevoked)
 	nextState := State{
-		Root:              store.get(metadata.ROOT),
-		Timestamp:         store.get(metadata.TIMESTAMP),
-		Snapshot:          store.get(metadata.SNAPSHOT),
-		Targets:           store.get(metadata.TARGETS),
-		RevocationList:    &rlCopy,
-		LastSeenSequence:  lastSeq,
-		LastSeenDigest:    lastDigest,
-		InstalledManifest: prev.InstalledManifest,
+		Root:             store.get(metadata.ROOT),
+		Timestamp:        store.get(metadata.TIMESTAMP),
+		Snapshot:         store.get(metadata.SNAPSHOT),
+		Targets:          store.get(metadata.TARGETS),
+		RevocationList:   &rlCopy,
+		LastSeenSequence: lastSeq,
+		LastSeenDigest:   lastDigest,
 	}
 	res := Result{
 		Refusals:    refusals,

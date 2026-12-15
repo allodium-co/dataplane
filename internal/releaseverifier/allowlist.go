@@ -21,15 +21,15 @@ import (
 type UpdatePolicy string
 
 const (
-	UpdatePolicyManual       UpdatePolicy = "manual"
-	UpdatePolicyApprove      UpdatePolicy = "approve"
-	UpdatePolicySecurityAuto UpdatePolicy = "security-auto"
-	UpdatePolicyAuto         UpdatePolicy = "auto"
+	UpdatePolicyManual    UpdatePolicy = "manual"
+	UpdatePolicyApprove   UpdatePolicy = "approve"
+	UpdatePolicyPatchAuto UpdatePolicy = "patch-auto"
+	UpdatePolicyAuto      UpdatePolicy = "auto"
 )
 
 func ParseUpdatePolicy(raw string) (UpdatePolicy, error) {
 	switch p := UpdatePolicy(strings.TrimSpace(raw)); p {
-	case UpdatePolicyManual, UpdatePolicyApprove, UpdatePolicySecurityAuto, UpdatePolicyAuto:
+	case UpdatePolicyManual, UpdatePolicyApprove, UpdatePolicyPatchAuto, UpdatePolicyAuto:
 		return p, nil
 	default:
 		return "", fmt.Errorf("unknown update policy %q", raw)
@@ -57,6 +57,7 @@ type PolicyGate interface {
 	Evaluate(
 		ctx context.Context,
 		policy UpdatePolicy,
+		installed Install,
 		manifest release.Manifest,
 		manifestDigest release.Digest,
 		firstVerifiedAt, now time.Time,
@@ -68,6 +69,7 @@ type U1PolicyGate struct{}
 func (U1PolicyGate) Evaluate(
 	context.Context,
 	UpdatePolicy,
+	Install,
 	release.Manifest,
 	release.Digest,
 	time.Time,
@@ -376,6 +378,7 @@ func comparePodSummaries(a, b PodSummary) int {
 }
 
 type verifiedReleasePromotion struct {
+	installed       Install
 	manifest        release.Manifest
 	digest          release.Digest
 	rendered        []RenderedObject
@@ -491,6 +494,7 @@ func (v *Verifier) resolvePromotionDecision(ctx context.Context, verified verifi
 	return v.cfg.PolicyGate.Evaluate(
 		ctx,
 		v.cfg.UpdatePolicy,
+		verified.installed,
 		verified.manifest,
 		verified.digest,
 		verified.firstVerifiedAt,

@@ -10,9 +10,10 @@ import (
 )
 
 type verifiedRelease struct {
-	manifest   release.Manifest
-	digest     string
-	activeRoot string
+	manifest          release.Manifest
+	digest            string
+	activeRoot        string
+	installedManifest *release.Manifest
 }
 
 func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
@@ -26,9 +27,10 @@ func (s *session) verify(ctx context.Context, w work) (verifiedRelease, error) {
 	}
 	s.trusted = res.State
 	verified := verifiedRelease{
-		manifest:   res.Manifest,
-		digest:     string(res.Digest),
-		activeRoot: s.pinned,
+		manifest:          res.Manifest,
+		digest:            string(res.Digest),
+		activeRoot:        s.pinned,
+		installedManifest: res.InstalledManifest,
 	}
 	if len(res.State.Root) > 0 {
 		verified.activeRoot = string(release.DigestBytes(res.State.Root))
@@ -59,6 +61,7 @@ func (s *session) trustRequest(targetPath string) releasetrust.Request {
 	if appliedUnderRoot(status, s.pinned) {
 		req.RunningVersion = status.Applied.Version
 		req.RunningSequence = status.Applied.Sequence
+		req.RunningDigest = release.Digest(status.Applied.Digest)
 	}
 	return req
 }
@@ -89,7 +92,7 @@ func (s *session) checkApproval(ctx context.Context, w work, verified verifiedRe
 	if w.trigger != TriggerRelease {
 		return nil
 	}
-	needsApproval := releaseverifier.ReleaseNeedsApproval(s.cfg.Policy, s.installedRelease(), verified.manifest)
+	needsApproval := releaseverifier.ReleaseNeedsApproval(s.cfg.Policy, s.currentInstall(verified.installedManifest), verified.manifest)
 	needsCosignature := len(s.cfg.CosignPublicKeys) > 0
 	if !needsApproval && !needsCosignature {
 		return nil
@@ -124,21 +127,21 @@ func (s *session) requireCosignature(approvals []releaseverifier.ReleaseApproval
 	return nil
 }
 
-func (s *session) installedRelease() *releaseverifier.InstalledRelease {
+func (s *session) currentInstall(manifest *release.Manifest) releaseverifier.Install {
 	applied := s.state.Status.Applied
 	if applied == nil {
-		return nil
+		return releaseverifier.FreshInstall()
 	}
-	return &releaseverifier.InstalledRelease{
+	return releaseverifier.KnownInstall(releaseverifier.InstalledRelease{
 		Version:  applied.Version,
 		Sequence: applied.Sequence,
 		Digest:   release.Digest(applied.Digest),
-	}
+	}, manifest)
 }
 
 func (s *session) checkRequirements(manifest release.Manifest) error {
 	running := releaseverifier.Config{
-		RunningUpdater:      release.CurrentSchemaVersion,
+		RunningUpdater:      releasetrust.UpdaterVersion,
 		CurrentConfigSchema: s.facts.Config.SchemaVersion,
 		CurrentKubeVersion:  s.cfg.Render.KubeVersion,
 	}
