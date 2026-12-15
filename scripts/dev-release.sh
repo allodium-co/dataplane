@@ -346,11 +346,29 @@ cmd_publish() {
 tenant_kubectl() { kubectl --context "$KUBE_CONTEXT" -n "tenant-$TENANT-updater" "$@"; }
 get_release() { tenant_kubectl get "releases.lakehouse.allodium.dev/$1" --ignore-not-found -o json; }
 
+# SOURCE_TAG is what the caller deploys by default, but any image can be
+# overridden beside it, so the registry decides whether the agent is that build.
+agent_is_build_at_source_tag() {
+  local agent build
+  agent="$(jq -er '."allodium-agent"' <<<"$IMAGES")" || return 1
+  build="$(bash "$REPO_ROOT/scripts/local-images.sh" resolve "$IMAGE_REGISTRY/allodium-agent:$SOURCE_TAG" 2>/dev/null)" || return 1
+  [ "$agent" = "$build" ]
+}
+
 # Pods run images by digest, which names no commit, so this is how a tool finds
-# out which commit a tenant runs.
+# out which commit a tenant's agent runs. A key is empty when that is not known:
+# sourceTag when the agent is not shown to be the build at SOURCE_TAG, and
+# sourceCommit also when that tag is not this checkout's clean HEAD.
 record_release() {
-  jq -n --arg version "$VERSION" --arg sequence "$SEQUENCE" --arg commit "$SOURCE_COMMIT" \
-    --arg tag "$SOURCE_TAG" --arg images "$IMAGES" '
+  local tag="" commit=""
+  if agent_is_build_at_source_tag; then
+    tag="$SOURCE_TAG"
+    if [[ $SOURCE_COMMIT == "$tag"* ]]; then commit="$SOURCE_COMMIT"; fi
+  else
+    log "cannot confirm that the agent is the build at IMAGE_TAG $SOURCE_TAG in the local registry, so no source tag is recorded for it"
+  fi
+  jq -n --arg version "$VERSION" --arg sequence "$SEQUENCE" --arg commit "$commit" \
+    --arg tag "$tag" --arg images "$IMAGES" '
     {apiVersion: "v1", kind: "ConfigMap", metadata: {name: "dev-release"},
      data: {version: $version, sequence: $sequence, sourceCommit: $commit, sourceTag: $tag, images: $images}}' \
     | tenant_kubectl apply -f - >&2
