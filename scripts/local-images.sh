@@ -176,10 +176,10 @@ cmd_resolve() {
 }
 
 pull_to_node() {
-  local node="$1" ref="$2"
+  local cluster="$1" node="$2" ref="$3"
   log "pulling $ref on $node"
   podman exec "$node" crictl pull "$ref" </dev/null >/dev/null \
-    || die "kind node $node cannot pull $ref (the error is above). If the node was never set up to pull from $REGISTRY, run scripts/cluster.sh local-registry in the controlplane repo, then re-run"
+    || die "kind node $node cannot pull $ref (the error is above). If the node was never set up to pull from $REGISTRY, run CLUSTER_NAME=$cluster scripts/cluster.sh local-registry in the controlplane repo, then re-run"
 }
 
 cmd_pull() {
@@ -195,7 +195,7 @@ cmd_pull() {
   [ -n "$nodes" ] || die "kind cluster $cluster has no nodes: is it running? (make cluster in the controlplane repo)"
   for node in $nodes; do
     for ref in "$@"; do
-      [[ $ref != "$PREFIX"/* ]] || pull_to_node "$node" "$ref"
+      [[ $ref != "$PREFIX"/* ]] || pull_to_node "$cluster" "$node" "$ref"
     done
   done
 }
