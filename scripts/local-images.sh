@@ -8,9 +8,10 @@
 #       for each, one per line, in order
 #   scripts/local-images.sh resolve <ref>
 #       print the digest ref of a digest ref, of a <prefix>/<name>:<tag> in the
-#       registry, or of a localhost/<name>:<tag> on the host, which it pushes
+#       registry, or of a localhost/<name>:<tag> on the host, which it pushes;
+#       fail if the registry lacks a ref under <prefix>
 #   scripts/local-images.sh pull <kind cluster> <digest ref>...
-#       make every node of the cluster hold each ref under <prefix>
+#       have every node of the cluster pull each ref under <prefix>
 #
 # <prefix> is charts.localhost:5001/allodium/images, served by
 # scripts/local-chart-registry.sh. Only results go to stdout.
@@ -18,11 +19,12 @@
 # The agent and the charts take images by digest, and only a registry gives a
 # local build a digest that every store agrees on.
 #
-# Why pull: the kubelet cannot reach this registry. Its containerd has no
-# registry configuration, and the cluster's configuration is not this repo's to
-# change. So this pulls on the node with a hosts directory of its own, under
-# the exact digest ref a pod names. With imagePullPolicy IfNotPresent the pod
-# then starts without any pull.
+# Why pull: the kubelet pulls from this registry by itself, so nothing needs
+# this. Pulling ahead keeps a deploy from waiting for large images. It goes
+# through the same containerd service as the kubelet's own pulls, which asks
+# the registry even for an image the node holds, so it also shows whether the
+# node can pull at all. The controlplane repo configures the nodes for that,
+# with scripts/cluster.sh local-registry.
 #
 # Why push skips TLS verification: podman pushes from inside its VM, which does
 # not trust mkcert's CA. That connection is the VM's own loopback, and nothing
@@ -32,10 +34,6 @@ set -euo pipefail
 
 PREFIX="charts.localhost:5001/allodium/images"
 REGISTRY="${PREFIX%%/*}"
-REGISTRY_CONTAINER="allodium-chart-registry"
-KIND_NETWORK="kind"
-NODE_HOSTS_DIR="/etc/allodium/registry-hosts"
-NODE_CA="/etc/allodium/registry-ca.pem"
 
 FIRST_PARTY='(allodium-agent|spark-connect|marimo|query-log|issuer|release-verifier)'
 TAG='[A-Za-z0-9_][A-Za-z0-9._-]{0,127}'
@@ -65,10 +63,15 @@ ca_file() {
   echo "$root/rootCA.pem"
 }
 
-# The digest the registry serves for $1, a <prefix>/<name>:<tag>, read over
-# verified TLS. Prints nothing when the registry has no such tag.
+# The digest the registry serves for $1, a <prefix>/<name>:<tag> or a digest
+# ref under <prefix>, read over verified TLS. Prints nothing when the registry
+# has no such image.
 registry_digest() {
   local repo="${1%:*}" tag="${1##*:}" ca headers status digest
+  if is_pinned "$1"; then
+    repo="${1%@*}"
+    tag="${1#*@}"
+  fi
   ca="$(ca_file)"
   headers="$(curl -sSI --max-time 20 --cacert "$ca" \
     -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
@@ -147,11 +150,22 @@ resolve_tag() {
   echo "${1%:*}@$digest"
 }
 
+resolve_pinned() {
+  local digest
+  if [[ $1 == "$PREFIX"/* ]]; then
+    need mkcert curl
+    digest="$(registry_digest "$1")"
+    [ -n "$digest" ] \
+      || die "$1 is not in the local image registry: run make build-dataplane-images in the checkout it was built from, and deploy that build's tag"
+  fi
+  echo "$1"
+}
+
 cmd_resolve() {
   local name
   [ $# -eq 1 ] || usage
   if is_pinned "$1"; then
-    echo "$1"
+    resolve_pinned "$1"
   elif is_first_party_tag "$1"; then
     resolve_tag "$1"
   elif name="$(registry_name_of_local "$1")"; then
@@ -161,75 +175,11 @@ cmd_resolve() {
   fi
 }
 
-# Kind nodes find the registry by its container name on their own network;
-# 127.0.0.1:5001 is published on the podman machine, not on the nodes.
-connect_registry() {
-  local state networks
-  state="$(podman container inspect -f '{{.State.Running}}' "$REGISTRY_CONTAINER" </dev/null 2>/dev/null)" || state=absent
-  [ "$state" = true ] || die "$REGISTRY_CONTAINER is not running: start it with make chart-registry"
-  networks="$(podman container inspect \
-    -f '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$REGISTRY_CONTAINER" </dev/null)"
-  grep -qxF "$KIND_NETWORK" <<<"$networks" && return 0
-  log "connecting $REGISTRY_CONTAINER to the $KIND_NETWORK network"
-  podman network connect "$KIND_NETWORK" "$REGISTRY_CONTAINER" </dev/null >&2
-}
-
-# stdin becomes file $2 on node $1, in one step, so a pull running at the same
-# time never reads half a file.
-write_to_node() {
-  # shellcheck disable=SC2016 # expands in the node's shell
-  podman exec -i "$1" sh -c 'mkdir -p "$(dirname "$1")" && cat >"$1.$$" && mv "$1.$$" "$1"' sh "$2"
-}
-
-# Only the CA's certificate goes to the node; its key never leaves this host.
-configure_node() {
-  local node="$1" ca
-  ca="$(ca_file)"
-  write_to_node "$node" "$NODE_CA" <"$ca"
-  write_to_node "$node" "$NODE_HOSTS_DIR/$REGISTRY/hosts.toml" <<TOML
-server = "https://$REGISTRY_CONTAINER:5000"
-
-[host."https://$REGISTRY_CONTAINER:5000"]
-  capabilities = ["pull", "resolve"]
-  ca = "$NODE_CA"
-TOML
-}
-
-# Asks the kubelet's view of the store, the one that decides whether a pod
-# needs a pull.
-node_has() { podman exec "$1" crictl inspecti "$2" </dev/null >/dev/null 2>&1; }
-
-# The kubelet's view follows containerd's store by events, a moment behind.
-wait_for_node_to_have() {
-  local _
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if node_has "$1" "$2"; then return 0; fi
-    sleep 0.5
-  done
-  return 1
-}
-
 pull_to_node() {
   local node="$1" ref="$2"
   log "pulling $ref on $node"
-  podman exec "$node" ctr -n k8s.io images pull --hosts-dir "$NODE_HOSTS_DIR" "$ref" </dev/null >/dev/null \
-    || die "cannot pull $ref on kind node $node"
-  wait_for_node_to_have "$node" "$ref" \
-    || die "$ref does not resolve on kind node $node after its pull, so its pods would try to pull it themselves"
-}
-
-provision_node() {
-  local node="$1" ref configured=0
-  shift
-  for ref in "$@"; do
-    [[ $ref == "$PREFIX"/* ]] || continue
-    if node_has "$node" "$ref"; then continue; fi
-    if [ "$configured" -eq 0 ]; then
-      configure_node "$node"
-      configured=1
-    fi
-    pull_to_node "$node" "$ref"
-  done
+  podman exec "$node" crictl pull "$ref" </dev/null >/dev/null \
+    || die "kind node $node cannot pull $ref (the error is above). If the node was never set up to pull from $REGISTRY, run scripts/cluster.sh local-registry in the controlplane repo, then re-run"
 }
 
 cmd_pull() {
@@ -237,15 +187,16 @@ cmd_pull() {
   [ $# -ge 2 ] || usage
   cluster="$1"
   shift
-  need podman kind mkcert
+  need podman kind
   for ref in "$@"; do
     [[ $ref != "$PREFIX"/* ]] || is_pinned "$ref" || die "$ref must be pinned by digest: resolve it first"
   done
   nodes="$(KIND_EXPERIMENTAL_PROVIDER=podman kind get nodes --name "$cluster" </dev/null 2>/dev/null)" || nodes=""
   [ -n "$nodes" ] || die "kind cluster $cluster has no nodes: is it running? (make cluster in the controlplane repo)"
-  connect_registry
   for node in $nodes; do
-    provision_node "$node" "$@"
+    for ref in "$@"; do
+      [[ $ref != "$PREFIX"/* ]] || pull_to_node "$node" "$ref"
+    done
   done
 }
 

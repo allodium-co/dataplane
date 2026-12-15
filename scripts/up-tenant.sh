@@ -4,13 +4,15 @@
 # Called by make up-tenant, which documents what a caller may set.
 #
 # In order, each step only when the one before it succeeded:
-#   1. name every image by digest and pull it onto the kind nodes
+#   1. name every image by digest, as the local registry has it, and check that
+#      the kind nodes can pull from that registry
 #   2. push this checkout's charts to the local registry
 #   3. publish the dev release (RELEASE_FEED=dev)
 #   4. apply the tenant's Terraform (scripts/tenant-tf.sh)
 #   5. wait until the tenant's verifier reports that release verified and
 #      available (RELEASE_FEED=dev)
-# An image that is missing fails step 1, before anything is changed.
+# An image that is missing, or a node that cannot pull, fails step 1, before
+# anything is changed. The kubelet pulls the images when their pods start.
 #
 # Terraform installs the charts; the dev release is verified beside them, not
 # installed. Nothing here skips step 5 once step 3 ran.
@@ -65,14 +67,16 @@ resolve_images() {
   RELEASE_VERIFIER_IMAGE="$(resolve "$RELEASE_VERIFIER_IMAGE")"
 }
 
-pull_images() {
-  local ref refs=()
+# One image answers for all of them: they share a registry, and resolve_images
+# found each one there. The smallest come first.
+check_nodes_can_pull() {
+  local ref
   [ -n "$KIND_CLUSTER" ] || return 0
-  for ref in "$AGENT_IMAGE" "$SPARK_IMAGE" "$MARIMO_IMAGE" "$QUERY_LOG_IMAGE" "$ISSUER_IMAGE" "$RELEASE_VERIFIER_IMAGE"; do
-    if [ -n "$ref" ]; then refs+=("$ref"); fi
+  for ref in "$ISSUER_IMAGE" "$RELEASE_VERIFIER_IMAGE" "$AGENT_IMAGE" "$QUERY_LOG_IMAGE" "$MARIMO_IMAGE" "$SPARK_IMAGE"; do
+    [[ $ref == "$IMAGE_REGISTRY"/* ]] || continue
+    bash "$REPO_ROOT/scripts/local-images.sh" pull "$KIND_CLUSTER" "$ref"
+    return
   done
-  [ "${#refs[@]}" -gt 0 ] || return 0
-  bash "$REPO_ROOT/scripts/local-images.sh" pull "$KIND_CLUSTER" "${refs[@]}"
 }
 
 # Through the environment rather than -var: TF_ROOT may be an older checkout's
@@ -119,7 +123,7 @@ forget_dev_release() {
 check_release_feed
 bash "$REPO_ROOT/scripts/local-chart-registry.sh"
 resolve_images
-pull_images
+check_nodes_can_pull
 make -C "$REPO_ROOT" --no-print-directory push-local-charts MARIMO_IMAGE="$MARIMO_IMAGE"
 
 if [ "$RELEASE_FEED" = dev ]; then
