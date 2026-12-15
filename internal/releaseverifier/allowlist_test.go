@@ -34,6 +34,8 @@ func cloneAllowListSpec(spec ImageAllowListSpec) ImageAllowListSpec {
 	if spec.Extra != nil {
 		out.Extra = append([]string(nil), spec.Extra...)
 	}
+	out.Verified = maps.Clone(spec.Verified)
+	out.VerifiedReleases = maps.Clone(spec.VerifiedReleases)
 	return out
 }
 

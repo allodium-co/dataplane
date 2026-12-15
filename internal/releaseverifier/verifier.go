@@ -60,6 +60,8 @@ type Config struct {
 type Verifier struct {
 	installed []verifiedReleasePromotion
 
+	revocations release.RevocationList
+
 	cfg     Config
 	repo    releasetrust.Repository
 	charts  ChartSource
@@ -516,6 +518,7 @@ func markReleaseHeld(item Release, holdInfo *HoldInfo, msg string, now time.Time
 }
 
 func (v *Verifier) handleVerified(ctx context.Context, res releasetrust.Result, currentRel Release, podDriftCount int) (Release, error) {
+	v.revocations = res.Revocations
 	if len(res.Candidates) == 0 {
 		return v.handleUpToDate(ctx, res, currentRel)
 	}
@@ -598,6 +601,9 @@ func (v *Verifier) validateCandidateNamespaces(candidates []releasetrust.Candida
 
 func (v *Verifier) handleUpToDate(ctx context.Context, res releasetrust.Result, currentRel Release) (Release, error) {
 	now := v.cfg.Now().UTC()
+	if _, err := v.promoteVerifiedAllowList(ctx, nil, 0); err != nil {
+		return Release{}, err
+	}
 	v.state = res.State
 	v.clearFeedStatus(ctx)
 	v.metrics.ObserveFeedFresh(timestampExpiry(res.State.Timestamp), now)

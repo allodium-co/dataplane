@@ -380,7 +380,7 @@ func TestPromotedReleaseImagesAreListedWhereAdmissionLooks(t *testing.T) {
 			}
 		}
 	}
-	if digest := "sha256:" + strings.Repeat("9", 64); !slices.Contains(listed[h.computeNS+"__compute"], digest) {
-		t.Errorf("manifest component key lost %s: %v", digest, listed)
+	if chartWide := listed[h.computeNS+"__compute"]; len(chartWide) != 0 {
+		t.Errorf("the whole compute chart shares one key: %v", chartWide)
 	}
 }

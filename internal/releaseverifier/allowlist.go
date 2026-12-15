@@ -407,7 +407,7 @@ func (v *Verifier) syncAllowListAndDrift(ctx context.Context, promotions []verif
 	if err != nil {
 		return nil, err
 	}
-	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, slices.Concat(v.installed, promotions))
+	desiredSpec, err := v.computeDesiredAllowList(ctx, currentSpec, pods, promotions)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +433,9 @@ func (v *Verifier) getAllowListSpec(ctx context.Context) (ImageAllowListSpec, er
 func equalAllowListSpec(a, b ImageAllowListSpec) bool {
 	return a.BaselineVersion == b.BaselineVersion &&
 		slices.Equal(a.Extra, b.Extra) &&
-		maps.EqualFunc(a.Components, b.Components, slices.Equal)
+		maps.EqualFunc(a.Components, b.Components, slices.Equal) &&
+		maps.EqualFunc(a.Verified, b.Verified, slices.Equal) &&
+		equalVerifiedReleases(a.VerifiedReleases, b.VerifiedReleases)
 }
 
 func (v *Verifier) listActivePods(ctx context.Context) ([]PodSummary, error) {
@@ -468,12 +470,16 @@ func (v *Verifier) computeDesiredAllowList(
 	if err != nil {
 		return ImageAllowListSpec{}, err
 	}
-	for _, p := range promotions {
-		if err := v.mergeVerifiedAllowDigests(ctx, allow, p); err != nil {
-			return ImageAllowListSpec{}, err
-		}
+	releases, err := v.verifiedReleases(ctx, current.VerifiedReleases, promotions)
+	if err != nil {
+		return ImageAllowListSpec{}, err
 	}
-	return buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests), nil
+	verified := verifiedImages(releases)
+	mergeImages(allow, verified)
+	spec := buildAllowListSpec(allow, baselineVersion, completeBaseline, current.BaselineVersion, v.cfg.ExtraAllowedDigests)
+	spec.Verified = verified
+	spec.VerifiedReleases = releases
+	return spec, nil
 }
 
 func (v *Verifier) mergeVerifiedAllowDigests(

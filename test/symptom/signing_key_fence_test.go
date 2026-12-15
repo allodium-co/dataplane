@@ -1,0 +1,150 @@
+package symptom
+
+import (
+	"encoding/json"
+	"net/http"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releaseverifier"
+)
+
+const signingKeySecret = "issuer-signing-keys"
+
+func (h *applierHarness) signingKeyDeployment(name, digest string) map[string]any {
+	return map[string]any{
+		"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": name, "labels": map[string]string{releaseverifier.OwnerLabelKey: releaseverifier.OwnerLabelValue}},
+		"spec": map[string]any{
+			"selector": map[string]any{"matchLabels": map[string]string{"app": name}},
+			"template": map[string]any{
+				"metadata": map[string]any{"labels": map[string]string{"app": name, "app.kubernetes.io/component": "issuer"}},
+				"spec": map[string]any{
+					"containers": []any{map[string]string{"name": "main", "image": "example.com/image@" + digest}},
+					"volumes":    []any{map[string]any{"name": "key", "secret": map[string]string{"secretName": signingKeySecret}}},
+				},
+			},
+		},
+	}
+}
+
+func (h *applierHarness) askForSigningKey(digest string) (bool, string) {
+	h.t.Helper()
+	raw, err := json.Marshal(h.signingKeyDeployment("takes-the-key", digest))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	body, st, err := h.applierClient.PostWithResponse(timeout(h.t, 5*time.Second), deploymentResource.collection(h.issuerNS)+"?dryRun=All", raw)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return st == http.StatusCreated, string(body)
+}
+
+func (h *applierHarness) wantSigningKey(digest string, want bool) {
+	h.t.Helper()
+	var admitted bool
+	var answer string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if admitted, answer = h.askForSigningKey(digest); admitted == want {
+			break
+		}
+	}
+	if admitted != want {
+		h.t.Errorf("signing key for image %s: admitted = %t, want %t: %s", digest, admitted, want, answer)
+	}
+	if !admitted && !strings.Contains(answer, "allodium-updater-applier-fence") {
+		h.t.Errorf("image %s was refused by something other than the applier fence: %s", digest, answer)
+	}
+}
+
+func TestPromotedReleaseOpensTheSigningKeyOnlyToTheIssuerImage(t *testing.T) {
+	t.Parallel()
+	issuer, valkey := "sha256:"+strings.Repeat("1", 64), "sha256:"+strings.Repeat("2", 64)
+	for name, arrange := range map[string]func(h *applierHarness){
+		"fresh install": func(*applierHarness) {},
+		"Helm-installed release with a Valkey pod labelled as the issuer": func(h *applierHarness) {
+			createEnvtestPod(h.t, h.issuerNS, "issuer-0", "issuer", "issuer", "example.com/issuer@sha256:"+strings.Repeat("f", 64))
+			createEnvtestPod(h.t, h.issuerNS, "valkey-0", "issuer", "valkey", "example.com/valkey@"+valkey)
+		},
+		"list that already trusts Valkey as the issuer": func(h *applierHarness) {
+			raw, err := json.Marshal(map[string]any{"spec": map[string]any{
+				"baselineVersion": versionBeforeUpdater,
+				"components":      map[string][]string{releaseverifier.AllowListKey(h.issuerNS, "issuer"): {valkey}},
+				"extra":           []string{valkey},
+			}})
+			if err != nil {
+				h.t.Fatal(err)
+			}
+			h.patch(h.updaterPath(releaseverifier.ImageAllowListResource, releaseverifier.AllowListObjectName), string(raw))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newApplierHarness(t)
+			arrange(h)
+			h.publishShippedUmbrellas("1.3.0", 20)
+			h.installFences()
+			h.wantFencesActive()
+
+			h.gate = releaseverifier.U1PolicyGate{}
+			h.verifierPoll()
+			h.wantSigningKey(issuer, false)
+			h.wantSigningKey(valkey, false)
+
+			h.gate = alwaysPromoteGate{}
+			h.verifierPoll()
+			if rel := getReleaseFromEnvtest(t, h.updaterNS, releaseverifier.ReleaseObjectName("1.3.0")); rel.Status.Gate == nil || !rel.Status.Gate.Promoted {
+				t.Fatalf("1.3.0 = %+v, want promoted", rel.Status)
+			}
+			h.wantSigningKey(issuer, true)
+			h.wantSigningKey(valkey, false)
+		})
+	}
+}
+
+func TestVerifiedImagesOutliveAFeedThatCannotBeRead(t *testing.T) {
+	t.Parallel()
+	h := newApplierHarness(t)
+	h.offer("1.0.0", 1)
+	h.wantApplied("1.0.0")
+	verified := func() map[string][]string {
+		return getEnvtestImageAllowListSpec(t, h.updaterNS, releaseverifier.AllowListObjectName).Verified
+	}
+	key := releaseverifier.AllowListKey(h.computeNS, "web")
+	if !slices.Contains(verified()[key], appDigest) {
+		t.Fatalf("verified = %v, want %s under %s", verified(), appDigest, key)
+	}
+
+	next := "sha256:" + strings.Repeat("4", 64)
+	h.offer("1.1.0", 2, func(r *testRelease) {
+		r.manifest.Components[0].Images[0].Digest = release.Digest(next)
+		r.templates["web"] = deploymentYAML("web", appImage(next))
+		r.templates["prepare"] = strings.ReplaceAll(r.templates["prepare"], appDigest, next)
+		r.templates["migrate"] = strings.ReplaceAll(r.templates["migrate"], appDigest, next)
+	})
+	if got := verified()[key]; !slices.Contains(got, appDigest) || !slices.Contains(got, next) {
+		t.Fatalf("verified = %v while 1.1.0 waits to be applied, want both releases", got)
+	}
+
+	h.feed.mu.Lock()
+	timestamp := h.repo.files["metadata/timestamp.json"]
+	delete(h.repo.files, "metadata/timestamp.json")
+	h.feed.mu.Unlock()
+	h.verifierPoll()
+	if got := verified()[key]; !slices.Contains(got, appDigest) || !slices.Contains(got, next) {
+		t.Errorf("verified = %v with the feed down, want it unchanged", got)
+	}
+	h.feed.mu.Lock()
+	h.repo.files["metadata/timestamp.json"] = timestamp
+	h.feed.mu.Unlock()
+
+	h.wantApplied("1.1.0")
+	h.verifierPoll()
+	if got := verified()[key]; !slices.Equal(got, []string{next}) {
+		t.Errorf("verified = %v after 1.1.0 was applied, want only its image", got)
+	}
+}
