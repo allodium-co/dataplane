@@ -1,13 +1,14 @@
 # Shared CEL variables and validations enforcing pod-spec security boundaries:
-# issuer signing-key Secret image and command binding, privileged ServiceAccount
-# image binding, ServiceAccount field consistency, and projected token audience
+# issuer signing-key Secret image, command and exec binding, privileged
+# ServiceAccount image binding, ServiceAccount field consistency, and projected token audience
 # allow-listing.
 #
 # Host policies must define these variables before appending this library:
 #   - variables.checkPodSpec (bool)
 #   - variables.objNamespace (string)
 #   - variables.podSpec (map)
-#   - variables.podLabels (map)
+#
+# The library never reads a pod label: whoever creates a pod chooses its labels.
 variables:
   - name: allContainers
     expression: >-
@@ -95,6 +96,18 @@ validations:
       !variables.takesSigningKey ||
       variables.allContainers.all(c, !has(c.command) || size(c.command) == 0)
     message: Containers in pods taking the issuer signing-key Secret may not override command.
+  # An exec hook or probe runs a command of the pod author's choosing in the
+  # container, so it would undo the command rule above.
+  - expression: >-
+      !variables.checkPodSpec ||
+      !variables.takesSigningKey ||
+      variables.allContainers.all(c,
+        !(has(c.lifecycle) && has(c.lifecycle.postStart) && has(c.lifecycle.postStart.exec)) &&
+        !(has(c.lifecycle) && has(c.lifecycle.preStop) && has(c.lifecycle.preStop.exec)) &&
+        !(has(c.livenessProbe) && has(c.livenessProbe.exec)) &&
+        !(has(c.readinessProbe) && has(c.readinessProbe.exec)) &&
+        !(has(c.startupProbe) && has(c.startupProbe.exec)))
+    message: Containers in pods taking the issuer signing-key Secret may not use exec lifecycle hooks or exec probes.
   # Applies regardless of automountServiceAccountToken and checks
   # privilegedSAAllowList only (never extraAllowList) so privileged platform
   # identities remain bound strictly to their own allow-listed component images.

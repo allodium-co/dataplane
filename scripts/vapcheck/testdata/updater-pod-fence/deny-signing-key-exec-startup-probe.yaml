@@ -1,0 +1,53 @@
+operation: CREATE
+namespace: tenant-a-issuer
+username: kubernetes-admin
+params:
+  apiVersion: lakehouse.allodium.dev/v1alpha1
+  kind: ImageAllowList
+  spec:
+    components:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__valkey:
+        - sha256:2222222222222222222222222222222222222222222222222222222222222222
+      tenant-a-compute__gateway:
+        - sha256:3333333333333333333333333333333333333333333333333333333333333333
+      tenant-a-storage__postgres:
+        - sha256:4444444444444444444444444444444444444444444444444444444444444444
+      tenant-a-compute__trino-coordinator:
+        - sha256:6666666666666666666666666666666666666666666666666666666666666666
+        - sha256:7777777777777777777777777777777777777777777777777777777777777777
+      tenant-a-compute__driver:
+        - sha256:8888888888888888888888888888888888888888888888888888888888888888
+        - sha256:9999999999999999999999999999999999999999999999999999999999999999
+    extra:
+      - sha256:5555555555555555555555555555555555555555555555555555555555555555
+object:
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: issuer-0
+    namespace: tenant-a-issuer
+    labels:
+      app.kubernetes.io/component: issuer
+  spec:
+    serviceAccountName: allodium-issuer
+    volumes:
+      - name: signing-keys
+        secret:
+          secretName: issuer-signing-keys
+    containers:
+      - name: issuer
+        image: ghcr.io/allodium-co/dataplane/issuer@sha256:1111111111111111111111111111111111111111111111111111111111111111
+        startupProbe:
+          exec:
+            command:
+              - cat
+              - /etc/issuer/keys/active.pem
+expect:
+  denied:
+    - exec lifecycle hooks or exec probes
