@@ -9,6 +9,11 @@
 #   - variables.podSpec (map)
 #
 # The library never reads a pod label: whoever creates a pod chooses its labels.
+# For the same reason it takes digests only from the parameter's spec.verified,
+# which holds what signed releases list. spec.components is partly captured from
+# running pods under the labels their creators chose, and spec.extra is not tied
+# to a component, so neither may decide who gets the signing key or a privileged
+# ServiceAccount. A component missing from spec.verified has no allowed digest.
 variables:
   - name: allContainers
     expression: >-
@@ -20,14 +25,16 @@ variables:
       ${signing_key_secrets_cel}
   - name: issuerAllowList
     expression: >-
-      has(params.spec) && has(params.spec.components) && '${issuer_namespace}__issuer' in params.spec.components
-        ? params.spec.components['${issuer_namespace}__issuer']
+      has(params.spec) && has(params.spec.verified) && '${issuer_namespace}__issuer' in params.spec.verified
+        ? params.spec.verified['${issuer_namespace}__issuer']
         : []
   - name: takesSigningKey
     expression: >-
       variables.objNamespace == '${issuer_namespace}' && (
         (has(variables.podSpec.volumes) && variables.podSpec.volumes.exists(v,
           (has(v.secret) && has(v.secret.secretName) && v.secret.secretName in variables.signingKeySecrets) ||
+          (has(v.csi) && has(v.csi.nodePublishSecretRef) && has(v.csi.nodePublishSecretRef.name) &&
+            v.csi.nodePublishSecretRef.name in variables.signingKeySecrets) ||
           (has(v.projected) && has(v.projected.sources) && v.projected.sources.exists(s,
             has(s.secret) && has(s.secret.name) && s.secret.name in variables.signingKeySecrets)))) ||
         variables.allContainers.exists(c,
@@ -65,9 +72,17 @@ variables:
         : ''
   - name: privilegedSAAllowList
     expression: >-
-      variables.isPrivilegedSA && has(params.spec) && has(params.spec.components) && variables.privilegedSAAllowKey in params.spec.components
-        ? params.spec.components[variables.privilegedSAAllowKey]
+      variables.isPrivilegedSA && has(params.spec) && has(params.spec.verified) && variables.privilegedSAAllowKey in params.spec.verified
+        ? params.spec.verified[variables.privilegedSAAllowKey]
         : []
+  # Some privileged ServiceAccounts in the issuer namespace, the key rotator's
+  # among them, can read the signing key through the Kubernetes API without
+  # mounting it, so pods under any of them keep the image's own entrypoint like
+  # a pod that mounts the key.
+  - name: keepsEntrypoint
+    expression: >-
+      variables.takesSigningKey ||
+      (variables.isPrivilegedSA && variables.objNamespace == '${issuer_namespace}')
   - name: allowedTokenAudiences
     expression: >-
       ${allowed_token_audiences_cel}
@@ -80,8 +95,6 @@ validations:
       variables.podSpec.serviceAccount == '' ||
       variables.podSpec.serviceAccountName == variables.podSpec.serviceAccount
     message: Pod spec serviceAccountName and deprecated serviceAccount must match when both are set.
-  # Checks issuerAllowList only (never extraAllowList) so extra digests cannot
-  # mount or read the issuer signing-key Secret.
   - expression: >-
       !variables.checkPodSpec ||
       !variables.takesSigningKey ||
@@ -90,27 +103,26 @@ validations:
          has(c.image) &&
          c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
          c.image.split('@')[1] in variables.issuerAllowList))
-    message: Pods taking the issuer signing-key Secret must run only allow-listed issuer image digests in every container.
+    message: Pods taking the issuer signing-key Secret must run only verified issuer image digests in every container.
   - expression: >-
       !variables.checkPodSpec ||
-      !variables.takesSigningKey ||
+      !variables.keepsEntrypoint ||
       variables.allContainers.all(c, !has(c.command) || size(c.command) == 0)
-    message: Containers in pods taking the issuer signing-key Secret may not override command.
+    message: Containers in pods taking the issuer signing-key Secret, or running under a privileged ServiceAccount in the issuer namespace, may not override command.
   # An exec hook or probe runs a command of the pod author's choosing in the
   # container, so it would undo the command rule above.
   - expression: >-
       !variables.checkPodSpec ||
-      !variables.takesSigningKey ||
+      !variables.keepsEntrypoint ||
       variables.allContainers.all(c,
         !(has(c.lifecycle) && has(c.lifecycle.postStart) && has(c.lifecycle.postStart.exec)) &&
         !(has(c.lifecycle) && has(c.lifecycle.preStop) && has(c.lifecycle.preStop.exec)) &&
         !(has(c.livenessProbe) && has(c.livenessProbe.exec)) &&
         !(has(c.readinessProbe) && has(c.readinessProbe.exec)) &&
         !(has(c.startupProbe) && has(c.startupProbe.exec)))
-    message: Containers in pods taking the issuer signing-key Secret may not use exec lifecycle hooks or exec probes.
-  # Applies regardless of automountServiceAccountToken and checks
-  # privilegedSAAllowList only (never extraAllowList) so privileged platform
-  # identities remain bound strictly to their own allow-listed component images.
+    message: Containers in pods taking the issuer signing-key Secret, or running under a privileged ServiceAccount in the issuer namespace, may not use exec lifecycle hooks or exec probes.
+  # Applies regardless of automountServiceAccountToken: a pod can also project
+  # its ServiceAccount's token itself.
   - expression: >-
       !variables.checkPodSpec ||
       !variables.isPrivilegedSA ||
@@ -119,7 +131,7 @@ validations:
          has(c.image) &&
          c.image.matches('^[^@\\s]+@sha256:[0-9a-f]{64}$') &&
          c.image.split('@')[1] in variables.privilegedSAAllowList))
-    message: Pods running under a privileged platform ServiceAccount must run only image digests allow-listed for that ServiceAccount's component.
+    message: Pods running under a privileged platform ServiceAccount must run only image digests verified for that ServiceAccount's component.
   - expression: >-
       !variables.checkPodSpec ||
       !has(variables.podSpec.volumes) ||

@@ -4,11 +4,12 @@
 #   1111 issuer       2222 query-log   3333 allodium-agent
 #   4444 alpine/curl  5555 envoy
 # Only components whose ServiceAccount is privileged are listed, because the
-# policy compares no other pod's digests.
+# policy compares no other pod's digests, and only under verified, the one map
+# it reads.
 apiVersion: lakehouse.allodium.dev/v1alpha1
 kind: ImageAllowList
 spec:
-  components:
+  verified:
     tenant-a-issuer__issuer:
       - sha256:1111111111111111111111111111111111111111111111111111111111111111
     tenant-a-issuer__jwks-tls-init:

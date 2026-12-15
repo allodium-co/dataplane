@@ -12,12 +12,15 @@ params:
         - sha256:1111111111111111111111111111111111111111111111111111111111111111
       tenant-a-issuer__signing-key-init:
         - sha256:1111111111111111111111111111111111111111111111111111111111111111
-      tenant-a-issuer__valkey:
-        - sha256:2222222222222222222222222222222222222222222222222222222222222222
+    verified:
+      tenant-a-issuer__issuer:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-rotate:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
+      tenant-a-issuer__signing-key-init:
+        - sha256:1111111111111111111111111111111111111111111111111111111111111111
       tenant-a-compute__gateway:
         - sha256:3333333333333333333333333333333333333333333333333333333333333333
-      tenant-a-storage__postgres:
-        - sha256:4444444444444444444444444444444444444444444444444444444444444444
       tenant-a-compute__trino-coordinator:
         - sha256:6666666666666666666666666666666666666666666666666666666666666666
         - sha256:7777777777777777777777777777777777777777777777777777777777777777
@@ -30,16 +33,18 @@ object:
   apiVersion: v1
   kind: Pod
   metadata:
-    name: helper
+    name: issuer-x
     namespace: tenant-a-issuer
+    labels:
+      app.kubernetes.io/component: issuer
   spec:
     volumes:
       - name: signing-keys
         secret:
           secretName: issuer-signing-keys
     containers:
-      - name: helper
-        image: example.com/helper@sha256:5555555555555555555555555555555555555555555555555555555555555555
+      - name: issuer
+        image: ghcr.io/allodium-co/dataplane/issuer@sha256:5555555555555555555555555555555555555555555555555555555555555555
 expect:
   denied:
     - Pods taking the issuer signing-key Secret

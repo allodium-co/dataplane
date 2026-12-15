@@ -755,17 +755,32 @@ controller, the agent or a cluster administrator. It checks that:
 
 - a pod that takes the issuer's token-signing key, through a volume, an
   environment variable or an image pull Secret, runs only the issuer's
-  verified image digests in every container, and doesn't override a
-  container's command or use exec hooks or exec probes;
+  verified image digests in every container;
 - a pod that runs under a platform ServiceAccount, such as the key
   rotator's, the agent's, the warehouses' or the Spark driver's, runs only
   the image digests verified for that component;
+- a pod that takes the signing key, or runs under a platform ServiceAccount
+  in the issuer namespace, doesn't override a container's command or use
+  exec hooks or exec probes. The key rotator's ServiceAccount, for one, can
+  read the key through the Kubernetes API without mounting it;
 - a projected ServiceAccount token is for the Kubernetes API or one of the
   two audiences the platform uses.
 
-The verified digests come from the release verifier's `ImageAllowList`. The
+The verified digests are the ones signed releases list for a component, kept
+in the `ImageAllowList` resource under `spec.verified`. Digests captured from
+running pods, or added by an operator, are in the same resource but don't
+count here, and a component with no verified digest is allowed none. The
 policy never reads a pod label, because whoever creates a pod chooses its
-labels. Today it only warns the requester and adds an audit annotation: it
+labels.
+
+The policy doesn't check a container's arguments or environment variables, so
+a verified issuer image can still be run with others. Those decide which
+Secret the issuer's key commands write the key to and which API server they
+send their ServiceAccount token to. So the policy narrows how someone who can
+create pods in the issuer namespace gets the key, but doesn't rule it out:
+keep that permission to the administrators you would trust with the key.
+
+Today the policy only warns the requester and adds an audit annotation: it
 doesn't refuse a pod, so it shows a misuse rather than preventing it.
 
 Separately, Kubernetes' Pod Security Admission does refuse pods: the issuer

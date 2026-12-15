@@ -70,9 +70,12 @@ control-plane credential.
   every pod created or changed in the three namespaces, whoever creates it.
   A pod may take the token-signing key, or run under a ServiceAccount that
   holds permissions or identifies a platform component, only with the image
-  digests the release verifier lists for it in `ImageAllowList`. A pod that
-  takes the signing key may not override its containers' command or use exec
-  hooks or probes. The policy warns and writes audit annotations; it doesn't
+  digests that signed releases list for it, which are in the `ImageAllowList`
+  resource under `spec.verified`; digests captured from running pods
+  (`spec.components`) or set in `updater_extra_allowed_digests` don't count.
+  A pod that takes the signing key, or runs under one of those
+  ServiceAccounts in the issuer namespace, may not override its containers'
+  command or use exec hooks or probes. The policy warns and writes audit annotations; it doesn't
   refuse pods yet.
 - A ClusterRole and ClusterRoleBinding `allodium-gateway-tokenreview-<compute
   namespace>` (cluster-scoped) that let the auth gateway create TokenReviews
