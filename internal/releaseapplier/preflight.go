@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/allodium-co/contract/release"
 	"github.com/allodium-co/dataplane/internal/installconfig"
@@ -20,7 +19,9 @@ var embeddedDigestPattern = regexp.MustCompile(`@(sha256:[0-9A-Za-z]+)`)
 
 type plannedRelease struct {
 	verifiedRelease
-	objects []releaseverifier.RenderedObject
+	objects      []releaseverifier.RenderedObject
+	helmReleases map[string]helmRelease
+	adopting     bool
 }
 
 func (s *session) render(ctx context.Context, manifest release.Manifest) ([]releaseverifier.RenderedObject, error) {
@@ -47,17 +48,17 @@ func renderRefusalReason(err error) string {
 	}
 }
 
-func (s *session) preflight(ctx context.Context, plan plannedRelease) error {
-	if err := s.checkObjects(plan); err != nil {
+func (s *session) preflight(ctx context.Context, plan *plannedRelease) error {
+	if err := s.checkObjects(*plan); err != nil {
 		return err
 	}
 	if err := checkStepCoverage(plan.manifest, plan.objects); err != nil {
 		return err
 	}
-	if err := s.checkImages(ctx, plan); err != nil {
+	if err := s.checkImages(ctx, *plan); err != nil {
 		return err
 	}
-	return s.checkAdopted(ctx, plan.objects)
+	return s.checkAdoption(ctx, plan)
 }
 
 func (s *session) checkObjects(plan plannedRelease) error {
@@ -285,27 +286,6 @@ func (p imagePolicy) allowListProblem(obj releaseverifier.RenderedObject) string
 		}
 	}
 	return ""
-}
-
-func (s *session) checkAdopted(ctx context.Context, objects []releaseverifier.RenderedObject) error {
-	known := inventoryKeys(s.state.Status.Inventory)
-	var foreign []string
-	for _, obj := range objects {
-		key := renderedKey(obj)
-		live, found, err := s.getLive(ctx, key)
-		if err != nil {
-			return err
-		}
-		_, inInventory := known[key]
-		if found && !isAdopted(live, inInventory) {
-			foreign = append(foreign, key.String())
-		}
-	}
-	if len(foreign) == 0 {
-		return nil
-	}
-	named := strings.Join(foreign[:min(len(foreign), maxNamedObjects)], ", ")
-	return blocked(ReasonNotAdopted, "%d existing object(s) are not managed by the updater: %s", len(foreign), named)
 }
 
 func isAdopted(live map[string]any, inInventory bool) bool {

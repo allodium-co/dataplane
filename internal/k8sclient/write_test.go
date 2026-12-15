@@ -28,6 +28,9 @@ func TestWritesReturnStatusAndBody(t *testing.T) {
 		{"unforced apply", func(ctx context.Context, c *Client, path string) ([]byte, int, error) {
 			return c.ServerSideApply(ctx, path, payload, ApplyOptions{FieldManager: "me"})
 		}, `PATCH /x?fieldManager=me&force=false application/apply-patch+yaml {"a":1}`},
+		{"JSON patch", func(ctx context.Context, c *Client, path string) ([]byte, int, error) {
+			return c.JSONPatch(ctx, path, payload, "me")
+		}, `PATCH /x?fieldManager=me application/json-patch+json {"a":1}`},
 		{"delete", func(ctx context.Context, c *Client, path string) ([]byte, int, error) {
 			return c.DeleteWithOptions(ctx, path, DeleteOptions{PropagationPolicy: "Background", UID: "u"})
 		}, `DELETE /x application/json {"apiVersion":"v1","kind":"DeleteOptions","preconditions":{"uid":"u"},"propagationPolicy":"Background"}`},

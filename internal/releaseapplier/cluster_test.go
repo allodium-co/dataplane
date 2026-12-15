@@ -33,6 +33,24 @@ func TestClusterWritePaths(t *testing.T) {
 	if want := "POST /api/v1/namespaces/ns/configmaps?fieldManager=allodium-updater application/json"; got != want {
 		t.Errorf("create = %q, want %q", got, want)
 	}
+	if _, err := cluster.Probe(t.Context(), key, map[string]any{"metadata": map[string]any{"name": "c"}}); err != nil {
+		t.Fatal(err)
+	}
+	if want := "POST /api/v1/namespaces/ns/configmaps?dryRun=All&fieldManager=allodium-updater application/json"; got != want {
+		t.Errorf("probe = %q, want %q", got, want)
+	}
+	if err := cluster.Patch(t.Context(), key, nil); err != nil {
+		t.Fatal(err)
+	}
+	if want := "PATCH /api/v1/namespaces/ns/configmaps/c?fieldManager=allodium-updater application/json-patch+json"; got != want {
+		t.Errorf("patch = %q, want %q", got, want)
+	}
+	if _, err := cluster.List(t.Context(), configMapType, "ns"); err != nil {
+		t.Fatal(err)
+	}
+	if want := "GET /api/v1/namespaces/ns/configmaps "; got != want {
+		t.Errorf("list = %q, want %q", got, want)
+	}
 }
 
 func TestClusterRefusesUnusableKeys(t *testing.T) {
@@ -51,10 +69,20 @@ func TestClusterRefusesUnusableKeys(t *testing.T) {
 			if err == nil || cluster.Apply(t.Context(), key, nil) == nil || cluster.Create(t.Context(), key, nil) == nil || cluster.Delete(t.Context(), key, "uid") == nil {
 				t.Error("an unusable key was accepted")
 			}
+			if _, err := cluster.Probe(t.Context(), key, nil); err == nil || cluster.Patch(t.Context(), key, nil) == nil {
+				t.Error("an unusable key was probed or patched")
+			}
 		})
 	}
 	if cluster.Delete(t.Context(), good, "") == nil {
 		t.Error("a delete without a uid was accepted")
+	}
+	if _, err := cluster.List(t.Context(), configMapType, ""); err == nil {
+		t.Error("a list without a namespace was accepted")
+	}
+	unencodable["metadata"] = map[string]any{}
+	if _, err := cluster.Probe(t.Context(), good, unencodable); err == nil || cluster.Patch(t.Context(), good, []patchOperation{{Value: unencodable}}) == nil {
+		t.Error("an unencodable object was probed or patched")
 	}
 	if cluster.Apply(t.Context(), good, unencodable) == nil || cluster.Create(t.Context(), good, unencodable) == nil {
 		t.Error("an unencodable object was accepted")
@@ -101,8 +129,9 @@ func TestUnreachableAPIServer(t *testing.T) {
 	_, _, stateErr := store.Get(t.Context())
 	_, createErr := store.Create(t.Context())
 	_, replaceErr := store.ReplaceStatus(t.Context(), PlatformState{Metadata: ObjectMeta{ResourceVersion: "1"}})
+	_, listErr := cluster.List(t.Context(), configMapType, "ns")
 	applyErr := cluster.Apply(t.Context(), objectKey{apiVersion: "v1", kind: "ConfigMap", namespace: "ns", name: "c"}, nil)
-	for name, err := range map[string]error{"get": getErr, "state get": stateErr, "state create": createErr, "state replace": replaceErr, "apply": applyErr} {
+	for name, err := range map[string]error{"get": getErr, "list": listErr, "state get": stateErr, "state create": createErr, "state replace": replaceErr, "apply": applyErr} {
 		var refusal *WriteRefusedError
 		if err == nil || errors.As(err, &refusal) {
 			t.Errorf("%s = %v, want a plain error", name, err)
@@ -117,6 +146,12 @@ func TestMalformedResponses(t *testing.T) {
 	client := k8sclient.NewWithBaseURL(srv.URL, "", srv.Client())
 	if _, _, err := NewK8sCluster(client).GetObject(t.Context(), "v1", "ConfigMap", "ns", "c"); err == nil {
 		t.Error("a malformed object was accepted")
+	}
+	if _, err := NewK8sCluster(client).List(t.Context(), configMapType, "ns"); err == nil {
+		t.Error("a malformed list was accepted")
+	}
+	if _, err := NewK8sCluster(client).Probe(t.Context(), objectKey{apiVersion: "v1", kind: "ConfigMap", namespace: "ns", name: "c"}, map[string]any{"metadata": map[string]any{}}); err == nil {
+		t.Error("a malformed dry-run was accepted")
 	}
 	if _, found, err := NewK8sStateStore(client, "ns").Get(t.Context()); err == nil || found {
 		t.Error("a malformed PlatformState was accepted")

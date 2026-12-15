@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -17,8 +18,10 @@ const (
 	FieldManager        = "allodium-updater"
 	OperationAnnotation = "allodium.io/operation"
 
-	helmReleaseAnnotation = "meta.helm.sh/release-name"
-	maxMessageLen         = 2048
+	helmReleaseAnnotation   = "meta.helm.sh/release-name"
+	helmNamespaceAnnotation = "meta.helm.sh/release-namespace"
+	probeNamePrefix         = "adoption-probe-"
+	maxMessageLen           = 2048
 )
 
 type resourceType struct {
@@ -72,9 +75,18 @@ func (e *WriteRefusedError) Error() string {
 
 type Cluster interface {
 	GetObject(ctx context.Context, apiVersion, kind, namespace, name string) (map[string]any, bool, error)
+	List(ctx context.Context, resource resourceType, namespace string) ([]map[string]any, error)
+	Probe(ctx context.Context, key objectKey, object map[string]any) (map[string]any, error)
 	Apply(ctx context.Context, key objectKey, object map[string]any) error
+	Patch(ctx context.Context, key objectKey, operations []patchOperation) error
 	Create(ctx context.Context, key objectKey, object map[string]any) error
 	Delete(ctx context.Context, key objectKey, uid string) error
+}
+
+type patchOperation struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	Value any    `json:"value"`
 }
 
 type K8sCluster struct {
@@ -86,18 +98,25 @@ func NewK8sCluster(client *k8sclient.Client) *K8sCluster {
 }
 
 func collectionPath(key objectKey) (string, error) {
-	plural, ok := writablePlurals[key.resource()]
+	if key.name == "" {
+		return "", errors.New("object name is required")
+	}
+	return resourcePath(key.resource(), key.namespace)
+}
+
+func resourcePath(resource resourceType, namespace string) (string, error) {
+	plural, ok := writablePlurals[resource]
 	if !ok {
-		return "", fmt.Errorf("%s %s is not a kind the applier manages", key.apiVersion, key.kind)
+		return "", fmt.Errorf("%s %s is not a kind the applier manages", resource.apiVersion, resource.kind)
 	}
-	if key.namespace == "" || key.name == "" {
-		return "", errors.New("object namespace and name are required")
+	if namespace == "" {
+		return "", errors.New("object namespace is required")
 	}
-	root := "/apis/" + key.apiVersion
-	if !strings.Contains(key.apiVersion, "/") {
-		root = "/api/" + key.apiVersion
+	root := "/apis/" + resource.apiVersion
+	if !strings.Contains(resource.apiVersion, "/") {
+		root = "/api/" + resource.apiVersion
 	}
-	return root + "/namespaces/" + url.PathEscape(key.namespace) + "/" + plural, nil
+	return root + "/namespaces/" + url.PathEscape(namespace) + "/" + plural, nil
 }
 
 func itemPath(key objectKey) (string, error) {
@@ -129,6 +148,65 @@ func (c *K8sCluster) GetObject(ctx context.Context, apiVersion, kind, namespace,
 		return nil, false, fmt.Errorf("decode %s: %w", key, err)
 	}
 	return object, true, nil
+}
+
+func (c *K8sCluster) List(ctx context.Context, resource resourceType, namespace string) ([]map[string]any, error) {
+	path, err := resourcePath(resource, namespace)
+	if err != nil {
+		return nil, err
+	}
+	body, status, err := c.client.Get(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("list %s in %s: %w", resource.kind, namespace, err)
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("list %s in %s: HTTP %d: %s", resource.kind, namespace, status, apiMessage(body))
+	}
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode %s list of %s: %w", resource.kind, namespace, err)
+	}
+	return list.Items, nil
+}
+
+func (c *K8sCluster) Probe(ctx context.Context, key objectKey, object map[string]any) (map[string]any, error) {
+	path, err := collectionPath(key)
+	if err != nil {
+		return nil, err
+	}
+	probe := maps.Clone(object)
+	meta := maps.Clone(child(object, "metadata"))
+	delete(meta, "name")
+	meta["generateName"] = probeNamePrefix
+	probe["metadata"] = meta
+	raw, err := json.Marshal(probe)
+	if err != nil {
+		return nil, fmt.Errorf("marshal %s: %w", key, err)
+	}
+	body, status, err := c.client.PostWithResponse(ctx, path+"?dryRun=All&fieldManager="+FieldManager, raw)
+	if err := checkWrite("dry-run create", key, body, status, err); err != nil {
+		return nil, err
+	}
+	var created map[string]any
+	if err := json.Unmarshal(body, &created); err != nil {
+		return nil, fmt.Errorf("decode dry-run of %s: %w", key, err)
+	}
+	return created, nil
+}
+
+func (c *K8sCluster) Patch(ctx context.Context, key objectKey, operations []patchOperation) error {
+	path, err := itemPath(key)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(operations)
+	if err != nil {
+		return fmt.Errorf("marshal patch of %s: %w", key, err)
+	}
+	body, status, err := c.client.JSONPatch(ctx, path, raw, FieldManager)
+	return checkWrite("patch", key, body, status, err)
 }
 
 func (c *K8sCluster) Apply(ctx context.Context, key objectKey, object map[string]any) error {
@@ -193,8 +271,12 @@ func isRefusalStatus(status int) bool {
 }
 
 func isConflict(err error) bool {
+	return isRefusedWith(err, http.StatusConflict)
+}
+
+func isRefusedWith(err error, status int) bool {
 	var refused *WriteRefusedError
-	return errors.As(err, &refused) && refused.Status == http.StatusConflict
+	return errors.As(err, &refused) && refused.Status == status
 }
 
 func apiMessage(body []byte) string {
