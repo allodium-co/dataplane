@@ -3,7 +3,8 @@ package releasecli
 import "errors"
 
 var (
-	ErrHardwareSignerRequired = errors.New("targets signing requires a hardware token (PIV); software keys are refused")
+	ErrHardwareSignerRequired = errors.New("signing requires a hardware token (PIV); software keys are refused unless the root is marked dev or staging")
+	ErrEnvironmentLoosened    = errors.New("a root environment can only be tightened (dev to staging to production)")
 	ErrUnauthorizedKey        = errors.New("signing key is not authorized for this role")
 	ErrInvalidThreshold       = errors.New("invalid role threshold")
 	ErrKeyReuseAcrossRoles    = errors.New("root, targets, and online roles must use distinct keys")

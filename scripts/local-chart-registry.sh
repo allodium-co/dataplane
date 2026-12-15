@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # local-chart-registry.sh — run a local OCI registry for the data-plane charts
-# at https://charts.localhost:5001, serving a mkcert certificate this machine trusts,
-# so helm and the Terraform helm provider pull from it with no extra flags.
+# and images at https://charts.localhost:5001, serving a mkcert certificate this
+# machine trusts, so helm and the Terraform helm provider pull from it with no
+# extra flags. Kind nodes pull images from it by its container name, on the
+# kind network.
 #
 # Safe to re-run: does nothing if the registry is running, starts it if it is
-# stopped. Pushed charts live in a named volume and survive restarts. There is
-# one registry per machine, so its certificate and key live per user, in
-# ${XDG_STATE_HOME:-~/.local/state}/allodium/chart-registry.
+# stopped, and replaces it if its certificate lacks a name it is reached by.
+# Pushed charts and images live in a named volume and survive all of these.
+# There is one registry per machine, so its certificate and key live per user,
+# in ${XDG_STATE_HOME:-~/.local/state}/allodium/chart-registry.
 #
 # Usage: scripts/local-chart-registry.sh   (or: make chart-registry)
 # Push charts to it with: make push-local-charts
+# Push and pull images with: scripts/local-images.sh
+# Remove old images with: scripts/prune-dataplane-images.sh
 set -euo pipefail
 
 NAME="allodium-chart-registry"
@@ -29,12 +34,20 @@ for tool in podman mkcert curl; do
   fi
 done
 
+# The host reaches the registry as $HOST, a kind node as $NAME.
+certificate_names_registry() {
+  local text
+  [ -f "$TLS_DIR/tls.key" ] || return 1
+  text="$(openssl x509 -in "$TLS_DIR/tls.crt" -noout -text 2>/dev/null)" || return 1
+  [[ $text == *"DNS:$HOST"* && $text == *"DNS:$NAME"* ]]
+}
+
 mkcert -install
 
-if [ ! -f "$TLS_DIR/tls.key" ] || ! openssl x509 -in "$TLS_DIR/tls.crt" -noout -text 2>/dev/null | grep -q "DNS:$HOST"; then
+if ! certificate_names_registry; then
   mkdir -p "$TLS_DIR"
   mkcert -cert-file "$TLS_DIR/tls.crt" -key-file "$TLS_DIR/tls.key" \
-    "$HOST" localhost 127.0.0.1 ::1
+    "$HOST" "$NAME" localhost 127.0.0.1 ::1
   # A container created with an older certificate would keep serving it.
   podman rm -f "$NAME" >/dev/null 2>&1 || true
 fi
@@ -48,12 +61,14 @@ case "$(podman container inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || 
     podman start "$NAME" >/dev/null
     ;;
   *)
+    # Deletes are off by default, and the image prune needs them.
     podman run -d --name "$NAME" \
       -p "127.0.0.1:$PORT:5000" \
       -v "$VOLUME:/var/lib/registry" \
       -v "$TLS_DIR:/certs:ro" \
       -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/tls.crt \
       -e REGISTRY_HTTP_TLS_KEY=/certs/tls.key \
+      -e REGISTRY_STORAGE_DELETE_ENABLED=true \
       "$IMAGE" >/dev/null
     ;;
 esac

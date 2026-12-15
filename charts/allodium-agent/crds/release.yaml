@@ -109,6 +109,9 @@ spec:
                 rootFingerprint:
                   type: string
                   description: Fingerprint of the verified TUF root metadata.
+                pinnedRootFingerprint:
+                  type: string
+                  description: Fingerprint of the pinned TUF root metadata this release was evaluated under. Unlike rootFingerprint it does not change when the feed rotates its root.
                 reason:
                   type: string
                   description: Machine-readable reason code when refused, stale, or blocked.

@@ -1169,6 +1169,7 @@ func newCLIFeedHarness(t *testing.T, now time.Time) *cliFeedHarness {
 		TimestampKeys:      tufKeysForSigners(t, []releasecli.Signer{tsSigner}),
 		TimestampThreshold: 1,
 		Sigsum:             &sigsumCfg,
+		Environment:        releasetrust.RootEnvironmentStaging,
 		Signers:            rootSigners[:2],
 		Now:                now,
 	})

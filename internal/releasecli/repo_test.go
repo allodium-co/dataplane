@@ -9,10 +9,16 @@ import (
 	"time"
 
 	"github.com/allodium-co/contract/release"
+	"github.com/allodium-co/dataplane/internal/releasetrust"
 	"github.com/theupdateframework/go-tuf/v2/metadata"
 )
 
 func initSignedStagingRepo(t *testing.T, f *stagingFixture) {
+	t.Helper()
+	initSignedRepo(t, f, releasetrust.RootEnvironmentStaging)
+}
+
+func initSignedRepo(t *testing.T, f *stagingFixture, env releasetrust.RootEnvironment) {
 	t.Helper()
 	rootKeys, err := loadPublicKeys(f.opener, f.rootSpecs)
 	if err != nil {
@@ -42,6 +48,7 @@ func initSignedStagingRepo(t *testing.T, f *stagingFixture) {
 		TimestampKeys:      []*metadata.Key{tsKey},
 		TimestampThreshold: 1,
 		Sigsum:             &sigsumCfg,
+		Environment:        env,
 		Now:                f.now,
 	})
 	if err != nil {
@@ -206,7 +213,7 @@ func TestEndToEndStagingLifecycleRotationRevocationAndHold(t *testing.T) {
 
 func TestTargetsRefusesSoftwareSigner(t *testing.T) {
 	f := newStagingFixture(t)
-	initSignedStagingRepo(t, f)
+	initSignedRepo(t, f, releasetrust.RootEnvironmentProduction)
 
 	softPriv, err := GenerateSoftwareP256Key()
 	if err != nil {

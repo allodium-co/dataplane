@@ -519,8 +519,8 @@ func TestReleaseVerifierRefusesInvalidAndStaleReleasesWithReasons(t *testing.T) 
 		t.Errorf("tampered chart status = %+v", got.Status)
 	}
 
-	rollbackRepo := newTestReleaseRepo(t, baseTime)
-	rollbackRepo.files["charts/allodium-dataplane-compute-1.2.0.tgz"] = chartRaw
+	rollbackRepo := baseRepo.clone()
+	clear(rollbackRepo.targets)
 	rollbackRepo.publishRelease(verifierManifest("1.1.9", 9, chartMeta), rollbackRepo.targetKeys[:2], true)
 	got, _ = pollBadFeed(t, rollbackRepo, func() time.Time { return baseTime })
 	if got.Status.Phase != releaseverifier.PhaseRefused || got.Status.Stale || got.Status.Reason != string(releasetrust.ReasonRollback) {

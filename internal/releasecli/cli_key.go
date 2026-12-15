@@ -141,7 +141,7 @@ func writePIVAttestationBundle(outAttest string, gen *PIVGeneratedKey) error {
 }
 
 func runKeyGenerateSoftware(args []string, deps CLIDeps) int {
-	fs := newFlagSet("key generate-software", "Generate an ECDSA P-256 software key PEM for staging online roles (snapshot/timestamp; refused for targets).", deps.Stderr)
+	fs := newFlagSet("key generate-software", "Generate an ECDSA P-256 software key PEM for dev and staging repositories (refused for every role unless the root is marked dev or staging).", deps.Stderr)
 	outFile := fs.String("out", "", "path to write the private key PEM (mode 0600)")
 	outPub := fs.String("out-pub", "", "optional path to write the public key PEM")
 	if code, done := parseFlags(fs, args); done {
@@ -154,7 +154,7 @@ func runKeyGenerateSoftware(args []string, deps CLIDeps) int {
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
-	_, _ = fmt.Fprintf(deps.Stdout, "Generated software P-256 key %s (online roles only; refused for targets)\nKey ID: %s\n", *outFile, keyID)
+	_, _ = fmt.Fprintf(deps.Stdout, "Generated software P-256 key %s (refused unless the root is marked dev or staging)\nKey ID: %s\n", *outFile, keyID)
 	return exitOK
 }
 

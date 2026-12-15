@@ -31,11 +31,11 @@ commands:
   root rotate      rotate keys or thresholds and write <N+1>.root.json
   root revoke      revoke a release manifest (revocations.json) or revoke a key from a role
   add-release      wrap a release manifest, submit to Sigsum, and update targets metadata
-  sign             sign root, targets (hardware token required), snapshot, timestamp, or revocations
+  sign             sign root, targets, snapshot, timestamp, or revocations (hardware token required unless the root is marked dev or staging)
   hold             sign a single-key hold on a manifest digest
   verify           verify the TUF chain, manifest digests, Sigsum proofs, revocations, and holds
   diff             show release changes and CI provenance evidence before signing
-  key              inspect, export, or generate PIV and staging software keys
+  key              inspect, export, or generate PIV keys and dev or staging software keys
 
 Run 'allodium-release <command> -h' for flags.
 `
@@ -149,7 +149,7 @@ func runRootInit(args []string, deps CLIDeps) int {
 	var rootSpecs, targetsSpecs, snapshotSpecs, timestampSpecs, signSpecs stringSliceFlag
 	fs.Var(&rootSpecs, "root-key", "root key spec (repeatable: pub:<pem>, piv:..., file:<pem>)")
 	rootThreshold := fs.Int("root-threshold", 2, "signature threshold for root (minimum 2)")
-	fs.Var(&targetsSpecs, "targets-key", "targets key spec (repeatable: pub:<pem>, piv:...)")
+	fs.Var(&targetsSpecs, "targets-key", "targets key spec (repeatable: pub:<pem>, piv:..., file:<pem>)")
 	targetsThreshold := fs.Int("targets-threshold", 2, "signature threshold for targets (minimum 2)")
 	fs.Var(&snapshotSpecs, "snapshot-key", "snapshot key spec (repeatable)")
 	snapshotThreshold := fs.Int("snapshot-threshold", 1, "signature threshold for snapshot")
@@ -159,7 +159,8 @@ func runRootInit(args []string, deps CLIDeps) int {
 	sigsumMode := fs.String("sigsum-mode", string(releasetrust.LogProofRequired), "Sigsum proof mode embedded in root (required or warn)")
 	sigsumPolicyFile := fs.String("sigsum-policy", "", "path to Sigsum policy file to embed in root")
 	sigsumSubmitKeyFile := fs.String("sigsum-submit-key", "", "path to OpenSSH Ed25519 submitter public keys file")
-	fs.Var(&signSpecs, "sign-key", "key spec to sign 1.root.json immediately (repeatable)")
+	environment := fs.String("environment", string(releasetrust.RootEnvironmentProduction), "environment stamped into root (production, staging or dev); only staging and dev accept software signing keys, for every role")
+	fs.Var(&signSpecs, "sign-key", "key spec to sign 1.root.json immediately (repeatable; file:<pem> only with --environment staging or dev)")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
@@ -170,7 +171,7 @@ func runRootInit(args []string, deps CLIDeps) int {
 		root: rootSpecs, targets: targetsSpecs, snapshot: snapshotSpecs, timestamp: timestampSpecs,
 	}, roleInitThresholds{
 		root: *rootThreshold, targets: *targetsThreshold, snapshot: *snapshotThreshold, timestamp: *timestampThreshold,
-	}, *expiresDays, *sigsumMode, *sigsumPolicyFile, *sigsumSubmitKeyFile, signSpecs)
+	}, *expiresDays, *sigsumMode, *sigsumPolicyFile, *sigsumSubmitKeyFile, *environment, signSpecs)
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
@@ -203,10 +204,14 @@ func buildRootInitOptions(
 	specs roleInitSpecGroups,
 	thresholds roleInitThresholds,
 	expiresDays int,
-	sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile string,
+	sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile, environment string,
 	signSpecs []string,
 ) (RootInitOptions, func(), error) {
 	noop := func() {}
+	env, err := releasetrust.ParseRootEnvironment(environment)
+	if err != nil {
+		return RootInitOptions{}, noop, fmt.Errorf("invalid --environment: %w", err)
+	}
 	loaded, err := loadRoleKeySets(deps.SignerOpener, specs)
 	if err != nil {
 		return RootInitOptions{}, noop, err
@@ -231,6 +236,7 @@ func buildRootInitOptions(
 		TimestampThreshold: thresholds.timestamp,
 		ExpiresDays:        expiresDays,
 		Sigsum:             sigsumCfg,
+		Environment:        env,
 		Signers:            signers,
 		Now:                deps.Now(),
 	}, closeFn, nil
@@ -258,7 +264,7 @@ func loadRoleKeySets(opener SignerOpener, specs roleInitSpecGroups) (map[string]
 }
 
 func runRootRotate(args []string, deps CLIDeps) int {
-	fs := newFlagSet("root rotate", "Rotate keys, thresholds, or Sigsum policy into <N+1>.root.json.", deps.Stderr)
+	fs := newFlagSet("root rotate", "Rotate keys, thresholds, Sigsum policy, or environment into <N+1>.root.json.", deps.Stderr)
 	repoDir := fs.String("repo", "", "path to the TUF repository directory")
 	var addSpecs, removeSpecs, thresholdSpecs, signSpecs stringSliceFlag
 	fs.Var(&addSpecs, "add-key", "add key as <role>:<key-spec> (repeatable)")
@@ -268,14 +274,15 @@ func runRootRotate(args []string, deps CLIDeps) int {
 	sigsumMode := fs.String("sigsum-mode", "", "updated Sigsum proof mode (required or warn)")
 	sigsumPolicyFile := fs.String("sigsum-policy", "", "updated Sigsum policy file")
 	sigsumSubmitKeyFile := fs.String("sigsum-submit-key", "", "updated Sigsum submitter public keys file")
-	fs.Var(&signSpecs, "sign-key", "key spec to sign the new root immediately (repeatable)")
+	environment := fs.String("environment", "", "updated environment (production, staging or dev; empty keeps the current one); a marked root can only be tightened")
+	fs.Var(&signSpecs, "sign-key", "key spec to sign the new root immediately (repeatable; file:<pem> only when the new root is marked dev or staging)")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
 	if strings.TrimSpace(*repoDir) == "" {
 		return failUsage(deps.Stderr, "--repo is required")
 	}
-	opts, closeSigners, err := buildRootRotateOptions(deps, *repoDir, addSpecs, removeSpecs, thresholdSpecs, *expiresDays, *sigsumMode, *sigsumPolicyFile, *sigsumSubmitKeyFile, signSpecs)
+	opts, closeSigners, err := buildRootRotateOptions(deps, *repoDir, addSpecs, removeSpecs, thresholdSpecs, *expiresDays, *sigsumMode, *sigsumPolicyFile, *sigsumSubmitKeyFile, *environment, signSpecs)
 	if err != nil {
 		return failCommand(deps.Stderr, err)
 	}
@@ -293,7 +300,7 @@ func buildRootRotateOptions(
 	repoDir string,
 	addSpecs, removeSpecs, thresholdSpecs []string,
 	expiresDays int,
-	sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile string,
+	sigsumMode, sigsumPolicyFile, sigsumSubmitKeyFile, environment string,
 	signSpecs []string,
 ) (RootRotateOptions, func(), error) {
 	noop := func() {}
@@ -325,6 +332,7 @@ func buildRootRotateOptions(
 		ExpiresDays: expiresDays,
 		SigsumMode:  modeOverride,
 		Sigsum:      sigsumCfg,
+		Environment: releasetrust.RootEnvironment(environment),
 		Signers:     signers,
 		Now:         deps.Now(),
 	}, closeFn, nil
@@ -343,7 +351,7 @@ func runRootRevoke(args []string, deps CLIDeps) int {
 	keyID := fs.String("key-id", "", "TUF key ID to revoke from --role")
 	expiresDays := fs.Int("expires-days", 0, "override expiry in days (defaults to 30 for revocations, 365 for root key revocation)")
 	var signSpecs stringSliceFlag
-	fs.Var(&signSpecs, "sign-key", "root key spec to sign immediately (repeatable)")
+	fs.Var(&signSpecs, "sign-key", "root key spec to sign immediately (repeatable; file:<pem> only when the root is marked dev or staging)")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
@@ -444,7 +452,7 @@ func revokeManifestDigest(deps CLIDeps, repoDir, digestStr, version string, sequ
 }
 
 func runAddReleaseCommand(ctx context.Context, args []string, deps CLIDeps) int {
-	fs := newFlagSet("add-release", "Add a release manifest as a TUF target, submit its checksum to Sigsum, and optionally sign targets with a hardware token.", deps.Stderr)
+	fs := newFlagSet("add-release", "Add a release manifest as a TUF target, submit its checksum to Sigsum, and optionally sign targets.", deps.Stderr)
 	repoDir := fs.String("repo", "", "path to the TUF repository directory")
 	manifestPath := fs.String("manifest", "", "path to the release manifest JSON file")
 	sigsumKeyPath := fs.String("sigsum-submit-key", "", "path to the Sigsum Ed25519 submitter private key")
@@ -452,7 +460,7 @@ func runAddReleaseCommand(ctx context.Context, args []string, deps CLIDeps) int 
 	sigsumPolicyFile := fs.String("sigsum-policy", "", "optional Sigsum policy file override")
 	expiresDays := fs.Int("expires-days", DefaultTargetsExpiryDays, "days until targets metadata expires")
 	var signSpecs stringSliceFlag
-	fs.Var(&signSpecs, "sign-key", "hardware key spec (piv:...) to sign targets immediately (repeatable)")
+	fs.Var(&signSpecs, "sign-key", "key spec to sign targets immediately (repeatable: piv:..., or file:<pem> when the root is marked dev or staging)")
 	if code, done := parseFlags(fs, args); done {
 		return code
 	}
@@ -520,7 +528,7 @@ func runSignCommand(args []string, deps CLIDeps) int {
 	role := args[0]
 	fs := newFlagSet("sign "+role, "Sign "+role+" metadata.", deps.Stderr)
 	repoDir := fs.String("repo", "", "path to the TUF repository directory")
-	keySpec := fs.String("key", "", "signing key spec (piv:... required for targets; file:... allowed for online roles)")
+	keySpec := fs.String("key", "", "signing key spec (piv:...; file:<pem> only when the root is marked dev or staging)")
 	expiresDays := fs.Int("expires-days", 0, "override expiry in days (used for snapshot and timestamp)")
 	if code, done := parseFlags(fs, args[1:]); done {
 		return code
@@ -566,7 +574,7 @@ func runHoldCommand(args []string, deps CLIDeps) int {
 	repoDir := fs.String("repo", "", "path to the TUF repository directory")
 	digestStr := fs.String("digest", "", "manifest digest to hold (sha256:...)")
 	reason := fs.String("reason", "", "reason for holding the release during soak")
-	keySpec := fs.String("key", "", "single root or targets key spec")
+	keySpec := fs.String("key", "", "single root or targets key spec (piv:...; file:<pem> only when the root is marked dev or staging)")
 	expiresDays := fs.Int("expires-days", DefaultHoldExpiryDays, "days until the hold expires")
 	if code, done := parseFlags(fs, args); done {
 		return code
