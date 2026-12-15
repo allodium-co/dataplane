@@ -175,7 +175,7 @@ func (s *K8sReleaseStore) updateSpecAndRefreshRV(ctx context.Context, name strin
 }
 
 func preserveFirstVerifiedAt(existing, desired ReleaseStatus) string {
-	if existing.FirstVerifiedAt == "" {
+	if existing.FirstVerifiedAt == "" || verifiedUnderAnotherPinnedRoot(existing, desired.PinnedRootFingerprint) {
 		return desired.FirstVerifiedAt
 	}
 	if desired.FirstVerifiedAt == "" || existing.Digest == desired.Digest {

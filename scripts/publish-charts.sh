@@ -37,7 +37,7 @@
 #                 The release passes the digest it just pushed for this tag.
 #                 Set but empty keeps the chart's empty default, which offers no
 #                 marimo: for local charts built without the image.
-#                 make push-local-charts passes a kind-loaded build here.
+#                 make push-local-charts passes a local build here.
 #   QUERY_LOG_IMAGE
 #                 the query-log image as repository@sha256:<64 hex>, written
 #                 into allodium-dataplane-postgres's setup.image (its setup Job

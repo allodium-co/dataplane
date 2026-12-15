@@ -81,6 +81,12 @@ module "data_plane" {
   updater_feed_url              = var.updater_feed_url
   updater_feed_cidrs            = var.updater_feed_cidrs
   updater_poll_interval         = var.updater_poll_interval
+  updater_channel               = var.updater_channel
+  updater_ring                  = var.updater_ring
+  updater_security_soak         = var.updater_security_soak
+  updater_feature_soak          = var.updater_feature_soak
+  updater_approval_soak         = var.updater_approval_soak
+  updater_image_registry        = var.updater_image_registry
   updater_extra_allowed_digests = var.updater_extra_allowed_digests
 
   control_plane_endpoint = var.control_plane_endpoint

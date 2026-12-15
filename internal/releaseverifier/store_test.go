@@ -603,6 +603,24 @@ func TestPreserveFirstVerifiedAt(t *testing.T) {
 			want:     "2026-12-01T00:00:00Z",
 		},
 		{
+			name:     "same digest under another pinned root uses desired",
+			existing: ReleaseStatus{Digest: "sha256:a", PinnedRootFingerprint: "sha256:root-a", FirstVerifiedAt: "2026-12-01T00:00:00Z"},
+			desired:  ReleaseStatus{Digest: "sha256:a", PinnedRootFingerprint: "sha256:root-b", FirstVerifiedAt: "2026-12-13T00:00:00Z"},
+			want:     "2026-12-13T00:00:00Z",
+		},
+		{
+			name:     "refusal under another pinned root drops existing",
+			existing: ReleaseStatus{Digest: "sha256:a", PinnedRootFingerprint: "sha256:root-a", FirstVerifiedAt: "2026-12-01T00:00:00Z"},
+			desired:  ReleaseStatus{Digest: "sha256:a", PinnedRootFingerprint: "sha256:root-b"},
+			want:     "",
+		},
+		{
+			name:     "same digest without a recorded pinned root keeps existing",
+			existing: ReleaseStatus{Digest: "sha256:a", FirstVerifiedAt: "2026-12-01T00:00:00Z"},
+			desired:  ReleaseStatus{Digest: "sha256:a", PinnedRootFingerprint: "sha256:root-b", FirstVerifiedAt: "2026-12-13T00:00:00Z"},
+			want:     "2026-12-01T00:00:00Z",
+		},
+		{
 			name:     "new digest uses desired",
 			existing: ReleaseStatus{Digest: "sha256:a", FirstVerifiedAt: "2026-12-01T00:00:00Z"},
 			desired:  ReleaseStatus{Digest: "sha256:b", FirstVerifiedAt: "2026-12-13T00:00:00Z"},

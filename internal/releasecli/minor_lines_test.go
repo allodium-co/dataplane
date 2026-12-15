@@ -35,6 +35,7 @@ func initMinorLineFixture(t *testing.T) *stagingFixture {
 		TimestampKeys:      []*metadata.Key{tsKey},
 		TimestampThreshold: 1,
 		Sigsum:             &sigsumCfg,
+		Environment:        releasetrust.RootEnvironmentStaging,
 		Signers:            rootSigners,
 		Now:                f.now,
 	})
@@ -166,7 +167,7 @@ func commitReleaseBypassingSecurityCheck(t *testing.T, f *stagingFixture, raw []
 		t.Fatalf("storeReleaseTarget: %v", err)
 	}
 	targSigners := openSignersFromSpecs(t, f.opener, f.targSpecs[:2])
-	if _, err := finalizeAndWriteTargets(f.repoDir, &root.Signed, targets, target, manifest, targSigners); err != nil {
+	if _, err := finalizeAndWriteTargets(f.repoDir, selfDescribedRoot(&root.Signed), targets, target, manifest, targSigners); err != nil {
 		t.Fatalf("finalizeAndWriteTargets: %v", err)
 	}
 	signMinorLineOnlineRoles(t, f)

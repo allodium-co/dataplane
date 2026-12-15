@@ -5,7 +5,8 @@
 # namespaces tenant-<TENANT>-storage and tenant-<TENANT>-compute.
 #
 # Usage: scripts/tenant-tf.sh apply|destroy
-#   Called by make up-tenant and make down-tenant.
+#   Called by scripts/up-tenant.sh and make down-tenant, and by the
+#   controlplane repo's verify-lockdown for its own throwaway cluster.
 #
 # Required env:
 #   TENANT          tenant name: a-z, 0-9 and '-', at most 48 characters
@@ -28,13 +29,19 @@
 #                        lakehouse-admins). The customer's own input: the
 #                        issued tfvars never carries it.
 #   KUBE_CONTEXT         kubeconfig context (default kind-allodium)
-#   AGENT_IMAGE          agent image as repository:tag (default: published)
-#   SPARK_IMAGE          Spark Connect image as repository:tag (default: published)
-#   QUERY_LOG_IMAGE      query-log image as repository:tag (default: published),
-#                        for the query-log service and Postgres's setup Jobs
-#   KIND_NODE            kind node container (e.g. allodium-control-plane). When
-#                        set, apply first checks that every localhost/ image
-#                        above is in that node's image store.
+#   AGENT_IMAGE SPARK_IMAGE QUERY_LOG_IMAGE ISSUER_IMAGE   the agent, Spark
+#                        Connect, query-log and issuer images, each as
+#                        repository@sha256:<digest> or repository:tag (default:
+#                        published)
+#   UPDATER_IMAGE        release-verifier image, the same. The module takes it
+#                        only by digest, so a tag needs KIND_NODE. Unset, with
+#                        a localhost/allodium-agent:<tag> agent and KIND_NODE,
+#                        it is the verifier built at that tag, which is built
+#                        and loaded if the node lacks it.
+#   KIND_NODE            kind node container (e.g. allodium-control-plane), for
+#                        images loaded into it as localhost/<name>:<tag>: apply
+#                        first checks that every such image above is in that
+#                        node's image store. Images named by digest need none.
 #   OBJECT_STORE_CIDRS   space- or comma-separated (default: S3_ENDPOINT's host, resolved here)
 #   API_SERVER_CIDRS     space- or comma-separated (default: the kubernetes Endpoints)
 #   CONTROLPLANE_DIR     controlplane checkout (default: ../controlplane)
@@ -125,9 +132,13 @@ tfvar() {
   sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*\$/\1/p" "$tfvars" | tail -n 1
 }
 
-# image_var <variable> <repository[:tag]>
+# image_var <variable> <repository[:tag] or repository@sha256:digest>
 image_var() {
   local repo="$2" tag=""
+  if [[ "$2" == *@sha256:* ]]; then
+    printf '%s={repository="%s",digest="%s"}' "$1" "${2%@*}" "${2##*@}"
+    return
+  fi
   if [[ "${2##*/}" == *:* ]]; then
     repo="${2%:*}"
     tag="${2##*:}"
@@ -200,11 +211,11 @@ if [ "$action" = apply ]; then
   TF_VAR_tool_gateway_ca_bundle="$(cat "$mkcert_root")"
   export TF_VAR_tool_gateway_ca_bundle
 
-  # Locally built images are never pulled, so one missing from the kind node
-  # would only surface as a rollout timing out on ErrImageNeverPull. This asks
-  # the node, not the host podman store: recreating the cluster wipes the
-  # node's images while the host's survive. Published images are pulled and
-  # not checked.
+  # An image loaded into the node as localhost/<name>:<tag> is in no registry,
+  # so one missing from the node would only surface as a rollout timing out on
+  # an image pull. This asks the node, not the host podman store: recreating the
+  # cluster wipes the node's images while the host's survive. Images named any
+  # other way are not checked.
   if [ -n "${KIND_NODE:-}" ]; then
     node_images="$(podman exec "$KIND_NODE" crictl images </dev/null 2>/dev/null)" \
       || die "cannot list the images in kind node $KIND_NODE: is the cluster running? (make cluster in the controlplane repo)"
@@ -218,7 +229,7 @@ if [ "$action" = apply ]; then
       # Repository and tag must both match: a name match alone would accept
       # another commit's build.
       awk -v r="$repo" -v t="$tag" '$1 == r && $2 == t { f = 1 } END { exit !f }' <<<"$node_images" \
-        || die "$image is not in the image store of kind node $KIND_NODE: run make build-dataplane-images in the checkout whose tag it is, or pass the IMAGE_TAG that was built"
+        || die "$image is not in the image store of kind node $KIND_NODE: load it there with kind load image-archive"
     done
 
     if [ -z "${UPDATER_IMAGE:-}" ] && [[ "${AGENT_IMAGE:-}" == localhost/allodium-agent:* ]]; then
@@ -247,11 +258,11 @@ if [ "$action" = apply ]; then
         || die "cannot list images in kind node $KIND_NODE"
       updater_digest="$(awk 'NR > 1 { print $3 }' <<<"$updater_listing")"
       [ -n "$updater_digest" ] \
-        || die "$UPDATER_IMAGE is not in the image store of kind node $KIND_NODE: run make build-dataplane-images in the checkout whose tag it is, or pass the IMAGE_TAG that was built"
+        || die "$UPDATER_IMAGE is not in the image store of kind node $KIND_NODE: load it there with kind load image-archive"
       if ! podman exec "$KIND_NODE" crictl inspecti "${UPDATER_IMAGE%:*}@$updater_digest" </dev/null >/dev/null 2>&1; then
         podman exec "$KIND_NODE" ctr -n k8s.io images tag --force "$UPDATER_IMAGE" "${UPDATER_IMAGE%:*}@$updater_digest" </dev/null >/dev/null
       fi
-      UPDATER_IMAGE="$(bash "$REPO_ROOT/scripts/kind-image-digest.sh" "$KIND_NODE" "$UPDATER_IMAGE")"
+      UPDATER_IMAGE="${UPDATER_IMAGE%:*}@$updater_digest"
     fi
   fi
 fi

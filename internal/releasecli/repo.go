@@ -41,6 +41,7 @@ type RootInitOptions struct {
 	TimestampThreshold int
 	ExpiresDays        int
 	Sigsum             *SigsumRootConfig
+	Environment        releasetrust.RootEnvironment
 	Signers            []Signer
 	Now                time.Time
 }
@@ -61,6 +62,7 @@ type RootRotateOptions struct {
 	ExpiresDays int
 	SigsumMode  releasetrust.LogProofMode
 	Sigsum      *SigsumRootConfig
+	Environment releasetrust.RootEnvironment
 	Signers     []Signer
 	Now         time.Time
 }
@@ -148,11 +150,11 @@ func InitRoot(opts RootInitOptions) (RootInitResult, error) {
 	if err != nil {
 		return RootInitResult{}, err
 	}
-	if err := ensureRepoDirs(opts.RepoDir); err != nil {
-		return RootInitResult{}, err
-	}
 	res, err := signAndWriteRoot(opts.RepoDir, root, nil, opts.Signers)
 	if err != nil {
+		return RootInitResult{}, err
+	}
+	if err := ensureRepoDirs(opts.RepoDir); err != nil {
 		return RootInitResult{}, err
 	}
 	if err := writeInitialRevocations(opts.RepoDir, &root.Signed, opts.Signers, resolveNow(opts.Now)); err != nil {
@@ -168,7 +170,7 @@ func writeInitialRevocations(repoDir string, root *metadata.RootType, signers []
 		Expires: now.AddDate(0, 0, DefaultRevocationExpiryDays).Format(time.RFC3339),
 		Revoked: []release.Revocation{},
 	}
-	_, err := signAndWriteRevocations(repoDir, rl, root, signers)
+	_, err := signAndWriteRevocations(repoDir, rl, selfDescribedRoot(root), signers)
 	return err
 }
 
@@ -185,6 +187,9 @@ func buildInitialRoot(opts RootInitOptions) (*metadata.Metadata[metadata.RootTyp
 		return nil, err
 	}
 	if err := checkDistinctRoleKeys(root.Signed); err != nil {
+		return nil, err
+	}
+	if err := applyInitialEnvironment(&root.Signed, opts.Environment); err != nil {
 		return nil, err
 	}
 	if opts.Sigsum != nil {
@@ -260,6 +265,9 @@ func prepareRotatedRoot(prev *metadata.Metadata[metadata.RootType], opts RootRot
 	if err := validateRotatedRoot(next, opts.Sigsum, opts.SigsumMode); err != nil {
 		return nil, err
 	}
+	if err := applyRotatedEnvironment(&next.Signed, opts.Environment); err != nil {
+		return nil, err
+	}
 	return next, nil
 }
 
@@ -294,8 +302,47 @@ func applyRotatedSigsumConfig(root *metadata.RootType, sigsum *SigsumRootConfig,
 	return SetRootSigsumConfig(root, existing)
 }
 
+func applyInitialEnvironment(root *metadata.RootType, env releasetrust.RootEnvironment) error {
+	if env == "" {
+		env = releasetrust.RootEnvironmentProduction
+	}
+	return setRootEnvironment(root, env)
+}
+
+func applyRotatedEnvironment(root *metadata.RootType, env releasetrust.RootEnvironment) error {
+	if env == "" {
+		return nil
+	}
+	if err := checkEnvironmentNotLoosened(root, env); err != nil {
+		return err
+	}
+	return setRootEnvironment(root, env)
+}
+
+func checkEnvironmentNotLoosened(prev *metadata.RootType, next releasetrust.RootEnvironment) error {
+	if !releasetrust.HasRootEnvironmentMarker(prev) {
+		return nil
+	}
+	if current := releasetrust.RootEnvironmentOf(prev); next.LooserThan(current) {
+		return fmt.Errorf("%w: refusing to change a %s root to %s", ErrEnvironmentLoosened, current, next)
+	}
+	return nil
+}
+
+func setRootEnvironment(root *metadata.RootType, env releasetrust.RootEnvironment) error {
+	known, err := releasetrust.ParseRootEnvironment(string(env))
+	if err != nil {
+		return err
+	}
+	if root.UnrecognizedFields == nil {
+		root.UnrecognizedFields = make(map[string]any)
+	}
+	root.UnrecognizedFields[releasetrust.RootEnvironmentExtensionKey] = string(known)
+	return nil
+}
+
 func RefreshRevocations(repoDir string, expiresDays int, signers []Signer, now time.Time) (RevokeReleaseResult, error) {
-	root, err := loadLatestRoot(repoDir)
+	root, err := loadSigningRoot(repoDir)
 	if err != nil {
 		return RevokeReleaseResult{}, err
 	}
@@ -317,11 +364,11 @@ func RefreshRevocations(repoDir string, expiresDays int, signers []Signer, now t
 	if _, err := validateNextRevocationList(rl, prev, hasPrev); err != nil {
 		return RevokeReleaseResult{}, err
 	}
-	return signAndWriteRevocations(repoDir, rl, &root.Signed, signers)
+	return signAndWriteRevocations(repoDir, rl, root, signers)
 }
 
 func RevokeRelease(opts RevokeReleaseOptions) (RevokeReleaseResult, error) {
-	root, err := loadLatestRoot(opts.RepoDir)
+	root, err := loadSigningRoot(opts.RepoDir)
 	if err != nil {
 		return RevokeReleaseResult{}, err
 	}
@@ -329,7 +376,7 @@ func RevokeRelease(opts RevokeReleaseOptions) (RevokeReleaseResult, error) {
 	if err != nil {
 		return RevokeReleaseResult{}, err
 	}
-	return signAndWriteRevocations(opts.RepoDir, rl, &root.Signed, opts.Signers)
+	return signAndWriteRevocations(opts.RepoDir, rl, root, opts.Signers)
 }
 
 func buildNextRevocationList(opts RevokeReleaseOptions) (release.RevocationList, error) {
@@ -377,7 +424,7 @@ func validateNextRevocationList(rl release.RevocationList, prev RevocationEnvelo
 	return rl, nil
 }
 
-func signAndWriteRevocations(repoDir string, rl release.RevocationList, root *metadata.RootType, signers []Signer) (RevokeReleaseResult, error) {
+func signAndWriteRevocations(repoDir string, rl release.RevocationList, root signingRoot, signers []Signer) (RevokeReleaseResult, error) {
 	env := RevocationEnvelope{Signed: rl}
 	for _, s := range signers {
 		if err := signRevocationWith(&env, root, s); err != nil {
@@ -397,24 +444,21 @@ func signAndWriteRevocations(repoDir string, rl release.RevocationList, root *me
 }
 
 func AddRelease(ctx context.Context, opts AddReleaseOptions) (AddReleaseResult, error) {
-	root, err := loadLatestRoot(opts.RepoDir)
+	root, err := loadSigningRoot(opts.RepoDir)
 	if err != nil {
 		return AddReleaseResult{}, err
 	}
-	if err := validateTargetSigners(&root.Signed, opts.Signers); err != nil {
+	if err := validateTargetSigners(root, opts.Signers); err != nil {
 		return AddReleaseResult{}, err
 	}
-	target, manifest, targets, err := prepareReleaseTargets(ctx, &root.Signed, opts)
+	target, manifest, targets, err := prepareReleaseTargets(ctx, root.RootType, opts)
 	if err != nil {
 		return AddReleaseResult{}, err
 	}
-	return finalizeAndWriteTargets(opts.RepoDir, &root.Signed, targets, target, manifest, opts.Signers)
+	return finalizeAndWriteTargets(opts.RepoDir, root, targets, target, manifest, opts.Signers)
 }
 
-func validateTargetSigners(root *metadata.RootType, signers []Signer) error {
-	if err := requireHardwareSigners(signers); err != nil {
-		return err
-	}
+func validateTargetSigners(root signingRoot, signers []Signer) error {
 	for _, s := range signers {
 		if err := checkKeyAuthorized(root, metadata.TARGETS, s); err != nil {
 			return err
@@ -464,7 +508,7 @@ func storeReleaseTarget(repoDir string, target release.Target, rawManifest []byt
 	return writeReleaseArtifacts(repoDir, target, rawManifest, proofPath, proofBytes)
 }
 
-func finalizeAndWriteTargets(repoDir string, root *metadata.RootType, targets *metadata.Metadata[metadata.TargetsType], target release.Target, manifest release.Manifest, signers []Signer) (AddReleaseResult, error) {
+func finalizeAndWriteTargets(repoDir string, root signingRoot, targets *metadata.Metadata[metadata.TargetsType], target release.Target, manifest release.Manifest, signers []Signer) (AddReleaseResult, error) {
 	tufTarget, err := toMetadataTargetFiles(target)
 	if err != nil {
 		return AddReleaseResult{}, err
@@ -527,18 +571,11 @@ func SignHold(opts HoldOptions) (HoldResult, error) {
 }
 
 func authorizeHoldSigner(repoDir string, s Signer) (string, error) {
-	root, err := loadLatestRoot(repoDir)
+	root, err := loadSigningRoot(repoDir)
 	if err != nil {
 		return "", err
 	}
-	keyID, err := s.KeyID()
-	if err != nil {
-		return "", err
-	}
-	if !slices.Contains(holdAllowedKeyIDs(&root.Signed), keyID) {
-		return "", fmt.Errorf("%w: key %s is neither a root nor targets key", ErrUnauthorizedKey, keyID)
-	}
-	return keyID, nil
+	return authorizeSigner(root, s, holdAllowedKeyIDs(root.RootType), "is neither a root nor targets key")
 }
 
 func buildValidatedHold(opts HoldOptions) (Hold, error) {
@@ -606,10 +643,7 @@ func signRootRole(opts SignRoleOptions) (SignRoleResult, error) {
 }
 
 func signTargetsRole(opts SignRoleOptions) (SignRoleResult, error) {
-	if !opts.Signer.Hardware() {
-		return SignRoleResult{}, ErrHardwareSignerRequired
-	}
-	root, err := loadLatestRoot(opts.RepoDir)
+	root, err := loadSigningRoot(opts.RepoDir)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
@@ -617,7 +651,7 @@ func signTargetsRole(opts SignRoleOptions) (SignRoleResult, error) {
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	if err := signTargetsWith(targets, &root.Signed, opts.Signer); err != nil {
+	if err := signTargetsWith(targets, root, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
 	path, _, err := writeVersionedMetadata(opts.RepoDir, metadata.TARGETS, targets.Signed.Version, targets)
@@ -631,23 +665,23 @@ func signTargetsRole(opts SignRoleOptions) (SignRoleResult, error) {
 		Path:       path,
 		KeyID:      keyID,
 		Signatures: len(targets.Signatures),
-		Threshold:  root.Signed.Roles[metadata.TARGETS].Threshold,
+		Threshold:  root.Roles[metadata.TARGETS].Threshold,
 	}, nil
 }
 
 func signSnapshotRole(opts SignRoleOptions) (SignRoleResult, error) {
-	root, err := loadLatestRoot(opts.RepoDir)
+	root, err := loadSigningRoot(opts.RepoDir)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	if err := checkKeyAuthorized(&root.Signed, metadata.SNAPSHOT, opts.Signer); err != nil {
+	if err := checkKeyAuthorized(root, metadata.SNAPSHOT, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
-	snap, indexBytes, err := prepareNextSnapshot(opts, &root.Signed)
+	snap, indexBytes, err := prepareNextSnapshot(opts, root.RootType)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	return signAndWriteSnapshot(opts, &root.Signed, snap, indexBytes)
+	return signAndWriteSnapshot(opts, root.RootType, snap, indexBytes)
 }
 
 func prepareNextSnapshot(opts SignRoleOptions, root *metadata.RootType) (*metadata.Metadata[metadata.SnapshotType], []byte, error) {
@@ -707,11 +741,11 @@ func metaFilesForBytes(version int64, raw []byte) *metadata.MetaFiles {
 }
 
 func signTimestampRole(opts SignRoleOptions) (SignRoleResult, error) {
-	root, err := loadLatestRoot(opts.RepoDir)
+	root, err := loadSigningRoot(opts.RepoDir)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
-	if err := checkKeyAuthorized(&root.Signed, metadata.TIMESTAMP, opts.Signer); err != nil {
+	if err := checkKeyAuthorized(root, metadata.TIMESTAMP, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
 	snap, snapBytes, err := loadLatestSnapshotWithBytes(opts.RepoDir)
@@ -733,7 +767,7 @@ func signTimestampRole(opts SignRoleOptions) (SignRoleResult, error) {
 		Path:       path,
 		KeyID:      keyID,
 		Signatures: len(ts.Signatures),
-		Threshold:  root.Signed.Roles[metadata.TIMESTAMP].Threshold,
+		Threshold:  root.Roles[metadata.TIMESTAMP].Threshold,
 	}, nil
 }
 
@@ -759,7 +793,7 @@ func writeTimestampMetadata(path string, ts *metadata.Metadata[metadata.Timestam
 }
 
 func signRevocationsRole(opts SignRoleOptions) (SignRoleResult, error) {
-	root, err := loadLatestRoot(opts.RepoDir)
+	root, err := loadSigningRoot(opts.RepoDir)
 	if err != nil {
 		return SignRoleResult{}, err
 	}
@@ -770,7 +804,7 @@ func signRevocationsRole(opts SignRoleOptions) (SignRoleResult, error) {
 	if !hasPrev {
 		return SignRoleResult{}, fmt.Errorf("%w: revocations.json does not exist", ErrInvalidRevocation)
 	}
-	if err := signRevocationWith(&env, &root.Signed, opts.Signer); err != nil {
+	if err := signRevocationWith(&env, root, opts.Signer); err != nil {
 		return SignRoleResult{}, err
 	}
 	path := revocationsPath(opts.RepoDir)
@@ -784,7 +818,7 @@ func signRevocationsRole(opts SignRoleOptions) (SignRoleResult, error) {
 		Path:       path,
 		KeyID:      keyID,
 		Signatures: len(env.Signatures),
-		Threshold:  root.Signed.Roles[metadata.ROOT].Threshold,
+		Threshold:  root.Roles[metadata.ROOT].Threshold,
 	}, nil
 }
 
@@ -932,29 +966,27 @@ func cloneRoot(prev *metadata.Metadata[metadata.RootType]) (*metadata.Metadata[m
 }
 
 func signRootWith(cur, prev *metadata.Metadata[metadata.RootType], s Signer) error {
-	keyID, err := s.KeyID()
-	if err != nil {
-		return err
+	rootKeyIDs := slices.Clone(cur.Signed.Roles[metadata.ROOT].KeyIDs)
+	if prev != nil {
+		if err := checkEnvironmentNotLoosened(&prev.Signed, releasetrust.RootEnvironmentOf(&cur.Signed)); err != nil {
+			return err
+		}
+		rootKeyIDs = append(rootKeyIDs, prev.Signed.Roles[metadata.ROOT].KeyIDs...)
 	}
-	inCur := slices.Contains(cur.Signed.Roles[metadata.ROOT].KeyIDs, keyID)
-	inPrev := prev != nil && slices.Contains(prev.Signed.Roles[metadata.ROOT].KeyIDs, keyID)
-	if !inCur && !inPrev {
-		return fmt.Errorf("%w: key %s is not in root role", ErrUnauthorizedKey, keyID)
+	if _, err := authorizeSigner(selfDescribedRoot(&cur.Signed), s, rootKeyIDs, "is not in root role"); err != nil {
+		return err
 	}
 	return signMetadataWith(cur, s)
 }
 
-func signTargetsWith(targets *metadata.Metadata[metadata.TargetsType], root *metadata.RootType, s Signer) error {
-	if !s.Hardware() {
-		return ErrHardwareSignerRequired
-	}
+func signTargetsWith(targets *metadata.Metadata[metadata.TargetsType], root signingRoot, s Signer) error {
 	if err := checkKeyAuthorized(root, metadata.TARGETS, s); err != nil {
 		return err
 	}
 	return signMetadataWith(targets, s)
 }
 
-func signRevocationWith(env *RevocationEnvelope, root *metadata.RootType, s Signer) error {
+func signRevocationWith(env *RevocationEnvelope, root signingRoot, s Signer) error {
 	if err := checkKeyAuthorized(root, metadata.ROOT, s); err != nil {
 		return err
 	}
@@ -966,16 +998,53 @@ func signRevocationWith(env *RevocationEnvelope, root *metadata.RootType, s Sign
 	return nil
 }
 
-func checkKeyAuthorized(root *metadata.RootType, roleName string, s Signer) error {
+func checkKeyAuthorized(root signingRoot, roleName string, s Signer) error {
+	var roleKeyIDs []string
+	if role := root.Roles[roleName]; role != nil {
+		roleKeyIDs = role.KeyIDs
+	}
+	_, err := authorizeSigner(root, s, roleKeyIDs, "is not authorized for "+roleName)
+	return err
+}
+
+func authorizeSigner(root signingRoot, s Signer, allowedKeyIDs []string, refusal string) (string, error) {
+	if err := requireSignerAllowed(root, s); err != nil {
+		return "", err
+	}
 	keyID, err := s.KeyID()
 	if err != nil {
+		return "", err
+	}
+	if !slices.Contains(allowedKeyIDs, keyID) {
+		return "", fmt.Errorf("%w: key %s %s", ErrUnauthorizedKey, keyID, refusal)
+	}
+	return keyID, nil
+}
+
+func requireSignerAllowed(root signingRoot, s Signer) error {
+	if s.Hardware() {
+		return nil
+	}
+	if err := requireSoftwareKeysAllowed(root.RootType); err != nil {
 		return err
 	}
-	role := root.Roles[roleName]
-	if role == nil || !slices.Contains(role.KeyIDs, keyID) {
-		return fmt.Errorf("%w: key %s is not authorized for %s", ErrUnauthorizedKey, keyID, roleName)
+	if !root.trustedEnvironment.AllowsSoftwareKeys() {
+		return fmt.Errorf("%w: root version %d is marked %s but lacks the root signatures it needs to take effect, so the repository still counts as %s; `allodium-release sign root` adds them",
+			ErrHardwareSignerRequired, root.Version, releasetrust.RootEnvironmentOf(root.RootType), root.trustedEnvironment)
 	}
 	return nil
+}
+
+func requireSoftwareKeysAllowed(root *metadata.RootType) error {
+	env := releasetrust.RootEnvironmentOf(root)
+	if env.AllowsSoftwareKeys() {
+		return nil
+	}
+	if !releasetrust.HasRootEnvironmentMarker(root) {
+		return fmt.Errorf("%w: this root has no %s marker, so it counts as %s; if it is a staging root, `allodium-release root rotate --environment staging` marks it",
+			ErrHardwareSignerRequired, releasetrust.RootEnvironmentExtensionKey, env)
+	}
+	return fmt.Errorf("%w: this root's environment is %s", ErrHardwareSignerRequired, env)
 }
 
 func signMetadataWith[T metadata.Roles](meta *metadata.Metadata[T], s Signer) error {
@@ -1000,15 +1069,6 @@ func deduplicateSignatures(sigs []metadata.Signature, latest metadata.Signature)
 		out = append(out, s)
 	}
 	return append(out, latest)
-}
-
-func requireHardwareSigners(signers []Signer) error {
-	for _, s := range signers {
-		if !s.Hardware() {
-			return ErrHardwareSignerRequired
-		}
-	}
-	return nil
 }
 
 func wrapAndValidateRelease(raw []byte) (release.Target, release.Manifest, error) {

@@ -135,7 +135,8 @@ deploy produces or needs a running node to show:
 - the cluster scripts and the Makefile's cluster targets — `up-tenant`,
   `verify-*`, `build-dataplane-images`, `prune-dataplane-images`, and the
   scripts they run (`scripts/tenant-tf.sh`, `scripts/verify-*.sh`,
-  `scripts/prune-dataplane-images.sh`, `scripts/kind-image-digest.sh`,
+  `scripts/prune-dataplane-images.sh`, `scripts/up-tenant.sh`,
+  `scripts/dev-release.sh`, `scripts/local-images.sh`,
   `scripts/local-chart-registry.sh`, `scripts/local-dataplane-cert.sh`): they
   can only be shown working by running them on the stack;
 - anything that crosses planes — behaviour only the real control plane, its
@@ -235,13 +236,14 @@ cluster first, so the lock is held only for commands you've already written:
   build-dataplane-images`, which prints the tag it built (the worktree's short
   SHA, `-dirty` with uncommitted changes). Images are tagged with their commit
   and change nothing until `make up-tenant` points a tenant at them, so the
-  build and `kind load` belong here, not under the lock. Build even when the
-  agent and Spark code didn't change: `up-tenant` deploys the checkout's tag
-  and refuses one the kind node doesn't have;
+  build, its push to the local registry and its pull onto the kind nodes
+  belong here, not under the lock. Build even when the agent and Spark code
+  didn't change: `up-tenant` deploys the checkout's tag, by digest, and
+  refuses one the local registry doesn't have;
 - the images of every checkout a journey deploys from: a journey that installs
   a tenant (`e2e-provisioning`) runs `make up-tenant` in the dataplane
   checkout its `DATAPLANE_REF` names, which deploys that checkout's tag and
-  stops if the node doesn't have it, so run `make build-dataplane-images`
+  stops if the registry doesn't have it, so run `make build-dataplane-images`
   there too;
 - `main`'s images too, from `main`'s checkout or a worktree on `origin/main`,
   only when `main` has changed the code under test since the stack's build and
@@ -263,9 +265,15 @@ kubectl --context kind-allodium -n tenant-<t>-compute get deploy/agent -o jsonpa
 ```
 
 The last command prints the restore target: the agent image the tenant runs,
-then the Spark Connect image it spawns clusters from. Record both **now**, not
-in **c**: another holder may have switched them since, and a ref a workload
-uses is one `make prune-dataplane-images` never removes.
+then the Spark Connect image it spawns clusters from, both as
+`charts.localhost:5001/allodium/images/<name>@sha256:<digest>` refs. Record
+both **now**, not in **c**: another holder may have switched them since, and a
+ref a workload uses is one `make prune-dataplane-images` never removes. A
+digest names no commit: ConfigMap `dev-release` in `tenant-<t>-updater` holds
+the digest ref of every image, and the tag (`sourceTag`) and commit
+(`sourceCommit`) the agent was built from. Either is empty when that is not
+known, for example after `AGENT_IMAGE=<ref>`; it says nothing about an agent
+whose ref is not the one in its `images`.
 
 `acquire` polls with `sleep`, which an agent harness may block in the
 foreground. When the lock may be held, run it as a background command and
@@ -319,7 +327,10 @@ Then, in this order and nothing else:
 2. **Deploy the branch** from its worktree: `make up-tenant TENANT=<t>
    TFVARS=<path>`. It deploys the worktree's charts with the tag
    `make build-dataplane-images` built there in **c**; pass `IMAGE_TAG=<tag>`
-   to deploy a build from another checkout. No build here.
+   to deploy a build from another checkout. No build here. It also publishes
+   both as a signed dev release and fails unless the tenant's release verifier
+   reports it verified and available (`docs/RELEASE-SIGNING.md`, *Dev
+   releases*).
 3. **After.** Run the check. Save its output, and the agent's and gateway's
    logs from the run, to files.
 4. **Restore.** Delete every fixture you created, then put back exactly the
@@ -330,8 +341,10 @@ Then, in this order and nothing else:
      AGENT_IMAGE=<recorded agent image> SPARK_IMAGE=<recorded Spark image>
    ```
 
-   No rebuild: the recorded refs are still in the kind node, since nothing
-   prunes a ref a workload uses. Restore what you found even when you
+   No rebuild: the recorded refs are still in the registry and on the kind
+   node, since nothing prunes a ref a workload uses. `MARIMO_IMAGE=` (empty)
+   and a `localhost/<name>:<tag>` that is still in the host podman store work
+   too. Restore what you found even when you
    switched to a newer `main` for **1**: moving the stack's images is a
    decision for whoever runs `make up-tenant` on purpose, not a side effect of
    a proof.
@@ -343,9 +356,10 @@ make -C "$ALLODIUM_ROOT/controlplane" podman-reclaim
 ~/.claude/allodium/stack-lock release "dataplane <branch> <ids>"
 ```
 
-`make prune-dataplane-images` removes old `localhost/allodium-agent`,
-`localhost/spark-connect` and `localhost/allodium-marimo` images, tags and
-digest names, in the kind node and on the host. It keeps every image a
+`make prune-dataplane-images` removes old data-plane images, tags and digest
+names, in the kind node, on the host and in the local registry. Never run it
+while a build or push runs, in any checkout: its registry garbage collect can
+delete the layers of an unfinished push. It keeps every image a
 workload uses, including the Spark image an agent's `SPARK_IMAGE` and the tool
 images its `TOOL_CATALOG` name before anything runs them, `latest`, and the HEAD of
 every worktree of this repo, so another agent's build that is waiting to be

@@ -657,6 +657,11 @@ resource "kubernetes_deployment" "updater" {
           }
 
           env {
+            name  = "VERIFIER_IMAGE_REGISTRY"
+            value = var.updater_image_registry
+          }
+
+          env {
             name  = "VERIFIER_RUNNING_VERSION"
             value = var.chart_version
           }

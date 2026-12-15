@@ -1022,12 +1022,29 @@ func TestVerifier_ErrorPathsAndHelpers(t *testing.T) {
 		t.Errorf("parseMatchingFirstVerifiedAt valid = (%v, %v), want (%v, true)", gotTS, ok, now)
 	}
 	var seeded releasetrust.State
-	seedFromStoredReleases(&seeded, release.ChannelStable, []Release{
+	seedFromStoredReleases(&seeded, release.ChannelStable, "sha256:root-b", []Release{
 		{Spec: ReleaseSpec{Channel: "beta"}, Status: ReleaseStatus{Verified: true, Digest: "sha256:1", Sequence: 99}},
 		{Spec: ReleaseSpec{Channel: "stable"}, Status: ReleaseStatus{Verified: true, Digest: "sha256:2", Sequence: 5}},
 	})
 	if seeded.LastSeenSequence != 5 {
 		t.Errorf("seeded sequence = %d, want 5 (filtered by channel)", seeded.LastSeenSequence)
+	}
+	for _, tc := range []struct {
+		name         string
+		status       ReleaseStatus
+		wantSequence int64
+	}{
+		{name: "another pinned root", status: ReleaseStatus{PinnedRootFingerprint: "sha256:root-a"}, wantSequence: 0},
+		{name: "same pinned root", status: ReleaseStatus{PinnedRootFingerprint: "sha256:root-b"}, wantSequence: 7},
+		{name: "same pinned root after the feed rotated its root", status: ReleaseStatus{PinnedRootFingerprint: "sha256:root-b", RootFingerprint: "sha256:root-b-v2"}, wantSequence: 7},
+		{name: "no recorded pinned root", status: ReleaseStatus{RootFingerprint: "sha256:root-a"}, wantSequence: 7},
+	} {
+		tc.status.Verified, tc.status.Digest, tc.status.Sequence = true, "sha256:1", 7
+		var state releasetrust.State
+		seedFromStoredReleases(&state, release.ChannelStable, "sha256:root-b", []Release{{Spec: ReleaseSpec{Channel: "stable"}, Status: tc.status}})
+		if state.LastSeenSequence != tc.wantSequence {
+			t.Errorf("%s: seeded sequence = %d, want %d", tc.name, state.LastSeenSequence, tc.wantSequence)
+		}
 	}
 	if r, ok := releasetrust.ReasonOf(wrapChartRefusal(errors.New("bad template"))); !ok || r != releasetrust.ReasonInvalidManifest {
 		t.Errorf("wrapChartRefusal(template) = %s, want invalid_manifest", r)

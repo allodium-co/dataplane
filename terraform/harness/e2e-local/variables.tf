@@ -115,34 +115,36 @@ variable "updater_namespace" {
 # Images (empty = the images published with chart_version) -------------------
 
 variable "agent_image" {
-  description = "Agent image override, e.g. { repository = \"localhost/allodium-agent\", tag = \"latest\" } for a kind-loaded build. Empty fields keep the published image."
+  description = "Agent image override, by digest or by tag, e.g. { repository = \"charts.localhost:5001/allodium/images/allodium-agent\", digest = \"sha256:<64 hex>\" } for a local build. Empty fields keep the published image."
   type = object({
     repository = optional(string, "")
     tag        = optional(string, "")
+    digest     = optional(string, "")
   })
   default  = {}
   nullable = false
 }
 
 variable "spark_image" {
-  description = "Spark Connect image override, e.g. { repository = \"localhost/spark-connect\", tag = \"4.0.0\" } for a kind-loaded build. Empty fields keep the published image."
+  description = "Spark Connect image override, by digest or by tag, e.g. { repository = \"charts.localhost:5001/allodium/images/spark-connect\", digest = \"sha256:<64 hex>\" } for a local build. Empty fields keep the published image."
   type = object({
     repository = optional(string, "")
     tag        = optional(string, "")
+    digest     = optional(string, "")
   })
   default  = {}
   nullable = false
 }
 
 variable "query_log_image" {
-  description = "Query-log image override as one full reference, e.g. \"localhost/allodium-query-log:<tag>\" for a kind-loaded build. Empty keeps the published image."
+  description = "Query-log image override as one full reference, e.g. \"charts.localhost:5001/allodium/images/query-log@sha256:<64 hex>\" for a local build. Empty keeps the published image."
   type        = string
   default     = ""
   nullable    = false
 }
 
 variable "issuer_image" {
-  description = "Issuer image override as one full reference, e.g. \"localhost/allodium-issuer:<tag>\" for a kind-loaded build. Empty keeps the published image."
+  description = "Issuer image override as one full reference, e.g. \"charts.localhost:5001/allodium/images/issuer@sha256:<64 hex>\" for a local build. Empty keeps the published image."
   type        = string
   default     = ""
   nullable    = false
@@ -199,6 +201,48 @@ variable "updater_feed_cidrs" {
     "2606:50c0:8003::153/128",
   ]
   nullable = false
+}
+
+variable "updater_channel" {
+  description = "Release channel the release verifier tracks: stable, beta or dev."
+  type        = string
+  default     = "stable"
+  nullable    = false
+}
+
+variable "updater_ring" {
+  description = "Rollout ring of the tenant: early, standard or late."
+  type        = string
+  default     = "standard"
+  nullable    = false
+}
+
+variable "updater_security_soak" {
+  description = "Soak duration for security releases, as a Go duration."
+  type        = string
+  default     = "72h"
+  nullable    = false
+}
+
+variable "updater_feature_soak" {
+  description = "Soak duration for feature releases, as a Go duration."
+  type        = string
+  default     = "168h"
+  nullable    = false
+}
+
+variable "updater_approval_soak" {
+  description = "Soak duration for approved releases, as a Go duration."
+  type        = string
+  default     = "72h"
+  nullable    = false
+}
+
+variable "updater_image_registry" {
+  description = "Registry and path the releases' first-party images are run from. Empty is the published one."
+  type        = string
+  default     = ""
+  nullable    = false
 }
 
 variable "updater_poll_interval" {
