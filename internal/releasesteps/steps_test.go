@@ -188,43 +188,75 @@ func TestAssemblePlan(t *testing.T) {
 		plans = append(plans, plan)
 	}
 
-	for _, prev := range []int{0, 5} {
-		steps, migrations, err := AssemblePlan(plans, prev)
-		if err != nil {
-			t.Fatalf("AssemblePlan prev=%d: %v", prev, err)
-		}
-		assertHasMigration(t, migrations, "polaris-schema-v6", release.MigrationIrreversible)
-		assertHasMigration(t, migrations, "postgres-setup", release.MigrationExpand)
-		manifest := buildManifest("1.0.0", nil, steps, migrations)
-		if err := manifest.Validate(); err != nil {
-			t.Fatalf("Manifest.Validate prev=%d: %v", prev, err)
-		}
-	}
-
-	stepsSame, migrationsSame, err := AssemblePlan(plans, 6)
+	steps, migrations, err := AssemblePlan(plans)
 	if err != nil {
-		t.Fatalf("AssemblePlan prev=6: %v", err)
+		t.Fatalf("AssemblePlan: %v", err)
 	}
-	assertNoMigration(t, migrationsSame, "polaris-schema-v6")
-	assertHasMigration(t, migrationsSame, "postgres-setup", release.MigrationExpand)
-	manifestSame := buildManifest("1.0.0", nil, stepsSame, migrationsSame)
-	if err := manifestSame.Validate(); err != nil {
-		t.Fatalf("Manifest.Validate prev=6: %v", err)
+	var every []release.Migration
+	for _, plan := range plans {
+		every = append(every, plan.Migrations...)
 	}
+	if !slices.Equal(migrations, every) {
+		t.Fatalf("migrations = %+v, want every declared one: %+v", migrations, every)
+	}
+	assertHasMigration(t, migrations, "polaris-schema-v6", release.MigrationIrreversible)
+	manifest := buildManifest("1.0.0", nil, steps, migrations)
+	if err := manifest.Validate(); err != nil {
+		t.Fatalf("Manifest.Validate: %v", err)
+	}
+}
 
-	badPlan := ChartPlan{
-		Component:            "compute",
-		PolarisSchemaVersion: 6,
-		Migrations: []release.Migration{{
-			ID:        "polaris-schema-v6",
-			Component: "compute",
-			Database:  "polaris",
-			Job:       "polaris-schema-bootstrap-1-0-0",
-			Class:     release.MigrationExpand,
-		}},
+func TestAssemblePlanRefusesPolarisMigrationNotMatchingTheSchema(t *testing.T) {
+	migration := func(id string, class release.MigrationClass) release.Migration {
+		return release.Migration{ID: id, Component: "compute", Database: "polaris", Job: "polaris-schema-bootstrap-1-0-0", Class: class}
 	}
-	if _, _, err := AssemblePlan([]ChartPlan{badPlan}, 5); err == nil {
-		t.Fatal("expected error for non-irreversible polaris schema migration")
+	v7 := migration("polaris-schema-v7", release.MigrationIrreversible)
+	cases := []struct {
+		name       string
+		schema     int
+		migrations []release.Migration
+		want       []string
+	}{
+		{name: "no migration", schema: 7, want: []string{"no polaris migration", `"polaris-schema-v7"`}},
+		{
+			name: "only another database's migration", schema: 7,
+			migrations: []release.Migration{{ID: "polaris-schema-v7", Database: "postgres", Class: release.MigrationIrreversible}},
+			want:       []string{"no polaris migration", `"polaris-schema-v7"`},
+		},
+		{
+			name: "stale ID", schema: 7,
+			migrations: []release.Migration{migration("polaris-schema-v6", release.MigrationIrreversible)},
+			want:       []string{`got "polaris-schema-v6"`, `want "polaris-schema-v7"`},
+		},
+		{
+			name: "second migration with another ID", schema: 7,
+			migrations: []release.Migration{v7, migration("polaris-schema-v7-extra", release.MigrationIrreversible)},
+			want:       []string{`got "polaris-schema-v7-extra"`, `want "polaris-schema-v7"`},
+		},
+		{
+			name: "reversible class", schema: 7,
+			migrations: []release.Migration{migration("polaris-schema-v7", release.MigrationExpand)},
+			want:       []string{`got "expand"`, `want "irreversible"`},
+		},
+		{
+			name:       "migration without a schema version",
+			migrations: []release.Migration{v7},
+			want:       []string{`"polaris-schema-v7"`, "needs a polaris_schema_version"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := ChartPlan{Component: "compute", PolarisSchemaVersion: tc.schema, Migrations: tc.migrations}
+			_, _, err := AssemblePlan([]ChartPlan{plan})
+			if err == nil {
+				t.Fatal("AssemblePlan accepted the plan")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("AssemblePlan err = %v, want it to contain %q", err, want)
+				}
+			}
+		})
 	}
 }
 
@@ -401,15 +433,13 @@ func verifyPackagedVersion(t *testing.T, root, version string) {
 		assertPlanMatchesJobs(t, u.chartName, plan, verifierJobs)
 	}
 
-	for _, prev := range []int{5, 6} {
-		steps, migrations, err := AssemblePlan(plans, prev)
-		if err != nil {
-			t.Fatalf("AssemblePlan version=%s prev=%d: %v", version, prev, err)
-		}
-		manifest := buildManifest(version, charts, steps, migrations)
-		if err := manifest.Validate(); err != nil {
-			t.Fatalf("Manifest.Validate version=%s prev=%d: %v", version, prev, err)
-		}
+	steps, migrations, err := AssemblePlan(plans)
+	if err != nil {
+		t.Fatalf("AssemblePlan version=%s: %v", version, err)
+	}
+	manifest := buildManifest(version, charts, steps, migrations)
+	if err := manifest.Validate(); err != nil {
+		t.Fatalf("Manifest.Validate version=%s: %v", version, err)
 	}
 }
 
@@ -612,15 +642,6 @@ func assertHasMigration(t *testing.T, migrations []release.Migration, id string,
 		}
 	}
 	t.Fatalf("migration %q not found in %+v", id, migrations)
-}
-
-func assertNoMigration(t *testing.T, migrations []release.Migration, id string) {
-	t.Helper()
-	for _, mig := range migrations {
-		if mig.ID == id {
-			t.Fatalf("unexpected migration %q present in %+v", id, migrations)
-		}
-	}
 }
 
 func loadValuesYAML(t *testing.T, root, relPath string) map[string]any {

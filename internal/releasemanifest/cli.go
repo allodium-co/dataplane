@@ -24,8 +24,8 @@ const (
 const usage = `usage:
   release-manifest generate --charts-dir DIR --version V --sequence N --channel C --kind K
                             --source-repo R --source-tag T --source-commit SHA
-                            [--values COMPONENT=FILE]... [--previous-polaris-schema N]
-                            [--first-party-registry REG] [--out FILE]
+                            [--values COMPONENT=FILE]... [--first-party-registry REG]
+                            [--out FILE]
   release-manifest check    --manifest FILE --charts-dir DIR [--version V]
                             [--values COMPONENT=FILE]... [--previous-polaris-schema N]
                             [--changed-paths FILE] [--first-party-registry REG]
@@ -48,7 +48,6 @@ type inputFlags struct {
 	chartsDir string
 	version   string
 	registry  string
-	previous  int
 	values    valuesFlag
 }
 
@@ -57,7 +56,6 @@ func (f *inputFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&f.chartsDir, "charts-dir", "", "directory holding the packaged platform chart archives")
 	fs.StringVar(&f.version, "version", "", "release version, no leading v")
 	fs.StringVar(&f.registry, "first-party-registry", DefaultFirstPartyRegistry, "registry path of the first-party images")
-	fs.IntVar(&f.previous, "previous-polaris-schema", 0, "polaris_schema_version of the previous release, 0 if none")
 	fs.Var(f.values, "values", "COMPONENT=FILE values file rendered to discover images (repeatable)")
 }
 
@@ -70,11 +68,10 @@ func (f *inputFlags) inputs() (Inputs, error) {
 		return Inputs{}, err
 	}
 	return Inputs{
-		ChartsDir:             f.chartsDir,
-		Version:               f.version,
-		FirstPartyRegistry:    strings.TrimRight(f.registry, "/"),
-		PreviousPolarisSchema: f.previous,
-		Values:                vals,
+		ChartsDir:          f.chartsDir,
+		Version:            f.version,
+		FirstPartyRegistry: strings.TrimRight(f.registry, "/"),
+		Values:             vals,
 	}, nil
 }
 
@@ -178,8 +175,9 @@ func runGenerate(args []string, stdout, stderr io.Writer) int {
 
 type checkFlags struct {
 	inputFlags
-	manifest     string
-	changedPaths string
+	manifest              string
+	changedPaths          string
+	previousPolarisSchema int
 }
 
 func parseCheckFlags(args []string, stderr io.Writer) (checkFlags, CheckOptions, error) {
@@ -189,6 +187,7 @@ func parseCheckFlags(args []string, stderr io.Writer) (checkFlags, CheckOptions,
 	f.bind(fs)
 	fs.StringVar(&f.manifest, "manifest", "", "release manifest to check")
 	fs.StringVar(&f.changedPaths, "changed-paths", "", "file listing the paths changed since the previous release, one per line")
+	fs.IntVar(&f.previousPolarisSchema, "previous-polaris-schema", 0, "polaris_schema_version of the previous release, 0 if none")
 	if err := fs.Parse(args); err != nil {
 		return f, CheckOptions{}, err
 	}
@@ -203,7 +202,7 @@ func parseCheckFlags(args []string, stderr io.Writer) (checkFlags, CheckOptions,
 	if err != nil {
 		return f, CheckOptions{}, err
 	}
-	return f, CheckOptions{Inputs: in, ChangedPaths: changed}, nil
+	return f, CheckOptions{Inputs: in, PreviousPolarisSchema: f.previousPolarisSchema, ChangedPaths: changed}, nil
 }
 
 func runCheck(args []string, stdout, stderr io.Writer) int {
